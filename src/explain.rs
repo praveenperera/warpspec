@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
     CheckStage, ContinuedRaise, EvalError, EvaluatedOn, Failure, IntError, InvariantReplay,
-    KeepCallStack, OverflowAt, OverflowSite, PrunedCause, Raised, Stop, StopKind, Verdict,
+    KeepCallStack, OverflowAt, OverflowSite, PrunedCause, Raised, Stop, StopKind, StopTotals,
+    Verdict,
 };
 use crate::report::{Draft, Mode, describe};
 use warpspec_abi::RaisedKind;
@@ -35,11 +36,31 @@ enum Site {
     Invariant { name: String, pruned: bool },
 }
 
-/// Whether `verdict` is an error [`apply`] needs the generator for: one TLC's integer overflow
-/// may be behind under `tlc_ints`, or an invariant's error on a pruned successor, whose
-/// exception class decides TLC's exit code, so a check that ends otherwise never needs it
-pub fn applies(verdict: &Verdict, tlc_ints: bool) -> bool {
-    needs_class(verdict) || site(verdict, tlc_ints).is_some()
+/// Whether `verdict` (or an error that preceded a continued deadlock stop) is an error
+/// [`apply`] needs the generator for: one TLC's integer overflow may be behind under
+/// `tlc_ints`, or an invariant's error on a pruned successor, whose exception class decides
+/// TLC's exit code, so a check that ends otherwise never needs it
+pub fn applies(verdict: &Verdict, stopped_bfs: Option<&StopTotals>, tlc_ints: bool) -> bool {
+    needs_class(verdict)
+        || site(verdict, tlc_ints).is_some()
+        || raised_before_deadlock_site(verdict, stopped_bfs, tlc_ints).is_some()
+}
+
+/// The site of a `Next` error that preceded a continued deadlock stop when `--tlc-ints` may
+/// classify it as TLC's integer overflow
+fn raised_before_deadlock_site(
+    verdict: &Verdict,
+    stopped_bfs: Option<&StopTotals>,
+    tlc_ints: bool,
+) -> Option<Site> {
+    if !tlc_ints || !matches!(verdict, Verdict::Deadlock) {
+        return None;
+    }
+    let Some(StopTotals::Interrupted(stop)) = stopped_bfs else {
+        return None;
+    };
+    let raised = stop.raised.as_ref()?;
+    site(&Verdict::Error(raised.clone()), tlc_ints)
 }
 
 /// Where the error `verdict` reports was raised, when TLC's integer overflow may be behind it
@@ -94,6 +115,9 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
 /// successor, on the successor TLC's replay raised first, or the one `-continue` stops at
 fn needs_class(verdict: &Verdict) -> bool {
     match verdict {
+        Verdict::Error(EvalError::ContinuedInvariant { raised, .. }) => {
+            continued_needs_class(raised)
+        }
         Verdict::Error(EvalError::PrunedInvariant { .. })
         | Verdict::Error(EvalError::Invariant {
             replay: InvariantReplay::Unclassified { .. },
@@ -268,6 +292,15 @@ pub fn apply(
     verdict: &mut Verdict,
     tlc_ints: bool,
 ) -> Result<(), Stop> {
+    if let Verdict::Error(EvalError::ContinuedInvariant { name, raised }) = verdict {
+        if continued_needs_class(raised) {
+            classify_continued(run, name, raised)?;
+        }
+        if let Some(why) = raised.unsettled(name) {
+            return Err(Stop::new(StopKind::Runner, why));
+        }
+        return Ok(());
+    }
     if let Verdict::Violations { found, .. } = verdict {
         for f in found.all_mut() {
             if let Failure::Evaluation {
@@ -302,6 +335,33 @@ pub fn apply(
         && let Err(why) = classify_replay(run, replay)?
     {
         return Err(Stop::new(StopKind::Generation, why));
+    }
+    if let Some(Site::Next { action }) =
+        raised_before_deadlock_site(verdict, draft.stopped_bfs.as_ref(), tlc_ints)
+    {
+        if let Some((tla, level, _)) = state_and_level(draft.trace.as_ref(), None) {
+            let request = json!({ "state": tla, "level": level, "site": "next" });
+            match evaluate(run, &request) {
+                Ok(found) => {
+                    if raised_kind(&found) == Some(RaisedKind::Module)
+                        && let Some(error) = found["error"].as_str().and_then(IntError::parse)
+                        && let Some(StopTotals::Interrupted(stop)) = &mut draft.stopped_bfs
+                    {
+                        stop.raised = Some(EvalError::Int {
+                            at: OverflowAt::Next { action },
+                            error,
+                        });
+                    }
+                }
+                Err(EvalFailure::Generator(stop)) => return Err(stop),
+                Err(EvalFailure::Failed(e)) => {
+                    draft.notes.push(format!(
+                        "--tlc-ints could not tell whether the trace ends in TLC's integer overflow: {e}"
+                    ));
+                }
+            }
+        }
+        return Ok(());
     }
     let site = match site(verdict, tlc_ints) {
         None => return Ok(()),
@@ -408,9 +468,13 @@ pub fn apply(
             ));
         }
         let at = match site {
-            Site::Next { action }
-            | Site::Constraint { action }
-            | Site::ActionConstraint { action } => OverflowAt::Next { action },
+            Site::Next { action } => OverflowAt::Next { action },
+            Site::Constraint { action } | Site::ActionConstraint { action } => {
+                // constraints evaluate on a successor Next already generated, so TLC does not
+                // treat the parent state as deadlocked
+                draft.then_deadlocked = false;
+                OverflowAt::Next { action }
+            }
             Site::Invariant { name, pruned } => OverflowAt::Invariant {
                 name,
                 initial,

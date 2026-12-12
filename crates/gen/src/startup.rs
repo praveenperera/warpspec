@@ -318,15 +318,25 @@ fn tableau(
     if skip_liveness {
         return Ok(());
     }
+    let simulating = matches!(g.builtins.run_mode(), const_eval::RunMode::Simulate { .. });
     let mut live = liveness::Live::classifying();
     let mut whole = true;
     for (n, d) in temporal {
-        whole &= live.property(g, n, &d.body, &None).is_ok();
+        let classified = live.property(g, n, &d.body, &None);
         if let Some((property, error)) = live.tlc_error.take() {
             return Err(Rejected::Temporal { property, error }.into());
         }
+        if let Err(why) = classified {
+            if simulating {
+                bail!("{why}");
+            }
+            whole = false;
+        }
     }
-    if whole && live.tautology() {
+    // ModelChecker rejects zero liveness checkers. Simulator still checks
+    // assumptions and walks traces. Both reject an empty bounded universal
+    // earlier, when SpecProcessor splits the configured properties
+    if !simulating && whole && live.tautology() {
         return Err(Rejected::Tautology.into());
     }
     if liveness::Live::exceeds_tlc_dnf_limit(g, spec_temporal) {
@@ -910,16 +920,25 @@ pub(crate) fn run_startup<'a>(
         // a substitution is computed as TLC computes it, apart from the definition's own place
         let shaped = !substituting
             && (g.startup_done.borrow().contains_key(n) || alias::eval_one_startup(g, n).is_some());
-        if !shaped {
+        let evaluated = if shaped {
+            matches!(
+                g.startup_done.borrow().get(n),
+                Some(alias::StartupDef::Cached(_))
+            )
+        } else {
             let mut cx = Cx::default();
             if g.ev(&mut cx, &None, &Ast::Ident(n.to_string())).is_ok() {
                 g.promote_unconditional_fn_norms(&cx);
+                cx.checks.is_empty()
+            } else {
+                false
             }
-        }
+        };
         g.builtins.set_substituting(false);
         g.builtins.set_startup(false);
+        check_startup_writes(g, n, evaluated)
     };
-    let run = |steps: &[StartupStep<'_>]| {
+    let run = |steps: &[StartupStep<'_>]| -> Result<()> {
         for step in steps {
             let (n, compute, substituting) = match *step {
                 StartupStep::Substitute { by } => (by, true, true),
@@ -928,17 +947,28 @@ pub(crate) fn run_startup<'a>(
             // TLC keeps the value of the definition it computes here from now on
             g.startup_pending.borrow_mut().remove(n);
             if compute {
-                evaluate(n, substituting);
+                evaluate(n, substituting)?;
             }
         }
+        Ok(())
     };
-    run(&ext);
+    run(&ext)?;
     if !option_scopes.is_empty() {
-        run_option_startup(g, option_scopes, opt_gens);
+        run_option_startup(g, option_scopes, opt_gens)?;
     }
-    run(&root);
+    run(&root)?;
     g.startup_pending.borrow_mut().clear();
     Ok(per_use)
+}
+
+/// A pure definition that fails can wait for its first use. If evaluation
+/// might have missed a file write, even an unused definition can change
+/// the outcome of a later assumption. Never retry a partially executed body
+fn check_startup_writes(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+    if !evaluated && reaches_act(name, g, &mut HashMap::new(), may_write) {
+        bail!("cannot establish the file writes of startup definition {name}");
+    }
+    Ok(())
 }
 
 /// The refusals of substitutions above constant level that print or touch a file for a
@@ -1147,11 +1177,9 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
 }
 
 /// Whether the definition named `n` may print or read or write a file as it is computed,
-/// through every name its body uses: one of `ACTS` but the draws
+/// through every name its body uses: with draws treated separately
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
-    reaches_act(n, g, seen, |a| {
-        ACTS.contains(&a).then(|| !a.contains("Random"))
-    })
+    reaches_act(n, g, seen, |a| observable(a) && !draw(a))
 }
 
 /// Whether TLC computing the definition named `n` once more may show: it prints, draws,
@@ -1159,8 +1187,8 @@ fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
 /// that only reads files the spec never changes gives the same value and leaves no mark each
 /// time TLC computes it, so the generator's one computation stands for all of them
 fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[Module]) -> bool {
-    let shows = |a: &str| ACTS.contains(&a).then(|| !READS.contains(&a));
-    let reads = |a: &str| ACTS.contains(&a).then(|| READS.contains(&a));
+    let shows = |a: &str| observable(a) && !READS.contains(&a);
+    let reads = |a: &str| READS.contains(&a);
     reaches_act(n, g, &mut HashMap::new(), shows)
         || (reaches_act(n, g, &mut HashMap::new(), reads)
             && *writes.get_or_insert_with(|| changes_files(g, modules)))
@@ -1168,7 +1196,7 @@ fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[M
 
 /// Whether TLC may write a file or start a process as it checks the spec: whether a
 /// definition without parameters of `modules`, which TLC computes at startup, an ASSUME, or a
-/// name the cfg gives TLC to evaluate reaches one of `CHANGES_FILES`, under any qualifier
+/// name the cfg gives TLC to evaluate reaches a writer or process, under any qualifier
 fn changes_files(g: &Gen, modules: &[Module]) -> bool {
     let mut roots: BTreeSet<&str> = g.cfg_named.iter().map(String::as_str).collect();
     for m in modules {
@@ -1179,28 +1207,69 @@ fn changes_files(g: &Gen, modules: &[Module]) -> bool {
                 .map(|d| d.name.as_str()),
         );
         for a in m.assumes.iter().filter(|a| !a.is_axiom) {
-            idents(&a.expr, &mut roots);
+            if local_effect(&a.expr, &mut roots, may_write) {
+                return true;
+            }
         }
     }
     let mut seen = HashMap::new();
-    roots.iter().any(|n| {
-        reaches_act(n, g, &mut seen, |a| {
-            CHANGES_FILES
-                .contains(&a.rsplit('!').next().unwrap_or(a))
-                .then_some(true)
-        })
-    })
+    roots
+        .iter()
+        .any(|n| reaches_act(n, g, &mut seen, may_write))
 }
 
-/// Whether the definition named `n` reaches, through every name its body uses, one of TLC's
-/// own operators that `act` says it reaches: `act` names those it decides, and whether each
-/// counts
-fn reaches_act(
-    n: &str,
-    g: &Gen,
-    seen: &mut HashMap<String, bool>,
-    act: fn(&str) -> Option<bool>,
-) -> bool {
+/// Whether a body reaches a Java override locally. Collect its remaining calls for
+/// module lookup. A LET instance brings in every operator of the imported module,
+/// but only the definitions the expression references can have an effect
+fn local_effect<'a>(a: &'a Ast, names: &mut BTreeSet<&'a str>, act: fn(&str) -> bool) -> bool {
+    match a {
+        Ast::Let(defs, body) => {
+            let mut used = BTreeSet::new();
+            if local_effect(body, &mut used, act) {
+                return true;
+            }
+            let mut locals: HashMap<_, _> =
+                defs.iter().map(|d| (d.name.as_str(), Some(d))).collect();
+            while let Some(name) = used.pop_first() {
+                if let Some(slot) = locals.get_mut(name) {
+                    let Some(d) = slot.take() else { continue };
+                    if local_effect(&d.body, &mut used, act) {
+                        return true;
+                    }
+                } else {
+                    names.insert(name);
+                }
+            }
+            return false;
+        }
+        Ast::Apply(op, args)
+            if matches!(
+                op.as_str(),
+                bundled::JAVA_OVERRIDE
+                    | bundled::MODIFIED_JAVA
+                    | bundled::QUALIFIED_NATIVE
+                    | bundled::LET_CFG_OVERRIDE
+            ) =>
+        {
+            if let Some(Ast::Str(origin)) = args.first()
+                && act(origin)
+            {
+                return true;
+            }
+        }
+        Ast::Ident(name) | Ast::Apply(name, _) => {
+            names.insert(name);
+        }
+        _ => {}
+    }
+    warpspec_syntax::lower::children(a)
+        .into_iter()
+        .any(|child| local_effect(child, names, act))
+}
+
+/// Follow substitutions and definitions to TLC's own operators. A user
+/// definition with the same name as a Java operator keeps its own meaning
+fn reaches_act(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, act: fn(&str) -> bool) -> bool {
     if let Some(&r) = seen.get(n) {
         return r;
     }
@@ -1214,18 +1283,14 @@ fn reaches_act(
         seen.insert(n.to_string(), to);
         return to;
     }
-    // TLC's own operator, as `reach` reads it
-    let tlcs = !(STANDARD_OPS.contains(&n) && g.defs.contains_key(n));
-    if tlcs && let Some(r) = act(n) {
-        return r;
-    }
     let Some(d) = g.defs.get(n) else {
-        return false;
+        return n.strip_prefix(stage::STANDARD).is_some_and(act)
+            || (STANDARD_OPS.contains(&n) && act(n));
     };
     seen.insert(n.to_string(), false);
     let mut names = BTreeSet::new();
-    idents(&d.body, &mut names);
-    let r = names.iter().any(|m| reaches_act(m, g, seen, act));
+    let r = local_effect(&d.body, &mut names, act)
+        || names.iter().any(|m| reaches_act(m, g, seen, act));
     seen.insert(n.to_string(), r);
     r
 }
@@ -1339,7 +1404,12 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
             // one whose Java fails fails in TLC too, and so does one whose evaluation fails as
             // TLC's does; one calling Java the generator does not reproduce is TLC's to decide,
             // so it is refused below rather than reported as TLC's failure
-            if why.starts_with(EVAL_ERROR) || g.builtins.take_failed() {
+            if let Some(detail) = cv::eval_message(&why) {
+                return Err(
+                    Rejected::Assumption(format!("ASSUME at {at}: {EVAL_ERROR}{detail}")).into(),
+                );
+            }
+            if g.builtins.take_failed() {
                 return Err(Rejected::Assumption(format!("ASSUME at {at}: {why}")).into());
             }
             // not TLC's error, so no `Rejected::Assumption`, which warpspec reports as TLC's
@@ -1356,57 +1426,48 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
     Ok(())
 }
 
-/// The operators of `ACTS` that only read a file, giving the same value each time while the
+/// The observable operators that only read a file, giving the same value each time while the
 /// file is unchanged
 const READS: &[&str] = &[
-    "JsonDeserialize",
-    "ndJsonDeserialize",
-    "Deserialize",
-    "CSVRead",
-    "CSVRecords",
-    "CBORDeserialize",
+    "Json!JsonDeserialize",
+    "Json!ndJsonDeserialize",
+    "IOUtils!Deserialize",
+    "CSV!CSVRead",
+    "CSV!CSVRecords",
+    "CBOR!CBORDeserialize",
 ];
 
-/// The operators of TLC's Java that write a file or start a process, which may write one
-const CHANGES_FILES: &[&str] = &[
-    "JsonSerialize",
-    "ndJsonSerialize",
-    "CSVWrite",
-    "CSVWriteRecord",
-    "IOSerialize",
-    "Serialize",
-    "CBORSerialize",
-    "SVGSerialize",
-    "IOExec",
-    "IOEnvExec",
-    "IOExecTemplate",
-    "IOEnvExecTemplate",
-];
+/// A file can also change when TLC starts a process
+fn may_write(op: &str) -> bool {
+    const_eval::Builtins::is_effect(op)
+        || matches!(
+            op,
+            "IOUtils!IOExec"
+                | "IOUtils!IOEnvExec"
+                | "IOUtils!IOExecTemplate"
+                | "IOUtils!IOEnvExecTemplate"
+        )
+}
 
-/// The operators that print, draw, or read or write a file through TLC's Java
-const ACTS: &[&str] = &[
-    "Print",
-    "PrintT",
-    "RandomElement",
-    "JavaTime",
-    "JsonSerialize",
-    "ndJsonSerialize",
-    "CSVWrite",
-    "IOSerialize",
-    "Serialize",
-    "JsonDeserialize",
-    "ndJsonDeserialize",
-    "Deserialize",
-    "CSVWriteRecord",
-    "CSVRead",
-    "CSVRecords",
-    "CBORSerialize",
-    "CBORDeserialize",
-    "SVGSerialize",
-    "RandomSubset",
-    "RandomSetOfSubsets",
-    "TestRandomSetOfSubsets",
-];
+fn draw(op: &str) -> bool {
+    matches!(
+        op,
+        "RandomElement"
+            | "Randomization!RandomSubset"
+            | "Randomization!RandomSetOfSubsets"
+            | "Randomization!TestRandomSetOfSubsets"
+    )
+}
+
+/// Operators whose effects or values depend on the order of startup definitions: every
+/// operator that may write a file or start a process ([`may_write`]) among them, so the two
+/// never disagree on what a startup definition can change
+fn observable(op: &str) -> bool {
+    matches!(op, "Print" | "PrintT" | "JavaTime")
+        || draw(op)
+        || READS.contains(&op)
+        || may_write(op)
+}
 
 /// The body of definition `r` when TLC computes it once at startup as a constant: it has no
 /// parameters and its level is constant. TLC decides that by a bound on the level that counts
@@ -1422,10 +1483,14 @@ pub(crate) fn startup_constant<'a>(
         .then_some(&d.body)
 }
 
-/// Whether the definition named `n` reaches an operator in ACTS, through every name its body
+/// Whether the definition named `n` reaches an operator with a startup effect, through every name its body
 /// and its calls' arguments use, whether or not the callee reads them
 pub(crate) fn reach_effects(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
-    reaches_act(n, g, seen, |m| ACTS.contains(&m).then_some(true))
+    // the default is read before the checker exists. A model value registered
+    // here must already be known when a later definition decodes CBOR
+    reaches_act(n, g, seen, |m| {
+        observable(m) || matches!(m, "TLCExt!TLCGetOrDefault" | "TLCExt!TLCModelValue")
+    })
 }
 
 /// Which definitions TLC computes at each use rather than once at startup: those whose level
@@ -1449,9 +1514,7 @@ impl<'g, 'a> PerUse<'g, 'a> {
     /// Whether TLC computes the name `n` at each use
     pub(crate) fn is(&mut self, n: &str) -> bool {
         self.levels.name(n) > Level::Constant
-            || reaches_act(n, self.g, &mut self.sets, |m| {
-                (m == "TLCSet").then_some(true)
-            })
+            || reaches_act(n, self.g, &mut self.sets, |m| m == "TLCSet")
     }
 }
 
@@ -2188,7 +2251,7 @@ pub(crate) fn run_option_startup<'a>(
     spec_g: &Gen<'a>,
     opt_scopes: &'a [OptionScope],
     opt_gens: &mut [Gen<'a>],
-) {
+) -> Result<()> {
     let spec_memo = spec_g.memo.borrow();
     for (scope, g) in opt_scopes.iter().zip(opt_gens.iter_mut()) {
         {
@@ -2216,10 +2279,13 @@ pub(crate) fn run_option_startup<'a>(
             .collect();
         g.builtins.set_startup(true);
         for n in &g.startup {
-            let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+            let mut cx = Cx::default();
+            let value = g.ev(&mut cx, &None, &Ast::Ident(n.clone()));
+            check_startup_writes(g, n, value.is_ok() && cx.checks.is_empty())?;
         }
         g.builtins.set_startup(false);
     }
+    Ok(())
 }
 
 /// The order TLC interns names in: the cfg's string and model values, which TLC reads before

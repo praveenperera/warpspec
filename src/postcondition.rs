@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
     AfterContinue, AfterKind, EvalError, OverflowSite, PossibleBefore, Stats, Stop, StopKind,
-    Verdict,
+    StopTotals, Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::trace_dump::{Rendered, Written};
@@ -155,6 +155,12 @@ impl PostconditionReport {
             )),
             _ => None,
         })
+    }
+
+    /// Whether it says why the check stopped without a verdict: a POSTCONDITION or
+    /// `_POSSIBLE` predicate warpspec could not evaluate, or one TLC may have stopped on first
+    pub fn explains_stop(&self) -> bool {
+        self.refusal().is_some() || self.unknown().is_some() || self.stopped_search().is_some()
     }
 
     /// Why the POSTCONDITIONs could not all be evaluated, when they could not
@@ -359,8 +365,9 @@ impl Plan {
         has_possible: bool,
         has_finalizers: bool,
         rebuild_failed: bool,
+        then_deadlocked: bool,
     ) -> Self {
-        if has_finalizers && !rebuild_failed && finalizers_follow(mode, verdict) {
+        if has_finalizers && !rebuild_failed && finalizers_follow(mode, verdict, then_deadlocked) {
             return Self::WitnessAndFinalizers;
         }
         match witness_scope(mode, verdict, has_possible) {
@@ -370,8 +377,64 @@ impl Plan {
     }
 }
 
-/// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`
-fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
+/// What a check does once its search ends, decided by its verdict alone. The totals only say
+/// how far the search counted: a continued search cut off at a runtime effect ends with TLC's
+/// own verdict where the ordered replay placed one first, a deadlock or an evaluation error,
+/// and TLC prints that verdict's trace and checks what follows it as it would without the
+/// effect
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSearch {
+    /// The check stopped with no answer of TLC's, so there is no trace to print through the
+    /// ALIAS or `-view`, nothing to dump and no `_POSSIBLE` or POSTCONDITION to check
+    Nothing,
+    /// Print the trace through the ALIAS or `-view` and render its dumps, and take the
+    /// replay and finalizers `Plan` gives. warpspec's own encoding limit is among these: a
+    /// search that stops there prints its trace as TLC's states, and a `_POSSIBLE` predicate
+    /// TLC evaluated first may stop TLC before it. A continued search keeps no such trace and
+    /// takes no `_POSSIBLE` predicate or dump
+    Format(Plan),
+}
+
+impl AfterSearch {
+    /// Decides it for a check in `mode` that ended with `verdict`, the arguments past it as
+    /// [`Plan::for_run`] takes them
+    pub fn for_run(
+        mode: Mode,
+        verdict: &Verdict,
+        has_possible: bool,
+        has_finalizers: bool,
+        rebuild_failed: bool,
+        then_deadlocked: bool,
+    ) -> Self {
+        match verdict {
+            Verdict::Stopped(_) => Self::Nothing,
+            Verdict::Passed(_)
+            | Verdict::Simulated
+            | Verdict::Violated { .. }
+            | Verdict::PropertyViolated { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::Deadlock
+            | Verdict::PostconditionFailed { .. }
+            | Verdict::Violations { .. }
+            | Verdict::Error(_)
+            | Verdict::EncodingLimit(_)
+            | Verdict::Built
+            | Verdict::Paused { .. } => Self::Format(Plan::for_run(
+                mode,
+                verdict,
+                has_possible,
+                has_finalizers,
+                rebuild_failed,
+                then_deadlocked,
+            )),
+        }
+    }
+}
+
+/// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`,
+/// after which `then_deadlocked` says TLC checked the state whose expansion raised for a
+/// deadlock too
+fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: bool) -> bool {
     match verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
@@ -382,7 +445,16 @@ fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
         // it stops at as it would without -continue: a deadlock, but no evaluation error
         Verdict::Violations { found, .. } => found
             .tlc_stop()
-            .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict())),
+            .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict(), false)),
+        // `Worker.run` checks a state whose expansion raised before Next generated any
+        // successor for a deadlock, and its `doPostCondition` runs them even though the
+        // search already stopped on the error. TLC also runs `doPostCondition` after an
+        // incomplete initial state (`apply_finalizers` refuses that case cleanly rather than
+        // diverging on TLC's partial-state / constant-postcondition behavior).
+        Verdict::Error(EvalError::InitIncomplete(_)) => mode == Mode::Exhaustive,
+        Verdict::Error(e) => {
+            then_deadlocked && mode == Mode::Exhaustive && e.raised_before_deadlock()
+        }
         // the simulator checks them after each behavior's liveness, and the breadth-first
         // search once its liveness check fails; TLC's depth-first one is not known to
         Verdict::LivenessViolated { .. } => matches!(mode, Mode::Simulate | Mode::Exhaustive),
@@ -499,6 +571,49 @@ pub fn apply_finalizers(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
+    // TLC invokes `doPostCondition` after an incomplete initial state, where constant
+    // postconditions exit 151, `_TLCTraceSilent` fails without `-continue`, and
+    // `CounterExample` references fail on the partial state (`y = null`), so stop cleanly
+    // rather than diverging from TLC
+    if matches!(verdict, Verdict::Error(EvalError::InitIncomplete(_)))
+        || matches!(
+            verdict,
+            Verdict::Violations { found, .. }
+                if found.init_stop().is_some_and(|f| {
+                    matches!(f.failure, crate::outcome::Failure::InitIncomplete(_))
+                })
+        )
+    {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state",
+        )
+        .with_hint(
+            "fix the incomplete initial state, or remove POSTCONDITION and _POSSIBLE from the cfg",
+        ));
+    }
+    // TLC passes the trace to the deadlock its -continue stops at as CounterExample, which
+    // an empty one would contradict
+    if matches!(draft.stopped_bfs, Some(StopTotals::Interrupted(_)))
+        && matches!(verdict, Verdict::Deadlock)
+        && draft.trace.is_none()
+    {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "the continued search has no trace it could verify, within --trace-limit, to the deadlock its POSTCONDITION reads as CounterExample, so it stops without a verdict",
+        )
+        .with_hint("raise --trace-limit, or run without --continue"));
+    }
+    // TLC also runs the POSTCONDITIONs when Next raises before generating any successor with
+    // deadlock checking on, passing the trace to that state as CounterExample (console |-> FALSE),
+    // which an empty one would contradict
+    if draft.then_deadlocked && matches!(verdict, Verdict::Error(_)) && draft.trace.is_none() {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample, so it stops without a verdict",
+        )
+        .with_hint("raise --trace-limit"));
+    }
     let mut req = request(possible_log, draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = r.clone();
@@ -716,6 +831,34 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
             let (counters, stats) = bfs_counts(s);
             (counters, stats, None)
         }
+        // TLC's worker raised before any successor and then ran its deadlock path, which
+        // evaluates the POSTCONDITION over the totals where the error stopped it
+        (Mode::Exhaustive, Verdict::Error(_))
+            if draft.then_deadlocked
+                && let Some(StopTotals::Tier0(t) | StopTotals::Compiled(t)) =
+                    &draft.stopped_bfs
+                && let Some(init) = t.init =>
+        {
+            let (counters, stats) = stop_counts(t, init.generated, draft.timings.search_s);
+            (counters, stats, None)
+        }
+        // TLC's -continue stopped where the ordered search placed it, with its totals there
+        (Mode::Exhaustive, _) if let Some(StopTotals::Interrupted(stop)) = &draft.stopped_bfs => {
+            match stop.totals.init {
+                Some(init) => {
+                    let (counters, stats) =
+                        stop_counts(&stop.totals, init.generated, draft.timings.search_s);
+                    (counters, stats, None)
+                }
+                None => (
+                    json!({}),
+                    Value::Null,
+                    Some(
+                        "the continued search stopped before it counted Init's states as TLC does",
+                    ),
+                ),
+            }
+        }
         _ => (
             json!({}),
             Value::Null,
@@ -828,6 +971,30 @@ fn bfs_counts(s: &Stats) -> (Value, Value) {
     )
 }
 
+/// `TLCGet`'s counters and `TLCGet("stats")` where TLC's `-continue` stopped at `t`, after
+/// `initial` states Init generated and `seconds` of search
+fn stop_counts(t: &crate::outcome::BfsTotals, initial: u64, seconds: f64) -> (Value, Value) {
+    let duration = seconds as i64;
+    (
+        json!({
+            "distinct": t.distinct,
+            "generated": t.generated,
+            "diameter": t.depth,
+            "queue": t.queue,
+            "duration": duration,
+        }),
+        json!({
+            "distinct": t.distinct,
+            "generated": t.generated,
+            "diameter": t.depth,
+            "queue": t.queue,
+            "duration": duration,
+            "initial": initial,
+            "worker": 0,
+        }),
+    )
+}
+
 /// The counterexample the check printed as `{"states": [{var: TLA+ text}], "actions":
 /// [{"from", "to", "name"}]}`, or null for none. TLC builds the breadth-first search's from
 /// the trace as printed, through the ALIAS, and the simulator's from the states
@@ -873,7 +1040,19 @@ fn counter_example(draft: &Draft, verdict: &Verdict) -> Value {
             (name, Some(to)) => json!({ "from": last, "to": to, "name": name }),
         });
     }
-    json!({ "states": states, "actions": actions })
+    let mut ce = json!({ "states": states, "actions": actions });
+    // TLC's worker builds the counterexample after an error stopped the search (both without
+    // -continue and under -continue when Next raised before any successor then deadlocked),
+    // so marks it as not printed
+    let after_error = (draft.then_deadlocked && matches!(verdict, Verdict::Error(_)))
+        || matches!(
+            (&draft.stopped_bfs, verdict),
+            (Some(StopTotals::Interrupted(stop)), Verdict::Deadlock) if stop.raised.is_some()
+        );
+    if after_error {
+        ce["console"] = Value::Bool(false);
+    }
+    ce
 }
 
 /// The generator's verdict on each POSTCONDITION, and what became of each dump it reached,
@@ -1004,35 +1183,114 @@ mod tests {
         );
     }
 
+    /// Each verdict decides what follows the search, whatever totals the search left: only a
+    /// stop with no answer of TLC's skips it, a deadlock runs the finalizers TLC runs after
+    /// it, and an error or warpspec's own limit runs no finalizer
+    #[test]
+    fn the_verdict_alone_decides_what_follows_a_search() {
+        use crate::outcome::parse_runner;
+        let summary = |status: &str, violations: &str| {
+            format!(
+                r#"{{"init":1,"distinct":8,"generated_all":8,"depth":6,"seconds":0.01,"status":"{status}","violations":{violations}}}"#
+            )
+        };
+        let inv = r#"[{"kind":"invariant","name":"NotTwo","states":1,"depth":3,"trace":[{"state":1},{"state":2},{"state":3}],"text":null}]"#;
+        let violations = parse_runner(false, &summary("violations", inv), "").verdict;
+        assert!(
+            matches!(violations, Verdict::Violations { .. }),
+            "{violations:?}"
+        );
+        let passed = parse_runner(true, &summary("ok", "[]"), "").verdict;
+        assert!(matches!(passed, Verdict::Passed(_)), "{passed:?}");
+        let next_limit = Verdict::EncodingLimit(OverflowSite::Next {
+            action: Some("Next".into()),
+            site: Some(3),
+        });
+        let cases = [
+            (
+                Verdict::Deadlock,
+                AfterSearch::Format(Plan::WitnessAndFinalizers),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::Error(EvalError::InitView),
+                AfterSearch::Format(Plan::WitnessOnly(WitnessScope::InitialStates)),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::Error(EvalError::Assumption("A".into())),
+                AfterSearch::Format(Plan::None),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                next_limit,
+                AfterSearch::Format(Plan::WitnessOnly(WitnessScope::Search)),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::EncodingLimit(OverflowSite::Invariant("I".into())),
+                AfterSearch::Format(Plan::None),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::Stopped(Stop::new(StopKind::Runner, "stopped")),
+                AfterSearch::Nothing,
+                AfterSearch::Nothing,
+            ),
+            (
+                violations,
+                AfterSearch::Format(Plan::WitnessAndFinalizers),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                passed,
+                AfterSearch::Format(Plan::WitnessAndFinalizers),
+                AfterSearch::Format(Plan::None),
+            ),
+        ];
+        for (verdict, configured, bare) in cases {
+            assert_eq!(
+                AfterSearch::for_run(Mode::Exhaustive, &verdict, true, true, false, false),
+                configured,
+                "{verdict:?}"
+            );
+            assert_eq!(
+                AfterSearch::for_run(Mode::Exhaustive, &verdict, false, false, false, false),
+                bare,
+                "{verdict:?}"
+            );
+        }
+    }
+
     #[test]
     fn rebuild_error_skips_finalizers_but_keeps_search_witness_replay() {
         let violated = Verdict::Violated {
             property: "I".into(),
         };
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &violated, true, true, true),
+            Plan::for_run(Mode::Exhaustive, &violated, true, true, true, false),
             Plan::WitnessOnly(WitnessScope::Search)
         );
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &violated, false, true, true),
+            Plan::for_run(Mode::Exhaustive, &violated, false, true, true, false),
             Plan::None
         );
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &violated, true, true, false),
+            Plan::for_run(Mode::Exhaustive, &violated, true, true, false, false),
             Plan::WitnessAndFinalizers
         );
         let init_err = Verdict::Error(EvalError::InitView);
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &init_err, true, true, false),
+            Plan::for_run(Mode::Exhaustive, &init_err, true, true, false, false),
             Plan::WitnessOnly(WitnessScope::InitialStates)
         );
         let assume_err = Verdict::Error(EvalError::Assumption("A".into()));
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &assume_err, true, true, false),
+            Plan::for_run(Mode::Exhaustive, &assume_err, true, true, false, false),
             Plan::None
         );
         assert_eq!(
-            Plan::for_run(Mode::Dfid, &violated, false, false, false),
+            Plan::for_run(Mode::Dfid, &violated, false, false, false, false),
             Plan::None
         );
     }

@@ -11,7 +11,7 @@ use std::time::Instant;
 use serde_json::{Map, Value as Json, json};
 
 use crate::action::{Sink, Succ, enumerate_init, enumerate_named};
-use crate::check::{Limits, Stop, run_startup, show_state};
+use crate::check::{Limits, Prepared, StartupFail, Stop, check_assumptions, prepare, show_state};
 use crate::diag::next_action_names;
 use crate::early::Known;
 use crate::error::{Fault, R};
@@ -132,22 +132,18 @@ fn run_inner<'a>(
     start: Instant,
 ) -> Result<Json, ConformStop> {
     let gate = Some(&m.memory);
-    if let Some(fail) = run_startup(m, prog).map_err(ConformStop::Stop)? {
-        let msg = match fail {
-            crate::check::StartupFail::Assumption { message } => {
-                format!("assumption failed: {message}")
+    let Prepared {
+        init: init_expr,
+        props,
+    } = prepare(m).map_err(|e| {
+        ConformStop::Stop(match e {
+            StartupFail::Stop(s) => s,
+            StartupFail::SubscriptCycle => {
+                Stop::Unsupported(crate::TableauError::STACK_OVERFLOW.into())
             }
-            crate::check::StartupFail::SpecError { message } => message,
-        };
-        return Err(ConformStop::Stop(Stop::Unsupported(msg)));
-    }
-    let Some(init_expr) = &prog.init else {
-        return Err(ConformStop::Stop(Stop::Config(
-            "The configuration file did not specify the initial state predicate.".into(),
-        )));
-    };
-
-    let props = crate::live::resolve_props(m).map_err(ConformStop::Stop)?;
+            StartupFail::Temporal { error, .. } => Stop::Unsupported(error.to_string()),
+        })
+    })?;
     let temporal_plan = if opts.invariants && !props.temporal.is_empty() {
         crate::live::Plan::new(m, &props.temporal).map_err(|e| {
             ConformStop::Stop(match e {
@@ -165,6 +161,11 @@ fn run_inner<'a>(
         None
     };
 
+    if let Some(message) = check_assumptions(m).map_err(ConformStop::Stop)? {
+        return Err(ConformStop::Stop(Stop::Unsupported(format!(
+            "assumption failed: {message}"
+        ))));
+    }
     let known_actions = next_action_names(prog);
     let steps = parse_and_resolve(&opts.log_text, &prog.vars, &known_actions)?;
     let observations = steps.len() as u64;
@@ -214,7 +215,7 @@ fn run_inner<'a>(
     let mut init_count: u64 = 0;
     let mut limit_stop: Option<String> = None;
     let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
-    m.stage.set(Stage::Init);
+    m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
@@ -302,7 +303,7 @@ fn run_inner<'a>(
         let mut sink = Sink::new(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
-    m.stage.set(Stage::Search);
+    m.enter_stage(Stage::Search);
     if let Err(e) = init_res {
         return Err(ConformStop::Stop(match e.fault {
             Fault::Unsupported(w) => Stop::Unsupported(w),

@@ -725,6 +725,11 @@ impl EffectBuiltins {
         self.0.borrow().workers()
     }
 
+    /// The mode TLC uses to set up the checker or simulator
+    pub fn run_mode(&self) -> RunMode {
+        self.0.borrow().config.mode
+    }
+
     pub fn value_vec_bound(&self) -> u64 {
         self.0.borrow().value_vec_bound()
     }
@@ -1420,6 +1425,9 @@ impl Builtins {
             }
         }
         self.java_record(ce, &["action", "state"]);
+        // the search supersedes the numeric registers from replaying ASSUMEs
+        // only subsequent POSTCONDITION writes may shadow its final values
+        self.registers.retain(|k, _| !matches!(k, CV::Int(_)));
         self.finished = Some(run);
     }
 
@@ -1904,15 +1912,16 @@ impl Builtins {
         }
     }
 
-    /// Whether `op` (`Module!Op`, or `TLCSet("exit")`) writes a file or stops TLC and gives
-    /// TRUE, so a call the generator cannot perform can stop the run where it is reached
-    /// instead of refusing the model
+    /// Whether `op` writes a file or stops TLC and must stop the compiled search
+    /// without a verdict if reached at run time
     pub fn is_effect(op: &str) -> bool {
         matches!(
             op,
             "Json!JsonSerialize"
                 | "Json!ndJsonSerialize"
                 | "CSV!CSVWrite"
+                | "CSV!CSVWriteRecord"
+                | "CBOR!CBORSerialize"
                 | "IOUtils!IOSerialize"
                 | "IOUtils!Serialize"
                 | "TLCSet(\"exit\")"
@@ -1923,7 +1932,7 @@ impl Builtins {
     /// check there
     pub fn trap(&mut self, op: &str) {
         self.note(format!(
-            "{op} for a state stops the run with an evaluation error where it is reached: TLC performs it each time, which the generator does only in an ASSUME"
+            "If the search reaches {op} for a state, it stops without a verdict because it cannot reproduce that effect."
         ));
     }
 
@@ -2161,12 +2170,19 @@ impl Builtins {
     }
 
     /// `TLCGet(k)` in a POSTCONDITION, which reads the finished run's counters
-    fn post_get(&self, k: &CV) -> R<CV> {
+    fn post_get(&mut self, k: &CV) -> R<CV> {
+        let key = GetKey::of(k);
+        if matches!(key, GetKey::Register(_)) {
+            self.volatile();
+            if let Some(value) = self.register(k) {
+                return Ok(value);
+            }
+        }
         let run = self
             .finished
             .as_ref()
             .ok_or("TLCGet in a POSTCONDITION evaluated with no finished run")?;
-        let s = match GetKey::of(k) {
+        let s = match key {
             GetKey::Name(s) => s,
             GetKey::Register(i) => match &run.regs {
                 Some(regs) => match regs.get(&i) {
@@ -2345,12 +2361,22 @@ impl Builtins {
                 "a register TLC writes for each worker as it explores",
             ));
         }
+        // TLCGetSet compares with BoolValue.ValTrue by identity. A definition
+        // can have returned TRUE before checker creation or been left for
+        // evaluation at use. Neither a stop nor a no-op is safe to assume
+        let in_def = self.frames.iter().any(|f| f.kind == FrameKind::Def);
+        if self.in_assume() && matches!(k, CV::Str(s) if s == "exit") && matches!(v, CV::Bool(true))
+        {
+            if in_def {
+                return Err("cannot determine whether TLC evaluated TLCSet(\"exit\", TRUE) before the checker started or during the assumption".into());
+            }
+            return Err("TLCSet(\"exit\", TRUE) requires stopping the active checker".into());
+        }
         // TLC computes each definition without parameters at startup, before a checker exists
         // to hold a named register, so the write goes nowhere and each use reads the TRUE it
         // computed then, unless that computation fails (see `leave`); an integer register's
         // write fails there, which TLC swallows, computing the definition at each use instead
         let named = matches!(k, CV::Str(s) if s.starts_with("s:"));
-        let in_def = self.frames.iter().any(|f| f.kind == FrameKind::Def);
         if matches!(k, CV::Int(_)) {
             self.fails_at_startup();
         }
@@ -2361,7 +2387,6 @@ impl Builtins {
         } else {
             self.uncached += 1;
         }
-        // TLCSet("exit", TRUE) stops a search, and there is none yet
         if matches!(k, CV::Int(_)) || named {
             self.frames
                 .last_mut()
@@ -3960,7 +3985,10 @@ impl Builtins {
     fn tlc_get_or_default(&mut self, k: &CV, d: &CV) -> R<CV> {
         let register =
             matches!(k, CV::Int(i) if *i >= 0) || matches!(k, CV::Str(s) if s.starts_with("s:"));
-        if !register {
+        // SpecProcessor computes constant definitions before a checker or
+        // simulator holds registers. Keep that default even after an ASSUME
+        // writes the register. A direct read in an ASSUME remains volatile
+        if !register || self.startup {
             return Ok(d.clone());
         }
         if !self.in_assume() {

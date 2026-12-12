@@ -7,8 +7,9 @@ use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use regex::Regex;
+use tempfile::TempDir;
 
 use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, say, strip_ansi};
 
@@ -26,6 +27,26 @@ pub struct GenModel {
     /// Extra generator flags; `--int-bits` widens a leaf whose range has an unbounded side
     /// after a run reported encoding overflow
     pub extra: &'static [&'static str],
+    /// When present, stage only the spec, cfg and these imported modules
+    isolated_imports: Option<&'static [&'static str]>,
+}
+
+impl GenModel {
+    fn stage_sources(&self, source: &Path) -> Result<Option<TempDir>> {
+        let Some(imports) = self.isolated_imports else {
+            return Ok(None);
+        };
+        let dir = tempfile::tempdir()?;
+        for file in [self.spec, self.cfg]
+            .into_iter()
+            .chain(imports.iter().copied())
+        {
+            let path = source.join(file);
+            fs::copy(&path, dir.path().join(file))
+                .wrap_err_with(|| format!("{}: copying {}", self.name, path.display()))?;
+        }
+        Ok(Some(dir))
+    }
 }
 
 const fn m(
@@ -41,6 +62,7 @@ const fn m(
         spec,
         cfg,
         extra,
+        isolated_imports: None,
     }
 }
 
@@ -227,13 +249,15 @@ pub const GEN_MODELS: &[GenModel] = &[
         "MissionariesAndCannibals.cfg",
         &[],
     ),
-    m(
-        "trace_hanoi",
-        "../corpus/examples/specifications/tower_of_hanoi/Hanoi.toolbox/Model_1",
-        "MC.tla",
-        "MC.cfg",
-        &[],
-    ),
+    // the pinned Toolbox directory also contains a Java override for Bits
+    GenModel {
+        name: "trace_hanoi",
+        dir: "../corpus/examples/specifications/tower_of_hanoi/Hanoi.toolbox/Model_1",
+        spec: "MC.tla",
+        cfg: "MC.cfg",
+        extra: &[],
+        isolated_imports: Some(&["Hanoi.tla", "Bits.tla"]),
+    },
     m(
         "trace_deadlock",
         "regress",
@@ -685,6 +709,8 @@ pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
     fs::create_dir_all(&out)?;
     let mut failed = false;
     for g in GEN_MODELS {
+        let source = root.join("specs").join(g.dir);
+        let staged = g.stage_sources(&source)?;
         let mut cmd = Command::new(&bin);
         // the committed models keep the `--inline` ablation, which the kernels' expand_inline
         // and the hand-versus-generated benchmarks run
@@ -692,7 +718,7 @@ pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
             .arg(out.join(format!("{}.rs", g.name)))
             .arg("--inline")
             .args(g.extra)
-            .current_dir(root.join("specs").join(g.dir));
+            .current_dir(staged.as_ref().map_or(source.as_path(), TempDir::path));
         let (status, log) = merged_now(&mut cmd)?;
         // as `log=$(...)` did: trailing newlines go, and an empty log is one empty line
         let log = log.trim_end_matches('\n');
@@ -862,4 +888,33 @@ pub fn sweep(root: &Path, gen_bin: &Path, out: &Path, limit: Duration) -> Result
         .count();
     say(&format!("{ok}/{} generated; {}", rows.len(), out.display()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::GEN_MODELS;
+
+    #[test]
+    fn hanoi_stages_only_its_four_sources_and_requires_each_one() {
+        let hanoi = GEN_MODELS.iter().find(|g| g.name == "trace_hanoi").unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let files = ["MC.tla", "MC.cfg", "Hanoi.tla", "Bits.tla"];
+        for file in files.into_iter().chain(["Bits.class", "Other.tla"]) {
+            fs::write(source.path().join(file), file).unwrap();
+        }
+
+        let staged = hanoi.stage_sources(source.path()).unwrap().unwrap();
+        assert_eq!(fs::read_dir(staged.path()).unwrap().count(), files.len());
+        for file in files {
+            assert_eq!(fs::read_to_string(staged.path().join(file)).unwrap(), file);
+            let path = source.path().join(file);
+            fs::remove_file(&path).unwrap();
+            let error = hanoi.stage_sources(source.path()).unwrap_err();
+            assert!(error.to_string().contains(file), "{error}");
+            fs::write(path, file).unwrap();
+        }
+        assert!(source.path().join("Bits.class").is_file());
+    }
 }

@@ -249,7 +249,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         .cache
         .build_lock(|| {
             if plan.progress {
-                eprintln!("warpspec: waiting for another warpspec build to finish");
+                crate::progress::diagnostic("waiting for another warpspec build to finish");
             }
         })
         .map_err(|e| io("build lock", e))?;
@@ -305,10 +305,10 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         .map_err(|e| io("write models.rs", e.into()))?;
 
     if plan.progress {
-        eprintln!(
-            "warpspec: compiling the model runner ({} build)",
+        crate::progress::diagnostic(format!(
+            "compiling the model runner ({} build)",
             if plan.gpu.is_some() { "GPU" } else { "CPU" }
-        );
+        ));
     }
     let target = plan
         .cache
@@ -746,8 +746,11 @@ pub struct RunOutput {
 impl RunOutput {
     /// Parses this runner's structured JSON output into a typed [`crate::outcome::RunnerOutcome`]
     /// without scanning stderr for verdicts
-    pub fn parse_outcome(&self) -> crate::outcome::RunnerOutcome {
-        crate::outcome::parse_typed_runner(self.success, &self.stdout, &self.stderr)
+    pub fn parse_outcome(
+        &self,
+        sites: &[warpspec_trace::gen_meta::Site],
+    ) -> crate::outcome::RunnerOutcome {
+        crate::outcome::parse_for_model(self.success, &self.stdout, &self.stderr, sites)
     }
 }
 

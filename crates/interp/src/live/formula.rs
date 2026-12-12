@@ -734,13 +734,12 @@ fn split_prop<'p>(
 }
 
 impl<'p> Plan<'p> {
-    /// The checks of `temporal` (already resolved by [`resolve_props`]), or None when there
-    /// are no temporal PROPERTY conjuncts
-    pub fn new(
+    /// Builds TLC's solutions before assumptions. Simulation accepts an empty set of
+    /// solutions when the whole negated property simplifies to FALSE
+    pub(crate) fn build(
         m: &Machine<'p>,
         temporal: &[ScopedTemporal<'p>],
     ) -> Result<Option<Self>, PlanError> {
-        let prog = m.prog;
         if temporal.is_empty() {
             return Ok(None);
         }
@@ -748,7 +747,24 @@ impl<'p> Plan<'p> {
         let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
         let r = Build::new(m).plan(temporal);
         m.effects.set(was);
-        let plan = r?;
+        r
+    }
+
+    /// The checks of `temporal` (already resolved by [`resolve_props`]), or None when there
+    /// are no temporal PROPERTY conjuncts
+    pub fn new(
+        m: &Machine<'p>,
+        temporal: &[ScopedTemporal<'p>],
+    ) -> Result<Option<Self>, PlanError> {
+        let prog = m.prog;
+        let Some(plan) = Self::build(m, temporal)? else {
+            // ModelChecker alone rejects zero solutions when liveness was enabled
+            return if temporal.is_empty() {
+                Ok(None)
+            } else {
+                Err(PlanError::Fault(tautology()))
+            };
+        };
         // over every state the checks are the spec's without SYMMETRY, which the search makes
         // once a search by orbits has given the counts and the safety verdicts; over the
         // orbits without a VIEW, only a check needing no tableau is, and only the compiled
@@ -1229,7 +1245,7 @@ impl<'m, 'p> Build<'m, 'p> {
         }
     }
 
-    fn plan(mut self, temporal: &[ScopedTemporal<'p>]) -> Result<Plan<'p>, PlanError> {
+    fn plan(mut self, temporal: &[ScopedTemporal<'p>]) -> Result<Option<Plan<'p>>, PlanError> {
         let m = self.host.m;
         let prog = m.prog;
         for part in temporal {
@@ -1276,10 +1292,10 @@ impl<'m, 'p> Build<'m, 'p> {
             &mut tick,
         )
         .map_err(|e| PlanError::Fault(refuse(e)))?;
-        // every temporal conjunct's negation is FALSE, which TLC refuses (exit 77); a negation
-        // whose tableau has no node, such as <>TRUE's, leaves no check, and TLC passes it
+        // only a proven FALSE negation gives zero solutions here. A tableau with
+        // no nodes, such as <>TRUE's, is still a different case
         if plan.tautology {
-            return Err(PlanError::Fault(tautology()));
+            return Ok(None);
         }
         // TLC expands each SF into a 2-way disjunction in DNF using 32-bit int counts, so 31
         // or more SF conjuncts overflow 2^31 > i32::MAX and TLC exits 255
@@ -1332,7 +1348,7 @@ impl<'m, 'p> Build<'m, 'p> {
             && prog.view.is_none()
             && !prog.uses_trace
             && plan.schedule.solutions.iter().all(|s| s.tableau_size <= 1);
-        Ok(Plan {
+        Ok(Some(Plan {
             state,
             used_step: (0..step.len()).collect(),
             step,
@@ -1343,6 +1359,6 @@ impl<'m, 'p> Build<'m, 'p> {
             source_atoms,
             schedule: plan.schedule,
             live_effects,
-        })
+        }))
     }
 }

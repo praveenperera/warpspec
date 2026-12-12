@@ -245,7 +245,7 @@ Late == x # 2
     let (spec, conf) = write_spec(dir.path(), "MixedInit", tla, cfg);
     for b in BACKENDS {
         let (code, v) = check(dir.path(), "MixedInit", tla, cfg, b, &["--continue"]);
-        assert_eq!(code, Some(12), "{b} --continue: {v}");
+        assert_eq!(code, Some(75), "{b} --continue: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{b} --continue: {v}");
         let found: Vec<(&str, u64, Vec<i64>)> = v["violations"]
             .as_array()

@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use crate::harness::{AUTO_COLD, cache_dir, counts, json, run};
+use crate::harness::{cache_dir, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// The second instance of the `\A` comes once x' is assigned, and its first disjunct holds
@@ -105,9 +105,8 @@ fn nowarning_walks_assigned_conjuncts_as_actions() {
 }
 
 /// TLC passes (3 states generated, 2 distinct), and under -nowarning reaches `1 \div 0` on
-/// the first state and stops (exit 255, 2 generated, 2 distinct). Tier 0 stops there as TLC
-/// does; the compiled tiers stop at generation, as they do for an error an action raises on
-/// every state with no guard before it (exit 1)
+/// the first state and stops (exit 255, 2 generated, 2 distinct). Every backend matches TLC's
+/// exit and counts under -nowarning
 #[test]
 fn nowarning_reaches_an_error_the_shortcut_skips() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -127,17 +126,12 @@ fn nowarning_reaches_an_error_the_shortcut_skips() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        if b == AUTO_COLD {
-            assert_eq!(out.status.code(), Some(255), "{b}: {err}");
-            assert_eq!(totals(&out), Some((2, 2)), "{b}: {err}");
-            assert!(
-                err.contains(r"The second argument of \div is 0"),
-                "{b}: {err}"
-            );
-        } else {
-            assert_eq!(out.status.code(), Some(1), "{b}: {err}");
-            assert!(err.contains(r"1 \div 0"), "{b}: {err}");
-        }
+        assert_eq!(out.status.code(), Some(255), "{b}: {err}");
+        assert_eq!(totals(&out), Some((2, 2)), "{b}: {err}");
+        assert!(
+            err.contains(r"The second argument of \div is 0") || err.contains(r"1 \div 0"),
+            "{b}: {err}"
+        );
     }
 }
 

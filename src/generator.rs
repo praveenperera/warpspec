@@ -15,7 +15,7 @@ use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
 use crate::outcome::{EvalError, IntError, OverflowAt, Stop, StopKind, Verdict, generator_failure};
-use warpspec_trace::gen_meta::{GenMeta, InitCut, StoredSets};
+use warpspec_trace::gen_meta::{GenFailure, GenMeta, InitCut, StoredSets};
 
 /// How the generator encodes an integer whose type and constraints leave a side open
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -834,6 +834,7 @@ pub fn generate(
     )
     .map_err(|verdict| Failed {
         verdict,
+        refusal: said.refusal,
         prints: said.prints,
         effects: said.effects,
         withheld: said.withheld,
@@ -845,6 +846,8 @@ pub fn generate(
 /// before the one that failed, as TLC prints and does it before stopping
 #[derive(Debug)]
 pub struct Failed {
+    /// A completed generator's refusal, safe to report while racing the interpreter
+    pub refusal: Option<String>,
     // boxed, as a verdict is large and the failure is the rare path
     pub verdict: Box<Verdict>,
     pub prints: Vec<String>,
@@ -861,6 +864,7 @@ impl From<Verdict> for Failed {
     fn from(verdict: Verdict) -> Self {
         Failed {
             verdict: Box::new(verdict),
+            refusal: None,
             prints: Vec::new(),
             effects: Effects::default(),
             withheld: false,
@@ -872,10 +876,30 @@ impl From<Verdict> for Failed {
 /// What a generator run said of the constants on stderr, whether it fails or not
 #[derive(Default)]
 struct Said {
+    refusal: Option<String>,
     prints: Vec<String>,
     effects: Effects,
     withheld: bool,
     init_cut: InitCut,
+}
+
+/// An interrupted child or a withheld effect cannot establish that a model was refused
+fn confirmed_refusal(
+    verdict: &Verdict,
+    meta: &GenMeta,
+    exit: Option<i32>,
+    cancel: Option<&crate::proc::Cancel>,
+) -> Option<String> {
+    let GenFailure::Other(message) = meta.failure.as_ref()? else {
+        return None;
+    };
+    (matches!(verdict, Verdict::Stopped(stop) if stop.kind == StopKind::Generation)
+        && meta.finished
+        && exit? != 0
+        && !meta.withheld
+        && !meta.effects.as_ref()?.iter().any(Effect::skipped)
+        && !cancel.is_some_and(crate::proc::Cancel::cancelled))
+    .then(|| message.clone())
 }
 
 /// [`generate`], with what the run said of the constants collected into `said`
@@ -1046,6 +1070,7 @@ fn run(
 
     // a failed run names what it printed and did before it stopped, as a finished one does
     *said = Said {
+        refusal: None,
         prints: meta.prints.clone(),
         effects: Effects::of(meta.effects.clone()),
         withheld: meta.withheld,
@@ -1053,10 +1078,12 @@ fn run(
     };
     if !ok {
         let v = generator_failure(&meta, &stderr, exit_code);
-        return Err(Box::new(match flags.ints {
+        let verdict = match flags.ints {
             Ints::Tlc => init_overflow(v),
             Ints::Default | Ints::Bits(_) => v,
-        }));
+        };
+        said.refusal = confirmed_refusal(&verdict, &meta, exit_code, cancel);
+        return Err(Box::new(verdict));
     }
 
     // a generator that wrote its model names how the model reads the variables' sets
@@ -1584,7 +1611,54 @@ fn hash_sized(h: &mut Sha256, file: std::fs::File) -> std::io::Result<()> {
 mod tests {
     use sha2::{Digest, Sha256};
 
-    use super::{hex, lowering_hash, matches_running_exe};
+    use super::{
+        Effect, EvalError, GenFailure, GenMeta, OverflowAt, Verdict, confirmed_refusal,
+        generator_failure, hex, init_overflow, lowering_hash, matches_running_exe,
+    };
+
+    #[test]
+    fn a_refusal_requires_a_completed_uncancelled_run_without_skipped_effects() {
+        let mut meta = GenMeta {
+            finished: true,
+            failure: Some(GenFailure::Other("unbounded queue".into())),
+            effects: Some(Vec::new()),
+            ..GenMeta::started()
+        };
+        let cancel = crate::proc::Cancel::default();
+        let verdict = generator_failure(&meta, b"", Some(1));
+        let reason = |meta: &GenMeta| confirmed_refusal(&verdict, meta, Some(1), Some(&cancel));
+        assert_eq!(reason(&meta).as_deref(), Some("unbounded queue"));
+        assert_eq!(confirmed_refusal(&verdict, &meta, None, None), None);
+        meta.finished = false;
+        assert_eq!(reason(&meta), None);
+        meta.finished = true;
+        meta.effects = Some(vec![Effect::Prints]);
+        assert_eq!(reason(&meta), None);
+        meta.effects = Some(Vec::new());
+        cancel.cancel();
+        assert_eq!(reason(&meta), None);
+    }
+
+    #[test]
+    fn a_refusal_excludes_tlc_integer_errors_in_init() {
+        let meta = GenMeta {
+            finished: true,
+            failure: Some(GenFailure::Other(
+                "evaluation error: Overflow when computing 2147483647 + 1".into(),
+            )),
+            effects: Some(Vec::new()),
+            ..GenMeta::started()
+        };
+        let verdict = init_overflow(generator_failure(&meta, b"", Some(1)));
+        assert!(matches!(
+            verdict,
+            Verdict::Error(EvalError::Int {
+                at: OverflowAt::Init,
+                ..
+            })
+        ));
+        assert_eq!(confirmed_refusal(&verdict, &meta, Some(1), None), None);
+    }
 
     /// The digest of reading both files whole: each length, then its bytes, the IR's after a
     /// `lir` tag

@@ -203,20 +203,36 @@ fn a_lasso_is_aliased_as_tlc_aliases_it() {
     assert_eq!(cycle[2]["unaliased"]["vars"]["hidden"], 0);
 }
 
-/// `--continue` and `--simulate` print their traces through the ALIAS too
+/// `--continue` and `--simulate` print their traces through the ALIAS too. TLC's `-continue`
+/// prints the one trace to `x = 3` as `total` and `next`, without `secret`, and finds 4
+/// distinct states
 #[test]
 fn continued_and_simulated_traces_are_aliased() {
     let v = json(&check(&[
         "check",
-        SPEC,
-        &cfg("Derived"),
+        "tests/specs/AliasContinue.tla",
         "--cpu",
         "--continue",
         "--json",
     ]));
-    let first = &v["violations"][0]["trace"][0];
-    assert_eq!(first["vars"]["total"], 0, "{v}");
-    assert!(first["vars"].get("secret").is_none(), "{v}");
+    assert_eq!(v["stats"]["distinct"], 4, "{v}");
+    let trace = &v["violations"][0]["trace"];
+    let shown: Vec<&serde_json::Value> = trace
+        .as_array()
+        .expect("a trace")
+        .iter()
+        .map(|s| &s["vars"])
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            &serde_json::json!({"total": 0, "next": 1}),
+            &serde_json::json!({"total": 1, "next": 2}),
+            &serde_json::json!({"total": 2, "next": 3}),
+            &serde_json::json!({"total": 3, "next": 3}),
+        ],
+        "{v}"
+    );
 
     let v = json(&check(&[
         "check",

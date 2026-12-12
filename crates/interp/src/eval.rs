@@ -738,7 +738,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) startup_at: Cell<Option<u32>>,
     /// Whether TLC is still computing what it computes once at startup, where a file write
     /// or a process runs once, or searching, where it would run for each state
-    pub stage: Cell<Stage>,
+    pub(crate) stage: StageCell,
     /// The model values `TLCModelValue` made, which CBOR's decoder reads back
     pub made_models: RefCell<std::collections::HashSet<String>>,
     /// The model values `TLCModelValue` made, in creation order (for TLCFP / IOSerialize)
@@ -769,8 +769,8 @@ pub(crate) struct Machine<'p> {
     /// The state of the generator `RandomElement` / `Randomization` draws from, seeded from
     /// `-seed` when configured or at random otherwise
     rng: Cell<u64>,
-    /// Whether this check drew from an unseeded RNG or unspecified `-fp` polynomial
-    pub(crate) drew: Cell<bool>,
+    /// Choices a second evaluation may make differently
+    pub(crate) draws: Cell<Draws>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
@@ -782,10 +782,37 @@ pub(crate) struct Machine<'p> {
     pub(crate) lazy_filters: RefCell<BudgetedVec<LazyFilterEntry<'p>>>,
 }
 
+/// Choices that can make a second run differ from the first
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Draws {
+    /// No independent choices
+    #[default]
+    None,
+    /// An unspecified fingerprint polynomial or a draw during the search
+    Other,
+    /// At least one random value from startup, which a fresh evaluator cannot recover
+    Startup,
+}
+
+/// The [`Stage`] evaluation is in, and how many prints startup made once evaluation left it.
+/// Only [`Machine::enter_stage`] moves it, so wherever startup ends the boundary is kept
+#[derive(Debug, Default)]
+pub(crate) struct StageCell {
+    now: Cell<Stage>,
+    startup_prints: Cell<Option<usize>>,
+}
+
+impl StageCell {
+    pub(crate) fn get(&self) -> Stage {
+        self.now.get()
+    }
+}
+
 /// What TLC is computing
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stage {
     /// The constant definitions, constant checks and ASSUMEs, each evaluated once
+    #[default]
     Startup,
     /// Computing initial states from Init
     Init,
@@ -865,6 +892,31 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
 }
 
 impl<'p> Machine<'p> {
+    /// Moves evaluation to `stage`. The first move out of startup marks how many prints
+    /// startup made, which TLC prints whatever the check that follows gives
+    pub(crate) fn enter_stage(&self, stage: Stage) {
+        let cell = &self.stage;
+        if cell.now.get() == Stage::Startup
+            && stage != Stage::Startup
+            && cell.startup_prints.get().is_none()
+        {
+            cell.startup_prints.set(Some(self.prints.borrow().len()));
+        }
+        cell.now.set(stage);
+    }
+
+    /// How many of the prints made so far startup made: all of them while evaluation has
+    /// not left it
+    pub(crate) fn startup_prints(&self) -> usize {
+        let made = self.prints.borrow().len();
+        self.stage
+            .startup_prints
+            .get()
+            .map_or(made, |n| n.min(made))
+    }
+}
+
+impl<'p> Machine<'p> {
     /// The machine on a thread whose stack is `stack` bytes deep, giving up once `cutoff`
     /// passes and short of the memory `memory` lets the check hold
     pub(crate) fn with_limits(
@@ -899,7 +951,7 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
-            stage: Cell::new(Stage::Startup),
+            stage: StageCell::default(),
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
@@ -910,7 +962,7 @@ impl<'p> Machine<'p> {
             changed_world: Cell::new(false),
             run_seed,
             rng: Cell::new(run_seed),
-            drew: Cell::new(false),
+            draws: Cell::new(Draws::None),
             lazy_depth: Cell::new(0),
             cyclic_frames: RefCell::new(Vec::new()),
             lazy_funs: RefCell::new(BudgetedVec::new()),
@@ -954,10 +1006,18 @@ impl<'p> Machine<'p> {
         self.rng.set(state);
     }
 
-    /// Next raw 64-bit pseudo-random word from `rng`, recording `drew` when unseeded
+    /// A later search choice must not hide an earlier startup draw
+    pub(crate) fn record_choice(&self, choice: Draws) {
+        self.draws.set(self.draws.get().max(choice));
+    }
+
+    /// Next raw 64-bit pseudo-random word from `rng`, recording unseeded draws
     pub(crate) fn draw_u64(&self) -> u64 {
         if self.prog.seed.is_none() {
-            self.drew.set(true);
+            self.record_choice(match self.stage.get() {
+                Stage::Startup => Draws::Startup,
+                Stage::Init | Stage::Search => Draws::Other,
+            });
         }
         // SplitMix64, as simulation draws
         let s = self.rng.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1592,7 +1652,7 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::BigUnion, _) => true,
             Expr::Call(id, args) if args.is_empty() => {
                 let op = &self.prog.ops[*id as usize];
-                !op.kept && matches!(op.body, Expr::Builtin(Bi::BigUnion, _))
+                !self.kept(*id) && matches!(op.body, Expr::Builtin(Bi::BigUnion, _))
             }
             _ => false,
         };
@@ -1810,7 +1870,8 @@ impl<'p> Machine<'p> {
                 let op = &self.prog.ops[*id as usize];
                 match &op.body {
                     Expr::SetFilter(b, body)
-                        if op.params.is_empty() && (!op.kept || op.memo.borrow().is_none()) =>
+                        if op.params.is_empty()
+                            && (!self.kept(*id) || op.memo.borrow().is_none()) =>
                     {
                         Some(((b, body), None))
                     }
@@ -2008,7 +2069,7 @@ impl<'p> Machine<'p> {
                 if !op.params.is_empty() {
                     return None;
                 }
-                if !op.kept {
+                if !self.kept(*id) {
                     return Some(Written::Members(xs, None, *cx, None));
                 }
                 if let Some(v) = &*op.memo.borrow() {
@@ -2393,17 +2454,37 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Whether the definition can supply a single value. After startup an eager
+    /// definition with no value failed to fold and TLC evaluates its body at every use
+    pub(crate) fn kept(&self, id: OpId) -> bool {
+        let op = &self.prog.ops[id as usize];
+        op.kept && (!self.past_fold(id) || op.memo.borrow().is_some())
+    }
+
+    fn past_fold(&self, id: OpId) -> bool {
+        self.startup_at.get().is_none() && self.prog.startup.eager[id as usize]
+    }
+
+    /// The value available when TLC reads the cfg, before register writes can take effect
+    pub(crate) fn constant_value(&self, id: OpId) -> R<Option<Value>> {
+        self.kept(id)
+            .then(|| self.call_global(id, &[], &None, &Ctx::CONSTANT))
+            .transpose()
+    }
+
     /// Returns `op`'s cached domain sets if already stored, otherwise evaluates `binds` (under
     /// `Ctx::CONSTANT` when `op.kept_rec_dom` is true) and caches them without holding a
     /// `RefCell` borrow across `bind_sets` or `store_rec_dom`
-    fn get_or_eval_rec_dom(&self, op: &'p OpDef, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
+    fn get_or_eval_rec_dom(&self, id: OpId, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
+        let op = &self.prog.ops[id as usize];
         let cached = op.rec_dom.borrow().clone();
         if let Some(sets) = cached {
             return Ok(sets);
         }
-        let dom_cx = if op.kept_rec_dom { &Ctx::CONSTANT } else { cx };
+        let keep = op.kept_rec_dom && !self.past_fold(id);
+        let dom_cx = if keep { &Ctx::CONSTANT } else { cx };
         let sets = self.bind_sets(binds, &None, dom_cx)?;
-        if op.kept_rec_dom {
+        if keep {
             self.store_rec_dom(op, sets.clone())?;
         }
         Ok(sets)
@@ -2441,13 +2522,13 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
-            if op.kept {
+            if self.kept(id) {
                 return self.call_global(id, args, env, cx).map(Callable::Val);
             }
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
             {
-                let sets = self.get_or_eval_rec_dom(op, binds, cx)?;
+                let sets = self.get_or_eval_rec_dom(id, binds, cx)?;
                 return Ok(Callable::Lambda {
                     binds,
                     sets,
@@ -2483,7 +2564,7 @@ impl<'p> Machine<'p> {
         if let Some(owner_id) = op.rec_dom_owner {
             let owner = &self.prog.ops[owner_id as usize];
             if owner.kept_rec_dom {
-                return self.eval_rec_fn_app(op, owner, args, env, cx, Some(mode));
+                return self.eval_rec_fn_app(op, owner_id, args, env, cx, Some(mode));
             }
         }
         if args.len() != op.params.len() {
@@ -2700,7 +2781,7 @@ impl<'p> Machine<'p> {
     ) -> R<Value> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
-            if op.kept {
+            if self.kept(id) {
                 if let Some(v) = &*op.memo.borrow() {
                     return Ok(v.clone());
                 }
@@ -2735,7 +2816,7 @@ impl<'p> Machine<'p> {
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
             {
-                let sets = self.get_or_eval_rec_dom(op, binds, cx)?;
+                let sets = self.get_or_eval_rec_dom(id, binds, cx)?;
                 return self.build_func_cons(binds, &sets, body, &None, cx);
             }
             if let Some(memo) = &op.subst {
@@ -2759,7 +2840,7 @@ impl<'p> Machine<'p> {
         if let Some(owner_id) = op.rec_dom_owner {
             let owner = &self.prog.ops[owner_id as usize];
             if owner.kept_rec_dom {
-                return match self.eval_rec_fn_app(op, owner, args, env, cx, None)? {
+                return match self.eval_rec_fn_app(op, owner_id, args, env, cx, None)? {
                     Callable::Val(v) => Ok(v),
                     Callable::Lambda { .. } => unreachable!("non-lazy rec_fn_app returns Val"),
                 };
@@ -2791,12 +2872,13 @@ impl<'p> Machine<'p> {
     fn eval_rec_fn_app(
         &self,
         op: &'p OpDef,
-        owner: &'p OpDef,
+        owner_id: OpId,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
         lazy: Option<LazyMode>,
     ) -> R<Callable<'p>> {
+        let owner = &self.prog.ops[owner_id as usize];
         let (Expr::Case(arms, None), Expr::FuncCons(binds, _)) = (&op.body, &owner.body) else {
             return Err(Fault::unsupported(format!(
                 "unexpected recursive function body for {}",
@@ -2811,7 +2893,7 @@ impl<'p> Machine<'p> {
             )));
         }
         let arg = self.eval(&args[0], env, cx)?;
-        let sets = self.get_or_eval_rec_dom(owner, binds, &Ctx::CONSTANT)?;
+        let sets = self.get_or_eval_rec_dom(owner_id, binds, cx)?;
         let budget = self.budget();
         let in_dom = if sets.len() == 1 {
             value::member(&arg, &sets[0], budget)?

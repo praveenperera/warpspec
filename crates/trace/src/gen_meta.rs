@@ -175,6 +175,10 @@ pub enum SiteKind {
     SetCap,
     /// A value no wider layout holds, such as one outside a finite universe
     Value,
+    /// The successor check stopped at an unsupported effect
+    RuntimeEffect,
+    /// An overflow of the check keyed by `at` reached an effect in the invariant named by `detail`
+    InvariantEffect,
     /// A sequence past the widest one the generator packs, whatever the flags
     Limit,
     /// A sequence cut short in a successor the CONSTRAINT prunes, at the capacity the

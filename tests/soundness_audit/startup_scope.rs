@@ -7,8 +7,11 @@
 //! `RandomElement` of a constant definition once there. Every verdict, count and print here
 //! was confirmed with TLC 2026.11.28
 
-use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, write_spec};
+use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::support::{
+    BACKENDS, Run, Verdict, arg, assert_verdict, assert_verdict_past, check_every_run, tlc,
+    write_spec,
+};
 
 const INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
@@ -123,12 +126,309 @@ fn a_temporal_definition_is_not_computed_at_startup() {
     );
 }
 
+fn register_spec(body: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{body}\n====\n"
+    )
+}
+
+fn register_case(backend: &str, body: &str, cfg: &str, exit: i32) -> serde_json::Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "M", &register_spec(body), cfg);
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(exit), "{backend}: {body}: {v}");
+    v
+}
+
+/// TLC keeps TRUE for a named write before a checker exists. The register stays unset
+/// even when the key comes through a parameter
+#[test]
+fn a_folded_named_write_has_no_checker() {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for def in [
+            r#"Dropped == TLCSet("s:d", 3)"#,
+            "Set(k) == TLCSet(k, 3)\nDropped == Set(\"s:d\")",
+        ] {
+            let body = format!("{def}\nASSUME Dropped /\\ TLCGet(\"s:d\") = 3");
+            let v = register_case(backend, &body, NO_INV_CFG, 10);
+            assert_eq!(v["error"]["kind"], "assumption", "{v}");
+            let message = v["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with("Error: ASSUME at ") && message.contains("s:d"),
+                "{v}"
+            );
+            assert!(!message.contains('\u{1f}'), "{v}");
+            assert!(message.ends_with('.') && !message.ends_with(".."), "{v}");
+            assert!(v["trace"].is_null(), "{v}");
+            let dir = tempfile::tempdir().unwrap();
+            write_spec(dir.path(), "M", &register_spec(&body), NO_INV_CFG);
+            let (exit, text) = tlc(dir.path(), backend, &["-tool", "M"]);
+            assert_eq!(exit, Some(10), "{text}");
+            assert!(text.contains("@!@!@STARTMSG 2105:"), "{text}");
+            let detail = message.strip_prefix("Error: ").unwrap();
+            assert!(text.lines().any(|line| line == detail), "{text}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", &register_spec("ASSUME FALSE"), NO_INV_CFG);
+        let (exit, text) = tlc(dir.path(), backend, &["-tool", "M"]);
+        assert_eq!(exit, Some(10), "{text}");
+        assert!(text.contains("@!@!@STARTMSG 2104:"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Assumption ") && line.ends_with(" is false.")),
+            "{text}"
+        );
+
+        let inv = r#"Dropped == TLCSet("s:d", 3)
+Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
+        if matches!(backend, AUTO_COLD | "interp") {
+            let v = register_case(backend, inv, INV_CFG, 0);
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{v}");
+        } else {
+            let v = register_case(backend, inv, INV_CFG, 1);
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+        }
+    }
+}
+
+/// An inline write runs after the checker starts. A numeric write fails to fold, so
+/// TLC retries its whole definition at each use, including preceding named writes
+#[test]
+fn a_register_write_at_use_reaches_the_checker() {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for body in [
+            r#"ASSUME TLCSet("s:d", 3) /\ TLCGet("s:d") = 3"#,
+            r#"Write == TLCSet(1, 3)
+ASSUME Write /\ TLCGet(1) = 3 /\ TLCSet(1, 8) /\ Write /\ TLCGet(1) = 3"#,
+            r#"Write == TLCSet("s:d", 3) /\ TLCSet(1, 5)
+ASSUME Write /\ TLCGet("s:d") = 3"#,
+        ] {
+            let v = register_case(backend, body, NO_INV_CFG, 0);
+            assert_eq!(counts(&v), (1, 2, 1), "{v}");
+        }
+        let body = r"Write == TLCSet(1, 3)
+Inv == Write
+ASSUME TLCGetOrDefault(1, 0) = 0";
+        let v = register_case(backend, body, INV_CFG, 0);
+        assert_eq!(counts(&v), (1, 2, 1), "{v}");
+
+        let body = r"Write == TLCSet(1, 3)
+Inv == Write /\ FALSE";
+        let v = register_case(backend, body, INV_CFG, 12);
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+    }
+}
+
+/// A failed definition remains a disjunction in Init. Both branches produce x = 0
+/// and each sets the register. A named write folded to TRUE leaves one branch and no value
+#[test]
+fn only_a_folded_write_merges_initial_branches() {
+    for (key, generated, prints) in [
+        ("1", 3, serde_json::json!(["3", "4"])),
+        (r#""s:d""#, 2, serde_json::json!(["0"])),
+    ] {
+        let body = format!(
+            r"Write == TLCSet({key}, 3) \/ TLCSet({key}, 4)
+Start == Write /\ x = 0 /\ PrintT(TLCGetOrDefault({key}, 0))"
+        );
+        let cfg = "INIT Start\nNEXT Next\n";
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            if matches!(backend, AUTO_COLD | "interp") {
+                let v = register_case(backend, &body, cfg, 0);
+                assert_eq!(counts(&v), (1, generated, 1), "{v}");
+                assert_eq!(v["prints"], prints, "{v}");
+            } else {
+                let v = register_case(backend, &body, cfg, 1);
+                assert_eq!(v["error"]["kind"], "generation", "{v}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+            }
+        }
+    }
+}
+
+/// The interpreter can discharge a constant SPECIFICATION conjunct only when it has
+/// its startup value. A failed numeric write cannot be retried while reading the cfg
+#[test]
+fn a_specification_requires_a_folded_conjunct() {
+    for (key, refused) in [("1", true), (r#""s:d""#, false)] {
+        let body = format!(
+            r"Write == TLCSet({key}, 3)
+Spec == Write /\ Init /\ [][Next]_x"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let unsupported = match backend {
+                "interp" => refused,
+                AUTO_COLD => false,
+                _ => !refused,
+            };
+            let v = register_case(
+                backend,
+                &body,
+                "SPECIFICATION Spec\n",
+                i32::from(unsupported),
+            );
+            if unsupported {
+                assert_eq!(v["error"]["kind"], "generation", "{v}");
+                if backend == "interp" {
+                    assert!(
+                        v["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("conjunct Write"),
+                        "{v}"
+                    );
+                }
+            } else {
+                assert_eq!(counts(&v), (1, 2, 1), "{v}");
+            }
+        }
+    }
+}
+
 /// TLC draws the constant `C` once at startup and the search reads that draw, so whichever
 /// it is, `Inv` holds (exit 0, 2 distinct, 3 generated)
 #[test]
 fn a_startup_draw_is_kept_for_the_search() {
     let tla = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nC == RandomElement({1, 2})\nInit == x = C\nNext == x' = IF x = C THEN C + 2 ELSE C\nInv == x \\in {C, C + 2}\n====\n";
     assert_verdict("startup_draw", tla, INV_CFG, &[], Verdict::Ok(2, 3));
+}
+
+/// TLC keeps Pick through the search and the postcondition, so the equality always
+/// holds and its negation always fails, independently of the value drawn
+#[test]
+fn a_postcondition_cannot_redraw_a_startup_value() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (pick, op, exit) in [
+        ("RandomElement(1..1000)", "=", 0),
+        ("RandomElement(1..1000)", "#", 10),
+        ("7", "=", 0),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Pick == {pick}
+ASSUME PrintT(Pick)
+Init == x = 0
+Next == x < Pick /\ x' = x + 1
+Post == PrintT(<<TLCGet("distinct"), Pick>>) /\ TLCGet("distinct") {op} Pick + 1
+===="#
+        );
+        let cfg = format!("{NO_INV_CFG}POSTCONDITION Post\n");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--int-bits",
+                "12",
+                "--json",
+            ]);
+            let v = json(&out);
+            let prints = v["prints"].as_array().expect("startup prints");
+            assert_eq!(prints.len(), 1, "{backend}: {v}");
+            let n = prints[0].as_str().unwrap().parse::<u64>().unwrap();
+            assert!((1..=1000).contains(&n), "{backend}: {v}");
+            if pick == "7" {
+                assert_eq!(n, 7, "{backend}: {v}");
+            } else if backend == "interp" {
+                assert_eq!(out.status.code(), Some(1), "{v}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("random startup values"),
+                    "{v}"
+                );
+                assert!(v["postcondition"].is_null(), "{v}");
+                continue;
+            } else if backend == AUTO_COLD {
+                assert_ne!(v["cpu_backend"], "interp", "{v}");
+            }
+            assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
+            assert_eq!(counts(&v), (n + 1, n + 1, n + 1), "{backend}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                serde_json::json!([format!("<<{}, {n}>>", n + 1)]),
+                "{backend}: {v}"
+            );
+            if exit == 10 {
+                assert_eq!(v["violation"]["kind"], "postcondition", "{backend}: {v}");
+            }
+        }
+    }
+}
+
+/// An ALIAS needs the startup values only when there is a trace to render
+#[test]
+fn a_trace_cannot_redraw_a_startup_value() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Pick == RandomElement(1..1000)
+Init == x = Pick
+Next == UNCHANGED x
+Inv == x # Pick
+Show == [same |-> x = Pick]
+===="#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = format!("{INV_CFG}ALIAS Show\n");
+    let (spec, conf) = write_spec(dir.path(), "M", tla, &cfg);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let args = [
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--int-bits",
+            "12",
+            "--json",
+        ];
+        let out = run(&args);
+        let v = json(&out);
+        if backend == "interp" {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("random startup values"),
+                "{v}"
+            );
+            let hidden = run(&[&args[..], &["--no-trace"]].concat());
+            let v = json(&hidden);
+            assert_eq!(hidden.status.code(), Some(12), "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert!(v["trace"].is_null(), "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            assert_eq!(v["trace"][0]["vars"]["same"], true, "{backend}: {v}");
+        }
+    }
 }
 
 /// Without `-seed`, substituting a `RandomElement` operator for a constant declared in an
@@ -280,5 +580,77 @@ fn selections_are_not_computed_at_startup_and_theorems_stay_module_scoped() {
         assert_eq!(code, Some(0), "{b}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
         assert_eq!(v["prints"], serde_json::json!(["\"foo\""]), "{b}: {v}");
+    }
+}
+
+/// A model whose `Next` writes the register `key` through `call`, which `decl` defines, on
+/// even steps and writes `x + 10` on odd ones, then reads the register into `y`. A step from
+/// `x = 3` with `y = 11` exists only when the second call of `call` writes nothing
+fn statement_write_spec(decl: &str, call: &str, key: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\n{decl}\nInit == x = 0 /\\ y = 0\nNext == \\/ /\\ x < 4\n           /\\ IF x % 2 = 0 THEN {call} ELSE TLCSet({key}, x + 10)\n           /\\ x' = x + 1\n           /\\ y' = TLCGet({key})\n        \\/ x = 3 /\\ y = 11 /\\ x' = 9 /\\ y' = 0\n        \\/ UNCHANGED <<x, y>>\n====\n"
+    )
+}
+
+/// TLC never computes a named theorem's or assumption's statement, or a subexpression of
+/// a definition, at startup, so each use writes the register again (exit 0, 5 distinct, 10
+/// generated, TLC 2026.11.28). A numeric write in an operator definition fails to fold and
+/// writes at each use too. The compiled checks track a numeric register as the CPU explores
+/// states and refuse a named one at runtime
+#[test]
+fn a_statement_writes_its_register_at_each_use() {
+    for (decl, call, key) in [
+        ("THEOREM T == TLCSet(1, 1)", "T", "1"),
+        ("ASSUME A == TLCSet(1, 1)", "A", "1"),
+        ("Op == TLCSet(1, 1) /\\ TRUE", "Op!1", "1"),
+        ("D == TLCSet(1, 1)", "D", "1"),
+        ("THEOREM T == TLCSet(\"s:d\", 1)", "T", "\"s:d\""),
+        ("ASSUME A == TLCSet(\"s:d\", 1)", "A", "\"s:d\""),
+        ("Op == TLCSet(\"s:d\", 1) /\\ TRUE", "Op!1", "\"s:d\""),
+    ] {
+        let named = key.starts_with('"');
+        for (run, code, v) in check_every_run(
+            &statement_write_spec(decl, call, key),
+            NO_INV_CFG,
+            &[],
+            &["--threads", "1"],
+        ) {
+            let at = format!("{decl} on {run:?}: {v}");
+            let refused = match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => None,
+                _ if named => Some("generation"),
+                // a register write checks each successor as Next generates it
+                Run::JitCompact | Run::JitSpill => Some("runner"),
+                Run::Jit | Run::Rustc => None,
+            };
+            if let Some(kind) = refused {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["error"]["kind"], kind, "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(0), "{at}");
+            let (d, g, _) = counts(&v);
+            assert_eq!((d, g), (5, 10), "{at}");
+        }
+    }
+}
+
+/// TLC folds a named write in an operator definition to TRUE at startup, before a checker
+/// exists, so the register stays unset and the first read in `Next` fails (exit 75, TLC
+/// 2026.11.28): the definition never writes at a later use. Tier 0 reports it, the default
+/// backend handing it the model the generator refuses, and the compiled runs refuse it
+#[test]
+fn a_folded_named_definition_never_writes_at_use() {
+    let tla = statement_write_spec("D == TLCSet(\"s:d\", 1)", "D", "\"s:d\"");
+    for (run, code, v) in check_every_run(&tla, NO_INV_CFG, &[], &["--threads", "1"]) {
+        let at = format!("{run:?}: {v}");
+        if matches!(run, Run::Interp | Run::AutoCold | Run::AutoWarm) {
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}");
+        } else {
+            assert_eq!(code, Some(1), "{at}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+        }
     }
 }

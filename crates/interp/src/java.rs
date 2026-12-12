@@ -823,7 +823,7 @@ impl<'p> Machine<'p> {
             (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
-                    self.drew.set(true);
+                    self.record_choice(crate::eval::Draws::Other);
                 }
                 let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
                 let fp = fp64.fingerprint(v, budget)?;
@@ -3212,7 +3212,9 @@ fn add_counts(total: i64, count: i64) -> R<i64> {
         )));
     }
     if count > i64::from(i32::MAX) - total {
-        return Err(Fault::overflow(format!(
+        // Java's Bags.addCounts uses Math.addExact in both integer modes.
+        // its EvalException is a module error even without --tlc-ints
+        return Err(Fault::module(format!(
             "Overflow when computing {total}+{count}"
         )));
     }

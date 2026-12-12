@@ -295,7 +295,7 @@ pub(crate) struct Args {
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_lir", "gpu_eligibility", "eval_alias"])]
     pub(crate) explain_error: Option<PathBuf>,
     /// Instead of generating a model, evaluate the cfg's POSTCONDITIONs over a finished run:
-    /// reads `{"mode", "counters", "stats", "missing", "counterexample": {"states", "actions"}}`
+    /// reads `{"mode", "counters", "stats", "missing", "counterexample": {"states", "actions", "console"?}}`
     /// from this file and writes each POSTCONDITION's outcome, in cfg order up to the first
     /// that does not hold, to OUT as `{"results": [...], "printed": [...]}`
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_lir", "gpu_eligibility", "eval_alias", "explain_error"])]

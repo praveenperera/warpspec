@@ -1188,22 +1188,6 @@ const CASES: &[Case] = &[
         &[
             "-config",
             "M.cfg",
-            "tests/specs/tlc/cases/tautology_print/M",
-        ],
-        77,
-    ),
-    case(
-        &[
-            "-config",
-            "M.cfg",
-            "tests/specs/tlc/cases/tableau_print_checked/M",
-        ],
-        0,
-    ),
-    case(
-        &[
-            "-config",
-            "M.cfg",
             "tests/specs/tlc/cases/tautology_let_unused_state/M",
         ],
         77,
@@ -1774,6 +1758,27 @@ const CASES: &[Case] = &[
     ),
 ];
 
+/// TLC prints once while building the tableau, then reports a tautology for P alone
+/// or checks Q successfully. WarpSpec refuses both before evaluating PrintT
+const TABLEAU_PRINT_CASES: &[Case] = &[
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "tests/specs/tlc/cases/tautology_print/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "tests/specs/tlc/cases/tableau_print_checked/M",
+        ],
+        0,
+    ),
+];
+
 /// Cases under `-continue`, where TLC searches past a violated invariant only, so its exit
 /// code leaves such violations out; `warpspec check --continue` exits with its first failure's
 /// code instead, so only `warpspec tlc` runs these
@@ -2327,26 +2332,33 @@ fn tool_frames_possible_as_tlc_does() {
 /// the successors the ACTION_CONSTRAINT prunes
 #[test]
 fn possible_refuses_what_it_cannot_count() {
-    for (args, why) in [
-        (
-            &["-simulate", "num=2", "-config", "PossibleMixed.cfg"][..],
-            "does not combine with --simulate",
-        ),
-        (
-            &["-continue", "-config", "PossibleMixed.cfg"][..],
-            "does not combine with --continue",
-        ),
-        (
-            &["-config", "PossibleStateAction.cfg"][..],
-            "is a state predicate beside an ACTION_CONSTRAINT",
-        ),
+    for (mode, flag) in [
+        (&["-simulate", "num=2"][..], "--simulate"),
+        (&["-continue"][..], "--continue"),
     ] {
-        let args = [args, &["tests/specs/tlc/Possible"]].concat();
+        let args = [
+            mode,
+            &["-config", "PossibleMixed.cfg", "tests/specs/tlc/Possible"],
+        ]
+        .concat();
         let out = tlc(&args);
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
-        assert!(text.contains(why), "{args:?}: {text}");
+        assert!(text.contains(&format!(
+            "Error: the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own\n\
+             hint: drop {flag}, or the cfg's _POSSIBLE section\n"
+        )), "{args:?}: {text}");
     }
+    let out = tlc(&[
+        "-config",
+        "PossibleStateAction.cfg",
+        "tests/specs/tlc/Possible",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(
+        "Error: _POSSIBLE AtOne is a state predicate beside an ACTION_CONSTRAINT: TLC counts it on the successors the ACTION_CONSTRAINT prunes"
+    ), "{text}");
 }
 
 /// `_POSSIBLE` counts what TLC evaluates it on: each copy of every initial state, those a VIEW
@@ -2928,6 +2940,31 @@ fn dumps_follow_the_postconditions_before_them() {
         assert_eq!(out.status.code(), Some(12), "{args:?}: {text}");
         assert_eq!([json.exists(), tla.exists()], written, "{args:?}: {text}");
     }
+}
+
+/// TLC's -continue writes a -dumpTrace file where it stops, which warpspec does not write, so
+/// it refuses the pair before checking anything, as `check` refuses `--continue` with a trace
+/// dump, and leaves no file
+#[test]
+fn a_continued_check_refuses_a_trace_dump() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let json = work.path().join("t.json");
+    let json_s = json.to_str().expect("UTF-8");
+    let out = tlc(&[
+        "-continue",
+        "-dumpTrace",
+        "json",
+        json_s,
+        "tests/specs/tlc/PostDump",
+    ]);
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("Error: warpspec does not run -dumpTrace together with -continue"),
+        "{text}"
+    );
+    assert!(!text.contains("states generated"), "{text}");
+    assert!(!json.exists());
 }
 
 /// The CPU backends the regressions against TLC run on
@@ -4129,6 +4166,7 @@ fn the_codes_are_tlcs() {
         .iter()
         .chain(CONTINUE_CASES)
         .chain(TABLEAU_CASES)
+        .chain(TABLEAU_PRINT_CASES)
         .collect();
     for batch in cases.chunks(AT_ONCE) {
         codes_are_tlcs(&jar, meta.path(), batch);
@@ -4635,8 +4673,7 @@ fn tool_frames_what_tlc_frames_past_the_verdict() {
 /// TLC's own message for each PROPERTY whose tableau it cannot build, before it computes a
 /// state: a constant part that is no Boolean (2215), `<><<A>>_v` under no `[]` (2214), and
 /// a division by zero, whose 2179 TLC frames on the last line of the EvalException it
-/// reports as its general error; and what the tableau's constant parts print, once, before
-/// a tautology is refused (2253) or the check goes on
+/// reports as its general error
 #[test]
 fn tool_frames_tableau_errors_as_tlc_does() {
     let run = |case: &str| {
@@ -4699,29 +4736,81 @@ fn tool_frames_tableau_errors_as_tlc_does() {
         )),
         "{out}"
     );
+}
 
-    let (exit, out) = run("tautology_print");
-    assert_eq!(exit, Some(77), "{out}");
+#[test]
+fn tableau_classification_refuses_prints_without_running_them() {
+    let reason = "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator";
+    for c in TABLEAU_PRINT_CASES {
+        for tier in [Tier0::Cold, Tier0::Off] {
+            let out = check_with(c.args, tier);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{:?} {tier:?}: {v}", c.args);
+            assert_eq!(v["exit_code"], 1, "{v}");
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+            assert!(
+                v["error"]["message"].as_str().unwrap().starts_with(reason),
+                "{v}"
+            );
+            assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+        }
+        let plain = tlc(c.args);
+        let text = stdout(&plain);
+        assert_eq!(plain.status.code(), Some(1), "{text}");
+        assert!(text.contains(&format!("Error: {reason}")), "{text}");
+        assert!(!text.contains("RUN-ONCE"), "{text}");
+
+        let tool = tlc(&[&["-tool"], c.args].concat());
+        let text = stdout(&tool);
+        assert_eq!(tool.status.code(), Some(1), "{text}");
+        assert!(!text.contains("RUN-ONCE"), "{text}");
+        let f = frames(&text);
+        assert_eq!(
+            codes(&f),
+            [2262, 2187, 2220, 2219, 2185, 1000, 2186],
+            "{f:#?}"
+        );
+        assert!(
+            f.iter()
+                .any(|(code, class, msg)| (*code, *class) == (1000, 1) && msg.starts_with(reason)),
+            "{f:#?}"
+        );
+    }
+}
+
+#[test]
+fn tool_prints_a_bounded_domain_once_before_a_successful_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("M.tla");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE M ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 2
+P == \A a \in Print("RUN-ONCE", {0}) : <>(x = a)
+===="#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("M.cfg"),
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+    )
+    .unwrap();
+    let run = tlc(&["-tool", spec.to_str().unwrap()]);
+    let out = stdout(&run);
+    assert_eq!(run.status.code(), Some(0), "{out}");
     assert!(
-        out.contains(concat!(
-            "@!@!@ENDMSG 2185 @!@!@\n",
-            "\"RUN-ONCE\"\n",
-            "@!@!@STARTMSG 2253:1 @!@!@\n",
-            "Temporal formula is a tautology (its negation is unsatisfiable).\n",
-            "@!@!@ENDMSG 2253 @!@!@\n",
-            "@!@!@STARTMSG 2186:0 @!@!@\n",
-        )),
+        out.contains("@!@!@ENDMSG 2185 @!@!@\n\"RUN-ONCE\"  {0}\n@!@!@STARTMSG 2189:0 @!@!@\n"),
         "{out}"
     );
     assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
-
-    let (exit, out) = run("tableau_print_checked");
-    assert_eq!(exit, Some(0), "{out}");
     assert!(
-        out.contains("@!@!@ENDMSG 2185 @!@!@\n\"RUN-ONCE\"\n"),
+        out.contains("3 states generated, 2 distinct states found, 0 states left on queue."),
         "{out}"
     );
-    assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
 }
 
 #[test]
@@ -6028,28 +6117,33 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
     // in a state only after generating it, and walks (1..12) and (1..1000001) member by
     // member for \subseteq Nat (exit 0). The compiled model cannot tell how TLC built a set,
     // so it refuses the listings (exit 1) rather than answer differently
-    let ok = Some("2 states generated, 1 distinct states found, 0 states left on queue.");
-    for (spec_path, want) in [
+    let ok = "2 states generated, 1 distinct states found, 0 states left on queue.";
+    let invariant = "1 states generated, 1 distinct states found, 1 states left on queue.";
+    for (spec_path, want, stats) in [
         (
             "crates/interp/tests/specs/EvalProductBound",
             [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+            invariant,
         ),
         (
             "crates/interp/tests/specs/StringProductBound",
             [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+            invariant,
         ),
-        // TLC raises 75 with 1 generated; the fingerprint error is not modeled, so stop
         (
             "crates/interp/tests/specs/StateProductBound",
-            [("auto", 1), ("interp", 1), ("jit", 1), ("rustc", 1)],
+            [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+            "1 states generated, 0 distinct states found, 0 states left on queue.",
         ),
         (
             "crates/interp/tests/specs/RangeBound",
             [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
+            ok,
         ),
         (
             "crates/interp/tests/specs/LargeSubset",
             [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
+            ok,
         ),
     ] {
         for (backend, code) in want {
@@ -6068,11 +6162,25 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                 Some(code),
                 "{spec_path} ({backend}): {text}"
             );
-            if code == 0 {
-                let f = frames(&text);
+            let f = frames(&text);
+            if code == 1 {
                 assert!(
-                    f.iter()
-                        .any(|(c, _, t)| *c == 2199 && Some(t.as_str()) == ok),
+                    f.iter().any(|(c, class, t)| (*c, *class) == (1000, 1)
+                        && t.contains("stopped while generating its model"))
+                        && !codes(&f).contains(&2199),
+                    "{spec_path} ({backend}): {f:#?}"
+                );
+            } else {
+                assert!(
+                    f.contains(&(2199, 0, stats.to_string())),
+                    "{spec_path} ({backend}): {f:#?}"
+                );
+                assert!(
+                    f.contains(&(
+                        2194,
+                        0,
+                        "The depth of the complete state graph search is 1.".to_string()
+                    )),
                     "{spec_path} ({backend}): {f:#?}"
                 );
             }

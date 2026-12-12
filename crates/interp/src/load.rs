@@ -264,6 +264,8 @@ pub(crate) struct Startup {
     /// For each operator, the step of TLC's whole walk at which TLC keeps its value, `u32::MAX`
     /// where startup never does; numbered with the steps the interpreter skips too
     pub(crate) keeps_at: Vec<u32>,
+    /// Definitions evaluated in this walk, so a missing value afterwards means folding failed
+    pub(crate) eager: Vec<bool>,
 }
 
 impl Startup {
@@ -2329,6 +2331,7 @@ impl<'a> Loader<'a> {
         let mut startup = Startup {
             steps: Vec::new(),
             keeps_at: vec![u32::MAX; ops.len()],
+            eager: vec![false; ops.len()],
         };
         let mut at = 0u32;
         let root = self.modules.len().saturating_sub(1);
@@ -2382,7 +2385,7 @@ impl<'a> Loader<'a> {
             for (id, d) in self.defs.iter().enumerate() {
                 // a theorem's or assumption's statement is no operator definition, which alone
                 // TLC computes
-                if self.homes[id] != Some(mi) || !d.params.is_empty() || self.is_statement(m, d) {
+                if self.homes[id] != Some(mi) || !d.params.is_empty() || self.statement(id) {
                     continue;
                 }
                 // a value the cfg gives the definition is what TLC holds for it, and a
@@ -2421,6 +2424,7 @@ impl<'a> Loader<'a> {
                     let keep = &mut startup.keeps_at[e as usize];
                     *keep = (*keep).min(at);
                     if shows(e) || draws[e as usize] {
+                        startup.eager[e as usize] = true;
                         startup.steps.push(StartupStep {
                             at,
                             kind: StartupKind::Define(e),
@@ -2431,6 +2435,13 @@ impl<'a> Loader<'a> {
             }
         }
         Ok(startup)
+    }
+
+    /// Whether definition `id` is a statement ([`Self::is_statement`]) of the module it is in.
+    /// Startup skips every such definition, and the same test keeps it from holding a value
+    /// (`OpDef::kept`), so a statement reaching `TLCSet` runs at each use as TLC's does
+    fn statement(&self, id: usize) -> bool {
+        self.homes[id].is_some_and(|mi| self.is_statement(&self.modules[mi], &self.defs[id]))
     }
 
     /// Whether `d` of module `m` is a named theorem's statement, `T!:`, the name `T` that
@@ -3088,6 +3099,7 @@ impl<'a> Loader<'a> {
             let keepable = op.constant
                 && !v
                 && i < self.defs.len()
+                && !self.statement(i)
                 && !copy_ids.contains(&(i as OpId))
                 && !java_clean_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
@@ -3675,6 +3687,15 @@ impl<'a> Loader<'a> {
             }
         }
         let startup = self.startup(&ops, &copies, &overrides, &assumes, opts.seed.is_some())?;
+        // TLC keeps the value of a definition reaching an effect only from the step of startup
+        // that computes it, so one startup never computes is computed at each use instead of
+        // holding the value its first use after startup gives
+        let effects = op_effects(&ops);
+        for (id, op) in ops.iter_mut().enumerate() {
+            if op.kept && effects[id] && !startup.eager[id] {
+                op.kept = false;
+            }
+        }
         // TLC computes a cfg substitution's definition once for it, then each definition
         // of each module in its own order, so a write happens once more, or in another
         // order, than the root module's order tier 0 follows
@@ -5377,15 +5398,13 @@ fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
     }
 }
 
-/// Which operators reach `TLCGet` or `TLCSet`, whose value TLC computes at each use even at
-/// constant level, as it does not keep it at startup. `TLCGetOrDefault` is not one: TLC
-/// computes it at startup, where it gives the default, and keeps that
+/// Which operators must run at each use. TLC can fold `TLCGetOrDefault` to the default
+/// and `TLCSet` to TRUE for a named register. The evaluated key decides whether it folds
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching(ops, |bi| {
         matches!(
             bi,
             Bi::TlcGet
-                | Bi::TlcSet
                 | Bi::TlcGetAndSet
                 | Bi::Java(
                     Java::TlcTrace | Java::CounterExample | Java::TlcCache | Java::PickSuccessor,

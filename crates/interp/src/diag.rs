@@ -388,6 +388,9 @@ pub enum ContinueKind {
     InitError {
         message: String,
     },
+    InitIncomplete {
+        message: String,
+    },
     NextError {
         action: Option<String>,
         cause: crate::check::NextCause,

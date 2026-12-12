@@ -636,3 +636,124 @@ PostFail == TLCGet(42) = {1}
     assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
     assert_eq!(v["violation"]["property"], "PostFail", "{at}");
 }
+
+/// A POSTCONDITION writes after the search, so its writes take precedence over the
+/// search snapshot. A read without a write still needs the actual final register
+#[test]
+fn postcondition_reads_the_latest_numeric_register() {
+    let dir = tempfile::tempdir().unwrap();
+    for (initial, write, expected, code) in [
+        ("ASSUME TLCSet(1, 3)", true, 3, 10),
+        ("ASSUME TLCSet(1, 3)", true, 5, 0),
+        ("", true, 5, 0),
+        ("ASSUME TLCSet(1, 3)", false, 3, 0),
+    ] {
+        let set = if write { r"TLCSet(1, 5) /\ " } else { "" };
+        let tla = format!(
+            r"---- MODULE PostReg ----
+EXTENDS Naturals, TLC
+VARIABLE x
+{initial}
+Init == x = 0
+Next == UNCHANGED x
+Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
+====
+"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (exit, v) = check(
+                dir.path(),
+                "PostReg",
+                &tla,
+                "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+                b,
+                &["--threads", "1"],
+            );
+            let at = format!("{tla} {b}: {v}");
+            if !write && matches!(b, "jit" | "rustc") {
+                assert_eq!(exit, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("registers as the run left them"),
+                    "{at}"
+                );
+                continue;
+            }
+            assert_eq!(exit, Some(code), "{at}");
+            assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{at}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                if write { json!(["5"]) } else { json!(["3"]) },
+                "{at}"
+            );
+            if code == 10 {
+                assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
+                assert_eq!(v["violation"]["property"], "Post", "{at}");
+            }
+        }
+    }
+}
+
+/// A direct TRUE stops Java TLC after Init. A constant that TLC already
+/// evaluated before the checker existed leaves it running to x = 2 (exit 12).
+/// Neither the integer 1 nor a string denotes the Boolean singleton
+#[test]
+fn assume_exit_stops_before_a_false_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    for (setup, refusal) in [
+        (
+            r#"ASSUME TLCSet("exit", TRUE)"#,
+            Some("stopping the active checker"),
+        ),
+        (
+            r#"Stop == TLCSet("exit", TRUE)
+ASSUME Stop"#,
+            Some("before the checker started or during the assumption"),
+        ),
+        (r#"ASSUME TLCSet("exit", FALSE)"#, None),
+        (r#"ASSUME TLCSet("exit", 1)"#, None),
+        (r#"ASSUME TLCSet("exit", "TRUE")"#, None),
+    ] {
+        let tla = format!(
+            r#"---- MODULE ExitAssume ----
+EXTENDS Naturals, TLC
+VARIABLE x
+{setup}
+Init == x = 0
+Next == x' = (x + 1) % 4
+Inv == x < 2
+====
+"#
+        );
+        let cfg = if refusal.is_some() {
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n"
+        } else {
+            "INIT Init\nNEXT Next\n"
+        };
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(dir.path(), "ExitAssume", &tla, cfg, b, &["--threads", "1"]);
+            let at = format!("{setup} {b}: {v}");
+            if refusal.is_some() || b == "interp" {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(
+                    v["stats"].is_null() && v["violation"].is_null() && v["trace"].is_null(),
+                    "{at}"
+                );
+                let why = v["error"]["message"].as_str().unwrap();
+                assert!(why.contains(r#"TLCSet("exit""#), "{at}");
+                if b != "interp"
+                    && let Some(reason) = refusal
+                {
+                    assert!(why.contains(reason), "{at}");
+                }
+            } else {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(crate::harness::counts(&v), (4, 5, 4), "{at}");
+            }
+        }
+    }
+}

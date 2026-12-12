@@ -722,12 +722,21 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     }
     // TLCGet("config").seed reads the long's bits back as TLC's
     inv.seed = seed.map(|n| n as u64);
-    // TLC writes no counterexample file under either
-    if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.no_dumps() {
+    // TLC writes a counterexample file under -continue where a deadlock stops it, which
+    // warpspec does not write, so it refuses the pair up front as `check` refuses
+    // `--continue` with `--dump-trace-*`, rather than leave out a file TLC writes
+    if inv.continue_search && !inv.trace_output.no_dumps() {
+        return Err(ArgError::Conflict {
+            flag: "-dumpTrace",
+            with: "-continue",
+        });
+    }
+    // TLC writes no counterexample file under -dfid
+    if inv.dfid.is_some() && !inv.trace_output.no_dumps() {
         inv.trace_output.clear_dumps();
         inv.ignored.push((
             "-dumpTrace".into(),
-            "TLC writes no counterexample file under -continue or -dfid",
+            "TLC writes no counterexample file under -dfid",
         ));
     }
     if inv.dfid.is_some() && !inv.postconditions.is_empty() {
@@ -1101,6 +1110,11 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                     first: TLC_FIRST_PROGRESS,
                     every: TLC_PROGRESS_INTERVAL,
                 }),
+                if inv.tool {
+                    progress::Output::Tool
+                } else {
+                    progress::Output::Tlc
+                },
             );
             let opts = inv.check_options(choice, started);
             let mut report = if inv.generate {
@@ -1133,7 +1147,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
         started,
         finished: SystemTime::now(),
     };
-    let live = live.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let live = *live.lock().unwrap_or_else(PoisonError::into_inner);
     let lines = prints.divert(messages(&report, &inv, &clock, &live));
     print!("{}", render(&lines, inv.tool));
     ExitCode::from(if inv.continue_search {
@@ -1247,15 +1261,16 @@ const TLC_FIRST_PROGRESS: Duration = Duration::from_secs(3);
 const TLC_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What `warpspec tlc` printed while the search ran, which the closing messages leave out
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Live {
-    /// The messages up to the search's start, printed with the first progress report
-    pub head: bool,
-    /// How many of the draft's Print lines went with them
-    pub prints: usize,
-    /// The initial states' count went with them, as a breadth-first search had started its
-    /// first level or a depth-first one its first iteration
-    pub init: bool,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Live {
+    #[default]
+    Pending,
+    /// The opening went out, but the winning search still owns the ASSUME prints
+    AwaitingPrints,
+    /// Startup prints and the BFS Init announcement went out
+    Searching { prints: usize },
+    /// The initial states' count went out too
+    Counted { prints: usize },
 }
 
 /// TLC's message that the initial states are computed: `init` distinct of the `generated`
@@ -1310,6 +1325,15 @@ struct Progress {
     live: Arc<Mutex<Live>>,
 }
 
+impl Progress {
+    fn write(&self, lines: &[Line]) {
+        // drivers running in this process hold descriptor 1 meanwhile
+        let mut stdout = crate::zero_rustc::inproc::own_stdout();
+        let _ = stdout.write_all(render(lines, self.inv.tool).as_bytes());
+        let _ = stdout.flush();
+    }
+}
+
 impl progress::Render for Progress {
     fn render(
         &mut self,
@@ -1319,20 +1343,35 @@ impl progress::Render for Progress {
     ) {
         let mut out = Lines(Vec::new());
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        if !live.head {
+        if *live == Live::Pending {
             head(&mut out, header, &self.inv, self.started);
-            live.head = true;
-            live.prints = header.prints.len();
+            *live = Live::AwaitingPrints;
         }
-        match (live.init, snap) {
+        if *live == Live::AwaitingPrints
+            && let Some(prints) = &header.prints
+        {
+            out.0.extend(prints.iter().cloned().map(Line::Output));
+            if header.mode == Mode::Exhaustive {
+                out.push(init_start());
+            }
+            *live = Live::Searching {
+                prints: prints.len(),
+            };
+        }
+        if let Some(notice) = &tick.notice {
+            out.push(Msg::new(CODE_GENERAL, Class::Info, notice.clone()));
+        }
+        match (*live, snap) {
             (
-                false,
+                Live::Searching { prints },
                 progress::Snapshot::Bfs {
                     init: Some(n),
                     init_generated,
                     ..
                 },
-            ) => {
+            ) if !self.inv.continue_search => {
+                // under -continue only the closing report has the initial violations,
+                // which TLC prints before the count
                 out.push(init_done(
                     InitTotals {
                         distinct: *n,
@@ -1340,11 +1379,11 @@ impl progress::Render for Progress {
                     },
                     SystemTime::now(),
                 ));
-                live.init = true;
+                *live = Live::Counted { prints };
             }
-            (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
+            (Live::Searching { prints }, progress::Snapshot::Dfid { init: Some(n), .. }) => {
                 out.push(dfid_init_done(*n));
-                live.init = true;
+                *live = Live::Counted { prints };
             }
             _ => {}
         }
@@ -1356,25 +1395,26 @@ impl progress::Render for Progress {
             (tick.prev_generated, tick.prev_distinct),
             self.inv.tool,
         ));
-        let lines = self.prints.divert(out.0);
-        // drivers running in this process hold descriptor 1 meanwhile
-        let mut stdout = crate::zero_rustc::inproc::own_stdout();
-        let _ = stdout.write_all(render(&lines, self.inv.tool).as_bytes());
-        let _ = stdout.flush();
+        self.write(&self.prints.divert(out.0));
+    }
+
+    fn finish(&mut self, restart: Option<String>) {
+        if let Some(notice) = restart {
+            self.write(&[Msg::new(CODE_GENERAL, Class::Info, notice).into()]);
+        }
     }
 }
 
-/// The messages TLC prints before its search, as the first progress report finds them: the
-/// version, how it searches, SANY's, its start and warnings, the ASSUMEs' prints, and for a
-/// breadth-first search that it computes the initial states
+/// The messages before ASSUME output, safe to print even during speculation
 fn head(out: &mut Lines, header: &progress::Header, inv: &Invocation, started: SystemTime) {
     out.push(version());
-    searching(out, header, inv);
+    searching(out, header, inv, true);
     out.push(Msg::new(2220, Class::Info, "Starting SANY..."));
     opening(out, header, inv, started);
-    if header.mode == Mode::Exhaustive {
-        out.push(Msg::new(2189, Class::Info, "Computing initial states..."));
-    }
+}
+
+fn init_start() -> Msg {
+    Msg::new(2189, Class::Info, "Computing initial states...")
 }
 
 /// A TLC progress report of `snap` at `now`; a breadth-first search's rates are per minute
@@ -1592,6 +1632,12 @@ pub fn render(lines: &[Line], tool: bool) -> String {
     out
 }
 
+/// An interrupted search has partial counts and no closing verdict
+#[cfg(unix)]
+pub(crate) fn interrupted(text: String, tool: bool) -> String {
+    render(&[Msg::new(CODE_GENERAL, Class::Info, text).into()], tool)
+}
+
 /// When the check started and finished, for TLC's timestamps
 pub struct Clock {
     pub started: SystemTime,
@@ -1607,12 +1653,13 @@ pub fn messages(report: &Report, inv: &Invocation, clock: &Clock, live: &Live) -
 }
 
 /// The message naming how TLC searches and on how many workers
-fn searching(out: &mut Lines, header: &progress::Header, inv: &Invocation) {
+fn searching(out: &mut Lines, header: &progress::Header, inv: &Invocation, live: bool) {
     if header.backend.is_some() {
         let workers = header.threads.unwrap_or(1);
-        let on = match &header.device {
-            Some(device) => format!("on {device}"),
-            None => "on the CPU".to_string(),
+        let on = match (&header.device, header.cpu_backend) {
+            (Some(device), _) => format!("on {device}"),
+            (None, Some(cpu)) if live => format!("on the CPU ({cpu})"),
+            (None, _) => "on the CPU".to_string(),
         };
         let s = if workers == 1 { "" } else { "s" };
         // a GPU search has no workers to count
@@ -1643,8 +1690,7 @@ fn searching(out: &mut Lines, header: &progress::Header, inv: &Invocation) {
     }
 }
 
-/// SANY's end, the start of the check, the warnings for ignored options and the prints
-/// before the search
+/// SANY's end, the start of the check and the warnings for ignored options
 fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started: SystemTime) {
     // SANY emits stale PlusCal translation warnings during syntax parsing (even with -nowarning)
     for w in &header.pcal_warnings {
@@ -1679,11 +1725,6 @@ fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started
             ));
         }
     }
-    // TLC prints the ASSUMEs' lines here, though the Init and Next lines it prints later, as
-    // it computes the states, which the draft does not tell apart
-    for line in &header.prints {
-        out.push(Line::Output(line.clone()));
-    }
 }
 
 /// The messages before the search, for a check whose head was not printed live: how it
@@ -1691,7 +1732,7 @@ fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started
 fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock) -> bool {
     let verdict = &report.verdict;
     let header = progress::Header::of(&report.draft);
-    searching(out, &header, inv);
+    searching(out, &header, inv, false);
     // TLC reads the cfg before SANY parses the spec, so a cfg it cannot read stops it first
     if let Verdict::Stopped(s) = verdict
         && s.kind == StopKind::Config
@@ -1748,32 +1789,34 @@ fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: 
 fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live: &Live) {
     let draft = &report.draft;
     let verdict = &report.verdict;
-    if live.head {
-        // the search's own prints, after the ones printed before it
-        for line in draft.prints.iter().skip(live.prints) {
-            out.push(Line::Output(line.clone()));
-        }
-    } else {
+    if *live == Live::Pending {
         out.push(version());
         if !head_until_search(out, report, inv, clock) {
             return;
         }
     }
+    let prints = match *live {
+        Live::Pending | Live::AwaitingPrints => 0,
+        Live::Searching { prints } | Live::Counted { prints } => prints,
+    };
+    out.0
+        .extend(draft.prints.iter().skip(prints).cloned().map(Line::Output));
     let now = timestamp(clock.finished, ' ');
     // TLC checks the ASSUMEs, sets up the liveness checks, and refuses an INVARIANT above state
     // level and the PROPERTYs it cannot build a tableau for, before it computes any state
-    let searched = !matches!(
-        verdict,
-        Verdict::Stopped(_)
-            | Verdict::Built
-            | Verdict::Error(
-                EvalError::Assumption(_)
-                    | EvalError::InvariantLevel(_)
-                    | EvalError::Tautology
-                    | EvalError::Temporal { .. }
-                    | EvalError::Spec(_)
-            )
-    );
+    let searched = matches!(draft.stopped_bfs, Some(StopTotals::Interrupted(_)))
+        || !matches!(
+            verdict,
+            Verdict::Stopped(_)
+                | Verdict::Built
+                | Verdict::Error(
+                    EvalError::Assumption(_)
+                        | EvalError::InvariantLevel(_)
+                        | EvalError::Tautology
+                        | EvalError::Temporal { .. }
+                        | EvalError::Spec(_)
+                )
+        );
     let dfid = draft.mode == Mode::Dfid;
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
     // so it prints neither Init's total nor the search's
@@ -1788,12 +1831,14 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     };
     if searched && dfid {
         // TLC's depth-first search announces Init only once it is done
-        if let (false, Some(s)) = (live.init, counted) {
+        if !matches!(live, Live::Counted { .. })
+            && let Some(s) = counted
+        {
             out.push(dfid_init_done(s.search.init.distinct));
         }
     } else if searched && draft.mode != Mode::Simulate {
-        if !live.head {
-            out.push(Msg::new(2189, Class::Info, "Computing initial states..."));
+        if matches!(live, Live::Pending | Live::AwaitingPrints) {
+            out.push(init_start());
         }
         // -continue reports an initial state's failure as Init finds it, before its total
         if let Verdict::Violations { found, .. } = verdict {
@@ -1801,8 +1846,15 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
         }
+        if let Some(StopTotals::Interrupted(stop)) = &draft.stopped_bfs {
+            for f in stop.before.iter().filter(|f| f.in_init()) {
+                found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
+            }
+        }
         let closed = closing(verdict, draft, searched);
-        if let (false, Some(init)) = (live.init, closed.and_then(|s| s.init)) {
+        if !matches!(live, Live::Counted { .. })
+            && let Some(init) = closed.and_then(|s| s.init)
+        {
             out.push(init_done(init, clock.finished));
         }
     }
@@ -1824,6 +1876,31 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     );
     if post_first {
         postcondition(out, draft, verdict);
+    }
+    if let Some(StopTotals::Interrupted(stop)) = &draft.stopped_bfs {
+        let init = searched && draft.mode != Mode::Simulate;
+        for f in stop.before.iter().filter(|f| !(init && f.in_init())) {
+            found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
+        }
+        // the error TLC printed expanding the state it then found deadlocked, with the same
+        // trace
+        if let Some(e) = &stop.raised {
+            failure(
+                out,
+                &Verdict::Error(e.clone()),
+                Trace {
+                    text: draft.trace_text.as_deref(),
+                    json: draft.trace.as_ref(),
+                    bare_end: draft.trace_bare_end,
+                    view_error: draft.view_error.as_ref(),
+                    rebuild: None,
+                    error_state_only: false,
+                },
+                draft.mode,
+                report.overflow_cause(),
+                &draft.notes,
+            );
+        }
     }
     match verdict {
         // its error is the POSTCONDITION's, already out
@@ -2116,13 +2193,24 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
     }
     match verdict.stats() {
         Some(s) => {
+            // TLC stops inside Init with no closing totals when an initial state leaves a
+            // variable unassigned, even under -continue after an earlier false initial invariant
+            if matches!(
+                verdict,
+                Verdict::Violations { found, .. }
+                    if found.init_stop().is_some_and(|f| {
+                        matches!(f.failure, outcome::Failure::InitIncomplete(_))
+                    })
+            ) {
+                return None;
+            }
             // TLC's -continue stops inside Init when Init or an initial state's invariant
             // raises an error: it prints no Init-completion line, and the distinct initial
             // states stay on the queue
             let in_init = matches!(
                 verdict,
                 Verdict::Violations { found, .. }
-                    if found.tlc_stop().is_some_and(outcome::Found::stops_in_init)
+                    if found.init_stop().is_some()
             );
             Some(BfsTotals {
                 depth: s.depth,
@@ -2471,10 +2559,10 @@ fn failure(
             };
             let mut msg = match e {
                 // TLC tells a false ASSUME (2104) from one it could not evaluate (2105)
-                EvalError::Assumption(m) if m.ends_with(" is false") => {
-                    error(2104, format!("{m}."))
+                EvalError::Assumption(m) => {
+                    let code = if m.ends_with(" is false") { 2104 } else { 2105 };
+                    error(code, report::assumption_message(m))
                 }
-                EvalError::Assumption(m) => error(2105, format!("{m}.")),
                 // TLC reports the pruned successor's error as it does a kept one's, then fails
                 // to fingerprint that successor as it prints the trace
                 EvalError::Invariant { name: n, .. }
@@ -3054,11 +3142,24 @@ mod tests {
             (last.path.file_name(), last.format),
             (Some("dotfile.dump".as_ref()), DumpFormat::States)
         );
-        // TLC writes no counterexample file under -continue
-        let cont = parsed(&["-continue", "-dumpTrace", "json", "t.json", "S"])
-            .expect("-continue with -dumpTrace parses");
-        assert!(cont.trace_output.no_dumps());
-        assert_eq!(cont.ignored[0].0, "-dumpTrace");
+        // TLC writes a counterexample file where -continue stops at a deadlock, which
+        // warpspec does not, so it refuses the pair as `check` does
+        let cont = parsed(&["-continue", "-dumpTrace", "json", "t.json", "S"]);
+        assert!(
+            matches!(
+                cont,
+                Err(ArgError::Conflict {
+                    flag: "-dumpTrace",
+                    with: "-continue"
+                })
+            ),
+            "{cont:?}"
+        );
+        // TLC writes none under -dfid, so the flag is ignored there
+        let dfid = parsed(&["-dfid", "3", "-dumpTrace", "json", "t.json", "S"])
+            .expect("-dfid with -dumpTrace parses");
+        assert!(dfid.trace_output.no_dumps());
+        assert_eq!(dfid.ignored[0].0, "-dumpTrace");
         let traces = parsed(&[
             "-difftrace",
             "-dumptrace",

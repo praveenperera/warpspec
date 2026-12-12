@@ -381,3 +381,6 @@ mod tlcget_modes;
 
 #[path = "soundness_audit/lazy_subset_nonset.rs"]
 mod lazy_subset_nonset;
+
+#[path = "soundness_audit/interacting_failures.rs"]
+mod interacting_failures;

@@ -451,12 +451,12 @@ fn find_nvrtc(
     if let Some(dir) = &found.installed
         && progress
     {
-        eprintln!(
-            "warpspec: installed NVRTC {}.{} into {}",
+        crate::progress::diagnostic(format!(
+            "installed NVRTC {}.{} into {}",
             found.nvrtc.version.0,
             found.nvrtc.version.1,
             dir.display()
-        );
+        ));
     }
     Ok(Arc::new(found.nvrtc))
 }

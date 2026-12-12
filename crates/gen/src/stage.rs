@@ -958,7 +958,7 @@ impl Kind {
     pub fn early_overflow(self) -> bool {
         matches!(
             self.class(),
-            CheckClass::Overflow(Why::Form | Why::SeqCut | Why::Limit)
+            CheckClass::Overflow(Why::Form | Why::RuntimeEffect | Why::SeqCut | Why::Limit)
         )
     }
 
@@ -1356,10 +1356,9 @@ pub struct Cx {
     /// `cx.checks` or outer logs `i < n` is demoted to `Kind::Error(Raise::Core)` (TLC
     /// eager `FcnLambdaValue.toFcnRcd` wrapping body exceptions in `FingerprintException`)
     pub(crate) demote_all_since: Option<usize>,
-    /// Evaluating under TLC's `FastTool` (no `setSource`, used for `-continue`'s own invariant
-    /// error class), where `FcnLambdaValue.toFcnRcd` does not wrap `Assert` in
-    /// `FingerprintException`
-    pub(crate) fast_tool: bool,
+    /// No source-bearing TLC function wraps body errors in `FingerprintException`:
+    /// FastTool leaves the source unset and Java's BagCup builds a record directly
+    pub(crate) no_func_source: bool,
     /// How many `Kind::Truncated` checks were raised, so a guard can tell it read a value an
     /// Append past a CONSTRAINT cap cut short
     pub truncs: usize,
@@ -1509,6 +1508,10 @@ pub struct Cx {
     /// effects happen there as Next's do, so the composition inherits this rather than
     /// deriving it from `witness`
     pub effects_barred: bool,
+    /// Re-evaluating an expression over a known state to explain an error: `Print` and `PrintT`
+    /// evaluate and normalize their arguments as TLC does, then emit nothing so replay neither
+    /// repeats console output nor blocks identifying a later overflow (`TLCSet` stays barred)
+    pub mute_prints: bool,
     /// Set when counting a fork collapsed a function or recursive operator applied to a
     /// loop level's value into one boolean, which counts its forks only for a constant
     /// argument; the family then unrolls instead
@@ -3156,12 +3159,16 @@ fn bind_with_origins<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, origins: Origin
 }
 
 fn bind_at_val<'a>(env: &Env<'a>, v: V, deep_materialized: bool) -> Env<'a> {
+    bind_val(env, "@", v, deep_materialized)
+}
+
+fn bind_val<'a>(env: &Env<'a>, name: &str, v: V, deep_materialized: bool) -> Env<'a> {
     let id = FRAMES.with(|n| {
         n.set(n.get() + 1);
         n.get()
     });
     Some(Rc::new(Frame {
-        name: "@".to_string(),
+        name: name.to_string(),
         b: Bind::Val(v),
         written: None,
         up: env.clone(),
@@ -4203,6 +4210,10 @@ pub enum Why {
     /// staging substitutes a placeholder or cannot tell whether TLC raises an error: stops the
     /// run right there before any later guard, Assert or CONSTRAINT
     Form,
+    /// An effect the search cannot perform, at its position in evaluation order
+    RuntimeEffect,
+    /// Metadata for an invariant whose overflow checks only stop on runtime effects
+    InvariantEffect,
     /// A sequence cut short by `Append` or `\o` past its non-CONSTRAINT capacity: stops the
     /// run right there before any later guard, Assert, evaluation error or CONSTRAINT can read
     /// or fold away the truncated value
@@ -4226,6 +4237,8 @@ impl Why {
             Why::SeqLen | Why::SeqCut => SiteKind::SeqLen,
             Why::SetCap => SiteKind::SetCap,
             Why::EncodingLimit | Why::EvalUncertain | Why::Form => SiteKind::Value,
+            Why::RuntimeEffect => SiteKind::RuntimeEffect,
+            Why::InvariantEffect => SiteKind::InvariantEffect,
             Why::Limit => SiteKind::Limit,
             Why::Cut => SiteKind::Cut,
             Why::Fingerprint => SiteKind::Fingerprint,
@@ -6602,7 +6615,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<T> {
         match eagerness {
             DomEagerness::Eager => {
-                if cx.fast_tool {
+                if cx.no_func_source {
                     return f(cx);
                 }
                 let prev = cx.demote_all_since;
@@ -20224,6 +20237,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(v)
     }
 
+    /// Stops only where TLC would perform an effect that the model cannot reproduce
+    fn runtime_effect(&self, cx: &mut Cx, op: &str, skipped: String) -> R<V> {
+        if self.with_effects(|b| b.trap(op)).is_none() {
+            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+        }
+        // a later check must not merge into one before this stop, or vice versa
+        cx.no_merge = true;
+        self.check(
+            cx,
+            skipped,
+            overflow(
+                Why::RuntimeEffect,
+                op,
+                format!("{op} is unsupported during search"),
+            ),
+        );
+        Ok(V::C(CV::Bool(true)))
+    }
+
     /// `n` applied to `args` as the evaluator computes it itself: TLC's operators, the
     /// standard modules' and the natively computed ones of the bundled modules
     fn apply_standard(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
@@ -20276,27 +20308,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             CV::Tup(vec![])
                         }));
                     }
-                    scope = bind(&scope, name, Bind::Val(value));
+                    if bags.len() == 1 {
+                        return self.ev(cx, &bind(&scope, name, Bind::Val(value)), body);
+                    }
+                    // keep the original argument's proof when rebinding its value.
+                    // a staged map alone does not prove TLC forced its domain
+                    let materialized = self.is_deeply_materialized(Some(cx), env, bag, 32);
+                    scope = bind_val(&scope, name, value, materialized);
                 }
-                return self.ev(cx, &scope, body);
+                // only the sum uses a synthetic constructor. Bags.addCounts raises
+                // a module error directly, after evaluating and validating both operands
+                let outer = std::mem::replace(&mut cx.no_func_source, true);
+                let result = self.ev(cx, &scope, body);
+                cx.no_func_source = outer;
+                return result;
             }
             crate::bundled::JAVA_OVERRIDE => {
                 let (op, params) = match args {
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
-                // a file TLC writes for each state stops the run where it is reached, so a
-                // model that never reaches it, such as an export in the disjunct after an
-                // invariant that holds, still checks
-                if crate::const_eval::Builtins::is_effect(op)
-                    && !self.read_builtins(|b| b.performs_effects())
-                {
-                    if self.with_effects(|b| b.trap(op)).is_none() {
-                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                    }
-                    self.check(cx, "false".into(), Kind::Error(Raise::Core));
-                    return Ok(V::C(CV::Bool(true)));
-                }
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op));
                 }
@@ -20308,6 +20339,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     args.push(self.ev(cx, env, p)?);
                     let orig = std::mem::take(&mut cx.fn_origins);
                     self.record_fn_norm(cx, &orig.flatten_conditional())?;
+                }
+                // TLC evaluates the arguments before entering the Java writer
+                if crate::const_eval::Builtins::is_effect(op)
+                    && !self.read_builtins(|b| b.performs_effects())
+                {
+                    return self.runtime_effect(cx, op, "false".into());
                 }
                 // which arguments TLC holds as functions, which some Java takes only as a
                 // tuple or record, though they are equal values
@@ -21027,28 +21064,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.tlc_eval_within_bound(x)?;
                 Ok(x.clone())
             }
-            // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
-            // any other value leaves the search going
+            // TLCGetSet tests identity with BoolValue.ValTrue, even for a non-Boolean
             ("TLCSet", [V::C(CV::Str(k)), v])
                 if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
             {
-                match v {
-                    V::C(CV::Bool(true)) => {
-                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                        }
-                        self.check(cx, "false".into(), Kind::Error(Raise::Core));
+                let skipped = match v {
+                    V::C(CV::Bool(true)) => "false".into(),
+                    V::B(stop) => format!("!({stop})"),
+                    V::E(u, code) if let Some(i) = u.idx.get(&CV::Bool(true)) => {
+                        format!("{code} != {i}")
                     }
-                    V::C(_) => {}
-                    v => {
-                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                        }
-                        let stop = bv(v)?;
-                        self.check(cx, format!("!({stop})"), Kind::Error(Raise::Core));
-                    }
-                }
-                Ok(V::C(CV::Bool(true)))
+                    V::H(h) => format!("{h} != {}", self.h_const(&CV::Bool(true))?),
+                    _ => return Ok(V::C(CV::Bool(true))),
+                };
+                self.runtime_effect(cx, "TLCSet(\"exit\")", skipped)
             }
             // a key that is never an integer or a string is TLC's error whatever value the
             // state gives it, before it reads anything the checker keeps
@@ -30705,6 +30734,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         } else {
             let x = self.ev(cx, env, a)?;
             let x_orig = std::mem::take(&mut cx.fn_origins);
+            // a finite filter can be staged in full even when TLC keeps it
+            // lazy. An empty subset never calls SetPredValue.member, but
+            // constructing the filter still evaluates its base
+            if op == "\\subseteq"
+                && self.is_const_empty(&x)
+                && let Ast::SetFilter(bound, _) = b
+                && self.held_written(env, &bound.set) == set_build::Held::Lazy
+            {
+                self.ev_set_parts(cx, env, b)?;
+                cx.fn_origins.clear();
+                cx.lazy_dom = None;
+                return Ok(C(CV::Bool(true)));
+            }
             let y = self.ev(cx, env, b)?;
             let y_lazy = cx.lazy_dom.take();
             let y_orig = std::mem::take(&mut cx.fn_origins);

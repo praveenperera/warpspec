@@ -998,10 +998,16 @@ fn counter_example(
     let state_set = (1..=states.len())
         .map(numbered)
         .collect::<Result<Vec<_>>>()?;
-    Ok(CV::rec(vec![
+    let mut fields = vec![
         ("state".into(), CV::set(state_set)),
         ("action".into(), CV::set(actions)),
-    ]))
+    ];
+    // TLC's `CounterExample` names `console` only when the search had already stopped, so
+    // printed no counterexample for this one
+    if ce["console"] == Value::Bool(false) {
+        fields.insert(1, ("console".into(), CV::Bool(false)));
+    }
+    Ok(CV::rec(fields))
 }
 
 /// One state as the trace printed it, `{field: TLA+ text}`, as the record TLC makes of it:

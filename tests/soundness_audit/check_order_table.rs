@@ -443,9 +443,9 @@ fn every_engine_checks_in_tlcs_order_or_refuses() {
     }
 }
 
-/// `warpspec tlc -continue` exits with TLC's last raise, here the CONSTRAINT error on the
-/// second initial state (exit 75), where `warpspec check --continue` exits with the
-/// highest-ranked failure it found, the false invariant on the first (exit 12)
+/// Both `warpspec check --continue` and `warpspec tlc -continue` exit with TLC's Init stop
+/// (here the CONSTRAINT error on the second initial state, exit 75) while keeping the earlier
+/// false initial invariant in `violations`
 #[test]
 fn check_continue_ranks_where_tlc_continue_takes_the_last_raise() {
     let case = &CASES[1];
@@ -455,8 +455,10 @@ fn check_continue_ranks_where_tlc_continue_takes_the_last_raise() {
     let (p, c) = write_spec(dir.path(), case.name, &tla, &cfg);
     for backend in BACKENDS {
         let (code, v) = check(&p, &c, backend, &["--continue".to_string()]);
-        assert_eq!(code, Some(12), "{backend}: {v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        assert_eq!(v["violations"][0]["kind"], "invariant", "{backend}: {v}");
+        assert_eq!(v["violations"][0]["name"], "Inv", "{backend}: {v}");
         let (code, text) = tlc(dir.path(), backend, &["-continue", case.name]);
         assert_eq!(code, Some(75), "{backend}: {text}");
     }

@@ -711,6 +711,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// `Print` (two values) or `PrintT` (one)
     fn print(&self, cx: &mut Cx, op: &str, vals: &[V]) -> R<()> {
         self.volatile();
+        if cx.mute_prints {
+            if cx.live {
+                return Err(
+                    "Print, PrintT or TLCSet inside ENABLED or a liveness PROPERTY is not supported"
+                        .into(),
+                );
+            }
+            let Some(on) = self.effect_condition(cx)? else {
+                return Ok(());
+            };
+            let mut o = Out {
+                tok: String::new(),
+                text: String::new(),
+                on: "true".into(),
+                muted: true,
+            };
+            for v in vals {
+                self.print_value(cx, &mut o, &on, v)?;
+            }
+            return Ok(());
+        }
         self.rt.note(op);
         if !cx.when.runs() {
             let mut parts = Vec::new();
@@ -741,6 +762,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             tok,
             text: String::new(),
             on: "true".into(),
+            muted: false,
         };
         for (i, v) in vals.iter().enumerate() {
             if i > 0 {
@@ -797,6 +819,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     .into(),
             );
         }
+        self.effect_condition(cx)
+    }
+
+    fn effect_condition(&self, cx: &mut Cx) -> R<Option<String>> {
         // the branch then unrolls, and each value of the domain is a slot of its own
         if !cx.family.is_empty() {
             return Err(
@@ -836,7 +862,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// Appends `s` to the print, printed where `on` holds
     fn put(&self, cx: &mut Cx, o: &mut Out, on: &str, s: &str) {
-        if s.is_empty() {
+        if o.muted || s.is_empty() {
             return;
         }
         if o.on != on {
@@ -848,6 +874,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// Passes the text gathered so far to the runtime, eight bytes a call
     fn flush(&self, cx: &mut Cx, o: &mut Out) {
+        if o.muted {
+            o.text.clear();
+            return;
+        }
         let text = std::mem::take(&mut o.text);
         for chunk in text.as_bytes().chunks(8) {
             let mut b = [0u8; 8];
@@ -879,14 +909,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         match v {
             V::C(c) => self.put(cx, o, on, &tlc_text(c)),
             V::I(c) => {
-                self.flush(cx, o);
-                o.tok = self.fresh(cx, "u64", format!("rt::pr_int({}, {on}, {c})", o.tok));
+                if !o.muted {
+                    self.flush(cx, o);
+                    o.tok = self.fresh(cx, "u64", format!("rt::pr_int({}, {on}, {c})", o.tok));
+                }
             }
             V::B(c) => {
-                let t = self.both(cx, on, c);
-                self.put(cx, o, &t, "TRUE");
-                let f = self.both(cx, on, &format!("!{c}"));
-                self.put(cx, o, &f, "FALSE");
+                if !o.muted {
+                    let t = self.both(cx, on, c);
+                    self.put(cx, o, &t, "TRUE");
+                    let f = self.both(cx, on, &format!("!{c}"));
+                    self.put(cx, o, &f, "FALSE");
+                }
             }
             V::E(u, c) => {
                 if u.list.len() > MAX_LISTED {
@@ -895,9 +929,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         u.list.len()
                     ));
                 }
-                for (j, x) in u.list.iter().enumerate() {
-                    let g = self.both(cx, on, &format!("{c} == {j}u64"));
-                    self.put(cx, o, &g, &tlc_text(x));
+                if !o.muted {
+                    for (j, x) in u.list.iter().enumerate() {
+                        let g = self.both(cx, on, &format!("{c} == {j}u64"));
+                        self.put(cx, o, &g, &tlc_text(x));
+                    }
                 }
             }
             V::Tup(xs) => {
@@ -1020,6 +1056,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 "printing a set of up to {n} members, past the {MAX_LISTED} a print lists"
             ));
         }
+        if o.muted {
+            return Ok(());
+        }
         self.put(cx, o, on, "{");
         // whether a member before this one is present, so this one follows a separator
         let mut before: Option<String> = None;
@@ -1104,6 +1143,7 @@ struct Out {
     tok: String,
     text: String,
     on: String,
+    muted: bool,
 }
 
 /// How TLC prints a function

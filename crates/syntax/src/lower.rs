@@ -290,10 +290,11 @@ pub struct Module {
     /// Where the right-hand side of each operator definition written in this module is, by
     /// name, which TLC names a POSTCONDITION and an action of a counterexample by
     pub body_ranges: HashMap<String, Range>,
-    /// The module's INSTANCEs in order, then those of LET expressions, which are brought to
-    /// module level under their own names (`LET I == INSTANCE M IN I!D` reads `I!D`), once
-    /// for each name
+    /// Module-level INSTANCEs in source order. Local instances stay in their LET
     pub instances: Vec<Instance>,
+    /// Number of lowered definitions before each module-level INSTANCE, so a lexical
+    /// expansion can bind its imports where the module declared them
+    pub instance_offsets: Vec<usize>,
     /// The declarations in source order
     pub decls: Vec<Decl>,
     /// For a definition brought in by [`expand`]: the module that defines it and its name

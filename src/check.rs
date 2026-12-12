@@ -468,9 +468,9 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         opts.generator.init = crate::generator::InitStates::Emitted;
     }
     let hide_trace = opts.no_trace;
-    if opts.no_trace
-        && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search))
-    {
+    // a POSTCONDITION reads the counterexample TLC passes it, which a continued search's
+    // deadlock has too, so the search keeps it while the report hides it
+    if opts.no_trace && (opts.generator.ints == Ints::Tlc || postconditions) {
         opts.no_trace = false;
     }
     // the flags a cold check's tier 0 ran beside, under which `interp::warm` looks for the
@@ -518,7 +518,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             let tried = log.steps.pop().expect("a widening led to this run");
             if let Some((&to, rest)) = n.rest.split_first() {
                 let step = widen::Step { to, ..tried };
-                eprintln!("warpspec: {}", step.describe());
+                crate::progress::diagnostic(step.describe());
                 opts.generator = to.apply(&n.flags);
                 log.steps.push(step);
                 narrow = Some(Narrow {
@@ -534,6 +534,17 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             log.refused = Some(format!("the wider layout does not generate: {first}"));
         } else if compiled {
             log.cause = widen::Cause::of(&verdict, &draft.overflow_sites, draft.level_overflow);
+            // a mixed predicate has an internal check name only the generated model uses
+            if let Some(widen::Cause::Site(site)) = &log.cause
+                && site.kind == widen::SiteKind::InvariantEffect
+                && site.at != site.detail
+                && let Verdict::EncodingLimit(OverflowSite::Invariant(name)) = &mut verdict
+            {
+                name.clone_from(&site.detail);
+                draft.runner = None;
+                draft.runner_log.clear();
+                draft.trace_text = None;
+            }
             // TLC's own error, which no layout settles
             if let Some(v) = widen::fingerprint_error(&verdict, log.cause.as_ref()) {
                 verdict = v;
@@ -550,7 +561,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
                             to,
                         };
                         // stderr either way, as the rerun changes what the report describes
-                        eprintln!("warpspec: {}", step.describe());
+                        crate::progress::diagnostic(step.describe());
                         let flags = opts.generator.clone();
                         opts.generator = to.apply(&flags);
                         log.steps.push(step);
@@ -687,8 +698,10 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             );
             note_to(&mut draft, &opts, n);
         }
+        // the POSTCONDITIONs read the traces above; the report shows none of them, a
+        // continued search's failures' included
         if hide_trace {
-            draft.clear_trace();
+            draft.hide_traces(&mut verdict);
         }
         // a trace the check hides is dumped nowhere either, nor one TLC failed printing or a
         // refused stop, before the postconditions that write -dumpTrace's files
@@ -710,6 +723,11 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             && let Err(e) = settle_dump(stage, dump, &mut draft)
         {
             verdict = Verdict::Stopped(Stop::new(StopKind::Runner, e));
+        }
+        // whatever stopped the check, before or after its search, one rule leaves its report
+        // with no part of an answer
+        if let Verdict::Stopped(stop) = &verdict {
+            draft.close_stop(stop.kind);
         }
         drop(possible);
         draft.auto_widen = Some((log, widen::Room::of(&opts.generator)));
@@ -979,9 +997,28 @@ fn settle_dump(stage: &Path, dump: &runner::StateDump, draft: &mut Draft) -> Res
     let fail = |e: std::io::Error| format!("writing {}: {e}", dump.path.display());
     match draft.possible_stop {
         None => {
-            // the scratch space may be on another file system than the dump
-            if stage.exists() {
-                std::fs::copy(stage, &dump.path).map_err(fail)?;
+            // the scratch space may be on another file system than the dump, so rename
+            // directly when possible, else copy into a sibling staging file in the destination
+            // directory and atomically rename it into place
+            if stage.exists() && std::fs::rename(stage, &dump.path).is_err() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let name = dump
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "dump".into());
+                let part = dump.path.with_file_name(format!(
+                    ".{name}.warpspec-{}-{}.part",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let res =
+                    std::fs::copy(stage, &part).and_then(|_| std::fs::rename(&part, &dump.path));
+                if res.is_err() {
+                    let _ = std::fs::remove_file(&part);
+                }
+                res.map_err(fail)?;
             }
             if let Some(s) = &mut d.dump_states {
                 s.path.clone_from(&dump.path);
@@ -1050,6 +1087,11 @@ fn simulated_constraint_error(
 /// successor where no pass told what TLC's replay of the step meets first, which gives
 /// TLC's exit: warpspec never reports TLC's 76 in its place
 fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
+    if let Verdict::Error(EvalError::ContinuedInvariant { name, raised }) = verdict {
+        return raised
+            .unsettled(name)
+            .map(|why| Stop::new(StopKind::Runner, why));
+    }
     let Verdict::Error(EvalError::Invariant { name, replay }) = verdict else {
         return None;
     };
@@ -1236,13 +1278,24 @@ fn after_search(
         _ => None,
     };
     let tlc_ints = opts.generator.ints == Ints::Tlc;
-    if !ctx.unsettled && crate::explain::applies(verdict, tlc_ints) {
+    if !ctx.unsettled && crate::explain::applies(verdict, draft.stopped_bfs.as_ref(), tlc_ints) {
         crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
     resolve_unknown_stop(draft, verdict);
-    if matches!(verdict, Verdict::Stopped(_)) {
-        return Ok(());
-    }
+    // tier 0 already evaluated `_POSSIBLE` predicates during its search in TLC's order, so it
+    // needs no search-time witness replay (only post-search finalizers when TLC runs them)
+    let needs_witness_replay = log.is_some() && draft.possible_registers.is_none();
+    let plan = match crate::postcondition::AfterSearch::for_run(
+        draft.mode,
+        verdict,
+        needs_witness_replay,
+        ctx.postconditions,
+        draft.rebuild.is_some(),
+        draft.then_deadlocked,
+    ) {
+        crate::postcondition::AfterSearch::Nothing => return Ok(()),
+        crate::postcondition::AfterSearch::Format(plan) => plan,
+    };
     if raised.is_some() {
         // TLC's simulator checks each successor's INVARIANTs, and the `[][A]_v` conjuncts of
         // its PROPERTIES unless --skip-liveness, before the constraints
@@ -1252,16 +1305,6 @@ fn after_search(
             || (!opts.generator.skip_liveness && !cfg.properties.is_empty());
         simulated_constraint_error(raised, successor_checks)?;
     }
-    // tier 0 already evaluated `_POSSIBLE` predicates during its search in TLC's order, so it
-    // needs no search-time witness replay (only post-search finalizers when TLC runs them)
-    let needs_witness_replay = log.is_some() && draft.possible_registers.is_none();
-    let plan = crate::postcondition::Plan::for_run(
-        draft.mode,
-        verdict,
-        needs_witness_replay,
-        ctx.postconditions,
-        draft.rebuild.is_some(),
-    );
     // search-time `_POSSIBLE` witness replay runs before trace formatting and post-search
     // finalizers whenever post-search finalizers are skipped (e.g. a trace rebuild error or
     // search error), so a rebuild error never hides an earlier `_POSSIBLE` stop
@@ -1343,7 +1386,7 @@ fn next_room(
     // an error TLC raises, a value of a kind the encoding lacks, or a successor forked past
     // what a run counts, is no layout's to hold
     let fixed = matches!(cause, widen::Cause::EvalError | widen::Cause::Fork)
-        || matches!(cause, widen::Cause::Site(s) if matches!(s.kind, widen::SiteKind::Value | widen::SiteKind::Fingerprint));
+        || matches!(cause, widen::Cause::Site(s) if matches!(s.kind, widen::SiteKind::Value | widen::SiteKind::Fingerprint | widen::SiteKind::RuntimeEffect | widen::SiteKind::InvariantEffect));
     if !opts.auto_widen || fixed {
         return Err(None);
     }
@@ -1575,7 +1618,7 @@ fn run_ready(
             );
         }
     };
-    let mut parsed = output.parse_outcome();
+    let mut parsed = output.parse_outcome(&report.overflow_sites);
     // the runner names an overflow beside the invariant a level failed in its typed stop record,
     // whose successor may fail an invariant TLC checks first
     let rerun_overflow = parsed.level_overflow;
@@ -1593,6 +1636,7 @@ fn run_ready(
         report.lasso_trace = parsed.lasso_trace;
         report.trace_text = parsed.trace_text;
         report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
+        report.then_deadlocked = parsed.then_deadlocked;
     }
     if let Some(s) = settled {
         if sim_replay {
@@ -1822,6 +1866,7 @@ fn prepare_with_generate(
         let stop = cancel.clone();
         let tier0 = warpspec_interp::Cancel::default();
         let usable = tier0.clone();
+        let racing = race.clone();
         speculative = Some(Speculative {
             run: Some(std::thread::spawn(move || {
                 let outcome = generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop));
@@ -1831,6 +1876,10 @@ fn prepare_with_generate(
                     .is_ok_and(|g| !g.generated.effects.any_skipped())
                 {
                     usable.cancel();
+                } else if let (Some(race), Err(failure)) = (racing, &outcome)
+                    && let Some(reason) = &failure.refusal
+                {
+                    race.refused(reason);
                 }
                 outcome
             })),
@@ -1864,10 +1913,7 @@ fn prepare_with_generate(
     if matches!(backend, Backend::Cpu) && opts.frontier.is_some() {
         // only the auto choice gets here: clap refuses --frontier with --cpu
         let n = "--frontier sizes the GPU frontier; the CPU run ignores it".to_string();
-        if opts.progress {
-            eprintln!("warpspec: note: {n}");
-        }
-        report.notes.push(n);
+        note_to(report, opts, n);
     }
     describe(report, opts, &backend);
     if opts.dfid.is_some() && matches!(opts.threads, Threads::Fixed(n) if n.get() > 1) {
@@ -1922,7 +1968,7 @@ fn prepare_with_generate(
         // TLC's Init check order (e.g. --simulate checks invariants before a CONSTRAINT error)
         Err(f) => {
             refuse_init_cut(opts, f.init_cut)?;
-            report.prints = f.prints;
+            report.set_startup_prints(f.prints);
             report.generator_effects = Some(f.effects);
             return Ok(Prep::Done(*f.verdict));
         }
@@ -1964,10 +2010,7 @@ fn prepare_with_generate(
         }
     });
     for n in &generated.notes {
-        if opts.progress {
-            eprintln!("warpspec: note: {n}");
-        }
-        report.notes.push(n.clone());
+        note_to(report, opts, n.clone());
     }
     // only the breadth-first search records a graph for the liveness pass; the others check the
     // PROPERTIES on concrete behaviors or refuse temporal ones
@@ -1984,7 +2027,7 @@ fn prepare_with_generate(
     // what follows, which TLC's -continue checks too, and which its -dfid and -simulate,
     // computing all of Init first, partly do
     refuse_init_cut(opts, generated.init_cut)?;
-    report.prints = generated.prints.clone();
+    report.set_startup_prints(generated.prints.clone());
     report.overflow_sites = generated.sites.clone();
     report.no_next_action = generated.no_next_action;
     report.effects = !generated.effects.is_empty();
@@ -3260,7 +3303,7 @@ pub(crate) fn without_trace(
 
 pub(crate) fn note_to(report: &mut Draft, opts: &CheckOptions, n: String) {
     if opts.progress {
-        eprintln!("warpspec: note: {n}");
+        crate::progress::diagnostic(format!("note: {n}"));
     }
     report.notes.push(n);
 }
@@ -3526,5 +3569,30 @@ mod tests {
         assert!(draft.trace.is_none());
         assert!(draft.trace_text.is_none());
         assert!(draft.rebuild.is_none());
+    }
+
+    #[test]
+    fn settle_dump_publishes_atomically_without_leaving_staging_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stage = dir.path().join("stage.dump");
+        let target = dir.path().join("out.dump");
+        std::fs::write(&stage, "State 1:\nx = 0\n").expect("write stage");
+        let dump = runner::StateDump {
+            path: target.clone(),
+            format: runner::DumpFormat::States,
+        };
+        let mut draft = Draft::new(None);
+        settle_dump(&stage, &dump, &mut draft).expect("settle dump");
+        assert!(!stage.exists());
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read target"),
+            "State 1:\nx = 0\n"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["out.dump"]);
     }
 }

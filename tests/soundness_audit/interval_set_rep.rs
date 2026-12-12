@@ -1258,3 +1258,421 @@ Con == x = 0
         );
     }
 }
+
+/// TLC writes [0] in Init or [3] in Inv and passes with 5 generated, 4 distinct, depth 4.
+/// With TLCSet("exit", TRUE) it stops successfully after generating the second state.
+/// A model that cannot perform these calls must stop at the call before any later failure
+#[test]
+fn runtime_effects_stop_in_evaluation_order() {
+    use crate::harness::{counts, json, warpspec};
+    use crate::support::arg;
+
+    let tla = r#"---- MODULE Effects ----
+EXTENDS Naturals, TLC, Json, CSV, CBOR
+VARIABLE x
+Write == JsonSerialize("late.json", <<x>>)
+Fail == Assert(x < 3, "earlier")
+Init == x = 0
+WriteInit == x = 0 /\ Write
+BadInit == x = 0 /\ Write /\ Assert(x # 0, "later")
+Next == x' = (x + 1) % 4
+Exit == Next /\ TLCSet("exit", TRUE)
+Guarded == Next /\ TLCSet("exit", x = 2) /\ Assert(x # 2, "later")
+Skip == Next /\ TLCSet("exit", FALSE) /\ TLCSet("exit", 1) /\ TLCSet("exit", x)
+Inv == x < 3 \/ Write
+After == x < 3 \/ (Write /\ Fail)
+Before == x < 3 \/ (Fail /\ Write)
+Unreached == x < 4 \/ Write
+Csv == x < 3 \/ CSVWriteRecord([a |-> x], ",", FALSE, "late.csv")
+Cbor == x < 3 \/ CBORSerialize("late.cbor", x)
+Bad == Write /\ Assert(x # 0, "later")
+Prune == x # 0
+====
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let spill = dir.path().join("spill");
+    let compact = ["--compact", "32", "--skip-liveness"];
+    let spilled = [
+        compact.as_slice(),
+        &["--spill", arg(&spill), "--spill-ram", "0"],
+    ]
+    .concat();
+    for (init, next, rest, exit) in [
+        ("WriteInit", "Next", "", 1),
+        ("BadInit", "Next", "", 1),
+        ("Init", "Next", "CONSTRAINT Bad", 1),
+        ("Init", "Next", "VIEW Bad", 1),
+        ("Init", "Next", "CONSTRAINT Prune\nINVARIANT Bad", 1),
+        ("Init", "Next", "INVARIANT Inv", 1),
+        ("Init", "Next", "INVARIANT After", 1),
+        ("Init", "Next", "INVARIANT Before", 76),
+        ("Init", "Next", "INVARIANT Csv", 1),
+        ("Init", "Next", "INVARIANT Cbor", 1),
+        ("Init", "Exit", "", 1),
+        ("Init", "Guarded", "", 1),
+        ("Init", "Skip", "INVARIANT Unreached", 0),
+    ] {
+        let cfg = format!("INIT {init}\nNEXT {next}\n{rest}\n");
+        let (spec, conf) = write_spec(dir.path(), "Effects", tla, &cfg);
+        for (backend, extra) in [
+            (AUTO_COLD, &[][..]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", compact.as_slice()),
+            ("jit", spilled.as_slice()),
+        ] {
+            let out = warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .args(extra)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{cfg} on {backend} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(exit), "{at}");
+            match exit {
+                0 => {
+                    assert_eq!(v["result"], "ok", "{at}");
+                    assert_eq!(counts(&v), (4, 5, 4), "{at}");
+                }
+                1 => {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert!(v["violation"].is_null(), "{at}");
+                }
+                76 => {
+                    assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                    assert_eq!(v["trace"][3]["tla"]["x"], "3", "{at}");
+                }
+                _ => unreachable!(),
+            }
+            for file in ["late.json", "late.csv", "late.cbor"] {
+                assert!(!dir.path().join(file).exists(), "{file} written: {at}");
+            }
+        }
+    }
+}
+
+// TLC -continue stops at Quit with three generated and three distinct states. It reports
+// Early once and never reaches Late. A full search would count Early again at x = 5
+#[test]
+fn continued_runtime_effects_cut_off_later_results() {
+    use crate::harness::{counts, json, warpspec};
+    use crate::support::arg;
+    let tla = r#"---- MODULE ExitTest ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+ASSUME CSVWrite("%s", <<1>>, "rows.csv")
+Init == x = 0
+Next == x' = (x + 1) % 6
+Quit == x # 2 \/ TLCSet("exit", TRUE)
+NoQuit == x # 2 \/ TLCSet("exit", FALSE)
+Early == x # 1 /\ x # 5
+Late == x # 4
+Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
+====
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("rows.csv");
+    for (invs, extra, earlier) in [
+        ("Quit Late", &[][..], Some(&[][..])),
+        ("Early Quit Late", &[], Some(&["Early"][..])),
+        ("Early Quit Late", &["--no-trace"], Some(&["Early"][..])),
+        ("Early Quit Late", &["--trace-limit", "1"], None),
+        ("NoQuit Late", &[], None),
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT {invs}\nPOSTCONDITION Post\n");
+        let (p, c) = write_spec(dir.path(), "ExitTest", tla, &cfg);
+        for backend in [AUTO_COLD, "jit", "rustc"] {
+            let out = warpspec(&[
+                "check",
+                arg(&p),
+                arg(&c),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--continue",
+                "--json",
+            ])
+            .args(extra)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{invs} {extra:?} on {backend}: {v}");
+            assert_eq!(std::fs::read(&csv).unwrap(), b"1\n", "{at}");
+            std::fs::remove_file(&csv).unwrap();
+            if invs == "NoQuit Late" {
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["violation"]["property"], "Late", "{at}");
+                assert_eq!(counts(&v), (6, 7, 6), "{at}");
+                assert_eq!(v["trace"][4]["vars"]["x"], 4, "{at}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            for field in [
+                "runner",
+                "violation",
+                "violations",
+                "trace",
+                "stats",
+                "auto_widen",
+                "postcondition",
+            ] {
+                assert!(v[field].is_null(), "{field}: {at}");
+            }
+            assert!(!v.to_string().contains("Late"), "{at}");
+            assert!(!v.to_string().contains("AFTER"), "{at}");
+            if let Some(names) = earlier {
+                assert_eq!(
+                    v["invariants_before_stop"],
+                    serde_json::json!(names),
+                    "{at}"
+                );
+                for k in ["depth", "generated", "distinct"] {
+                    assert_eq!(v["compiled_bfs"][k], 3, "{at}");
+                }
+            } else {
+                assert!(v["compiled_bfs"].is_null(), "{at}");
+                assert!(v["invariants_before_stop"].is_null(), "{at}");
+            }
+        }
+    }
+}
+
+// Java stops at Real with x = 0, 1 and at the failed action with x = 0, 1, 2.
+// Reversing the order reaches exit first, before the later assertion or Late
+#[test]
+fn continued_effects_respect_mixed_failure_order() {
+    use crate::support::tlc;
+    let tla = r#"---- MODULE Mixed ----
+EXTENDS Naturals, TLC
+VARIABLE x, f
+Init == x = 0 /\ f = ({1} \X {2})
+Next == x' = (x + 1) % 6 /\ f' = IF x = 5 THEN {} ELSE f
+TypeOK == x \in 0..5 /\ f \in SUBSET ({1} \X {2})
+Real == Assert(x # 1, "first") /\ (x # 2 \/ TLCSet("exit", TRUE)) /\ (x # 3 \/ <<1,2>> \in f)
+Active == Assert(x # 5, "after") /\ (x # 2 \/ TLCSet("exit", TRUE)) /\ (x # 3 \/ <<1,2>> \in f)
+Plain == (x # 2 \/ <<1,2>> \in f) /\ (x # 7 \/ TLCSet("exit", TRUE))
+Before == (x # 2 \/ <<1,2>> \in f) /\ (x # 3 \/ TLCSet("exit", TRUE))
+Late == x # 4
+NextFirst == Next \/ (x = 2 /\ TLCSet("exit", TRUE) /\ UNCHANGED <<x,f>>) \/ (x = 3 /\ Assert(FALSE, "later") /\ UNCHANGED <<x,f>>)
+NextSecond == Next \/ (x = 3 /\ TLCSet("exit", TRUE) /\ UNCHANGED <<x,f>>) \/ (x = 2 /\ Assert(FALSE, "first") /\ UNCHANGED <<x,f>>)
+NextShared == NextSecond \/ (x = 2 /\ 1 \div (x - 2) = 0 /\ UNCHANGED <<x,f>>)
+Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
+====
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let model = |next, inv| {
+        let cfg =
+            format!("INIT Init\nNEXT {next}\nINVARIANT TypeOK {inv} Late\nPOSTCONDITION Post\n");
+        write_spec(dir.path(), "Mixed", tla, &cfg)
+    };
+    let opts = ["--threads", "1", "--continue"].map(String::from);
+    for (next, inv, total, path) in [
+        ("Next", "Real", 2, &[0, 1][..]),
+        ("Next", "Active", 3, &[]),
+        ("NextFirst", "", 4, &[]),
+        ("NextSecond", "", 4, &[0, 1, 2]),
+        ("NextShared", "", 4, &[0, 1, 2]),
+    ] {
+        let (p, c) = model(next, inv);
+        let exit = if path.is_empty() { 1 } else { 14 };
+        for backend in [AUTO_COLD, "jit", "rustc"] {
+            for trace in [true, false] {
+                let mut args = opts.to_vec();
+                if !trace {
+                    args.push("--no-trace".into());
+                }
+                let (code, v) = check(&p, &c, backend, &args);
+                let at = format!("{next} {inv} {backend} {trace}: {v}");
+                assert_eq!(code, Some(exit), "{at}");
+                for k in ["depth", "generated", "distinct"] {
+                    assert_eq!(v["compiled_bfs"][k], total, "{at}");
+                }
+                for k in [
+                    "runner",
+                    "violations",
+                    "stats",
+                    "postcondition",
+                    "auto_widen",
+                ] {
+                    assert!(v[k].is_null(), "{at}");
+                }
+                assert!(!v.to_string().contains("Late"), "{at}");
+                assert!(!v.to_string().contains("AFTER"), "{at}");
+                assert!(!v.to_string().contains("(runtime effect)"), "{at}");
+                if path.is_empty() {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                } else {
+                    assert_eq!(
+                        v["error"]["kind"],
+                        if inv == "Real" {
+                            "evaluation"
+                        } else {
+                            "assert"
+                        },
+                        "{at}"
+                    );
+                }
+                if trace && !path.is_empty() {
+                    let xs: Vec<_> = v["trace"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s["vars"]["x"].as_i64().unwrap())
+                        .collect();
+                    assert_eq!(xs, path, "{at}");
+                } else {
+                    assert!(v["trace"].is_null(), "{at}");
+                }
+            }
+        }
+        for tool in [false, true] {
+            let mut args = vec!["-continue", "-config", "Mixed.cfg", "Mixed.tla"];
+            if tool {
+                args.insert(0, "-tool");
+            }
+            let (code, text) = tlc(dir.path(), "jit", &args);
+            assert_eq!(code, Some(exit), "{text}");
+            for forbidden in [
+                "Late",
+                "AFTER",
+                "(runtime effect)",
+                "Model checking completed",
+            ] {
+                assert!(!text.contains(forbidden), "{text}");
+            }
+            let xs: Vec<_> = text
+                .lines()
+                .filter_map(|s| s.trim().strip_prefix("/\\ x = "))
+                .map(|x| x.parse::<i64>().unwrap())
+                .collect();
+            assert_eq!(xs, path, "{text}");
+            assert!(
+                text.contains(&format!(
+                    "{total} states generated, {total} distinct states found"
+                )),
+                "{text}"
+            );
+        }
+    }
+    // TLC's -continue finds Late false at x = 4 on both cycles and Plain false at x = 2 on
+    // the second, once f is empty, then runs the POSTCONDITION and exits 0 (13 generated, 12
+    // distinct). The compiled Plain leaves the encoding at x = 2 on the first cycle, which no
+    // wider layout holds. That is where the ordered replay places the first stop it cannot
+    // judge, so the check stops there with exit 1 rather than answer past it
+    let (p, c) = model("Next", "Plain");
+    let (code, v) = check(&p, &c, "jit", &opts);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    assert_eq!(v["error"]["invariant"], "Plain", "{v}");
+    assert_eq!(v["compiled_bfs"]["generated"], 3, "{v}");
+    assert_eq!(v["invariants_before_stop"], serde_json::json!([]), "{v}");
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+    assert!(!v.to_string().contains("Late"), "{v}");
+    let (p, c) = model("Next", "Before");
+    let (code, v) = check(&p, &c, "jit", &opts);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["invariant"], "Before", "{v}");
+    assert_eq!(
+        v["auto_widen"]["steps"].as_array().map(Vec::len),
+        Some(3),
+        "{v}"
+    );
+    assert_eq!(v["compiled_bfs"]["generated"], 3, "{v}");
+    let (p, c) = model("Next", "Active");
+    let (code, v) = check(&p, &c, "jit", &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["invariant"], "Active", "{v}");
+    assert_eq!(v["error"]["cause"]["kind"], "invariant_effect", "{v}");
+    assert!(!v.to_string().contains("(runtime effect)"), "{v}");
+    assert!(v["auto_widen"].is_null(), "{v}");
+    let (p, c) = model("NextSecond", "");
+    let mut args = opts.to_vec();
+    args.extend(["--trace-limit", "1"].map(String::from));
+    let (code, v) = check(&p, &c, "jit", &args);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "runner", "{v}");
+    assert!(v["compiled_bfs"].is_null() && v["trace"].is_null(), "{v}");
+}
+
+// A spilled search has no ordered replay. Neither the first action error seen by
+// a worker nor a shorter trace is proof that it preceded an unsupported operation
+#[test]
+fn continued_effects_require_order_after_spill() {
+    use crate::harness::counts;
+    let tla = r#"---- MODULE Spill ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 600
+NextGroup == Next \/ (x = 510 /\ Assert(FALSE, "earlier") /\ x' = x) \/ (x = 520 /\ TLCSet("exit", TRUE) /\ x' = x)
+Quit == x # 510 \/ TLCSet("exit", TRUE)
+Late == x # 550
+Early == x # 0
+Start == x # 0 \/ TLCSet("exit", TRUE)
+====
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let opts = [
+        "--threads",
+        "1",
+        "--continue",
+        "--int-bits",
+        "12",
+        "--auto-ram",
+        "4096",
+    ]
+    .map(String::from);
+    for (next, inv) in [
+        ("Next", "Late"),
+        ("Next", "Quit Late"),
+        ("NextGroup", "Late"),
+        ("Next", "Early Start Late"),
+    ] {
+        let cfg = format!("INIT Init\nNEXT {next}\nINVARIANT {inv}\n");
+        let (p, c) = write_spec(dir.path(), "Spill", tla, &cfg);
+        let (code, v) = check(&p, &c, "jit", &opts);
+        if next == "Next" && inv == "Late" {
+            assert_eq!(code, Some(12), "{v}");
+            assert_eq!(v["runner"]["extra"]["auto"]["spilled"], true, "{v}");
+            assert_eq!(counts(&v), (600, 601, 600), "{v}");
+            assert_eq!(v["trace"][550]["vars"]["x"], 550, "{v}");
+            continue;
+        }
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        for k in ["trace", "runner", "violations", "stats"] {
+            assert!(v[k].is_null(), "{v}");
+        }
+        if inv == "Early Start Late" {
+            assert_eq!(
+                v["invariants_before_stop"],
+                serde_json::json!(["Early"]),
+                "{v}"
+            );
+            for k in ["generated", "distinct", "depth"] {
+                assert_eq!(v["compiled_bfs"][k], 1, "{v}");
+            }
+        } else {
+            assert!(
+                v["compiled_bfs"].is_null() && v["invariants_before_stop"].is_null(),
+                "{v}"
+            );
+            assert!(
+                v["error"]["message"].as_str().unwrap().contains("order"),
+                "{v}"
+            );
+        }
+    }
+}

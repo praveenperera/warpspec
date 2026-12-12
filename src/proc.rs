@@ -85,6 +85,11 @@ struct Running {
 }
 
 impl Cancel {
+    /// Whether the caller or its memory watchdog stopped this run
+    pub(crate) fn cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
     /// Kills the running child's group, and any child started from now on
     pub fn cancel(&self) {
         let mut r = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -465,6 +470,9 @@ mod unix {
         signal_groups(libc::SIGKILL);
         if defer {
             return;
+        }
+        if sig == libc::SIGTERM {
+            crate::progress::interrupt::write();
         }
 
         // die of the signal itself, so the shell sees 128 + sig

@@ -342,6 +342,32 @@ fn agrees_with_successors(m: &Module, it: &Interp, s: &[u64], t: &Traced) -> Res
     Ok(())
 }
 
+/// A mixed invariant uses separate checked indexes for its effect and its ordinary
+/// overflow. Its assertion, false result and successful branches keep their own codes
+#[test]
+fn trace_kernels_preserve_runtime_effect_order() {
+    let m = model("runtime_effect");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let codes = [
+        0,
+        warpspec_abi::INV_EVAL_ERROR | 3,
+        warpspec_abi::INV_OVERFLOW | 2,
+        warpspec_abi::INV_OVERFLOW | 3,
+        3,
+        0,
+    ];
+    for (x, code) in codes.into_iter().enumerate() {
+        // the set's one member occupies bit 3, above x
+        let s = [8 | x as u64];
+        let want = interp_traced(&m, &it, &s).expect("interpreter trace");
+        assert_eq!(want.code, code, "x = {x}");
+        assert_eq!(want.kept[0].3, codes[(x + 1) % codes.len()]);
+        agrees_with_successors(&m, &it, &s, &want).expect("successors agree");
+        assert_eq!(ptx_traced(&p, m.meta.words, 1, &s), Some(want), "x = {x}");
+    }
+}
+
 /// The trace kernels give every model's successors in `successors`' order with their slots,
 /// fingerprints and codes, and the pruned ones that fail an invariant with their slots and
 /// cursors, on reachable states and on flipped ones

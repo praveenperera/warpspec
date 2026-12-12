@@ -178,14 +178,16 @@ fn every_kind_of_report_matches_the_schema() {
             "--cpu",
             "--continue",
         ],
-        12,
-        "violation",
+        11,
+        "deadlock",
     );
-    assert!(
-        continued["violations"]
-            .as_array()
-            .is_some_and(|f| f.len() >= 2)
+    // TLC's -continue meets NotTwo at x = 2, then stops at the deadlock at x = 11
+    assert_eq!(
+        continued["invariants_before_stop"],
+        serde_json::json!(["NotTwo"])
     );
+    assert_eq!(continued["compiled_bfs"]["distinct"], 5);
+    assert_eq!(continued["compiled_bfs"]["queue"], 1);
 
     let dot = target().join("schema-test.dot");
     let diagnosed = check(
@@ -373,7 +375,12 @@ fn every_kind_of_report_matches_the_schema() {
         255,
         "error",
     );
-    assert_eq!(skipped["violations"][0]["kind"], "next_evaluation");
+    // TLC's -continue stops at the error, after the successor x = 3 x = 2 generated first,
+    // so it finds no deadlock there (4 generated, 4 distinct, 1 left)
+    assert_eq!(skipped["error"]["kind"], "next_evaluation");
+    assert_eq!(skipped["invariants_before_stop"], serde_json::json!([]));
+    assert_eq!(skipped["compiled_bfs"]["generated"], 4);
+    assert_eq!(skipped["compiled_bfs"]["queue"], 1);
 
     // TLC's integer errors under --tlc-ints carry fields of their own
     let ints = "tests/specs/tlc_ints";
@@ -535,6 +542,232 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(no_cfg["error"]["kind"], "config");
     let usage = check(&v, &["--no-such-flag"], 1, "stopped");
     assert_eq!(usage["error"]["kind"], "usage");
+}
+
+/// Asserts that `report`, a stop at a runtime effect or a check the interpreter declined
+/// once it ran, carries no answer: no totals, violation, simulation, postcondition or tier-0
+/// check, and of its prints only the `startup` ones TLC prints before any verdict. Only a
+/// compiled search that met its own encoding limit reports what it did on the way, the path
+/// and prints up to the stop, beside the partial `compiled_bfs` and `invariants_before_stop`
+/// any compiled stop may give, which the schema describes apart
+fn assert_closed_stop(report: &Value, startup: usize) {
+    assert_eq!(report["result"], "stopped", "{report:#}");
+    assert_eq!(report["exit_code"], 1, "{report:#}");
+    for field in [
+        "stats",
+        "stopped_bfs",
+        "violation",
+        "violations",
+        "lasso_trace",
+        "simulation",
+        "postcondition",
+    ] {
+        assert!(report[field].is_null(), "{field}: {report:#}");
+    }
+    assert_ne!(report["tier0"]["outcome"], "checked", "{report:#}");
+    if report["error"]["kind"] != "encoding_overflow" {
+        assert!(report["trace"].is_null(), "{report:#}");
+        let prints = report["prints"].as_array().map(Vec::len);
+        assert_eq!(prints, Some(startup), "{report:#}");
+    }
+}
+
+/// The interpreter alone checks a model whose ALIAS and POSTCONDITION read a random startup
+/// value, which the evaluations after the check cannot draw again, so it stops: the trace,
+/// prints and totals of the search it ran are never the report's. The constant
+/// POSTCONDITION's print at startup stays, as TLC makes it before its search. A simulation
+/// refuses the draw before startup and leaves nothing
+#[test]
+fn a_refused_interpreter_check_leaves_a_closed_stop() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Redraw.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Redraw ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Pick == RandomElement(1..5)
+Init == x = 0
+Next == x < 3 /\ PrintT(<<"step", x>>) /\ x' = x + 1
+Inv == x < 2
+Alias == [x |-> x, pick |-> Pick]
+Post == PrintT(<<"POST", Pick>>)
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Alias\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let base = [
+        spec.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        "--cpu",
+        "--cpu-backend",
+        "interp",
+    ];
+    // the simulator refuses the draw before startup prints anything; the search makes the
+    // startup print and is declined only after it
+    for (extra, startup) in [
+        (&[][..], 1),
+        (&["--simulate", "--num-traces", "3", "--seed", "1"][..], 0),
+    ] {
+        let args = [&base[..], extra].concat();
+        let report = check_tier0(&v, &args, &[], 1, "stopped");
+        assert_closed_stop(&report, startup);
+        if startup == 1 {
+            let post = report["prints"][0].as_str().unwrap_or_default();
+            assert!(post.starts_with("<<\"POST\", "), "{report:#}");
+        }
+        assert_eq!(report["error"]["kind"], "generation", "{report:#}");
+        assert!(report["compiled_bfs"].is_null(), "{report:#}");
+    }
+}
+
+/// Under `--continue`, `x = 1` fails to evaluate `Next` before it generates a successor and
+/// TLC finds it deadlocked: the report names the error beside the deadlock, and a
+/// POSTCONDITION that reads the counterexample of that stop runs on it. With the trace cut
+/// short of the deadlock, the interpreter's check stops at the POSTCONDITION it cannot give
+/// that counterexample, and leaves none of the search it ran in its report
+#[test]
+fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Raise.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Raise ----
+EXTENDS Naturals, TLC, FiniteSets, TLCExt
+VARIABLE x
+Init == x = 0
+Next == \/ x = 0 /\ x' \in {1, 10}
+        \/ x = 1 /\ x' = 1 \div (x - 1)
+        \/ x = 10 /\ x' = 11
+Early == x # 10
+Post == Cardinality(CounterExample.state) = 2
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Early\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    let base = [
+        spec.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        "--cpu",
+        "--continue",
+        "--threads",
+        "1",
+        "--cpu-backend",
+    ];
+    for backend in ["interp", "jit"] {
+        let args = [&base[..], &[backend]].concat();
+        let report = check_tier0(&v, &args, &[], 11, "deadlock");
+        assert_eq!(
+            report["error_before_stop"]["kind"], "next_evaluation",
+            "{report:#}"
+        );
+        assert_eq!(
+            report["invariants_before_stop"],
+            serde_json::json!(["Early"]),
+            "{report:#}"
+        );
+        assert_eq!(
+            report["trace"].as_array().map(Vec::len),
+            Some(2),
+            "{report:#}"
+        );
+        assert_eq!(
+            report["postcondition"]["checked"][0]["outcome"], "true",
+            "{report:#}"
+        );
+    }
+
+    let args = [&base[..], &["interp", "--trace-limit", "1"]].concat();
+    let report = check_tier0(&v, &args, &[], 1, "stopped");
+    assert_closed_stop(&report, 0);
+    assert_eq!(report["error"]["kind"], "generation", "{report:#}");
+    let said = report["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("POSTCONDITION reads as CounterExample"),
+        "{report:#}"
+    );
+    assert!(report["compiled_bfs"].is_null(), "{report:#}");
+    assert!(report.get("invariants_before_stop").is_none(), "{report:#}");
+    assert!(report.get("error_before_stop").is_none(), "{report:#}");
+}
+
+#[test]
+fn runtime_effect_stops_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Effects.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Effects ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 6
+Exit == Next /\ TLCSet("exit", TRUE)
+Early == x # 1
+Quit == x # 2 \/ TLCSet("exit", TRUE)
+Late == x # 4
+====
+"#,
+    )
+    .unwrap();
+    let stopped = |config: &str, flags: &[&str]| {
+        std::fs::write(&cfg, config).unwrap();
+        let mut args = vec![
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+        ];
+        args.extend_from_slice(flags);
+        let report = check(&v, &args, 1, "stopped");
+        assert_eq!(report["cpu_backend"], "jit", "{report}");
+        assert_closed_stop(&report, 0);
+        report
+    };
+
+    let continued = "INIT Init\nNEXT Next\nINVARIANT Early Quit Late\n";
+    let ordered = stopped(continued, &["--continue"]);
+    assert_eq!(
+        ordered["invariants_before_stop"],
+        serde_json::json!(["Early"])
+    );
+    assert_eq!(ordered["compiled_bfs"]["generated"], 3);
+    assert_eq!(ordered["compiled_bfs"]["distinct"], 3);
+    assert_eq!(ordered["compiled_bfs"]["depth"], 3);
+    assert!(ordered["stats"].is_null() && ordered["violations"].is_null());
+
+    // without enough replay to order the failures, even an empty list would claim too much
+    let unknown = stopped(continued, &["--continue", "--trace-limit", "1"]);
+    assert!(unknown.get("invariants_before_stop").is_none(), "{unknown}");
+    assert!(unknown["compiled_bfs"].is_null(), "{unknown}");
+
+    for (config, kind) in [
+        ("INIT Init\nNEXT Exit\n", "runtime_effect"),
+        ("INIT Init\nNEXT Next\nINVARIANT Quit\n", "invariant_effect"),
+    ] {
+        let report = stopped(config, &[]);
+        assert_eq!(report["error"]["cause"]["kind"], kind, "{report}");
+        assert!(report.get("invariants_before_stop").is_none(), "{report}");
+    }
 }
 
 #[test]

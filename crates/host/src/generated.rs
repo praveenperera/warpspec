@@ -1126,6 +1126,10 @@ pub struct Stopped {
     /// `keepCallStack`: a cleared flag skips TLC's replay, so the error's recorded code gives
     /// the exit ([`warpspec_abi::check_order::KeepCallStack`])
     pub keep_call_stack: crate::check_order::KeepCallStack,
+    /// With deadlock checking, the error computing a successor stopped the state's expansion
+    /// before Next generated any successor, so TLC checked the state for a deadlock too, which
+    /// prints nothing more but runs the POSTCONDITIONs over the trace to it
+    pub then_deadlocked: bool,
 }
 
 /// What TLC had counted where an error stopped its breadth-first search
@@ -1220,7 +1224,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
             // `traced` settles where TLC meets an invariant's failure
             let raised_on = if matches!(cause, Cause::Invariant { .. }) { RaisedOn::Unknown } else { RaisedOn::Kept };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default() }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false }))
         }
         None => check_err(err),
     }
@@ -1453,6 +1457,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
                 cutoff: cutoff.map(Cutoff::Init),
                 replay: None,
                 keep_call_stack: Default::default(),
+                then_deadlocked: false,
             }))
         }
         None => check_err(stop.fail.err),
@@ -1791,15 +1796,27 @@ pub(crate) fn traced<P: Spec>(
         {
             stop.rebuild = Some(TraceRebuild::RecoverUnknown);
         }
+        // TLC checks a state whose expansion raised before Next generated any successor for
+        // a deadlock too, which runs the POSTCONDITIONs
+        if let (Ok(p), Cause::Overflow, true) = (&found, &stop.cause, replay.deadlock)
+            && let Some(last) = p.states.last()
+        {
+            stop.then_deadlocked = trace::raised_before_any_successor::<P>(last, p.states.len());
+        }
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),
         }
     }
     // the exit code tells a false Assert and an evaluation error from an overflow, so a run
-    // without the trace that names one still finds how it failed
+    // without the trace that names one still finds how it failed, and whether Next raised
+    // before generating any successor (which runs the POSTCONDITIONs with deadlock checking)
     if stop.trace.is_none() && matches!(stop.cause, Cause::Overflow) {
-        stop.fault = exploring_again::<P, _>(threads, |threads| trace::overflow_fault::<P>(threads, checks));
+        let (fault, then_deadlocked) = exploring_again::<P, _>(threads, |threads| {
+            trace::overflow_stop::<P>(threads, checks, replay.deadlock)
+        });
+        stop.fault = fault;
+        stop.then_deadlocked |= then_deadlocked;
     }
 
     Err(Report::new(stop))
@@ -3636,7 +3653,8 @@ const FULL_LOAD: f64 = 0.85;
 const AUTO_PROBES: u32 = 1 << 10;
 /// Most slots an auto-sized table grows to: `slot_of`'s multiply-shift takes 32 bits
 const MAX_AUTO_SLOTS: u64 = 1 << 32;
-/// States a worker expands between checks of the table's load
+/// States per chunk in legacy wide-level unit tests (`FullTableMock`)
+#[cfg(test)]
 const CHUNK: usize = 1024;
 
 /// The auto-sized table's settings
@@ -4374,18 +4392,6 @@ impl<St: Copy, K: FpKey> Part<St, K> {
     }
 }
 
-/// A level's states, in segments, and the chunks of at most `CHUNK` states of one segment
-/// they are handed out in, as (segment, first index)
-pub(crate) struct Level<'a, V> {
-    pub(crate) segs: &'a [V],
-    pub(crate) chunks: &'a [(usize, usize)],
-}
-
-/// The chunks of at most `CHUNK` states `cur`'s segments are handed out in, as `Level` takes them
-pub(crate) fn chunks_of<St>(cur: &[Vec<St>]) -> Vec<(usize, usize)> {
-    chunks_of_len(cur, CHUNK)
-}
-
 /// The chunks of at most `len` states `cur`'s segments are handed out in
 pub(crate) fn chunks_of_len<St>(cur: &[Vec<St>], len: usize) -> Vec<(usize, usize)> {
     cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(len).map(move |a| (g, a))).collect()
@@ -4394,7 +4400,7 @@ pub(crate) fn chunks_of_len<St>(cur: &[Vec<St>], len: usize) -> Vec<(usize, usiz
 /// States per chunk for parallel SYMMETRY expansion
 const SYM_CHUNK: usize = 256;
 
-/// A worker's sink as `expand_packed` or `expand_from_at` runs it
+/// A worker's sink as `expand_packed` runs it
 pub(crate) trait Worker {
     /// States it has added to the table
     fn added(&self) -> u64;
@@ -4486,64 +4492,6 @@ pub(crate) fn expand_packed<P: Spec, S: Worker + Send>(level: &packed::Level, fr
 
     // each index a worker took below the end was a block it ran
     (sinks, idx.load(Ordering::Relaxed).min(n))
-}
-
-/// Runs `work` on the states of `level.chunks[from..]` across `threads` workers, each with the
-/// sink `sink` makes, giving it each state's place in the level's segments laid end to end
-/// too. Once the states they add reach `trip`, or a state waits for room in the table, the
-/// workers stop at the end of their chunks; once a sink halts, its worker stops at once and the
-/// others at the end of their chunks, as in `expand_packed`. Returns the workers' sinks and the
-/// first chunk left; every chunk before it ran in full
-pub(crate) fn expand_from_at<St: Sync, S: Worker + Send, V: AsRef<[St]> + Sync>(level: Level<'_, V>, from: usize, threads: usize, trip: u64, sink: impl Fn() -> S + Sync, work: impl Fn(&mut S, usize, &St) + Sync) -> (Vec<S>, usize) {
-    let Level { segs, chunks } = level;
-    let base: Vec<usize> = segs
-        .iter()
-        .scan(0, |at, v| {
-            let b = *at;
-            *at += v.as_ref().len();
-            Some(b)
-        })
-        .collect();
-    let idx = AtomicUsize::new(from);
-    let added = AtomicU64::new(0);
-    let stop = AtomicBool::new(false);
-    let workers = threads.min(chunks.len().saturating_sub(from)).max(1);
-    let run = || {
-        let mut sink = sink();
-        // what this worker last added to the level's count
-        let mut told = 0;
-        while !stop.load(Ordering::Relaxed) {
-            let k = idx.fetch_add(1, Ordering::Relaxed);
-            let Some(&(g, a)) = chunks.get(k) else { break };
-            let seg = segs[g].as_ref();
-            for (j, s) in seg[a..(a + CHUNK).min(seg.len())].iter().enumerate() {
-                if sink.halts() {
-                    break;
-                }
-                work(&mut sink, base[g] + a + j, s);
-            }
-
-            let d = sink.added() - told;
-            told = sink.added();
-            if added.fetch_add(d, Ordering::Relaxed) + d >= trip || sink.waiting() || sink.halts() {
-                stop.store(true, Ordering::Relaxed);
-            }
-        }
-
-        sink
-    };
-    // one chunk of work runs on this thread: a small spec's levels take less time than a spawn
-    let sinks = if workers == 1 {
-        vec![run()]
-    } else {
-        std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(run)).collect();
-            handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
-        })
-    };
-
-    // each index a worker took below the end was a chunk it ran
-    (sinks, idx.load(Ordering::Relaxed).min(chunks.len()))
 }
 
 /// What an auto-sized table does at the end of a chunk of a level

@@ -9,7 +9,7 @@
 //! and the liveness passes settle every stop the same way.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
@@ -1950,6 +1950,49 @@ impl LevelTotals {
 
 use crate::trace::FpSet;
 
+/// Items in the order a search first met them, each once, as TLC reports the failures it
+/// goes on past
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FirstMet<T>(Vec<T>);
+
+impl<T> Default for FirstMet<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: PartialEq> FirstMet<T> {
+    /// Adds `t` unless it was met before, and says whether it was new
+    pub(crate) fn insert(&mut self, t: T) -> bool {
+        let new = !self.0.contains(&t);
+        if new {
+            self.0.push(t);
+        }
+        new
+    }
+
+    pub(crate) fn contains(&self, t: &T) -> bool {
+        self.0.contains(t)
+    }
+
+    /// Where `t` was first met among the others, if it was
+    pub(crate) fn position(&self, t: &T) -> Option<usize> {
+        self.0.iter().position(|x| x == t)
+    }
+
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+}
+
+impl<T: PartialEq> Extend<T> for FirstMet<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for t in items {
+            self.insert(t);
+        }
+    }
+}
+
 /// Policy configuring [`OrderedStep`] for each sequential CPU mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StepConfig {
@@ -1965,6 +2008,10 @@ pub(crate) struct StepConfig {
     pub resolve_overflow: bool,
     pub keep_next: bool,
     pub collect_cur_next: bool,
+    /// TLC's `-continue` checks a state for a deadlock even after an error computing its
+    /// successors, as `Worker.run` does once `doNextFailed` returns, where it stops at the
+    /// deadlock if Next generated no successor first
+    pub deadlock_after_raise: bool,
 }
 
 impl StepConfig {
@@ -1981,6 +2028,7 @@ impl StepConfig {
             resolve_overflow: true,
             keep_next,
             collect_cur_next: false,
+            deadlock_after_raise: false,
         }
     }
 
@@ -1997,6 +2045,7 @@ impl StepConfig {
             resolve_overflow: true,
             keep_next: false,
             collect_cur_next: true,
+            deadlock_after_raise: false,
         }
     }
 
@@ -2013,6 +2062,7 @@ impl StepConfig {
             resolve_overflow: true,
             keep_next: true,
             collect_cur_next: true,
+            deadlock_after_raise: false,
         }
     }
 
@@ -2029,6 +2079,7 @@ impl StepConfig {
             resolve_overflow: false,
             keep_next: true,
             collect_cur_next: false,
+            deadlock_after_raise: deadlock,
         }
     }
 }
@@ -2079,9 +2130,12 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     overflowed: bool,
     replay: Replay<P::St>,
     pub stop: Option<OrderedStop<P::St>>,
-    /// Non-fatal false invariant codes seen before stopping (used when
-    /// `!cfg.stop_on_false_invariant`, i.e. `--continue`).
-    pub nonfatal_invs: BTreeSet<u32>,
+    /// Non-fatal false invariant codes seen before stopping, in the order the search met
+    /// them (used when `!cfg.stop_on_false_invariant`, i.e. `--continue`)
+    pub nonfatal_invs: FirstMet<u32>,
+    /// Each of `nonfatal_invs` first met on a kept successor, with that successor, in the
+    /// order met, so a trace to it can be checked against the state TLC's trace ends at
+    pub nonfatal_kept: Vec<(u32, P::St)>,
     /// The kept successor whose invariant stopped the search, which `-continue` classifies its
     /// own error on
     pub stop_state: Option<P::St>,
@@ -2090,6 +2144,12 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     /// The new states counted and those never queued when TLC's replay began, which its
     /// totals keep where its liveness step leaves no replay to run
     pre_replay: Option<(u64, u64)>,
+    /// `gen_all` as the current state's expansion began
+    state_gen_start: u64,
+    /// The current state's expansion stopped at a failed build before Next generated any
+    /// successor, with deadlock checking, which TLC's `-continue` then also finds deadlocked
+    /// (`cfg.deadlock_after_raise`) where the build raised one of its own errors
+    pub deadlock_after_raise: bool,
 }
 
 impl<P: Spec, FNew, FFp, FNextFp> OrderedStep<P, FNew, FFp, FNextFp>
@@ -2131,10 +2191,13 @@ where
             overflowed: false,
             replay: Replay::Off,
             stop: None,
-            nonfatal_invs: BTreeSet::new(),
+            nonfatal_invs: FirstMet::default(),
+            nonfatal_kept: Vec::new(),
             stop_state: None,
             replay_kept: false,
             pre_replay: None,
+            state_gen_start: 0,
+            deadlock_after_raise: false,
         }
     }
 
@@ -2143,6 +2206,7 @@ where
     pub(crate) fn begin_state(&mut self, cur: P::St, cur_id: u32) {
         self.cur = cur;
         self.cur_id = cur_id;
+        self.state_gen_start = self.gen_all;
         if self.cfg.collect_cur_next {
             self.cur_next.clear();
             self.cur_next_fps.clear();
@@ -2259,6 +2323,23 @@ where
         })
     }
 
+    /// The failure in the ordered continue replay, before `finish_state` clears the flag.
+    /// A pruned truncation stops before any later failed build in this expansion
+    pub(crate) fn continue_build(&self, s: &P::St, from: &ExpandFrom) -> Option<OverflowAction> {
+        if self.cfg.resolve_overflow || !matches!(self.stop, Some(OrderedStop::Safety(SafetyStop::Overflow))) {
+            return None;
+        }
+        if !self.overflowed {
+            return Some(OverflowAction::Slot {
+                slot: warpspec_abi::NO_SLOT,
+                fault: Fault::Overflow,
+                site: Some(warpspec_abi::TRUNCATED_SITE),
+                stage: crate::generated::Stage::Next,
+            });
+        }
+        overflow_build::<P>(s, from)
+    }
+
     /// Runs post-`P::successors` stop-precedence checks for `s` (deadlock after overflow /
     /// invariant / action checks, and overflow resolution into `Raised` vs `Overflow` with
     /// `gen_all` reconciliation).
@@ -2266,9 +2347,22 @@ where
         if n == 0 && self.cfg.deadlock && self.stop.is_none() {
             self.stop = Some(OrderedStop::Safety(SafetyStop::Deadlock));
         }
-        if std::mem::take(&mut self.overflowed) && self.cfg.resolve_overflow {
+        // a failed build undoes its own count, so an unchanged count means none came first,
+        // though `n` counts the build; whether TLC raised it before generating the successor
+        // is the build's to tell
+        if self.cfg.deadlock_after_raise
+            && self.gen_all == self.state_gen_start
+            && matches!(self.stop, Some(OrderedStop::Safety(SafetyStop::Overflow)))
+        {
+            self.deadlock_after_raise = true;
+        }
+        // a build TLC counted before it failed (an incomplete successor, or a CONSTRAINT or
+        // ACTION_CONSTRAINT error) counts in every mode, though only some resolve the stop
+        if std::mem::take(&mut self.overflowed) {
             let (stop, counts) = SafetyStop::of_overflow::<P>(s, from);
-            self.stop = Some(OrderedStop::Safety(stop));
+            if self.cfg.resolve_overflow {
+                self.stop = Some(OrderedStop::Safety(stop));
+            }
             if std::mem::take(&mut self.uncounted) && counts {
                 self.gen_all += 1;
             }
@@ -2420,8 +2514,8 @@ where
                         self.replay_failing_step(t);
                     }
                     return;
-                } else {
-                    self.nonfatal_invs.insert(c);
+                } else if self.nonfatal_invs.insert(c) {
+                    self.nonfatal_kept.push((c, *t));
                 }
             }
         }

@@ -49,14 +49,15 @@ use std::path::{Path, PathBuf};
 
 pub use check::{
     Cancel, InitCount, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits,
-    MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, PropertyKind, Pruner, Replay,
-    Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress, PropertyKind,
+    Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
     ActionCoverage, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport, DumpFormat,
     DumpOption, DumpReport,
 };
+pub use eval::Draws;
 pub use java::EffectPolicy;
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};
 pub use simulate::{SimOptions, SimReport, SimStats};
@@ -67,6 +68,18 @@ pub use warpspec_tableau::frontend::TableauError;
 /// deep enough for recursive definitions, or as deep as the address-space limit in `limits`
 /// leaves room for
 pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<Report, Stop> {
+    check_with_progress(spec, cfg, opts, limits, |_, _| |_| {})
+}
+
+/// Runs [`check`] with live counts from the coordinator. Before Init, `start` receives
+/// the startup prints and symmetry information. Its callback lives only for the primary BFS
+pub fn check_with_progress<F: FnMut(Progress)>(
+    spec: &Path,
+    cfg: &Path,
+    opts: &Options,
+    limits: Limits,
+    start: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F + Send + 'static,
+) -> Result<Report, Stop> {
     let (spec, cfg, opts): (PathBuf, PathBuf, Options) =
         (spec.to_path_buf(), cfg.to_path_buf(), opts.clone());
     let stack = eval::stack_for(limits.memory.address_space);
@@ -85,7 +98,10 @@ pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<
     let worker = std::thread::Builder::new()
         .name("warpspec-interp".into())
         .stack_size(stack)
-        .spawn(move || check_here(&spec, &cfg, &opts, limits, stack));
+        .spawn(move || {
+            let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Bfs)?;
+            check::run(&prog, limits, stack, start)
+        });
     match worker {
         Ok(h) => h.join().unwrap_or_else(|_| {
             Err(Stop::Unsupported(
@@ -97,18 +113,6 @@ pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<
             stack >> 20
         ))),
     }
-}
-
-/// [`check`] on the calling thread, whose stack is `stack` bytes deep
-fn check_here(
-    spec: &Path,
-    cfg: &Path,
-    opts: &Options,
-    limits: Limits,
-    stack: usize,
-) -> Result<Report, Stop> {
-    let prog = load::load(spec, cfg, opts, load::LoadMode::Bfs)?;
-    check::run(&prog, limits, stack)
 }
 
 /// Runs random-walk simulation on tier 0 (`warpspec-interp`), on a dedicated thread with a

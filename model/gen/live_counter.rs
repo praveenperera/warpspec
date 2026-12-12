@@ -837,7 +837,7 @@ pub mod live {
     /// a literal `atom << 2 | step << 1 | positive`, and its acceptance sets
     pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[
         ("ReachesN", &[(true, &[0], &[0])], &[]),
-        ("InfOftenZero", &[(true, &[], &[0, 1]), (true, &[4], &[2]), (false, &[4], &[2])], &[&[1, 2]]),
+        ("InfOftenZero", &[(true, &[], &[0, 1]), (true, &[4], &[1])], &[&[1]]),
         ("ZeroLeadsToN", &[(true, &[], &[0, 1]), (true, &[9, 12], &[2]), (false, &[12], &[2])], &[&[1, 2]]),
     ];
     pub const SAFETY_SINKS: &[u32] = &[];

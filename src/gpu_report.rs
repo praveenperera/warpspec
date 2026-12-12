@@ -227,7 +227,7 @@ fn report_into(opts: &mut CheckOptions, draft: &mut Draft) -> Result<GpuReport, 
         }
         Err(f) => {
             check::refuse_init_cut(opts, f.init_cut)?;
-            draft.prints = f.prints;
+            draft.set_startup_prints(f.prints);
             draft.generator_effects = Some(f.effects);
             return Err(*f.verdict);
         }

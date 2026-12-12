@@ -289,3 +289,104 @@ fn a_startup_assert_prints_once() {
         assert_eq!(counts(&v).0, 1, "{b}: {v}");
     }
 }
+
+/// TLC appends one row and passes with 132 generated, 66 distinct, depth 1. The process
+/// forces pending writes to disk before ToString makes the generator retry with an enum
+#[cfg(unix)]
+#[test]
+fn nullable_retry_keeps_the_first_write() {
+    if !Path::new("/usr/bin/true").is_file() {
+        return;
+    }
+    let append = r#"ASSUME CSVWrite("%s", <<1>>, "out.csv")"#;
+    let run = r#"ASSUME IOExec(<<"/usr/bin/true">>).exitValue = 0"#;
+    let read = r#"ASSUME CSVRecords("out.csv") = 1"#;
+    let show = r#"ToString(x) # """#;
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT NULL = NULL\nINVARIANT Inv\n";
+    for (startup, inv) in [
+        ([append, run, ""], show),
+        ([append, run, read], show),
+        ([run, append, read], show),
+        ([append, run, read], r"x = NULL \/ x.f <= 64"),
+    ] {
+        let tla = format!(
+            r"---- MODULE Retry ----
+EXTENDS Naturals, TLC, CSV, IOUtils
+CONSTANT NULL
+VARIABLE x
+{}
+Init == x \in {{NULL}} \cup [f : 0..64]
+Next == UNCHANGED x
+Inv == {inv}
+====
+",
+            startup.join("\n")
+        );
+        for backend in BACKENDS {
+            let dir = tempdir().unwrap();
+            let (p, c) = write_spec(dir.path(), "Retry", &tla, cfg);
+            let csv = dir.path().join("out.csv");
+            if backend == "jit" && startup == [append, run, read] && inv == show {
+                let probe = crate::harness::gen_cmd()
+                    .current_dir(dir.path())
+                    .args(["--no-effects", arg(&p), arg(&c), "probe.rs"])
+                    .output()
+                    .unwrap();
+                assert!(!probe.status.success());
+                assert!(String::from_utf8_lossy(&probe.stderr).contains("--no-effects"));
+                assert!(!csv.exists());
+            }
+            let (code, v) = check_in(dir.path(), "Retry", backend, &[]);
+            let at = format!("{tla} on {backend}: {v}");
+            assert_eq!(std::fs::read(csv).unwrap(), b"1\n", "{at}");
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(counts(&v), (66, 132, 1), "{at}");
+            if v["cpu_backend"] != "interp" {
+                let retried = v["notes"].as_array().unwrap().iter().any(|note| {
+                    note.as_str()
+                        .unwrap()
+                        .contains("variant records the model failed")
+                });
+                assert_eq!(retried, inv == show, "{at}");
+            }
+        }
+    }
+}
+
+/// A spec defining `Prep`, which starts a process that appends a line to `log.txt` and gives
+/// the count of lines, with `init` as its initial predicate
+fn process_spec(init: &str) -> String {
+    format!(
+        "---- MODULE P ----\nEXTENDS Naturals, TLC, IOUtils\nCONSTANT C\nVARIABLE x\nPrep == IOExec(<<\"/bin/sh\", \"-c\", \"echo r >> log.txt; wc -l < log.txt\">>).stdout\nInit == {init}\nNext == x' = x\n====\n"
+    )
+}
+
+/// TLC implements `IOExec` with `minLevel = 1`, so it never computes `Prep` at startup: an
+/// unused one starts no process (exit 0, 1 distinct, 2 generated, no `log.txt`). The cfg's
+/// `C <- Prep` starts it once for the substitution and again at each use of `C`, printing
+/// `"2\n"`, or once when the spec never reads `C`. Every backend refuses the substitution
+/// before it starts a process (TLC 2026.11.28)
+#[test]
+fn a_process_definition_runs_only_where_tlc_runs_it() {
+    let unused = "INIT Init\nNEXT Next\nCONSTANT C = 1\nCHECK_DEADLOCK FALSE\n";
+    let substituted = "INIT Init\nNEXT Next\nCONSTANT C <- Prep\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "P", &process_spec("x = 0"), unused);
+        let (code, v) = check_in(dir.path(), "P", b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+        assert!(!dir.path().join("log.txt").exists(), "{b}: {v}");
+
+        for init in ["x = 0 /\\ PrintT(C)", "x = 0"] {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), "P", &process_spec(init), substituted);
+            let (code, v) = check_in(dir.path(), "P", b, &[]);
+            assert_eq!(code, Some(1), "{b} {init}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{b} {init}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{b} {init}: {v}");
+            assert!(v["stats"].is_null(), "{b} {init}: {v}");
+            assert!(!dir.path().join("log.txt").exists(), "{b} {init}: {v}");
+        }
+    }
+}

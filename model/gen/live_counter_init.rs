@@ -804,7 +804,7 @@ pub mod live {
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with
     /// a literal `atom << 2 | step << 1 | positive`, and its acceptance sets
     pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[
-        ("StartsHigh", &[(true, &[], &[0, 1]), (true, &[4], &[2]), (false, &[4], &[2])], &[&[1, 2]]),
+        ("StartsHigh", &[(true, &[], &[0, 1]), (true, &[4], &[1])], &[&[1]]),
     ];
     pub const SAFETY_SINKS: &[u32] = &[];
 }

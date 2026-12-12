@@ -34,6 +34,18 @@ place left open somewhere else.
   refused (`crates/gen/src/shadow.rs`). It is never silently replaced by the built-in. "The
   built-in text" means `warpspec_syntax::same_module_text`: only comments and layout that
   moves no token may differ, and every engine compares through it.
+- Each effect, eligibility or stopping predicate has one owner that every caller reads (such
+  as `may_write` for what a definition writes); never restate it beside the owner. Match
+  `Verdict` and `ContinueFailure` with no wildcard arm wherever the variant decides a trace,
+  a finalizer or a failure order, so a new variant must choose.
+- A `"stopped"` report carries no part of an answer: no totals, violation, trace,
+  simulation, tier-0 verdict or print the search made; what startup printed stays. Only a
+  compiled stop's partial `compiled_bfs` and `invariants_before_stop`, the `postcondition`
+  report when a POSTCONDITION or `_POSSIBLE` predicate is what stopped the check, and the
+  path and prints an encoding-overflow stop reached and the prints a full table stopped
+  after, may appear. `Draft::close_stop` applies
+  this once every finalizer has run, whatever stopped the check; still build an answer apart
+  and commit it to the report only once nothing after the search can still stop it.
 
 ## Tests
 
@@ -46,6 +58,11 @@ place left open somewhere else.
   takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
   unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
 - Assert exit codes, counts and traces, not just "no error".
+- Assert typed metadata (such as the generated `Model.sites`) and typed report fields, not
+  the presence or absence of prose in notes or messages.
+- Before pushing, run the full `--lib` suite of every crate the change touches (and
+  `actionlint` for a workflow change, whose jobs install every toolchain their steps call),
+  then review the whole diff afresh, without the reasoning that produced it.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
   formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
@@ -56,6 +73,9 @@ place left open somewhere else.
 
 ## Before a release
 
+- Run `cargo test --locked -p warpspec-gen --lib` on the final commit before tagging or
+  publishing by hand. Require the full suite to pass. Repeat the check if the commit
+  changes or if the run was skipped, cancelled or incomplete.
 - Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/6` for
   each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and

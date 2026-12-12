@@ -628,10 +628,10 @@ fn nvrtc_instead(
         Err(missing) => return to_cpu(opts, report, vec![missing, why]),
     };
     if opts.progress {
-        eprintln!(
-            "warpspec: the direct PTX backend cannot run this model ({}); compiling with NVRTC",
+        crate::progress::diagnostic(format!(
+            "the direct PTX backend cannot run this model ({}); compiling with NVRTC",
             why.reason
-        );
+        ));
     }
     let tc = GpuToolchain {
         build: CudaBuild::Nvrtc(nvrtc.clone()),
@@ -679,10 +679,10 @@ fn compile_ptx(
 ) -> Result<Result<Compiled, Blocker>, Stop> {
     let cache_dir = (!opts.no_cache).then(|| cache.ptx_cache_dir());
     if opts.progress {
-        eprintln!(
-            "warpspec: writing the model's kernels for {} as PTX",
+        crate::progress::diagnostic(format!(
+            "writing the model's kernels for {} as PTX",
             tc.arch
-        );
+        ));
     }
     let src = std::fs::read_to_string(rs).map_err(|e| {
         Stop::new(
@@ -796,7 +796,7 @@ fn compile_nvrtc(
 ) -> Result<Result<Compiled, Blocker>, Stop> {
     let cache_dir = (!opts.no_cache).then(|| cache.cuda_cache_dir());
     if opts.progress {
-        eprintln!("warpspec: compiling the model for {} with NVRTC", tc.arch);
+        crate::progress::diagnostic(format!("compiling the model for {} with NVRTC", tc.arch));
     }
     let library = format!("{}, {}", nvrtc.path, nvrtc.source.name());
     let kernels = match warpspec_cuda::compile_program(

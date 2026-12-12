@@ -18,13 +18,14 @@ use warpspec_abi::check_order::{
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{
-    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner, Replay, Stop,
-    Trace, Verdict, run_startup, show_state,
+    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Prepared, PropertyKind, Pruner,
+    Replay, StartupFail, Stop, Trace, Verdict, check_assumptions, prepare, show_state,
 };
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine, St, Stage};
+use crate::eval::{Ctx, Draws, Machine, St, Stage};
+use crate::live::Plan;
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::value::Value;
@@ -63,9 +64,12 @@ pub struct SimReport {
     pub stats: SimStats,
     pub trace: Option<Trace>,
     pub prints: Vec<Vec<String>>,
+    /// How many of `prints`, from the first, startup made before Init
+    pub startup_prints: usize,
     pub notes: Vec<String>,
     pub changed_world: bool,
-    pub drew_random: bool,
+    /// Choices an independent run may make differently
+    pub draws: Draws,
 }
 
 /// SplitMix64 output mixer, identical to `crates/host/src/simulate.rs`.
@@ -137,41 +141,50 @@ fn run_inner<'a>(
     sim: &SimOptions,
     start: Instant,
 ) -> Result<SimReport, Stop> {
-    // On the main thread before simulation workers start (ASSUME, Init, initial-state checks),
-    // TLC's Simulator returns 0 for TLCGet("diameter")
-    m.diameter.set(Some(0));
-    if let Some(fail) = run_startup(m, prog)? {
-        return Ok(SimReport {
-            verdict: fail.into_verdict(),
+    let failed = |verdict| {
+        Ok(SimReport {
+            verdict,
             stats: SimStats {
                 seconds: start.elapsed().as_secs_f64(),
                 ..Default::default()
             },
             trace: None,
+            startup_prints: m.startup_prints(),
             prints: m.prints.take(),
             notes: prog.notes.clone(),
             changed_world: m.changed_world.get(),
-            drew_random: m.drew.get(),
-        });
+            draws: m.draws.get(),
+        })
+    };
+    let Prepared {
+        init: init_expr,
+        props,
+    } = match prepare(m) {
+        Ok(prepared) => prepared,
+        Err(e) => return failed(e.into_verdict()?),
+    };
+    // LiveCheck1 constructs its solutions before Simulator checks assumptions
+    let needs_liveness = match Plan::build(m, &props.temporal) {
+        Ok(plan) => plan.is_some(),
+        Err(e) => return failed(StartupFail::from(e).into_verdict()?),
+    };
+    // the simulator exists now, but its workers have not started
+    m.diameter.set(Some(0));
+    if let Some(message) = check_assumptions(m)? {
+        return failed(Verdict::Assumption { message });
     }
-    let props = crate::live::resolve_props(m)?;
-    if !props.temporal.is_empty() {
+    if needs_liveness {
         return Err(Stop::Unsupported(
             "tier-0 --simulate does not check temporal liveness PROPERTIES; pass --skip-liveness to check safety and action properties".into(),
         ));
     }
-    let Some(init_expr) = &prog.init else {
-        return Err(Stop::Config(
-            "The configuration file did not specify the initial state predicate.".into(),
-        ));
-    };
 
     // Phase 1: Compute ALL initial states at level 0 before checking constraints/invariants
     // (matching TLC's simulator, which completes Init before checking any initial state so
     // Init's register writes finish first and `TLCGet("level")` stays 0 throughout Init).
     let mut raw_init: BudgetedVec<Vec<Value>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
-    m.stage.set(Stage::Init);
+    m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
@@ -185,7 +198,7 @@ fn run_inner<'a>(
         let mut sink = Sink::new(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
-    m.stage.set(Stage::Search);
+    m.enter_stage(Stage::Search);
 
     if let Err(e) = init_res {
         return match e.fault {
@@ -211,10 +224,11 @@ fn run_inner<'a>(
                         ..Default::default()
                     },
                     trace: None,
+                    startup_prints: m.startup_prints(),
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
-                    drew_random: m.drew.get(),
+                    draws: m.draws.get(),
                 })
             }
         };
@@ -311,10 +325,11 @@ fn run_inner<'a>(
                         ..Default::default()
                     },
                     trace: Some(trace),
+                    startup_prints: m.startup_prints(),
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
-                    drew_random: m.drew.get(),
+                    draws: m.draws.get(),
                 });
             }
         };
@@ -497,6 +512,7 @@ fn run_inner<'a>(
                                 cause,
                                 // the simulator runs no liveness step
                                 keep_call_stack: KeepCallStack::Kept,
+                                then_deadlocked: false,
                             },
                             stats: SimStats {
                                 traces_completed,
@@ -508,10 +524,11 @@ fn run_inner<'a>(
                                 states_per_s: rate(states_generated, secs),
                             },
                             trace: Some(trace),
+                            startup_prints: m.startup_prints(),
                             prints: m.prints.take(),
                             notes: prog.notes.clone(),
                             changed_world: m.changed_world.get(),
-                            drew_random: m.drew.get(),
+                            draws: m.draws.get(),
                         })
                     }
                 };
@@ -541,10 +558,11 @@ fn run_inner<'a>(
                         states_per_s: rate(states_generated, secs),
                     },
                     trace: Some(trace),
+                    startup_prints: m.startup_prints(),
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
-                    drew_random: m.drew.get(),
+                    draws: m.draws.get(),
                 });
             }
 
@@ -566,10 +584,11 @@ fn run_inner<'a>(
                             states_per_s: rate(states_generated, secs),
                         },
                         trace: Some(trace),
+                        startup_prints: m.startup_prints(),
                         prints: m.prints.take(),
                         notes: prog.notes.clone(),
                         changed_world: m.changed_world.get(),
-                        drew_random: m.drew.get(),
+                        draws: m.draws.get(),
                     });
                 }
                 break;
@@ -624,10 +643,11 @@ fn run_inner<'a>(
             states_per_s: rate(states_generated, secs),
         },
         trace: None,
+        startup_prints: m.startup_prints(),
         prints: m.prints.take(),
         notes: prog.notes.clone(),
         changed_world: m.changed_world.get(),
-        drew_random: m.drew.get(),
+        draws: m.draws.get(),
     })
 }
 
@@ -773,6 +793,7 @@ fn step_failure(
                     message: f.message().to_string(),
                     cause,
                     keep_call_stack: KeepCallStack::Kept,
+                    then_deadlocked: false,
                 },
                 render_sim_trace(
                     prog,

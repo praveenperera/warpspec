@@ -110,10 +110,7 @@ impl Pruned {
             .checks
             .iter()
             .any(|(_, k)| *k == stage::Kind::Truncated)
-            || self
-                .invs
-                .iter()
-                .any(|i| !i.holds.is_true() || !i.errors.is_empty() || !i.overflows.is_empty())
+            || self.invs.iter().any(Invariant::may_fail)
             || self
                 .actions
                 .iter()
@@ -244,6 +241,17 @@ pub struct Invariant {
     pub errors: Vec<String>,
     /// values outside the state encoding, which TLC would have evaluated
     pub overflows: Vec<String>,
+    /// Checks that stop at an unsupported effect before any earlier failure
+    pub(crate) effect_stops: Vec<String>,
+}
+
+impl Invariant {
+    pub(crate) fn may_fail(&self) -> bool {
+        !self.holds.is_true()
+            || !self.errors.is_empty()
+            || !self.overflows.is_empty()
+            || !self.effect_stops.is_empty()
+    }
 }
 
 /// The error and overflow checks of one invariant, raised in `checks` in the order TLC
@@ -252,11 +260,21 @@ pub struct Invariant {
 /// TLC wherever it is reached, which TLC never makes, is left out
 pub(crate) fn invariant_checks(
     checks: &[(stage::Cond, stage::Kind)],
-) -> (Vec<String>, Vec<String>) {
-    let (mut errors, mut overflows) = (Vec::<String>::new(), Vec::new());
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut errors, mut overflows, mut effects) = (Vec::<String>::new(), Vec::new(), Vec::new());
     for (c, k) in checks {
         match k {
             stage::Kind::Error(_) | stage::Kind::Assert => errors.push(format!("({c})")),
+            _ if k.class() == stage::CheckClass::Overflow(stage::Why::RuntimeEffect) => {
+                // an effect guard can run before the original invariant only when it
+                // also respects every earlier error and ordinary overflow
+                let earlier = errors.iter().chain(&overflows).cloned().collect::<Vec<_>>();
+                effects.push(if earlier.is_empty() {
+                    format!("({c})")
+                } else {
+                    format!("(!({}) || ({c}))", earlier.join(" && "))
+                });
+            }
             _ if errors.is_empty() => overflows.push(format!("({c})")),
             _ => overflows.push(format!("(!({}) || ({c}))", errors.join(" && "))),
         }
@@ -264,7 +282,7 @@ pub(crate) fn invariant_checks(
             break;
         }
     }
-    (errors, overflows)
+    (errors, overflows, effects)
 }
 
 /// What a bound on a state path bounds

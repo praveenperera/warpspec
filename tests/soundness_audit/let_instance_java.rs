@@ -517,3 +517,401 @@ Inv == x = 1
         Verdict::Ok(1, 2),
     );
 }
+
+/// IOUtils imports FoldLeft through a LOCAL INSTANCE. The lambda is an operator
+/// argument to that binding, never a standalone value
+#[test]
+fn let_instance_sees_the_modules_own_imports() {
+    let tla = r#"---- MODULE M ----
+VARIABLE x
+ASSUME LET IO == INSTANCE IOUtils IN IO!zeroPadN(3, 3) = "003"
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    assert_verdict(
+        "local IOUtils",
+        tla,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Ok(1, 2),
+    );
+}
+
+/// TLC writes the unused SVG definition before checking either assumption.
+/// A missing file also returns a record, so comparing it to an empty success
+/// record alone cannot detect the lost write
+#[test]
+fn svg_startup_write_precedes_both_assumption_polarities() {
+    use crate::harness::{AUTO_COLD, counts, json, tier0};
+    use crate::support::{BACKENDS, modes, tlc, write_spec};
+    use std::fs;
+
+    let setup = |op: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let tla = include_str!("../specs/review/StartupEffects.tla").replace(
+            r#"Deserialize("frame003.svg", O) # Ok("")"#,
+            &format!(r#"Deserialize("frame003.svg", O).exitValue {op} 0"#),
+        );
+        write_spec(
+            d,
+            "StartupEffects",
+            &tla,
+            include_str!("../specs/review/StartupEffects.cfg"),
+        );
+        fs::write(d.join("t.txt"), "old").unwrap();
+        fs::write(d.join("r.csv"), "y\n").unwrap();
+        fs::write(d.join("c.cbor"), [1]).unwrap();
+        dir
+    };
+    let files = |d: &std::path::Path| {
+        assert_eq!(
+            fs::read_to_string(d.join("frame003.svg")).unwrap(),
+            "<svg xmlns:xlink='http://www.w3.org/1999/xlink' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'><g></g></svg>"
+        );
+        assert_eq!(fs::read(d.join("t.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(d.join("c.cbor")).unwrap(), [2]);
+        let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+        assert_eq!(
+            fs::read_to_string(d.join("r.csv")).unwrap(),
+            format!("y\n\"z\"{nl}")
+        );
+        assert!(!d.join("e.txt").try_exists().unwrap());
+    };
+    for (op, exit) in [("=", 0), ("#", 10)] {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let spill = tempfile::tempdir().unwrap();
+            let storage = modes(spill.path(), "startup");
+            let n = if backend == "interp" || backend == AUTO_COLD {
+                1
+            } else {
+                storage.len()
+            };
+            for extra in &storage[..n] {
+                let dir = setup(op);
+                let out = tier0(&[
+                    "check",
+                    "StartupEffects.tla",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                ])
+                .args(extra)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+                let v = json(&out);
+                assert_eq!(
+                    out.status.code(),
+                    Some(exit),
+                    "{op} {backend} {extra:?}: {v}"
+                );
+                if backend == AUTO_COLD {
+                    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
+                }
+                if exit == 0 {
+                    assert_eq!(counts(&v), (1, 2, 1), "{v}");
+                } else {
+                    assert_eq!(v["error"]["kind"], "assumption", "{v}");
+                    assert!(
+                        v["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Assumption line 24"),
+                        "{v}"
+                    );
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+                }
+                files(dir.path());
+            }
+            let dir = setup(op);
+            let (code, text) = tlc(dir.path(), backend, &["StartupEffects"]);
+            assert_eq!(code, Some(exit), "{op} {backend}: {text}");
+            if exit == 0 {
+                assert!(
+                    text.contains("2 states generated, 1 distinct states found"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("depth of the complete state graph search is 1."),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("Assumption line 24"), "{text}");
+                assert!(!text.contains("Computing initial states"), "{text}");
+            }
+            files(dir.path());
+        }
+    }
+}
+
+/// A qualified CSVWrite is the only effect. Append exposes a duplicate
+/// attempt, and the optional read also detects a missing write by verdict
+#[test]
+fn qualified_csv_write_runs_once_even_when_unused() {
+    use crate::harness::{AUTO_COLD, counts, json, tier0};
+    use crate::support::{BACKENDS, tlc, write_spec};
+
+    let row = if cfg!(windows) { "1\r\n" } else { "1\n" };
+    for read in [
+        "",
+        r#"ASSUME LET C == INSTANCE CSV IN C!CSVRecords("out.csv") = 1"#,
+    ] {
+        let fresh = || {
+            let dir = tempfile::tempdir().unwrap();
+            let tla = format!(
+                r#"---- MODULE M ----
+EXTENDS Integers
+VARIABLE x
+W == LET C == INSTANCE CSV IN C!CSVWrite("%1$s", <<1>>, "out.csv")
+{read}
+Init == x = 0
+Next == UNCHANGED x
+====
+"#
+            );
+            write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+            dir
+        };
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let dir = fresh();
+            let out = tier0(&[
+                "check",
+                "M.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1));
+            if backend == AUTO_COLD {
+                assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("out.csv")).unwrap(),
+                row
+            );
+
+            let dir = fresh();
+            let (code, text) = tlc(dir.path(), backend, &["M"]);
+            assert_eq!(code, Some(0), "{backend}: {text}");
+            assert!(
+                text.contains("2 states generated, 1 distinct states found"),
+                "{text}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("out.csv")).unwrap(),
+                row
+            );
+        }
+    }
+}
+
+/// Java TLC writes 1 then TRUE. The generator cannot compute SimplePath.
+/// Refuse before the search and do not replay the earlier append
+#[test]
+fn an_unsupported_startup_write_cannot_pass_silently() {
+    use crate::harness::{json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+    let tla = r#"---- MODULE M ----
+EXTENDS Integers, CSV, Graphs
+VARIABLE x
+Before == CSVWrite("%1$s", <<1>>, "before.csv")
+Value == SimplePath([node |-> {1, 2}, edge |-> {<<1, 2>>}]) # {}
+After == CSVWrite("%1$s", <<Value>>, "after.csv")
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    for backend in BACKENDS {
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", tla, "INIT Init\nNEXT Next\n");
+        let out = tier0(&[
+            "check",
+            "M.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("startup definition After"),
+            "{v}"
+        );
+        assert!(v["stats"].is_null(), "{v}");
+        let row = if cfg!(windows) { "1\r\n" } else { "1\n" };
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("before.csv")).unwrap(),
+            row
+        );
+        assert!(!dir.path().join("after.csv").try_exists().unwrap());
+    }
+}
+
+/// The same startup runs before any storage or search backend. Use a new
+/// working directory each time so a missing write cannot inherit the last run
+fn startup_case(extensions: &str, definitions: &str, exit: i32, file: Option<(&str, &str, &str)>) {
+    use crate::harness::{counts, json, tier0};
+    use crate::support::{BACKENDS, write_spec};
+    let tla = format!(
+        "---- MODULE M ----
+EXTENDS Naturals, TLC{extensions}
+VARIABLE x
+{definitions}
+Init == x = 0
+Next == UNCHANGED x
+====
+"
+    );
+    for (backend, flags) in BACKENDS
+        .into_iter()
+        .chain(["interp"])
+        .map(|b| (b, &[][..]))
+        .chain([
+            ("jit", &["--compact", "1024"][..]),
+            (
+                "jit",
+                &["--compact", "1024", "--spill", "spill", "--spill-ram", "0"][..],
+            ),
+        ])
+    {
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        if let Some((path, initial, _)) = file
+            && !initial.is_empty()
+        {
+            std::fs::write(dir.path().join(path), initial).unwrap();
+        }
+        let out = tier0(&[
+            "check",
+            "M.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .args(flags)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+        let v = json(&out);
+        let at = format!("{definitions} {backend} {flags:?}: {v}");
+        assert_eq!(out.status.code(), Some(exit), "{at}");
+        if exit == 0 {
+            assert_eq!(counts(&v), (1, 2, 1), "{at}");
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(v["cpu_backend"], backend, "{at}");
+            }
+        } else {
+            assert_eq!(v["error"]["kind"], "assumption", "{at}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+        }
+        if let Some((path, _, expected)) = file {
+            assert_eq!(
+                std::fs::read(dir.path().join(path)).unwrap(),
+                expected.as_bytes(),
+                "{at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn named_instance_overwrites_stale_json_before_assume() {
+    for (expected, initial, exit) in [(1, "", 0), (2, "[2]", 10)] {
+        startup_case(
+            "",
+            &format!(
+                r#"J == INSTANCE Json
+W == J!JsonSerialize("q.json", <<1>>)
+ASSUME J!JsonDeserialize("q.json") = <<{expected}>>"#
+            ),
+            exit,
+            Some(("q.json", initial, "[1]")),
+        );
+    }
+}
+
+#[test]
+fn a_constant_default_does_not_repeat_the_csv_append() {
+    let row = if cfg!(windows) { "1\r\n" } else { "1\n" };
+    for (expected, exit) in [(1, 0), (2, 10)] {
+        startup_case(
+            ", TLCExt, CSV",
+            &format!(
+                r#"W == CSVWrite("%s", <<TLCGetOrDefault(0, 1)>>, "out.csv")
+ASSUME W /\ W /\ CSVRecords("out.csv") = {expected}"#
+            ),
+            exit,
+            Some(("out.csv", "", row)),
+        );
+    }
+}
+
+#[test]
+fn a_startup_default_precedes_assume_writes() {
+    for (expected, exit) in [(0, 0), (1, 10)] {
+        startup_case(
+            ", TLCExt",
+            &format!(
+                r"A == TLCGetOrDefault(1, 0)
+ASSUME TLCSet(1, 1)
+ASSUME A = {expected}"
+            ),
+            exit,
+            None,
+        );
+    }
+    startup_case(
+        ", TLCExt",
+        r#"A == TLCGetOrDefault("s:k", 0)
+ASSUME TLCSet("s:k", 1)
+ASSUME A = 0 /\ TLCGetOrDefault("s:k", 0) = 1"#,
+        0,
+        None,
+    );
+}
+
+#[test]
+fn unused_model_value_registration_precedes_decoding() {
+    for (register, exit) in [(r#"Unused == TLCModelValue("z")"#, 0), ("", 10)] {
+        startup_case(
+            ", TLCExt, CBOR",
+            &format!(
+                r"{register}
+Decoded == FromCBOR(<<216,39,97,122>>)
+ASSUME Decoded = Decoded"
+            ),
+            exit,
+            None,
+        );
+    }
+}
+
+#[test]
+fn pure_deferred_errors_do_not_call_an_unrelated_writer() {
+    startup_case(
+        ", Sequences",
+        r#"CSVWrite(v) == Head(v)
+Unused == CSVWrite(<<>>)
+AlsoUnused == LET C == INSTANCE CSV IN Head(<<>>)"#,
+        0,
+        None,
+    );
+}

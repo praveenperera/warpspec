@@ -15,7 +15,7 @@ use warpspec_abi::check_order::{
 };
 use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
 pub use warpspec_trace::gen_meta::TemporalFailure;
-use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta};
+use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta, Site, SiteKind};
 
 /// What TLC checks once the search is done, in this order: the command line's
 /// postconditions (`-postcondition`), the cfg's `_POSSIBLE` predicates, then its
@@ -207,7 +207,7 @@ pub enum Verdict {
 /// Where the check that stopped a successor ran (`Next`, `CONSTRAINT`, or `ACTION_CONSTRAINT`)
 pub use warpspec_host::generated::Stage as CheckStage;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
     /// An ASSUME is false, or cannot be evaluated where TLC requires it
     Assumption(String),
@@ -458,6 +458,24 @@ impl EvalError {
             | Self::InitTemporal { .. }
             | Self::SimInitInvariant(_) => 255,
         }
+    }
+
+    /// Whether TLC raises this error computing a successor before Next generated it, so a
+    /// state that generated none before it is one TLC's `-continue` finds deadlocked too: not
+    /// a successor TLC generated and found incomplete, nor a constraint's error on one it
+    /// generated (`Worker.run` checks `statesGenerated` after `doNextFailed`)
+    pub fn raised_before_deadlock(&self) -> bool {
+        matches!(
+            self,
+            Self::Next {
+                stage: CheckStage::Next,
+                ..
+            } | Self::Composed { .. }
+                | Self::Int {
+                    at: OverflowAt::Next { .. },
+                    ..
+                }
+        )
     }
 
     /// Which `_POSSIBLE` evaluations TLC made before it raised this error
@@ -737,6 +755,24 @@ impl ContinuedRaise {
         })
     }
 
+    /// Why the exit cannot be settled by the post-search classification pass either, so an
+    /// exhaustive check may hand it to tier 0
+    pub fn unsettled_before_explain(&self, name: &str) -> Option<String> {
+        if self.exit_known() {
+            return None;
+        }
+        if matches!(self.replay, InvariantReplay::Unclassified { .. }) {
+            return None;
+        }
+        match self.replay.unsettled(CheckMode::Continue) {
+            Some(why) => Some(why),
+            None if self.state.is_some() => None,
+            None => Some(format!(
+                "the class of the error evaluating invariant {name} is not known"
+            )),
+        }
+    }
+
     /// Whether TLC's `-continue` exit for it is known
     fn exit_known(&self) -> bool {
         self.replay
@@ -984,6 +1020,9 @@ pub enum Failure {
     /// A branch of Init raised TLC's error after the initial states before it, worded as
     /// [`EvalError::Init`]
     Init(String),
+    /// A branch of Init left a variable unassigned after the initial states before it, worded
+    /// as [`EvalError::InitIncomplete`]
+    InitIncomplete(String),
 }
 
 impl Failure {
@@ -1035,6 +1074,7 @@ impl Failure {
             }),
             Self::Deadlock => Verdict::Deadlock,
             Self::Init(m) => Verdict::Error(EvalError::Init(m.clone())),
+            Self::InitIncomplete(m) => Verdict::Error(EvalError::InitIncomplete(m.clone())),
         }
     }
 
@@ -1077,7 +1117,7 @@ impl Failure {
             Self::Composed { .. } => "composed_evaluation",
             Self::Incomplete { .. } => "incomplete_successor",
             Self::Deadlock => "deadlock",
-            Self::Init(_) => "init_evaluation",
+            Self::Init(_) | Self::InitIncomplete(_) => "init_evaluation",
         }
     }
 
@@ -1091,7 +1131,7 @@ impl Failure {
             Self::Next { action, .. } | Self::Composed { action } | Self::Incomplete { action } => {
                 action.as_deref()
             }
-            Self::Deadlock | Self::Init(_) => None,
+            Self::Deadlock | Self::Init(_) | Self::InitIncomplete(_) => None,
         }
     }
 
@@ -1119,6 +1159,13 @@ impl Failure {
         }
     }
 
+    /// Whether this is an error computing a successor that TLC raises before Next generated
+    /// it, so a state that generated none before it is deadlocked too: not a successor TLC
+    /// generated and found incomplete, nor a constraint's error on one it generated
+    pub fn raised_before_deadlock(&self) -> bool {
+        matches!(self.verdict(), Verdict::Error(e) if e.raised_before_deadlock())
+    }
+
     /// Which failure outranks which for the exit code, as one level's errors rank when the
     /// search stops at the first: lower first
     fn rank(&self) -> u8 {
@@ -1129,14 +1176,15 @@ impl Failure {
             | Self::Next { .. }
             | Self::Composed { .. }
             | Self::Incomplete { .. }
-            | Self::Init(_) => 2,
+            | Self::Init(_)
+            | Self::InitIncomplete(_) => 2,
             Self::Deadlock => 3,
         }
     }
 }
 
 /// A failure a `--continue` search found, how often, and a trace to its first state
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub failure: Failure,
     /// Distinct states that failed this way
@@ -1191,6 +1239,7 @@ impl Found {
     pub fn stops_in_init(&self) -> bool {
         match self.failure {
             Failure::Init(_)
+            | Failure::InitIncomplete(_)
             | Failure::Evaluation {
                 on: EvaluatedOn::Initial,
                 ..
@@ -1198,6 +1247,12 @@ impl Found {
             Failure::EncodingOverflow(Some(_)) => self.depth == 1,
             _ => false,
         }
+    }
+
+    /// Whether this is an invariant an initial state violates, which TLC reports as Init finds
+    /// it, by the state alone
+    pub fn in_init(&self) -> bool {
+        matches!(self.failure, Failure::Invariant(_)) && self.depth == 1
     }
 
     /// Whether the search met this failure before `other`: by the level it expanded, then by
@@ -1232,15 +1287,35 @@ pub enum AfterContinue {
 }
 
 /// The failures of a `--continue` search, never empty, the one that sets the exit code
-/// first and the rest in the runner's order (an invariant's in the cfg's)
+/// first and the rest in the runner's order, false invariants by the depth and discovery
+/// position the search first met each at, as one worker's search meets every state of a depth
+/// in order before the next depth's
 #[derive(Clone, Debug)]
 pub struct Violations(Vec<Found>);
+
+/// How to let a `--continue` search place TLC's stop it could not
+pub const CONTINUE_PLACE_HINT: &str = "raise --trace-limit past the states the search holds up to the stop and give the fingerprint table the memory to hold the search without spilling, or run without --continue";
 
 impl Violations {
     /// `None` when `found` is empty
     pub fn new(mut found: Vec<Found>) -> Option<Self> {
-        found.sort_by_key(|f| f.failure.rank());
+        found.sort_by_key(|f| {
+            let place = match f.failure {
+                Failure::Invariant(_) => {
+                    (f.depth, f.first.unwrap_or((u64::MAX, u64::MAX, u64::MAX)))
+                }
+                _ => (0, (0, 0, 0)),
+            };
+            (f.failure.rank(), place)
+        });
         (!found.is_empty()).then_some(Self(found))
+    }
+
+    /// Drops every failure's trace, for a report that shows none
+    pub fn clear_traces(&mut self) {
+        for f in &mut self.0 {
+            (f.trace, f.trace_text) = (None, None);
+        }
     }
 
     /// Mutable access to the failures, for post-search classification passes such as `explain`
@@ -1248,9 +1323,17 @@ impl Violations {
         &mut self.0
     }
 
-    /// The failure that sets the exit code
+    /// The failure that sets the exit code: the error TLC's `-continue` stops at inside Init,
+    /// which ends the check before any search, or else the highest-ranked failure
     pub fn primary(&self) -> &Found {
-        &self.0[0]
+        self.init_stop().unwrap_or(&self.0[0])
+    }
+
+    /// The failure TLC's `-continue` stops at while it is still computing the initial states,
+    /// past the false invariants an initial state broke before it
+    pub fn init_stop(&self) -> Option<&Found> {
+        self.tlc_stop()
+            .filter(|s| s.failure.expanded_at(s.depth) == 0 || s.stops_in_init())
     }
 
     /// The failure TLC's `-continue` stops at: it searches past a state that fails an
@@ -1303,7 +1386,7 @@ impl Violations {
         let Some(stop) = self.tlc_stop() else {
             return Ok(None);
         };
-        if stop.failure.expanded_at(stop.depth) == 0 {
+        if self.init_stop().is_some() {
             return Ok(None);
         }
         let totals = match stop.placed {
@@ -1316,17 +1399,47 @@ impl Violations {
                 None => stop.failure.kind().replace('_', " "),
             };
             format!(
-                "the --continue search cannot tell TLC's totals where -continue stops at the {what}, as it cannot once it spills to disk or a fork too wide to count stops it, so it prints none rather than the whole search's"
+                "the --continue search cannot tell TLC's totals where -continue stops at the {what}, as its replay to the stop ends at --trace-limit and cannot run once the search spills to disk or a fork too wide to count stops it, so it prints none rather than the whole search's"
             )
         })
     }
 
+    /// Two false invariants met at the same depth where at least one kept no discovery place
+    /// (as happens once a continued search spills to disk), so their order in TLC's
+    /// single-worker BFS is not known
+    fn unordered_invariants(&self) -> Option<String> {
+        let mut by_depth: std::collections::BTreeMap<u64, Vec<&Found>> = Default::default();
+        for f in &self.0 {
+            if matches!(f.failure, Failure::Invariant(_)) {
+                by_depth.entry(f.depth).or_default().push(f);
+            }
+        }
+        for (depth, invs) in by_depth {
+            if invs.len() > 1 && invs.iter().any(|f| f.first.is_none()) {
+                let first = invs[0].failure.name().unwrap_or("invariant");
+                let second = invs[1].failure.name().unwrap_or("invariant");
+                return Some(format!(
+                    "the --continue search kept no order among the states it expanded at depth {}, \
+                     as it does once it spills to disk, so it cannot tell whether TLC's -continue \
+                     meets invariant {} or invariant {} first",
+                    depth.saturating_sub(1),
+                    first,
+                    second
+                ));
+            }
+        }
+        None
+    }
+
     /// Why the search's order cannot settle what TLC's `-continue` reports: another failure
     /// met in the level that TLC stops in, where the search kept no place for one of the
-    /// two (the spill tier keeps none), may come before the stop or after it. The runner's
-    /// replay in one worker's order settles it where it ran
+    /// two (the spill tier keeps none), may come before the stop or after it, or two false
+    /// invariants at the same depth in a completed search where at least one kept no discovery
+    /// place. The runner's replay in one worker's order settles a stop where it ran
     pub fn unordered(&self) -> Option<String> {
-        let stop = self.tlc_stop()?;
+        let Some(stop) = self.tlc_stop() else {
+            return self.unordered_invariants();
+        };
         if stop.placed.is_some() {
             return None;
         }
@@ -1352,6 +1465,81 @@ impl Violations {
 
     pub fn all(&self) -> &[Found] {
         &self.0
+    }
+
+    /// What these failures come to once TLC's `-continue` stop is placed. Past Init's states:
+    /// the stop's verdict, trace and totals with the false invariants before it, or a refusal
+    /// where the search could not place it, as one that spilled to disk cannot; otherwise the
+    /// failures themselves, as the search ran to its end or stopped inside Init (refusing when
+    /// same-depth invariants lost their discovery order after spilling). A trace the search
+    /// kept for the stop is TLC's, as the search placed the stop in one worker's order
+    pub fn settle(self, counter: Counter) -> Settled {
+        // TLC stops inside Init, before any search the replay orders
+        if self.init_stop().is_some() {
+            return Settled::Ran(self);
+        }
+        let Some(stop) = self.tlc_stop() else {
+            if let Some(why) = self.unordered_invariants() {
+                return Settled::Stopped(Box::new(StoppedAt {
+                    verdict: Stop::new(StopKind::Runner, why)
+                        .with_hint(CONTINUE_PLACE_HINT)
+                        .into(),
+                    trace: None,
+                    trace_text: None,
+                    stop: None,
+                }));
+            }
+            return Settled::Ran(self);
+        };
+        let Some(Placed::Stop(totals)) = stop.placed else {
+            let why = self
+                .unordered()
+                .or_else(|| self.tlc_totals().err())
+                .unwrap_or_else(|| {
+                    "the --continue search could not place where TLC's -continue stops".into()
+                });
+            return Settled::Stopped(Box::new(StoppedAt {
+                verdict: Stop::new(StopKind::Runner, why)
+                    .with_hint(CONTINUE_PLACE_HINT)
+                    .into(),
+                trace: None,
+                trace_text: None,
+                stop: None,
+            }));
+        };
+        let verdict = stop.failure.verdict();
+        // the error TLC printed at the state it then found deadlocked, which the search
+        // records first at the same place
+        let raised = match verdict {
+            Verdict::Deadlock => self.0.iter().find_map(|f| match f.placed {
+                Some(Placed::Before) if f.failure.raised_before_deadlock() => {
+                    match f.failure.verdict() {
+                        Verdict::Error(e) => Some(e),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }),
+            _ => None,
+        };
+        let before = self
+            .0
+            .iter()
+            .filter(|f| matches!(f.failure, Failure::Invariant(_)))
+            .filter(|f| f.placed == Some(Placed::Before))
+            .cloned()
+            .collect();
+        Settled::Stopped(Box::new(StoppedAt {
+            verdict,
+            trace: stop.trace.clone(),
+            trace_text: stop.trace_text.clone(),
+            stop: Some(ContinueStop {
+                totals,
+                counter,
+                before,
+                raised,
+            }),
+        }))
     }
 }
 
@@ -1742,6 +1930,10 @@ pub struct RunnerOutcome {
     pub prints: Vec<String>,
     /// Why TLC fails (or may fail) rebuilding the trace's last step, after the states before it
     pub trace_rebuild: Option<TraceRebuild>,
+    /// The runner's `then_deadlocked`: the error computing a successor stopped the state's
+    /// expansion before Next generated any successor, with deadlock checking, so TLC checked
+    /// the state for a deadlock too and ran the POSTCONDITIONs
+    pub then_deadlocked: bool,
     /// Whether the failing level also observed an encoding overflow in Next beside a failed
     /// invariant (from the typed `runner_stop` record)
     pub level_overflow: bool,
@@ -1757,6 +1949,9 @@ pub enum StopTotals {
     /// The compiled runner's: one-worker TLC's where it placed the stop, or, for a GPU search
     /// that traces its own stop, the counts as the failing level started
     Compiled(BfsTotals),
+    /// The ordered prefix of a continued run up to where TLC's `-continue` stops. The full
+    /// search's counts and traces do not apply here
+    Interrupted(ContinueStop),
     /// warpspec cannot give them, for this reason; never the counts the failing level started
     /// from, which are not TLC's
     Unknown(String),
@@ -1778,6 +1973,7 @@ impl StopTotals {
     pub fn exact(&self) -> Option<BfsTotals> {
         match self {
             Self::Tier0(t) | Self::Compiled(t) => Some(*t),
+            Self::Interrupted(stop) => Some(stop.totals),
             Self::Unknown(_) => None,
         }
     }
@@ -1786,7 +1982,8 @@ impl StopTotals {
     pub fn tier0(&self) -> Option<BfsTotals> {
         match self {
             Self::Tier0(t) => Some(*t),
-            Self::Compiled(_) | Self::Unknown(_) => None,
+            Self::Interrupted(stop) if stop.counter == Counter::Tier0 => Some(stop.totals),
+            Self::Compiled(_) | Self::Interrupted(_) | Self::Unknown(_) => None,
         }
     }
 
@@ -1794,9 +1991,69 @@ impl StopTotals {
     pub fn compiled(&self) -> Option<BfsTotals> {
         match self {
             Self::Compiled(t) => Some(*t),
-            Self::Tier0(_) | Self::Unknown(_) => None,
+            Self::Interrupted(stop) if stop.counter == Counter::Compiled => Some(stop.totals),
+            Self::Tier0(_) | Self::Interrupted(_) | Self::Unknown(_) => None,
         }
     }
+}
+
+/// Which search counted a breadth-first search's totals, which the JSON report keeps apart
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counter {
+    /// The interpreter's
+    Tier0,
+    /// A compiled runner's
+    Compiled,
+}
+
+/// Where TLC's `-continue` stops a continued search past Init's states, as one worker's
+/// ordered search placed it. The stop's verdict and its verified trace are the report's own;
+/// [`StoppedAt`] hands all of them over together
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContinueStop {
+    /// TLC's totals at the stop
+    pub totals: BfsTotals,
+    pub counter: Counter,
+    /// The false invariants TLC reported before it stopped, in the order it reports them.
+    /// One with a single-state trace failed in an initial state ([`Found::in_init`])
+    pub before: Vec<Found>,
+    /// The error computing the deadlocked state's first successor that TLC printed before the
+    /// deadlock it stops at: with `-continue` and deadlock checking, an error before Next
+    /// generates any successor is followed by TLC's deadlock check on the same state, and
+    /// both print the trace to that state
+    pub raised: Option<EvalError>,
+}
+
+impl ContinueStop {
+    /// The names of the false invariants TLC reported before it stopped
+    pub fn before_names(&self) -> Vec<&str> {
+        self.before
+            .iter()
+            .filter_map(|f| f.failure.name())
+            .collect()
+    }
+}
+
+/// What a continued search comes to where TLC's `-continue` stops past Init's states: the
+/// verdict there, its verified trace, and the totals and earlier failures of [`ContinueStop`],
+/// which `check`, `tlc` and the POSTCONDITION all read. A stop warpspec cannot place or verify
+/// is a refusal, with the stop where the order was known
+#[derive(Clone, Debug)]
+pub struct StoppedAt {
+    pub verdict: Verdict,
+    pub trace: Option<Value>,
+    pub trace_text: Option<String>,
+    pub stop: Option<ContinueStop>,
+}
+
+/// What a continued search's failures come to
+#[derive(Clone, Debug)]
+pub enum Settled {
+    /// The search ran past its violations to its end, or stopped inside Init, where its own
+    /// totals stand
+    Ran(Violations),
+    /// TLC's `-continue` stops at a failure past Init's states
+    Stopped(Box<StoppedAt>),
 }
 
 /// A breadth-first search's counts at one point
@@ -2481,12 +2738,22 @@ pub fn gpu_level_failures(
 /// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
 /// stderr for verdict classification.
 pub fn parse_typed_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
-    parse_runner(success, stdout, stderr)
+    parse_for_model(success, stdout, stderr, &[])
 }
 
 /// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
 /// stderr for verdict classification.
 pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
+    parse_typed_runner(success, stdout, stderr)
+}
+
+/// Parses the runner's summary against the sites of the model it ran
+pub(crate) fn parse_for_model(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+    sites: &[Site],
+) -> RunnerOutcome {
     let mut raw = stdout
         .lines()
         .rev()
@@ -2532,6 +2799,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             init_generated,
             prints,
             trace_rebuild: None,
+            then_deadlocked: false,
             level_overflow: false,
         };
     }
@@ -2560,6 +2828,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             init_generated,
             prints,
             trace_rebuild: None,
+            then_deadlocked: false,
             level_overflow: false,
         };
     }
@@ -2581,7 +2850,14 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                     l.starts_with("Error: ") || l.starts_with("no counterexample trace for ")
                 })
                 .unwrap_or(lines.len());
-            return continued(v, raw.clone(), lines[..end].to_vec(), stats_of(v), prints);
+            return continued(
+                v,
+                raw.clone(),
+                lines[..end].to_vec(),
+                stats_of(v),
+                prints,
+                sites,
+            );
         }
         let (log, trace_text) = split_trace_text(lines);
         let prop = v
@@ -2705,6 +2981,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             init_generated,
             prints,
             trace_rebuild: None,
+            then_deadlocked: false,
             level_overflow: false,
         };
     }
@@ -2729,6 +3006,9 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     };
     let stopped_dfid = raw.as_ref().and_then(stats_of).filter(|s| s.dfid.is_some());
     let stopped_bfs = raw.as_ref().and_then(StopTotals::of);
+    let then_deadlocked = (matches!(&verdict, Verdict::Error(e) if e.raised_before_deadlock())
+        || matches!(&verdict, Verdict::EncodingLimit(OverflowSite::Next { .. })))
+        && raw.as_ref().and_then(|v| v.get("then_deadlocked")) == Some(&Value::Bool(true));
     let (verdict, trace_rebuild) = match trace_rebuild_of(raw.as_ref()) {
         Ok(tr) => (verdict, tr),
         Err(stop) => (
@@ -2753,6 +3033,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         init_generated,
         prints,
         trace_rebuild,
+        then_deadlocked,
         level_overflow,
     }
 }
@@ -2994,6 +3275,251 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
     }
 }
 
+struct Interrupted<'a> {
+    at: StoppedAt,
+    pruned: Option<&'a Value>,
+}
+
+/// Where TLC's `-continue` stops a compiled continued search, as the runner's ordered replay
+/// placed it, or a refusal where a possible runtime effect leaves the order unknown. A
+/// continued search that crossed an unsupported effect can report only the prefix
+/// established by Init or by ordered replay. The representative of a group of failed builds
+/// is not necessarily the first one, even when its trace is shortest. None where the replay
+/// placed no stop and no effect was possible, which [`Violations::settle`] decides
+fn interrupted<'a>(
+    summary: &Value,
+    list: &'a [Value],
+    failures: &'a [Found],
+    stats: &Stats,
+    sites: &[Site],
+) -> Option<Interrupted<'a>> {
+    let invariant = |name: &str| {
+        sites
+            .iter()
+            .find(|s| s.kind == SiteKind::InvariantEffect && s.at == name)
+    };
+    let action = |id: u64| {
+        sites
+            .iter()
+            .find(|s| s.kind == SiteKind::RuntimeEffect && s.id == id)
+    };
+    let stopped_in_init = summary.get("stopped_in_init").and_then(Value::as_bool) == Some(true);
+    let ordered = failures.iter().zip(list).find_map(|(f, entry)| {
+        let Some(Placed::Stop(totals)) = f.placed else {
+            return None;
+        };
+        let stop = match &f.failure {
+            Failure::Next { .. }
+            | Failure::Incomplete { .. }
+            | Failure::Composed { .. }
+            | Failure::EncodingOverflow(None) => next_failure(Some(entry.get("stop_build")?)),
+            Failure::Evaluation { name, .. } if entry.get("stop_pruned").is_some() => {
+                Failure::PrunedEvaluation {
+                    name: name.clone(),
+                    cause: PrunedCause::Eval,
+                }
+                .verdict()
+            }
+            _ => f.failure.verdict(),
+        };
+        Some((stop, totals, Some((f, entry))))
+    });
+    let effect_invariant = failures.iter().find_map(|f| match &f.failure {
+        Failure::EncodingOverflow(Some(n)) => invariant(n),
+        _ => None,
+    });
+    let successor_sites = summary.get("successor_sites").and_then(Value::as_array);
+    let effect_build = successor_sites
+        .is_some_and(|ids| ids.iter().any(|id| id.as_u64().and_then(action).is_some()));
+    let unknown_build = successor_sites.is_some_and(|ids| ids.iter().any(Value::is_null))
+        && sites.iter().any(|s| s.kind == SiteKind::RuntimeEffect);
+    let ordered_effect = matches!(&ordered, Some((Verdict::EncodingLimit(OverflowSite::Next { site: Some(id), .. }), ..)) if action(*id).is_some());
+    let effect = effect_invariant.is_some() || effect_build || ordered_effect || unknown_build;
+    if !effect && ordered.is_none() {
+        return None;
+    }
+
+    let refuse = |why: &str| {
+        Verdict::Stopped(Stop::new(
+            StopKind::Runner,
+            format!("{why} The search stopped without a verdict."),
+        ))
+    };
+    let (stop, totals, source) = if let Some(pair) = ordered {
+        pair
+    } else if stopped_in_init && let Some(site) = effect_invariant {
+        (
+            Verdict::EncodingLimit(OverflowSite::Invariant(site.at.clone())),
+            BfsTotals {
+                generated: stats.generated,
+                distinct: stats.distinct,
+                depth: stats.depth,
+                queue: stats.distinct,
+                init: None,
+            },
+            None,
+        )
+    } else {
+        return Some(Interrupted {
+            at: StoppedAt {
+                verdict: refuse(
+                    "The search could not establish the order of failures at a possible runtime effect.",
+                ),
+                trace: None,
+                trace_text: None,
+                stop: None,
+            },
+            pruned: None,
+        });
+    };
+    let mut verdict = match &stop {
+        Verdict::EncodingLimit(OverflowSite::Invariant(name)) if let Some(s) = invariant(name) => {
+            refuse(&format!(
+                "Invariant {} reached an unsupported runtime effect.",
+                s.detail
+            ))
+        }
+        Verdict::EncodingLimit(OverflowSite::Next { site: Some(id), .. })
+            if let Some(s) = action(*id) =>
+        {
+            refuse(&format!("{}.", s.detail))
+        }
+        // where a real error or ordinary overflow was first, keep its classification
+        // and let the caller widen or explain that failure as usual
+        _ => stop,
+    };
+    // with deadlock checking, TLC's -continue checks a state whose expansion raised before
+    // Next generated any successor for a deadlock too, which it stops at after printing the
+    // error, both with the trace to that state
+    let mut raised = None;
+    if source.is_some_and(|(_, entry)| entry.get("stop_deadlock") == Some(&Value::Bool(true)))
+        && let Verdict::Error(e) = &verdict
+        && e.raised_before_deadlock()
+    {
+        raised = Some(e.clone());
+        verdict = Verdict::Deadlock;
+    }
+    let before = failures
+        .iter()
+        .zip(list)
+        .filter(|(f, _)| {
+            matches!(f.failure, Failure::Invariant(_))
+                && (stopped_in_init || f.placed == Some(Placed::Before))
+        })
+        .map(|(f, entry)| {
+            // past a possible runtime effect a trace is known to be TLC's only for an initial
+            // state, or where the ordered replay walked it in TLC's order
+            let mut f = f.clone();
+            if effect && !f.in_init() && entry.get("before_trace") != Some(&Value::Bool(true)) {
+                (f.trace, f.trace_text, f.trace_error) = (None, None, None);
+            }
+            f
+        })
+        .collect();
+    let mut verified = None;
+    let mut pruned = None;
+    // TLC's verdict at the stop keeps its trace only where the ordered search verified it;
+    // warpspec's own limit or refusal has no trace of TLC's to keep
+    let traced = match &verdict {
+        Verdict::Error(error) => {
+            if matches!(error, EvalError::PrunedInvariant { .. }) {
+                pruned = source.and_then(|(_, entry)| entry.get("stop_pruned"));
+            }
+            true
+        }
+        Verdict::Deadlock => true,
+        Verdict::EncodingLimit(_) | Verdict::Stopped(_) => false,
+        // the ordered prefix ends at one stop of TLC's, never at a finished search
+        Verdict::Passed(_)
+        | Verdict::Simulated
+        | Verdict::Violated { .. }
+        | Verdict::PropertyViolated { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::PostconditionFailed { .. }
+        | Verdict::Violations { .. }
+        | Verdict::Built
+        | Verdict::Paused { .. } => false,
+    };
+    if traced && let Some((f, entry)) = source {
+        match entry.get("stop_trace") {
+            None => {} // no trace requested
+            Some(Value::Bool(true)) if f.trace.is_some() && f.trace_text.is_some() => {
+                verified = Some(f);
+            }
+            // a requested trace the ordered search could not confirm leads to TLC's stop may
+            // end at another state of the stop's kind, which the POSTCONDITION would read too
+            _ => {
+                pruned = None;
+                raised = None;
+                verdict = refuse(&format!(
+                    "The ordered search could not verify the requested trace for the earlier {}.",
+                    if matches!(verdict, Verdict::Deadlock) {
+                        "deadlock"
+                    } else {
+                        "error"
+                    }
+                ));
+            }
+        }
+    }
+    // the trace the search kept leads to the error, which TLC prints first, then the
+    // deadlock it stops at over the same behavior
+    let trace_text = verified
+        .and_then(|f| f.trace_text.as_deref())
+        .and_then(|t| match raised {
+            Some(_) => deadlock_text(t),
+            None => Some(t.to_string()),
+        });
+    Some(Interrupted {
+        at: StoppedAt {
+            verdict,
+            trace: verified.and_then(|f| f.trace.clone()),
+            trace_text,
+            stop: Some(ContinueStop {
+                totals,
+                counter: Counter::Compiled,
+                before,
+                raised,
+            }),
+        },
+        pruned,
+    })
+}
+
+/// `text`, a counterexample the runner headed with its own message, under TLC's deadlock
+/// message instead; `None` where it heads no behavior
+fn deadlock_text(text: &str) -> Option<String> {
+    const BEHAVIOR: &str = "Error: The behavior up to this point is:\n";
+    let at = text.find(BEHAVIOR)?;
+    Some(format!("Error: Deadlock reached.\n{}", &text[at..]))
+}
+
+/// The outcome of a continued search that TLC's `-continue` stops at `at`: its verdict,
+/// trace and totals, never the whole search's, with the prints the search made
+fn stopped_at(at: StoppedAt, pruned: Option<&Value>, prints: Vec<String>) -> RunnerOutcome {
+    let init_generated = at
+        .stop
+        .as_ref()
+        .and_then(|s| s.totals.init)
+        .map(|i| i.generated);
+    RunnerOutcome {
+        verdict: at.verdict,
+        raw: pruned.map(|state| serde_json::json!({ "pruned_state": state })),
+        trace: at.trace,
+        lasso_trace: None,
+        trace_text: at.trace_text,
+        log: Vec::new(),
+        simulation: None,
+        stopped_dfid: None,
+        stopped_bfs: at.stop.map(StopTotals::Interrupted),
+        init_generated,
+        prints,
+        trace_rebuild: None,
+        then_deadlocked: false,
+        level_overflow: false,
+    }
+}
+
 /// The outcome of a `--continue` run whose summary `v` lists the failures it found
 fn continued(
     v: &Value,
@@ -3001,6 +3527,7 @@ fn continued(
     log: Vec<String>,
     stats: Option<Stats>,
     prints: Vec<String>,
+    sites: &[Site],
 ) -> RunnerOutcome {
     let bad = |m: String, prints: Vec<String>| RunnerOutcome {
         verdict: Stop::new(StopKind::Runner, m).into(),
@@ -3015,6 +3542,7 @@ fn continued(
         init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
         trace_rebuild: None,
+        then_deadlocked: false,
         level_overflow: false,
     };
     let Some(stats) = stats else {
@@ -3043,6 +3571,12 @@ fn continued(
         pruned_state: None,
         placed: None,
     });
+    if let Some(Interrupted { at, pruned }) = found
+        .as_ref()
+        .and_then(|fs| interrupted(v, list, fs, &stats, sites))
+    {
+        return stopped_at(at, pruned, prints);
+    }
     let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
     let Some(found) = found.and_then(Violations::new) else {
         return bad(
@@ -3052,6 +3586,10 @@ fn continued(
             ),
             prints,
         );
+    };
+    let found = match found.settle(Counter::Compiled) {
+        Settled::Ran(found) => found,
+        Settled::Stopped(at) => return stopped_at(*at, None, prints),
     };
     let trace = found.primary().trace.clone();
     RunnerOutcome {
@@ -3071,6 +3609,7 @@ fn continued(
         init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
         trace_rebuild: None,
+        then_deadlocked: false,
         level_overflow: false,
     }
 }
@@ -3617,6 +4156,64 @@ mod tests {
         assert_eq!(lone.tlc_stop().unwrap().failure.kind(), "assert");
     }
 
+    #[test]
+    fn same_depth_invariants_order_by_discovery_position() {
+        let inv = |name: &str, depth: u64, first: Option<(u64, u64, u64)>| Found {
+            failure: Failure::Invariant(name.into()),
+            states: 1,
+            depth,
+            trace: None,
+            trace_text: None,
+            trace_error: None,
+            first,
+            pruned_state: None,
+            placed: None,
+        };
+        let ordered = Violations::new(vec![
+            inv("Late", 1, Some((0, 1, 0))),
+            inv("Early", 1, Some((0, 0, 0))),
+            inv("Unplaced", 1, None),
+            inv("Deeper", 2, Some((1, 0, 0))),
+        ])
+        .unwrap();
+        let names: Vec<_> = ordered
+            .all()
+            .iter()
+            .filter_map(|f| f.failure.name())
+            .collect();
+        assert_eq!(names, vec!["Early", "Late", "Unplaced", "Deeper"]);
+
+        // Equal discovery positions preserve config order
+        let tied = Violations::new(vec![
+            inv("FirstInCfg", 1, Some((0, 0, 0))),
+            inv("SecondInCfg", 1, Some((0, 0, 0))),
+        ])
+        .unwrap();
+        let tied_names: Vec<_> = tied.all().iter().filter_map(|f| f.failure.name()).collect();
+        assert_eq!(tied_names, vec!["FirstInCfg", "SecondInCfg"]);
+        assert!(tied.unordered().is_none());
+        assert!(matches!(tied.settle(Counter::Compiled), Settled::Ran(_)));
+
+        // Unplaced same-depth invariants (after spilling to disk) refuse cleanly instead of
+        // guessing configuration order
+        let spilled_tie =
+            Violations::new(vec![inv("Late", 2, None), inv("Early", 2, None)]).unwrap();
+        assert!(spilled_tie.unordered().is_some());
+        assert!(matches!(
+            spilled_tie.settle(Counter::Compiled),
+            Settled::Stopped(at) if matches!(at.verdict, Verdict::Stopped(ref s) if s.kind == StopKind::Runner)
+        ));
+
+        // Unplaced invariants at distinct depths have a unique order and still settle cleanly
+        let spilled_distinct =
+            Violations::new(vec![inv("Shallow", 2, None), inv("Deep", 3, None)]).unwrap();
+        assert!(spilled_distinct.unordered().is_none());
+        assert!(matches!(
+            spilled_distinct.settle(Counter::Compiled),
+            Settled::Ran(_)
+        ));
+    }
+
     /// TLC 2026.11.28, `-workers 1`: x = 0 steps to x = 1, whose invariant raises, then to
     /// x = 2, whose invariant TLC's replay of the step meets first
     #[test]
@@ -3981,6 +4578,75 @@ mod tests {
     }
 
     #[test]
+    fn continued_effect_rejects_an_unverified_error_trace() {
+        let summary = serde_json::json!({
+            "init":1,"distinct":8,"generated_all":9,"depth":8,"seconds":0.01,
+            "status":"violations","violations":[
+                {"kind":"encoding_overflow","name":"Quit","states":1,"depth":4,"tlc_cutoff":"after"},
+                {"kind":"evaluation","name":"Real","states":2,"depth":2,
+                 "trace":[{"state":1},{"state":2}],"text":"a different error",
+                 "tlc_cutoff":"stop","stop_trace":false,
+                 "stopped_bfs":{"generated":2,"distinct":2,"depth":2,"queue":0}}
+            ]
+        });
+        let site = Site {
+            id: 1,
+            kind: SiteKind::InvariantEffect,
+            at: "Quit".into(),
+            detail: "Quit".into(),
+        };
+        let out = parse_for_model(false, &summary.to_string(), "a different error", &[site]);
+        let Verdict::Stopped(stop) = out.verdict else {
+            panic!("unverified error trace")
+        };
+        assert!(
+            stop.message
+                .contains("could not verify the requested trace")
+        );
+        assert_eq!(
+            out.stopped_bfs
+                .as_ref()
+                .and_then(StopTotals::exact)
+                .unwrap()
+                .generated,
+            2
+        );
+        assert!(
+            out.raw.is_none()
+                && out.trace.is_none()
+                && out.trace_text.is_none()
+                && out.log.is_empty()
+        );
+    }
+
+    #[test]
+    fn continued_stop_rejects_an_unverified_trace_without_an_effect() {
+        // the ordered replay could not confirm the deadlock's trace leads to TLC's stop, so
+        // neither the report nor a POSTCONDITION may read it, runtime effect or not
+        let summary = serde_json::json!({
+            "init":1,"distinct":3,"generated_all":3,"depth":2,"seconds":0.01,
+            "status":"violations","violations":[
+                {"kind":"deadlock","name":null,"states":2,"depth":2,
+                 "trace":[{"state":1},{"state":2}],"text":"another deadlock",
+                 "tlc_cutoff":"stop","stop_trace":false,
+                 "stopped_bfs":{"generated":3,"distinct":3,"depth":2,"queue":1}}
+            ]
+        });
+        let out = parse_for_model(false, &summary.to_string(), "another deadlock", &[]);
+        let Verdict::Stopped(stop) = out.verdict else {
+            panic!("unverified deadlock trace: {:?}", out.verdict)
+        };
+        assert_eq!(stop.kind, StopKind::Runner);
+        assert!(
+            stop.message
+                .contains("could not verify the requested trace for the earlier deadlock"),
+            "{}",
+            stop.message
+        );
+        assert!(out.trace.is_none() && out.trace_text.is_none());
+    }
+
+    #[test]
     fn continued_failures_rank_for_the_exit_code() {
         let summary = |violations: &str| {
             format!(
@@ -3991,47 +4657,64 @@ mod tests {
         let inv = r#"{"kind":"invariant","name":"NotTwo","states":1,"depth":3,"trace":[{"state":1},{"state":2},{"state":3}],"text":null}"#;
         let over = r#"{"kind":"encoding_overflow","name":null,"states":5,"depth":4,"trace":null,"text":null,"trace_error":"the trace search passed --trace-limit (1 states)"}"#;
 
-        // the runner lists the deadlock first here, and the invariant still sets the exit code
-        let out = parse_runner(false, &summary(&format!("[{dead},{inv}]")), "");
-        let Verdict::Violations {
-            ref found,
-            ref stats,
-            ..
-        } = out.verdict
-        else {
-            panic!("violations: {:?}", out.verdict)
-        };
-        assert_eq!((stats.distinct, stats.generated, stats.depth), (8, 8, 6));
-        let kinds: Vec<&Failure> = found.all().iter().map(|f| &f.failure).collect();
-        assert_eq!(
-            kinds,
-            [&Failure::Invariant("NotTwo".into()), &Failure::Deadlock]
-        );
-        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 12);
-        assert_eq!(out.verdict.label(), "violation");
-        assert_eq!(
-            found.all()[1].trace_text.as_deref(),
-            Some("Error: Deadlock reached.")
-        );
-        assert_eq!(
-            out.trace.as_ref().and_then(Value::as_array).map(Vec::len),
-            Some(3)
-        );
+        // with no replay to place where TLC's -continue stops, neither the failures past the
+        // stop nor its totals are known, so the run stops without a verdict
+        for list in [
+            format!("[{dead},{inv}]"),
+            format!("[{dead},{over}]"),
+            format!("[{dead}]"),
+        ] {
+            let out = parse_runner(false, &summary(&list), "");
+            let Verdict::Stopped(ref stop) = out.verdict else {
+                panic!("an unplaced stop: {:?}", out.verdict)
+            };
+            assert_eq!(stop.kind, StopKind::Runner, "{list}");
+            assert!(
+                stop.message.starts_with("the --continue search "),
+                "{}",
+                stop.message
+            );
+            assert_eq!(stop.hint.as_deref(), Some(CONTINUE_PLACE_HINT), "{list}");
+            assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 1);
+            assert!(out.trace.is_none() && out.stopped_bfs.is_none(), "{list}");
+        }
 
-        // an encoding limit is warpspec's own stop, never TLC's evaluation error (exit 75)
-        let out = parse_runner(false, &summary(&format!("[{dead},{over}]")), "");
-        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 1);
-        let Verdict::Violations { ref found, .. } = out.verdict else {
-            panic!("violations")
+        // the replay placed the deadlock first: TLC stops there with its totals and the
+        // deadlock's verified trace, and the invariant it never reached is gone
+        let placed = |inv_cut: &str| {
+            let dead = r#"{"kind":"deadlock","name":null,"states":2,"depth":2,"trace":[{"state":1},{"state":2}],"text":"State 1","tlc_cutoff":"stop","stop_trace":true,"stopped_bfs":{"generated":3,"distinct":3,"depth":2,"queue":1,"init":1,"init_generated":1}}"#;
+            let inv = format!(
+                r#"{{"kind":"invariant","name":"NotTwo","states":1,"depth":3,"trace":[{{"state":1}},{{"state":2}},{{"state":3}}],"text":"State 1","tlc_cutoff":"{inv_cut}"}}"#
+            );
+            parse_runner(false, &summary(&format!("[{inv},{dead}]")), "")
         };
-        assert!(found.primary().trace.is_none());
-        assert!(found.primary().trace_error.is_some());
-        assert_eq!(
-            parse_runner(false, &summary(&format!("[{dead}]")), "")
-                .verdict
-                .exit_code(Mode::Exhaustive),
-            11
-        );
+        for (cut, before) in [("after", &[][..]), ("before", &["NotTwo"][..])] {
+            let out = placed(cut);
+            assert!(
+                matches!(out.verdict, Verdict::Deadlock),
+                "{:?}",
+                out.verdict
+            );
+            assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 11);
+            assert_eq!(
+                out.trace.as_ref().and_then(Value::as_array).map(Vec::len),
+                Some(2)
+            );
+            let Some(StopTotals::Interrupted(ref stop)) = out.stopped_bfs else {
+                panic!("the stop's totals: {:?}", out.stopped_bfs)
+            };
+            assert_eq!(
+                (
+                    stop.totals.generated,
+                    stop.totals.distinct,
+                    stop.totals.queue
+                ),
+                (3, 3, 1)
+            );
+            assert_eq!(stop.counter, Counter::Compiled);
+            assert_eq!(stop.before_names(), before);
+            assert!(stop.raised.is_none());
+        }
 
         // an empty or malformed list is the runner's fault, not a pass
         for bad in [

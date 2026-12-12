@@ -158,6 +158,27 @@ fn locate_ast(
     None
 }
 
+/// The first error TLC raises on known initial values, before any result or error reached
+/// only because staging continued with a placeholder
+fn initial_error<'a>(cx: &'a Cx, what: &str) -> Result<Option<&'a str>> {
+    match alias::first_stop(&cx.checks) {
+        None => Ok(None),
+        Some(alias::FirstStop::Raises(stage::Kind::Assert)) => {
+            Ok(Some("the first argument of Assert evaluated to FALSE"))
+        }
+        Some(alias::FirstStop::Raises(_)) => Ok(Some(
+            cx.failed
+                .as_ref()
+                .map(|f| f.message.as_str())
+                .unwrap_or("an evaluation error, such as a function applied outside its domain"),
+        )),
+        Some(alias::FirstStop::Unsure(c)) => bail!("{what} raises a check that may fail: {c}"),
+        Some(alias::FirstStop::Placeholder(_)) => {
+            bail!("{what} reaches an operation the generator cannot evaluate")
+        }
+    }
+}
+
 /// Each variable's constant values over the initial states Init's branches `brs` stand for,
 /// an empty function of any form folded to `<<>>` (`Gen::const_cv`)
 fn init_values<'b>(g: &Gen, brs: &'b [Cx]) -> HashMap<&'b str, Vec<Cow<'b, CV>>> {
@@ -526,10 +547,11 @@ fn compile_staged(
         if no_next && !on_steps && d.params.is_empty() {
             let mut probe = liveness::Live::default();
             // an error reading the property is raised by the loop below, as before
-            on_steps = probe.property(&g, n, &d.body, &None).is_ok()
+            on_steps = (probe.property(&g, n, &d.body, &None).is_ok()
                 && !(probe.invs.is_empty()
                     && probe.actions.is_empty()
-                    && probe.temporal.is_empty());
+                    && probe.temporal.is_empty()))
+                || liveness::Live::has_temporal_conjunct(&g, &d.body, &None);
         }
         if d.params.is_empty() && g.boxed_state_preds(n, &d.body, &mut ps, 0) {
             notes.push(format!(
@@ -587,6 +609,12 @@ fn compile_staged(
             // PROPERTY's come after these
             prop_invs.extend(live.invs.drain(before..));
         }
+    }
+    // Any PROPERTY that produced a []P invariant needs a next-state relation, including mixed
+    // properties under `--skip-liveness` whose full liveness probe failed above while
+    // safety_property still extracted their []P conjuncts
+    if !prop_invs.is_empty() {
+        on_steps = true;
     }
     // TLC's TLC_CONFIG_MISSING_NEXT, raised after reading every check and before computing
     // a state (SpecProcessor.processSpec)
@@ -1144,18 +1172,7 @@ fn compile_staged(
         // constant, so a check that fails is constant false. TLC stops on it where no initial
         // state came before it, since an earlier one's failed invariant would be reported first
         if let Some((c, _)) = b.checks.first() {
-            let raised = b.checks.iter().find_map(|(c, k)| match k {
-                stage::Kind::Assert if c.is_false() => {
-                    Some("the first argument of Assert evaluated to FALSE")
-                }
-                stage::Kind::Error(_) if c.is_false() => {
-                    Some(b.failed.as_ref().map(|f| f.message.as_str()).unwrap_or(
-                        "an evaluation error, such as a function applied outside its domain",
-                    ))
-                }
-                _ => None,
-            });
-            let Some(why) = raised else {
+            let Some(why) = initial_error(b, "Init")? else {
                 bail!("Init raises a check that may fail: {c}");
             };
             if emitted == 0 {
@@ -1216,16 +1233,20 @@ fn compile_staged(
                 let Some(cx) = cx.as_mut() else {
                     unreachable!("made for every CONSTRAINT")
                 };
-                match g.ev(cx, &None, checked(&g, &cfg_written, &named, c).unwrap()) {
+                let value = g.ev(cx, &None, checked(&g, &cfg_written, &named, c).unwrap());
+                if let Some(why) = initial_error(cx, "a CONSTRAINT on an initial state")? {
+                    raised = Some(why.to_string());
+                    break;
+                }
+                match value {
                     Ok(V::C(CV::Bool(x))) => ok &= x,
                     // a constant that is no Boolean is TLC's error evaluating the CONSTRAINT,
-                    // after any check staged before it, which raises below
-                    Ok(V::C(_)) if cx.always_raises().is_none() => {
+                    // after any check staged before it
+                    Ok(V::C(_)) => {
                         raised =
                             Some("TLC expected a boolean value, but did not find one".to_string());
                         break;
                     }
-                    Ok(V::C(_)) => {}
                     Err(m) => match cv::eval_message(&m) {
                         Some(why) => {
                             raised = Some(why.to_string());
@@ -1234,21 +1255,6 @@ fn compile_staged(
                         None => return Err(e(m)),
                     },
                     Ok(v) => bail!("constraint {c} on an initial state is not constant: {v:?}"),
-                }
-                // the state is constant, so a check left is a false one, raised where it raises
-                if let Some(k) = cx.always_raises() {
-                    raised = Some(
-                        match k {
-                            stage::Kind::Assert => {
-                                "the first argument of Assert evaluated to FALSE"
-                            }
-                            _ => {
-                                "an evaluation error, such as a function applied outside its domain"
-                            }
-                        }
-                        .to_string(),
-                    );
-                    break;
                 }
             }
             if g.rt.reads() > reads && !init.is_empty() {
@@ -1383,7 +1389,7 @@ fn compile_staged(
                     }
                     // the state's values are constants, so a check that is simply false, such
                     // as a failed Assert's, is one TLC raises evaluating it
-                    let raised = cx.always_raises().is_some();
+                    let raised = initial_error(&cx, what)?.is_some();
                     match held {
                         _ if raised => Ok(Some(true)),
                         Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok((!x).then_some(false)),
@@ -1467,7 +1473,11 @@ fn compile_staged(
                 // on an initial state every check is constant, so one left is one that fails,
                 // such as a false Assert
                 let reads = g.rt.reads();
-                let ev = match g.ev(&mut cx, &None, body) {
+                let value = g.ev(&mut cx, &None, body);
+                let ev = match value {
+                    _ if let Some(why) = initial_error(&cx, "VIEW on an initial state")? => {
+                        Err(cv::eval_error(why.to_string()))
+                    }
                     _ if vc.ok.is_false() => Err(cv::eval_error("it fails on every state".into())),
                     Ok(ref v) if g.const_cv(v).is_some() && !cx.checks.is_empty() => {
                         Err(cv::eval_error(format!("a check fails: {}", cx.checks[0].0)))
@@ -2318,13 +2328,14 @@ fn compile_staged(
             }
             Err(m) => bail!("invariant {n}: {m}"),
         };
-        let (errors, overflows) = invariant_checks(&cx.checks[first..]);
+        let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
         invariant_effects.push(cx.effects.run()[effects_from..].to_vec());
         each.push(Invariant {
             name: n,
             holds,
             errors,
             overflows,
+            effect_stops,
         });
     }
     if init_reads && (init_checks_set || g.rt.sets() > sets_before_invariants) {
@@ -2395,7 +2406,7 @@ fn compile_staged(
     // one that runs them and may fail is refused
     if (!residual.is_empty() || !action_constraints.is_empty())
         && let Some(i) = each.iter().zip(&inv_rt).find_map(|(i, &rt)| {
-            let may_fail = !i.holds.is_true() || !i.errors.is_empty() || !i.overflows.is_empty();
+            let may_fail = i.may_fail();
             (rt && may_fail).then_some(i)
         })
     {
@@ -2448,6 +2459,12 @@ fn compile_staged(
             cx.checks.len()
         ));
     }
+    place_invariant_effects(
+        &mut each,
+        &mut invariant_effects,
+        &mut slots,
+        &mut init_pruned,
+    )?;
     let invariants = Invariants {
         stmts: cx.stmts.into_vec(),
         each,
@@ -2855,6 +2872,100 @@ fn stage_rt_constraint<
     Ok((cx, parts))
 }
 
+/// Gives each invariant overflow a single meaning across kept and pruned states. Only a
+/// predicate with both kinds needs a separate invariant for its guarded effect checks
+fn place_invariant_effects(
+    each: &mut Vec<Invariant>,
+    runtime: &mut Vec<Vec<String>>,
+    slots: &mut [Slot],
+    init: &mut [InitPruned],
+) -> Result<()> {
+    let mut effects = BTreeSet::new();
+    let mut ordinary = BTreeSet::new();
+    for i in each.iter().chain(
+        slots
+            .iter()
+            .filter_map(|s| s.pruned.as_ref())
+            .flat_map(|p| &p.invs),
+    ) {
+        if !i.effect_stops.is_empty() {
+            effects.insert(i.name.clone());
+        }
+        if !i.overflows.is_empty() {
+            ordinary.insert(i.name.clone());
+        }
+    }
+    if effects.is_empty() {
+        return Ok(());
+    }
+    // duplicate names share one classification because the host groups failures by name
+    let mut split = BTreeMap::new();
+    for name in effects {
+        let at = if ordinary.contains(&name) {
+            let key = format!("{name} (runtime effect)");
+            if each.iter().any(|i| i.name == key) {
+                bail!("cannot distinguish the runtime effect check for invariant {name}");
+            }
+            split.insert(name.clone(), key.clone());
+            key
+        } else {
+            name.clone()
+        };
+        stage::site_id(stage::Site {
+            why: stage::Why::InvariantEffect,
+            at,
+            detail: name,
+        });
+    }
+    let mut original = Vec::with_capacity(each.len());
+    let mut expanded = Vec::new();
+    for (i, ops) in each.iter().zip(std::mem::take(runtime)) {
+        if split.contains_key(&i.name) {
+            // checking an initial state one predicate at a time would repeat these ops
+            if !ops.is_empty() {
+                bail!(
+                    "invariant {} mixes runtime operations with a separate effect check",
+                    i.name
+                );
+            }
+            expanded.push(Vec::new());
+        }
+        original.push(expanded.len());
+        expanded.push(ops);
+    }
+    if expanded.len() >= warpspec_abi::PRUNED_TRUNCATED as usize {
+        bail!("too many invariant checks for a pruned successor");
+    }
+    *runtime = expanded;
+    for p in init {
+        if let InitFail::Invariant { at, .. } = &mut p.fail {
+            *at = original[*at];
+        }
+    }
+    for invs in std::iter::once(each).chain(
+        slots
+            .iter_mut()
+            .filter_map(|s| s.pruned.as_mut())
+            .map(|p| &mut p.invs),
+    ) {
+        for mut i in std::mem::take(invs) {
+            if let Some(key) = split.get(&i.name) {
+                invs.push(Invariant {
+                    name: key.clone(),
+                    holds: stage::Cond::Const(true),
+                    errors: Vec::new(),
+                    overflows: std::mem::take(&mut i.effect_stops),
+                    effect_stops: Vec::new(),
+                });
+            } else {
+                i.overflows.append(&mut i.effect_stops);
+            }
+            invs.push(i);
+        }
+    }
+    Ok(())
+}
+
 /// Stages what TLC checks on the successor slot `b` builds when CONSTRAINT or ACTION_CONSTRAINT
 /// prunes it: each invariant read over the successor's values as the slot computes them
 /// (`Inv'`), then each `[][A]_v` conjunct on the step to it
@@ -2882,6 +2993,7 @@ fn stage_pruned<'a>(
                 holds: "true".into(),
                 errors: Vec::new(),
                 overflows: Vec::new(),
+                effect_stops: Vec::new(),
             });
             continue;
         }
@@ -2900,12 +3012,13 @@ fn stage_pruned<'a>(
             Err(m) if m.starts_with(EVAL_ERROR) => {
                 cx.checks
                     .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
-                let (errors, overflows) = invariant_checks(&cx.checks[first..]);
+                let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
                 each.push(Invariant {
                     name: n.clone(),
                     holds: "true".into(),
                     errors,
                     overflows,
+                    effect_stops,
                 });
                 break;
             }
@@ -2913,12 +3026,13 @@ fn stage_pruned<'a>(
                 "invariant {n} on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: {m}"
             ),
         };
-        let (errors, overflows) = invariant_checks(&cx.checks[first..]);
+        let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
         each.push(Invariant {
             name: n.clone(),
             holds,
             errors,
             overflows,
+            effect_stops,
         });
     }
     cx.primed = false;
@@ -3172,6 +3286,9 @@ pub(crate) fn too_large(bytes: usize, limit: usize, live: bool) -> String {
 /// variant record does not take, it is made again with those leaves typed as enums, which
 /// take every operation on constants
 pub(crate) fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
+    // a process may already have flushed earlier writes when a variant operation fails
+    // both representations must replay the same startup reads, writes and process results
+    const_eval::begin_generation();
     ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
     let first = generate_interned(args);
     if first.is_ok() || ty::NULLABLE_RECORDS.get() != ty::Nullable::Used {
@@ -3254,7 +3371,6 @@ fn intern_until_generated(
     const MAX_DYN: usize = 64;
     let limits = args.code_limits();
     let mut args = args.clone();
-    const_eval::begin_generation();
     // the failure that made the sparse variables interned, reported if the model still fails
     let mut sparse_err: Option<(Vec<String>, color_eyre::eyre::Report)> = None;
     // why an action's `\E` over many members walks them in a loop, noted on the result
@@ -3936,4 +4052,47 @@ fn unchanged_in_next(g: &Gen, next_ast: &Ast, next_env: &Env) -> HashSet<String>
         .filter(|v| !walk.primed.contains(v.as_str()))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, generate_nullable};
+    use clap::Parser;
+    use std::fs;
+
+    /// A second request on the same thread must read the file the first request left
+    #[test]
+    fn separate_generations_read_the_current_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let spec = path.join("Count.tla");
+        let cfg = path.join("Count.cfg");
+        fs::write(
+            &spec,
+            r#"---- MODULE Count ----
+EXTENDS CSV
+VARIABLE x
+ASSUME CSVWrite("%s", <<CSVRecords("out.csv")>>, "out.csv")
+Init == x = 0
+Next == UNCHANGED x
+====
+"#,
+        )
+        .unwrap();
+        fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+        let args = Args::parse_from([
+            "warpspec-gen",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "out.rs",
+            "--io-dir",
+            path.to_str().unwrap(),
+        ]);
+        for expected in [vec!["0"], vec!["0", "1"]] {
+            let (_, report, _) = generate_nullable(&args).unwrap();
+            report.io.apply().unwrap();
+            let csv = fs::read_to_string(path.join("out.csv")).unwrap();
+            assert_eq!(csv.lines().collect::<Vec<_>>(), expected);
+        }
+    }
 }

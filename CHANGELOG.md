@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.4.1] - 2026-12-11
+
+- `warpspec check` and `warpspec tlc` now show progress during long interpreter searches, including parallel searches and output redirected to a file. If the generator refuses the model, the progress report explains why the interpreter continues.
+- On Unix, SIGTERM during an interpreter search now reports partial counts when the output is writable. The process still exits on SIGTERM without a verdict. Checkpoint behavior is unchanged.
+- Compiled checks can again add bags keyed by symmetric model values when the generator can prove that TLC has materialized the operands. The checks for lazy functions and symmetry still apply.
+- Overflow in bag addition and `BagCardinality` now gives TLC's exit code 255 when called directly in `Next`, with or without `--tlc-ints`.
+- Compiled checks now resolve imports inside a `LET` instance in declaration order. A missing import could skip an SVG write at startup and make a later `ASSUME` pass when TLC failed it, or fail when TLC passed it.
+- A qualified file write such as `C!CSVWrite` now runs at startup even when nothing reads the definition. The generator stops if it cannot establish what the definition writes.
+- When the empty set is tested against a lazy filter, the generator evaluates the base set and leaves the predicate unevaluated, as TLC does.
+- A `POSTCONDITION` that writes a numbered register now reads its new value. Reading a stale value could give the opposite verdict.
+- Compiled checks now use the startup value of `TLCGetOrDefault` in constant definitions and register model values before decoding CBOR. This fixes reversed assumption results and duplicate CSV rows.
+- Simulation now checks assumptions and generates traces when a temporal property simplifies to true. An empty bounded universal in a configured property still gives exit 77.
+- A generator retry no longer appends a second row to a file written before an external process ran.
+- A compiled search now stops without a verdict when it reaches an unsupported file write or stop request. A direct `ASSUME TLCSet("exit", TRUE)` could previously lead to a false invariant violation. If a definition contains the request, warpspec can now refuse a check that previously ran because it cannot tell whether TLC cached the result before the checker started.
+- A check no longer draws a second random startup value when evaluating a postcondition or formatting a trace. The default backend can compile the model if the interpreter cannot reuse the original draw.
+- The interpreter now leaves named registers unset when TLC computes the write before a checker exists. A direct write in an assumption still takes effect.
+- `check --continue` and `tlc -continue` no longer report violations beyond an unsupported runtime operation. Earlier errors keep their usual handling. The JSON report can list invariants that failed before the first confirmed stop in `invariants_before_stop`.
+- With `--continue`, an encoding overflow from the same state as an unsupported runtime operation no longer hides the operation and reports a violation TLC never reaches. The check stops without a verdict.
+- With `--continue`, a deadlock found before an unsupported runtime operation now gives TLC's trace through the cfg's `ALIAS` and runs the `POSTCONDITION`, as TLC does.
+- `check --continue` now stops at the first deadlock or error in TLC's order, with TLC's exit code and the totals at that point, instead of ranking every failure of the whole search. A deadlock after an invariant violation previously exited 12.
+- With `--continue` and deadlock checking on, an error evaluating `Next` before a state has any successor is now followed by the deadlock TLC finds there: exit 11, and the `POSTCONDITION` runs. The JSON report names the error in `error_before_stop`.
+- A `POSTCONDITION` after a continued deadlock now reads the statistics and `CounterExample` of that stop, also under `--no-trace`.
+- `tlc -continue` prints an invariant that failed on an initial state before it reports the initial states, as TLC does.
+- With `--continue`, a compiled check that stops at an error on a successor now counts that successor as generated, as TLC does.
+- With `--continue`, an error evaluating `Init` now exits 75 from both `check` and `tlc`, after any invariant that an earlier initial state violated. `check` previously exited 12.
+- With `--continue`, the interpreter now stops at the first deadlock as TLC does, instead of running more of the search and its prints.
+- With `--continue`, invariants that failed before the stop are now listed in the order TLC found them, not the cfg's order.
+- With `--continue`, the traces of invariants that failed before the stop now go through the cfg's `ALIAS`, and the interpreter's do too. `--no-trace` now drops these traces from the JSON report.
+- A `tlc -continue` run that stops before a runtime operation it cannot run now prints the traces of the invariants that failed before the stop, once the search confirms they are TLC's.
+- The human report of a continued deadlock after an error no longer prints `Error:` twice, and it shows TLC's `Deadlock reached.` heading.
+- Without `-continue`, when evaluating `Next` fails before a state has any successor and deadlock checking is on, the `POSTCONDITION` now runs as TLC runs it. It reads the totals at the error and a `CounterExample` with `console |-> FALSE`.
+- When its fingerprint table fills, the interpreter keeps the prints from startup and from the search up to that point.
+- The interpreter now writes `--dump-states` to a temporary file next to the target and renames it into place.
+- `tlc -continue -dumpTrace` is now refused before the check, as `check --continue` refuses a trace dump.
+- When the interpreter declines a check after searching, the report no longer carries that search's prints, trace or totals, and an existing state dump at the path is left untouched.
+- The interpreter now evaluates a `THEOREM` or `ASSUME` statement, or a subexpression such as `Op!1`, each time it is used, as TLC does. A register write in one could previously run only once and change the state count.
+- Compiled checks now resolve a `THEOREM` that a `LET` instance brings in declaration order instead of refusing the model.
+
 ## [0.4.0] - 2026-12-11
 
 warpspec is now in beta. This release supports more TLA+ specs, reduces memory use on large searches, and lets you check GPU compatibility on a machine without a GPU.
