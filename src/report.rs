@@ -172,8 +172,8 @@ pub struct Draft {
     pub spec_arg: Option<PathBuf>,
     pub spec: Option<PathBuf>,
     pub cfg: Option<PathBuf>,
-    /// Whether TLC's trace module participated in string interning for this run
-    pub generate_spec_te: bool,
+    /// The settings a replay of this run's trace restores
+    pub settings: Option<crate::replay_settings::ReplaySettings>,
     pub backend: Option<&'static str>,
     /// What compiled the model a CPU check ran
     pub cpu_backend: Option<crate::cpu_backend::CpuBackend>,
@@ -269,7 +269,7 @@ impl Draft {
             spec_arg: spec.map(Path::to_path_buf),
             spec: None,
             cfg: None,
-            generate_spec_te: false,
+            settings: None,
             backend: None,
             cpu_backend: None,
             threads: None,
@@ -602,8 +602,10 @@ impl Report {
         if let Some(path) = &self.draft.exploration {
             out["trace_exploration"] = json!(path);
         }
-        if self.draft.trace.is_some() || self.draft.lasso_trace.is_some() {
-            out["generate_spec_te"] = json!(self.draft.generate_spec_te);
+        if let Some(settings) = &self.draft.settings
+            && (self.draft.trace.is_some() || self.draft.lasso_trace.is_some())
+        {
+            out["settings"] = json!(settings);
         }
         if !self.draft.trace_dumps.is_empty() {
             out["trace_dumps"] = json!(self.draft.trace_dumps);

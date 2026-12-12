@@ -8,10 +8,12 @@ use std::path::Path;
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use warpspec_interp::debug::{PathRun, RecordedAction, RecordedValues, Select, Value as TlaValue};
+use warpspec_interp::debug::{
+    Closing, PathRun, RecordedAction, RecordedValues, Select, Value as TlaValue,
+};
 
 use super::interp_error;
-use crate::trace_dump::{Tv, call_args, parse_value, tlc_json};
+use crate::trace_dump::{Tv, call_args, parse_value, tlc_json, typed_value};
 
 // set order depends on the interner, and a runner can expand an interval in its report
 fn canonical(value: Tv) -> Tv {
@@ -46,16 +48,20 @@ fn canonical(value: Tv) -> Tv {
     }
 }
 
+// the printed form alone reads a model value named `123` as a number
+fn candidate(value: &TlaValue) -> Option<Tv> {
+    typed_value(&value.to_string(), Some(&value.to_json())).ok()
+}
+
 struct ReportValues(BTreeMap<String, Tv>);
 
 impl RecordedValues for ReportValues {
     fn matches(&self, vars: &[String], state: &[TlaValue]) -> bool {
         vars.len() == self.0.len()
             && vars.iter().zip(state).all(|(k, value)| {
-                self.0.get(k).is_some_and(|v| {
-                    parse_value(&value.to_string())
-                        .is_ok_and(|candidate| canonical(candidate) == *v)
-                })
+                self.0
+                    .get(k)
+                    .is_some_and(|v| candidate(value).is_some_and(|c| canonical(c) == *v))
             })
     }
 
@@ -117,10 +123,9 @@ impl RecordedValues for DumpValues<'_> {
     fn matches(&self, vars: &[String], state: &[TlaValue]) -> bool {
         vars.len() == self.0.len()
             && vars.iter().zip(state).all(|(k, value)| {
-                self.0.get(k).is_some_and(|v| {
-                    parse_value(&value.to_string())
-                        .is_ok_and(|candidate| matches_json(&candidate, v))
-                })
+                self.0
+                    .get(k)
+                    .is_some_and(|v| candidate(value).is_some_and(|c| matches_json(&c, v)))
             })
     }
 
@@ -135,23 +140,27 @@ struct State {
     action: String,
     call: Option<String>,
     unaliased: Option<Original>,
-    tla: BTreeMap<String, String>,
+    #[serde(flatten)]
+    shown: Original,
 }
 
+/// Variables as printed and, in a report, as JSON
 #[derive(Deserialize)]
 struct Original {
     tla: BTreeMap<String, String>,
+    #[serde(default)]
+    vars: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
 struct Lasso {
     stem: Vec<State>,
     cycle: Vec<State>,
-    back_to: Closing,
+    back_to: BackTo,
 }
 
 #[derive(Deserialize)]
-struct Closing {
+struct BackTo {
     state: usize,
     action: String,
     call: Option<String>,
@@ -159,7 +168,7 @@ struct Closing {
 
 type Numbered = (usize, Map<String, Value>);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Action {
     name: String,
     #[serde(default)]
@@ -205,7 +214,10 @@ enum Trace {
 
 #[derive(Deserialize)]
 pub(super) struct Recording {
-    pub(super) generate_spec_te: Option<bool>,
+    /// The check's settings, which a TLC dump omits
+    pub(super) settings: Option<Map<String, Value>>,
+    /// The check's config, which a TLC dump omits
+    pub(super) cfg: Option<std::path::PathBuf>,
     #[serde(flatten)]
     trace: Trace,
 }
@@ -242,11 +254,11 @@ impl Mode {
                 );
                 restore(path, lasso.stem.iter().chain(&lasso.cycle))?;
                 let close = &lasso.back_to;
-                path.close(
-                    close.state - 1,
-                    close.call.as_ref().unwrap_or(&close.action),
-                )
-                .map_err(interp_error)?;
+                let step = match (close.action.as_str(), &close.call) {
+                    ("Stuttering", None) => Closing::Stuttering,
+                    (_, call) => Closing::Action(call.as_ref().unwrap_or(&close.action)),
+                };
+                path.close(close.state - 1, step).map_err(interp_error)?;
             }
             Trace::Dump {
                 counterexample: dump,
@@ -279,7 +291,22 @@ impl Mode {
                         from == &dump.state[len - 1] && dump.state.contains(to),
                         "invalid trace cycle"
                     );
-                    path.close(to.0 - 1, label).map_err(interp_error)?;
+                    // a dump records stuttering as a step from the last state to itself, by
+                    // the action that reached it or, on an initial state, by `UnnamedAction`
+                    let stutters = from == to
+                        && match len {
+                            1 => label.name == "UnnamedAction",
+                            _ => dump
+                                .action
+                                .get(len - 2)
+                                .is_some_and(|(_, last, _)| last == label),
+                        };
+                    let step = if stutters {
+                        Closing::Stuttering
+                    } else {
+                        Closing::Action(label)
+                    };
+                    path.close(to.0 - 1, step).map_err(interp_error)?;
                 }
             }
         };
@@ -294,11 +321,12 @@ impl Mode {
 fn restore<'a>(path: &mut PathRun<'_>, states: impl IntoIterator<Item = &'a State>) -> Result<()> {
     for s in states {
         ensure!(s.state == path.count() + 1, "out-of-order trace state");
-        let vars = s.unaliased.as_ref().map_or(&s.tla, |u| &u.tla);
+        let vars = s.unaliased.as_ref().unwrap_or(&s.shown);
         let values = vars
+            .tla
             .iter()
             .map(|(k, v)| {
-                let value = parse_value(v).map_err(|e| eyre!("{e}"))?;
+                let value = typed_value(v, vars.vars.get(k)).map_err(|e| eyre!("{e}"))?;
                 Ok((k.clone(), canonical(value)))
             })
             .collect::<Result<_>>()?;

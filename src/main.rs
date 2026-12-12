@@ -52,6 +52,7 @@ mod pcal;
 mod postcondition;
 mod proc;
 mod progress;
+mod replay_settings;
 mod report;
 mod runner;
 mod runtime;

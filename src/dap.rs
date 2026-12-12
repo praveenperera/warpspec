@@ -8,13 +8,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
-use color_eyre::eyre::{Result, bail, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use warpspec_interp::debug::{Model, PathRun, STACK_SIZE, Select};
 
 use crate::cache::Cache;
 use crate::check::Inputs;
+use crate::replay_settings::ReplaySettings;
 use crate::trace_dump::SpecInfo;
 
 #[derive(clap::Args)]
@@ -130,6 +131,9 @@ struct Launch {
     trace: Option<PathBuf>,
     #[serde(rename = "generateSpecTE")]
     generate_spec_te: Option<bool>,
+    /// Settings that replace the recording's, by name
+    #[serde(default)]
+    settings: serde_json::Map<String, Value>,
 }
 
 struct Session<'p> {
@@ -234,25 +238,46 @@ fn variable(name: &str, value: impl ToString) -> Value {
 impl<'p> Session<'p> {
     fn launch(models: &'p mut [Option<Model>; 2], args: &Value) -> Result<Self> {
         let launch: Launch = serde_json::from_value(args.clone())?;
-        let inputs =
-            Inputs::resolve(&launch.spec, launch.cfg.as_deref()).map_err(|s| eyre!(s.message))?;
         let recording = launch
             .trace
             .as_deref()
             .map(replay::Recording::read)
             .transpose()?;
-        let setting = launch
-            .generate_spec_te
-            .or_else(|| recording.as_ref().and_then(|r| r.generate_spec_te));
-        let enabled = setting.unwrap_or_else(|| !warpspec_interp::is_te_spec_file(&inputs.spec));
+        let cfg = launch
+            .cfg
+            .as_deref()
+            .or_else(|| recording.as_ref().and_then(|r| r.cfg.as_deref()));
+        let inputs = Inputs::resolve(&launch.spec, cfg).map_err(|s| eyre!(s.message))?;
+        let mut settings = recording
+            .as_ref()
+            .and_then(|r| r.settings.clone())
+            .unwrap_or_default();
+        settings.extend(launch.settings);
+        if let Some(enabled) = launch.generate_spec_te {
+            settings.insert("generate_spec_te".into(), enabled.into());
+        }
+        let settings: ReplaySettings =
+            serde_json::from_value(Value::Object(settings)).wrap_err("invalid settings")?;
+        let options = settings.options(&inputs.spec);
+        let enabled = options.generate_spec_te;
+        let search: Vec<_> = settings
+            .lib_first
+            .iter()
+            .chain(&settings.libs)
+            .cloned()
+            .collect();
         let start = |slot: &'p mut Option<Model>, enabled| -> Result<Self> {
+            let opts = warpspec_interp::Options {
+                generate_spec_te: enabled,
+                ..options.clone()
+            };
             let model =
-                slot.insert(Model::open(&inputs.spec, &inputs.cfg, enabled).map_err(interp_error)?);
+                slot.insert(Model::open(&inputs.spec, &inputs.cfg, opts).map_err(interp_error)?);
             let mut path = model.start().map_err(interp_error)?;
             let mode = replay::Mode::load(recording.as_ref(), &mut path)?;
             Ok(Self {
                 path,
-                info: SpecInfo::load(&inputs.spec, &[]),
+                info: SpecInfo::load(&inputs.spec, &search),
                 spec: inputs.spec.clone(),
                 mode,
                 cursor: 0,
@@ -261,7 +286,7 @@ impl<'p> Session<'p> {
         // TLC dumps omit startup flags. Only accept an alternative that replays the entire trace
         let [first, alternate] = models;
         match start(first, enabled) {
-            Err(original) if recording.is_some() && setting.is_none() => {
+            Err(original) if recording.is_some() && settings.generate_spec_te.is_none() => {
                 start(alternate, !enabled).map_err(|_| original)
             }
             result => result,
@@ -284,13 +309,12 @@ impl<'p> Session<'p> {
         let body = match r.command.as_str() {
             "threads" => json!({"threads":[{"id":1,"name":"TLA+ behavior"}]}),
             "stackTrace" => {
-                let location = self.info.definition(action).map(|(_, body)| body);
-                let path = location.map_or_else(
-                    || self.spec.clone(),
-                    |l| self.spec.with_file_name(format!("{}.tla", l.module)),
-                );
-                let (line, column) =
-                    location.map_or((1, 1), |l| (l.range.begin_line, l.range.begin_col));
+                let (path, line, column) = match self.info.source(action) {
+                    Some((path, l)) => (path, l.range.begin_line, l.range.begin_col),
+                    None => (self.spec.clone(), 1, 1),
+                };
+                // a client opens the source from its own working directory
+                let path = std::path::absolute(&path).unwrap_or(path);
                 json!({"stackFrames":[{
                     "id":1, "name":call.unwrap_or(action),
                     "source":{"path":path,"name":path.file_name().and_then(|n|n.to_str())},
@@ -342,6 +366,12 @@ impl<'p> Session<'p> {
                     .checked_sub(1)
                     .ok_or_else(|| eyre!("already at Init"))?;
                 return Ok((json!({}), Some("step")));
+            }
+            // breakpoints never verify, so no earlier state stops the walk back to Init
+            "reverseContinue" => {
+                ensure!(self.cursor > 0, "already at Init");
+                self.cursor = 0;
+                return Ok((json!({}), Some("pause")));
             }
             "next" | "stepIn" => {
                 ensure!(self.advance()?, "end of behavior");

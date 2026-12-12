@@ -946,6 +946,12 @@ impl<'p> Machine<'p> {
         self.rng.set(z ^ (z >> 31));
     }
 
+    /// Draws as `from` draws, so an unseeded run's random choices repeat in a second machine
+    pub(crate) fn share_seed(&mut self, from: &Machine<'_>) {
+        self.run_seed = from.run_seed;
+        self.rng.set(from.rng.get());
+    }
+
     pub(crate) fn rng_state(&self) -> u64 {
         self.rng.get()
     }

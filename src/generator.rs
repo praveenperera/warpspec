@@ -84,6 +84,11 @@ impl JvmProperties {
         self.given.insert(name.to_string(), value.to_string());
     }
 
+    /// Whether native defaults apply or plain `java`'s
+    pub fn profile(&self) -> JvmProfile {
+        self.profile
+    }
+
     /// The value of property `name`, if one was given
     pub fn get(&self, name: &str) -> Option<&str> {
         self.given.get(name).map(String::as_str)

@@ -12,7 +12,7 @@ use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use warpspec_syntax::ast::Unit;
 use warpspec_syntax::cfg::{self, Constant, Value};
 
-use super::{Fields, Trace, Tv, counterexample, parse_module, parse_value, tla_string};
+use super::{Fields, Trace, Tv, counterexample, parse_module, tla_string};
 use crate::check::CheckOptions;
 use crate::outcome::{Stop, StopKind, Verdict};
 use crate::report::{Draft, Report};
@@ -31,7 +31,11 @@ impl CheckOptions {
             .as_ref()
             .map(|dir| Exploration {
                 dir: dir.clone(),
-                library: self.library(),
+                // the check loads the modules built into warpspec, so its replay finds them too
+                library: warpspec_modules::add_to(
+                    self.library(),
+                    warpspec_modules::Standard::Generator,
+                ),
             })
     }
 }
@@ -91,7 +95,24 @@ impl Exploration {
         let cfg = cfg::parse_file(cfg).map_err(|e| eyre!("{e}"))?;
         let declarations = warpspec_syntax::hidden_declarations(&module, &src)
             .ok_or_else(|| eyre!("cannot read local definitions in {root}"))?;
-        let hidden = Hidden::new(&module, &declarations, &cfg);
+        let checked = warpspec_syntax::check_file(spec, &self.library);
+        let resolved = checked
+            .spec()
+            .ok_or_else(|| eyre!("cannot resolve names in {root}"))?;
+        // the definitions each unnamed LOCAL INSTANCE brings in, in declaration order
+        let provided: Vec<HashSet<&str>> = resolved
+            .root()
+            .instances()
+            .filter(|i| i.is_local() && i.name().is_none())
+            .map(|i| {
+                i.module()
+                    .definitions()
+                    .filter(|d| !d.is_local())
+                    .map(|d| d.name())
+                    .collect()
+            })
+            .collect();
+        let hidden = Hidden::new(&declarations, &provided, &cfg)?;
         let mut reserved: HashSet<_> =
             warpspec_syntax::tlc_interned_names_with_spec_te(spec, &self.library, false)
                 .into_iter()
@@ -100,11 +121,12 @@ impl Exploration {
         let names = ReplayNames::reserve(&mut reserved);
         let (body, config) = render(root, &names, &hidden, &cfg, &trace)?;
         let path = save(&dir, root, &reserved, &body, &config)?;
-        // a copied local can clash with a name the replay module extends
+        // a copied local can clash with a name the replay module extends, and the original
+        // module's directory keeps its place ahead of the libraries
         let library = self
             .library
             .clone()
-            .with_dir(spec.parent().unwrap_or(Path::new(".")).to_path_buf());
+            .with_dir_before_root(spec.parent().unwrap_or(Path::new(".")).to_path_buf());
         if let Some(error) = warpspec_syntax::check_file(&path, &library)
             .errors()
             .first()
@@ -233,23 +255,25 @@ struct Hidden<'a> {
 impl<'a> Hidden<'a> {
     // TLC resolves a replacement's right side in the root module, even with a module scope
     fn new(
-        module: &'a warpspec_syntax::ast::Module,
         declarations: &[warpspec_syntax::HiddenDeclaration<'a>],
+        provided: &[HashSet<&'a str>],
         cfg: &'a cfg::Config,
-    ) -> Self {
-        let defined: HashSet<&str> = declarations.iter().filter_map(|d| d.name).collect();
-        let own: HashSet<&str> = module
-            .units
+    ) -> Result<Self> {
+        let unnamed = declarations.iter().filter(|d| d.name.is_none()).count();
+        ensure!(
+            unnamed == provided.len(),
+            "cannot match local instances to their modules"
+        );
+        let mut instances = provided.iter();
+        // what each declaration defines: its own name, or an unnamed instance's definitions
+        let defines: Vec<Vec<&str>> = declarations
             .iter()
-            .flat_map(|unit| -> Vec<&str> {
-                match unit {
-                    Unit::Def(def) => vec![&def.name.name],
-                    Unit::Variables { names, .. } => names.iter().map(|n| &*n.name).collect(),
-                    Unit::Constants { decls, .. } | Unit::Recursive(decls) => {
-                        decls.iter().map(|d| &*d.name.name).collect()
-                    }
-                    _ => Vec::new(),
-                }
+            .map(|d| match d.name {
+                Some(name) => vec![name],
+                None => instances
+                    .next()
+                    .map(|names| names.iter().copied().collect())
+                    .unwrap_or_default(),
             })
             .collect();
         let mut needed: HashSet<&str> = cfg
@@ -262,21 +286,22 @@ impl<'a> Hidden<'a> {
             .collect();
         let mut keep = vec![false; declarations.len()];
         for (i, d) in declarations.iter().enumerate().rev() {
-            // an unnamed instance may define any name the root module does not
-            keep[i] = match d.name {
-                Some(name) => needed.contains(name),
-                None => needed.iter().any(|n| !own.contains(n)),
-            };
+            keep[i] = defines[i].iter().any(|n| needed.contains(n));
             if keep[i] {
                 needed.extend(d.mentions.iter().copied());
             }
         }
-        let kept = || declarations.iter().zip(&keep).filter(|(_, k)| **k);
-        Self {
-            copies: kept().map(|(d, _)| d.text).collect(),
-            copied: kept().filter_map(|(d, _)| d.name).collect(),
-            defined,
-        }
+        Ok(Self {
+            copies: (declarations.iter().zip(&keep))
+                .filter(|(_, k)| **k)
+                .map(|(d, _)| d.text)
+                .collect(),
+            copied: (defines.iter().zip(&keep))
+                .filter(|(_, k)| **k)
+                .flat_map(|(names, _)| names.iter().copied())
+                .collect(),
+            defined: defines.into_iter().flatten().collect(),
+        })
     }
 }
 
@@ -324,6 +349,9 @@ fn constants(
     }
     Ok(())
 }
+
+/// Operators that the generated actions and value literals apply
+const REPLAY_OPERATORS: &[&str] = &["+", "<", "-.", "..", ":>", "@@", "TLCModelValue"];
 
 struct ReplayNames {
     pos: String,
@@ -387,6 +415,18 @@ fn render(
         toolbox,
     } = names;
     let states = &trace.states;
+    // a config entry for Len would change the length of the trace
+    let count = states.len();
+    if let Some(c) = cfg
+        .constants
+        .iter()
+        .find(|c| REPLAY_OPERATORS.contains(&c.name().as_str()))
+    {
+        return Err(eyre!(
+            "the config overrides {}, which the replay module applies",
+            c.name()
+        ));
+    }
     let first = states.first().ok_or_else(|| eyre!("empty trace"))?;
     let vars = first
         .vars
@@ -428,7 +468,7 @@ fn render(
             .vars
             .iter()
             .map(|(k, v)| {
-                let value = parse_value(v).map_err(|e| eyre!("{e}"))?;
+                let value = state.value(k, v).map_err(|e| eyre!("{e}"))?;
                 Ok(format!("{k} |-> {}", literal(&value)?))
             })
             .collect::<Result<Vec<_>>>()?
@@ -450,8 +490,8 @@ fn render(
     }
     // the same state can occur at several positions before the loop closes
     match close {
-        None => writeln!(body, "{inv} == ~({pos} = Len({binding}))")?,
-        Some(_) if lasso.is_none() => writeln!(body, "{prop} == ~<>[]({pos} = Len({binding}))")?,
+        None => writeln!(body, "{inv} == ~({pos} = {count})")?,
+        Some(_) if lasso.is_none() => writeln!(body, "{prop} == ~<>[]({pos} = {count})")?,
         Some(_) => writeln!(
             body,
             "{prop} == ~(([]<>({pos} = {end})) /\\ ([]<>({pos} = {start})))"
@@ -473,10 +513,7 @@ fn render(
             "    /\\ {pos}' = IF {pos} = {end} THEN {start} ELSE {pos} + 1"
         )?;
     } else {
-        writeln!(
-            body,
-            "    /\\ {pos} < Len({binding})\n    /\\ {pos}' = {pos} + 1"
-        )?;
+        writeln!(body, "    /\\ {pos} < {count}\n    /\\ {pos}' = {pos} + 1")?;
     }
     for v in &vars {
         writeln!(body, "    /\\ {v}' = {binding}[{pos}'].{v}")?;

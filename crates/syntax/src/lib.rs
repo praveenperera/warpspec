@@ -543,9 +543,13 @@ impl Library {
         &self.path
     }
 
-    /// This library with `dir` searched after every place already on its path
-    pub fn with_dir(mut self, dir: PathBuf) -> Self {
-        self.path.push(SearchDir::Dir(dir));
+    /// This library with `dir` searched just before the root module's own directory, or last
+    /// when the path does not search that directory
+    pub fn with_dir_before_root(mut self, dir: PathBuf) -> Self {
+        let at = (self.path.iter())
+            .position(|d| *d == SearchDir::RootDir)
+            .unwrap_or(self.path.len());
+        self.path.insert(at, SearchDir::Dir(dir));
         self
     }
 

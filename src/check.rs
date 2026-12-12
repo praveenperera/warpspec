@@ -510,7 +510,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     let mut generator = generator::CheckGenerator::default();
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
-        draft.generate_spec_te = opts.generator.generate_spec_te;
+        draft.settings = Some(crate::replay_settings::ReplaySettings::of(&opts));
         draft.mode = mode;
         draft.continue_search = opts.continue_search;
         draft.pcal_warnings = pcal_warnings.clone();

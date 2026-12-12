@@ -319,6 +319,16 @@ fn counterexample(draft: &Draft, verdict: &Verdict, fields: Fields) -> Option<Tr
 struct State {
     n: u64,
     vars: Vec<(String, String)>,
+    /// Each variable's value as the report encodes it in JSON, which tells a model value
+    /// from an integer or a Boolean that TLC prints alike
+    json: Map<String, Value>,
+}
+
+impl State {
+    /// The value of `name`, whose printed form is `text`
+    fn value(&self, name: &str, text: &str) -> Result<Tv, String> {
+        typed_value(text, self.json.get(name))
+    }
 }
 
 /// One step of a trace, between two of its states by index
@@ -492,18 +502,24 @@ impl Trace {
 
 /// A trace state's number, variables and the action that reached it
 fn state(v: &Value, fields: Fields) -> Option<(State, StepAction)> {
-    let vars = match fields {
+    let shown = match fields {
         Fields::Display => v,
         Fields::Variables => v.get("unaliased").unwrap_or(v),
-    }
-    .get("tla")?
-    .as_object()?
-    .iter()
-    .map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-    .collect::<Option<_>>()?;
+    };
+    let vars = shown
+        .get("tla")?
+        .as_object()?
+        .iter()
+        .map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect::<Option<_>>()?;
     let s = State {
         n: v.get("state")?.as_u64()?,
         vars,
+        json: shown
+            .get("vars")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
     };
     let action = v.get("action").and_then(Value::as_str).unwrap_or_default();
     let call = v.get("call").and_then(Value::as_str);
@@ -533,6 +549,12 @@ pub struct SpecInfo {
     params: HashMap<String, Vec<String>>,
     /// Where each named instance, `I == INSTANCE M`, names it
     instances: HashMap<String, Location>,
+    /// The module each named instance instantiates
+    instance_modules: HashMap<String, String>,
+    /// The file each module read came from
+    files: HashMap<String, PathBuf>,
+    /// The directories searched for modules, the spec's first
+    search: Vec<PathBuf>,
     /// The modules read, the root's first and then those it extends in the order it names
     /// them, which is the order TLC lists a module's coverage in
     modules: Vec<String>,
@@ -547,8 +569,13 @@ impl SpecInfo {
     /// The definitions of the spec at `spec` and of the modules it extends found beside it or
     /// in `libs`
     pub fn load(spec: &Path, libs: &[PathBuf]) -> Self {
-        let mut info = Self::default();
         let dir = spec.parent().unwrap_or(Path::new("."));
+        let mut info = Self {
+            search: std::iter::once(dir.to_path_buf())
+                .chain(libs.iter().cloned())
+                .collect(),
+            ..Self::default()
+        };
         let mut queue = vec![spec.to_path_buf()];
         let mut seen = Vec::new();
         if let Ok(src) = std::fs::read_to_string(spec) {
@@ -573,6 +600,9 @@ impl SpecInfo {
                 }
             }
             info.add(&module, &src);
+            info.files
+                .entry(module.name.name.to_string())
+                .or_insert(path);
         }
         info
     }
@@ -585,11 +615,14 @@ impl SpecInfo {
             let (body, params) = match &def.kind {
                 DefKind::Op { body, params } => (body, params.as_slice()),
                 DefKind::Fcn { body, .. } => (body, &[][..]),
-                DefKind::Instance { .. } => {
+                DefKind::Instance { instance, .. } => {
                     let at = Location {
                         range: def.name.range,
                         module: module.name.name.to_string(),
                     };
+                    self.instance_modules
+                        .entry(def.name.name.to_string())
+                        .or_insert_with(|| instance.module.name.to_string());
                     self.instances
                         .entry(def.name.name.to_string())
                         .or_insert(at);
@@ -624,6 +657,28 @@ impl SpecInfo {
     /// Where `action` is defined: its name and its body
     pub fn definition(&self, action: &str) -> Option<&(Location, Location)> {
         self.defs.get(action)
+    }
+
+    /// The file and body of the definition of `action`, following each named instance of
+    /// `I!J!A` into the module it instantiates
+    pub fn source(&self, action: &str) -> Option<(PathBuf, Location)> {
+        match action.split_once('!') {
+            None => {
+                let (_, body) = self.defs.get(action)?;
+                Some((self.files.get(&body.module)?.clone(), body.clone()))
+            }
+            Some((instance, rest)) => {
+                // a parameterized instance is named with its arguments, `I(1)!A`
+                let name = instance.split_once('(').map_or(instance, |(name, _)| name);
+                let file = format!("{}.tla", self.instance_modules.get(name)?);
+                let path = self
+                    .search
+                    .iter()
+                    .map(|d| d.join(&file))
+                    .find(|p| p.is_file())?;
+                Self::load(&path, &self.search).source(rest)
+            }
+        }
     }
 
     /// Where the spec names the instance `name`, as TLC places an action reached through it
@@ -772,7 +827,7 @@ fn to_json(trace: &Trace, info: &SpecInfo) -> Result<Value, String> {
     let record = |s: &State| -> Result<Value, String> {
         let mut out = Map::new();
         for (name, text) in &s.vars {
-            out.insert(name.clone(), tlc_json(&parse_value(text)?));
+            out.insert(name.clone(), tlc_json(&s.value(name, text)?));
         }
         Ok(Value::Object(out))
     };
@@ -932,6 +987,75 @@ pub(crate) fn tlc_json(v: &Tv) -> Value {
                 })
                 .collect(),
         ),
+    }
+}
+
+/// Reads `text`, a value as TLC prints it, with `json`, the same value as a report encodes
+/// it, which keeps a model value named like `123` or `TRUE` from reading as a number or a
+/// Boolean; a function's keys in a JSON object stay as printed
+pub(crate) fn typed_value(text: &str, json: Option<&Value>) -> Result<Tv, String> {
+    let v = parse_value(text)?;
+    Ok(match json {
+        Some(json) => refine(v, json),
+        None => v,
+    })
+}
+
+fn refine(v: Tv, json: &Value) -> Tv {
+    let all =
+        |xs: Vec<Tv>, js: &[Value]| xs.into_iter().zip(js).map(|(x, j)| refine(x, j)).collect();
+    match (v, json) {
+        // a lazy interval too large to list is written as text
+        (v @ (Tv::Str(_) | Tv::Model(_) | Tv::Interval(..)), _) => v,
+        // only a string or a model value is a JSON string, and a string prints quoted
+        (_, Value::String(name)) => Tv::Model(name.clone()),
+        (Tv::Set(xs), Value::Array(js)) if xs.len() == js.len() => Tv::Set(all(xs, js)),
+        (Tv::Seq(xs), Value::Array(js)) if xs.len() == js.len() => Tv::Seq(all(xs, js)),
+        (Tv::Seq(xs), Value::Object(o)) if xs.len() == o.len() => Tv::Seq(
+            xs.into_iter()
+                .enumerate()
+                .map(|(i, x)| match o.get(&(i + 1).to_string()) {
+                    Some(j) => refine(x, j),
+                    None => x,
+                })
+                .collect(),
+        ),
+        (Tv::Rec(fs), Value::Object(o)) => Tv::Rec(
+            fs.into_iter()
+                .map(|(k, x)| {
+                    let x = match o.get(&k) {
+                        Some(j) => refine(x, j),
+                        None => x,
+                    };
+                    (k, x)
+                })
+                .collect(),
+        ),
+        (Tv::Fun(ps), Value::Object(o)) => Tv::Fun(
+            ps.into_iter()
+                .map(|(text, k, x)| {
+                    let key = match &k {
+                        Tv::Str(s) => s.as_str(),
+                        _ => text.as_str(),
+                    };
+                    let x = match o.get(key) {
+                        Some(j) => refine(x, j),
+                        None => x,
+                    };
+                    (text, k, x)
+                })
+                .collect(),
+        ),
+        (Tv::Fun(ps), Value::Array(js)) if ps.len() == js.len() => Tv::Fun(
+            ps.into_iter()
+                .zip(js)
+                .map(|((text, k, x), j)| match j.as_array().map(Vec::as_slice) {
+                    Some([jk, jx]) => (text, refine(k, jk), refine(x, jx)),
+                    _ => (text, k, x),
+                })
+                .collect(),
+        ),
+        (v, _) => v,
     }
 }
 
