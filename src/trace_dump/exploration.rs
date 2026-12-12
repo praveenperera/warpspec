@@ -89,35 +89,31 @@ impl Exploration {
         let dir = spec.parent().unwrap_or(Path::new(".")).join(&self.dir);
         fs::create_dir_all(&dir).wrap_err_with(|| dir.display().to_string())?;
         let cfg = cfg::parse_file(cfg).map_err(|e| eyre!("{e}"))?;
-        // EXTENDS hides local operators, including dependencies of a cfg replacement
-        let referenced = |name: &str| {
-            cfg.constants.iter().any(|c| {
-                let head = |n: &cfg::Name| n.as_str().split('!').next() == Some(name);
-                head(c.name()) || matches!(c, Constant::Replace {by,..} if head(by))
-            })
-        };
-        let needs_locals = module.units.iter().any(|unit| match unit {
-            Unit::Def(def) => def.local && referenced(&def.name.name),
-            Unit::Instance { local: true, .. } => cfg
-                .constants
-                .iter()
-                .any(|c| matches!(c, Constant::Replace { .. })),
-            _ => false,
-        });
-        let locals = if needs_locals {
-            warpspec_syntax::local_declarations(&module, &src)
-                .ok_or_else(|| eyre!("cannot read local definitions in {root}"))?
-        } else {
-            Vec::new()
-        };
+        let declarations = warpspec_syntax::hidden_declarations(&module, &src)
+            .ok_or_else(|| eyre!("cannot read local definitions in {root}"))?;
+        let hidden = Hidden::new(&module, &declarations, &cfg);
         let mut reserved: HashSet<_> =
             warpspec_syntax::tlc_interned_names_with_spec_te(spec, &self.library, false)
                 .into_iter()
                 .collect();
         ensure!(!reserved.is_empty(), "cannot resolve names in {root}");
         let names = ReplayNames::reserve(&mut reserved);
-        let (body, config) = render(root, &names, &locals, &cfg, &trace)?;
-        draft.exploration = Some(save(&dir, root, &reserved, &body, &config)?);
+        let (body, config) = render(root, &names, &hidden, &cfg, &trace)?;
+        let path = save(&dir, root, &reserved, &body, &config)?;
+        // a copied local can clash with a name the replay module extends
+        let library = self
+            .library
+            .clone()
+            .with_dir(spec.parent().unwrap_or(Path::new(".")).to_path_buf());
+        if let Some(error) = warpspec_syntax::check_file(&path, &library)
+            .errors()
+            .first()
+        {
+            let _ = fs::remove_file(path.with_extension("cfg"));
+            let _ = fs::remove_file(&path);
+            return Err(eyre!("{error}"));
+        }
+        draft.exploration = Some(path);
         Ok(())
     }
 }
@@ -217,32 +213,114 @@ fn literal(v: &Tv) -> Result<String> {
     })
 }
 
+// a cfg name such as `M!Op` resolves through its first part
+fn head(name: &cfg::Name) -> &str {
+    name.as_str().split('!').next().unwrap_or_default()
+}
+
+/// The root module's LOCAL declarations that its config reaches, which the replay module
+/// cannot see through EXTENDS
+struct Hidden<'a> {
+    /// Copies of the declarations that a replacement uses, directly or through another copy,
+    /// in declaration order
+    copies: Vec<&'a str>,
+    /// Names of the copied definitions
+    copied: HashSet<&'a str>,
+    /// Names of every hidden definition
+    defined: HashSet<&'a str>,
+}
+
+impl<'a> Hidden<'a> {
+    // TLC resolves a replacement's right side in the root module, even with a module scope
+    fn new(
+        module: &'a warpspec_syntax::ast::Module,
+        declarations: &[warpspec_syntax::HiddenDeclaration<'a>],
+        cfg: &'a cfg::Config,
+    ) -> Self {
+        let defined: HashSet<&str> = declarations.iter().filter_map(|d| d.name).collect();
+        let own: HashSet<&str> = module
+            .units
+            .iter()
+            .flat_map(|unit| -> Vec<&str> {
+                match unit {
+                    Unit::Def(def) => vec![&def.name.name],
+                    Unit::Variables { names, .. } => names.iter().map(|n| &*n.name).collect(),
+                    Unit::Constants { decls, .. } | Unit::Recursive(decls) => {
+                        decls.iter().map(|d| &*d.name.name).collect()
+                    }
+                    _ => Vec::new(),
+                }
+            })
+            .collect();
+        let mut needed: HashSet<&str> = cfg
+            .constants
+            .iter()
+            .filter_map(|c| match c {
+                Constant::Replace { by, .. } => Some(head(by)),
+                _ => None,
+            })
+            .collect();
+        let mut keep = vec![false; declarations.len()];
+        for (i, d) in declarations.iter().enumerate().rev() {
+            // an unnamed instance may define any name the root module does not
+            keep[i] = match d.name {
+                Some(name) => needed.contains(name),
+                None => needed.iter().any(|n| !own.contains(n)),
+            };
+            if keep[i] {
+                needed.extend(d.mentions.iter().copied());
+            }
+        }
+        let kept = || declarations.iter().zip(&keep).filter(|(_, k)| **k);
+        Self {
+            copies: kept().map(|(d, _)| d.text).collect(),
+            copied: kept().filter_map(|(d, _)| d.name).collect(),
+            defined,
+        }
+    }
+}
+
 // the original constraints, invariants, and postconditions must not run during replay
-fn constants(cfg: &cfg::Config, config: &mut String) -> Result<()> {
+fn constants(
+    root: &str,
+    hidden: &Hidden<'_>,
+    cfg: &cfg::Config,
+    config: &mut String,
+) -> Result<()> {
     if cfg.constants.is_empty() {
         return Ok(());
     }
     writeln!(config, "CONSTANTS")?;
     for c in &cfg.constants {
-        write!(config, "    {}", c.name())?;
-        if let Constant::Point { args, .. } = c {
-            write!(
-                config,
-                "({})",
-                args.iter().map(cfg_value).collect::<Vec<_>>().join(", ")
-            )?;
-        }
         let (op, scope, rhs) = match c {
-            Constant::Replace { module, by, .. } => ("<-", module, by.to_string()),
+            Constant::Replace { module, by, .. } => ("<-", module.as_ref(), by.to_string()),
             Constant::Value { module, value, .. } | Constant::Point { module, value, .. } => {
-                ("=", module, cfg_value(value))
+                ("=", module.as_ref(), cfg_value(value))
             }
         };
-        write!(config, " {op} ")?;
-        if let Some(module) = scope {
-            write!(config, "[{module}] ")?;
+        let name = head(c.name());
+        // an unscoped entry for a hidden definition reaches the root's own definition only
+        // through the root's scope, and a copy only without one
+        let scopes = match scope.map(cfg::Name::as_str) {
+            None if hidden.copied.contains(name) => vec![Some(root), None],
+            None if hidden.defined.contains(name) => vec![Some(root)],
+            scope => vec![scope],
+        };
+        for scope in scopes {
+            write!(config, "    {}", c.name())?;
+            if let Constant::Point { args, .. } = c {
+                write!(
+                    config,
+                    "({})",
+                    args.iter().map(cfg_value).collect::<Vec<_>>().join(", ")
+                )?;
+            }
+            write!(config, " {op} ")?;
+            if let Some(module) = scope {
+                write!(config, "[{module}] ")?;
+            }
+            writeln!(config, "{rhs}")?;
         }
-        writeln!(config, "{rhs}")?;
     }
     Ok(())
 }
@@ -291,7 +369,7 @@ impl ReplayNames {
 fn render(
     root: &str,
     names: &ReplayNames,
-    locals: &[&str],
+    hidden: &Hidden<'_>,
     cfg: &cfg::Config,
     trace: &Trace,
 ) -> Result<(String, String)> {
@@ -318,14 +396,14 @@ fn render(
     ensure!(!vars.is_empty(), "missing trace variables");
     let extra = if *toolbox { ", Toolbox" } else { "" };
     let mut body = format!("EXTENDS Sequences, TLCExt, {root}{extra}, Naturals, Integers, TLC\n\n");
-    for local in locals {
-        writeln!(body, "{local}")?;
+    for copy in &hidden.copies {
+        writeln!(body, "{copy}")?;
     }
     if !toolbox {
         writeln!(body, "CONSTANT {binding}")?;
     }
     let mut config = String::new();
-    constants(cfg, &mut config)?;
+    constants(root, hidden, cfg, &mut config)?;
     writeln!(body, "VARIABLE {pos}")?;
     let fields = vars
         .iter()

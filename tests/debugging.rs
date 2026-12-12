@@ -881,7 +881,7 @@ fn generate_and_recheck(
     exit: i32,
     generated: u64,
     distinct: u64,
-) -> (String, String) {
+) -> (PathBuf, String, String) {
     let report: Value = serde_json::from_str(&run(
         root,
         &["check", spec, "--generate-spec-te", "--cpu", "--json"],
@@ -902,6 +902,7 @@ fn generate_and_recheck(
         distinct,
     );
     (
+        path.to_path_buf(),
         fs::read_to_string(path).unwrap(),
         fs::read_to_string(path.with_extension("cfg")).unwrap(),
     )
@@ -926,7 +927,7 @@ _TETrace == 1
 _TEPosition == 1
 ===="#;
     fs::write(&spec, original.replace("====", extra)).unwrap();
-    let (body, cfg) = generate_and_recheck(d.path(), "Count.tla", 13, 5, 4);
+    let (_, body, cfg) = generate_and_recheck(d.path(), "Count.tla", 13, 5, 4);
     assert!(body.contains("VARIABLE _TTracePosition_"));
     assert!(body.contains("CONSTANTS _TTraceLassoStart_, _TTraceLassoEnd_"));
     assert!(body.contains("_next__ =="));
@@ -942,22 +943,47 @@ _TEPosition == 1
         "CONSTANT N = 3 INIT Init NEXT Next INVARIANT Safe",
     )
     .unwrap();
-    let (body, cfg) = generate_and_recheck(d.path(), "Count.tla", 12, 3, 3);
+    let (_, body, cfg) = generate_and_recheck(d.path(), "Count.tla", 12, 3, 3);
     assert!(body.contains("_inv_ =="));
     assert!(cfg.contains("\\* INVARIANT _inv_"));
 }
 
+// the original invariant fails in the replay only where the config reaches the same definitions
+fn replay_with_original_invariant(root: &Path, file: &Path, distinct: u64) {
+    let cfg = file.with_extension("cfg");
+    let text = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{text}INVARIANT Safe\n")).unwrap();
+    let failed: Value = serde_json::from_str(&run(
+        root,
+        &["check", file.to_str().unwrap(), "--cpu", "--json"],
+        12,
+    ))
+    .unwrap();
+    assert_eq!(failed["violation"]["property"], "Safe", "{failed}");
+    assert_eq!(
+        failed["trace"].as_array().unwrap().len() as u64,
+        distinct,
+        "{failed}"
+    );
+    let name = file.file_stem().unwrap().to_str().unwrap();
+    check_tlc(root, name, 12, distinct, distinct);
+    fs::write(&cfg, text).unwrap();
+}
+
 #[test]
-fn replay_keeps_local_replacements_and_their_dependencies() {
+fn replay_copies_the_local_definitions_a_replacement_uses() {
     let d = tempdir().unwrap();
     fs::write(
         d.path().join("Hidden.tla"),
         r#"---- MODULE Hidden ----
 EXTENDS Naturals
 CONSTANT N
+LOCAL Trace == 0
 LOCAL Base == 1
+RECURSIVE Depth(_)
+LOCAL Depth(n) == IF n = 0 THEN 0 ELSE 1 + Depth(n - 1)
 LOCAL Limit ==
-    Base + 1
+    Base + Depth(1)
 VARIABLE x
 Init == x = 0
 Next == x' = x + 1
@@ -971,9 +997,142 @@ Safe == x < N
         "CONSTANT N <- Limit\nINIT Init NEXT Next INVARIANT Safe",
     )
     .unwrap();
-    let (body, cfg) = generate_and_recheck(d.path(), "Hidden.tla", 12, 3, 3);
-    assert!(body.contains("LOCAL Base == 1\nLOCAL Limit ==\n    Base + 1"));
-    assert!(cfg.contains("N <- Limit"));
+    let (file, body, cfg) = generate_and_recheck(d.path(), "Hidden.tla", 12, 3, 3);
+    // TLCExt defines Trace, and SANY already exports a RECURSIVE local
+    assert!(body.contains(
+        "Integers, TLC\n\nLOCAL Base == 1\nLOCAL Limit ==\n    Base + Depth(1)\nVARIABLE"
+    ));
+    assert!(!body.contains("LOCAL Trace") && !body.contains("LOCAL Depth"));
+    assert!(cfg.starts_with("CONSTANTS\n    N <- Limit\n"));
+    replay_with_original_invariant(d.path(), &file, 3);
+    let mut c = Client::start(d.path(), json!({"program":file}));
+    assert_eq!(c.eval("N"), "2");
+    c.step("next");
+    assert_eq!(c.eval("x + Limit"), "3");
+    c.end("disconnect");
+    let report = run(d.path(), &["check", "Hidden.tla", "--cpu", "--json"], 12);
+    fs::write(d.path().join("report.json"), report).unwrap();
+    let mut c = Client::start(d.path(), json!({"spec":"Hidden.tla","trace":"report.json"}));
+    c.step("continue");
+    assert_eq!(c.eval("<<x, N, Limit>>"), "<<2, 2, 2>>");
+    c.end("disconnect");
+}
+
+#[test]
+fn replay_scopes_overrides_of_local_definitions_to_the_original_module() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Scoped.tla"),
+        r#"---- MODULE Scoped ----
+EXTENDS Naturals
+CONSTANT N
+LOCAL Cap == 9
+LOCAL Two == 2
+LOCAL Base == 1
+LOCAL Limit == Base + 1
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Safe == x < N /\ x < Cap
+====
+"#,
+    )
+    .unwrap();
+    // the replay's copy of Limit reads its own copy of Base
+    fs::write(
+        d.path().join("Scoped.cfg"),
+        "CONSTANT N <- Limit Base = 2 Cap <- Two\nINIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    let report: Value = serde_json::from_str(&run(
+        d.path(),
+        &[
+            "check",
+            "Scoped.tla",
+            "--generate-spec-te",
+            "--cpu",
+            "--json",
+        ],
+        12,
+    ))
+    .unwrap();
+    assert_eq!(report["stopped_bfs"]["distinct"], 3, "{report}");
+    let file = PathBuf::from(report["trace_exploration"].as_str().unwrap());
+    let body = fs::read_to_string(&file).unwrap();
+    let cfg = fs::read_to_string(file.with_extension("cfg")).unwrap();
+    assert!(body.contains("TLC\n\nLOCAL Two == 2\nLOCAL Base == 1\nLOCAL Limit == Base + 1\n"));
+    assert!(!body.contains("LOCAL Cap"));
+    assert!(cfg.starts_with(
+        "CONSTANTS\n    N <- Limit\n    Base = [Scoped] 2\n    Base = 2\n    Cap <- [Scoped] Two\n"
+    ));
+    let name = file.file_stem().unwrap().to_str().unwrap();
+    check_tlc(d.path(), name, 0, 3, 3);
+    // the interpreter and generator each read one definition per name, so warpspec stops
+    let refused = cli(d.path())
+        .args(["check", file.to_str().unwrap(), "--cpu"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    fs::write(
+        d.path().join("Scoped.cfg"),
+        "CONSTANT N = 5 Cap <- Two\nINIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    let (file, body, cfg) = generate_and_recheck(d.path(), "Scoped.tla", 12, 3, 3);
+    assert!(body.contains("TLC\n\nLOCAL Two == 2\nVARIABLE"));
+    assert!(cfg.starts_with("CONSTANTS\n    N = 5\n    Cap <- [Scoped] Two\n"));
+    replay_with_original_invariant(d.path(), &file, 3);
+}
+
+#[test]
+fn a_copied_local_that_clashes_with_the_replay_modules_stops_the_check() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Clash.tla"),
+        r#"---- MODULE Clash ----
+EXTENDS Naturals
+CONSTANT N
+LOCAL Len(s) == 2
+LOCAL Limit == Len(<<>>)
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Safe == x < N
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Clash.cfg"),
+        "CONSTANT N <- Limit\nINIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    run(d.path(), &["check", "Clash.tla", "--cpu"], 12);
+    let report: Value = serde_json::from_str(&run(
+        d.path(),
+        &[
+            "check",
+            "Clash.tla",
+            "--generate-spec-te",
+            "--cpu",
+            "--json",
+        ],
+        1,
+    ))
+    .unwrap();
+    let message = report["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("cannot write trace exploration spec: ")
+            && message.contains("Operator Len already defined or declared"),
+        "{report}"
+    );
+    assert!(report["trace"].is_null() && report["trace_exploration"].is_null());
+    assert!(fs::read_dir(d.path()).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("_TTrace_")
+    }));
 }
 
 #[test]
