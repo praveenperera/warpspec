@@ -2676,6 +2676,7 @@ fn scratch_tag(name: &str) -> Option<&str> {
             | "runtime"
             | "runtime-stale"
             | "alias"
+            | "dap"
             | "explain"
             | "postcondition"
             | "clib"

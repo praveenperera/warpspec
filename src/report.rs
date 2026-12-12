@@ -172,6 +172,8 @@ pub struct Draft {
     pub spec_arg: Option<PathBuf>,
     pub spec: Option<PathBuf>,
     pub cfg: Option<PathBuf>,
+    /// The settings a replay of this run's trace restores
+    pub settings: Option<crate::replay_settings::ReplaySettings>,
     pub backend: Option<&'static str>,
     /// What compiled the model a CPU check ran
     pub cpu_backend: Option<crate::cpu_backend::CpuBackend>,
@@ -226,6 +228,8 @@ pub struct Draft {
     /// What the check's generator run did outside the spec, when one ran, which a tier-0
     /// check after it must not do again
     pub generator_effects: Option<crate::generator::Effects>,
+    /// The generated trace exploration module
+    pub exploration: Option<PathBuf>,
     /// The counterexample files `--dump-trace-json` and `--dump-trace-tla` wrote
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
@@ -265,6 +269,7 @@ impl Draft {
             spec_arg: spec.map(Path::to_path_buf),
             spec: None,
             cfg: None,
+            settings: None,
             backend: None,
             cpu_backend: None,
             threads: None,
@@ -294,6 +299,7 @@ impl Draft {
             alias: None,
             tier0: None,
             generator_effects: None,
+            exploration: None,
             trace_dumps: Vec::new(),
             postcondition: None,
             possible_stop: None,
@@ -325,6 +331,7 @@ impl Draft {
         self.alias = None;
         self.postcondition = None;
         self.trace_dumps.clear();
+        self.exploration = None;
     }
 }
 
@@ -592,6 +599,14 @@ impl Report {
         if let Some(dump) = &d.dump_states {
             out["dump_states"] = json!(dump);
         }
+        if let Some(path) = &self.draft.exploration {
+            out["trace_exploration"] = json!(path);
+        }
+        if let Some(settings) = &self.draft.settings
+            && (self.draft.trace.is_some() || self.draft.lasso_trace.is_some())
+        {
+            out["settings"] = json!(settings);
+        }
         if !self.draft.trace_dumps.is_empty() {
             out["trace_dumps"] = json!(self.draft.trace_dumps);
         }
@@ -784,6 +799,9 @@ impl Report {
         }
 
         print_diagnostics(&self.draft);
+        if let Some(path) = &self.draft.exploration {
+            println!("Trace exploration spec path: {}", path.display());
+        }
         for w in &self.draft.trace_dumps {
             match &w.error {
                 None => println!("Wrote the counterexample to {}.", w.path.display()),

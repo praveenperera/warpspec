@@ -29,6 +29,26 @@
     "mode": { "enum": ["exhaustive", "dfid", "simulate"] },
     "spec": { "type": ["string", "null"], "description": "The spec, absolute once it resolved" },
     "cfg": { "type": ["string", "null"] },
+    "trace_exploration": { "type": "string", "description": "Path to the generated trace exploration module, when written" },
+    "settings": {
+      "type": "object",
+      "description": "The check settings that change what its interpreter computes, recorded beside a trace so the debug adapter replays it as the check computed it",
+      "additionalProperties": false,
+      "properties": {
+        "generate_spec_te": { "type": "boolean", "description": "Whether the check loaded TLC's trace module at startup, which changes the order of strings" },
+        "lib_first": { "type": "array", "items": { "type": "string" }, "description": "Absolute module directories searched before the spec's own" },
+        "libs": { "type": "array", "items": { "type": "string" }, "description": "Absolute module directories searched after the spec's own" },
+        "seed": { "type": ["integer", "null"], "minimum": 0 },
+        "fp": { "type": ["integer", "null"], "minimum": 0, "maximum": 130 },
+        "workers": { "type": "integer", "minimum": 1, "description": "What TLCGet(\"config\").worker reports" },
+        "no_deadlock": { "type": "boolean" },
+        "simulate": { "type": "boolean" },
+        "max_set_size": { "type": ["integer", "null"], "minimum": 1 },
+        "no_warning": { "type": "boolean" },
+        "java_profile": { "type": "boolean" },
+        "jvm_properties": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
     "backend": { "enum": ["cpu", "gpu", "metal", null] },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],

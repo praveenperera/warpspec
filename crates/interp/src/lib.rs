@@ -27,6 +27,7 @@ mod cbor;
 mod check;
 mod compile;
 mod conform;
+pub mod debug;
 mod diag;
 mod early;
 mod error;

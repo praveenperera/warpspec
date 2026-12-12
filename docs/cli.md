@@ -3,6 +3,8 @@
 `warpspec --help` and `warpspec <command> --help` list every flag. This page covers what each command does and how it behaves.
 
 - [`warpspec check`](#warpspec-check)
+- [Trace exploration](#trace-exploration)
+- [`warpspec dap`](#warpspec-dap)
 - [`warpspec tlc`](#warpspec-tlc)
 - [`warpspec sany`](#warpspec-sany)
 - [`warpspec java`](#warpspec-java)
@@ -83,7 +85,7 @@ The report lists every reason the GPU cannot check the spec, each with its place
 
 The report never prints what the spec's `Print` calls print, writes its files or starts its processes. A spec whose `ASSUME`s or constants need a process's output to be generated cannot be judged without running it, so the report stops with a usage error (exit 1) instead. A spec or cfg that stops a check, such as a parse error, stops the report with the same message and exit code; otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
 
-`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
+`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--generate-spec-te`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
 
 ### Counterexamples, VIEW and SYMMETRY
 
@@ -113,6 +115,7 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 | `--gpu-device N` | The NVIDIA GPU to check on, numbered as CUDA numbers them after `CUDA_VISIBLE_DEVICES` (default 0) |
 | `--coverage`, `--dump-dot PATH`, `--dump-states PATH` | Per-action generated and new state counts, as TLC's `-coverage` reports them, the state graph as Graphviz DOT, or every state as TLC's `-dump` writes them (CPU) |
 | `--dump-trace-json PATH`, `--dump-trace-tla PATH`, `--diff-trace` | Write the counterexample as TLC's `-dumpTrace json` or `tla` does, or print each trace state with only what changed, as `-difftrace` does |
+| `--generate-spec-te` | Save the counterexample as a [runnable TLA+ spec](#trace-exploration) |
 | `--skip-liveness`, `--no-deadlock` | Skip liveness, initial-state and `[][A]_v` `PROPERTY` checks, or turn deadlock checking off at run time |
 | `--unsafe-symmetry-liveness` | Under `SYMMETRY`, check temporal `PROPERTIES` over the symmetry-reduced graph as TLC does, not over every state: faster, but it can miss a violation or report one no behavior has (CPU) |
 | `--no-trace`, `--trace-limit N` | Skip counterexample reconstruction, or cap the states its search keeps |
@@ -128,6 +131,55 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache`, `--build-only` | Override the cache directory (`WARPSPEC_CACHE_DIR`; default `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows), cap managed cache size (`WARPSPEC_CACHE_MAX`; default `128M`), skip the cache, or build without searching (and without the constants' prints and writes, unless the model needs them to generate) |
 
 `warpspec gen Spec.tla Spec.cfg Out.rs` writes only the generated Rust model, to see how a spec was lowered.
+
+## Trace exploration
+
+Each command below requests a trace exploration spec.
+
+```bash
+warpspec check Count.tla --generate-spec-te
+warpspec tlc -generateSpecTE Count
+warpspec java tlc2.TLC -generateSpecTE Count
+```
+
+On a safety violation, deadlock, or liveness counterexample, warpspec prints the path to `Count_TTrace_<timestamp>.tla`. With `--json`, read the `trace_exploration` field. A successful write keeps the check's exit code. A passing check writes no trace. With TLC's `-continue`, warpspec writes the primary failure's trace after the search finishes.
+
+Generation stops with an error if a printed value is ambiguous. For example, the trace text cannot distinguish the infinite set `Nat`, `Int`, or `STRING` from a model value with the same name. A model value that prints like a number or a Boolean, such as `TLCModelValue("123")`, keeps its type: the replay writes it as `TLCModelValue("123")`, and `--dump-trace-json` writes it as a string, as TLC does.
+
+The replay counts its own trace with a literal length, so a config that overrides `Len` (`Len <- MyLen`) does not change it. A config that overrides an operator the replay module applies, `+`, `<`, `-.`, `..`, `:>`, `@@` or `TLCModelValue`, stops the check with an error and writes no files.
+
+Run `warpspec check` or TLC on the printed path. Keep the matching `.cfg` beside it and the original module on the search path. Both files go beside the spec by default. The TLC command line accepts `-teSpecOutDir DIR` to select another directory relative to the spec or an absolute path. Before keeping a replay written elsewhere, warpspec checks it with the spec's directory searched ahead of the library directories, so a library module that shares a name with one beside the spec does not stand in for it. To recheck it yourself, add the spec's directory with `--lib` (`warpspec check out/Count_TTrace_<timestamp>.tla --lib .`). The replay finds the modules built into warpspec, such as `SequencesExt`, as the check did. TLC finds them only when they are on its library path.
+
+The module contains the full trace in `_trace` and an editable record in `_expression`. For example, add `position |-> _TTracePosition` to that record. The config binds `_TETrace` to the recorded states and selects `_init` and `_next`. A separate position variable keeps repeated visits to the same state in order. A loop returns to `_TTraceLassoStart`. A stuttering trace ends at its last state with deadlock checking off.
+
+If the spec already uses one of these names, warpspec adds underscores to the generated name. Use the names in the generated files.
+
+A module that extends the spec cannot see the spec's `LOCAL` definitions, so the replay handles them in two ways. When a config replacement such as `N <- Limit` uses a local definition, the replay module copies that definition and the local definitions and instances it depends on. When the config overrides a local definition, as in `Limit = 2`, or a definition from an unnamed `LOCAL INSTANCE`, the replay config scopes the entry to the original module (`Limit = [Spec] 2`) so it changes the same definition. If a copied definition has the same name as an operator from a module the replay extends, such as `Len` from `Sequences`, the check stops with an error and writes no files. If the config overrides a local definition that is also copied, the replay config has an entry for each. TLC replays it, but warpspec stops with an error because it reads only one definition per name. The debug adapter cannot open a replay whose config scopes an entry to a local definition. Debug the original spec with the report instead.
+
+Warpspec writes the text module and a separate config on request. TLC also writes a binary trace and embeds a config that deliberately fails to show the behavior. The supplied warpspec config allows a clean replay. Uncomment `INVARIANT _inv` or `PROPERTY _prop` in the config to display the trace through `_expression`.
+
+## `warpspec dap`
+
+Use `warpspec dap` as the debug adapter command in a DAP client. It reads and writes Content-Length framed JSON on standard input and output. Use `warpspec dap --port 4711` for one local TCP connection. A VS Code extension that registers a debug adapter can pass the following `launch` arguments.
+
+```json
+{
+  "spec": "/path/to/Count.tla",
+  "cfg": "/path/to/Count.cfg"
+}
+```
+
+The config defaults to the spec's name with a `.cfg` extension. The adapter also accepts `program` for `spec` and `config` for `cfg`. Relative paths start in the adapter's working directory.
+
+After `initialize` and `launch`, send `configurationDone` to stop at the first allowed initial state. `next` and `stepIn` take the first allowed successor in interpreter order. `stepBack` selects the previous state. `continue` stops at a repeated state, a dead end, or after 1,000 steps. The adapter reports breakpoints as unverified, so `reverseContinue` returns to the initial state. This follows one behavior. Use `check` for a verdict over the state graph. The stack frame points at the definition of the step's action, following a named instance such as `I!Step` into the module it instantiates.
+
+To replay a counterexample, save `warpspec check Count.tla --json > report.json` and add `"trace": "/path/to/report.json"` to the launch arguments. A `--dump-trace-json` file also works. The adapter matches each recorded state against the model. Use the report if the config has an `ALIAS` or converting values to JSON loses type information. The report retains the original variables even when the display hides them. In replay, `continue` selects the last recorded state.
+
+Reports record, in `settings`, the check settings that change what the spec computes: the module directories, workers, `-fp`, seed, simulation mode, deadlock checking, `-maxSetSize`, `-nowarning`, the Java system properties, and whether the check loaded TLC's trace module at startup. Replay uses them, so `TLCGet("config").worker` reads the check's worker count. Add `"settings": {"workers": 2}` to the launch arguments to replace one by name; a replay whose states then differ is refused. TLC JSON dumps record no settings. The trace module can change the order of strings in `CHOOSE`. For dumps, the adapter tries the spec's default first and retries with the other setting if replay fails. If both produce the same states but different watch values, use `"generateSpecTE": false` in `launch` to skip the trace module or `true` to load it. An explicit launch setting takes precedence over the report.
+
+A lasso closes either by stuttering, which needs no action, or by a step of the spec, which must be enabled and reach the recorded state. A TLC dump records stuttering as a step from the last state to itself, labeled with the action that reached it, or `UnnamedAction` on an initial state.
+
+Use the State scope to inspect variables and the Trace scope to see the action, one-based step, history length, replay status, and loop target. Watches accept TLA+ expressions such as `x + 1`, `Len(queue)`, or a predicate from the spec. Primed variables read the following state when it is in the history, including the closing step of a replayed loop. `TLCGet` reads the registers as they were at the selected state, and constants the spec computes at startup, such as `RandomElement(1..10)`, keep the session's values. A check without a seed draws its random values afresh, so a report of a spec that draws at startup cannot be replayed. The adapter uses the interpreter and disables file writes and process launches from the spec.
 
 ## `warpspec tlc`
 

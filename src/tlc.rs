@@ -6,7 +6,7 @@
 //!
 //! A TLC option with no counterpart in warpspec is either ignored with a warning, when it only
 //! tunes TLC itself (`-fpmem`, `-gzip`), or refused with an error naming it, when ignoring it
-//! would lose what the user asked for (`-generateSpecTE`)
+//! would lose what the user asked for (`-debugger`)
 
 use std::ffi::OsString;
 use std::fmt;
@@ -130,9 +130,12 @@ Options:
   -lncheck WHEN       Accepts final, seqfinal, or off
   -noGenerateSpecTE, -noTE, -noGenerateSpecTEBin, -noTEBin
                       Skip loading _TLCTrace.tla at startup
-  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -teSpecOutDir DIR
+  -generateSpecTE [nomonolith]
+                      Write a runnable trace exploration spec and config
+  -teSpecOutDir DIR   Write the trace exploration spec under DIR
+  -cleanup, -terse, -gzip, -fpbits N, -fpmem X
                       Ignored with a warning
-  -generateSpecTE, -debugger
+  -debugger
                       Unsupported; exits with an error
 
 Warpspec options:
@@ -154,8 +157,6 @@ enum Takes {
     },
     /// A finite number, at least 0, that may have a fraction
     Fraction,
-    /// Any one argument, such as a path
-    Text,
 }
 
 /// TLC options that only tune TLC itself, which are accepted and ignored with a warning, with
@@ -181,11 +182,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "-fpmem",
         Takes::Fraction,
         "warpspec sizes its fingerprint table itself",
-    ),
-    (
-        "-teSpecOutDir",
-        Takes::Text,
-        "warpspec writes no trace-exploration spec",
     ),
 ];
 
@@ -214,13 +210,8 @@ impl LivenessCheck {
 
 /// TLC options warpspec has no counterpart for, refused because ignoring them would lose what
 /// they ask for, with why
-const UNSUPPORTED: &[(&str, &str)] = &[
-    (
-        "-generateSpecTE",
-        "warpspec writes no trace-exploration spec",
-    ),
-    ("-debugger", "warpspec has no TLA+ debugger"),
-];
+const UNSUPPORTED: &[(&str, &str)] =
+    &[("-debugger", "use warpspec dap to start the debug adapter")];
 
 /// A TLC command line, parsed
 #[derive(Clone, Debug, PartialEq)]
@@ -288,8 +279,7 @@ pub struct Invocation {
     /// The Java system properties `warpspec java` takes from the command line, which
     /// `TLCGet("-D...")` reads
     pub jvm_properties: JvmProperties,
-    /// Whether TLC would load `_TLCTrace.tla` at startup unless disabled by `-noGenerateSpecTE`,
-    /// `-noTE`, `-noGenerateSpecTEBin`, `-noTEBin`, `-tool`, `-continue`, or a `*_TTrace*` file
+    /// Whether TLC loads `_TLCTrace.tla` at startup for this invocation
     pub generate_spec_te: bool,
 }
 
@@ -351,6 +341,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         .map(|a| a.to_string_lossy().into_owned())
         .peekable();
     let mut spec: Option<String> = None;
+    let mut force_te = false;
+    let mut te_dir = None;
     let mut inv = Invocation {
         spec: PathBuf::new(),
         config: None,
@@ -496,6 +488,12 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
+            "-generateSpecTE" => {
+                // the text module always resolves its original spec through EXTENDS
+                args.next_if(|s| s == "nomonolith");
+                force_te = true;
+            }
+            "-teSpecOutDir" => te_dir = Some(PathBuf::from(value("-teSpecOutDir")?)),
             "-noGenerateSpecTE" | "-noGenerateSpecTEBin" => inv.generate_spec_te = false,
             flag if flag.eq_ignore_ascii_case("-noTE") || flag.eq_ignore_ascii_case("-noTEBin") => {
                 inv.generate_spec_te = false;
@@ -591,9 +589,6 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                             let ok = v.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.0);
                             number(&v, ok, "a finite number of at least 0".to_string())?;
                         }
-                        Takes::Text => {
-                            value(name)?;
-                        }
                     }
                     inv.ignored.push((name.to_string(), why));
                 } else if let Some(&(name, why)) =
@@ -620,6 +615,14 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     } else {
         PathBuf::from(format!("{spec}.tla"))
     };
+    inv.generate_spec_te = force_te
+        || (inv.generate_spec_te
+            && !inv.tool
+            && !inv.continue_search
+            && !warpspec_interp::is_te_spec_file(&inv.spec));
+    if force_te || (inv.generate_spec_te && te_dir.is_some()) {
+        inv.trace_output.exploration = Some(te_dir.unwrap_or_default());
+    }
     if simulate && generate {
         return Err(ArgError::Conflict {
             flag: "-generate",
@@ -1002,10 +1005,7 @@ impl Invocation {
                     .workers
                     .map_or_else(TlcWorkers::default, TlcWorkers::of),
                 jvm_properties: self.jvm_properties.clone(),
-                generate_spec_te: self.generate_spec_te
-                    && !self.tool
-                    && !self.continue_search
-                    && !warpspec_interp::is_te_spec_file(&self.spec),
+                generate_spec_te: self.generate_spec_te,
                 max_code_mb: self.max_code_mb,
                 max_temps: self.max_temps,
                 ..GenFlags::default()
@@ -1103,6 +1103,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                 }),
             );
             let opts = inv.check_options(choice, started);
+            let exploration = opts.exploration();
             let mut report = if inv.generate {
                 check::run_generate(opts)
             } else {
@@ -1121,14 +1122,13 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             {
                 report.draft.stopped_bfs = progress::last_level().map(StopTotals::Compiled);
             }
-            report
+            unordered_stops(report, inv.continue_search).with_exploration(exploration)
         }
         Err(e) => Report {
             draft: Draft::new(Some(&inv.spec)),
             verdict: Stop::new(StopKind::Usage, e).into(),
         },
     };
-    let report = unordered_stops(report, inv.continue_search);
     let clock = Clock {
         started,
         finished: SystemTime::now(),
@@ -2032,6 +2032,13 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         ));
     }
     finish(out, clock, inv.tool);
+    if let Some(path) = &draft.exploration {
+        out.push(Msg::new(
+            2501,
+            Class::Info,
+            format!("Trace exploration spec path: {}", path.display()),
+        ));
+    }
 }
 
 /// The coverage `-coverage` measured, as TLC reports it at the end: Init and each action with
@@ -2961,6 +2968,29 @@ mod tests {
 
     fn parsed(argv: &[&str]) -> Result<Invocation, ArgError> {
         parse(&args(argv))
+    }
+
+    #[test]
+    fn explicit_exploration_overrides_automatic_suppression() {
+        let implicit = parsed(&["-noTE", "-teSpecOutDir", "traces", "S"]).unwrap();
+        assert_eq!(implicit.trace_output.exploration, None);
+        assert!(!implicit.generate_spec_te);
+        let explicit = parsed(&[
+            "-teSpecOutDir",
+            "traces",
+            "-generateSpecTE",
+            "nomonolith",
+            "-tool",
+            "-noTE",
+            "S",
+        ])
+        .unwrap();
+        assert_eq!(
+            explicit.trace_output.exploration,
+            Some(PathBuf::from("traces"))
+        );
+        assert!(explicit.generate_spec_te);
+        assert_eq!(explicit.spec, PathBuf::from("S.tla"));
     }
 
     #[test]

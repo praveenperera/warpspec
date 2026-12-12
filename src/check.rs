@@ -258,6 +258,26 @@ pub struct CheckOptions {
 }
 
 impl CheckOptions {
+    /// Module lookup order used by the check and its trace exploration spec
+    pub(crate) fn library(&self) -> warpspec_syntax::Library {
+        let search: Vec<warpspec_syntax::SearchDir> = self
+            .generator
+            .lib_first
+            .iter()
+            .cloned()
+            .map(warpspec_syntax::SearchDir::Dir)
+            .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
+            .chain(
+                self.generator
+                    .libs
+                    .iter()
+                    .cloned()
+                    .map(warpspec_syntax::SearchDir::Dir),
+            )
+            .collect();
+        warpspec_syntax::Library::with_path(search)
+    }
+
     /// The CUDA device the check runs on: `--gpu-device`, or 0
     pub fn device(&self) -> usize {
         self.gpu_device.unwrap_or(0)
@@ -413,6 +433,11 @@ pub fn run_generate(opts: CheckOptions) -> Report {
 
 fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     let start = Instant::now();
+    // both the interpreter and generator must intern TLC's trace module in the same runs
+    opts.generator.generate_spec_te = opts.trace_output.exploration.is_some()
+        || (opts.generator.generate_spec_te
+            && !opts.continue_search
+            && !warpspec_interp::is_te_spec_file(&opts.spec));
     if generate {
         // Probabilistic single-successor generation runs on the CPU driver
         opts.backend = BackendChoice::Cpu;
@@ -485,6 +510,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     let mut generator = generator::CheckGenerator::default();
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
+        draft.settings = Some(crate::replay_settings::ReplaySettings::of(&opts));
         draft.mode = mode;
         draft.continue_search = opts.continue_search;
         draft.pcal_warnings = pcal_warnings.clone();
@@ -724,22 +750,7 @@ fn spec_reads_tlc_config(opts: &CheckOptions) -> bool {
     if !opts.spec.is_file() {
         return false;
     }
-    let search: Vec<warpspec_syntax::SearchDir> = opts
-        .generator
-        .lib_first
-        .iter()
-        .cloned()
-        .map(warpspec_syntax::SearchDir::Dir)
-        .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
-        .chain(
-            opts.generator
-                .libs
-                .iter()
-                .cloned()
-                .map(warpspec_syntax::SearchDir::Dir),
-        )
-        .collect();
-    let library = warpspec_syntax::Library::with_path(search);
+    let library = opts.library();
     let mut paths = vec![opts.spec.clone()];
     paths.extend(warpspec_syntax::resolved_paths(&opts.spec, &library));
     let spec_dir = opts.spec.parent().unwrap_or_else(|| Path::new("."));
@@ -946,22 +957,7 @@ fn stale_pcal_warnings(opts: &CheckOptions) -> Vec<String> {
     if !opts.spec.is_file() {
         return Vec::new();
     }
-    let search: Vec<warpspec_syntax::SearchDir> = opts
-        .generator
-        .lib_first
-        .iter()
-        .cloned()
-        .map(warpspec_syntax::SearchDir::Dir)
-        .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
-        .chain(
-            opts.generator
-                .libs
-                .iter()
-                .cloned()
-                .map(warpspec_syntax::SearchDir::Dir),
-        )
-        .collect();
-    let library = warpspec_syntax::Library::with_path(search);
+    let library = opts.library();
     let mut paths = vec![opts.spec.clone()];
     paths.extend(warpspec_syntax::resolved_paths(&opts.spec, &library));
     crate::pcal::check_stale_files(&paths)
@@ -2203,9 +2199,6 @@ pub(crate) fn gen_flags(opts: &CheckOptions) -> GenFlags {
         }),
         dfid: opts.dfid.is_some(),
         no_deadlock: opts.no_deadlock,
-        generate_spec_te: opts.generator.generate_spec_te
-            && !opts.continue_search
-            && !warpspec_interp::is_te_spec_file(&opts.spec),
         ..opts.generator.clone()
     }
 }
