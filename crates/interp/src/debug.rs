@@ -362,9 +362,7 @@ impl PathRun<'_> {
             .ok_or_else(|| Stop::Spec("missing watch expression".into()))?;
         let copy_values = |values: &[Value]| {
             if values.iter().any(value_holds_opaque) {
-                return Err(Stop::Unsupported(
-                    "debugging an opaque lazy value".into(),
-                ));
+                return Err(Stop::Unsupported("debugging an opaque lazy value".into()));
             }
             let mut bytes = Vec::new();
             encode_state(&mut bytes, values, 0, &mut false);
@@ -395,18 +393,14 @@ impl PathRun<'_> {
                 if !value_holds_opaque(v) {
                     *op.memo.borrow_mut() = copy_values(std::slice::from_ref(v))?.pop();
                 } else if from.effectful {
-                    return Err(Stop::Unsupported(
-                        "debugging an opaque lazy value".into(),
-                    ));
+                    return Err(Stop::Unsupported("debugging an opaque lazy value".into()));
                 }
             }
             if let Some(sets) = &*from.rec_dom.borrow() {
                 if !sets.iter().any(value_holds_opaque) {
                     *op.rec_dom.borrow_mut() = Some(copy_values(sets)?);
                 } else if from.effectful {
-                    return Err(Stop::Unsupported(
-                        "debugging an opaque lazy value".into(),
-                    ));
+                    return Err(Stop::Unsupported("debugging an opaque lazy value".into()));
                 }
             }
         }
