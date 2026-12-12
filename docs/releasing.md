@@ -2,6 +2,8 @@
 
 A version tag runs `.github/workflows/release.yml`. It builds the release archives, publishes the GitHub release, then npm (npm/README.md), then crates.io. This page covers crates.io.
 
+Before tagging or publishing by hand, run `cargo test --locked -p warpspec-gen --lib` on the final commit. Proceed only after the full suite passes. Repeat the check if the commit changes or the run is skipped, cancelled or incomplete. The workflow repeats the test on the release source, including for manual runs that publish an existing tag.
+
 ## What goes to crates.io
 
 `cargo install warpspec` builds the root `warpspec` crate from crates.io, so every crate it depends on is published too, at the same version. `cargo xtask publish-order` lists them in the order they go up, each after the crates it depends on, which it derives from the manifests:
@@ -34,6 +36,7 @@ Trusted publishing can only add versions to a crate that already exists, so each
 
    ```bash
    git checkout vX.Y.Z
+   cargo test --locked -p warpspec-gen --lib
    CARGO_REGISTRY_TOKEN=<token> cargo xtask publish --allow-new
    ```
 

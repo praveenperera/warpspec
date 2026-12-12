@@ -1,7 +1,9 @@
 # Publish the warpspec command as a GitHub release when a version tag is pushed
 #
 #   bump the workspace version in Cargo.toml, move the CHANGELOG.md "Unreleased" entries
-#   under a "## [X.Y.Z] - YYYY-MM-DD" heading, merge to master, then
+#   under a "## [X.Y.Z] - YYYY-MM-DD" heading, merge to master, then on the final commit
+#   cargo test --locked -p warpspec-gen --lib
+#   only after the complete suite passes:
 #   git tag vX.Y.Z
 #   git push origin vX.Y.Z
 #
@@ -105,6 +107,8 @@ jobs:
   # the tag's
   check-versions:
     runs-on: ubuntu-24.04
+    outputs:
+      tested-sha: ${{ steps.generator.outputs.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -129,9 +133,16 @@ jobs:
             exit 1
           fi
 
+      - name: Test the generator on the release source
+        id: generator
+        shell: bash
+        run: |
+          cargo test --locked -p warpspec-gen --lib
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   create-release:
     needs: check-versions
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' && needs.check-versions.outputs.tested-sha != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -167,7 +178,9 @@ jobs:
     name: upload-assets (${{ matrix.target }})
     needs: [check-versions, create-release]
     # runs on pull requests too, where create-release is skipped; a manual run only publishes npm
-    if: ${{ !failure() && !cancelled() && github.event_name != 'workflow_dispatch' }}
+    if: >-
+      !failure() && !cancelled() && github.event_name != 'workflow_dispatch'
+      && needs.check-versions.result == 'success' && needs.check-versions.outputs.tested-sha != ''
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -407,7 +420,8 @@ jobs:
     uses: ./.github/workflows/soundness-audit.yml
 
   publish-release:
-    needs: [upload-assets, upload-install-script, soundness-audit]
+    needs: [check-versions, upload-assets, upload-install-script, soundness-audit]
+    if: needs.check-versions.outputs.tested-sha != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -462,6 +476,7 @@ jobs:
     # a manual run has no publish-release, while a failed build on a tag push must stop npm
     if: >-
       !cancelled() && needs.check-versions.result == 'success'
+      && needs.check-versions.outputs.tested-sha != ''
       && (github.event_name == 'workflow_dispatch' || needs.publish-release.result == 'success')
     runs-on: ubuntu-24.04
     environment:
@@ -475,7 +490,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ needs.check-versions.outputs.tested-sha }}
           persist-credentials: false
 
       # no registry-url: its placeholder token in .npmrc would be sent with the npm view
@@ -529,6 +544,7 @@ jobs:
     # a manual run has no publish-release, while a failed build on a tag push must stop it
     if: >-
       !cancelled() && needs.check-versions.result == 'success'
+      && needs.check-versions.outputs.tested-sha != ''
       && needs.npm-publish.result == 'success'
       && (github.event_name == 'workflow_dispatch' || needs.publish-release.result == 'success')
     runs-on: ubuntu-24.04
@@ -543,7 +559,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ needs.check-versions.outputs.tested-sha }}
           persist-credentials: false
 
       - name: Install Rust toolchain
