@@ -299,6 +299,54 @@ Next == UNCHANGED <<s, k>> /\
     );
 }
 
+/// A helper previously memoized under `no_merge = false` must restage inside a runtime loop
+/// with `no_merge = true` so its reordered check logs cannot beat an earlier domain error.
+///
+/// TLC 2.19 raises the function-domain error (`FAULT_EVAL`, exit 75), not Assert (76)
+#[test]
+fn a_runtime_loop_restages_memoized_helpers_with_ordered_checks() {
+    let main = r#"
+EXTENDS Naturals, TLC
+VARIABLES s, k, j
+TypeOK == s \subseteq 1..300 /\ k \in 0..1 /\ j \in 1..2
+Init == s = {2} /\ k = 0 /\ j = 2
+P == (j = 1 => Assert(k = 1, "first")) /\
+     ([i \in {1} |-> TRUE][j]) /\
+     Assert(k = 1, "last")
+Next == UNCHANGED <<s, k, j>> /\
+        (k = 1 => P) /\
+        \A x \in s : x + k < 500 /\ P
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let (src, init, _) = generated("rtloop-memo-order", main, cfg);
+    assert!(loops(&src).0 >= 1, "expected a runtime bitset loop");
+    lowers_for_gpus(&src, "rtloop-memo-order");
+    let lir = warpspec_lir::lower(&src).expect("the model lowers to LIR");
+    let it = Interp::new(&lir).expect("an interpreter");
+    let mut col = Collector::default();
+    it.call("successors", &mut [to_val(&init[0])], Some(&mut col))
+        .expect("successors");
+    assert_eq!(col.overflows, 1, "expected the domain error to stop the step");
+    let fault = it
+        .call(
+            "fault",
+            &mut [
+                to_val(&init[0]),
+                to_val(&init[0]),
+                Value::Int(warpspec_lir::ir::Int::U32, 0),
+            ],
+            None,
+        )
+        .expect("fault")
+        .bits()
+        .expect("u32") as u32;
+    assert_eq!(
+        fault & warpspec_abi::FAULT_KIND_MASK,
+        warpspec_abi::FAULT_EVAL,
+        "expected FAULT_EVAL, got fault code {fault:#x}"
+    );
+}
+
 /// When a runtime loop attempt is rejected and falls back to member-by-member unrolling, the
 /// global function-normalization state from the discarded attempt is restored so later uses of
 /// a lazy constant function are not falsely refused.

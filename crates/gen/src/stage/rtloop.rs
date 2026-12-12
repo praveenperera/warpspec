@@ -277,8 +277,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         sub.check_ix = HashMap::new();
         sub.check_floor = 0;
         // preserve TLC's check order inside the loop body so a later check cannot merge into an
-        // earlier one across an intervening error
+        // earlier one across an intervening error, and drop any inherited memo entries that
+        // carry checks, outer guards, guarded code, or volatile reads so they restage under
+        // `sub.no_merge = true` and `sub.conds = []`
         sub.no_merge = true;
+        sub.memo = cx.memo_filtered(|_, m| {
+            m.checks.is_empty() && m.conds.is_empty() && !m.reach && m.volatile_at.is_empty()
+        });
         sub.err_at = Vec::new();
         sub.logs = Vec::new();
         sub.conds = Vec::new();
