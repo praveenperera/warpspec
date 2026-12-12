@@ -345,10 +345,7 @@ fn feature_cell(
         },
         Engine::Cuda
             if storage == Fp128
-                && matches!(
-                    feature,
-                    View | Symmetry | AsymmetricInvariant | Liveness | ActionProperty
-                ) =>
+                && matches!(feature, View | Symmetry | Liveness | ActionProperty) =>
         {
             Cell::Refused("--fp128 on CUDA requires safety BFS without VIEW or SYMMETRY")
         }
