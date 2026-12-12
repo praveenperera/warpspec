@@ -1404,12 +1404,42 @@ impl Violations {
         })
     }
 
+    /// Two false invariants met at the same depth where at least one kept no discovery place
+    /// (as happens once a continued search spills to disk), so their order in TLC's
+    /// single-worker BFS is not known
+    fn unordered_invariants(&self) -> Option<String> {
+        let mut by_depth: std::collections::BTreeMap<u64, Vec<&Found>> = Default::default();
+        for f in &self.0 {
+            if matches!(f.failure, Failure::Invariant(_)) {
+                by_depth.entry(f.depth).or_default().push(f);
+            }
+        }
+        for (depth, invs) in by_depth {
+            if invs.len() > 1 && invs.iter().any(|f| f.first.is_none()) {
+                let first = invs[0].failure.name().unwrap_or("invariant");
+                let second = invs[1].failure.name().unwrap_or("invariant");
+                return Some(format!(
+                    "the --continue search kept no order among the states it expanded at depth {}, \
+                     as it does once it spills to disk, so it cannot tell whether TLC's -continue \
+                     meets invariant {} or invariant {} first",
+                    depth.saturating_sub(1),
+                    first,
+                    second
+                ));
+            }
+        }
+        None
+    }
+
     /// Why the search's order cannot settle what TLC's `-continue` reports: another failure
     /// met in the level that TLC stops in, where the search kept no place for one of the
-    /// two (the spill tier keeps none), may come before the stop or after it. The runner's
-    /// replay in one worker's order settles it where it ran
+    /// two (the spill tier keeps none), may come before the stop or after it, or two false
+    /// invariants at the same depth in a completed search where at least one kept no discovery
+    /// place. The runner's replay in one worker's order settles a stop where it ran
     pub fn unordered(&self) -> Option<String> {
-        let stop = self.tlc_stop()?;
+        let Some(stop) = self.tlc_stop() else {
+            return self.unordered_invariants();
+        };
         if stop.placed.is_some() {
             return None;
         }
@@ -1440,14 +1470,25 @@ impl Violations {
     /// What these failures come to once TLC's `-continue` stop is placed. Past Init's states:
     /// the stop's verdict, trace and totals with the false invariants before it, or a refusal
     /// where the search could not place it, as one that spilled to disk cannot; otherwise the
-    /// failures themselves, as the search ran to its end or stopped inside Init. A trace the
-    /// search kept for the stop is TLC's, as the search placed the stop in one worker's order
+    /// failures themselves, as the search ran to its end or stopped inside Init (refusing when
+    /// same-depth invariants lost their discovery order after spilling). A trace the search
+    /// kept for the stop is TLC's, as the search placed the stop in one worker's order
     pub fn settle(self, counter: Counter) -> Settled {
         // TLC stops inside Init, before any search the replay orders
         if self.init_stop().is_some() {
             return Settled::Ran(self);
         }
         let Some(stop) = self.tlc_stop() else {
+            if let Some(why) = self.unordered_invariants() {
+                return Settled::Stopped(Box::new(StoppedAt {
+                    verdict: Stop::new(StopKind::Runner, why)
+                        .with_hint(CONTINUE_PLACE_HINT)
+                        .into(),
+                    trace: None,
+                    trace_text: None,
+                    stop: None,
+                }));
+            }
             return Settled::Ran(self);
         };
         let Some(Placed::Stop(totals)) = stop.placed else {
@@ -4150,6 +4191,27 @@ mod tests {
         .unwrap();
         let tied_names: Vec<_> = tied.all().iter().filter_map(|f| f.failure.name()).collect();
         assert_eq!(tied_names, vec!["FirstInCfg", "SecondInCfg"]);
+        assert!(tied.unordered().is_none());
+        assert!(matches!(tied.settle(Counter::Compiled), Settled::Ran(_)));
+
+        // Unplaced same-depth invariants (after spilling to disk) refuse cleanly instead of
+        // guessing configuration order
+        let spilled_tie =
+            Violations::new(vec![inv("Late", 2, None), inv("Early", 2, None)]).unwrap();
+        assert!(spilled_tie.unordered().is_some());
+        assert!(matches!(
+            spilled_tie.settle(Counter::Compiled),
+            Settled::Stopped(at) if matches!(at.verdict, Verdict::Stopped(ref s) if s.kind == StopKind::Runner)
+        ));
+
+        // Unplaced invariants at distinct depths have a unique order and still settle cleanly
+        let spilled_distinct =
+            Violations::new(vec![inv("Shallow", 2, None), inv("Deep", 3, None)]).unwrap();
+        assert!(spilled_distinct.unordered().is_none());
+        assert!(matches!(
+            spilled_distinct.settle(Counter::Compiled),
+            Settled::Ran(_)
+        ));
     }
 
     /// TLC 2026.11.28, `-workers 1`: x = 0 steps to x = 1, whose invariant raises, then to
