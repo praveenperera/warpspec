@@ -172,7 +172,7 @@ mod tests {
     /// silently wrapping at 32 bits
     #[cfg(target_os = "macos")]
     #[test]
-    fn flush_counters_do_not_wrap_past_32_bits() {
+    fn metal_flush_counters_do_not_wrap_past_32_bits() {
         use crate::runtime::{Arg, Gpu};
 
         let gpu = Gpu::new().expect("Metal device");
