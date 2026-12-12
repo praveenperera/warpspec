@@ -24,7 +24,7 @@ use crate::check::{
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine, St, Stage};
+use crate::eval::{Ctx, Draws, Machine, St, Stage};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::value::Value;
@@ -65,7 +65,8 @@ pub struct SimReport {
     pub prints: Vec<Vec<String>>,
     pub notes: Vec<String>,
     pub changed_world: bool,
-    pub drew_random: bool,
+    /// Choices an independent run may make differently
+    pub draws: Draws,
 }
 
 /// SplitMix64 output mixer, identical to `crates/host/src/simulate.rs`.
@@ -151,7 +152,7 @@ fn run_inner<'a>(
             prints: m.prints.take(),
             notes: prog.notes.clone(),
             changed_world: m.changed_world.get(),
-            drew_random: m.drew.get(),
+            draws: m.draws.get(),
         });
     }
     let props = crate::live::resolve_props(m)?;
@@ -214,7 +215,7 @@ fn run_inner<'a>(
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
-                    drew_random: m.drew.get(),
+                    draws: m.draws.get(),
                 })
             }
         };
@@ -314,7 +315,7 @@ fn run_inner<'a>(
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
-                    drew_random: m.drew.get(),
+                    draws: m.draws.get(),
                 });
             }
         };
@@ -511,7 +512,7 @@ fn run_inner<'a>(
                             prints: m.prints.take(),
                             notes: prog.notes.clone(),
                             changed_world: m.changed_world.get(),
-                            drew_random: m.drew.get(),
+                            draws: m.draws.get(),
                         })
                     }
                 };
@@ -544,7 +545,7 @@ fn run_inner<'a>(
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
-                    drew_random: m.drew.get(),
+                    draws: m.draws.get(),
                 });
             }
 
@@ -569,7 +570,7 @@ fn run_inner<'a>(
                         prints: m.prints.take(),
                         notes: prog.notes.clone(),
                         changed_world: m.changed_world.get(),
-                        drew_random: m.drew.get(),
+                        draws: m.draws.get(),
                     });
                 }
                 break;
@@ -627,7 +628,7 @@ fn run_inner<'a>(
         prints: m.prints.take(),
         notes: prog.notes.clone(),
         changed_world: m.changed_world.get(),
-        drew_random: m.drew.get(),
+        draws: m.draws.get(),
     })
 }
 

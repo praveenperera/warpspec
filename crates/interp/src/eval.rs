@@ -769,8 +769,8 @@ pub(crate) struct Machine<'p> {
     /// The state of the generator `RandomElement` / `Randomization` draws from, seeded from
     /// `-seed` when configured or at random otherwise
     rng: Cell<u64>,
-    /// Whether this check drew from an unseeded RNG or unspecified `-fp` polynomial
-    pub(crate) drew: Cell<bool>,
+    /// Choices a second evaluation may make differently
+    pub(crate) draws: Cell<Draws>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
@@ -780,6 +780,18 @@ pub(crate) struct Machine<'p> {
     pub(crate) lazy_funs: RefCell<BudgetedVec<LazyFunEntry<'p>>>,
     /// Arena of lazy set filters (`SetPredValue`) referenced by [`value::LazyFilterId`]
     pub(crate) lazy_filters: RefCell<BudgetedVec<LazyFilterEntry<'p>>>,
+}
+
+/// Choices that can make a second run differ from the first
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Draws {
+    /// No independent choices
+    #[default]
+    None,
+    /// An unspecified fingerprint polynomial or a draw during the search
+    Other,
+    /// At least one random value from startup, which a fresh evaluator cannot recover
+    Startup,
 }
 
 /// What TLC is computing
@@ -910,7 +922,7 @@ impl<'p> Machine<'p> {
             changed_world: Cell::new(false),
             run_seed,
             rng: Cell::new(run_seed),
-            drew: Cell::new(false),
+            draws: Cell::new(Draws::None),
             lazy_depth: Cell::new(0),
             cyclic_frames: RefCell::new(Vec::new()),
             lazy_funs: RefCell::new(BudgetedVec::new()),
@@ -954,10 +966,18 @@ impl<'p> Machine<'p> {
         self.rng.set(state);
     }
 
-    /// Next raw 64-bit pseudo-random word from `rng`, recording `drew` when unseeded
+    /// A later search choice must not hide an earlier startup draw
+    pub(crate) fn record_choice(&self, choice: Draws) {
+        self.draws.set(self.draws.get().max(choice));
+    }
+
+    /// Next raw 64-bit pseudo-random word from `rng`, recording unseeded draws
     pub(crate) fn draw_u64(&self) -> u64 {
         if self.prog.seed.is_none() {
-            self.drew.set(true);
+            self.record_choice(match self.stage.get() {
+                Stage::Startup => Draws::Startup,
+                Stage::Init | Stage::Search => Draws::Other,
+            });
         }
         // SplitMix64, as simulation draws
         let s = self.rng.get().wrapping_add(0x9e37_79b9_7f4a_7c15);

@@ -18,7 +18,7 @@ use warpspec_abi::check_order::{
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Deferral, Effects, Machine, St};
+use crate::eval::{Ctx, Deferral, Draws, Effects, Machine, St};
 use crate::ir::Expr;
 use crate::list::List;
 use crate::live::{
@@ -509,9 +509,8 @@ pub struct Report {
     /// The temporal PROPERTIES under the cfg's SYMMETRY, which were checked over every state;
     /// none without a SYMMETRY or a temporal PROPERTY
     pub under_symmetry: Option<UnderSymmetry>,
-    /// Whether this check made an unseeded `RandomElement` draw at startup, so a handoff's
-    /// outcome may legitimately differ from the compiled pipeline's independent draw
-    pub drew_random: bool,
+    /// Choices an independent run may make differently
+    pub draws: Draws,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set
@@ -928,7 +927,7 @@ pub fn run<F: FnMut(Progress)>(
     // own independent draw does not take, so do not record a cross-backend dispute there
     let (verdict, stats, trace, under_symmetry, coverage, dump) = r.map_err(|e| match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
-        Stop::MaybeEval(why) if m.drew.get() => Stop::Unsupported(why),
+        Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
         e => e,
     })?;
     let regs = m
@@ -952,7 +951,7 @@ pub fn run<F: FnMut(Progress)>(
         notes,
         changed_world: m.changed_world.get(),
         under_symmetry,
-        drew_random: m.drew.get(),
+        draws: m.draws.get(),
         coverage,
         dump,
         possible: prog.possible.then(|| possible_registers(&m)),
@@ -5752,7 +5751,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // When Init drew from unseeded randomness (e.g. RandomSubset in Init) and there is no
         // VIEW/SYMMETRY aliasing, re-evaluating Init would draw fresh values; TLC keeps the
         // initial state itself and only walks Next steps from it.
-        if !(m.drew.get() && prog.view.is_none() && self.perms.is_empty()) {
+        if !(m.draws.get() != Draws::None && prog.view.is_none() && self.perms.is_empty()) {
             let (want, want_norm) = self.key_and_state(&first.0, 1).map_err(recovered_fault)?;
             let want_state = want_norm.as_ref().unwrap_or(&first.0);
             let mut problem: Option<&'static str> = None;

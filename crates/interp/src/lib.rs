@@ -57,6 +57,7 @@ pub use diag::{
     ActionCoverage, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport, DumpFormat,
     DumpOption, DumpReport,
 };
+pub use eval::Draws;
 pub use java::EffectPolicy;
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};
 pub use simulate::{SimOptions, SimReport, SimStats};

@@ -43,7 +43,7 @@ use crate::runtime;
 use crate::symmetry_liveness::{SymmetryLiveness, SymmetryRun, UnderSymmetry};
 use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::CheckMode;
-use warpspec_interp::InvariantErrorAt;
+use warpspec_interp::{Draws, InvariantErrorAt};
 
 /// The variable that turns tier 0 off (`off`, `0` or `false`), cold checks and the fallback
 /// after a refusal alike
@@ -1275,7 +1275,7 @@ fn run(
         let totals = stopped(&r.verdict, &r.stats);
         // When tier 0 drew from an unseeded RandomElement, its error may depend on that draw,
         // whereas the compiled pipeline draws independently and both outcomes are valid TLC runs
-        if !r.drew_random
+        if r.draws == Draws::None
             && let Some(t) = report.tier0.as_mut()
         {
             t.handed = Some(Handed {

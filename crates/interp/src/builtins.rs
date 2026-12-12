@@ -967,7 +967,7 @@ impl<'p> Machine<'p> {
             )));
         };
         if self.prog.fp.is_none() {
-            self.drew.set(true);
+            self.record_choice(crate::eval::Draws::Other);
         }
         let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
         let nodes = nodes_val.members(budget)?;
