@@ -335,6 +335,8 @@ struct Script {
     bad: Vec<(u64, u32)>,
     /// Initial states the CONSTRAINT prunes, with the faults the emit site finds on them
     pruned: Vec<(u64, Faults)>,
+    /// Initial states whose seed expansion overflows
+    seed_overflow: Vec<(u64, Overflowed)>,
 }
 
 impl Engine<Fp128> for Script {
@@ -363,6 +365,9 @@ impl Engine<Fp128> for Script {
         let mut c = Counts::default();
         for &n in words {
             let next: Vec<u64> = if seed {
+                if let Some(&(_, o)) = self.seed_overflow.iter().find(|p| p.0 == n) {
+                    return Ok(Expanded::Overflow(o));
+                }
                 match self.pruned.iter().find(|p| p.0 == n) {
                     Some(&(_, f)) => {
                         c.expand.add(f);
@@ -546,4 +551,28 @@ fn pruned_init_failures_need_an_ordered_walk() {
     assert!(err.contains("pruned failures"), "{err}");
     let walked = Shape { init_faults, seed_checks: SeedChecks::Checked, ..model() };
     assert!(Safety::new(&walked, Features::default()).is_ok());
+}
+
+#[test]
+fn init_overflow_preserves_overflow_bits_and_first_late_failure() {
+    // initial state 0 overflows and then fails invariant 2; state 1 fails invariant 1 after it.
+    // The overflow bit (8) must remain and state 0's late failure must not be replaced by state 1
+    for shards in [1, 2] {
+        let results = scripted(shards, &[0, 1], || Script {
+            chunk: 2,
+            seed_overflow: vec![(0, Overflowed { before: Faults::default(), after: Faults { err: 1, inv: 2 } })],
+            bad: vec![(1, 1)],
+            ..Script::default()
+        });
+        assert_eq!(results, vec![Err("bits 9, invariant 2".to_string()); shards], "{shards} shards");
+    }
+    // when state 0 overflows with no failure of its own, state 1's failure stays a late failure
+    // paired with the overflow bit
+    let results = scripted(2, &[0, 1], || Script {
+        chunk: 2,
+        seed_overflow: vec![(0, Overflowed::default())],
+        bad: vec![(1, 1)],
+        ..Script::default()
+    });
+    assert_eq!(results, vec![Err("bits 9, invariant 1".to_string()); 2]);
 }
