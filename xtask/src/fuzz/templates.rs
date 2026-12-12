@@ -33,7 +33,7 @@
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on, plus a POSTCONDITION
-//!   that reads a register after writing it
+//!   that reads a register after writing it and a constant that reads the startup default
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -1205,6 +1205,19 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
 /// on it with its core EvalException before it reads any register
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
+    if rng.chance(1, 8) {
+        features.insert("startup_default");
+        let expected = rng.below(2);
+        let body = format!(
+            "VARIABLE x\nE == INSTANCE TLCExt\nA == E!TLCGetOrDefault(1, 0)\n\
+             ASSUME TLCSet(1, 1)\nASSUME A = {expected}\nInit == x = 0\nNext == UNCHANGED x\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     if rng.below(8) == 0 {
         features.insert("post_register");
         let expected = if rng.below(2) == 0 { 3 } else { 5 };
@@ -1658,7 +1671,7 @@ mod tests {
                     let (key, rest) = line.split_once(' ').expect("a cfg line has a value");
                     let used: Vec<&str> = match key {
                         "INVARIANT" | "CONSTRAINT" | "ACTION_CONSTRAINT" | "SYMMETRY" | "VIEW"
-                        | "INIT" | "NEXT" | "SPECIFICATION" | "PROPERTY" => {
+                        | "INIT" | "NEXT" | "SPECIFICATION" | "PROPERTY" | "POSTCONDITION" => {
                             vec![rest]
                         }
                         // `name = name` pairs: each model value is a declared constant, and a
@@ -1831,6 +1844,7 @@ mod tests {
                 Template::TlcgetKey,
                 &[
                     "post_register",
+                    "startup_default",
                     "key_bool",
                     "key_tuple",
                     "key_negative",

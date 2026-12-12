@@ -1907,15 +1907,16 @@ impl Builtins {
         }
     }
 
-    /// Whether `op` (`Module!Op`, or `TLCSet("exit")`) writes a file or stops TLC and gives
-    /// TRUE, so a call the generator cannot perform can stop the run where it is reached
-    /// instead of refusing the model
+    /// Whether `op` writes a file or stops TLC and must stop the compiled search
+    /// without a verdict if reached at run time
     pub fn is_effect(op: &str) -> bool {
         matches!(
             op,
             "Json!JsonSerialize"
                 | "Json!ndJsonSerialize"
                 | "CSV!CSVWrite"
+                | "CSV!CSVWriteRecord"
+                | "CBOR!CBORSerialize"
                 | "IOUtils!IOSerialize"
                 | "IOUtils!Serialize"
                 | "TLCSet(\"exit\")"
@@ -1926,7 +1927,7 @@ impl Builtins {
     /// check there
     pub fn trap(&mut self, op: &str) {
         self.note(format!(
-            "{op} for a state stops the run with an evaluation error where it is reached: TLC performs it each time, which the generator does only in an ASSUME"
+            "If the search reaches {op} for a state, it stops without a verdict because it cannot reproduce that effect."
         ));
     }
 
@@ -3970,7 +3971,10 @@ impl Builtins {
     fn tlc_get_or_default(&mut self, k: &CV, d: &CV) -> R<CV> {
         let register =
             matches!(k, CV::Int(i) if *i >= 0) || matches!(k, CV::Str(s) if s.starts_with("s:"));
-        if !register {
+        // SpecProcessor computes constant definitions before a checker or
+        // simulator holds registers. Keep that default even after an ASSUME
+        // writes the register. A direct read in an ASSUME remains volatile
+        if !register || self.startup {
             return Ok(d.clone());
         }
         if !self.in_assume() {

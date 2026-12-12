@@ -10,6 +10,7 @@
 - A qualified file write such as `C!CSVWrite` now runs at startup even when nothing reads the definition. The generator stops if it cannot establish what the definition writes.
 - When the empty set is tested against a lazy filter, the generator evaluates the base set and leaves the predicate unevaluated, as TLC does.
 - A `POSTCONDITION` that writes a numbered register now reads its new value. Reading a stale value could give the opposite verdict.
+- Compiled checks now use the startup value of `TLCGetOrDefault` in constant definitions and register model values before decoding CBOR. This fixes reversed assumption results and duplicate CSV rows.
 
 ## [0.4.0] - 2026-12-11
 
