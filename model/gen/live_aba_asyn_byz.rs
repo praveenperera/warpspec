@@ -92,7 +92,7 @@ pub const SYMMETRY: bool = false;
 pub const VAR_NAMES: &[&str] = &["nSntE", "nSntR", "nRcvdE", "nRcvdR", "nByz", "pc"];
 /// The TLC action each slot belongs to: the call with its constant arguments where TLC
 /// splits Next into one (`Send(p1,0)`), which a counterexample prints as its operator
-pub const SLOT_NAMES: &[&str] = &["BecomeByzantine(1)", "Receive(1,TRUE)", "Receive(1,TRUE)", "Receive(1,TRUE)", "SendEcho(1)", "SendReady(1)", "Decide(1)", "Next", "BecomeByzantine(2)", "Receive(2,TRUE)", "Receive(2,TRUE)", "Receive(2,TRUE)", "SendEcho(2)", "SendReady(2)", "Decide(2)", "Next", "BecomeByzantine(3)", "Receive(3,TRUE)", "Receive(3,TRUE)", "Receive(3,TRUE)", "SendEcho(3)", "SendReady(3)", "Decide(3)", "Next", "BecomeByzantine(4)", "Receive(4,TRUE)", "Receive(4,TRUE)", "Receive(4,TRUE)", "SendEcho(4)", "SendReady(4)", "Decide(4)", "Next"];
+pub const SLOT_NAMES: &[&str] = &["Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next", "Next"];
 
 pub type State = [u64; W];
 
