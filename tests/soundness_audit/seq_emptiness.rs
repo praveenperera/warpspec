@@ -32,3 +32,32 @@ fn a_states_function_set_over_seq_is_sized_as_in_tlc() {
         Verdict::Ok(2, 3),
     );
 }
+
+/// A set containing the empty tuple has one value. A function on its empty
+/// index interval admits the empty slice but still raises on a nonempty one.
+#[test]
+fn empty_logs_keep_subsequence_bounds() {
+    let tla = r"---- MODULE M ----
+EXTENDS Integers, Sequences
+VARIABLES logs, x
+Init == logs = [i \in 1..2 |-> <<>>] /\ x = 0
+Next == UNCHANGED logs /\ x' = 1 - x
+TypeOK == logs \in [1..2 -> {<<>>}] /\ x \in 0..1
+Indices == [i \in 1..Len(logs[1]) |-> i]
+Empty == SubSeq(Indices, 1, 0) = <<>>
+PastEnd == SubSeq(Indices, 1, x) = <<>>
+====
+";
+    for (inv, want) in [
+        ("Empty", Verdict::Ok(2, 3)),
+        ("PastEnd", Verdict::ErrorTrace(76, "x", &["0", "1"])),
+    ] {
+        assert_verdict(
+            inv,
+            tla,
+            &format!("INIT Init\nNEXT Next\nINVARIANTS TypeOK {inv}\n"),
+            &[],
+            want,
+        );
+    }
+}

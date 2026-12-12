@@ -20702,6 +20702,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             return Ok(V::E(w.clone(), self.t(cx, "u64", code)));
         }
+        // A function built on an empty interval has the empty sequence as
+        // its entire graph. SubSeq returns a tuple in either case. Use its
+        // usual bounds checks, including the module error for a nonempty slice.
+        if let (
+            "SubSeq",
+            [
+                V::Map {
+                    keys,
+                    repr: Repr::Interval,
+                    ..
+                },
+                _,
+                _,
+            ],
+        ) = (n, a.as_slice())
+            && keys.list.is_empty()
+        {
+            a[0] = V::C(CV::Tup(Vec::new()));
+        }
         // SubSeq of such a sequence between integer bounds: the result for each tuple and
         // valid slice pair, with TLC's bounds check when m <= k
         if let ("SubSeq", [V::E(u, c), m, k]) = (n, a.as_slice())

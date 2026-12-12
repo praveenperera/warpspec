@@ -4499,6 +4499,37 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     ));
 }
 
+/// A function into {<<>>} has one possible value per key. The empty tuple
+/// packs exactly, while a genuinely empty set still supplies no element type.
+#[test]
+fn an_empty_tuple_needs_no_element_type() {
+    use crate::cv::CV;
+    assert!(Ty::of_set(&CV::set(vec![])).is_err());
+    let empty = CV::Tup(vec![]);
+    let Ty::Enum(u) = Ty::of_set(&CV::set(vec![empty.clone()])).unwrap() else {
+        panic!("an exact singleton");
+    };
+    assert_eq!(u.list, [empty]);
+    let main = r"EXTENDS Naturals, Sequences
+VARIABLES logs, x
+Init == logs = [i \in 1..2 |-> <<>>] /\ x = 0
+Next == logs' = logs /\ x' = 1 - x
+TypeOK == logs \in [1..2 -> {<<>>}] /\ x \in 0..1
+Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
+         /\ SubSeq([i \in 1..Len(logs[2]) |-> i], 1, 0) = <<>>";
+    let (model, report) = compile_model(
+        "empty-logs",
+        &[("Main", main)],
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK Empty\n",
+    )
+    .unwrap();
+    assert_eq!(reachable_states(&model, &report, 3).len(), 2);
+    let src = emit::file(&model, &report);
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        warpspec_lir::lower_model(&src, "empty_logs", d).unwrap();
+    }
+}
+
 #[test]
 fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     use crate::cv::{CV, Univ};
