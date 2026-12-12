@@ -105,73 +105,89 @@ struct Case {
     tlc: [i32; 3],
 }
 
-const CASES: [Case; 13] = [
-    Case {
+// only a successor is also checked with compact and spilled storage
+macro_rules! successor_cases {
+    ($($name:ident => $case:expr),+ $(,)?) => {
+        crate::support::case_tests! {
+            /// Each case's exit code in every search mode, on both CPU backends
+            errors_exit_with_tlc_s_code_for_their_raiser_and_mode, check_search;
+            $($name => $case,)+
+            first_init_constraint => Case {
+                site: Site::InitConstraint { at: 0 },
+                raise: Raise::Module,
+                tlc: [75, 255, 75],
+            },
+            second_init_constraint => Case {
+                site: Site::InitConstraint { at: 1 },
+                raise: Raise::Module,
+                tlc: [75, 255, 75],
+            },
+        }
+        crate::support::case_tests! {
+            /// A successor's errors exit with the same codes whichever store holds the visited states
+            successor_errors_exit_alike_in_every_storage_mode, check_storage;
+            $($name => $case,)+
+        }
+    };
+}
+
+successor_cases! {
+    next_module => Case {
         site: Site::Next,
         raise: Raise::Module,
         tlc: [255, 255, 255],
     },
-    Case {
+    next_core => Case {
         site: Site::Next,
         raise: Raise::Core,
         tlc: [75, 255, 255],
     },
-    Case {
+    next_assert => Case {
         site: Site::Next,
         raise: Raise::Assert,
         tlc: [14, 255, 255],
     },
-    Case {
+    constraint_module => Case {
         site: Site::Constraint,
         raise: Raise::Module,
         tlc: [255, 255, 255],
     },
-    Case {
+    constraint_core => Case {
         site: Site::Constraint,
         raise: Raise::Core,
         tlc: [75, 255, 255],
     },
-    Case {
+    constraint_assert => Case {
         site: Site::Constraint,
         raise: Raise::Assert,
         tlc: [14, 255, 255],
     },
-    Case {
+    action_constraint_module => Case {
         site: Site::ActionConstraint,
         raise: Raise::Module,
         tlc: [255, 255, 255],
     },
-    Case {
+    action_constraint_core => Case {
         site: Site::ActionConstraint,
         raise: Raise::Core,
         tlc: [75, 255, 255],
     },
-    Case {
+    action_property_module => Case {
         site: Site::ActionProperty,
         raise: Raise::Module,
         tlc: [255, 13, 13],
     },
-    Case {
+    action_property_core => Case {
         site: Site::ActionProperty,
         raise: Raise::Core,
         tlc: [75, 13, 13],
     },
-    Case {
+    action_property_assert => Case {
         site: Site::ActionProperty,
         raise: Raise::Assert,
         tlc: [14, 13, 13],
     },
-    Case {
-        site: Site::InitConstraint { at: 0 },
-        raise: Raise::Module,
-        tlc: [75, 255, 75],
-    },
-    Case {
-        site: Site::InitConstraint { at: 1 },
-        raise: Raise::Module,
-        tlc: [75, 255, 75],
-    },
-];
+}
 
 fn check(case: &Case, backend: &str, mode: Mode) {
     let dir = tempdir().unwrap();
@@ -226,29 +242,18 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     assert_eq!(v["result"], "error", "{what}: {v}");
 }
 
-/// Each case's exit code in every search mode, on both CPU backends
-#[test]
-fn errors_exit_with_tlc_s_code_for_their_raiser_and_mode() {
+fn check_search(case: Case) {
     for b in BACKENDS {
-        for case in &CASES {
-            for mode in [Mode::Bfs, Mode::Simulate, Mode::Dfid] {
-                check(case, b, mode);
-            }
+        for mode in [Mode::Bfs, Mode::Simulate, Mode::Dfid] {
+            check(&case, b, mode);
         }
     }
 }
 
-/// A successor's errors exit with the same codes whichever store holds the visited states
-#[test]
-fn successor_errors_exit_alike_in_every_storage_mode() {
+fn check_storage(case: Case) {
     for b in BACKENDS {
-        for case in CASES
-            .iter()
-            .filter(|c| !matches!(c.site, Site::InitConstraint { .. }))
-        {
-            for mode in [Mode::Compact, Mode::Spill] {
-                check(case, b, mode);
-            }
+        for mode in [Mode::Compact, Mode::Spill] {
+            check(&case, b, mode);
         }
     }
 }

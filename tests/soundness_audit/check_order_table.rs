@@ -101,11 +101,31 @@ struct Case {
     runs: [&'static str; 5],
 }
 
-/// The answers of TLC 2026.11.28 (`-workers 1`; `-simulate` and `-generate` with
-/// `num=5 -depth 5 -seed 1`; `-dfid 5`) on each case
-const CASES: &[Case] = &[
+// initial states: the search stops at the first false invariant, -continue goes on to
+// the next state's CONSTRAINT error, whose raise sets its exit code
+const INIT_SCAN: Case = Case {
+    name: "InitScan",
+    init: "x \\in 0..1",
+    next: "UNCHANGED x",
+    defs: "Inv == x # 0\nC == IF x = 1 THEN Assert(FALSE, \"C-ERR\") ELSE TRUE",
+    cfg: "INVARIANT Inv\nCONSTRAINT C\n",
+    tlc: [
+        Tlc::Violated(12, "Inv", &[0]),
+        Tlc::Violated(12, "Inv", &[0]),
+        Tlc::Violated(12, "Inv", &[0]),
+        Tlc::Violated(12, "Inv", &[0]),
+        Tlc::Exit(75),
+    ],
+    bfs_counts: None,
+    runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+};
+
+crate::support::case_tests! {
+    /// The answers of TLC 2026.11.28 (`-workers 1`; `-simulate` and `-generate` with
+    /// `num=5 -depth 5 -seed 1`; `-dfid 5`) on each case
+    every_engine_checks_in_tlcs_order_or_refuses, check_case;
     // initial state: CONSTRAINT before the invariants in the search, after them in simulation
-    Case {
+    init_constraint_inv => Case {
         name: "InitConstraintInv",
         init: "x = 0",
         next: "UNCHANGED x",
@@ -121,26 +141,9 @@ const CASES: &[Case] = &[
         bfs_counts: None,
         runs: ["TTTT", "-TTT", "TTRR", "-RRR", "TTTT"],
     },
-    // initial states: the search stops at the first false invariant, -continue goes on to
-    // the next state's CONSTRAINT error, whose raise sets its exit code
-    Case {
-        name: "InitScan",
-        init: "x \\in 0..1",
-        next: "UNCHANGED x",
-        defs: "Inv == x # 0\nC == IF x = 1 THEN Assert(FALSE, \"C-ERR\") ELSE TRUE",
-        cfg: "INVARIANT Inv\nCONSTRAINT C\n",
-        tlc: [
-            Tlc::Violated(12, "Inv", &[0]),
-            Tlc::Violated(12, "Inv", &[0]),
-            Tlc::Violated(12, "Inv", &[0]),
-            Tlc::Violated(12, "Inv", &[0]),
-            Tlc::Exit(75),
-        ],
-        bfs_counts: None,
-        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
-    },
+    init_scan => INIT_SCAN,
     // successor: CONSTRAINT before ACTION_CONSTRAINT in every mode
-    Case {
+    succ_constraint_action => Case {
         name: "SuccConstraintAction",
         init: "x = 0",
         next: "x' = 1",
@@ -160,7 +163,7 @@ const CASES: &[Case] = &[
         runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
     },
     // successor: a pruned successor skips its ACTION_CONSTRAINT
-    Case {
+    pruned_action => Case {
         name: "PrunedAction",
         init: "x = 0",
         next: "x' = 1",
@@ -171,7 +174,7 @@ const CASES: &[Case] = &[
         runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
     },
     // successor: ACTION_CONSTRAINT before the seen test, so a seen successor raises it
-    Case {
+    seen_action => Case {
         name: "SeenAction",
         init: "x = 0",
         next: "x' = x",
@@ -188,7 +191,7 @@ const CASES: &[Case] = &[
         runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
     },
     // successor: a pruned successor's invariants are still checked
-    Case {
+    pruned_inv => Case {
         name: "PrunedInv",
         init: "x = 0",
         next: "x' = 1",
@@ -205,7 +208,7 @@ const CASES: &[Case] = &[
         runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
     },
     // successor: a seen successor's step is still checked against the action property
-    Case {
+    seen_prop => Case {
         name: "SeenProp",
         init: "x = 0",
         next: "x' = 1 - x",
@@ -222,7 +225,7 @@ const CASES: &[Case] = &[
         runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
     },
     // successor: invariants before action properties in every mode
-    Case {
+    inv_prop => Case {
         name: "InvProp",
         init: "x = 0",
         next: "x' = 1",
@@ -239,7 +242,7 @@ const CASES: &[Case] = &[
         runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
     },
     // successor: CONSTRAINT before the invariants in the search, after them in simulation
-    Case {
+    inv_constraint => Case {
         name: "InvConstraint",
         init: "x = 0",
         next: "x' = 1",
@@ -260,7 +263,7 @@ const CASES: &[Case] = &[
     },
     // successor: CONSTRAINT before the action properties in the search, after them in
     // simulation
-    Case {
+    prop_constraint => Case {
         name: "PropConstraint",
         init: "x = 0",
         next: "x' = 1",
@@ -281,7 +284,7 @@ const CASES: &[Case] = &[
     },
     // successor: an action property's error is the property's failure in simulation (exit
     // 13), traced through the step
-    Case {
+    prop_error => Case {
         name: "PropError",
         init: "x = 0",
         next: "x' = 1",
@@ -299,7 +302,7 @@ const CASES: &[Case] = &[
     },
     // successor: an action property's error before a CONSTRAINT's in simulation, after it in
     // the search
-    Case {
+    prop_error_constraint => Case {
         name: "PropErrorConstraint",
         init: "x = 0",
         next: "x' = 1",
@@ -321,7 +324,7 @@ const CASES: &[Case] = &[
     // initial state: TLC's -continue reports the false invariant and then the false initial
     // PROPERTY predicate on one state (exit 13), which every engine refuses rather than
     // report the property alone
-    Case {
+    init_inv_prop => Case {
         name: "InitInvProp",
         init: "x \\in 0..1",
         next: "UNCHANGED x",
@@ -337,7 +340,7 @@ const CASES: &[Case] = &[
         bfs_counts: None,
         runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
     },
-];
+}
 
 fn spec(case: &Case) -> (String, String) {
     let Case {
@@ -405,38 +408,35 @@ fn assert_tlc(
     }
 }
 
-#[test]
-fn every_engine_checks_in_tlcs_order_or_refuses() {
-    for case in CASES {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let d: &Path = dir.path();
-        let (tla, cfg) = spec(case);
-        let (p, c) = write_spec(d, case.name, &tla, &cfg);
-        for (m, mode) in MODES.into_iter().enumerate() {
-            for (b, backend) in BACKENDS.into_iter().enumerate() {
-                let at = format!("{} {mode:?} on {backend}", case.name);
-                let run = case.runs[m].as_bytes()[b];
-                if let Mode::Continue = mode {
-                    let (code, text) = tlc(d, backend, &["-continue", case.name]);
-                    match run {
-                        b'T' => assert_eq!(code, Some(case.tlc[m].code()), "{at}: {text}"),
-                        _ => assert_eq!(code, Some(1), "{at}: {text}"),
-                    }
-                    continue;
-                }
-                let extra: Vec<String> = mode.check_args().iter().map(|a| a.to_string()).collect();
-                let (code, v) = check(&p, &c, backend, &extra);
+fn check_case(case: Case) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d: &Path = dir.path();
+    let (tla, cfg) = spec(&case);
+    let (p, c) = write_spec(d, case.name, &tla, &cfg);
+    for (m, mode) in MODES.into_iter().enumerate() {
+        for (b, backend) in BACKENDS.into_iter().enumerate() {
+            let at = format!("{} {mode:?} on {backend}", case.name);
+            let run = case.runs[m].as_bytes()[b];
+            if let Mode::Continue = mode {
+                let (code, text) = tlc(d, backend, &["-continue", case.name]);
                 match run {
-                    b'T' => assert_tlc(&at, mode, case.tlc[m], case.bfs_counts, code, &v),
-                    b'R' => {
-                        assert_eq!(code, Some(1), "{at}: {v}");
-                        assert!(v["error"]["message"].is_string(), "{at}: {v}");
-                        assert_ne!(v["error"]["kind"], "usage", "{at}: {v}");
-                    }
-                    _ => {
-                        assert_eq!(code, Some(1), "{at}: {v}");
-                        assert_eq!(v["error"]["kind"], "usage", "{at}: {v}");
-                    }
+                    b'T' => assert_eq!(code, Some(case.tlc[m].code()), "{at}: {text}"),
+                    _ => assert_eq!(code, Some(1), "{at}: {text}"),
+                }
+                continue;
+            }
+            let extra: Vec<String> = mode.check_args().iter().map(|a| a.to_string()).collect();
+            let (code, v) = check(&p, &c, backend, &extra);
+            match run {
+                b'T' => assert_tlc(&at, mode, case.tlc[m], case.bfs_counts, code, &v),
+                b'R' => {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert!(v["error"]["message"].is_string(), "{at}: {v}");
+                    assert_ne!(v["error"]["kind"], "usage", "{at}: {v}");
+                }
+                _ => {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_eq!(v["error"]["kind"], "usage", "{at}: {v}");
                 }
             }
         }
@@ -448,7 +448,7 @@ fn every_engine_checks_in_tlcs_order_or_refuses() {
 /// false initial invariant in `violations`
 #[test]
 fn check_continue_ranks_where_tlc_continue_takes_the_last_raise() {
-    let case = &CASES[1];
+    let case = &INIT_SCAN;
     assert_eq!(case.name, "InitScan");
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = spec(case);

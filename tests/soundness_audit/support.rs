@@ -12,6 +12,25 @@ use crate::harness::{AUTO_COLD, counts, json, run, tier0};
 /// backend on a cold check, which gives tier 0's verdict wherever tier 0 checks the spec
 pub const BACKENDS: [&str; 3] = ["jit", "rustc", AUTO_COLD];
 
+// keep a case and its test together so the CI shards can schedule each row independently
+macro_rules! case_tests {
+    ($(#[$attr:meta])* $group:ident, $check:ident; $($name:ident => $case:expr),+ $(,)?) => {
+        $(#[$attr])*
+        mod $group {
+            use super::*;
+
+            $(
+                #[test]
+                fn $name() {
+                    $check($case);
+                }
+            )+
+        }
+    };
+}
+
+pub(crate) use case_tests;
+
 /// A spec's `.tla` and `.cfg` written under `dir` as `name`
 pub fn write_spec(dir: &Path, name: &str, tla: &str, cfg: &str) -> (PathBuf, PathBuf) {
     let p = dir.join(format!("{name}.tla"));

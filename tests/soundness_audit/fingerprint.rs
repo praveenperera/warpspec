@@ -54,14 +54,40 @@ fn an_initial_state_holding_an_unordered_set_is_refused() {
     }
 }
 
-/// TLC evaluates constant-level `VIEW` definitions with `deepNormalize()` at startup and rejects
-/// them as constants (exit 151) only when `deepNormalize()` succeeds. Lazy set constructors with
-/// an empty factor and an unnormalizable sibling (e.g. `{FALSE, 1} \X {}`) fail `deepNormalize()`
-/// so TLC keeps the view as an expression, then enumerate cleanly to `{}` during fingerprinting
-/// (exit 0), whereas unnormalizable views whose runtime fingerprinting also fails stop with exit
-/// 75. Checked against TLC 2.19
-#[test]
-fn constant_view_deep_normalize_and_fingerprint_match_tlc() {
+enum ViewResult {
+    Empty,
+    FingerprintError,
+    Constant,
+}
+
+crate::support::case_tests! {
+    /// TLC evaluates constant-level `VIEW` definitions with `deepNormalize()` at startup and rejects
+    /// them as constants (exit 151) only when `deepNormalize()` succeeds. Lazy set constructors with
+    /// an empty factor and an unnormalizable sibling (e.g. `{FALSE, 1} \X {}`) fail `deepNormalize()`
+    /// so TLC keeps the view as an expression, then enumerate cleanly to `{}` during fingerprinting
+    /// (exit 0), whereas unnormalizable views whose runtime fingerprinting also fails stop with exit
+    /// 75. Checked against TLC 2.19
+    constant_view_deep_normalize_and_fingerprint_match_tlc, check_view;
+    empty_right_factor => (r"{FALSE, 1} \X {}", ViewResult::Empty),
+    empty_left_factor => (r"{} \X {FALSE, 1}", ViewResult::Empty),
+    empty_range => (r"[{FALSE, 1} -> {}]", ViewResult::Empty),
+    empty_domain => (r"[{} -> {FALSE, 1}]", ViewResult::Empty),
+    empty_record_field => (r"[a: {}, b: {FALSE, 1}]", ViewResult::Empty),
+    nested_product => (r"{{FALSE, 1} \X {}}", ViewResult::Empty),
+    power_set_of_product => (r"SUBSET ({FALSE, 1} \X {})", ViewResult::Empty),
+    union_with_product => (r"({FALSE, 1} \X {}) \cup {}", ViewResult::Empty),
+    mixed_set => (r"{FALSE, 1}", ViewResult::FingerprintError),
+    mixed_tuples => (r"{<<1>>, <<TRUE>>}", ViewResult::FingerprintError),
+    power_set => (r"SUBSET {FALSE, 1}", ViewResult::FingerprintError),
+    filter => (r"{y \in {FALSE, 1} : FALSE}", ViewResult::FingerprintError),
+    empty_set => (r"{}", ViewResult::Constant),
+    product => (r"{1} \X {}", ViewResult::Constant),
+    natural_numbers => (r"Nat \X {}", ViewResult::Constant),
+    sequences => (r"Seq({})", ViewResult::Constant),
+    intersection => (r"{FALSE, 1} \cap {}", ViewResult::Constant),
+}
+
+fn check_view((expr, want): (&str, ViewResult)) {
     use crate::harness::{counts, json, run};
     use crate::support::{arg, write_spec};
 
@@ -88,50 +114,32 @@ fn constant_view_deep_normalize_and_fingerprint_match_tlc() {
         (out.status.code(), json(&out))
     };
     // VIEW models run on the rustc CPU runner (exact and --no-trace) and on the JIT
-    for expr in [
-        r"{FALSE, 1} \X {}",
-        r"{} \X {FALSE, 1}",
-        r"[{FALSE, 1} -> {}]",
-        r"[{} -> {FALSE, 1}]",
-        r"[a: {}, b: {FALSE, 1}]",
-        r"{{FALSE, 1} \X {}}",
-        r"SUBSET ({FALSE, 1} \X {})",
-        r"({FALSE, 1} \X {}) \cup {}",
-    ] {
-        let tla = view_spec(expr);
-        for (mode, extra) in [("exact", &[][..]), ("no-trace", &["--no-trace"][..])] {
-            let (code, v) = run_view(&tla, "rustc", extra);
-            assert_eq!(code, Some(0), "{expr} on rustc {mode}: {v}");
-            assert_eq!(v["result"], "ok", "{expr} on rustc {mode}: {v}");
+    match want {
+        ViewResult::Empty => {
+            let tla = view_spec(expr);
+            for (mode, extra) in [("exact", &[][..]), ("no-trace", &["--no-trace"][..])] {
+                let (code, v) = run_view(&tla, "rustc", extra);
+                assert_eq!(code, Some(0), "{expr} on rustc {mode}: {v}");
+                assert_eq!(v["result"], "ok", "{expr} on rustc {mode}: {v}");
+                let (d, g, _) = counts(&v);
+                assert_eq!((d, g), (1, 2), "{expr} on rustc {mode}: {v}");
+            }
+            let (code, v) = run_view(&tla, "jit", &[]);
+            assert_eq!(code, Some(0), "{expr} on jit: {v}");
             let (d, g, _) = counts(&v);
-            assert_eq!((d, g), (1, 2), "{expr} on rustc {mode}: {v}");
+            assert_eq!((d, g), (1, 2), "{expr} on jit: {v}");
         }
-        let (code, v) = run_view(&tla, "jit", &[]);
-        assert_eq!(code, Some(0), "{expr} on jit: {v}");
-        let (d, g, _) = counts(&v);
-        assert_eq!((d, g), (1, 2), "{expr} on jit: {v}");
-    }
-    for expr in [
-        r"{FALSE, 1}",
-        r"{<<1>>, <<TRUE>>}",
-        r"SUBSET {FALSE, 1}",
-        r"{y \in {FALSE, 1} : FALSE}",
-    ] {
-        let tla = view_spec(expr);
-        for (mode, extra) in [("exact", &[][..]), ("no-trace", &["--no-trace"][..])] {
-            let (code, v) = run_view(&tla, "rustc", extra);
-            assert_eq!(code, Some(75), "{expr} on rustc {mode}: {v}");
+        ViewResult::FingerprintError => {
+            let tla = view_spec(expr);
+            for (mode, extra) in [("exact", &[][..]), ("no-trace", &["--no-trace"][..])] {
+                let (code, v) = run_view(&tla, "rustc", extra);
+                assert_eq!(code, Some(75), "{expr} on rustc {mode}: {v}");
+            }
+            let (code, v) = run_view(&tla, "jit", &[]);
+            assert_eq!(code, Some(75), "{expr} on jit: {v}");
         }
-        let (code, v) = run_view(&tla, "jit", &[]);
-        assert_eq!(code, Some(75), "{expr} on jit: {v}");
-    }
-    for expr in [
-        r"{}",
-        r"{1} \X {}",
-        r"Nat \X {}",
-        r"Seq({})",
-        r"{FALSE, 1} \cap {}",
-    ] {
-        assert_verdict(expr, &view_spec(expr), cfg, &[], Verdict::Error(151));
+        ViewResult::Constant => {
+            assert_verdict(expr, &view_spec(expr), cfg, &[], Verdict::Error(151));
+        }
     }
 }

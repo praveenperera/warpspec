@@ -490,74 +490,87 @@ fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
     );
 }
 
-/// TLC builds `a \cup b` as a `SetCupValue` that lists neither operand, so a lazy `\cap` or
-/// `\` under a union, in either operand order and nested in a union, intersection, product,
-/// function set or tuple, raises its error only when TLC fingerprints the successor or reads
-/// the union. Building the union once forced the operand as Next built the successor, so a
-/// successor the CONSTRAINT prunes failed with exit 75 where TLC 2026.11.28 passes
-#[test]
-fn a_union_keeps_a_lazy_operand_until_its_fingerprint() {
+const UNION_PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
+const UNION_KEPT: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+fn cup() -> (&'static str, String) {
+    ("Cup", format!("{CAP} \\cup {{}}"))
+}
+
+fn built_cup() -> (&'static str, String) {
+    ("BuiltCup", format!("{{}} \\cup {CAP}"))
+}
+
+crate::support::case_tests! {
+    /// TLC builds `a \cup b` as a `SetCupValue` that lists neither operand, so a lazy `\cap` or
+    /// `\` under a union, in either operand order and nested in a union, intersection, product,
+    /// function set or tuple, raises its error only when TLC fingerprints the successor or reads
+    /// the union. Building the union once forced the operand as Next built the successor, so a
+    /// successor the CONSTRAINT prunes failed with exit 75 where TLC 2026.11.28 passes
+    a_union_keeps_a_lazy_operand_until_its_fingerprint, check_union;
+    cup => super::cup(),
+    built_cup => super::built_cup(),
+    nested_cup => ("NestedCup", format!("({{1}} \\cup {CAP}) \\cup {{}}")),
+    diff_cup => ("DiffCup", format!("{{}} \\cup {DIFF}")),
+    cup_in_product => ("CupInProduct", format!("{{0}} \\X ({CAP} \\cup {{}})")),
+    cup_in_cap => (
+        "CupInCap",
+        format!("({CAP} \\cup {{}}) \\cap (SUBSET {{0}})"),
+    ),
+    cup_func_set => ("CupFuncSet", format!("[{{0}} -> ({CAP} \\cup {{}})]")),
+    cup_tuple => ("CupTuple", format!("<<{CAP} \\cup {{}}, 0>>")),
+}
+
+fn check_union((set, expr): (&str, String)) {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let sets = [
-        ("Cup", format!("{CAP} \\cup {{}}")),
-        ("BuiltCup", format!("{{}} \\cup {CAP}")),
-        ("NestedCup", format!("({{1}} \\cup {CAP}) \\cup {{}}")),
-        ("DiffCup", format!("{{}} \\cup {DIFF}")),
-        ("CupInProduct", format!("{{0}} \\X ({CAP} \\cup {{}})")),
-        (
-            "CupInCap",
-            format!("({CAP} \\cup {{}}) \\cap (SUBSET {{0}})"),
-        ),
-        ("CupFuncSet", format!("[{{0}} -> ({CAP} \\cup {{}})]")),
-        ("CupTuple", format!("<<{CAP} \\cup {{}}, 0>>")),
-    ];
-    let pruned = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
-    let kept = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    for (set, expr) in &sets {
-        let defs = format!(
-            "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {expr}\nKeep == x = 0"
-        );
-        // pruned: TLC passes with 2 generated, 1 distinct, depth 1
-        let name = format!("Pruned{set}");
-        let (tla, cfg) = write_spec(dir.path(), &name, &spec(&name, &defs), pruned);
-        // kept: TLC fingerprints the successor, so the operand raises its error (exit 75)
-        // after the initial state x = 0, y = {}
-        let kname = format!("Kept{set}");
-        let (ktla, kcfg) = write_spec(dir.path(), &kname, &spec(&kname, &defs), kept);
-        for backend in BACKENDS {
-            for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
-                let (code, v) = check(&tla, &cfg, backend, mode);
-                let what = format!("{name} mode {i} {backend}: {v}");
-                if tier0_stops(backend, code, &v) {
-                    continue;
-                }
-                assert_eq!(code, Some(0), "{what}");
-                assert_eq!(counts(&v), (1, 2, 1), "{what}");
+    let defs = format!(
+        "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {expr}\nKeep == x = 0"
+    );
+    // pruned: TLC passes with 2 generated, 1 distinct, depth 1
+    let name = format!("Pruned{set}");
+    let (tla, cfg) = write_spec(dir.path(), &name, &spec(&name, &defs), UNION_PRUNED);
+    // kept: TLC fingerprints the successor, so the operand raises its error (exit 75)
+    // after the initial state x = 0, y = {}
+    let kname = format!("Kept{set}");
+    let (ktla, kcfg) = write_spec(dir.path(), &kname, &spec(&kname, &defs), UNION_KEPT);
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            let what = format!("{name} mode {i} {backend}: {v}");
+            if tier0_stops(backend, code, &v) {
+                continue;
             }
-            for (i, mode) in modes(dir.path(), &kname).iter().enumerate() {
-                let (code, v) = check(&ktla, &kcfg, backend, mode);
-                let what = format!("{kname} mode {i} {backend}: {v}");
-                assert_eq!(code, Some(75), "{what}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
-                let trace = v["trace"].as_array().expect("a trace");
-                assert_eq!(trace.len(), 1, "{what}");
-                assert_eq!(
-                    trace[0]["tla"],
-                    serde_json::json!({"x": "0", "y": "{}"}),
-                    "{what}"
-                );
-            }
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (1, 2, 1), "{what}");
+        }
+        for (i, mode) in modes(dir.path(), &kname).iter().enumerate() {
+            let (code, v) = check(&ktla, &kcfg, backend, mode);
+            let what = format!("{kname} mode {i} {backend}: {v}");
+            assert_eq!(code, Some(75), "{what}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 1, "{what}");
+            assert_eq!(
+                trace[0]["tla"],
+                serde_json::json!({"x": "0", "y": "{}"}),
+                "{what}"
+            );
         }
     }
+}
+
+#[test]
+fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_init() {
+    let dir = tempfile::tempdir().expect("a temp dir");
     // in Init, TLC checks the CONSTRAINT on an initial state before it fingerprints it: pruned
     // it passes with 1 generated and 0 distinct, and kept it raises the error (exit 75)
-    for (set, expr) in &sets[..2] {
+    for (set, expr) in [cup(), built_cup()] {
         let defs =
             format!("Init == x = 1 /\\ y = {expr}\nNext == UNCHANGED <<x, y>>\nKeep == x = 0");
         let name = format!("InitPruned{set}");
-        let (tla, cfg) = write_spec(dir.path(), &name, &spec(&name, &defs), pruned);
+        let (tla, cfg) = write_spec(dir.path(), &name, &spec(&name, &defs), UNION_PRUNED);
         let kname = format!("InitKept{set}");
-        let (ktla, kcfg) = write_spec(dir.path(), &kname, &spec(&kname, &defs), kept);
+        let (ktla, kcfg) = write_spec(dir.path(), &kname, &spec(&kname, &defs), UNION_KEPT);
         for backend in BACKENDS {
             for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
@@ -578,6 +591,11 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint() {
             }
         }
     }
+}
+
+#[test]
+fn a_union_keeps_a_lazy_operand_until_its_fingerprint_in_membership() {
+    let dir = tempfile::tempdir().expect("a temp dir");
     // membership in the union tests its left operand first, and the lazy right one only on a
     // miss: a hit passes (2 generated, 2 distinct, depth 2), a miss raises the error (exit 75)
     for (name, left, want) in [
@@ -587,7 +605,7 @@ fn a_union_keeps_a_lazy_operand_until_its_fingerprint() {
         let defs = format!(
             "Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = (IF {{}} \\in ({left} \\cup {CAP}) THEN 1 ELSE 2) /\\ y' = {{}}"
         );
-        let (tla, cfg) = write_spec(dir.path(), name, &spec(name, &defs), kept);
+        let (tla, cfg) = write_spec(dir.path(), name, &spec(name, &defs), UNION_KEPT);
         for backend in BACKENDS {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
