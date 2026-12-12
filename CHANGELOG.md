@@ -13,7 +13,7 @@
 - Compiled checks now use the startup value of `TLCGetOrDefault` in constant definitions and register model values before decoding CBOR. This fixes reversed assumption results and duplicate CSV rows.
 - Simulation now checks assumptions and generates traces when a temporal property simplifies to true. An empty bounded universal in a configured property still gives exit 77.
 - A generator retry no longer appends a second row to a file written before an external process ran.
-- A compiled search now stops without a verdict when it reaches an unsupported file write or stop request. A stop request in an `ASSUME` can no longer lead to a false invariant violation.
+- A compiled search now stops without a verdict when it reaches an unsupported file write or stop request. A direct `ASSUME TLCSet("exit", TRUE)` could previously lead to a false invariant violation. If a definition contains the request, warpspec can now refuse a check that previously ran because it cannot tell whether TLC cached the result before the checker started.
 - A check no longer draws a second random startup value when evaluating a postcondition or formatting a trace. The default backend can compile the model if the interpreter cannot reuse the original draw.
 - The interpreter now leaves named registers unset when TLC computes the write before a checker exists. A direct write in an assumption still takes effect.
 

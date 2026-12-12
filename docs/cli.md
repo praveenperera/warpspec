@@ -26,6 +26,8 @@ This also applies to qualified calls such as `C!CSVWrite`. A speculative check l
 
 A generator retry reuses any writes already made before a process started. A compiled search stops without a verdict if it reaches an unsupported file write or `TLCSet("exit", TRUE)`. An `ASSUME` that requests this stop also prevents the search. Other values such as `FALSE`, `1` and `"TRUE"` do not request a stop.
 
+The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to stop its checker. With `Stop == TLCSet("exit", TRUE)` and `ASSUME Stop`, TLC can use a value it computed before the checker existed. In that case the search continues. If warpspec cannot tell when TLC evaluated the definition, it stops with exit 1 and gives no verdict.
+
 A bare `INSTANCE` keeps the Java overrides of the top-level module that defines each operator. A nested module with the same name uses its own definitions. In `Bags`, `BagIn` and `CopiesIn` check only the selected count. It must be an integer. `BagIn` is true only for a positive count. `BagCardinality` and `(+)` require all counts to be positive integers.
 
 Without `--cpu` or `--gpu`, a cold check first runs on the CPU on the built-in interpreter ([below](#the-interpreter-and-the-cpu-backends)), which answers a small model itself. A check the interpreter promotes, or a model already in the cache, runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. `--gpu` goes straight to the GPU, skipping the interpreter.

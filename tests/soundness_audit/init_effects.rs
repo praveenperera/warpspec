@@ -697,33 +697,46 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
     }
 }
 
-/// Java TLC stops after Init for TRUE, before the invariant could fail on
-/// x = 2. Neither the integer 1 nor a string denotes the Boolean singleton
+/// A direct TRUE stops Java TLC after Init. A constant that TLC already
+/// evaluated before the checker existed leaves it running to x = 2 (exit 12).
+/// Neither the integer 1 nor a string denotes the Boolean singleton
 #[test]
 fn assume_exit_stops_before_a_false_verdict() {
     let dir = tempfile::tempdir().unwrap();
-    for value in ["TRUE", "FALSE", "1", r#""TRUE""#] {
-        let stop = value == "TRUE";
+    for (setup, refusal) in [
+        (
+            r#"ASSUME TLCSet("exit", TRUE)"#,
+            Some("stopping the active checker"),
+        ),
+        (
+            r#"Stop == TLCSet("exit", TRUE)
+ASSUME Stop"#,
+            Some("before the checker started or during the assumption"),
+        ),
+        (r#"ASSUME TLCSet("exit", FALSE)"#, None),
+        (r#"ASSUME TLCSet("exit", 1)"#, None),
+        (r#"ASSUME TLCSet("exit", "TRUE")"#, None),
+    ] {
         let tla = format!(
             r#"---- MODULE ExitAssume ----
 EXTENDS Naturals, TLC
 VARIABLE x
-ASSUME TLCSet("exit", {value})
+{setup}
 Init == x = 0
 Next == x' = (x + 1) % 4
 Inv == x < 2
 ====
 "#
         );
-        let cfg = if stop {
+        let cfg = if refusal.is_some() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\n"
         } else {
             "INIT Init\nNEXT Next\n"
         };
         for b in BACKENDS.into_iter().chain(["interp"]) {
             let (code, v) = check(dir.path(), "ExitAssume", &tla, cfg, b, &["--threads", "1"]);
-            let at = format!("{value} {b}: {v}");
-            if stop || b == "interp" {
+            let at = format!("{setup} {b}: {v}");
+            if refusal.is_some() || b == "interp" {
                 assert_eq!(code, Some(1), "{at}");
                 assert_eq!(v["result"], "stopped", "{at}");
                 assert!(
@@ -732,8 +745,10 @@ Inv == x < 2
                 );
                 let why = v["error"]["message"].as_str().unwrap();
                 assert!(why.contains(r#"TLCSet("exit""#), "{at}");
-                if b != "interp" {
-                    assert!(why.contains("stopping the active checker"), "{at}");
+                if b != "interp"
+                    && let Some(reason) = refusal
+                {
+                    assert!(why.contains(reason), "{at}");
                 }
             } else {
                 assert_eq!(code, Some(0), "{at}");

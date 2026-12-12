@@ -2361,11 +2361,15 @@ impl Builtins {
                 "a register TLC writes for each worker as it explores",
             ));
         }
-        // TLCGetSet compares with BoolValue.ValTrue by identity. The checker
-        // already exists during ASSUME, so ignoring this could report a later
-        // violation in a state TLC never explores
+        // TLCGetSet compares with BoolValue.ValTrue by identity. A definition
+        // can have returned TRUE before checker creation or been left for
+        // evaluation at use. Neither a stop nor a no-op is safe to assume
+        let in_def = self.frames.iter().any(|f| f.kind == FrameKind::Def);
         if self.in_assume() && matches!(k, CV::Str(s) if s == "exit") && matches!(v, CV::Bool(true))
         {
+            if in_def {
+                return Err("cannot determine whether TLC evaluated TLCSet(\"exit\", TRUE) before the checker started or during the assumption".into());
+            }
             return Err("TLCSet(\"exit\", TRUE) requires stopping the active checker".into());
         }
         // TLC computes each definition without parameters at startup, before a checker exists
@@ -2373,7 +2377,6 @@ impl Builtins {
         // computed then, unless that computation fails (see `leave`); an integer register's
         // write fails there, which TLC swallows, computing the definition at each use instead
         let named = matches!(k, CV::Str(s) if s.starts_with("s:"));
-        let in_def = self.frames.iter().any(|f| f.kind == FrameKind::Def);
         if matches!(k, CV::Int(_)) {
             self.fails_at_startup();
         }
