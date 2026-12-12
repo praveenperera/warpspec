@@ -1258,3 +1258,103 @@ Con == x = 0
         );
     }
 }
+
+/// TLC writes [0] in Init or [3] in Inv and passes with 5 generated, 4 distinct, depth 4.
+/// With TLCSet("exit", TRUE) it stops successfully after generating the second state.
+/// A model that cannot perform these calls must stop at the call before any later failure
+#[test]
+fn runtime_effects_stop_in_evaluation_order() {
+    use crate::harness::{counts, json, warpspec};
+    use crate::support::arg;
+
+    let tla = r#"---- MODULE Effects ----
+EXTENDS Naturals, TLC, Json, CSV, CBOR
+VARIABLE x
+Write == JsonSerialize("late.json", <<x>>)
+Fail == Assert(x < 3, "earlier")
+Init == x = 0
+WriteInit == x = 0 /\ Write
+BadInit == x = 0 /\ Write /\ Assert(x # 0, "later")
+Next == x' = (x + 1) % 4
+Exit == Next /\ TLCSet("exit", TRUE)
+Guarded == Next /\ TLCSet("exit", x = 2) /\ Assert(x # 2, "later")
+Skip == Next /\ TLCSet("exit", FALSE) /\ TLCSet("exit", 1) /\ TLCSet("exit", x)
+Inv == x < 3 \/ Write
+After == x < 3 \/ (Write /\ Fail)
+Before == x < 3 \/ (Fail /\ Write)
+Unreached == x < 4 \/ Write
+Csv == x < 3 \/ CSVWriteRecord([a |-> x], ",", FALSE, "late.csv")
+Cbor == x < 3 \/ CBORSerialize("late.cbor", x)
+Bad == Write /\ Assert(x # 0, "later")
+Prune == x # 0
+====
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let spill = dir.path().join("spill");
+    let compact = ["--compact", "32", "--skip-liveness"];
+    let spilled = [
+        compact.as_slice(),
+        &["--spill", arg(&spill), "--spill-ram", "0"],
+    ]
+    .concat();
+    for (init, next, rest, exit) in [
+        ("WriteInit", "Next", "", 1),
+        ("BadInit", "Next", "", 1),
+        ("Init", "Next", "CONSTRAINT Bad", 1),
+        ("Init", "Next", "VIEW Bad", 1),
+        ("Init", "Next", "CONSTRAINT Prune\nINVARIANT Bad", 1),
+        ("Init", "Next", "INVARIANT Inv", 1),
+        ("Init", "Next", "INVARIANT After", 1),
+        ("Init", "Next", "INVARIANT Before", 76),
+        ("Init", "Next", "INVARIANT Csv", 1),
+        ("Init", "Next", "INVARIANT Cbor", 1),
+        ("Init", "Exit", "", 1),
+        ("Init", "Guarded", "", 1),
+        ("Init", "Skip", "INVARIANT Unreached", 0),
+    ] {
+        let cfg = format!("INIT {init}\nNEXT {next}\n{rest}\n");
+        let (spec, conf) = write_spec(dir.path(), "Effects", tla, &cfg);
+        for (backend, extra) in [
+            (AUTO_COLD, &[][..]),
+            ("jit", &[]),
+            ("rustc", &[]),
+            ("jit", compact.as_slice()),
+            ("jit", spilled.as_slice()),
+        ] {
+            let out = warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .args(extra)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+            let v = json(&out);
+            let at = format!("{cfg} on {backend} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(exit), "{at}");
+            match exit {
+                0 => {
+                    assert_eq!(v["result"], "ok", "{at}");
+                    assert_eq!(counts(&v), (4, 5, 4), "{at}");
+                }
+                1 => {
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert!(v["violation"].is_null(), "{at}");
+                }
+                76 => {
+                    assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                    assert_eq!(v["trace"][3]["tla"]["x"], "3", "{at}");
+                }
+                _ => unreachable!(),
+            }
+            for file in ["late.json", "late.csv", "late.cbor"] {
+                assert!(!dir.path().join(file).exists(), "{file} written: {at}");
+            }
+        }
+    }
+}

@@ -20227,6 +20227,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(v)
     }
 
+    /// Stops only where TLC would perform an effect that the model cannot reproduce
+    fn runtime_effect(&self, cx: &mut Cx, op: &str, skipped: String) -> R<V> {
+        if self.with_effects(|b| b.trap(op)).is_none() {
+            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+        }
+        // a later check must not merge into one before this stop, or vice versa
+        cx.no_merge = true;
+        self.check(
+            cx,
+            skipped,
+            overflow(Why::Form, op, format!("{op} is unsupported during search")),
+        );
+        Ok(V::C(CV::Bool(true)))
+    }
+
     /// `n` applied to `args` as the evaluator computes it itself: TLC's operators, the
     /// standard modules' and the natively computed ones of the bundled modules
     fn apply_standard(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
@@ -20299,18 +20314,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
-                // a file TLC writes for each state stops the run where it is reached, so a
-                // model that never reaches it, such as an export in the disjunct after an
-                // invariant that holds, still checks
-                if crate::const_eval::Builtins::is_effect(op)
-                    && !self.read_builtins(|b| b.performs_effects())
-                {
-                    if self.with_effects(|b| b.trap(op)).is_none() {
-                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                    }
-                    self.check(cx, "false".into(), Kind::Error(Raise::Core));
-                    return Ok(V::C(CV::Bool(true)));
-                }
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op));
                 }
@@ -20322,6 +20325,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     args.push(self.ev(cx, env, p)?);
                     let orig = std::mem::take(&mut cx.fn_origins);
                     self.record_fn_norm(cx, &orig.flatten_conditional())?;
+                }
+                // TLC evaluates the arguments before entering the Java writer
+                if crate::const_eval::Builtins::is_effect(op)
+                    && !self.read_builtins(|b| b.performs_effects())
+                {
+                    return self.runtime_effect(cx, op, "false".into());
                 }
                 // which arguments TLC holds as functions, which some Java takes only as a
                 // tuple or record, though they are equal values
@@ -21041,28 +21050,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.tlc_eval_within_bound(x)?;
                 Ok(x.clone())
             }
-            // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
-            // any other value leaves the search going
+            // TLCGetSet tests identity with BoolValue.ValTrue, even for a non-Boolean
             ("TLCSet", [V::C(CV::Str(k)), v])
                 if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
             {
-                match v {
-                    V::C(CV::Bool(true)) => {
-                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                        }
-                        self.check(cx, "false".into(), Kind::Error(Raise::Core));
+                let skipped = match v {
+                    V::C(CV::Bool(true)) => "false".into(),
+                    V::B(stop) => format!("!({stop})"),
+                    V::E(u, code) if let Some(i) = u.idx.get(&CV::Bool(true)) => {
+                        format!("{code} != {i}")
                     }
-                    V::C(_) => {}
-                    v => {
-                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                        }
-                        let stop = bv(v)?;
-                        self.check(cx, format!("!({stop})"), Kind::Error(Raise::Core));
-                    }
-                }
-                Ok(V::C(CV::Bool(true)))
+                    V::H(h) => format!("{h} != {}", self.h_const(&CV::Bool(true))?),
+                    _ => return Ok(V::C(CV::Bool(true))),
+                };
+                self.runtime_effect(cx, "TLCSet(\"exit\")", skipped)
             }
             // a key that is never an integer or a string is TLC's error whatever value the
             // state gives it, before it reads anything the checker keeps

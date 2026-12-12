@@ -10117,9 +10117,13 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
             std::fs::read_to_string(dir.path().join("out.json")).expect("out.json"),
             "[1,2]"
         );
-        // the invariant's write is reached at x = 3 and stops the search there
-        assert_eq!(code, Some(76), "{v}");
-        assert_eq!(v["result"], "error", "{v}");
+        // TLC writes [3] and passes with four distinct states. The compiled search
+        // cannot perform that write, so it has no verdict at x = 3
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+        assert_eq!(v["compiled_bfs"]["generated"], 4, "{v}");
+        assert_eq!(v["trace"][3]["tla"]["x"], "3", "{v}");
         assert!(!dir.path().join("late.json").exists());
     }
 }
