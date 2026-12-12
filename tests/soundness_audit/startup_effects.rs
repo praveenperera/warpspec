@@ -289,3 +289,66 @@ fn a_startup_assert_prints_once() {
         assert_eq!(counts(&v).0, 1, "{b}: {v}");
     }
 }
+
+/// TLC appends one row and passes with 132 generated, 66 distinct, depth 1. The process
+/// forces pending writes to disk before ToString makes the generator retry with an enum
+#[cfg(unix)]
+#[test]
+fn nullable_retry_keeps_the_first_write() {
+    if !Path::new("/usr/bin/true").is_file() {
+        return;
+    }
+    let append = r#"ASSUME CSVWrite("%s", <<1>>, "out.csv")"#;
+    let run = r#"ASSUME IOExec(<<"/usr/bin/true">>).exitValue = 0"#;
+    let read = r#"ASSUME CSVRecords("out.csv") = 1"#;
+    let show = r#"ToString(x) # """#;
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT NULL = NULL\nINVARIANT Inv\n";
+    for (startup, inv) in [
+        ([append, run, ""], show),
+        ([append, run, read], show),
+        ([run, append, read], show),
+        ([append, run, read], r"x = NULL \/ x.f <= 64"),
+    ] {
+        let tla = format!(
+            r"---- MODULE Retry ----
+EXTENDS Naturals, TLC, CSV, IOUtils
+CONSTANT NULL
+VARIABLE x
+{}
+Init == x \in {{NULL}} \cup [f : 0..64]
+Next == UNCHANGED x
+Inv == {inv}
+====
+",
+            startup.join("\n")
+        );
+        for backend in BACKENDS {
+            let dir = tempdir().unwrap();
+            let (p, c) = write_spec(dir.path(), "Retry", &tla, cfg);
+            let csv = dir.path().join("out.csv");
+            if backend == "jit" && startup == [append, run, read] && inv == show {
+                let probe = crate::harness::gen_cmd()
+                    .current_dir(dir.path())
+                    .args(["--no-effects", arg(&p), arg(&c), "probe.rs"])
+                    .output()
+                    .unwrap();
+                assert!(!probe.status.success());
+                assert!(String::from_utf8_lossy(&probe.stderr).contains("--no-effects"));
+                assert!(!csv.exists());
+            }
+            let (code, v) = check_in(dir.path(), "Retry", backend, &[]);
+            let at = format!("{tla} on {backend}: {v}");
+            assert_eq!(std::fs::read(csv).unwrap(), b"1\n", "{at}");
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(counts(&v), (66, 132, 1), "{at}");
+            if v["cpu_backend"] != "interp" {
+                let retried = v["notes"].as_array().unwrap().iter().any(|note| {
+                    note.as_str()
+                        .unwrap()
+                        .contains("variant records the model failed")
+                });
+                assert_eq!(retried, inv == show, "{at}");
+            }
+        }
+    }
+}

@@ -3175,6 +3175,9 @@ pub(crate) fn too_large(bytes: usize, limit: usize, live: bool) -> String {
 /// variant record does not take, it is made again with those leaves typed as enums, which
 /// take every operation on constants
 pub(crate) fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
+    // a process may already have flushed earlier writes when a variant operation fails
+    // both representations must replay the same startup reads, writes and process results
+    const_eval::begin_generation();
     ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
     let first = generate_interned(args);
     if first.is_ok() || ty::NULLABLE_RECORDS.get() != ty::Nullable::Used {
@@ -3257,7 +3260,6 @@ fn intern_until_generated(
     const MAX_DYN: usize = 64;
     let limits = args.code_limits();
     let mut args = args.clone();
-    const_eval::begin_generation();
     // the failure that made the sparse variables interned, reported if the model still fails
     let mut sparse_err: Option<(Vec<String>, color_eyre::eyre::Report)> = None;
     // why an action's `\E` over many members walks them in a loop, noted on the result
