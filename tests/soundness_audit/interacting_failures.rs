@@ -1616,11 +1616,11 @@ fn multithreaded_continue_preserves_discovery_order_across_chunks() {
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
-Next == \/ x = 0 /\ x' \in 1..600
-        \/ x = 1 /\ x' = 1001
-        \/ x = 500 /\ x' = 1002
-Late == x # 1002
-Early == x # 1001
+Next == \/ x = 0 /\ x' \in 1..2500
+        \/ x = 1 /\ x' = 10001
+        \/ x = 2000 /\ x' = 10002
+Late == x # 10002
+Early == x # 10001
 ====
 "#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Late\nINVARIANT Early\nCHECK_DEADLOCK FALSE\n";

@@ -3653,6 +3653,9 @@ const FULL_LOAD: f64 = 0.85;
 const AUTO_PROBES: u32 = 1 << 10;
 /// Most slots an auto-sized table grows to: `slot_of`'s multiply-shift takes 32 bits
 const MAX_AUTO_SLOTS: u64 = 1 << 32;
+/// States per chunk in legacy wide-level unit tests (`FullTableMock`)
+#[cfg(test)]
+const CHUNK: usize = 1024;
 
 /// The auto-sized table's settings
 #[derive(Clone, Debug)]
