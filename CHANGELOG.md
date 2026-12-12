@@ -16,7 +16,7 @@
 - A compiled search now stops without a verdict when it reaches an unsupported file write or stop request. A direct `ASSUME TLCSet("exit", TRUE)` could previously lead to a false invariant violation. If a definition contains the request, warpspec can now refuse a check that previously ran because it cannot tell whether TLC cached the result before the checker started.
 - A check no longer draws a second random startup value when evaluating a postcondition or formatting a trace. The default backend can compile the model if the interpreter cannot reuse the original draw.
 - The interpreter now leaves named registers unset when TLC computes the write before a checker exists. A direct write in an assumption still takes effect.
-- `check --continue` and `tlc -continue` no longer report violations beyond an unsupported runtime operation. The JSON report can list earlier failed invariants in `invariants_before_stop`.
+- `check --continue` and `tlc -continue` no longer report violations beyond an unsupported runtime operation. Earlier errors keep their usual handling. The JSON report can list invariants that failed before the first confirmed stop in `invariants_before_stop`.
 
 ## [0.4.0] - 2026-12-11
 

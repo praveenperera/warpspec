@@ -208,12 +208,12 @@
     },
     "violations": {
       "type": ["array", "null"],
-      "description": "With --continue, every kind of failure found, the first as `violation` names it. Null if an unsupported runtime operation stopped the check.",
+      "description": "With --continue, every kind of failure found, the first as `violation` names it. Null when the check cannot report the full list, including when it reports only failures before a stop.",
       "items": { "$ref": "#/$defs/found" }
     },
     "invariants_before_stop": {
       "type": "array",
-      "description": "With --continue, the names of invariants known to have failed before an unsupported runtime operation stopped the check. Empty if no invariant failed earlier. Absent when the order is unknown. The partial counts in `compiled_bfs` describe the compiled search up to the stop.",
+      "description": "With --continue, the names of invariants known to have failed before the first confirmed stop. An evaluation error or encoding overflow can stop the search before an unsupported runtime operation. An empty list means no invariant failed earlier. The field is absent when the order is unknown. The partial counts in `compiled_bfs` describe the compiled search up to the stop.",
       "items": { "type": "string" }
     },
     "coverage": {

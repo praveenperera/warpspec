@@ -26,7 +26,9 @@ This also applies to qualified calls such as `C!CSVWrite`. A speculative check l
 
 A generator retry reuses any writes already made before a process started. A compiled search stops without a verdict if it reaches an unsupported file write or `TLCSet("exit", TRUE)`. An `ASSUME` that requests this stop also prevents the search. Other values such as `FALSE`, `1` and `"TRUE"` do not request a stop.
 
-This limit also applies to `check --continue` and `tlc -continue`. Both exit 1 at an unsupported operation. They omit later failures, skip `POSTCONDITION` and give no totals for a completed search. With `check --continue --json`, `result` is `"stopped"`. When warpspec can establish the order of events, `invariants_before_stop` lists the names of invariants that failed before the stop and `compiled_bfs` gives partial counts. The queue size can differ from TLC's because TLC performs the operation.
+With `check --continue` or `tlc -continue`, an earlier evaluation error or encoding overflow keeps its usual handling. If the unsupported operation stops the search first, or warpspec cannot establish the order, both commands exit 1 without a verdict. They skip `POSTCONDITION` and omit later failures and totals for a completed search.
+
+When warpspec can establish where the search stopped, `check --continue --json` can include `invariants_before_stop` and `compiled_bfs`. The list names only invariants that failed before that point, even when an earlier error stopped the search. The counts are partial. The queue size at an unsupported operation can differ from TLC's because TLC performs the operation.
 
 The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to stop its checker. With `Stop == TLCSet("exit", TRUE)` and `ASSUME Stop`, TLC can use a value it computed before the checker existed. In that case the search continues. If warpspec cannot tell when TLC evaluated the definition, it stops with exit 1 and gives no verdict.
 
