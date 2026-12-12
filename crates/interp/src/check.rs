@@ -14,6 +14,7 @@ use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{
     CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck,
 };
+use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
@@ -201,7 +202,7 @@ pub enum Verdict {
     /// TLC rejected the temporal formula before checking states (exit 255)
     TemporalError {
         property: String,
-        failure: warpspec_tableau::frontend::TableauError,
+        failure: TableauError,
     },
     /// TLC stopped with a general/stack-overflow error processing the specification before
     /// computing initial states (exit 255)
@@ -1005,33 +1006,56 @@ type Found = (
     Option<crate::diag::DumpReport>,
 );
 
-const SUBSCRIPT_STACK_OVERFLOW: &str = "This was a Java StackOverflowError. It was probably the result\nof an incorrect recursive function definition that caused TLC to enter\nan infinite loop when trying to compute the function or its application\nto an element in its putative domain.";
-
-/// Failures [`run_startup`] can produce before initial states are generated
-#[derive(Debug)]
-pub(crate) enum StartupFail {
-    /// An `ASSUME` failed or did not evaluate to a Boolean
-    Assumption { message: String },
-    /// Processing the `SPECIFICATION` failed (for example, a cyclic subscript stack overflow)
-    SpecError { message: String },
+/// Inputs to checker construction after TLC has processed the configuration
+pub(crate) struct Prepared<'p> {
+    pub init: &'p Expr,
+    pub props: ResolvedProps<'p>,
 }
 
-impl StartupFail {
-    pub(crate) fn into_verdict(self) -> Verdict {
-        match self {
-            StartupFail::Assumption { message } => Verdict::Assumption { message },
-            StartupFail::SpecError { message } => Verdict::SpecError { message },
+/// Configuration and checker construction can stop the interpreter or settle a TLC error
+pub(crate) enum StartupFail {
+    Stop(Stop),
+    SubscriptCycle,
+    Temporal {
+        property: String,
+        error: TableauError,
+    },
+}
+
+impl From<Stop> for StartupFail {
+    fn from(stop: Stop) -> Self {
+        Self::Stop(stop)
+    }
+}
+
+impl From<PlanError> for StartupFail {
+    fn from(error: PlanError) -> Self {
+        match error {
+            PlanError::Fault(f) => Self::Stop(stop(f)),
+            PlanError::Temporal { property, error } => Self::Temporal { property, error },
         }
     }
 }
 
-/// Runs TLC's startup sequence (constant definitions, cfg substitutions, constant checks, and
-/// `ASSUME`s) on `m`; returns `Ok(Some(fail))` when a spec-processing error or `ASSUME`
-/// fails, or `Ok(None)` when all startup checks pass.
-pub(crate) fn run_startup<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-) -> Result<Option<StartupFail>, Stop> {
+impl StartupFail {
+    pub(crate) fn into_verdict(self) -> Result<Verdict, Stop> {
+        match self {
+            Self::Stop(s) => Err(s),
+            Self::SubscriptCycle => Ok(Verdict::SpecError {
+                message: TableauError::STACK_OVERFLOW.into(),
+            }),
+            Self::Temporal { property, error } => Ok(Verdict::TemporalError {
+                property,
+                failure: error,
+            }),
+        }
+    }
+}
+
+/// Processes constants and the cfg in SpecProcessor order before any checker exists
+pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> {
+    let prog = m.prog;
+    // definitions run in module order so their prints and string ranks precede ASSUME
     let startup = prog.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
@@ -1085,39 +1109,43 @@ pub(crate) fn run_startup<'a>(
                     return Err(Stop::Unsupported(format!(
                         "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
                          TRUE or FALSE"
-                    )));
+                    ))
+                    .into());
                 }
-                Err(u) => return Err(stop(u)),
+                Err(u) => return Err(stop(u).into()),
             },
             SpecConstant::Equals(n, v) => {
                 return Err(Stop::Config(format!(
                     "The operator {n}, which equals {v}, cannot be used as a spec"
-                )));
+                ))
+                .into());
             }
-            SpecConstant::CannotHandleFormula { loc, .. } => {
-                return Err(Stop::Unsupported(format!(
-                    "TLC cannot handle the temporal formula {loc}"
-                )));
+            SpecConstant::CannotHandleFormula { spec, loc } => {
+                return Err(StartupFail::Temporal {
+                    property: spec.clone(),
+                    error: TableauError::CannotHandleFormula(loc.clone()),
+                });
             }
-            SpecConstant::SubscriptCycle => {
-                return Ok(Some(StartupFail::SpecError {
-                    message: SUBSCRIPT_STACK_OVERFLOW.into(),
-                }));
-            }
+            SpecConstant::SubscriptCycle => return Err(StartupFail::SubscriptCycle),
         };
         return Err(Stop::Config(format!(
             "The spec is trivially false because {name} is false."
-        )));
+        ))
+        .into());
     }
     constant_checks(m, prog, CheckKind::Property)?;
-    if prog.init.is_none() {
-        return Err(Stop::Config(
-            "The configuration file did not specify the initial state predicate.".into(),
-        ));
-    }
+    let props = resolve_props(m)?;
+    let init = prog.init.as_ref().ok_or_else(|| {
+        Stop::Config("The configuration file did not specify the initial state predicate.".into())
+    })?;
     constant_checks(m, prog, CheckKind::Constraint)?;
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
-    for (at, e) in &prog.assumes {
+    Ok(Prepared { init, props })
+}
+
+/// Evaluates ASSUMEs once the checker has finished temporal setup
+pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop> {
+    for (at, e) in &m.prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
             Ok(Value::Bool(false)) => format!("Assumption {at} is false"),
@@ -1138,7 +1166,7 @@ pub(crate) fn run_startup<'a>(
             }
             Err(u) => return Err(stop(u)),
         };
-        return Ok(Some(StartupFail::Assumption { message }));
+        return Ok(Some(message));
     }
     Ok(None)
 }
@@ -1215,127 +1243,25 @@ fn run_with<'a, F: FnMut(Progress)>(
     progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
 ) -> Result<Found, Stop> {
     let start = Instant::now();
-    // TLC computes the cfg's substitutions and the constant definitions before the ASSUMEs,
-    // module by module (`load::Startup`), so what they print comes first and the strings they
-    // make take TLC's ranks; a definition it cannot compute is computed at its use instead
-    let startup = prog.startup.steps.iter().try_for_each(|step| {
-        m.startup_at.set(Some(step.at));
-        match &step.kind {
-            StartupKind::Define(id) => {
-                let res = if prog.ops[*id as usize].rec_fn {
-                    m.cache_rec_fn_domain(*id)
-                } else {
-                    m.call_global(*id, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
-                    _ => Ok(()),
-                }
-            }
-            // TLC refuses the cfg where computing a definition it substitutes for a constant
-            // fails; the compiled pipeline reports that in TLC's words
-            StartupKind::Substitute { constant, by, op } => {
-                let res = if prog.ops[*op as usize].rec_fn {
-                    m.cache_rec_fn_domain(*op)
-                } else {
-                    m.call_global(*op, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
-                    Ok(()) => Ok(()),
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(f) => Err(Stop::Unsupported(format!(
-                        "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
-                        f.message()
-                    ))),
-                }
-            }
-        }
-    });
-    m.startup_at.set(None);
-    startup?;
-    // TLC reads the cfg in `SpecProcessor.processConfig`'s order: the value each constant
-    // invariant computed to, the SPECIFICATION's constant conjuncts, the value each constant
-    // property computed to, then whether there is an initial predicate, all before the
-    // ASSUMEs
-    constant_checks(m, prog, CheckKind::Invariant)?;
-    for c in &prog.spec_checks {
-        let name = match c {
-            SpecConstant::False(n) => n,
-            SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
-                Ok(Value::Bool(true)) => continue,
-                Ok(Value::Bool(false)) => n,
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Sourced(_)
-                    | Fault::Undefined(_)
-                    | Fault::Module(_)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
-                    return Err(Stop::Unsupported(format!(
-                        "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
-                         TRUE or FALSE"
-                    )));
-                }
-                Err(u) => return Err(stop(u)),
-            },
-            SpecConstant::Equals(n, v) => {
-                return Err(Stop::Config(format!(
-                    "The operator {n}, which equals {v}, cannot be used as a spec"
-                )));
-            }
-            SpecConstant::CannotHandleFormula { spec, loc } => {
-                return Ok((
-                    Verdict::TemporalError {
-                        property: spec.clone(),
-                        failure: warpspec_tableau::frontend::TableauError::CannotHandleFormula(
-                            loc.clone(),
-                        ),
-                    },
-                    Stats::default(),
-                    None,
-                    None,
-                    None,
-                    prog.dump
-                        .as_ref()
-                        .map(crate::diag::empty_dump)
-                        .transpose()
-                        .map_err(stop)?,
-                ));
-            }
-            SpecConstant::SubscriptCycle => {
-                return Ok((
-                    Verdict::SpecError {
-                        message: SUBSCRIPT_STACK_OVERFLOW.into(),
-                    },
-                    Stats::default(),
-                    None,
-                    None,
-                    None,
-                    prog.dump
-                        .as_ref()
-                        .map(crate::diag::empty_dump)
-                        .transpose()
-                        .map_err(stop)?,
-                ));
-            }
-        };
-        return Err(Stop::Config(format!(
-            "The spec is trivially false because {name} is false."
-        )));
-    }
-    constant_checks(m, prog, CheckKind::Property)?;
-    let props = resolve_props(m)?;
-    notes.extend(props.notes.iter().cloned());
-    let Some(init) = &prog.init else {
-        return Err(Stop::Config(
-            "The configuration file did not specify the initial state predicate.".into(),
-        ));
+    let failed = |verdict, under_symmetry| {
+        Ok((
+            verdict,
+            Stats::default(),
+            None,
+            under_symmetry,
+            None,
+            prog.dump
+                .as_ref()
+                .map(crate::diag::empty_dump)
+                .transpose()
+                .map_err(stop)?,
+        ))
     };
-    constant_checks(m, prog, CheckKind::Constraint)?;
-    constant_checks(m, prog, CheckKind::ActionConstraint)?;
+    let Prepared { init, props } = match prepare(m) {
+        Ok(prepared) => prepared,
+        Err(e) => return failed(e.into_verdict()?, None),
+    };
+    notes.extend(props.notes.iter().cloned());
     // TLC builds the tableau, where it finds a tautology or a failing constant part, before
     // it checks the ASSUMEs
     if prog.continue_search && !props.temporal.is_empty() {
@@ -1358,24 +1284,7 @@ fn run_with<'a, F: FnMut(Progress)>(
     }
     let plan = match Plan::new(m, &props.temporal) {
         Ok(p) => p,
-        Err(PlanError::Temporal { property, error }) => {
-            return Ok((
-                Verdict::TemporalError {
-                    property,
-                    failure: error,
-                },
-                Stats::default(),
-                None,
-                None,
-                None,
-                prog.dump
-                    .as_ref()
-                    .map(crate::diag::empty_dump)
-                    .transpose()
-                    .map_err(stop)?,
-            ));
-        }
-        Err(PlanError::Fault(e)) => return Err(stop(e)),
+        Err(e) => return failed(StartupFail::from(e).into_verdict()?, None),
     };
     let mut under_symmetry = prog
         .symmetry
@@ -1388,39 +1297,8 @@ fn run_with<'a, F: FnMut(Progress)>(
     // TLCGet("distinct") starts at 0
     m.diameter.set(Some(1));
     m.distinct.set(Some(0));
-    for (at, e) in &prog.assumes {
-        let message = match m.eval(e, &None, &Ctx::CONSTANT) {
-            Ok(Value::Bool(true)) => continue,
-            Ok(Value::Bool(false)) => format!("Assumption {at} is false"),
-            Ok(v) => {
-                let mut s = String::new();
-                v.write_tla(&mut s);
-                format!("ASSUME at {at}: its value {s} is not a Boolean")
-            }
-            Err(
-                Fault::Eval(why)
-                | Fault::Sourced(why)
-                | Fault::Undefined(why)
-                | Fault::Module(why)
-                | Fault::Overflow(why)
-                | Fault::Assert(why),
-            ) => {
-                format!("ASSUME at {at}: {why}")
-            }
-            Err(u) => return Err(stop(u)),
-        };
-        return Ok((
-            Verdict::Assumption { message },
-            Stats::default(),
-            None,
-            under_symmetry,
-            None,
-            prog.dump
-                .as_ref()
-                .map(crate::diag::empty_dump)
-                .transpose()
-                .map_err(stop)?,
-        ));
+    if let Some(message) = check_assumptions(m)? {
+        return failed(Verdict::Assumption { message }, under_symmetry);
     }
     let perms = match &prog.symmetry {
         Some(e) => permutations(m, e).map_err(stop)?,

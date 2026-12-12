@@ -18,13 +18,14 @@ use warpspec_abi::check_order::{
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{
-    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind, Pruner, Replay, Stop,
-    Trace, Verdict, run_startup, show_state,
+    InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Prepared, PropertyKind, Pruner,
+    Replay, StartupFail, Stop, Trace, Verdict, check_assumptions, prepare, show_state,
 };
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Draws, Machine, St, Stage};
+use crate::live::Plan;
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::value::Value;
@@ -138,12 +139,9 @@ fn run_inner<'a>(
     sim: &SimOptions,
     start: Instant,
 ) -> Result<SimReport, Stop> {
-    // On the main thread before simulation workers start (ASSUME, Init, initial-state checks),
-    // TLC's Simulator returns 0 for TLCGet("diameter")
-    m.diameter.set(Some(0));
-    if let Some(fail) = run_startup(m, prog)? {
-        return Ok(SimReport {
-            verdict: fail.into_verdict(),
+    let failed = |verdict| {
+        Ok(SimReport {
+            verdict,
             stats: SimStats {
                 seconds: start.elapsed().as_secs_f64(),
                 ..Default::default()
@@ -153,19 +151,30 @@ fn run_inner<'a>(
             notes: prog.notes.clone(),
             changed_world: m.changed_world.get(),
             draws: m.draws.get(),
-        });
+        })
+    };
+    let Prepared {
+        init: init_expr,
+        props,
+    } = match prepare(m) {
+        Ok(prepared) => prepared,
+        Err(e) => return failed(e.into_verdict()?),
+    };
+    // LiveCheck1 constructs its solutions before Simulator checks assumptions
+    let needs_liveness = match Plan::build(m, &props.temporal) {
+        Ok(plan) => plan.is_some(),
+        Err(e) => return failed(StartupFail::from(e).into_verdict()?),
+    };
+    // the simulator exists now, but its workers have not started
+    m.diameter.set(Some(0));
+    if let Some(message) = check_assumptions(m)? {
+        return failed(Verdict::Assumption { message });
     }
-    let props = crate::live::resolve_props(m)?;
-    if !props.temporal.is_empty() {
+    if needs_liveness {
         return Err(Stop::Unsupported(
             "tier-0 --simulate does not check temporal liveness PROPERTIES; pass --skip-liveness to check safety and action properties".into(),
         ));
     }
-    let Some(init_expr) = &prog.init else {
-        return Err(Stop::Config(
-            "The configuration file did not specify the initial state predicate.".into(),
-        ));
-    };
 
     // Phase 1: Compute ALL initial states at level 0 before checking constraints/invariants
     // (matching TLC's simulator, which completes Init before checking any initial state so
