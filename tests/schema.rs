@@ -537,6 +537,90 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(usage["error"]["kind"], "usage");
 }
 
+/// Asserts that `report`, a stop at a runtime effect or a check the interpreter declined
+/// once it ran, carries no answer: no totals, violation, simulation, postcondition or tier-0
+/// check, and of its prints only the `startup` ones TLC prints before any verdict. Only a
+/// compiled search that met its own encoding limit reports what it did on the way, the path
+/// and prints up to the stop, beside the partial `compiled_bfs` and `invariants_before_stop`
+/// any compiled stop may give, which the schema describes apart
+fn assert_closed_stop(report: &Value, startup: usize) {
+    assert_eq!(report["result"], "stopped", "{report:#}");
+    assert_eq!(report["exit_code"], 1, "{report:#}");
+    for field in [
+        "stats",
+        "stopped_bfs",
+        "violation",
+        "violations",
+        "lasso_trace",
+        "simulation",
+        "postcondition",
+    ] {
+        assert!(report[field].is_null(), "{field}: {report:#}");
+    }
+    assert_ne!(report["tier0"]["outcome"], "checked", "{report:#}");
+    if report["error"]["kind"] != "encoding_overflow" {
+        assert!(report["trace"].is_null(), "{report:#}");
+        let prints = report["prints"].as_array().map(Vec::len);
+        assert_eq!(prints, Some(startup), "{report:#}");
+    }
+}
+
+/// The interpreter alone checks a model whose ALIAS and POSTCONDITION read a random startup
+/// value, which the evaluations after the check cannot draw again, so it stops: the trace,
+/// prints and totals of the search it ran are never the report's. The constant
+/// POSTCONDITION's print at startup stays, as TLC makes it before its search. A simulation
+/// refuses the draw before startup and leaves nothing
+#[test]
+fn a_refused_interpreter_check_leaves_a_closed_stop() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Redraw.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Redraw ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Pick == RandomElement(1..5)
+Init == x = 0
+Next == x < 3 /\ PrintT(<<"step", x>>) /\ x' = x + 1
+Inv == x < 2
+Alias == [x |-> x, pick |-> Pick]
+Post == PrintT(<<"POST", Pick>>)
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Alias\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let base = [
+        spec.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        "--cpu",
+        "--cpu-backend",
+        "interp",
+    ];
+    // the simulator refuses the draw before startup prints anything; the search makes the
+    // startup print and is declined only after it
+    for (extra, startup) in [
+        (&[][..], 1),
+        (&["--simulate", "--num-traces", "3", "--seed", "1"][..], 0),
+    ] {
+        let args = [&base[..], extra].concat();
+        let report = check_tier0(&v, &args, &[], 1, "stopped");
+        assert_closed_stop(&report, startup);
+        if startup == 1 {
+            let post = report["prints"][0].as_str().unwrap_or_default();
+            assert!(post.starts_with("<<\"POST\", "), "{report:#}");
+        }
+        assert_eq!(report["error"]["kind"], "generation", "{report:#}");
+        assert!(report["compiled_bfs"].is_null(), "{report:#}");
+    }
+}
+
 #[test]
 fn runtime_effect_stops_match_the_schema() {
     let v = validator();
@@ -572,6 +656,7 @@ Late == x # 4
         args.extend_from_slice(flags);
         let report = check(&v, &args, 1, "stopped");
         assert_eq!(report["cpu_backend"], "jit", "{report}");
+        assert_closed_stop(&report, 0);
         report
     };
 

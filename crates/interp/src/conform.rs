@@ -215,7 +215,7 @@ fn run_inner<'a>(
     let mut init_count: u64 = 0;
     let mut limit_stop: Option<String> = None;
     let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
-    m.stage.set(Stage::Init);
+    m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
@@ -303,7 +303,7 @@ fn run_inner<'a>(
         let mut sink = Sink::new(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
-    m.stage.set(Stage::Search);
+    m.enter_stage(Stage::Search);
     if let Err(e) = init_res {
         return Err(ConformStop::Stop(match e.fault {
             Fault::Unsupported(w) => Stop::Unsupported(w),

@@ -722,12 +722,13 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     }
     // TLCGet("config").seed reads the long's bits back as TLC's
     inv.seed = seed.map(|n| n as u64);
-    // TLC writes no counterexample file under either
+    // TLC writes no counterexample file under -dfid, and under -continue only where a
+    // deadlock stops it, which needs the stopping trace a continued search does not keep
     if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.no_dumps() {
         inv.trace_output.clear_dumps();
         inv.ignored.push((
             "-dumpTrace".into(),
-            "TLC writes no counterexample file under -continue or -dfid",
+            "warpspec writes no counterexample file under -continue or -dfid; TLC writes one only where -continue stops at a deadlock",
         ));
     }
     if inv.dfid.is_some() && !inv.postconditions.is_empty() {
@@ -3101,7 +3102,8 @@ mod tests {
             (last.path.file_name(), last.format),
             (Some("dotfile.dump".as_ref()), DumpFormat::States)
         );
-        // TLC writes no counterexample file under -continue
+        // warpspec writes no counterexample file under -continue, where TLC writes one only
+        // at a deadlock
         let cont = parsed(&["-continue", "-dumpTrace", "json", "t.json", "S"])
             .expect("-continue with -dumpTrace parses");
         assert!(cont.trace_output.no_dumps());

@@ -3136,12 +3136,29 @@ fn interrupted<'a>(
         .collect();
     let mut verified = None;
     let mut pruned = None;
-    if let Verdict::Error(error) = &verdict
-        && let Some((f, entry)) = source
-    {
-        if matches!(error, EvalError::PrunedInvariant { .. }) {
-            pruned = entry.get("stop_pruned");
+    // TLC's verdict at the stop keeps its trace only where the ordered search verified it;
+    // warpspec's own limit or refusal has no trace of TLC's to keep
+    let traced = match &verdict {
+        Verdict::Error(error) => {
+            if matches!(error, EvalError::PrunedInvariant { .. }) {
+                pruned = source.and_then(|(_, entry)| entry.get("stop_pruned"));
+            }
+            true
         }
+        Verdict::Deadlock => true,
+        Verdict::EncodingLimit(_) | Verdict::Stopped(_) => false,
+        // the ordered prefix ends at one stop of TLC's, never at a finished search
+        Verdict::Passed(_)
+        | Verdict::Simulated
+        | Verdict::Violated { .. }
+        | Verdict::PropertyViolated { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::PostconditionFailed { .. }
+        | Verdict::Violations { .. }
+        | Verdict::Built
+        | Verdict::Paused { .. } => false,
+    };
+    if traced && let Some((f, entry)) = source {
         match entry.get("stop_trace") {
             None => {} // no trace requested
             Some(Value::Bool(true)) if f.trace.is_some() && f.trace_text.is_some() => {
@@ -3149,9 +3166,14 @@ fn interrupted<'a>(
             }
             _ => {
                 pruned = None;
-                verdict = refuse(
-                    "The ordered search could not verify the requested trace for the earlier error.",
-                );
+                verdict = refuse(&format!(
+                    "The ordered search could not verify the requested trace for the earlier {}.",
+                    if matches!(verdict, Verdict::Deadlock) {
+                        "deadlock"
+                    } else {
+                        "error"
+                    }
+                ));
             }
         }
     }

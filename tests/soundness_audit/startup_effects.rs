@@ -352,3 +352,41 @@ Inv == {inv}
         }
     }
 }
+
+/// A spec defining `Prep`, which starts a process that appends a line to `log.txt` and gives
+/// the count of lines, with `init` as its initial predicate
+fn process_spec(init: &str) -> String {
+    format!(
+        "---- MODULE P ----\nEXTENDS Naturals, TLC, IOUtils\nCONSTANT C\nVARIABLE x\nPrep == IOExec(<<\"/bin/sh\", \"-c\", \"echo r >> log.txt; wc -l < log.txt\">>).stdout\nInit == {init}\nNext == x' = x\n====\n"
+    )
+}
+
+/// TLC implements `IOExec` with `minLevel = 1`, so it never computes `Prep` at startup: an
+/// unused one starts no process (exit 0, 1 distinct, 2 generated, no `log.txt`). The cfg's
+/// `C <- Prep` starts it once for the substitution and again at each use of `C`, printing
+/// `"2\n"`, or once when the spec never reads `C`. Every backend refuses the substitution
+/// before it starts a process (TLC 2026.11.28)
+#[test]
+fn a_process_definition_runs_only_where_tlc_runs_it() {
+    let unused = "INIT Init\nNEXT Next\nCONSTANT C = 1\nCHECK_DEADLOCK FALSE\n";
+    let substituted = "INIT Init\nNEXT Next\nCONSTANT C <- Prep\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "P", &process_spec("x = 0"), unused);
+        let (code, v) = check_in(dir.path(), "P", b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+        assert!(!dir.path().join("log.txt").exists(), "{b}: {v}");
+
+        for init in ["x = 0 /\\ PrintT(C)", "x = 0"] {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), "P", &process_spec(init), substituted);
+            let (code, v) = check_in(dir.path(), "P", b, &[]);
+            assert_eq!(code, Some(1), "{b} {init}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{b} {init}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{b} {init}: {v}");
+            assert!(v["stats"].is_null(), "{b} {init}: {v}");
+            assert!(!dir.path().join("log.txt").exists(), "{b} {init}: {v}");
+        }
+    }
+}

@@ -9,7 +9,8 @@
 
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
-    BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, tlc, write_spec,
+    BACKENDS, Run, Verdict, arg, assert_verdict, assert_verdict_past, check_every_run, tlc,
+    write_spec,
 };
 
 const INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -579,5 +580,77 @@ fn selections_are_not_computed_at_startup_and_theorems_stay_module_scoped() {
         assert_eq!(code, Some(0), "{b}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
         assert_eq!(v["prints"], serde_json::json!(["\"foo\""]), "{b}: {v}");
+    }
+}
+
+/// A model whose `Next` writes the register `key` through `call`, which `decl` defines, on
+/// even steps and writes `x + 10` on odd ones, then reads the register into `y`. A step from
+/// `x = 3` with `y = 11` exists only when the second call of `call` writes nothing
+fn statement_write_spec(decl: &str, call: &str, key: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\n{decl}\nInit == x = 0 /\\ y = 0\nNext == \\/ /\\ x < 4\n           /\\ IF x % 2 = 0 THEN {call} ELSE TLCSet({key}, x + 10)\n           /\\ x' = x + 1\n           /\\ y' = TLCGet({key})\n        \\/ x = 3 /\\ y = 11 /\\ x' = 9 /\\ y' = 0\n        \\/ UNCHANGED <<x, y>>\n====\n"
+    )
+}
+
+/// TLC never computes a named theorem's or assumption's statement, or a subexpression of
+/// a definition, at startup, so each use writes the register again (exit 0, 5 distinct, 10
+/// generated, TLC 2026.11.28). A numeric write in an operator definition fails to fold and
+/// writes at each use too. The compiled checks track a numeric register as the CPU explores
+/// states and refuse a named one at runtime
+#[test]
+fn a_statement_writes_its_register_at_each_use() {
+    for (decl, call, key) in [
+        ("THEOREM T == TLCSet(1, 1)", "T", "1"),
+        ("ASSUME A == TLCSet(1, 1)", "A", "1"),
+        ("Op == TLCSet(1, 1) /\\ TRUE", "Op!1", "1"),
+        ("D == TLCSet(1, 1)", "D", "1"),
+        ("THEOREM T == TLCSet(\"s:d\", 1)", "T", "\"s:d\""),
+        ("ASSUME A == TLCSet(\"s:d\", 1)", "A", "\"s:d\""),
+        ("Op == TLCSet(\"s:d\", 1) /\\ TRUE", "Op!1", "\"s:d\""),
+    ] {
+        let named = key.starts_with('"');
+        for (run, code, v) in check_every_run(
+            &statement_write_spec(decl, call, key),
+            NO_INV_CFG,
+            &[],
+            &["--threads", "1"],
+        ) {
+            let at = format!("{decl} on {run:?}: {v}");
+            let refused = match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => None,
+                _ if named => Some("generation"),
+                // a register write checks each successor as Next generates it
+                Run::JitCompact | Run::JitSpill => Some("runner"),
+                Run::Jit | Run::Rustc => None,
+            };
+            if let Some(kind) = refused {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["error"]["kind"], kind, "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(0), "{at}");
+            let (d, g, _) = counts(&v);
+            assert_eq!((d, g), (5, 10), "{at}");
+        }
+    }
+}
+
+/// TLC folds a named write in an operator definition to TRUE at startup, before a checker
+/// exists, so the register stays unset and the first read in `Next` fails (exit 75, TLC
+/// 2026.11.28): the definition never writes at a later use. Tier 0 reports it, the default
+/// backend handing it the model the generator refuses, and the compiled runs refuse it
+#[test]
+fn a_folded_named_definition_never_writes_at_use() {
+    let tla = statement_write_spec("D == TLCSet(\"s:d\", 1)", "D", "\"s:d\"");
+    for (run, code, v) in check_every_run(&tla, NO_INV_CFG, &[], &["--threads", "1"]) {
+        let at = format!("{run:?}: {v}");
+        if matches!(run, Run::Interp | Run::AutoCold | Run::AutoWarm) {
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}");
+        } else {
+            assert_eq!(code, Some(1), "{at}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+        }
     }
 }

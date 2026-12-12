@@ -6216,7 +6216,8 @@ fn usage_error_with_json_prints_one_object() {
         &["--dump-states", "s.dump", "--dump-dot", "g.dot"],
         // a TLA+ file whose name is no module name, which SANY would not read back
         &["--dump-trace-tla", "broken-name.tla"],
-        // TLC writes no counterexample file under -continue or -dfid
+        // TLC writes no counterexample file under -dfid, and under -continue only at a
+        // deadlock, which a continued search keeps no trace to write
         &["--dump-trace-json", "t.json", "--continue"],
         &["--dump-trace-tla", "t.tla", "--dfid", "3"],
     ] {

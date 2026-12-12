@@ -648,6 +648,30 @@ fn specs_only_sany_reads_generate() {
     assert!(both.is_ok(), "{both:?}");
 }
 
+/// A `LET` INSTANCE binds `THEOREM T`'s name where the theorem is written, so `U == T` after
+/// it reads the instance's `T`, not the root's `T == FALSE` or no `T` at all. The generator
+/// evaluates the ASSUME, so TLC's reading compiles and the negated one fails as TLC's does
+/// (TLC 2026.11.28: exit 0 with `U == T`, exit 10 with `U == ~T`)
+#[test]
+fn a_let_instance_binds_a_theorem_in_declaration_order() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let inner = |u: &str| format!("EXTENDS Naturals\nTHEOREM T == 1 + 1 = 2\nU == {u}");
+    let main = (
+        "Main",
+        "EXTENDS Naturals\nVARIABLE x\nT == FALSE\nASSUME LET I == INSTANCE Inner IN I!U\nInit == x = 0\nNext == UNCHANGED x",
+    );
+    let inner_t = inner("T");
+    let right = compile_main("letthm", &[("Inner", &inner_t), main], cfg);
+    assert!(right.is_ok(), "{right:?}");
+    let inner_not = inner("~T");
+    let wrong = compile_main("letthmnot", &[("Inner", &inner_not), main], cfg)
+        .expect_err("the instance's T is TRUE, so the ASSUME is false");
+    assert_eq!(
+        format!("{wrong}"),
+        "Assumption line 5, col 8 to line 5, col 37 of module Main is false"
+    );
+}
+
 /// The generator evaluates ASSUMEs, so each case compiles only if it reads the instance as
 /// TLC does; the wrong reading makes the ASSUME false
 #[test]
@@ -901,6 +925,30 @@ fn local_standard_and_proof_module_copies_are_refused_unless_skippable() {
 }
 
 /// Writes `files` (module name, body) and the cfg into a fresh directory and compiles Main
+/// The overflow sites of `model` that stop the search at an effect it cannot perform, or
+/// that mark an invariant whose checks only stop there, each with the operator or invariant
+/// it names
+fn effect_sites(model: &crate::Model) -> Vec<(crate::stage::Why, &str)> {
+    model
+        .sites
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.why,
+                crate::stage::Why::RuntimeEffect | crate::stage::Why::InvariantEffect
+            )
+        })
+        .map(|s| (s.why, s.at.as_str()))
+        .collect()
+}
+
+/// The note the generator gives for an effect `op` the search stops at
+fn effect_note(op: &str) -> String {
+    format!(
+        "If the search reaches {op} for a state, it stops without a verdict because it cannot reproduce that effect."
+    )
+}
+
 fn compile_main(case: &str, files: &[(&str, &str)], cfg: &str) -> color_eyre::Result<()> {
     compile_report(case, files, cfg).map(|_| ())
 }
@@ -1605,7 +1653,7 @@ fn java_operators_for_each_state_are_refused_or_stop_the_run() {
     }
     // a constant drawn once, as TLC draws it, generates, as does an export the
     // invariant reaches only if Inv fails, which stops the run there
-    let report = compile_report(
+    let (model, report) = compile_model(
             "ok",
             &[(
                 "Main",
@@ -1614,11 +1662,14 @@ fn java_operators_for_each_state_are_refused_or_stop_the_run() {
             behavior,
         )
         .expect("generates");
+    let sites = effect_sites(&model);
     assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.starts_with("Json!JsonSerialize for a state stops the run")),
+        sites.contains(&(crate::stage::Why::RuntimeEffect, "Json!JsonSerialize"))
+            && sites.contains(&(crate::stage::Why::InvariantEffect, "Inv")),
+        "{sites:?}"
+    );
+    assert!(
+        report.notes.contains(&effect_note("Json!JsonSerialize")),
         "{:?}",
         report.notes
     );
@@ -1687,27 +1738,42 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
     let dir = dir.canonicalize().unwrap();
     let out = dir.join("export.json").display().to_string();
     let behavior = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let report = compile_report(
-            "startup",
-            &[(
-                "Main",
-                &format!(
-                    "EXTENDS Naturals, TLC, Json\nVARIABLE x\nExport == JsonSerialize({out:?}, <<1>>)\nP == PrintT(\"def P\")\nR == TLCGet(1)\nS == TLCSet(1, 7)\nASSUME PrintT(\"assume 1\")\nASSUME JsonDeserialize({out:?}) = <<1>>\nASSUME TLCSet(1, 1) /\\ R = 1 /\\ TLCSet(1, 2) /\\ R = 2\nASSUME S /\\ R = 7\nASSUME TLCSet(1, 3)\nASSUME S /\\ R = 7\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ TLCSet(\"exit\", FALSE)\nInv == PrintT(x) /\\ x < 9"
-                ),
-            )],
-            behavior,
+    let spec = |exit: &str| {
+        format!(
+            "EXTENDS Naturals, TLC, Json\nVARIABLE x\nExport == JsonSerialize({out:?}, <<1>>)\nP == PrintT(\"def P\")\nR == TLCGet(1)\nS == TLCSet(1, 7)\nASSUME PrintT(\"assume 1\")\nASSUME JsonDeserialize({out:?}) = <<1>>\nASSUME TLCSet(1, 1) /\\ R = 1 /\\ TLCSet(1, 2) /\\ R = 2\nASSUME S /\\ R = 7\nASSUME TLCSet(1, 3)\nASSUME S /\\ R = 7\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ TLCSet(\"exit\", {exit})\nInv == PrintT(x) /\\ x < 9"
         )
-        .expect("generates");
+    };
+    let (model, report) =
+        compile_model("startup", &[("Main", &spec("FALSE"))], behavior).expect("generates");
     assert_eq!(report.io.printed, ["\"def P\"", "\"assume 1\""]);
     assert_eq!(report.io.writes.len(), 1, "{:?}", report.io.writes);
+    // TLC goes on after `TLCSet("exit", FALSE)`, so nothing stops the search there
+    assert_eq!(effect_sites(&model), [], "{:?}", report.notes);
     assert!(
-        !report.notes.iter().any(|n| n.contains("stops the run")),
+        !report
+            .notes
+            .iter()
+            .any(|n| n.starts_with("If the search reaches")),
+        "{:?}",
+        report.notes
+    );
+    // the same spec stopping TLC with `TLCSet("exit", TRUE)` stops the search where it is reached
+    let (model, report) =
+        compile_model("startup-exit", &[("Main", &spec("TRUE"))], behavior).expect("generates");
+    assert_eq!(
+        effect_sites(&model),
+        [(crate::stage::Why::RuntimeEffect, "TLCSet(\"exit\")")],
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        report.notes.contains(&effect_note("TLCSet(\"exit\")")),
         "{:?}",
         report.notes
     );
 
     // a write inside a print still stops the run where it is reached
-    let report = compile_report(
+    let (model, report) = compile_model(
             "printwrite",
             &[(
                 "Main",
@@ -1716,11 +1782,14 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
             behavior,
         )
         .expect("generates");
+    let sites = effect_sites(&model);
     assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.starts_with("Json!JsonSerialize for a state stops the run")),
+        sites.contains(&(crate::stage::Why::RuntimeEffect, "Json!JsonSerialize"))
+            && sites.contains(&(crate::stage::Why::InvariantEffect, "Inv")),
+        "{sites:?}"
+    );
+    assert!(
+        report.notes.contains(&effect_note("Json!JsonSerialize")),
         "{:?}",
         report.notes
     );

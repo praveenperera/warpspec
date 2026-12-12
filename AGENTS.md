@@ -34,6 +34,15 @@ place left open somewhere else.
   refused (`crates/gen/src/shadow.rs`). It is never silently replaced by the built-in. "The
   built-in text" means `warpspec_syntax::same_module_text`: only comments and layout that
   moves no token may differ, and every engine compares through it.
+- Each effect, eligibility or stopping predicate has one owner that every caller reads (such
+  as `may_write` for what a definition writes); never restate it beside the owner. Match
+  `Verdict` and `ContinueFailure` with no wildcard arm wherever the variant decides a trace,
+  a finalizer or a failure order, so a new variant must choose.
+- A `"stopped"` report carries no part of an answer: no totals, violation, trace,
+  postcondition, tier-0 check or print the search made. Only a compiled stop's partial
+  `compiled_bfs` and `invariants_before_stop`, and the path and prints an encoding-overflow
+  stop reached, may appear. Build an answer apart and commit it to the report only once
+  nothing after the search can still stop it.
 
 ## Tests
 
@@ -46,6 +55,11 @@ place left open somewhere else.
   takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
   unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
 - Assert exit codes, counts and traces, not just "no error".
+- Assert typed metadata (such as the generated `Model.sites`) and typed report fields, not
+  the presence or absence of prose in notes or messages.
+- Before pushing, run the full `--lib` suite of every crate the change touches (and
+  `actionlint` for a workflow change, whose jobs install every toolchain their steps call),
+  then review the whole diff afresh, without the reasoning that produced it.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
   formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`

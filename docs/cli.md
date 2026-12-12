@@ -26,7 +26,7 @@ This also applies to qualified calls such as `C!CSVWrite`. A speculative check l
 
 A generator retry reuses any writes already made before a process started. A compiled search stops without a verdict if it reaches an unsupported file write or `TLCSet("exit", TRUE)`. An `ASSUME` that requests this stop also prevents the search. Other values such as `FALSE`, `1` and `"TRUE"` do not request a stop.
 
-With `check --continue` or `tlc -continue`, an earlier evaluation error or encoding overflow keeps its usual handling. If you request a trace for an earlier error, warpspec checks it against an ordered replay of the search. Neither command shows failures or traces beyond the stopping point.
+With `check --continue` or `tlc -continue`, an earlier deadlock, evaluation error or encoding overflow keeps its usual handling. A deadlock prints its trace through the cfg's `ALIAS` and then runs the `POSTCONDITION`, as TLC's `-continue` does; an evaluation error runs no `POSTCONDITION`. If you request a trace for an earlier deadlock or error, warpspec checks it against an ordered replay of the search. Neither command shows failures or traces beyond the stopping point.
 
 Both commands exit 1 without a verdict if the unsupported operation stops the search first or if warpspec cannot verify the order or the requested trace. In these cases, they skip `POSTCONDITION` and omit totals for a completed search.
 

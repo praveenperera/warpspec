@@ -370,6 +370,58 @@ impl Plan {
     }
 }
 
+/// What a check does once its search ends, decided by its verdict alone. The totals only say
+/// how far the search counted: a continued search cut off at a runtime effect ends with TLC's
+/// own verdict where the ordered replay placed one first, a deadlock or an evaluation error,
+/// and TLC prints that verdict's trace and checks what follows it as it would without the
+/// effect
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSearch {
+    /// The check stopped with no answer of TLC's, so there is no trace to print through the
+    /// ALIAS or `-view`, nothing to dump and no `_POSSIBLE` or POSTCONDITION to check
+    Nothing,
+    /// Print the trace through the ALIAS or `-view` and render its dumps, and take the
+    /// replay and finalizers `Plan` gives. warpspec's own encoding limit is among these: a
+    /// search that stops there prints its trace as TLC's states, and a `_POSSIBLE` predicate
+    /// TLC evaluated first may stop TLC before it. A continued search keeps no such trace and
+    /// takes no `_POSSIBLE` predicate or dump
+    Format(Plan),
+}
+
+impl AfterSearch {
+    /// Decides it for a check in `mode` that ended with `verdict`, the arguments past it as
+    /// [`Plan::for_run`] takes them
+    pub fn for_run(
+        mode: Mode,
+        verdict: &Verdict,
+        has_possible: bool,
+        has_finalizers: bool,
+        rebuild_failed: bool,
+    ) -> Self {
+        match verdict {
+            Verdict::Stopped(_) => Self::Nothing,
+            Verdict::Passed(_)
+            | Verdict::Simulated
+            | Verdict::Violated { .. }
+            | Verdict::PropertyViolated { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::Deadlock
+            | Verdict::PostconditionFailed { .. }
+            | Verdict::Violations { .. }
+            | Verdict::Error(_)
+            | Verdict::EncodingLimit(_)
+            | Verdict::Built
+            | Verdict::Paused { .. } => Self::Format(Plan::for_run(
+                mode,
+                verdict,
+                has_possible,
+                has_finalizers,
+                rebuild_failed,
+            )),
+        }
+    }
+}
+
 /// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`
 fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
     match verdict {
@@ -1002,6 +1054,85 @@ mod tests {
             r.refusal().as_deref(),
             Some("POSTCONDITION P: TLCGet(\"stats\") in a POSTCONDITION: unknown")
         );
+    }
+
+    /// Each verdict decides what follows the search, whatever totals the search left: only a
+    /// stop with no answer of TLC's skips it, a deadlock runs the finalizers TLC runs after
+    /// it, and an error or warpspec's own limit runs no finalizer
+    #[test]
+    fn the_verdict_alone_decides_what_follows_a_search() {
+        use crate::outcome::parse_runner;
+        let summary = |status: &str, violations: &str| {
+            format!(
+                r#"{{"init":1,"distinct":8,"generated_all":8,"depth":6,"seconds":0.01,"status":"{status}","violations":{violations}}}"#
+            )
+        };
+        let inv = r#"[{"kind":"invariant","name":"NotTwo","states":1,"depth":3,"trace":[{"state":1},{"state":2},{"state":3}],"text":null}]"#;
+        let violations = parse_runner(false, &summary("violations", inv), "").verdict;
+        assert!(
+            matches!(violations, Verdict::Violations { .. }),
+            "{violations:?}"
+        );
+        let passed = parse_runner(true, &summary("ok", "[]"), "").verdict;
+        assert!(matches!(passed, Verdict::Passed(_)), "{passed:?}");
+        let next_limit = Verdict::EncodingLimit(OverflowSite::Next {
+            action: Some("Next".into()),
+            site: Some(3),
+        });
+        let cases = [
+            (
+                Verdict::Deadlock,
+                AfterSearch::Format(Plan::WitnessAndFinalizers),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::Error(EvalError::InitView),
+                AfterSearch::Format(Plan::WitnessOnly(WitnessScope::InitialStates)),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::Error(EvalError::Assumption("A".into())),
+                AfterSearch::Format(Plan::None),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                next_limit,
+                AfterSearch::Format(Plan::WitnessOnly(WitnessScope::Search)),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::EncodingLimit(OverflowSite::Invariant("I".into())),
+                AfterSearch::Format(Plan::None),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                Verdict::Stopped(Stop::new(StopKind::Runner, "stopped")),
+                AfterSearch::Nothing,
+                AfterSearch::Nothing,
+            ),
+            (
+                violations,
+                AfterSearch::Format(Plan::WitnessAndFinalizers),
+                AfterSearch::Format(Plan::None),
+            ),
+            (
+                passed,
+                AfterSearch::Format(Plan::WitnessAndFinalizers),
+                AfterSearch::Format(Plan::None),
+            ),
+        ];
+        for (verdict, configured, bare) in cases {
+            assert_eq!(
+                AfterSearch::for_run(Mode::Exhaustive, &verdict, true, true, false),
+                configured,
+                "{verdict:?}"
+            );
+            assert_eq!(
+                AfterSearch::for_run(Mode::Exhaustive, &verdict, false, false, false),
+                bare,
+                "{verdict:?}"
+            );
+        }
     }
 
     #[test]

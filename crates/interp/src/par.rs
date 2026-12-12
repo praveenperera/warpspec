@@ -2137,7 +2137,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     } else {
         None
     };
-    m.stage.set(Stage::Search);
+    m.enter_stage(Stage::Search);
     mark_init(&shared, false);
 
     let mut local_epoch = 0u64;

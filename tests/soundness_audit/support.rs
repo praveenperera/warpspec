@@ -255,6 +255,37 @@ pub fn assert_every_run(module: &str, extra: &[&str], want: &Expect) {
     }
 }
 
+/// The exit code and report of checking module `M`, written with `tla` and `cfg` beside the
+/// modules `others`, with the extra flags `extra` on every [`Run`], in [`Run::ALL`]'s order,
+/// with tier 0 on as a user's check runs
+pub fn check_every_run(
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    extra: &[&str],
+) -> Vec<(Run, Option<i32>, Value)> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, text) in others {
+        write_module(dir.path(), name, text);
+    }
+    let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
+    let spill = dir.path().join("spill");
+    Run::ALL
+        .into_iter()
+        .map(|r| {
+            let mut args: Vec<String> = ["check", arg(&spec), arg(&conf), "--cpu", "--json"]
+                .map(String::from)
+                .to_vec();
+            args.extend(r.args(&spill));
+            args.extend(extra.iter().map(|s| s.to_string()));
+            let out = tier0(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                .output()
+                .expect("run warpspec");
+            (r, out.status.code(), json(&out))
+        })
+        .collect()
+}
+
 pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value {
     let at = format!("{at}: {v}");
     let states = || -> Vec<Value> {

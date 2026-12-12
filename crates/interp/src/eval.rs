@@ -738,7 +738,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) startup_at: Cell<Option<u32>>,
     /// Whether TLC is still computing what it computes once at startup, where a file write
     /// or a process runs once, or searching, where it would run for each state
-    pub stage: Cell<Stage>,
+    pub(crate) stage: StageCell,
     /// The model values `TLCModelValue` made, which CBOR's decoder reads back
     pub made_models: RefCell<std::collections::HashSet<String>>,
     /// The model values `TLCModelValue` made, in creation order (for TLCFP / IOSerialize)
@@ -794,10 +794,25 @@ pub enum Draws {
     Startup,
 }
 
+/// The [`Stage`] evaluation is in, and how many prints startup made once evaluation left it.
+/// Only [`Machine::enter_stage`] moves it, so wherever startup ends the boundary is kept
+#[derive(Debug, Default)]
+pub(crate) struct StageCell {
+    now: Cell<Stage>,
+    startup_prints: Cell<Option<usize>>,
+}
+
+impl StageCell {
+    pub(crate) fn get(&self) -> Stage {
+        self.now.get()
+    }
+}
+
 /// What TLC is computing
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stage {
     /// The constant definitions, constant checks and ASSUMEs, each evaluated once
+    #[default]
     Startup,
     /// Computing initial states from Init
     Init,
@@ -877,6 +892,31 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
 }
 
 impl<'p> Machine<'p> {
+    /// Moves evaluation to `stage`. The first move out of startup marks how many prints
+    /// startup made, which TLC prints whatever the check that follows gives
+    pub(crate) fn enter_stage(&self, stage: Stage) {
+        let cell = &self.stage;
+        if cell.now.get() == Stage::Startup
+            && stage != Stage::Startup
+            && cell.startup_prints.get().is_none()
+        {
+            cell.startup_prints.set(Some(self.prints.borrow().len()));
+        }
+        cell.now.set(stage);
+    }
+
+    /// How many of the prints made so far startup made: all of them while evaluation has
+    /// not left it
+    pub(crate) fn startup_prints(&self) -> usize {
+        let made = self.prints.borrow().len();
+        self.stage
+            .startup_prints
+            .get()
+            .map_or(made, |n| n.min(made))
+    }
+}
+
+impl<'p> Machine<'p> {
     /// The machine on a thread whose stack is `stack` bytes deep, giving up once `cutoff`
     /// passes and short of the memory `memory` lets the check hold
     pub(crate) fn with_limits(
@@ -911,7 +951,7 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
-            stage: Cell::new(Stage::Startup),
+            stage: StageCell::default(),
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),

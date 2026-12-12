@@ -17,6 +17,11 @@
 - A check no longer draws a second random startup value when evaluating a postcondition or formatting a trace. The default backend can compile the model if the interpreter cannot reuse the original draw.
 - The interpreter now leaves named registers unset when TLC computes the write before a checker exists. A direct write in an assumption still takes effect.
 - `check --continue` and `tlc -continue` no longer report violations beyond an unsupported runtime operation. Earlier errors keep their usual handling. The JSON report can list invariants that failed before the first confirmed stop in `invariants_before_stop`.
+- With `--continue`, an encoding overflow from the same state as an unsupported runtime operation no longer hides the operation and reports a violation TLC never reaches. The check stops without a verdict.
+- With `--continue`, a deadlock found before an unsupported runtime operation now gives TLC's trace through the cfg's `ALIAS` and runs the `POSTCONDITION`, as TLC does.
+- When the interpreter declines a check after searching, the report no longer carries that search's prints, trace or totals.
+- The interpreter now evaluates a `THEOREM` or `ASSUME` statement, or a subexpression such as `Op!1`, each time it is used, as TLC does. A register write in one could previously run only once and change the state count.
+- Compiled checks now resolve a `THEOREM` that a `LET` instance brings in declaration order instead of refusing the model.
 
 ## [0.4.0] - 2026-12-11
 

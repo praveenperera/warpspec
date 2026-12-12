@@ -502,6 +502,8 @@ pub struct Report {
     /// line, `Print(out, val)`'s two and `PrintT(out)`'s one, which TLC prints joined by two
     /// spaces after it pretty-prints each
     pub prints: Vec<Vec<String>>,
+    /// How many of `prints`, from the first, startup made before Init
+    pub startup_prints: usize,
     /// How the cfg's checks were read, as the generator notes them
     pub notes: Vec<String>,
     /// Whether the check wrote a file or started a process, as the startup definitions and
@@ -948,6 +950,7 @@ pub fn run<F: FnMut(Progress)>(
         verdict,
         stats,
         trace,
+        startup_prints: m.startup_prints(),
         prints: m.prints.take(),
         notes,
         changed_world: m.changed_world.get(),
@@ -1343,7 +1346,7 @@ fn run_with<'a, F: FnMut(Progress)>(
         .continue_search
         .then(crate::diag::ContinueTracker::default);
     // what TLC computes once at startup is done; what follows it computes for each state
-    m.stage.set(crate::eval::Stage::Search);
+    m.enter_stage(crate::eval::Stage::Search);
     m.distinct.set(Some(0));
     let mut s = Search {
         m,
@@ -2790,9 +2793,9 @@ impl<'m, 'p> Search<'m, 'p> {
             let fork = fan
                 .as_mut()
                 .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
-            m.stage.set(crate::eval::Stage::Init);
+            m.enter_stage(crate::eval::Stage::Init);
             let out = enumerate_init(m, init, &mut next, &mut sink, fork);
-            m.stage.set(crate::eval::Stage::Search);
+            m.enter_stage(crate::eval::Stage::Search);
             out
         };
         let reuse = fan.is_some_and(|f| !f.gave_up);
@@ -4782,9 +4785,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 step_res
             };
             let mut sink = Sink::new(&mut emit);
-            m.stage.set(crate::eval::Stage::Init);
+            m.enter_stage(crate::eval::Stage::Init);
             let out = enumerate_init(m, init, &mut next, &mut sink, None);
-            m.stage.set(crate::eval::Stage::Search);
+            m.enter_stage(crate::eval::Stage::Search);
             out
         };
         if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {

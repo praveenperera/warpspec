@@ -137,12 +137,38 @@ impl Met {
     }
 }
 
+/// What the search knows of the overflow site a failed build stopped at
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BuildSite {
+    /// The site the model names for a parent's first failed build
+    Known(u64),
+    /// A failed build the search cannot name a site for: any build of a model with runtime
+    /// operators, which the search cannot repeat, a build the model names no slot or site
+    /// for, and every failed build of a parent after its first, which only the ordered replay
+    /// places. Such a build may have reached a runtime effect
+    Unknown,
+}
+
+impl BuildSite {
+    fn of(site: Option<u64>) -> Self {
+        site.map_or(Self::Unknown, Self::Known)
+    }
+
+    /// The summary's entry for it, `null` where it is unknown
+    fn json(self) -> Value {
+        match self {
+            Self::Known(id) => json!(id),
+            Self::Unknown => Value::Null,
+        }
+    }
+}
+
 /// The failures one worker saw
 struct Found<St> {
     failures: BTreeMap<Failure, Seen<St>>,
-    /// First failed build per parent, grouped by site. A single trace cannot identify
-    /// all the sites a spilled search reached, or establish their order
-    sites: BTreeSet<Option<u64>>,
+    /// The sites of the failed builds, grouped. A single trace cannot identify all the sites
+    /// a spilled search reached, or establish their order
+    sites: BTreeSet<BuildSite>,
 }
 
 impl<St> Default for Found<St> {
@@ -211,7 +237,8 @@ struct Noting<'k, P: Spec, K> {
     parent: P::St,
     /// Where the state being expanded sits, and the place among its successors of the next
     at: Met,
-    overflowed: bool,
+    /// The builds of the state being expanded that failed, Next's or its checks'
+    failed: u64,
     _p: PhantomData<P>,
 }
 
@@ -227,7 +254,7 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
     }
 
     fn overflow(&mut self) {
-        self.overflowed = true;
+        self.failed = self.failed.saturating_add(1);
         halt_if_fatal::<P>(Failure::Overflow);
     }
 
@@ -240,7 +267,7 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
                 halt_if_fatal::<P>(Failure::Invariant(c));
             }
             PrunedCheck::Truncated => {
-                self.overflowed = true;
+                self.failed = self.failed.saturating_add(1);
                 halt_if_fatal::<P>(Failure::Overflow);
             }
             PrunedCheck::Property { .. } => {}
@@ -252,7 +279,7 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
 /// deadlock when `deadlock`, a successor outside the encoding, and the pruned successors that
 /// fail an invariant. A failing state is explored on, as TLC's -continue explores it
 fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: bool, depth: u64, at: Met, sink: &mut K) -> Found<P::St> {
-    let mut n = Noting::<P, K> { inner: sink, found: Found::default(), depth, parent: *s, at, overflowed: false, _p: PhantomData };
+    let mut n = Noting::<P, K> { inner: sink, found: Found::default(), depth, parent: *s, at, failed: 0, _p: PhantomData };
     if P::successors(s, inline, &mut n) == 0 && deadlock {
         n.found.note(Failure::Deadlock, depth, at, RaisedOn::Kept, None);
         halt_if_fatal::<P>(Failure::Deadlock);
@@ -260,7 +287,7 @@ fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: 
 
     // TLC meets the state's successors' invariant failures before an error computing one of
     // them, as `-continue`'s report ranks them
-    if n.overflowed {
+    if n.failed > 0 {
         // only pure builds can be inspected again on a worker. The ordered replay
         // restores the registers for a runtime model, where this scan cannot
         let site = if P::meta().runtime.is_none() {
@@ -268,7 +295,12 @@ fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: 
         } else {
             None
         };
-        n.found.sites.insert(site);
+        n.found.sites.insert(BuildSite::of(site));
+        // the model names only the first failed build, so a later one, such as a runtime
+        // effect after an ordinary overflow, is one whose site the search does not know
+        if n.failed > 1 {
+            n.found.sites.insert(BuildSite::Unknown);
+        }
         n.found.note(Failure::Overflow, depth, at.nth(u64::MAX), RaisedOn::Kept, None);
     }
 
@@ -532,7 +564,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
     if !sites.is_empty() {
-        out["successor_sites"] = json!(sites);
+        out["successor_sites"] = Value::Array(sites.iter().map(|s| s.json()).collect());
     }
     if matches!(end, InitEnd::Fatal(_)) {
         out["stopped_in_init"] = json!(true);
@@ -1300,8 +1332,25 @@ impl<St: AsRef<[u64]>> Candidate<St> {
             (Failure::Overflow, Target::Overflow, None, []) => {
                 matches!(action, Some(OverflowAction::Slot { .. })) && self.action == action
             }
+            // the trace ends at the state the replay found no successor of
+            (Failure::Deadlock, Target::Deadlock, None, []) => true,
             _ => false,
         }
+    }
+}
+
+/// Whether a trace to `target`, of the invariant failure `inv` where it is one, ends where
+/// TLC's -continue stops, so the ordered replay must confirm it leads to that stop before the
+/// report keeps it beside a stop it cannot pass, such as a runtime effect
+fn stops_tlc(target: Target, inv: Option<InvFailure>) -> bool {
+    match target {
+        Target::Overflow | Target::Deadlock => true,
+        // a false invariant lets the search go on; one that fails to evaluate stops it
+        Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_) => {
+            matches!(inv, Some(InvFailure::EvalError(_)))
+        }
+        // only rendered, never searched for
+        Target::Property(..) | Target::Atom(_) => false,
     }
 }
 
@@ -1349,7 +1398,7 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs, candidat
             let r = trace::render::<P>(&p, k.inv, PrunedChecks::Checked)?;
             // a state path alone cannot prove the register history of a runtime model
             if P::meta().runtime.is_none() && !p.states.is_empty()
-                && (matches!(k.inv, Some(InvFailure::EvalError(_))) || p.target == Target::Overflow)
+                && stops_tlc(p.target, k.inv)
                 && p.recover.iter().all(|r| r.clean(t.max_set_size))
             {
                 let action = if p.target == Target::Overflow {

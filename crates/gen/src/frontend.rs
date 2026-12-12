@@ -584,27 +584,39 @@ fn load(
         }
     }
     // `THEOREM T == e` is the definition `T!:`; TLA+ also lets `T` name e, as `ASSUME T` does
-    let theorems: Vec<Rc<Def>> = m
+    let (statements, theorems): (Vec<usize>, Vec<Rc<Def>>) = m
         .defs
         .iter()
-        .filter_map(|d| {
+        .enumerate()
+        .filter_map(|(i, d)| {
             let name = d
                 .name
                 .strip_suffix(warpspec_syntax::lower::THEOREM_STATEMENT)?;
             (!m.defs.iter().any(|x| x.name == name)).then(|| {
-                Rc::new(Def {
+                let alias = Rc::new(Def {
                     name: name.to_string(),
                     params: vec![],
                     op_arity: vec![],
                     body: d.body.clone(),
                     in_recursive: d.in_recursive,
                     origin: d.origin.clone(),
-                })
+                });
+                (i, alias)
             })
         })
-        .collect();
+        .unzip();
+    let written = m.defs.len();
     m.defs.extend(theorems);
-    let own_end = m.defs.len();
+    // a LET binding sees only those before it, so the name `T` binds where `THEOREM T` is
+    // written, right after its statement, rather than after every definition of the module
+    let aliases: HashMap<usize, usize> = statements
+        .into_iter()
+        .enumerate()
+        .map(|(k, i)| (i, written + k))
+        .collect();
+    let own_order = |range: std::ops::Range<usize>| {
+        range.flat_map(|i| std::iter::once(i).chain(aliases.get(&i).copied()))
+    };
     let mut next_own = 0;
     for e in m.extends.clone() {
         load(sources, &e, out, uses, skipped)?;
@@ -794,7 +806,7 @@ fn load(
                 // captures only its predecessors. Interleave the imports at their
                 // source positions, with WITH expressions before the copied bodies
                 let at = m.instance_offsets[index];
-                locals.let_order.extend(next_own..at);
+                locals.let_order.extend(own_order(next_own..at));
                 next_own = at;
                 let mut start = m.defs.len() + subs;
                 locals.let_order.extend(m.defs.len()..start);
@@ -913,7 +925,7 @@ fn load(
             m.name
         );
     }
-    locals.let_order.extend(next_own..own_end);
+    locals.let_order.extend(own_order(next_own..written));
     uses.locals.insert(m.name.clone(), locals);
     uses.visible.insert(m.name.clone(), visible);
     uses.declared

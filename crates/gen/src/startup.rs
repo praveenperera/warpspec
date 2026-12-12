@@ -1459,12 +1459,14 @@ fn draw(op: &str) -> bool {
     )
 }
 
-/// Operators whose effects or values depend on the order of startup definitions
+/// Operators whose effects or values depend on the order of startup definitions: every
+/// operator that may write a file or start a process ([`may_write`]) among them, so the two
+/// never disagree on what a startup definition can change
 fn observable(op: &str) -> bool {
     matches!(op, "Print" | "PrintT" | "JavaTime")
         || draw(op)
         || READS.contains(&op)
-        || const_eval::Builtins::is_effect(op)
+        || may_write(op)
 }
 
 /// The body of definition `r` when TLC computes it once at startup as a constant: it has no

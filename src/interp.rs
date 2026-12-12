@@ -912,6 +912,86 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.tier0 = tried.tier0;
 }
 
+/// What an interpreter attempt found that depends on its verdict. The report takes it only
+/// once the evaluations after the check can follow that verdict ([`after_check`]), so an
+/// attempt they refuse leaves a stopped report with none of its search's prints, trace,
+/// totals, diagnostics or tier-0 outcome
+struct PendingResult {
+    tier0: Tier0,
+    /// What the search printed after startup's prints, which the report holds already
+    search_prints: Vec<String>,
+    trace: Option<Value>,
+    lasso_trace: Option<Value>,
+    trace_text: Option<String>,
+    stopped_bfs: Option<StopTotals>,
+    simulation: Option<crate::report::Simulation>,
+    diagnostics: crate::outcome::Diagnostics,
+    possible_registers: Option<warpspec_interp::PossibleRegisters>,
+    /// Notes on the verdict, such as TLC's error or a trace left out
+    notes: Vec<String>,
+}
+
+impl PendingResult {
+    fn new(tier0: Tier0, search_prints: Vec<String>) -> Self {
+        Self {
+            tier0,
+            search_prints,
+            trace: None,
+            lasso_trace: None,
+            trace_text: None,
+            stopped_bfs: None,
+            simulation: None,
+            diagnostics: crate::outcome::Diagnostics::default(),
+            possible_registers: None,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Puts all of it in `report` at once. A trace, lasso or diagnostic the attempt has none
+    /// of leaves the report's own in place
+    fn commit(self, report: &mut Draft, opts: &CheckOptions) {
+        report.tier0 = Some(self.tier0);
+        report.prints.extend(self.search_prints);
+        if self.trace.is_some() {
+            report.trace = self.trace;
+        }
+        if self.lasso_trace.is_some() {
+            report.lasso_trace = self.lasso_trace;
+        }
+        if self.trace_text.is_some() {
+            report.trace_text = self.trace_text;
+        }
+        report.stopped_bfs = self.stopped_bfs;
+        if self.simulation.is_some() {
+            report.simulation = self.simulation;
+        }
+        let d = self.diagnostics;
+        if d.coverage.is_some() {
+            report.diagnostics.coverage = d.coverage;
+        }
+        if d.dump_dot.is_some() {
+            report.diagnostics.dump_dot = d.dump_dot;
+        }
+        if d.dump_states.is_some() {
+            report.diagnostics.dump_states = d.dump_states;
+        }
+        report.possible_registers = self.possible_registers;
+        for n in self.notes {
+            crate::check::note_to(report, opts, n);
+        }
+        crate::report::order_coverage(report);
+    }
+}
+
+/// Puts what startup printed, the first `startup` of `prints`, in `report` now, as TLC prints
+/// it before any verdict, and returns the search's prints for [`PendingResult`]. TLC
+/// pretty-prints each value to 80 columns, and the report holds a print's lines apart
+fn startup_first(report: &mut Draft, prints: &[Vec<String>], startup: usize) -> Vec<String> {
+    let (before, search) = prints.split_at(startup.min(prints.len()));
+    report.prints = print_lines(before);
+    print_lines(search)
+}
+
 fn print_lines(prints: &[Vec<String>]) -> Vec<String> {
     prints
         .iter()
@@ -1064,21 +1144,23 @@ fn run(
         report.cpu_backend = Some(CpuBackend::Interp);
         report.threads = Some(1);
         report.device = None;
-        report.prints = print_lines(&r.prints);
         for n in r.notes {
             crate::check::note_to(report, opts, n);
         }
         report.timings.run_s = seconds;
         report.timings.search_s = r.stats.seconds;
-        report.tier0 = Some(tier0(
-            if how == Use::Fallback {
-                Outcome::Fallback
-            } else {
-                Outcome::Checked
-            },
-            None,
-        ));
-        report.simulation = Some(crate::report::Simulation {
+        let mut pending = PendingResult::new(
+            tier0(
+                if how == Use::Fallback {
+                    Outcome::Fallback
+                } else {
+                    Outcome::Checked
+                },
+                None,
+            ),
+            startup_first(report, &r.prints, r.startup_prints),
+        );
+        pending.simulation = Some(crate::report::Simulation {
             plan: sim_plan.clone(),
             run: Some(crate::outcome::SimRun {
                 traces_completed: r.stats.traces_completed,
@@ -1093,8 +1175,8 @@ fn run(
         if let Some(t) = r.trace
             && !opts.no_trace
         {
-            report.trace = t.json.get("trace").cloned();
-            report.trace_text = Some(t.text);
+            pending.trace = t.json.get("trace").cloned();
+            pending.trace_text = Some(t.text);
         }
         let v = match r.verdict {
             warpspec_interp::Verdict::Passed => Verdict::Simulated,
@@ -1109,9 +1191,10 @@ fn run(
             opts,
             generator,
             inputs,
-            replays.plan(opts, report.trace.is_some(), &v, r.draws, r.changed_world),
+            replays.plan(opts, pending.trace.is_some(), &v, r.draws, r.changed_world),
             None,
         )?;
+        pending.commit(report, opts);
         return Ok(Some(v));
     }
     let res = if matches!(attempt, Attempt::Recheck) {
@@ -1350,8 +1433,6 @@ fn run(
     report.cpu_backend = Some(CpuBackend::Interp);
     report.threads = Some(1);
     report.device = None;
-    // TLC pretty-prints each value to 80 columns, and the report holds a print's lines apart
-    report.prints = print_lines(&r.prints);
     for n in r.notes {
         crate::check::note_to(report, opts, n);
     }
@@ -1366,44 +1447,43 @@ fn run(
     }
     report.timings.run_s = seconds;
     report.timings.search_s = r.stats.seconds;
-    report.tier0 = Some(tier0(
-        if how == Use::Fallback {
-            Outcome::Fallback
-        } else {
-            Outcome::Checked
-        },
-        None,
-    ));
+    let mut pending = PendingResult::new(
+        tier0(
+            if how == Use::Fallback {
+                Outcome::Fallback
+            } else {
+                Outcome::Checked
+            },
+            None,
+        ),
+        startup_first(report, &r.prints, r.startup_prints),
+    );
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states
     match (r.trace, opts.trace_limit) {
         (Some(_), Some(limit)) if !opts.no_trace && past_limit => {
-            crate::check::note_to(
-                report,
-                opts,
-                format!(
-                    "no counterexample trace: the trace search passed --trace-limit ({limit} states); rerun with a higher --trace-limit, which bounds the states the trace search keeps"
-                ),
-            );
+            pending.notes.push(format!(
+                "no counterexample trace: the trace search passed --trace-limit ({limit} states); rerun with a higher --trace-limit, which bounds the states the trace search keeps"
+            ));
         }
         (Some(t), _) if !opts.no_trace => {
-            report.trace = t.json.get("trace").cloned();
-            report.trace_text = Some(t.text);
+            pending.trace = t.json.get("trace").cloned();
+            pending.trace_text = Some(t.text);
         }
         _ => {}
     }
     // the compiled pipeline's liveness pass renders its lasso from the graph it checked, with
     // no trace search, so --trace-limit leaves it be
     if let Some(lasso) = lasso {
-        report.lasso_trace = Some(lasso.json);
-        report.trace_text = Some(lasso.text);
+        pending.lasso_trace = Some(lasso.json);
+        pending.trace_text = Some(lasso.text);
     }
     if let Some(error) = error {
-        crate::check::note_to(report, opts, error);
+        pending.notes.push(error);
     }
-    report.stopped_bfs = totals;
+    pending.stopped_bfs = totals;
     if let Some(cov) = r.coverage {
-        report.diagnostics.coverage = Some(crate::outcome::Coverage {
+        pending.diagnostics.coverage = Some(crate::outcome::Coverage {
             actions: cov
                 .actions
                 .into_iter()
@@ -1415,7 +1495,6 @@ fn run(
                 .collect(),
             constraint_pruned: cov.constraint_pruned,
         });
-        crate::report::order_coverage(report);
     }
     if let Some(d) = r.dump {
         match d {
@@ -1425,7 +1504,7 @@ fn run(
                     .dump
                     .as_ref()
                     .map_or(path, |sd| sd.path.clone());
-                report.diagnostics.dump_dot = Some(crate::outcome::DumpDot {
+                pending.diagnostics.dump_dot = Some(crate::outcome::DumpDot {
                     path: reported,
                     nodes,
                     edges,
@@ -1437,23 +1516,24 @@ fn run(
                     .dump
                     .as_ref()
                     .map_or(path, |sd| sd.path.clone());
-                report.diagnostics.dump_states = Some(crate::outcome::DumpStates {
+                pending.diagnostics.dump_states = Some(crate::outcome::DumpStates {
                     path: reported,
                     states,
                 });
             }
         }
     }
-    report.possible_registers = r.possible;
+    pending.possible_registers = r.possible;
     // Only pass final numeric registers when BFS completed cleanly with no trace recovery
     // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
     let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
     *after = after_check(opts, generator, inputs, replay, regs)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
-    if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {
+    if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut pending.trace_text) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
         *t = format!("{}\n{rest}", crate::report::describe(&v));
     }
+    pending.commit(report, opts);
     Ok(Some(v))
 }
 

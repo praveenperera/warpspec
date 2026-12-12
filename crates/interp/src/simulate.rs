@@ -64,6 +64,8 @@ pub struct SimReport {
     pub stats: SimStats,
     pub trace: Option<Trace>,
     pub prints: Vec<Vec<String>>,
+    /// How many of `prints`, from the first, startup made before Init
+    pub startup_prints: usize,
     pub notes: Vec<String>,
     pub changed_world: bool,
     /// Choices an independent run may make differently
@@ -147,6 +149,7 @@ fn run_inner<'a>(
                 ..Default::default()
             },
             trace: None,
+            startup_prints: m.startup_prints(),
             prints: m.prints.take(),
             notes: prog.notes.clone(),
             changed_world: m.changed_world.get(),
@@ -181,7 +184,7 @@ fn run_inner<'a>(
     // Init's register writes finish first and `TLCGet("level")` stays 0 throughout Init).
     let mut raw_init: BudgetedVec<Vec<Value>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.vars.len()];
-    m.stage.set(Stage::Init);
+    m.enter_stage(Stage::Init);
     m.level.set(0);
     let init_res = {
         let mut emit = |t: Succ<'_>, _act: &crate::action::Act, _known: &Known| {
@@ -195,7 +198,7 @@ fn run_inner<'a>(
         let mut sink = Sink::new(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
-    m.stage.set(Stage::Search);
+    m.enter_stage(Stage::Search);
 
     if let Err(e) = init_res {
         return match e.fault {
@@ -221,6 +224,7 @@ fn run_inner<'a>(
                         ..Default::default()
                     },
                     trace: None,
+                    startup_prints: m.startup_prints(),
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
@@ -321,6 +325,7 @@ fn run_inner<'a>(
                         ..Default::default()
                     },
                     trace: Some(trace),
+                    startup_prints: m.startup_prints(),
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
@@ -518,6 +523,7 @@ fn run_inner<'a>(
                                 states_per_s: rate(states_generated, secs),
                             },
                             trace: Some(trace),
+                            startup_prints: m.startup_prints(),
                             prints: m.prints.take(),
                             notes: prog.notes.clone(),
                             changed_world: m.changed_world.get(),
@@ -551,6 +557,7 @@ fn run_inner<'a>(
                         states_per_s: rate(states_generated, secs),
                     },
                     trace: Some(trace),
+                    startup_prints: m.startup_prints(),
                     prints: m.prints.take(),
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
@@ -576,6 +583,7 @@ fn run_inner<'a>(
                             states_per_s: rate(states_generated, secs),
                         },
                         trace: Some(trace),
+                        startup_prints: m.startup_prints(),
                         prints: m.prints.take(),
                         notes: prog.notes.clone(),
                         changed_world: m.changed_world.get(),
@@ -634,6 +642,7 @@ fn run_inner<'a>(
             states_per_s: rate(states_generated, secs),
         },
         trace: None,
+        startup_prints: m.startup_prints(),
         prints: m.prints.take(),
         notes: prog.notes.clone(),
         changed_world: m.changed_world.get(),

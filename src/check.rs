@@ -1256,11 +1256,19 @@ fn after_search(
         crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
     resolve_unknown_stop(draft, verdict);
-    if matches!(verdict, Verdict::Stopped(_))
-        || matches!(draft.stopped_bfs, Some(StopTotals::Interrupted { .. }))
-    {
-        return Ok(());
-    }
+    // tier 0 already evaluated `_POSSIBLE` predicates during its search in TLC's order, so it
+    // needs no search-time witness replay (only post-search finalizers when TLC runs them)
+    let needs_witness_replay = log.is_some() && draft.possible_registers.is_none();
+    let plan = match crate::postcondition::AfterSearch::for_run(
+        draft.mode,
+        verdict,
+        needs_witness_replay,
+        ctx.postconditions,
+        draft.rebuild.is_some(),
+    ) {
+        crate::postcondition::AfterSearch::Nothing => return Ok(()),
+        crate::postcondition::AfterSearch::Format(plan) => plan,
+    };
     if raised.is_some() {
         // TLC's simulator checks each successor's INVARIANTs, and the `[][A]_v` conjuncts of
         // its PROPERTIES unless --skip-liveness, before the constraints
@@ -1270,16 +1278,6 @@ fn after_search(
             || (!opts.generator.skip_liveness && !cfg.properties.is_empty());
         simulated_constraint_error(raised, successor_checks)?;
     }
-    // tier 0 already evaluated `_POSSIBLE` predicates during its search in TLC's order, so it
-    // needs no search-time witness replay (only post-search finalizers when TLC runs them)
-    let needs_witness_replay = log.is_some() && draft.possible_registers.is_none();
-    let plan = crate::postcondition::Plan::for_run(
-        draft.mode,
-        verdict,
-        needs_witness_replay,
-        ctx.postconditions,
-        draft.rebuild.is_some(),
-    );
     // search-time `_POSSIBLE` witness replay runs before trace formatting and post-search
     // finalizers whenever post-search finalizers are skipped (e.g. a trace rebuild error or
     // search error), so a rebuild error never hides an earlier `_POSSIBLE` stop
