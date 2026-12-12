@@ -1862,3 +1862,42 @@ fn nested_instance_stack_frames_keep_root_lookup_order() {
     assert_eq!(frame["line"], 5);
     c.end("disconnect");
 }
+
+#[test]
+fn lib_first_stack_frames_open_the_library_module() {
+    let d = tempdir().unwrap();
+    files(
+        d.path(),
+        &[
+            (
+                "Main.tla",
+                "---- MODULE Main ----\nEXTENDS Naturals\nVARIABLE x\nI == INSTANCE Leaf\nInit == x = 0\nNext == I!Go\n====\n",
+            ),
+            (
+                "Leaf.tla",
+                "---- MODULE Leaf ----\nEXTENDS Naturals\nVARIABLE x\nGo == x' = x + 1\n====\n",
+            ),
+            (
+                "first/Leaf.tla",
+                "---- MODULE Leaf ----\nEXTENDS Naturals\nVARIABLE x\n\n\nGo == x' = x + 2\n====\n",
+            ),
+            ("Main.cfg", "INIT Init NEXT Next"),
+        ],
+    );
+    let mut c = Client::start(
+        d.path(),
+        json!({"program": "Main.tla", "settings": {"lib_first": ["first"]}}),
+    );
+    c.step("next");
+    assert_eq!(c.eval("x"), "2");
+    let frame = &c.cmd("stackTrace", json!({"threadId": 1}))["stackFrames"][0];
+    assert_eq!(frame["name"], "I!Go");
+    assert_eq!(
+        Path::new(frame["source"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        d.path().join("first/Leaf.tla").canonicalize().unwrap()
+    );
+    assert_eq!(frame["line"], 6);
+    c.end("disconnect");
+}
