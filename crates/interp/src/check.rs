@@ -3120,7 +3120,17 @@ impl<'m, 'p> Search<'m, 'p> {
                     );
                     r
                 });
-                let succ_res = this.successor(i, &s, t, act, known, depth + 1, next_level);
+                let succ_res = this.successor(
+                    i,
+                    at as u64,
+                    count - 1,
+                    &s,
+                    t,
+                    act,
+                    known,
+                    depth + 1,
+                    next_level,
+                );
                 if let Some(r) = saved_rng {
                     m.set_rng_state(r);
                 }
@@ -3229,7 +3239,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     Replay::Skipped => Replay::Skipped,
                     _ => match &f {
                         Failure::Invariant(_, _, Breach::Error { .. }) => {
-                            self.replay(i, &s, depth, buf)?
+                            self.replay(i, at as u64, &s, depth, buf)?
                         }
                         _ => Replay::Quiet,
                     },
@@ -4462,7 +4472,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         Replay::Skipped => Replay::Skipped,
                         _ => match &f {
                             Failure::Invariant(_, _, Breach::Error { .. }) => {
-                                self.replay(parent_id, &s, depth, buf)?
+                                self.replay(parent_id, u64::from(parent_id), &s, depth, buf)?
                             }
                             _ => Replay::Quiet,
                         },
@@ -4597,7 +4607,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
                                 1,
-                                (0, self.stats.generated.saturating_sub(1), k as u64),
+                                (0, self.stats.generated.saturating_sub(1), 0),
                                 None,
                                 || Some(trace),
                             );
@@ -4972,6 +4982,8 @@ impl<'m, 'p> Search<'m, 'p> {
     fn successor(
         &mut self,
         i: u32,
+        parent_at: u64,
+        succ_seq: u64,
         s: &List<Value>,
         t: Succ<'_>,
         act: &crate::action::Act,
@@ -4986,7 +4998,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 p.push(rec);
             }
         }
-        let res = self.successor_inner(i, s, t, act, known, depth, next_level);
+        let res = self.successor_inner(i, parent_at, succ_seq, s, t, act, known, depth, next_level);
         if self.prog.uses_trace
             && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
         {
@@ -5014,6 +5026,8 @@ impl<'m, 'p> Search<'m, 'p> {
     fn successor_inner(
         &mut self,
         i: u32,
+        parent_at: u64,
+        succ_seq: u64,
         s: &List<Value>,
         t: Succ<'_>,
         act: &crate::action::Act,
@@ -5160,7 +5174,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     cont.record(
                                         crate::diag::ContinueKind::Invariant(name),
                                         depth,
-                                        (depth - 1, u64::from(i), k as u64),
+                                        (depth - 1, parent_at, succ_seq),
                                         None,
                                         || Some(trace),
                                     );
@@ -5247,6 +5261,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn replay(
         &mut self,
         i: u32,
+        parent_at: u64,
         s: &List<Value>,
         depth: u64,
         buf: &mut Vec<Option<Value>>,
@@ -5274,7 +5289,17 @@ impl<'m, 'p> Search<'m, 'p> {
                         );
                         r
                     });
-                    let stop = this.replayed(i, s, t.to_list(), act.label(), known, depth, queued);
+                    let stop = this.replayed(
+                        i,
+                        parent_at,
+                        step_n - 1,
+                        s,
+                        t.to_list(),
+                        act.label(),
+                        known,
+                        depth,
+                        queued,
+                    );
                     if let Some(r) = saved_rng {
                         m.set_rng_state(r);
                     }
@@ -5341,6 +5366,8 @@ impl<'m, 'p> Search<'m, 'p> {
     fn replayed(
         &mut self,
         i: u32,
+        parent_at: u64,
+        succ_seq: u64,
         s: &List<Value>,
         t: List<Value>,
         label: Label,
@@ -5416,7 +5443,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
                                 depth + 1,
-                                (depth, u64::from(i), k as u64),
+                                (depth, parent_at, succ_seq),
                                 None,
                                 || Some(trace),
                             );

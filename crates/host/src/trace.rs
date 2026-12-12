@@ -913,6 +913,13 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
 /// and another evaluation error from an overflow; None when the model does not say which
 /// slot failed, or the search never reaches such a state
 pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Failed> {
+    overflow_stop::<P>(threads, checks, false).0
+}
+
+/// Like [`overflow_fault`], and when `deadlock` is true also reports whether expanding that
+/// failing state failed before Next generated any successor (kept or pruned), which causes TLC
+/// to check that state for a deadlock and run its POSTCONDITIONs
+pub fn overflow_stop<P: Spec>(threads: usize, checks: PrunedChecks, deadlock: bool) -> (Option<Failed>, bool) {
     let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
     let mut seen = FpSet::default();
     crate::rt::set_thread_level(None);
@@ -929,8 +936,10 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
             if let Some(r) = regs.get(i) {
                 crate::rt::restore(r);
             }
+            let then_deadlocked = deadlock && raised_before_any_successor::<P>(&level[i].0, (d + 1) as usize);
             crate::rt::expand_begin();
-            return P::overflow_action(&level[i].0, checks)?.failed();
+            let fault = P::overflow_action(&level[i].0, checks).and_then(|a| a.failed());
+            return (fault, then_deadlocked);
         }
         let mut next = Vec::new();
         for o in expanded.chunks {
@@ -943,7 +952,7 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
         level = next;
         d += 1;
     }
-    None
+    (None, false)
 }
 
 /// The first state, in TLC's order, that fails any invariant, found frontier-only

@@ -580,6 +580,16 @@ pub fn apply_finalizers(
         )
         .with_hint("raise --trace-limit, or run without --continue"));
     }
+    // TLC also runs the POSTCONDITIONs when Next raises before generating any successor with
+    // deadlock checking on, passing the trace to that state as CounterExample (console |-> FALSE),
+    // which an empty one would contradict
+    if draft.then_deadlocked && matches!(verdict, Verdict::Error(_)) && draft.trace.is_none() {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample, so it stops without a verdict",
+        )
+        .with_hint("raise --trace-limit"));
+    }
     let mut req = request(possible_log, draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = r.clone();

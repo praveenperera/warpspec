@@ -1173,6 +1173,132 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
             from += found + line.len();
         }
     }
+
+    // With --no-trace, the POSTCONDITION still gets the full CounterExample and only the report hides it
+    let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
+    for (run, code, v) in check_every_run(RAISED_FIRST, cfg, &[], &["--threads", "1", "--no-trace"])
+    {
+        let at = format!("--no-trace on {run:?}: {v}");
+        assert_eq!(code, Some(255), "{at}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+        assert_eq!(totals(&at, &v), [2, 2, 0], "{at}");
+        assert_eq!(trace(&v), None, "{at}");
+        assert_eq!(v["postcondition"]["printed"], json!([post]), "{at}");
+    }
+
+    // With --trace-limit 1, neither the interpreter nor compiled backends can supply the
+    // CounterExample TLC passes to the POSTCONDITION when Next raises before any successor, so
+    // every backend must stop cleanly without a verdict; Spread and CHECK_DEADLOCK FALSE never
+    // run the POSTCONDITION and keep exit 255
+    for (run, code, v) in check_every_run(
+        RAISED_FIRST,
+        cfg,
+        &[],
+        &["--threads", "1", "--trace-limit", "1"],
+    ) {
+        let at = format!("Next --trace-limit 1 on {run:?}: {v}");
+        assert_stop(
+            &at,
+            code,
+            &v,
+            "generation",
+            "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample",
+            false,
+        );
+    }
+    for (next, extra, counts) in [
+        ("Next", "CHECK_DEADLOCK FALSE\n", [2, 2, 0]),
+        ("Spread", "", [3, 4, 1]),
+    ] {
+        let cfg = format!("INIT Init\nNEXT {next}\nPOSTCONDITION Post\n{extra}");
+        for (run, code, v) in check_every_run(
+            RAISED_FIRST,
+            &cfg,
+            &[],
+            &["--threads", "1", "--trace-limit", "1"],
+        ) {
+            let at = format!("{next} {extra:?} --trace-limit 1 on {run:?}: {v}");
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            assert_eq!(totals(&at, &v), counts, "{at}");
+            assert_eq!(trace(&v), None, "{at}");
+            assert!(v["postcondition"].is_null(), "{at}");
+        }
+    }
+}
+
+/// Completed `--continue` searches order same-depth false invariants by discovery position, not
+/// cfg order, and select the first-discovered invariant's trace as the primary trace (TLC
+/// 2026.11.28, `-workers 1 -continue`: `Early` is reported before `Late` at both Init and depth 2)
+#[test]
+fn completed_continue_orders_same_depth_invariants_by_discovery() {
+    let cases = [
+        (
+            "init",
+            r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Late == x # 1
+Early == x # 0
+====
+"#,
+            [2, 4, 0],
+            vec![json!({"x": 0})],
+        ),
+        (
+            "depth2",
+            r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\ x' \in {1, 2}
+Late == x # 2
+Early == x # 1
+====
+"#,
+            [3, 3, 0],
+            vec![json!({"x": 0}), json!({"x": 1})],
+        ),
+    ];
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Late Early\n";
+    for (label, spec, counts, primary_trace) in cases {
+        for (run, code, v) in check_every_run(spec, cfg, &[], &["--continue", "--threads", "1"]) {
+            let at = format!("{label} on {run:?}: {v}");
+            if matches!(run, Run::JitCompact | Run::JitSpill) {
+                assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
+                continue;
+            }
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["property"], "Early", "{at}");
+            assert_eq!(totals(&at, &v), counts, "{at}");
+            assert_eq!(trace(&v), Some(primary_trace.clone()), "{at}");
+            let names: Vec<_> = v["violations"]
+                .as_array()
+                .expect("violations array")
+                .iter()
+                .filter_map(|item| item["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["Early", "Late"], "{at}");
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        write_spec(dir.path(), "M", spec, cfg);
+        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+            let at = format!("{label} through tlc on {backend}: {text}");
+            assert_eq!(code, Some(0), "{at}");
+            let early = text
+                .find("Error: Invariant Early is violated")
+                .unwrap_or_else(|| panic!("missing Early: {at}"));
+            let late = text
+                .find("Error: Invariant Late is violated")
+                .unwrap_or_else(|| panic!("missing Late: {at}"));
+            assert!(early < late, "expected Early before Late: {at}");
+        }
+    }
 }
 
 /// `ASSUME` prints at startup and each expansion prints, past what three slots hold

@@ -1277,8 +1277,9 @@ pub enum AfterContinue {
 }
 
 /// The failures of a `--continue` search, never empty, the one that sets the exit code
-/// first and the rest in the runner's order, false invariants by the depth the search first
-/// met each at, as one worker's search meets every state of a depth before the next depth's
+/// first and the rest in the runner's order, false invariants by the depth and discovery
+/// position the search first met each at, as one worker's search meets every state of a depth
+/// in order before the next depth's
 #[derive(Clone, Debug)]
 pub struct Violations(Vec<Found>);
 
@@ -1289,11 +1290,13 @@ impl Violations {
     /// `None` when `found` is empty
     pub fn new(mut found: Vec<Found>) -> Option<Self> {
         found.sort_by_key(|f| {
-            let depth = match f.failure {
-                Failure::Invariant(_) => f.depth,
-                _ => 0,
+            let place = match f.failure {
+                Failure::Invariant(_) => {
+                    (f.depth, f.first.unwrap_or((u64::MAX, u64::MAX, u64::MAX)))
+                }
+                _ => (0, (0, 0, 0)),
             };
-            (f.failure.rank(), depth)
+            (f.failure.rank(), place)
         });
         (!found.is_empty()).then_some(Self(found))
     }
@@ -4099,6 +4102,43 @@ mod tests {
         let lone = Violations::new(vec![later, assert(None)]).unwrap();
         assert_eq!(lone.unordered(), None);
         assert_eq!(lone.tlc_stop().unwrap().failure.kind(), "assert");
+    }
+
+    #[test]
+    fn same_depth_invariants_order_by_discovery_position() {
+        let inv = |name: &str, depth: u64, first: Option<(u64, u64, u64)>| Found {
+            failure: Failure::Invariant(name.into()),
+            states: 1,
+            depth,
+            trace: None,
+            trace_text: None,
+            trace_error: None,
+            first,
+            pruned_state: None,
+            placed: None,
+        };
+        let ordered = Violations::new(vec![
+            inv("Late", 1, Some((0, 1, 0))),
+            inv("Early", 1, Some((0, 0, 0))),
+            inv("Unplaced", 1, None),
+            inv("Deeper", 2, Some((1, 0, 0))),
+        ])
+        .unwrap();
+        let names: Vec<_> = ordered
+            .all()
+            .iter()
+            .filter_map(|f| f.failure.name())
+            .collect();
+        assert_eq!(names, vec!["Early", "Late", "Unplaced", "Deeper"]);
+
+        // Equal discovery positions preserve config order
+        let tied = Violations::new(vec![
+            inv("FirstInCfg", 1, Some((0, 0, 0))),
+            inv("SecondInCfg", 1, Some((0, 0, 0))),
+        ])
+        .unwrap();
+        let tied_names: Vec<_> = tied.all().iter().filter_map(|f| f.failure.name()).collect();
+        assert_eq!(tied_names, vec!["FirstInCfg", "SecondInCfg"]);
     }
 
     /// TLC 2026.11.28, `-workers 1`: x = 0 steps to x = 1, whose invariant raises, then to

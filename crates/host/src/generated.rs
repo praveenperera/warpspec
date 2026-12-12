@@ -1809,9 +1809,14 @@ pub(crate) fn traced<P: Spec>(
         }
     }
     // the exit code tells a false Assert and an evaluation error from an overflow, so a run
-    // without the trace that names one still finds how it failed
+    // without the trace that names one still finds how it failed, and whether Next raised
+    // before generating any successor (which runs the POSTCONDITIONs with deadlock checking)
     if stop.trace.is_none() && matches!(stop.cause, Cause::Overflow) {
-        stop.fault = exploring_again::<P, _>(threads, |threads| trace::overflow_fault::<P>(threads, checks));
+        let (fault, then_deadlocked) = exploring_again::<P, _>(threads, |threads| {
+            trace::overflow_stop::<P>(threads, checks, replay.deadlock)
+        });
+        stop.fault = fault;
+        stop.then_deadlocked |= then_deadlocked;
     }
 
     Err(Report::new(stop))
