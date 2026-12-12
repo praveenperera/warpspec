@@ -19,7 +19,12 @@
 - `check --continue` and `tlc -continue` no longer report violations beyond an unsupported runtime operation. Earlier errors keep their usual handling. The JSON report can list invariants that failed before the first confirmed stop in `invariants_before_stop`.
 - With `--continue`, an encoding overflow from the same state as an unsupported runtime operation no longer hides the operation and reports a violation TLC never reaches. The check stops without a verdict.
 - With `--continue`, a deadlock found before an unsupported runtime operation now gives TLC's trace through the cfg's `ALIAS` and runs the `POSTCONDITION`, as TLC does.
-- When the interpreter declines a check after searching, the report no longer carries that search's prints, trace or totals.
+- `check --continue` now stops at the first deadlock or error in TLC's order, with TLC's exit code and the totals at that point, instead of ranking every failure of the whole search. A deadlock after an invariant violation previously exited 12.
+- With `--continue` and deadlock checking on, an error evaluating `Next` before a state has any successor is now followed by the deadlock TLC finds there: exit 11, and the `POSTCONDITION` runs. The JSON report names the error in `error_before_stop`.
+- A `POSTCONDITION` after a continued deadlock now reads the statistics and `CounterExample` of that stop, also under `--no-trace`.
+- `tlc -continue` prints an invariant that failed on an initial state before it reports the initial states, as TLC does.
+- `tlc -continue -dumpTrace` is now refused before the check, as `check --continue` refuses a trace dump.
+- When the interpreter declines a check after searching, the report no longer carries that search's prints, trace or totals, and an existing state dump at the path is left untouched.
 - The interpreter now evaluates a `THEOREM` or `ASSUME` statement, or a subexpression such as `Op!1`, each time it is used, as TLC does. A register write in one could previously run only once and change the state count.
 - Compiled checks now resolve a `THEOREM` that a `LET` instance brings in declaration order instead of refusing the model.
 

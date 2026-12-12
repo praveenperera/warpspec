@@ -2942,6 +2942,31 @@ fn dumps_follow_the_postconditions_before_them() {
     }
 }
 
+/// TLC's -continue writes a -dumpTrace file where it stops, which warpspec does not write, so
+/// it refuses the pair before checking anything, as `check` refuses `--continue` with a trace
+/// dump, and leaves no file
+#[test]
+fn a_continued_check_refuses_a_trace_dump() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let json = work.path().join("t.json");
+    let json_s = json.to_str().expect("UTF-8");
+    let out = tlc(&[
+        "-continue",
+        "-dumpTrace",
+        "json",
+        json_s,
+        "tests/specs/tlc/PostDump",
+    ]);
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("Error: warpspec does not run -dumpTrace together with -continue"),
+        "{text}"
+    );
+    assert!(!text.contains("states generated"), "{text}");
+    assert!(!json.exists());
+}
+
 /// The CPU backends the regressions against TLC run on
 const BACKENDS: [&str; 2] = ["jit", "rustc"];
 

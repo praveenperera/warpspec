@@ -1965,6 +1965,10 @@ pub(crate) struct StepConfig {
     pub resolve_overflow: bool,
     pub keep_next: bool,
     pub collect_cur_next: bool,
+    /// TLC's `-continue` checks a state for a deadlock even after an error computing its
+    /// successors, as `Worker.run` does once `doNextFailed` returns, where it stops at the
+    /// deadlock if Next generated no successor first
+    pub deadlock_after_raise: bool,
 }
 
 impl StepConfig {
@@ -1981,6 +1985,7 @@ impl StepConfig {
             resolve_overflow: true,
             keep_next,
             collect_cur_next: false,
+            deadlock_after_raise: false,
         }
     }
 
@@ -1997,6 +2002,7 @@ impl StepConfig {
             resolve_overflow: true,
             keep_next: false,
             collect_cur_next: true,
+            deadlock_after_raise: false,
         }
     }
 
@@ -2013,6 +2019,7 @@ impl StepConfig {
             resolve_overflow: true,
             keep_next: true,
             collect_cur_next: true,
+            deadlock_after_raise: false,
         }
     }
 
@@ -2029,6 +2036,7 @@ impl StepConfig {
             resolve_overflow: false,
             keep_next: true,
             collect_cur_next: false,
+            deadlock_after_raise: deadlock,
         }
     }
 }
@@ -2090,6 +2098,12 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     /// The new states counted and those never queued when TLC's replay began, which its
     /// totals keep where its liveness step leaves no replay to run
     pre_replay: Option<(u64, u64)>,
+    /// `gen_all` as the current state's expansion began
+    state_gen_start: u64,
+    /// The current state's expansion stopped at a failed build before Next generated any
+    /// successor, with deadlock checking, which TLC's `-continue` then also finds deadlocked
+    /// (`cfg.deadlock_after_raise`) where the build raised one of its own errors
+    pub deadlock_after_raise: bool,
 }
 
 impl<P: Spec, FNew, FFp, FNextFp> OrderedStep<P, FNew, FFp, FNextFp>
@@ -2135,6 +2149,8 @@ where
             stop_state: None,
             replay_kept: false,
             pre_replay: None,
+            state_gen_start: 0,
+            deadlock_after_raise: false,
         }
     }
 
@@ -2143,6 +2159,7 @@ where
     pub(crate) fn begin_state(&mut self, cur: P::St, cur_id: u32) {
         self.cur = cur;
         self.cur_id = cur_id;
+        self.state_gen_start = self.gen_all;
         if self.cfg.collect_cur_next {
             self.cur_next.clear();
             self.cur_next_fps.clear();
@@ -2282,6 +2299,15 @@ where
     pub(crate) fn finish_state(&mut self, s: &P::St, n: u32, from: &ExpandFrom) {
         if n == 0 && self.cfg.deadlock && self.stop.is_none() {
             self.stop = Some(OrderedStop::Safety(SafetyStop::Deadlock));
+        }
+        // a failed build undoes its own count, so an unchanged count means none came first,
+        // though `n` counts the build; whether TLC raised it before generating the successor
+        // is the build's to tell
+        if self.cfg.deadlock_after_raise
+            && self.gen_all == self.state_gen_start
+            && matches!(self.stop, Some(OrderedStop::Safety(SafetyStop::Overflow)))
+        {
+            self.deadlock_after_raise = true;
         }
         if std::mem::take(&mut self.overflowed) && self.cfg.resolve_overflow {
             let (stop, counts) = SafetyStop::of_overflow::<P>(s, from);

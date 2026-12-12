@@ -722,13 +722,21 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     }
     // TLCGet("config").seed reads the long's bits back as TLC's
     inv.seed = seed.map(|n| n as u64);
-    // TLC writes no counterexample file under -dfid, and under -continue only where a
-    // deadlock stops it, which needs the stopping trace a continued search does not keep
-    if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.no_dumps() {
+    // TLC writes a counterexample file under -continue where a deadlock stops it, which
+    // warpspec does not write, so it refuses the pair up front as `check` refuses
+    // `--continue` with `--dump-trace-*`, rather than leave out a file TLC writes
+    if inv.continue_search && !inv.trace_output.no_dumps() {
+        return Err(ArgError::Conflict {
+            flag: "-dumpTrace",
+            with: "-continue",
+        });
+    }
+    // TLC writes no counterexample file under -dfid
+    if inv.dfid.is_some() && !inv.trace_output.no_dumps() {
         inv.trace_output.clear_dumps();
         inv.ignored.push((
             "-dumpTrace".into(),
-            "warpspec writes no counterexample file under -continue or -dfid; TLC writes one only where -continue stops at a deadlock",
+            "TLC writes no counterexample file under -dfid",
         ));
     }
     if inv.dfid.is_some() && !inv.postconditions.is_empty() {
@@ -1796,7 +1804,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     let now = timestamp(clock.finished, ' ');
     // TLC checks the ASSUMEs, sets up the liveness checks, and refuses an INVARIANT above state
     // level and the PROPERTYs it cannot build a tableau for, before it computes any state
-    let searched = matches!(draft.stopped_bfs, Some(StopTotals::Interrupted { .. }))
+    let searched = matches!(draft.stopped_bfs, Some(StopTotals::Interrupted(_)))
         || !matches!(
             verdict,
             Verdict::Stopped(_)
@@ -1838,6 +1846,11 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
         }
+        if let Some(StopTotals::Interrupted(stop)) = &draft.stopped_bfs {
+            for f in stop.before.iter().filter(|f| f.in_init()) {
+                found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
+            }
+        }
         let closed = closing(verdict, draft, searched);
         if !matches!(live, Live::Counted { .. })
             && let Some(init) = closed.and_then(|s| s.init)
@@ -1864,13 +1877,29 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     if post_first {
         postcondition(out, draft, verdict);
     }
-    if let Some(StopTotals::Interrupted { before, .. }) = &draft.stopped_bfs {
-        for name in before {
-            out.push(Msg::new(
-                2110,
-                Class::Error,
-                format!("Invariant {name} is violated."),
-            ));
+    if let Some(StopTotals::Interrupted(stop)) = &draft.stopped_bfs {
+        let init = searched && draft.mode != Mode::Simulate;
+        for f in stop.before.iter().filter(|f| !(init && f.in_init())) {
+            found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
+        }
+        // the error TLC printed expanding the state it then found deadlocked, with the same
+        // trace
+        if let Some(e) = &stop.raised {
+            failure(
+                out,
+                &Verdict::Error(e.clone()),
+                Trace {
+                    text: draft.trace_text.as_deref(),
+                    json: draft.trace.as_ref(),
+                    bare_end: draft.trace_bare_end,
+                    view_error: draft.view_error.as_ref(),
+                    rebuild: None,
+                    error_state_only: false,
+                },
+                draft.mode,
+                report.overflow_cause(),
+                &draft.notes,
+            );
         }
     }
     match verdict {
@@ -3102,12 +3131,24 @@ mod tests {
             (last.path.file_name(), last.format),
             (Some("dotfile.dump".as_ref()), DumpFormat::States)
         );
-        // warpspec writes no counterexample file under -continue, where TLC writes one only
-        // at a deadlock
-        let cont = parsed(&["-continue", "-dumpTrace", "json", "t.json", "S"])
-            .expect("-continue with -dumpTrace parses");
-        assert!(cont.trace_output.no_dumps());
-        assert_eq!(cont.ignored[0].0, "-dumpTrace");
+        // TLC writes a counterexample file where -continue stops at a deadlock, which
+        // warpspec does not, so it refuses the pair as `check` does
+        let cont = parsed(&["-continue", "-dumpTrace", "json", "t.json", "S"]);
+        assert!(
+            matches!(
+                cont,
+                Err(ArgError::Conflict {
+                    flag: "-dumpTrace",
+                    with: "-continue"
+                })
+            ),
+            "{cont:?}"
+        );
+        // TLC writes none under -dfid, so the flag is ignored there
+        let dfid = parsed(&["-dfid", "3", "-dumpTrace", "json", "t.json", "S"])
+            .expect("-dfid with -dumpTrace parses");
+        assert!(dfid.trace_output.no_dumps());
+        assert_eq!(dfid.ignored[0].0, "-dumpTrace");
         let traces = parsed(&[
             "-difftrace",
             "-dumptrace",

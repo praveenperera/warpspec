@@ -39,10 +39,13 @@ place left open somewhere else.
   `Verdict` and `ContinueFailure` with no wildcard arm wherever the variant decides a trace,
   a finalizer or a failure order, so a new variant must choose.
 - A `"stopped"` report carries no part of an answer: no totals, violation, trace,
-  postcondition, tier-0 check or print the search made. Only a compiled stop's partial
-  `compiled_bfs` and `invariants_before_stop`, and the path and prints an encoding-overflow
-  stop reached, may appear. Build an answer apart and commit it to the report only once
-  nothing after the search can still stop it.
+  simulation, tier-0 verdict or print the search made; what startup printed stays. Only a
+  compiled stop's partial `compiled_bfs` and `invariants_before_stop`, the `postcondition`
+  report when a POSTCONDITION or `_POSSIBLE` predicate is what stopped the check, and the
+  path and prints an encoding-overflow stop reached and the prints a full table stopped
+  after, may appear. `Draft::close_stop` applies
+  this once every finalizer has run, whatever stopped the check; still build an answer apart
+  and commit it to the report only once nothing after the search can still stop it.
 
 ## Tests
 

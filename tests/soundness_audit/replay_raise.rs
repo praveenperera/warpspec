@@ -283,8 +283,8 @@ fn continue_stops_at_a_pruned_successors_error_with_its_class() {
 }
 
 /// `-continue` reports the violations it met before an invariant's error on a pruned
-/// successor, then stops with that error's own class, as TLC's does; `check --continue` keeps
-/// both and ranks the violation first
+/// successor, then stops with that error's own class, as TLC's does (3 generated, 2
+/// distinct), and so does `check --continue`, naming the violation before the stop
 #[test]
 fn continue_keeps_the_violations_before_a_pruned_successors_error() {
     for (name, error, want) in [
@@ -304,18 +304,15 @@ fn continue_keeps_the_violations_before_a_pruned_successors_error() {
         for backend in ["interp", "jit"] {
             let (code, v) = check(&p, &f, backend, &["--continue".to_string()]);
             let at = format!("{name} --continue on {backend}: {v}");
-            assert_eq!(code, Some(12), "{at}");
-            let found: Vec<(&str, Vec<i64>)> = v["violations"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{at}"))
-                .iter()
-                .map(|f| (f["kind"].as_str().unwrap_or_default(), xs(f)))
-                .collect();
+            assert_eq!(code, Some(want), "{at}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}");
             assert_eq!(
-                found,
-                [("invariant", vec![0, 1]), ("evaluation", vec![0, 1, 2])],
+                v["invariants_before_stop"],
+                serde_json::json!(["Inv"]),
                 "{at}"
             );
+            let s = stopped(&v);
+            assert_eq!([&s["generated"], &s["distinct"]], [3, 2], "{at}");
         }
         for backend in CONTINUE {
             let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);

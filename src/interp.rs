@@ -34,9 +34,9 @@ use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
-    BfsTotals, CheckStage, ContinuedRaise, EvalError, EvaluatedOn, InitTotals, InvariantReplay,
-    KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals,
-    Verdict,
+    BfsTotals, CheckStage, ContinuedRaise, Counter, EvalError, EvaluatedOn, InitTotals,
+    InvariantReplay, KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Settled, Stats, Stop,
+    StopKind, StopTotals, Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::runtime;
@@ -121,6 +121,16 @@ pub enum Outcome {
     Fallback,
     /// Neither could check it
     Refused,
+}
+
+impl Outcome {
+    /// Whether the interpreter gave the check's verdict
+    pub fn answered(self) -> bool {
+        match self {
+            Self::Checked | Self::Fallback => true,
+            Self::Promoted(_) | Self::Declined | Self::CompiledReplay | Self::Refused => false,
+        }
+    }
 }
 
 /// What a cold check passed when it handed the spec to the compiled pipeline
@@ -611,6 +621,21 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
             ),
             FallbackTrigger::InvariantReplay,
         )),
+        // TLC's -continue exits with the class of what its replay of the stop raises first
+        Verdict::Error(EvalError::ContinuedInvariant { name, raised })
+            if mode == Mode::Exhaustive =>
+        {
+            raised.unsettled(name).map(|why| {
+                (
+                    format!(
+                        "the compiled pipeline cannot tell what TLC's replay of the step \
+                         invariant {name} failed to evaluate on raises, which gives TLC's \
+                         -continue exit: {why}"
+                    ),
+                    FallbackTrigger::InvariantReplay,
+                )
+            })
+        }
         _ => None,
     }
 }
@@ -633,6 +658,11 @@ fn same_error(trigger: FallbackTrigger, v: &Verdict, found: &Verdict) -> bool {
             FallbackTrigger::InvariantReplay,
             Verdict::Error(EvalError::Invariant { name: n, .. }),
             Verdict::Error(EvalError::Invariant { name: m, .. }),
+        ) => n == m,
+        (
+            FallbackTrigger::InvariantReplay,
+            Verdict::Error(EvalError::ContinuedInvariant { name: n, .. }),
+            Verdict::Error(EvalError::ContinuedInvariant { name: m, .. }),
         ) => n == m,
         (
             FallbackTrigger::GeneratorRefused
@@ -899,6 +929,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.threads = tried.threads;
     report.device = None;
     report.prints = tried.prints;
+    report.startup_prints = tried.startup_prints;
     report.trace = tried.trace;
     report.lasso_trace = tried.lasso_trace;
     report.trace_text = tried.trace_text;
@@ -929,6 +960,51 @@ struct PendingResult {
     possible_registers: Option<warpspec_interp::PossibleRegisters>,
     /// Notes on the verdict, such as TLC's error or a trace left out
     notes: Vec<String>,
+    /// The state dump the attempt wrote, not yet where the check asked
+    dump: Option<StagedDump>,
+}
+
+/// A state dump an interpreter attempt writes to a scratch file of its own, which goes with
+/// the scratch space unless [`StagedDump::commit`] moves it to `target`: the check's own stage
+/// where a `_POSSIBLE` predicate may still stop TLC before it wrote a state
+/// (`check::settle_dump`), else the dump's path
+struct StagedDump {
+    scratch: crate::cache::Scratch,
+    file: std::path::PathBuf,
+    target: std::path::PathBuf,
+}
+
+impl StagedDump {
+    fn new(opts: &CheckOptions, d: &crate::runner::StateDump) -> Result<Self, Stop> {
+        let scratch = Cache::locate(opts.cache_dir.as_deref())
+            .and_then(|c| c.scratch("interp-dump"))
+            .map_err(|e| Stop::new(StopKind::Runner, format!("stage the state dump: {e:#}")))?;
+        let file = scratch.path().join("dump");
+        let target = opts
+            .diagnostics
+            .dump_stage
+            .clone()
+            .unwrap_or_else(|| d.path.clone());
+        Ok(Self {
+            scratch,
+            file,
+            target,
+        })
+    }
+
+    /// Moves the dump into place; the scratch space may be on another file system
+    fn commit(self) -> Result<(), Stop> {
+        if self.file.exists() {
+            std::fs::copy(&self.file, &self.target).map_err(|e| {
+                Stop::new(
+                    StopKind::Runner,
+                    format!("write {}: {e}", self.target.display()),
+                )
+            })?;
+        }
+        drop(self.scratch);
+        Ok(())
+    }
 }
 
 impl PendingResult {
@@ -944,12 +1020,16 @@ impl PendingResult {
             diagnostics: crate::outcome::Diagnostics::default(),
             possible_registers: None,
             notes: Vec::new(),
+            dump: None,
         }
     }
 
-    /// Puts all of it in `report` at once. A trace, lasso or diagnostic the attempt has none
-    /// of leaves the report's own in place
-    fn commit(self, report: &mut Draft, opts: &CheckOptions) {
+    /// Puts all of it in `report` at once, and its state dump where the check asked. A trace,
+    /// lasso or diagnostic the attempt has none of leaves the report's own in place
+    fn commit(self, report: &mut Draft, opts: &CheckOptions) -> Result<(), Stop> {
+        if let Some(d) = self.dump {
+            d.commit()?;
+        }
         report.tier0 = Some(self.tier0);
         report.prints.extend(self.search_prints);
         if self.trace.is_some() {
@@ -980,6 +1060,7 @@ impl PendingResult {
             crate::check::note_to(report, opts, n);
         }
         crate::report::order_coverage(report);
+        Ok(())
     }
 }
 
@@ -988,7 +1069,7 @@ impl PendingResult {
 /// pretty-prints each value to 80 columns, and the report holds a print's lines apart
 fn startup_first(report: &mut Draft, prints: &[Vec<String>], startup: usize) -> Vec<String> {
     let (before, search) = prints.split_at(startup.min(prints.len()));
-    report.prints = print_lines(before);
+    report.set_startup_prints(print_lines(before));
     print_lines(search)
 }
 
@@ -1039,25 +1120,27 @@ fn run(
     let how = attempt.role();
     let replays = Replays::configured(opts, inputs);
     let allow_modes = matches!(how, Use::Only | Use::Fallback);
-    let dump_opt = matches!(attempt, Attempt::Only | Attempt::Fallback(_))
-        .then(|| {
-            opts.diagnostics.dump.as_ref().map(|d| {
-                let path = opts
-                    .diagnostics
-                    .dump_stage
-                    .as_deref()
-                    .unwrap_or(&d.path)
-                    .to_path_buf();
-                let format = match d.format {
-                    crate::runner::DumpFormat::Dot { labels, colorize } => {
-                        warpspec_interp::DumpFormat::Dot { labels, colorize }
-                    }
-                    crate::runner::DumpFormat::States => warpspec_interp::DumpFormat::States,
-                };
-                warpspec_interp::DumpOption { path, format }
-            })
-        })
-        .flatten();
+    // the attempt writes its dump to a scratch file of its own, which only a report that takes
+    // the attempt moves into place, so a declined attempt leaves nothing where the check asked
+    let staged = match (&attempt, &opts.diagnostics.dump) {
+        (Attempt::Only | Attempt::Fallback(_), Some(d)) => Some(StagedDump::new(opts, d)?),
+        _ => None,
+    };
+    let dump_opt = staged
+        .as_ref()
+        .zip(opts.diagnostics.dump.as_ref())
+        .map(|(st, d)| {
+            let format = match d.format {
+                crate::runner::DumpFormat::Dot { labels, colorize } => {
+                    warpspec_interp::DumpFormat::Dot { labels, colorize }
+                }
+                crate::runner::DumpFormat::States => warpspec_interp::DumpFormat::States,
+            };
+            warpspec_interp::DumpOption {
+                path: st.file.clone(),
+                format,
+            }
+        });
     let iopts = warpspec_interp::Options {
         lib_first: opts.generator.lib_first.clone(),
         libs: opts.generator.libs.clone(),
@@ -1194,7 +1277,7 @@ fn run(
             replays.plan(opts, pending.trace.is_some(), &v, r.draws, r.changed_world),
             None,
         )?;
-        pending.commit(report, opts);
+        pending.commit(report, opts)?;
         return Ok(Some(v));
     }
     let res = if matches!(attempt, Attempt::Recheck) {
@@ -1419,9 +1502,36 @@ fn run(
         }
         _ => None,
     };
-    let totals = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
+    let mut totals = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
     let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
-    let trace = lasso.is_some() || (!opts.no_trace && !past_limit && r.trace.is_some());
+    // where TLC's -continue stops past Init's states, its verdict, trace and totals there
+    // replace the failures the search collected, as a compiled search's do
+    let (v, stop_trace) = match v {
+        Verdict::Violations {
+            found,
+            stats,
+            after,
+        } => match found.settle(Counter::Tier0) {
+            Settled::Ran(found) => (
+                Verdict::Violations {
+                    found,
+                    stats,
+                    after,
+                },
+                None,
+            ),
+            Settled::Stopped(at) => {
+                let at = *at;
+                totals = at.stop.map(StopTotals::Interrupted);
+                let trace = at.trace.zip(at.trace_text);
+                (at.verdict, Some(trace))
+            }
+        },
+        v => (v, None),
+    };
+    let trace = lasso.is_some()
+        || (!opts.no_trace && !past_limit && r.trace.is_some())
+        || stop_trace.as_ref().is_some_and(Option::is_some);
     let replay = replays.plan(opts, trace, &v, r.draws, r.changed_world);
     // hand off before publishing this attempt's prints, trace or verdict
     if how.speculative() && replay == Replay::Redraw {
@@ -1460,6 +1570,14 @@ fn run(
     );
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states
+    // a stop's trace is its failure's, never a whole-search trace
+    if let Some((json, text)) = stop_trace
+        .flatten()
+        .filter(|_| !opts.no_trace && !past_limit)
+    {
+        pending.trace = Some(json);
+        pending.trace_text = Some(text);
+    }
     match (r.trace, opts.trace_limit) {
         (Some(_), Some(limit)) if !opts.no_trace && past_limit => {
             pending.notes.push(format!(
@@ -1524,6 +1642,7 @@ fn run(
         }
     }
     pending.possible_registers = r.possible;
+    pending.dump = staged;
     // Only pass final numeric registers when BFS completed cleanly with no trace recovery
     // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
     let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
@@ -1533,7 +1652,7 @@ fn run(
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
         *t = format!("{}\n{rest}", crate::report::describe(&v));
     }
-    pending.commit(report, opts);
+    pending.commit(report, opts)?;
     Ok(Some(v))
 }
 

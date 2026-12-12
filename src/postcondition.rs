@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
     AfterContinue, AfterKind, EvalError, OverflowSite, PossibleBefore, Stats, Stop, StopKind,
-    Verdict,
+    StopTotals, Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::trace_dump::{Rendered, Written};
@@ -155,6 +155,12 @@ impl PostconditionReport {
             )),
             _ => None,
         })
+    }
+
+    /// Whether it says why the check stopped without a verdict: a POSTCONDITION or
+    /// `_POSSIBLE` predicate warpspec could not evaluate, or one TLC may have stopped on first
+    pub fn explains_stop(&self) -> bool {
+        self.refusal().is_some() || self.unknown().is_some() || self.stopped_search().is_some()
     }
 
     /// Why the POSTCONDITIONs could not all be evaluated, when they could not
@@ -551,6 +557,18 @@ pub fn apply_finalizers(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
+    // TLC passes the trace to the deadlock its -continue stops at as CounterExample, which
+    // an empty one would contradict
+    if matches!(draft.stopped_bfs, Some(StopTotals::Interrupted(_)))
+        && matches!(verdict, Verdict::Deadlock)
+        && draft.trace.is_none()
+    {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "the continued search has no trace it could verify, within --trace-limit, to the deadlock its POSTCONDITION reads as CounterExample, so it stops without a verdict",
+        )
+        .with_hint("raise --trace-limit, or run without --continue"));
+    }
     let mut req = request(possible_log, draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = r.clone();
@@ -768,6 +786,23 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
             let (counters, stats) = bfs_counts(s);
             (counters, stats, None)
         }
+        // TLC's -continue stopped where the ordered search placed it, with its totals there
+        (Mode::Exhaustive, _) if let Some(StopTotals::Interrupted(stop)) = &draft.stopped_bfs => {
+            match stop.totals.init {
+                Some(init) => {
+                    let (counters, stats) =
+                        stop_counts(&stop.totals, init.generated, draft.timings.search_s);
+                    (counters, stats, None)
+                }
+                None => (
+                    json!({}),
+                    Value::Null,
+                    Some(
+                        "the continued search stopped before it counted Init's states as TLC does",
+                    ),
+                ),
+            }
+        }
         _ => (
             json!({}),
             Value::Null,
@@ -875,6 +910,30 @@ fn bfs_counts(s: &Stats) -> (Value, Value) {
             "queue": 0,
             "duration": duration,
             "initial": s.search.init.generated,
+            "worker": 0,
+        }),
+    )
+}
+
+/// `TLCGet`'s counters and `TLCGet("stats")` where TLC's `-continue` stopped at `t`, after
+/// `initial` states Init generated and `seconds` of search
+fn stop_counts(t: &crate::outcome::BfsTotals, initial: u64, seconds: f64) -> (Value, Value) {
+    let duration = seconds as i64;
+    (
+        json!({
+            "distinct": t.distinct,
+            "generated": t.generated,
+            "diameter": t.depth,
+            "queue": t.queue,
+            "duration": duration,
+        }),
+        json!({
+            "distinct": t.distinct,
+            "generated": t.generated,
+            "diameter": t.depth,
+            "queue": t.queue,
+            "duration": duration,
+            "initial": initial,
             "worker": 0,
         }),
     )

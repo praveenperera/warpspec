@@ -701,7 +701,23 @@ fn a_continued_search_keeps_a_pruned_failure_through_a_spill() {
     ]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(14), "{v}");
-    assert_eq!(counts(&v), (500, 501, 500), "{v}");
+    let bfs = &v["compiled_bfs"];
+    let at = (
+        &bfs["distinct"],
+        &bfs["generated"],
+        &bfs["depth"],
+        &bfs["queue"],
+    );
+    assert_eq!(
+        at,
+        (
+            &serde_json::json!(500),
+            &serde_json::json!(501),
+            &serde_json::json!(500),
+            &serde_json::json!(0)
+        ),
+        "{v}"
+    );
 }
 
 #[test]
@@ -7350,33 +7366,22 @@ mod continue_search {
     }
 
     #[test]
-    fn deadlock_and_invariant_are_both_reported() {
-        // TLC -continue stops at its first deadlock, x = 11 at depth 2; warpspec reports it and
-        // the deadlock at x = 5 too, and searches every state as TLC -continue -deadlock does
+    fn the_deadlock_tlc_stops_at_ends_the_search() {
+        // TLC -continue meets NotTwo at x = 2, then stops at its first deadlock, x = 11 at
+        // depth 2, with the totals there; the deadlock at x = 5 lies past the stop
         let stops = tlc("continue_deadlock-continue-w1.log");
-        let full = tlc("continue_deadlock-continue-nodeadlock-w1.log");
         let (out, v) = continued(&["check", "tests/specs/ContinueDeadlock.tla"]);
-        // the invariant outranks the deadlock for the exit code, as in one level of the
-        // default search
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(counts(&v), (full.distinct, full.generated, full.depth));
-        assert_eq!(counts(&v), (8, 8, 6));
-
-        let found = v["violations"].as_array().expect("violations");
-        assert_eq!(found.len(), 2, "{v}");
-        assert_eq!(
-            (&found[0]["kind"], &found[0]["name"]),
-            (&json!("invariant"), &json!("NotTwo"))
-        );
-        assert_eq!(found[0]["states"].as_u64(), Some(stops.failed["NotTwo"]));
-        assert_eq!(steps(&found[0]["trace"]), stops.first["NotTwo"]);
-        assert_eq!(
-            (&found[1]["kind"], &found[1]["name"]),
-            (&json!("deadlock"), &Value::Null)
-        );
-        assert_eq!(found[1]["states"], 2);
-        assert_eq!(found[1]["depth"], 2);
-        assert_eq!(steps(&found[1]["trace"]), stops.first["deadlock"]);
+        assert_eq!(out.status.code(), Some(11), "{v}");
+        assert_eq!(v["result"], "deadlock", "{v}");
+        let bfs = &v["compiled_bfs"];
+        let at = (&bfs["distinct"], &bfs["generated"], &bfs["depth"]);
+        let want = (stops.distinct, stops.generated, stops.depth);
+        assert_eq!(at, (&json!(want.0), &json!(want.1), &json!(want.2)), "{v}");
+        assert_eq!(want, (5, 5, 3));
+        assert_eq!(bfs["queue"], 1, "{v}");
+        assert_eq!(v["invariants_before_stop"], json!(["NotTwo"]), "{v}");
+        assert!(v.get("violations").is_none_or(Value::is_null), "{v}");
+        assert_eq!(steps(&v["trace"]), stops.first["deadlock"]);
     }
 
     #[test]
@@ -7563,27 +7568,24 @@ mod continue_search {
     }
 
     #[test]
-    fn a_skipped_successor_is_reported_with_partial_totals() {
-        // 10 \div (2 - x) fails at x = 2, where the default run stops, and the search goes on
-        // to x = 3; the action that failed still counts as generated
+    fn an_error_stops_the_continued_search_at_tlc_totals() {
+        // 10 \div (2 - x) fails at x = 2, after the successor x = 3 that the first disjunct
+        // generated, so TLC finds no deadlock there
         let (out, v) = continued(&["check", "specs/regress/GuardErr.tla"]);
-        // the Integers module's error, which TLC -continue exits 255 on
+        // the Integers module's error, which TLC -continue exits 255 on and stops at, with 4
+        // generated, 4 distinct and x = 3 left on the queue
         assert_eq!(out.status.code(), Some(255), "{v}");
-        let found = v["violations"].as_array().expect("violations");
-        assert_eq!(found.len(), 1, "{v}");
-        assert_eq!(found[0]["kind"], "next_evaluation");
-        assert_eq!(found[0]["name"], "Next", "{v}");
-        assert_eq!(
-            (found[0]["states"].as_u64(), found[0]["depth"].as_u64()),
-            (Some(1), Some(3))
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
+        let bfs = &v["compiled_bfs"];
+        let at = (
+            &bfs["distinct"],
+            &bfs["generated"],
+            &bfs["depth"],
+            &bfs["queue"],
         );
-        assert_eq!(counts(&v), (4, 5, 4));
-        assert!(
-            v["notes"].as_array().expect("notes").iter().any(|n| n
-                .as_str()
-                .is_some_and(|n| n.contains("cover the states reached"))),
-            "{v}"
-        );
+        assert_eq!(at, (&json!(4), &json!(4), &json!(4), &json!(1)), "{v}");
+        assert_eq!(v["invariants_before_stop"], json!([]), "{v}");
 
         // each message once: the human report prints them from the summary, not the runner's log
         let human = run(&["check", "specs/regress/GuardErr.tla", "--cpu", "--continue"]);
@@ -11470,8 +11472,9 @@ fn negative_arithmetic_and_initial_states_past_bounds_match_tlc() {
 
 /// Several successors of one state failing at once (two actions, one of them once per value
 /// of a set, beside kept successors) reach the same report under jit and rustc: the
-/// model ABI's backend sends one overflow event and counts the rest, so the generated totals
-/// under `--continue`, and the stop on a violation whose level also raised an error, match
+/// model ABI's backend sends one overflow event and counts the rest, so the stop on the error
+/// and, under `--continue`, on the deadlock TLC finds where that error left `x = 2` with no
+/// successor, with TLC's totals there, match
 #[test]
 fn several_overflows_from_one_state_agree_across_cpu_backends() {
     struct Case {
@@ -11499,12 +11502,14 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
             255,
             Some("DivA"),
         ),
-        case("MultiOverflow", &["--continue"], "error", 255, None),
+        // TLC -continue finds `x = 2` deadlocked after DivA raised before any successor,
+        // and stops there (exit 11) before NoY1 fails a level later
+        case("MultiOverflow", &["--continue"], "deadlock", 11, None),
         // TLC meets DivA's error first and exits 255; the violation in its level is not
         // surely TLC's, so the run stops on the error
         case("MultiOverflowInv", &[], "error", 255, None),
         case("MultiOverflowInv", &["--no-deadlock"], "error", 255, None),
-        case("MultiOverflowInv", &["--continue"], "violation", 12, None),
+        case("MultiOverflowInv", &["--continue"], "deadlock", 11, None),
     ];
     for Case {
         cfg,
@@ -11537,7 +11542,28 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
                 assert_eq!(v["error"]["action"], a, "{at}: {v}");
             }
             if flags == ["--continue"] {
-                assert_eq!(counts(&v), (12, 60, 4), "{at}: {v}");
+                // TLC's 26 generated, 9 distinct and 3 left on the queue, at depth 3
+                let bfs = &v["compiled_bfs"];
+                let at_stop = [
+                    &bfs["distinct"],
+                    &bfs["generated"],
+                    &bfs["queue"],
+                    &bfs["depth"],
+                ];
+                assert_eq!(
+                    at_stop.map(|n| n.as_u64()),
+                    [Some(9), Some(26), Some(3), Some(3)],
+                    "{at}: {v}"
+                );
+                assert_eq!(
+                    v["error_before_stop"]["kind"], "next_evaluation",
+                    "{at}: {v}"
+                );
+                assert_eq!(
+                    v["invariants_before_stop"],
+                    serde_json::json!([]),
+                    "{at}: {v}"
+                );
             }
             seen.push((backend, verdict(&v)));
         }

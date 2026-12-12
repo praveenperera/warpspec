@@ -186,6 +186,9 @@ pub struct Draft {
     /// What Print and PrintT printed, in the order TLC prints it, one line each: the ASSUMEs'
     /// and constant definitions' lines, then the search's
     pub prints: Vec<String>,
+    /// How many of `prints`, from the first, startup printed before any search
+    /// ([`Draft::set_startup_prints`])
+    pub startup_prints: usize,
     /// Why the check did not run on its GPU backend, when it could not
     pub gpu_ineligible: Option<Ineligible>,
     pub model_summary: Option<String>,
@@ -287,6 +290,7 @@ impl Draft {
             view_error: None,
             rebuild: None,
             continue_search: false,
+            startup_prints: 0,
             stopped_dfid: None,
             stopped_bfs: None,
             init_generated: None,
@@ -312,6 +316,50 @@ impl Draft {
         self.trace = None;
         self.lasso_trace = None;
         self.trace_text = None;
+    }
+
+    /// Puts what startup printed before any search in `prints`, which a stopped report keeps
+    /// as TLC prints it before any verdict
+    pub fn set_startup_prints(&mut self, prints: Vec<String>) {
+        self.startup_prints = prints.len();
+        self.prints = prints;
+    }
+
+    /// Leaves a check that ended stopped with no part of an answer, once nothing after the
+    /// search can change that: no trace, totals but a compiled stop's partial ones, simulation,
+    /// interpreter verdict or print the search made. The finalizers' report stays only where
+    /// it says why they stopped the check. A search that ran out of room (`kind` capacity)
+    /// keeps what it printed on the way, as it printed it before it stopped
+    pub fn close_stop(&mut self, kind: crate::outcome::StopKind) {
+        self.clear_trace();
+        self.trace_bare_end = false;
+        self.rebuild = None;
+        self.view_error = None;
+        self.alias = None;
+        self.trace_dumps.clear();
+        self.stopped_dfid = None;
+        if self
+            .stopped_bfs
+            .as_ref()
+            .and_then(crate::outcome::StopTotals::compiled)
+            .is_none()
+        {
+            self.stopped_bfs = None;
+        }
+        self.simulation = None;
+        if self.tier0.as_ref().is_some_and(|t| t.outcome.answered()) {
+            self.tier0 = None;
+        }
+        if kind != crate::outcome::StopKind::Capacity {
+            self.prints.truncate(self.startup_prints);
+        }
+        if !self
+            .postcondition
+            .as_ref()
+            .is_some_and(PostconditionReport::explains_stop)
+        {
+            self.postcondition = None;
+        }
     }
 
     /// Drops the public verdict-derived outputs (traces, the rebuild and VIEW errors, stop
@@ -345,14 +393,9 @@ impl Report {
         self.verdict.exit_code(self.draft.mode)
     }
 
-    pub fn to_json(&self) -> Value {
-        // a --continue run reports its first failure as the default run reports its only one
-        let primary = match &self.verdict {
-            Verdict::Violations { found, .. } => Some(found.primary().failure.verdict()),
-            _ => None,
-        };
-        let verdict = primary.as_ref().unwrap_or(&self.verdict);
-        let (violation, error) = match verdict {
+    /// The `violation` and `error` fields of the JSON report for `verdict`
+    fn verdict_json(&self, verdict: &Verdict) -> (Value, Value) {
+        match verdict {
             Verdict::Passed(_)
             | Verdict::Simulated
             | Verdict::Deadlock
@@ -497,7 +540,17 @@ impl Report {
                 json!({ "kind": s.kind, "message": s.message, "hint": s.hint }),
             ),
             Verdict::Violations { .. } => unreachable!("replaced by its primary failure"),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        // a --continue run reports its first failure as the default run reports its only one
+        let primary = match &self.verdict {
+            Verdict::Violations { found, .. } => Some(found.primary().failure.verdict()),
+            _ => None,
         };
+        let verdict = primary.as_ref().unwrap_or(&self.verdict);
+        let (violation, error) = self.verdict_json(verdict);
         let stats = self
             .verdict
             .stats()
@@ -560,10 +613,11 @@ impl Report {
             out["symmetry_liveness"] = s.to_json();
         }
         if self.draft.continue_search {
-            if let Some(crate::outcome::StopTotals::Interrupted { before, .. }) =
-                &self.draft.stopped_bfs
-            {
-                out["invariants_before_stop"] = json!(before);
+            if let Some(crate::outcome::StopTotals::Interrupted(stop)) = &self.draft.stopped_bfs {
+                out["invariants_before_stop"] = json!(stop.before_names());
+                if let Some(e) = &stop.raised {
+                    out["error_before_stop"] = self.verdict_json(&Verdict::Error(e.clone())).1;
+                }
             }
             out["violations"] = match &self.verdict {
                 Verdict::Violations { found, .. } => found
@@ -661,11 +715,13 @@ impl Report {
         for line in &self.draft.runner_log {
             println!("{line}");
         }
-        if let Some(crate::outcome::StopTotals::Interrupted { before, .. }) =
-            &self.draft.stopped_bfs
-        {
-            for name in before {
+        if let Some(crate::outcome::StopTotals::Interrupted(stop)) = &self.draft.stopped_bfs {
+            for name in stop.before_names() {
                 println!("Invariant {name} is violated.");
+            }
+            // TLC printed the error computing the deadlocked state's successors first
+            if let Some(e) = &stop.raised {
+                println!("Error: {}", describe(&Verdict::Error(e.clone())));
             }
         }
         if let Some(a) = &self.draft.alias {

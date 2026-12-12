@@ -551,6 +551,9 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
                 if let Some(replay) = &stop.replay {
                     v["replay"] = replay.clone();
                 }
+                if stop.deadlock_after_raise {
+                    v["stop_deadlock"] = json!(true);
+                }
                 "stop"
             } else if k.failures.iter().any(|(f, _)| stop.before.contains(f)) {
                 "before"
@@ -594,6 +597,9 @@ struct StopTotals {
     pruned: Option<Value>,
     /// What TLC's replay of the state it expanded met, where an invariant's error stopped it
     replay: Option<Value>,
+    /// A failed build stopped the state's expansion before Next generated any successor, with
+    /// deadlock checking, so TLC finds the state deadlocked too where the build raised
+    deadlock_after_raise: bool,
 }
 
 /// The first failure TLC's -continue stops at past Init's states, found by exploring again
@@ -688,7 +694,8 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, candidates
                 let replay = step.replay_seen(s, &from, depth + 1).map(|r| r.json());
                 let traced = candidates.iter().any(|c| c.matches(depth, s, failure, step.stop_state.as_ref(), action));
                 let build = action.and_then(OverflowAction::failed).map(|f| f.violation());
-                return Some(StopTotals { failure, traced, build, totals, before, state, pruned, replay });
+                let deadlock_after_raise = step.deadlock_after_raise;
+                return Some(StopTotals { failure, traced, build, totals, before, state, pruned, replay, deadlock_after_raise });
             }
             for c in candidates.iter_mut() {
                 c.advance(depth, s, &step.next[start..]);
@@ -1396,8 +1403,9 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs, candidat
         }
         match path.map(|p| p.and_then(|p| {
             let r = trace::render::<P>(&p, k.inv, PrunedChecks::Checked)?;
-            // a state path alone cannot prove the register history of a runtime model
-            if P::meta().runtime.is_none() && !p.states.is_empty()
+            // a state path alone cannot prove the register history of a model that writes
+            // registers as it runs; one that only prints or reads leaves none to prove
+            if P::meta().runtime.as_ref().is_none_or(|r| !r.one_worker) && !p.states.is_empty()
                 && stops_tlc(p.target, k.inv)
                 && p.recover.iter().all(|r| r.clean(t.max_set_size))
             {

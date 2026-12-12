@@ -9,8 +9,8 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::{json as parse, run};
-use crate::support::{Run, arg, check_every_run, write_spec};
+use crate::harness::{AUTO_COLD, json as parse, run};
+use crate::support::{Run, arg, check_every_run, tlc, write_spec};
 
 /// The trace's variable records, or `None` when the report has no trace
 fn trace(v: &Value) -> Option<Vec<Value>> {
@@ -390,8 +390,8 @@ fn a_deadlock_replays_possible_witnesses_before_finalizers() {
     }
 }
 
-/// `x = 1` fails to evaluate `Next` a level before `x = 2` asks TLC to stop, with deadlock
-/// checking off so the error alone stops TLC
+/// `x = 1` fails to evaluate `Next` before it generates a successor, a level before `x = 2`
+/// asks TLC to stop
 const ERROR_FIRST: &str = r#"---- MODULE M ----
 EXTENDS Naturals, TLC
 VARIABLE x
@@ -407,27 +407,56 @@ Post == PrintT(<<"POST", TLCGet("level")>>)
 ====
 "#;
 
-/// TLC stops at the error with or without `-continue` (exit 255; 3 generated, 3 distinct,
-/// 1 left), prints the trace through the `ALIAS`, and neither replays `_POSSIBLE` witnesses
-/// nor runs the POSTCONDITION. `--continue` refuses `_POSSIBLE`, which only the plain search
-/// counts
+/// With deadlock checking off, TLC stops at the error with or without `-continue` (exit 255;
+/// 3 generated, 3 distinct, 1 left), prints the trace through the `ALIAS`, and neither replays
+/// `_POSSIBLE` witnesses nor runs the POSTCONDITION. With it on, `-continue` goes on from the
+/// error to find the state deadlocked, since Next generated nothing from it, and stops there
+/// (exit 11, same totals and trace) after printing the error, then runs the POSTCONDITION
+/// (`<<"POST", 0>>`). `--continue` refuses `_POSSIBLE`, which only the plain search counts
 #[test]
 fn an_error_before_a_runtime_effect_runs_no_finalizers() {
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Late\nALIAS Alias\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
-    let possible = format!("{cfg}_POSSIBLE Never\n");
+    let on = "INIT Init\nNEXT Next\nINVARIANT Late\nALIAS Alias\nPOSTCONDITION Post\n";
+    let off = format!("{on}CHECK_DEADLOCK FALSE\n");
+    let possible = format!("{off}_POSSIBLE Never\n");
     let only = "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search";
     for (what, cfg, extra) in [
-        ("continue", cfg, &["--continue", "--threads", "1"][..]),
+        (
+            "continue",
+            off.as_str(),
+            &["--continue", "--threads", "1"][..],
+        ),
         ("_POSSIBLE", possible.as_str(), &["--threads", "1"][..]),
+        ("deadlock", on, &["--continue", "--threads", "1"][..]),
+        (
+            "deadlock without a trace",
+            on,
+            &["--continue", "--threads", "1", "--no-trace"][..],
+        ),
     ] {
+        let deadlock = what.starts_with("deadlock");
         for (run, code, v) in check_every_run(ERROR_FIRST, cfg, &[], extra) {
             let at = format!("{what} on {run:?}: {v}");
             match run {
-                Run::JitCompact | Run::JitSpill if what == "continue" => {
-                    assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
+                Run::JitCompact | Run::JitSpill if what == "_POSSIBLE" => {
+                    assert_stop(&at, code, &v, "usage", only, false);
                 }
                 Run::JitCompact | Run::JitSpill => {
-                    assert_stop(&at, code, &v, "usage", only, false);
+                    assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
+                }
+                _ if deadlock => {
+                    assert_eq!(code, Some(11), "{at}");
+                    assert_eq!(v["result"], "deadlock", "{at}");
+                    assert_eq!(v["error_before_stop"]["kind"], "next_evaluation", "{at}");
+                    assert_eq!(v["invariants_before_stop"], json!([]), "{at}");
+                    assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
+                    let want = if extra.contains(&"--no-trace") {
+                        None
+                    } else {
+                        alias_trace()
+                    };
+                    assert_eq!(trace(&v), want, "{at}");
+                    let post = json!(["<<\"POST\", 0>>"]);
+                    assert_eq!(v["postcondition"]["printed"], post, "{at}");
                 }
                 _ => {
                     assert_eq!(code, Some(255), "{at}");
@@ -436,6 +465,9 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
                     assert_eq!(trace(&v), alias_trace(), "{at}");
                     assert!(v["postcondition"].is_null(), "{at}");
                     assert_eq!(v["prints"], json!([]), "{at}");
+                    if what == "continue" {
+                        assert_eq!(v["invariants_before_stop"], json!([]), "{at}");
+                    }
                 }
             }
         }
@@ -449,6 +481,137 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
             only
         };
         assert_stop(&at, code, &v, "usage", message, false);
+    }
+}
+
+/// `x = 10` breaks `Early` a level before `x = 1` deadlocks, and `x = 12` breaks `Late` a
+/// level after it; under `Raise`, `x = 1` first fails to evaluate `Next`. The POSTCONDITION
+/// prints the search's statistics and the length of the counterexample it reads, and holds
+/// only on a two-state counterexample
+const STOP_STATS: &str = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, FiniteSets, TLCExt
+VARIABLE x
+Init == x = 0
+Grow == \/ x = 0 /\ x' \in {1, 10}
+        \/ x \in 10..12 /\ x' = x + 1
+Raise == Grow \/ (x = 1 /\ x' = 1 \div (x - 1))
+Early == x # 10
+Late == x # 12
+Stats == TLCGet("stats")
+Post == /\ PrintT(<<"POST", Stats.distinct, Stats.generated, Stats.queue, Stats.diameter,
+                    Cardinality(CounterExample.state)>>)
+        /\ Cardinality(CounterExample.state) = 2
+====
+"#;
+
+/// TLC's `-continue` stops at the deadlock at `x = 1` (exit 11; 3 generated, 3 distinct, 1
+/// left), having printed `Early`, and after the error first where `Next` raises one, and
+/// never reaches `Late`. Its POSTCONDITION reads the statistics and counterexample of that
+/// stop: `<<"POST", 3, 3, 1, 2, 2>>`, which holds. Every run that takes `--continue` gives
+/// them too, `--no-trace` included, which drops only the report's trace, and so does the TLC
+/// adapter, in TLC's order
+#[test]
+fn a_continued_deadlock_gives_its_postcondition_the_stop() {
+    let post = "<<\"POST\", 3, 3, 1, 2, 2>>";
+    for next in ["Grow", "Raise"] {
+        let cfg = format!("INIT Init\nNEXT {next}\nINVARIANT Early Late\nPOSTCONDITION Post\n");
+        for traced in [true, false] {
+            let mut extra = vec!["--continue", "--threads", "1"];
+            if !traced {
+                extra.push("--no-trace");
+            }
+            for (run, code, v) in check_every_run(STOP_STATS, &cfg, &[], &extra) {
+                let at = format!("{next} traced {traced} on {run:?}: {v}");
+                if matches!(run, Run::JitCompact | Run::JitSpill) {
+                    assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false);
+                    continue;
+                }
+                assert_eq!(code, Some(11), "{at}");
+                assert_eq!(v["result"], "deadlock", "{at}");
+                assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
+                assert_eq!(v["invariants_before_stop"], json!(["Early"]), "{at}");
+                let raised = &v["error_before_stop"]["kind"];
+                match next {
+                    "Raise" => assert_eq!(raised, "next_evaluation", "{at}"),
+                    _ => assert!(raised.is_null(), "{at}"),
+                }
+                let want = traced.then(|| vec![json!({"x": 0}), json!({"x": 1})]);
+                assert_eq!(trace(&v), want, "{at}");
+                assert_eq!(v["postcondition"]["printed"], json!([post]), "{at}");
+                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{at}");
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        write_spec(dir.path(), "M", STOP_STATS, &cfg);
+        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+            let at = format!("{next} through tlc on {backend}: {text}");
+            assert_eq!(code, Some(11), "{at}");
+            let mut want = vec!["Error: Invariant Early is violated."];
+            if next == "Raise" {
+                want.push("Error: Evaluating Next failed");
+            }
+            want.extend([
+                "Error: Deadlock reached.",
+                post,
+                "3 states generated, 3 distinct states found, 1 states left on queue.",
+            ]);
+            let mut from = 0;
+            for line in want {
+                let found = text[from..]
+                    .find(line)
+                    .unwrap_or_else(|| panic!("{line}: {at}"));
+                from += found + line.len();
+            }
+            assert!(!text.contains("Late"), "{at}");
+        }
+    }
+}
+
+/// `x = 5` breaks `Early` as an initial state, its successor `x = 6` breaks `Mid`, and `x = 1`
+/// then fails to evaluate `Next` before `x = 10` asks TLC to stop
+const INIT_ORIGIN: &str = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in {0, 5}
+Next == \/ x = 0 /\ x' \in {1, 10}
+        \/ x = 5 /\ x' = 6
+        \/ x = 1 /\ x' = 1 \div (x - 1)
+        \/ x = 10 /\ TLCSet("exit", TRUE) /\ x' = 11
+Early == x # 5
+Mid == x # 6
+====
+"#;
+
+/// TLC's `-continue` prints `Early` as a violation by the initial state before it finishes
+/// computing them, then `Mid` and the error after (exit 255; 5 generated, 5 distinct, 2
+/// left), as the TLC adapter does on every compiled backend
+#[test]
+fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Early\nINVARIANT Mid\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_spec(dir.path(), "M", INIT_ORIGIN, cfg);
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+        let at = format!("{backend}: {text}");
+        assert_eq!(code, Some(255), "{at}");
+        let mut from = 0;
+        for line in [
+            "Computing initial states...",
+            "Error: Invariant Early is violated by the initial state:",
+            "x = 5",
+            "Finished computing initial states: 2 distinct states generated",
+            "Error: Invariant Mid is violated.",
+            "Error: Evaluating Next failed",
+            "5 states generated, 5 distinct states found, 2 states left on queue.",
+        ] {
+            let found = text[from..]
+                .find(line)
+                .unwrap_or_else(|| panic!("{line}: {at}"));
+            from += found + line.len();
+        }
+        assert!(!text.contains("Invariant Early is violated.\n"), "{at}");
     }
 }
 
@@ -510,4 +673,39 @@ fn a_declined_interpreter_check_leaves_nothing_of_its_search() {
             }
         }
     }
+
+    // the declined check's state dump goes with it: a file already at the path keeps what it
+    // held, and none is made where there was none
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "M", REDRAW, cfg);
+    let kept = dir.path().join("kept.dump");
+    std::fs::write(&kept, "KEEP").expect("write the old dump");
+    let fresh = dir.path().join("fresh.dump");
+    for dump in [&kept, &fresh] {
+        let out = crate::harness::tier0(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--json",
+            "--no-cache",
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            "1",
+            "--dump-states",
+            arg(dump),
+        ])
+        .output()
+        .expect("run warpspec");
+        let v = parse(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        assert!(v["dump_states"].is_null(), "{v}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&kept).expect("the old dump"),
+        "KEEP"
+    );
+    assert!(!fresh.exists());
 }

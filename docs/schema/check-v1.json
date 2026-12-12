@@ -213,8 +213,12 @@
     },
     "invariants_before_stop": {
       "type": "array",
-      "description": "With --continue, the names of invariants known to have failed before the first confirmed stop. An evaluation error or encoding overflow can stop the search before an unsupported runtime operation. An empty list means no invariant failed earlier. The field is absent when the order is unknown. The partial counts in `compiled_bfs` describe the compiled search up to the stop.",
+      "description": "With --continue, the names of the invariants that failed before the search stopped where TLC's -continue stops: at the first deadlock, evaluation error, encoding overflow or unsupported runtime operation. An empty list means no invariant failed earlier. The field is absent when the order is unknown. The counts in `stopped_bfs` or `compiled_bfs` describe the search up to the stop, which a POSTCONDITION reads too.",
       "items": { "type": "string" }
+    },
+    "error_before_stop": {
+      "description": "With --continue, the error evaluating the next-state action TLC prints at a state before it finds that state deadlocked, where Next generated no successor before the error, and stops there with the deadlock",
+      "$ref": "#/$defs/eval_error"
     },
     "coverage": {
       "type": "array",

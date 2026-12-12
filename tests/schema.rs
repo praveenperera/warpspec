@@ -178,14 +178,16 @@ fn every_kind_of_report_matches_the_schema() {
             "--cpu",
             "--continue",
         ],
-        12,
-        "violation",
+        11,
+        "deadlock",
     );
-    assert!(
-        continued["violations"]
-            .as_array()
-            .is_some_and(|f| f.len() >= 2)
+    // TLC's -continue meets NotTwo at x = 2, then stops at the deadlock at x = 11
+    assert_eq!(
+        continued["invariants_before_stop"],
+        serde_json::json!(["NotTwo"])
     );
+    assert_eq!(continued["compiled_bfs"]["distinct"], 5);
+    assert_eq!(continued["compiled_bfs"]["queue"], 1);
 
     let dot = target().join("schema-test.dot");
     let diagnosed = check(
@@ -373,7 +375,12 @@ fn every_kind_of_report_matches_the_schema() {
         255,
         "error",
     );
-    assert_eq!(skipped["violations"][0]["kind"], "next_evaluation");
+    // TLC's -continue stops at the error, after the successor x = 3 x = 2 generated first,
+    // so it finds no deadlock there (4 generated, 4 distinct, 1 left)
+    assert_eq!(skipped["error"]["kind"], "next_evaluation");
+    assert_eq!(skipped["invariants_before_stop"], serde_json::json!([]));
+    assert_eq!(skipped["compiled_bfs"]["generated"], 4);
+    assert_eq!(skipped["compiled_bfs"]["queue"], 1);
 
     // TLC's integer errors under --tlc-ints carry fields of their own
     let ints = "tests/specs/tlc_ints";
@@ -619,6 +626,83 @@ Post == PrintT(<<"POST", Pick>>)
         assert_eq!(report["error"]["kind"], "generation", "{report:#}");
         assert!(report["compiled_bfs"].is_null(), "{report:#}");
     }
+}
+
+/// Under `--continue`, `x = 1` fails to evaluate `Next` before it generates a successor and
+/// TLC finds it deadlocked: the report names the error beside the deadlock, and a
+/// POSTCONDITION that reads the counterexample of that stop runs on it. With the trace cut
+/// short of the deadlock, the interpreter's check stops at the POSTCONDITION it cannot give
+/// that counterexample, and leaves none of the search it ran in its report
+#[test]
+fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Raise.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Raise ----
+EXTENDS Naturals, TLC, FiniteSets, TLCExt
+VARIABLE x
+Init == x = 0
+Next == \/ x = 0 /\ x' \in {1, 10}
+        \/ x = 1 /\ x' = 1 \div (x - 1)
+        \/ x = 10 /\ x' = 11
+Early == x # 10
+Post == Cardinality(CounterExample.state) = 2
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Early\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    let base = [
+        spec.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        "--cpu",
+        "--continue",
+        "--threads",
+        "1",
+        "--cpu-backend",
+    ];
+    for backend in ["interp", "jit"] {
+        let args = [&base[..], &[backend]].concat();
+        let report = check_tier0(&v, &args, &[], 11, "deadlock");
+        assert_eq!(
+            report["error_before_stop"]["kind"], "next_evaluation",
+            "{report:#}"
+        );
+        assert_eq!(
+            report["invariants_before_stop"],
+            serde_json::json!(["Early"]),
+            "{report:#}"
+        );
+        assert_eq!(
+            report["trace"].as_array().map(Vec::len),
+            Some(2),
+            "{report:#}"
+        );
+        assert_eq!(
+            report["postcondition"]["checked"][0]["outcome"], "true",
+            "{report:#}"
+        );
+    }
+
+    let args = [&base[..], &["interp", "--trace-limit", "1"]].concat();
+    let report = check_tier0(&v, &args, &[], 1, "stopped");
+    assert_closed_stop(&report, 0);
+    assert_eq!(report["error"]["kind"], "generation", "{report:#}");
+    let said = report["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("POSTCONDITION reads as CounterExample"),
+        "{report:#}"
+    );
+    assert!(report["compiled_bfs"].is_null(), "{report:#}");
+    assert!(report.get("invariants_before_stop").is_none(), "{report:#}");
+    assert!(report.get("error_before_stop").is_none(), "{report:#}");
 }
 
 #[test]

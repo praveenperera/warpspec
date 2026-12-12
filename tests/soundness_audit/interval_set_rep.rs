@@ -1453,7 +1453,6 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
 // Reversing the order reaches exit first, before the later assertion or Late
 #[test]
 fn continued_effects_respect_mixed_failure_order() {
-    use crate::harness::counts;
     use crate::support::tlc;
     let tla = r#"---- MODULE Mixed ----
 EXTENDS Naturals, TLC
@@ -1567,12 +1566,19 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
             );
         }
     }
+    // TLC finds Plain true everywhere and Late false at x = 4 (exit 12; 13 generated, 12
+    // distinct), but the compiled Plain leaves the encoding at x = 2, which no wider layout
+    // holds. That is where the ordered replay places the first stop it cannot judge, so the
+    // check stops there rather than answer past it
     let (p, c) = model("Next", "Plain");
     let (code, v) = check(&p, &c, "jit", &opts);
-    assert_eq!(code, Some(12), "{v}");
-    assert_eq!(counts(&v), (12, 13, 12), "{v}");
-    assert_eq!(v["violation"]["property"], "Late", "{v}");
-    assert_eq!(v["trace"][4]["vars"]["x"], 4, "{v}");
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    assert_eq!(v["error"]["invariant"], "Plain", "{v}");
+    assert_eq!(v["compiled_bfs"]["generated"], 3, "{v}");
+    assert_eq!(v["invariants_before_stop"], serde_json::json!([]), "{v}");
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+    assert!(!v.to_string().contains("Late"), "{v}");
     let (p, c) = model("Next", "Before");
     let (code, v) = check(&p, &c, "jit", &opts);
     assert_eq!(code, Some(1), "{v}");

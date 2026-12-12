@@ -468,9 +468,9 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         opts.generator.init = crate::generator::InitStates::Emitted;
     }
     let hide_trace = opts.no_trace;
-    if opts.no_trace
-        && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search))
-    {
+    // a POSTCONDITION reads the counterexample TLC passes it, which a continued search's
+    // deadlock has too, so the search keeps it while the report hides it
+    if opts.no_trace && (opts.generator.ints == Ints::Tlc || postconditions) {
         opts.no_trace = false;
     }
     // the flags a cold check's tier 0 ran beside, under which `interp::warm` looks for the
@@ -721,6 +721,11 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             && let Err(e) = settle_dump(stage, dump, &mut draft)
         {
             verdict = Verdict::Stopped(Stop::new(StopKind::Runner, e));
+        }
+        // whatever stopped the check, before or after its search, one rule leaves its report
+        // with no part of an answer
+        if let Verdict::Stopped(stop) = &verdict {
+            draft.close_stop(stop.kind);
         }
         drop(possible);
         draft.auto_widen = Some((log, widen::Room::of(&opts.generator)));
@@ -1940,7 +1945,7 @@ fn prepare_with_generate(
         // TLC's Init check order (e.g. --simulate checks invariants before a CONSTRAINT error)
         Err(f) => {
             refuse_init_cut(opts, f.init_cut)?;
-            report.prints = f.prints;
+            report.set_startup_prints(f.prints);
             report.generator_effects = Some(f.effects);
             return Ok(Prep::Done(*f.verdict));
         }
@@ -1999,7 +2004,7 @@ fn prepare_with_generate(
     // what follows, which TLC's -continue checks too, and which its -dfid and -simulate,
     // computing all of Init first, partly do
     refuse_init_cut(opts, generated.init_cut)?;
-    report.prints = generated.prints.clone();
+    report.set_startup_prints(generated.prints.clone());
     report.overflow_sites = generated.sites.clone();
     report.no_next_action = generated.no_next_action;
     report.effects = !generated.effects.is_empty();

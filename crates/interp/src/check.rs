@@ -3148,21 +3148,45 @@ impl<'m, 'p> Search<'m, 'p> {
                 cause,
                 successor,
             });
-            if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
+            // TLC's -continue checks the state for a deadlock once `doNextFailed` returns, and
+            // stops at it where Next generated no successor before the error: an incomplete
+            // successor or a constraint's error comes after TLC generated the successor
+            let deadlock_after = self.cont.is_some()
+                && count == 0
+                && self.prog.check_deadlock
+                && self.checks == Checks::All
+                && cause.pruner().is_none()
+                && cause != NextCause::Incomplete;
+            if self.cont.is_some() {
                 let (_, trace) = self.failed(broken)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
+                let deadlocked = match deadlock_after {
+                    true => Some(self.render(&self.path(&At::Kept(i)), Head::Deadlock)?),
+                    false => None,
+                };
+                let level = self.nodes[i as usize].level;
                 let mut cont = self.cont.take().expect("checked Some");
+                // the deadlock TLC stops at takes its totals, recorded after the error
                 cont.record(
                     crate::diag::ContinueKind::NextError {
                         action: f.action.map(|a| a.to_string()),
                         cause,
                     },
-                    self.nodes[i as usize].level,
+                    level,
                     (depth, at as u64, count),
-                    Some(snap),
+                    deadlocked.is_none().then(|| snap.clone()),
                     || trace,
                 );
+                if let Some(t) = deadlocked {
+                    cont.record(
+                        crate::diag::ContinueKind::Deadlock,
+                        level,
+                        (depth, at as u64, 0),
+                        Some(snap),
+                        || Some(t),
+                    );
+                }
                 return Ok(Some((Verdict::Continued(cont.finish()), None)));
             }
             let steps = self.stopped_steps(&s, None);
