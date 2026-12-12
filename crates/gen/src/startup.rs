@@ -1404,7 +1404,12 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
             // one whose Java fails fails in TLC too, and so does one whose evaluation fails as
             // TLC's does; one calling Java the generator does not reproduce is TLC's to decide,
             // so it is refused below rather than reported as TLC's failure
-            if why.starts_with(EVAL_ERROR) || g.builtins.take_failed() {
+            if let Some(detail) = cv::eval_message(&why) {
+                return Err(
+                    Rejected::Assumption(format!("ASSUME at {at}: {EVAL_ERROR}{detail}")).into(),
+                );
+            }
+            if g.builtins.take_failed() {
                 return Err(Rejected::Assumption(format!("ASSUME at {at}: {why}")).into());
             }
             // not TLC's error, so no `Rejected::Assumption`, which warpspec reports as TLC's

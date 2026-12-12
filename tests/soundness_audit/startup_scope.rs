@@ -8,7 +8,9 @@
 //! was confirmed with TLC 2026.11.28
 
 use crate::harness::{AUTO_COLD, counts, json, run};
-use crate::support::{BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, write_spec};
+use crate::support::{
+    BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, tlc, write_spec,
+};
 
 const INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
@@ -123,12 +125,15 @@ fn a_temporal_definition_is_not_computed_at_startup() {
     );
 }
 
+fn register_spec(body: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{body}\n====\n"
+    )
+}
+
 fn register_case(backend: &str, body: &str, cfg: &str, exit: i32) -> serde_json::Value {
     let dir = tempfile::tempdir().expect("temp dir");
-    let tla = format!(
-        "---- MODULE M ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{body}\n====\n"
-    );
-    let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+    let (spec, conf) = write_spec(dir.path(), "M", &register_spec(body), cfg);
     let out = run(&[
         "check",
         arg(&spec),
@@ -157,12 +162,33 @@ fn a_folded_named_write_has_no_checker() {
             let body = format!("{def}\nASSUME Dropped /\\ TLCGet(\"s:d\") = 3");
             let v = register_case(backend, &body, NO_INV_CFG, 10);
             assert_eq!(v["error"]["kind"], "assumption", "{v}");
+            let message = v["error"]["message"].as_str().unwrap();
             assert!(
-                v["error"]["message"].as_str().unwrap().contains("s:d"),
+                message.starts_with("Error: ASSUME at ") && message.contains("s:d"),
                 "{v}"
             );
+            assert!(!message.contains('\u{1f}'), "{v}");
+            assert!(message.ends_with('.') && !message.ends_with(".."), "{v}");
             assert!(v["trace"].is_null(), "{v}");
+            let dir = tempfile::tempdir().unwrap();
+            write_spec(dir.path(), "M", &register_spec(&body), NO_INV_CFG);
+            let (exit, text) = tlc(dir.path(), backend, &["-tool", "M"]);
+            assert_eq!(exit, Some(10), "{text}");
+            assert!(text.contains("@!@!@STARTMSG 2105:"), "{text}");
+            let detail = message.strip_prefix("Error: ").unwrap();
+            assert!(text.lines().any(|line| line == detail), "{text}");
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", &register_spec("ASSUME FALSE"), NO_INV_CFG);
+        let (exit, text) = tlc(dir.path(), backend, &["-tool", "M"]);
+        assert_eq!(exit, Some(10), "{text}");
+        assert!(text.contains("@!@!@STARTMSG 2104:"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("Assumption ") && line.ends_with(" is false.")),
+            "{text}"
+        );
 
         let inv = r#"Dropped == TLCSet("s:d", 3)
 Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;

@@ -1186,6 +1186,16 @@ fn print_diagnostics(draft: &Draft) {
     }
 }
 
+/// An assumption failure for both CLIs. Some evaluator messages already
+/// include their final period
+pub(crate) fn assumption_message(message: &str) -> String {
+    let mut text = message.to_string();
+    if !text.ends_with('.') {
+        text.push('.');
+    }
+    text
+}
+
 /// One line naming what happened, in TLC's words where TLC has them
 pub fn describe(v: &Verdict) -> String {
     match v {
@@ -1213,7 +1223,7 @@ pub fn describe(v: &Verdict) -> String {
         },
         Verdict::Deadlock => "Error: Deadlock reached.".to_string(),
         Verdict::PostconditionFailed { message, .. } => format!("Error: {message}"),
-        Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::Assumption(m)) => format!("Error: {}", assumption_message(m)),
         Verdict::Error(EvalError::Invariant { name: n, .. } | EvalError::ContinuedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed."),
         Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
         Verdict::Error(EvalError::PrunedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed on a successor CONSTRAINT or ACTION_CONSTRAINT prunes."),

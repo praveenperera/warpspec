@@ -2508,10 +2508,10 @@ fn failure(
             };
             let mut msg = match e {
                 // TLC tells a false ASSUME (2104) from one it could not evaluate (2105)
-                EvalError::Assumption(m) if m.ends_with(" is false") => {
-                    error(2104, format!("{m}."))
+                EvalError::Assumption(m) => {
+                    let code = if m.ends_with(" is false") { 2104 } else { 2105 };
+                    error(code, report::assumption_message(m))
                 }
-                EvalError::Assumption(m) => error(2105, format!("{m}.")),
                 // TLC reports the pruned successor's error as it does a kept one's, then fails
                 // to fingerprint that successor as it prints the trace
                 EvalError::Invariant { name: n, .. }
