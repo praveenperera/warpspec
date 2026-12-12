@@ -91,7 +91,7 @@ pub(crate) fn search<P: Spec, E: Engine<P::Fp>>(eng: &mut E, cfg: &Config, threa
     let seed_checks = crate::init_order::stop_first::<P>(gate)?;
     let init_faults = Faults { err: 0, inv: 0 };
     let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>(), seed_checks };
-    let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;
+    let (t, report, paused) = tier::search(eng as &mut dyn Engine<P::Fp>, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
 }
 
@@ -177,7 +177,7 @@ pub(crate) fn resume<P: Spec<Fp = u64>, E: Engine>(eng: &mut E, store: Store, ra
     // Init's pruned failures, when this is Init's level, are among the handed-over counts, and
     // the plain search's walk over Init checked its states with their effects before it
     let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default(), orbits: orbits::<P>(), seed_checks: SeedChecks::Checked };
-    let (t, report, paused) = tier::resume(eng, &shape, store, ram, threads, h, ck.map(|c| c as &mut dyn Checkpoints))?;
+    let (t, report, paused) = tier::resume(eng as &mut dyn Engine, &shape, store, ram, threads, h, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
 }
 

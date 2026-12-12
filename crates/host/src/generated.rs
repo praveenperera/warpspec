@@ -113,6 +113,15 @@ pub trait Spec: 'static {
     fn narrow<V: Narrow<Self>>(v: V) -> Option<V::Out>
     where
         Self: Sized;
+    /// Runs `v`, which only a 128-bit key can run, when this model's key is the 128-bit
+    /// fingerprint ([`Wide`]); None for a 64-bit model so 64-bit models never instantiate wide
+    /// spill code
+    fn wide<V: WideKey<Self>>(_: V) -> Option<V::Out>
+    where
+        Self: Sized,
+    {
+        None
+    }
     fn slot_of(fp: u64, cap: u64) -> u64;
     /// Sets the bits of the state atoms that hold in `s`, an initial state when `init` is set;
     /// nonzero names an atom that failed
@@ -185,6 +194,15 @@ pub trait Narrow<P: Spec> {
         P: Spec<Fp = u64>;
 }
 
+/// A computation that only a model keyed on the 128-bit fingerprint runs, such as full-key
+/// spill storage. A model runs it through [`Spec::wide`], which a 64-bit model answers with None
+pub trait WideKey<P: Spec> {
+    type Out;
+    fn run(self) -> Self::Out
+    where
+        P: Spec<Fp = Fp128>;
+}
+
 /// The model `P` keyed on 128-bit fingerprints (`--fp128`): `P::fingerprint` beside
 /// `P::fingerprint_hi`. It behaves exactly as `P` does but for the key its sets hold, so a
 /// 64-bit collision that would merge two states keeps them apart
@@ -246,6 +264,10 @@ impl<P: Spec> Spec for Wide<P> {
 
     fn narrow<V: Narrow<Self>>(_: V) -> Option<V::Out> {
         None
+    }
+
+    fn wide<V: WideKey<Self>>(v: V) -> Option<V::Out> {
+        Some(v.run())
     }
 
     #[inline(always)]
@@ -4817,7 +4839,7 @@ impl WithModel for CpuBfs<'_> {
             SafetyPlan::Spill(nb, cfg) => {
                 let run = SpillSearch { inline: args.inline, threads, tables: crate::spill::cpu::Tables { slots: level, buckets: nb }, cfg: &cfg, ck, deadlock: args.deadlock::<P>(), gate };
                 let run = if wide_spill {
-                    crate::spill::cpu::run_full::<P>(run.inline, run.threads, run.tables, run.cfg, run.ck, run.deadlock, run.gate)
+                    P::wide(run).expect("wide spill search")
                 } else {
                     P::narrow(run).expect("narrow spill search")
                 };
@@ -4880,6 +4902,17 @@ impl<P: Spec> Narrow<P> for SpillSearch<'_> {
         P: Spec<Fp = u64>,
     {
         crate::spill::cpu::run::<P>(self.inline, self.threads, self.tables, self.cfg, self.ck, self.deadlock, self.gate)
+    }
+}
+
+impl<P: Spec> WideKey<P> for SpillSearch<'_> {
+    type Out = Result<Value>;
+
+    fn run(self) -> Result<Value>
+    where
+        P: Spec<Fp = Fp128>,
+    {
+        crate::spill::cpu::run_full::<P>(self.inline, self.threads, self.tables, self.cfg, self.ck, self.deadlock, self.gate)
     }
 }
 
