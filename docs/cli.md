@@ -66,6 +66,8 @@ A search that runs longer than 2 seconds shows its progress on stderr. Each repo
 
 The interpreter reports counts during serial and parallel breadth-first searches. Counts include only work the search has accepted. They can stay the same while workers process a batch. If a search restarts after progress appears, the CLI names the new backend and explains the count reset before the next progress report or the final totals. A promotion means the interpreter reached a limit. It can continue while the generator runs. If the generator refuses the model, the next progress report gives the reason.
 
+If a caller reads stdout before stderr, a full stderr pipe can cause `check` to omit progress lines and notes. The verdict and totals still go to stdout.
+
 For example, [SymQueue](../tests/specs/tier0/SymQueue.tla) keeps an empty queue. Its type permits a function that maps `p1` to `0` and `p2` to `FALSE`. Swapping the keys under `SYMMETRY` can require TLC to compare an integer with a Boolean. The generator cannot prove that every permitted value and its images are pairwise comparable. It refuses the model. The interpreter checks the values the search reaches.
 
 On Unix, SIGTERM during an interpreter search prints the latest partial counts to the progress stream if it is writable. If a pipe is full, the process skips the line and exits without waiting for a reader. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
@@ -137,7 +139,11 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 
 ## `warpspec tlc`
 
-`warpspec tlc` takes TLC's own options and prints TLC's messages in TLC's order, framed with TLC's message codes under `-tool`. It prints `Progress(...)` on stdout after 3 seconds and then every minute. `WARPSPEC_PROGRESS_INTERVAL=SECS` sets both delays. Under `-tool`, the interpreter uses message 2200 for progress and 1000 for a generator refusal, a search restart or partial counts on SIGTERM. Scripts and tools written for `java tlc2.TLC` can run it instead:
+`warpspec tlc` takes TLC's own options and prints TLC's messages in TLC's order, framed with TLC's message codes under `-tool`. It prints `Progress(...)` on stdout after 3 seconds and then every minute. `WARPSPEC_PROGRESS_INTERVAL=SECS` sets both delays. Under `-tool`, the interpreter uses message 2200 for progress and 1000 for a generator refusal, a search restart or partial counts on SIGTERM.
+
+Progress can appear while startup output is pending. Only the selected run writes `ASSUME` output to stdout or `-userFile`. The announcement that TLC is computing initial states follows that output. With `-continue`, the initial-state total waits for the report so that any initial violations appear first.
+
+Scripts and tools written for `java tlc2.TLC` can run it instead:
 
 ```bash
 warpspec tlc -workers auto -config MC.cfg MySpec.tla

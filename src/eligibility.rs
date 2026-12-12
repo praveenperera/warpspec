@@ -131,7 +131,7 @@ pub fn refuse(opts: &CheckOptions, report: &mut Draft, gpu: Gpu, blockers: Vec<B
     // whose places the stop's one line leaves out, are listed first
     if opts.progress && blockers.len() > 1 {
         for line in lines(gpu, &blockers, &[]) {
-            eprintln!("warpspec: {}", line.replace("{lead}", "error: --gpu"));
+            crate::progress::diagnostic(line.replace("{lead}", "error: --gpu"));
         }
     }
     let message = format!("--gpu: {}", summary(gpu, &blockers));
@@ -170,7 +170,7 @@ fn cpu_rerun(opts: &CheckOptions) -> String {
 fn print(opts: &CheckOptions, lead: &str, gpu: Gpu, blockers: &[Blocker]) {
     if opts.progress {
         for line in lines(gpu, blockers, &hints(blockers)) {
-            eprintln!("warpspec: {}", line.replace("{lead}", lead));
+            crate::progress::diagnostic(line.replace("{lead}", lead));
         }
     }
 }

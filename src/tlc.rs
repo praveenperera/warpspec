@@ -1138,7 +1138,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
         started,
         finished: SystemTime::now(),
     };
-    let live = live.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let live = *live.lock().unwrap_or_else(PoisonError::into_inner);
     let lines = prints.divert(messages(&report, &inv, &clock, &live));
     print!("{}", render(&lines, inv.tool));
     ExitCode::from(if inv.continue_search {
@@ -1252,15 +1252,16 @@ const TLC_FIRST_PROGRESS: Duration = Duration::from_secs(3);
 const TLC_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What `warpspec tlc` printed while the search ran, which the closing messages leave out
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Live {
-    /// The messages up to the search's start, printed with the first progress report
-    pub head: bool,
-    /// How many of the draft's Print lines went with them
-    pub prints: usize,
-    /// The initial states' count went with them, as a breadth-first search had started its
-    /// first level or a depth-first one its first iteration
-    pub init: bool,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Live {
+    #[default]
+    Pending,
+    /// The opening went out, but the winning search still owns the ASSUME prints
+    AwaitingPrints,
+    /// Startup prints and the BFS Init announcement went out
+    Searching { prints: usize },
+    /// The initial states' count went out too
+    Counted { prints: usize },
 }
 
 /// TLC's message that the initial states are computed: `init` distinct of the `generated`
@@ -1333,23 +1334,35 @@ impl progress::Render for Progress {
     ) {
         let mut out = Lines(Vec::new());
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        if !live.head {
+        if *live == Live::Pending {
             head(&mut out, header, &self.inv, self.started);
-            live.head = true;
-            live.prints = header.prints.len();
+            *live = Live::AwaitingPrints;
+        }
+        if *live == Live::AwaitingPrints
+            && let Some(prints) = &header.prints
+        {
+            out.0.extend(prints.iter().cloned().map(Line::Output));
+            if header.mode == Mode::Exhaustive {
+                out.push(init_start());
+            }
+            *live = Live::Searching {
+                prints: prints.len(),
+            };
         }
         if let Some(notice) = &tick.notice {
             out.push(Msg::new(CODE_GENERAL, Class::Info, notice.clone()));
         }
-        match (live.init, snap) {
+        match (*live, snap) {
             (
-                false,
+                Live::Searching { prints },
                 progress::Snapshot::Bfs {
                     init: Some(n),
                     init_generated,
                     ..
                 },
-            ) => {
+            ) if !self.inv.continue_search => {
+                // under -continue only the closing report has the initial violations,
+                // which TLC prints before the count
                 out.push(init_done(
                     InitTotals {
                         distinct: *n,
@@ -1357,11 +1370,11 @@ impl progress::Render for Progress {
                     },
                     SystemTime::now(),
                 ));
-                live.init = true;
+                *live = Live::Counted { prints };
             }
-            (false, progress::Snapshot::Dfid { init: Some(n), .. }) => {
+            (Live::Searching { prints }, progress::Snapshot::Dfid { init: Some(n), .. }) => {
                 out.push(dfid_init_done(*n));
-                live.init = true;
+                *live = Live::Counted { prints };
             }
             _ => {}
         }
@@ -1383,17 +1396,16 @@ impl progress::Render for Progress {
     }
 }
 
-/// The messages TLC prints before its search, as the first progress report finds them: the
-/// version, how it searches, SANY's, its start and warnings, the ASSUMEs' prints, and for a
-/// breadth-first search that it computes the initial states
+/// The messages before ASSUME output, safe to print even during speculation
 fn head(out: &mut Lines, header: &progress::Header, inv: &Invocation, started: SystemTime) {
     out.push(version());
     searching(out, header, inv, true);
     out.push(Msg::new(2220, Class::Info, "Starting SANY..."));
     opening(out, header, inv, started);
-    if header.mode == Mode::Exhaustive {
-        out.push(Msg::new(2189, Class::Info, "Computing initial states..."));
-    }
+}
+
+fn init_start() -> Msg {
+    Msg::new(2189, Class::Info, "Computing initial states...")
 }
 
 /// A TLC progress report of `snap` at `now`; a breadth-first search's rates are per minute
@@ -1669,8 +1681,7 @@ fn searching(out: &mut Lines, header: &progress::Header, inv: &Invocation, live:
     }
 }
 
-/// SANY's end, the start of the check, the warnings for ignored options and the prints
-/// before the search
+/// SANY's end, the start of the check and the warnings for ignored options
 fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started: SystemTime) {
     // SANY emits stale PlusCal translation warnings during syntax parsing (even with -nowarning)
     for w in &header.pcal_warnings {
@@ -1704,11 +1715,6 @@ fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started
                 format!("{flag} is ignored: {why}."),
             ));
         }
-    }
-    // TLC prints the ASSUMEs' lines here, though the Init and Next lines it prints later, as
-    // it computes the states, which the draft does not tell apart
-    for line in &header.prints {
-        out.push(Line::Output(line.clone()));
     }
 }
 
@@ -1774,17 +1780,18 @@ fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: 
 fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live: &Live) {
     let draft = &report.draft;
     let verdict = &report.verdict;
-    if live.head {
-        // the search's own prints, after the ones printed before it
-        for line in draft.prints.iter().skip(live.prints) {
-            out.push(Line::Output(line.clone()));
-        }
-    } else {
+    if *live == Live::Pending {
         out.push(version());
         if !head_until_search(out, report, inv, clock) {
             return;
         }
     }
+    let prints = match *live {
+        Live::Pending | Live::AwaitingPrints => 0,
+        Live::Searching { prints } | Live::Counted { prints } => prints,
+    };
+    out.0
+        .extend(draft.prints.iter().skip(prints).cloned().map(Line::Output));
     let now = timestamp(clock.finished, ' ');
     // TLC checks the ASSUMEs, sets up the liveness checks, and refuses an INVARIANT above state
     // level and the PROPERTYs it cannot build a tableau for, before it computes any state
@@ -1814,12 +1821,14 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     };
     if searched && dfid {
         // TLC's depth-first search announces Init only once it is done
-        if let (false, Some(s)) = (live.init, counted) {
+        if !matches!(live, Live::Counted { .. })
+            && let Some(s) = counted
+        {
             out.push(dfid_init_done(s.search.init.distinct));
         }
     } else if searched && draft.mode != Mode::Simulate {
-        if !live.head {
-            out.push(Msg::new(2189, Class::Info, "Computing initial states..."));
+        if matches!(live, Live::Pending | Live::AwaitingPrints) {
+            out.push(init_start());
         }
         // -continue reports an initial state's failure as Init finds it, before its total
         if let Verdict::Violations { found, .. } = verdict {
@@ -1828,7 +1837,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             }
         }
         let closed = closing(verdict, draft, searched);
-        if let (false, Some(init)) = (live.init, closed.and_then(|s| s.init)) {
+        if !matches!(live, Live::Counted { .. })
+            && let Some(init) = closed.and_then(|s| s.init)
+        {
             out.push(init_done(init, clock.finished));
         }
     }

@@ -435,12 +435,12 @@ impl Setup<'_> {
                 return Ok((nvrtc, None));
             }
             if self.progress {
-                eprintln!(
-                    "warpspec: downloading NVRTC {} ({} MB) from {}",
+                crate::progress::diagnostic(format!(
+                    "downloading NVRTC {} ({} MB) from {}",
                     release.version,
                     release.megabytes(),
                     release.url
-                );
+                ));
             }
             let dir = install(release, self.cache_root, self.fetch)?;
             match (self.locate)(&managed, self.capability) {

@@ -21,7 +21,6 @@
 //! interpreter, within the cold check's default state limit, which error TLC raises; the
 //! compiled runners tell a standard module's error apart too, so the two agree on its exit
 
-use std::io::IsTerminal;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1102,12 +1101,10 @@ fn run(
             move |prints, symmetry| {
                 header.symmetry_warning = symmetry.is_some_and(|s| s.tableau.is_empty())
                     && request.is_some_and(|r| r.mode == SymmetryLiveness::Orbits);
-                // a discarded attempt must never write to TLC's -userFile
-                header.prints = if how.speculative() {
-                    Vec::new()
-                } else {
-                    print_lines(prints)
-                };
+                // a discarded attempt must never write to TLC's -userFile. Tell the
+                // renderer when prints are pending so Init cannot overtake them
+                header.prints =
+                    (!how.speculative() || prints.is_empty()).then(|| print_lines(prints));
                 let mut live = crate::progress::Interpreter::start(header);
                 move |counts| live.record(counts)
             },
@@ -1124,12 +1121,7 @@ fn run(
     };
     let declined = |report: &mut Draft, outcome, why: String| {
         if opts.progress {
-            let clear = if std::io::stderr().is_terminal() {
-                "\r\x1b[2K"
-            } else {
-                ""
-            };
-            eprintln!("{clear}warpspec: interpreter {outcome}: {why}");
+            crate::progress::diagnostic(format!("interpreter {outcome}: {why}"));
         }
         report.tier0 = Some(tier0(outcome, Some(why)));
         Ok(None)

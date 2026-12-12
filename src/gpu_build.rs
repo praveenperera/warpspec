@@ -40,10 +40,10 @@ pub fn tree(plan: &BuildPlan, tc: &GpuToolchain, model: &Path) -> Result<Tree, B
     runtime::write_gpu_src_manifest(&dir).map_err(|e| io("stamp the GPU sources", e))?;
 
     if plan.progress {
-        eprintln!(
-            "warpspec: building {} PTX for {} with cuda-oxide (minutes for a large model)",
+        crate::progress::diagnostic(format!(
+            "building {} PTX for {} with cuda-oxide (minutes for a large model)",
             tc.arch, tc.device
-        );
+        ));
     }
     let ptx_tmp = plan.model_dir.join("ptx-out");
     if std::fs::symlink_metadata(&ptx_tmp).is_ok() {

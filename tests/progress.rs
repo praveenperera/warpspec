@@ -261,41 +261,51 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::process::Stdio;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
-    let (_unread, err) = std::io::pipe().expect("a pipe");
-    // a page of room fills after a few dozen progress lines
-    // SAFETY: fcntl on a pipe descriptor this function owns
-    let sized = unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-    assert!(sized >= 4096, "F_SETPIPE_SZ failed");
-    let mut child = warpspec(&[
-        "check",
-        "tests/specs/tlc/Grid.tla",
-        "--cpu",
-        "--threads",
-        "1",
-    ])
-    .env("WARPSPEC_PROGRESS_INTERVAL", "0.001")
-    .stdout(Stdio::piped())
-    .stderr(err)
-    .spawn()
-    .expect("run warpspec check");
-    let mut out = child.stdout.take().expect("stdout");
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    for backend in ["jit", harness::AUTO_COLD] {
+        let (mut unread, err) = std::io::pipe().expect("a pipe");
+        // a page of room fills after a few dozen progress lines
+        // SAFETY: fcntl on a pipe descriptor this function owns
+        let sized = unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        assert!(sized >= 4096, "F_SETPIPE_SZ failed");
+        let mut child = warpspec(&[
+            "check",
+            "tests/specs/tlc/Grid.tla",
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+        ])
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.0002")
+        .env("WARPSPEC_TIER0_RACE", "off")
+        .env("WARPSPEC_TIER0_MAX_STATES", "500000")
+        .env("WARPSPEC_TIER0_MAX_MS", "1000")
+        .stdout(Stdio::piped())
+        .stderr(err)
+        .spawn()
+        .expect("run warpspec check");
+        let status = wait_for_exit(&mut child, Duration::from_secs(30));
         let mut text = String::new();
-        let _ = out.read_to_string(&mut text);
-        let _ = tx.send(text);
-    });
-    let text = rx.recv_timeout(Duration::from_secs(120));
-    // the progress thread may still sit on the full pipe, so the process is ended either way
-    let _ = child.kill();
-    let _ = child.wait();
-    let Ok(text) = text else {
-        panic!("warpspec check never finished its report with stderr full");
-    };
-    assert!(text.contains("No error has been found"), "{text}");
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        let mut log = String::new();
+        unread.read_to_string(&mut log).unwrap();
+        assert_eq!(status.code(), Some(0), "{backend}: {text}\n{log}");
+        assert!(text.contains("No error has been found"), "{text}");
+        assert!(text.contains("Cranelift JIT"), "{text}");
+        assert!(text.contains("1656441 distinct states found"), "{text}");
+        assert!(log.len() >= 3900, "{backend}: {log}");
+        assert_eq!(
+            log.contains("[interpreter]"),
+            backend == harness::AUTO_COLD,
+            "{log}"
+        );
+    }
 }
 
 /// Run a private copy so the long search can use a larger bound
@@ -329,6 +339,160 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
             panic!("search did not exit within {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Extend the cycle so that even optimized builds report progress after Init
+fn live_tlc(name: &str, tool: bool, user_file: bool) -> (String, String) {
+    use std::fs::{File, copy, read_to_string, write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = repo().join("tests/specs/tlc");
+    let cfg = if name == "Prints" {
+        "Prints.cfg"
+    } else {
+        "InitBadInv.cfg"
+    };
+    copy(fixtures.join(cfg), dir.path().join(cfg)).unwrap();
+    let tla = format!("{name}.tla");
+    let source = read_to_string(fixtures.join(&tla)).unwrap();
+    let (before, next) = source.split_once("Next == ").unwrap();
+    let (_, after) = next.split_once('\n').unwrap();
+    let after = after.replace("Inv == x < 5", "Inv == x # 5");
+    write(
+        dir.path().join(tla),
+        format!("{before}Next == x' = (x + 1) % 10000\n{after}"),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.current_dir(dir.path())
+        .args(["tlc", "-workers", "1", "-config", cfg])
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_TIER0")
+        .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_TIER0_MAX_MS", "10000")
+        .env("WARPSPEC_TIER0_MAX_STATES", "20000")
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.001");
+    if name == "InitBad" {
+        cmd.arg("-continue").env("WARPSPEC_CPU_BACKEND", "interp");
+    }
+    if tool {
+        cmd.arg("-tool");
+    }
+    let file = dir.path().join("user.txt");
+    if user_file {
+        cmd.arg("-userFile").arg(&file);
+    }
+    let output = dir.path().join("out");
+    let mut child = cmd
+        .arg(name)
+        .stdout(File::create(&output).unwrap())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(20));
+    let text = read_to_string(output).unwrap();
+    assert_eq!(status.code(), Some(0), "{text}");
+    let (live, _) = text
+        .split_once("Model checking completed")
+        .expect("verdict");
+    assert!(live.contains("CPU (interpreter)"), "{text}");
+    assert!(
+        live.lines()
+            .any(|line| line.starts_with("Progress(") && !line.starts_with("Progress(0)")),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("Computing initial states...").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("Finished computing initial states:").count(),
+        1,
+        "{text}"
+    );
+    (text, read_to_string(file).unwrap_or_default())
+}
+
+#[test]
+fn live_assume_prints_precede_init_and_are_written_once() {
+    let prints = "\"hello\"\n<<1, \"a\">>  TRUE\n";
+    for tool in [false, true] {
+        for diverted in [false, true] {
+            let (text, file) = live_tlc("Prints", tool, diverted);
+            let (startup, search) = text.split_once("Computing initial states...").unwrap();
+            let (_, startup) = startup.split_once("Starting... (").unwrap();
+            assert_eq!(file, if diverted { prints } else { "" });
+            assert_eq!(
+                startup.matches(prints).count(),
+                usize::from(!diverted),
+                "{text}"
+            );
+            assert_eq!(
+                text.matches("\"hello\"").count(),
+                usize::from(!diverted),
+                "{text}"
+            );
+            assert_eq!(
+                text.matches("<<1, \"a\">>").count(),
+                usize::from(!diverted),
+                "{text}"
+            );
+            assert!(
+                !search.contains("hello") && !search.contains("<<1,"),
+                "{text}"
+            );
+            assert!(
+                search.contains("10001 states generated, 10000 distinct states found"),
+                "{text}"
+            );
+            if tool {
+                let f = frames(&text.replace(prints, ""));
+                let codes: Vec<_> = f
+                    .iter()
+                    .map(|(code, _)| *code)
+                    .filter(|c| *c != 2200)
+                    .collect();
+                assert_eq!(
+                    codes,
+                    [
+                        2262, 2187, 2220, 2219, 2185, 2189, 2190, 2193, 2199, 2194, 2186
+                    ]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn live_continue_reports_initial_violations_before_init_totals() {
+    for tool in [false, true] {
+        let (text, _) = live_tlc("InitBad", tool, false);
+        let (_, init) = text.split_once("Computing initial states...").unwrap();
+        let (init, search) = init
+            .split_once("Finished computing initial states: 2 distinct")
+            .unwrap();
+        let error = "Invariant Inv is violated by the initial state:\nx = 5";
+        assert!(init.contains(error), "{text}");
+        assert_eq!(text.matches(error).count(), 1, "{text}");
+        assert!(
+            search.contains("10002 states generated, 10000 distinct states found"),
+            "{text}"
+        );
+        if tool {
+            let codes: Vec<_> = frames(&text)
+                .into_iter()
+                .map(|(code, _)| code)
+                .filter(|c| *c != 2200)
+                .collect();
+            assert_eq!(
+                codes,
+                [
+                    2262, 2187, 2220, 2219, 2185, 2189, 2107, 2190, 2193, 2199, 2194, 2186
+                ]
+            );
+        }
     }
 }
 

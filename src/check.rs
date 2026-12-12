@@ -518,7 +518,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             let tried = log.steps.pop().expect("a widening led to this run");
             if let Some((&to, rest)) = n.rest.split_first() {
                 let step = widen::Step { to, ..tried };
-                eprintln!("warpspec: {}", step.describe());
+                crate::progress::diagnostic(step.describe());
                 opts.generator = to.apply(&n.flags);
                 log.steps.push(step);
                 narrow = Some(Narrow {
@@ -550,7 +550,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
                             to,
                         };
                         // stderr either way, as the rerun changes what the report describes
-                        eprintln!("warpspec: {}", step.describe());
+                        crate::progress::diagnostic(step.describe());
                         let flags = opts.generator.clone();
                         opts.generator = to.apply(&flags);
                         log.steps.push(step);
@@ -1869,10 +1869,7 @@ fn prepare_with_generate(
     if matches!(backend, Backend::Cpu) && opts.frontier.is_some() {
         // only the auto choice gets here: clap refuses --frontier with --cpu
         let n = "--frontier sizes the GPU frontier; the CPU run ignores it".to_string();
-        if opts.progress {
-            eprintln!("warpspec: note: {n}");
-        }
-        report.notes.push(n);
+        note_to(report, opts, n);
     }
     describe(report, opts, &backend);
     if opts.dfid.is_some() && matches!(opts.threads, Threads::Fixed(n) if n.get() > 1) {
@@ -1969,10 +1966,7 @@ fn prepare_with_generate(
         }
     });
     for n in &generated.notes {
-        if opts.progress {
-            eprintln!("warpspec: note: {n}");
-        }
-        report.notes.push(n.clone());
+        note_to(report, opts, n.clone());
     }
     // only the breadth-first search records a graph for the liveness pass; the others check the
     // PROPERTIES on concrete behaviors or refuse temporal ones
@@ -3265,7 +3259,7 @@ pub(crate) fn without_trace(
 
 pub(crate) fn note_to(report: &mut Draft, opts: &CheckOptions, n: String) {
     if opts.progress {
-        eprintln!("warpspec: note: {n}");
+        crate::progress::diagnostic(format!("note: {n}"));
     }
     report.notes.push(n);
 }

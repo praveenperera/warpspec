@@ -14,7 +14,8 @@
 pub(crate) mod interrupt;
 
 use std::io::{IsTerminal, Write};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -82,8 +83,8 @@ pub struct Header {
     pub threads: Option<usize>,
     pub device: Option<String>,
     pub mode: Mode,
-    /// What Print and PrintT printed before the search, as the ASSUMEs printed it
-    pub prints: Vec<String>,
+    /// Startup output, withheld while a speculative search could still discard it
+    pub prints: Option<Vec<String>>,
     /// Stale PlusCal translation warnings detected during module loading
     pub pcal_warnings: Vec<String>,
     /// TLC would warn that symmetry during liveness checking may miss violations
@@ -129,7 +130,7 @@ impl Header {
             threads: draft.threads,
             device: draft.device.clone(),
             mode: draft.mode,
-            prints: draft.prints.clone(),
+            prints: Some(draft.prints.clone()),
             pcal_warnings: draft.pcal_warnings.clone(),
             symmetry_warning: draft
                 .symmetry_liveness
@@ -143,10 +144,9 @@ impl Header {
 #[derive(Default)]
 struct Meter {
     output: Output,
+    diagnostics: Option<Sender<String>>,
     /// Changes only when counts restart, never when a pause adjusts the clock
     attempt: u64,
-    /// A reporter is running, so the searches should publish
-    active: bool,
     header: Option<Header>,
     /// When the search started, which schedules the first report
     started: Option<Instant>,
@@ -162,8 +162,8 @@ struct Meter {
 
 static METER: Mutex<Meter> = Mutex::new(Meter {
     output: Output::Check,
+    diagnostics: None,
     attempt: 0,
-    active: false,
     header: None,
     started: None,
     latest: None,
@@ -177,8 +177,8 @@ impl Meter {
         // a short attempt may end before the reporter wakes. Keep its identity
         // and destination until the next attempt or the final report
         *self = Self {
-            active: self.active,
             output: self.output,
+            diagnostics: self.diagnostics.take(),
             attempt: self.attempt,
             header: self.header.take(),
             ..Self::default()
@@ -207,7 +207,19 @@ fn meter() -> MutexGuard<'static, Meter> {
 
 /// Whether a reporter wants counts, so the runner should be asked for its lines
 pub fn active() -> bool {
-    meter().active
+    meter().diagnostics.is_some()
+}
+
+/// Send search diagnostics to the same writer as progress. A caller reading stdout
+/// first may leave stderr full until it gets the verdict
+pub(crate) fn diagnostic(message: impl Into<String>) {
+    let message = message.into();
+    let sender = meter().diagnostics.clone();
+    if let Some(sender) = sender {
+        let _ = sender.send(message);
+    } else {
+        eprintln!("warpspec: {message}");
+    }
 }
 
 /// The CLI that owns progress and the partial counts on interruption
@@ -280,7 +292,7 @@ impl Drop for Interpreter {
 /// over, its counts and clock with it
 pub fn search_starts(draft: &Draft) {
     let mut m = meter();
-    if !m.active {
+    if m.diagnostics.is_none() {
         return;
     }
     let header = Header::of(draft);
@@ -303,7 +315,7 @@ pub fn not_searching(d: Duration) {
 /// Notes that the search stands still while its counterexample is built
 pub(crate) fn pause() {
     let mut m = meter();
-    if m.active {
+    if m.diagnostics.is_some() {
         m.paused.get_or_insert_with(Instant::now);
     }
 }
@@ -313,7 +325,7 @@ fn record(s: Snapshot) {
 }
 
 fn record_in(m: &mut Meter, mut s: Snapshot) {
-    if !m.active {
+    if m.diagnostics.is_none() {
         return;
     }
     // a count after a pause is a search going on, whose clock leaves the pause out
@@ -497,17 +509,8 @@ impl Cadence {
 
 /// Runs the background thread that shows progress, until it drops
 pub struct Reporter {
-    state: Arc<(Mutex<Thread>, Condvar)>,
+    done: Receiver<()>,
     thread: Option<JoinHandle<()>>,
-}
-
-/// What the reporter and its thread tell each other
-#[derive(Default)]
-struct Thread {
-    /// The search is over; stop reporting
-    stop: bool,
-    /// The thread has finished, its last write done
-    done: bool,
 }
 
 /// Longest wait to notice a change of search
@@ -517,13 +520,18 @@ const FINISH_WAIT: Duration = Duration::from_millis(500);
 
 impl Reporter {
     pub fn start(mut render: Box<dyn Render>, cadence: Cadence, output: Output) -> Self {
+        let (sender, diagnostics) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
         *meter() = Meter {
-            active: true,
             output,
+            diagnostics: Some(sender),
             ..Meter::default()
         };
-        let state = Arc::new((Mutex::new(Thread::default()), Condvar::new()));
-        let flag = Arc::clone(&state);
+        let clear = if std::io::stderr().is_terminal() {
+            "\r\x1b[2K"
+        } else {
+            ""
+        };
         let thread = std::thread::Builder::new()
             .name("progress".into())
             .spawn(move || {
@@ -534,15 +542,15 @@ impl Reporter {
                 loop {
                     let wait =
                         cadence.wait(due.map(|d| d.saturating_duration_since(Instant::now())));
-                    let (lock, cv) = &*flag;
-                    let t = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let (t, _) = cv
-                        .wait_timeout_while(t, wait, |t| !t.stop)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if t.stop {
-                        break;
+                    match diagnostics.recv_timeout(wait) {
+                        Ok(message) => {
+                            let mut err = crate::zero_rustc::inproc::own_stderr();
+                            let _ = writeln!(err, "{clear}warpspec: {message}");
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
                     }
-                    drop(t);
                     let (attempt, header, started, latest, paused) = {
                         let m = meter();
                         (
@@ -610,12 +618,10 @@ impl Reporter {
                 }
                 let restart = meter().pending_restart(reported);
                 render.finish(restart);
-                let (lock, cv) = &*flag;
-                lock.lock().unwrap_or_else(PoisonError::into_inner).done = true;
-                cv.notify_all();
+                let _ = finished.send(());
             })
             .ok();
-        Self { state, thread }
+        Self { done, thread }
     }
 }
 
@@ -625,18 +631,12 @@ impl Drop for Reporter {
             *meter() = Meter::default();
             return;
         };
-        let (lock, cv) = &*self.state;
-        let mut t = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        t.stop = true;
-        cv.notify_all();
+        // disconnect after the last diagnostic, leaving the restart information
+        // available until the writer has finished
+        meter().diagnostics = None;
         // a write to a pipe no one drains blocks the thread for good, so the report must not
         // wait on it: past the deadline the thread is left to the process's exit
-        let (t, _) = cv
-            .wait_timeout_while(t, FINISH_WAIT, |t| !t.done)
-            .unwrap_or_else(PoisonError::into_inner);
-        let done = t.done;
-        drop(t);
-        if done {
+        if self.done.recv_timeout(FINISH_WAIT).is_ok() {
             let _ = handle.join();
         }
         *meter() = Meter::default();

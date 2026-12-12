@@ -249,7 +249,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         .cache
         .build_lock(|| {
             if plan.progress {
-                eprintln!("warpspec: waiting for another warpspec build to finish");
+                crate::progress::diagnostic("waiting for another warpspec build to finish");
             }
         })
         .map_err(|e| io("build lock", e))?;
@@ -305,10 +305,10 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         .map_err(|e| io("write models.rs", e.into()))?;
 
     if plan.progress {
-        eprintln!(
-            "warpspec: compiling the model runner ({} build)",
+        crate::progress::diagnostic(format!(
+            "compiling the model runner ({} build)",
             if plan.gpu.is_some() { "GPU" } else { "CPU" }
-        );
+        ));
     }
     let target = plan
         .cache
