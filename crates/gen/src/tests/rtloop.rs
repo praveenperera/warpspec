@@ -278,7 +278,10 @@ Next == UNCHANGED <<s, k>> /\
     let mut col = Collector::default();
     it.call("successors", &mut [to_val(&init[0])], Some(&mut col))
         .expect("successors");
-    assert_eq!(col.overflows, 1, "expected the domain error to stop the step");
+    assert_eq!(
+        col.overflows, 1,
+        "expected the domain error to stop the step"
+    );
     let fault = it
         .call(
             "fault",
@@ -326,7 +329,10 @@ Next == UNCHANGED <<s, k, j>> /\
     let mut col = Collector::default();
     it.call("successors", &mut [to_val(&init[0])], Some(&mut col))
         .expect("successors");
-    assert_eq!(col.overflows, 1, "expected the domain error to stop the step");
+    assert_eq!(
+        col.overflows, 1,
+        "expected the domain error to stop the step"
+    );
     let fault = it
         .call(
             "fault",
