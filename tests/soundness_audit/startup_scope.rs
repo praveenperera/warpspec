@@ -7,7 +7,7 @@
 //! `RandomElement` of a constant definition once there. Every verdict, count and print here
 //! was confirmed with TLC 2026.11.28
 
-use crate::harness::{counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, write_spec};
 
 const INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -129,6 +129,129 @@ fn a_temporal_definition_is_not_computed_at_startup() {
 fn a_startup_draw_is_kept_for_the_search() {
     let tla = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nC == RandomElement({1, 2})\nInit == x = C\nNext == x' = IF x = C THEN C + 2 ELSE C\nInv == x \\in {C, C + 2}\n====\n";
     assert_verdict("startup_draw", tla, INV_CFG, &[], Verdict::Ok(2, 3));
+}
+
+/// TLC keeps Pick through the search and the postcondition, so the equality always
+/// holds and its negation always fails, independently of the value drawn
+#[test]
+fn a_postcondition_cannot_redraw_a_startup_value() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (pick, op, exit) in [
+        ("RandomElement(1..1000)", "=", 0),
+        ("RandomElement(1..1000)", "#", 10),
+        ("7", "=", 0),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Pick == {pick}
+ASSUME PrintT(Pick)
+Init == x = 0
+Next == x < Pick /\ x' = x + 1
+Post == PrintT(<<TLCGet("distinct"), Pick>>) /\ TLCGet("distinct") {op} Pick + 1
+===="#
+        );
+        let cfg = format!("{NO_INV_CFG}POSTCONDITION Post\n");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--int-bits",
+                "12",
+                "--json",
+            ]);
+            let v = json(&out);
+            let prints = v["prints"].as_array().expect("startup prints");
+            assert_eq!(prints.len(), 1, "{backend}: {v}");
+            let n = prints[0].as_str().unwrap().parse::<u64>().unwrap();
+            assert!((1..=1000).contains(&n), "{backend}: {v}");
+            if pick == "7" {
+                assert_eq!(n, 7, "{backend}: {v}");
+            } else if backend == "interp" {
+                assert_eq!(out.status.code(), Some(1), "{v}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("random startup values"),
+                    "{v}"
+                );
+                assert!(v["postcondition"].is_null(), "{v}");
+                continue;
+            } else if backend == AUTO_COLD {
+                assert_ne!(v["cpu_backend"], "interp", "{v}");
+            }
+            assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
+            assert_eq!(counts(&v), (n + 1, n + 1, n + 1), "{backend}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                serde_json::json!([format!("<<{}, {n}>>", n + 1)]),
+                "{backend}: {v}"
+            );
+            if exit == 10 {
+                assert_eq!(v["violation"]["kind"], "postcondition", "{backend}: {v}");
+            }
+        }
+    }
+}
+
+/// An ALIAS needs the startup values only when there is a trace to render
+#[test]
+fn a_trace_cannot_redraw_a_startup_value() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Pick == RandomElement(1..1000)
+Init == x = Pick
+Next == UNCHANGED x
+Inv == x # Pick
+Show == [same |-> x = Pick]
+===="#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = format!("{INV_CFG}ALIAS Show\n");
+    let (spec, conf) = write_spec(dir.path(), "M", tla, &cfg);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let args = [
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--int-bits",
+            "12",
+            "--json",
+        ];
+        let out = run(&args);
+        let v = json(&out);
+        if backend == "interp" {
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("random startup values"),
+                "{v}"
+            );
+            let hidden = run(&[&args[..], &["--no-trace"]].concat());
+            let v = json(&hidden);
+            assert_eq!(hidden.status.code(), Some(12), "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert!(v["trace"].is_null(), "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            assert_eq!(v["trace"][0]["vars"]["same"], true, "{backend}: {v}");
+        }
+    }
 }
 
 /// Without `-seed`, substituting a `RandomElement` operator for a constant declared in an

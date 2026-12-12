@@ -115,6 +115,8 @@ pub enum Outcome {
     Promoted(Past),
     /// It does not evaluate the spec, or met an error the compiled pipeline reports
     Declined,
+    /// Only the compiled pipeline can share startup values with a later evaluation
+    CompiledReplay,
     /// The generator refused the spec and the interpreter checked it
     Fallback,
     /// Neither could check it
@@ -146,7 +148,7 @@ impl std::fmt::Display for Outcome {
         f.write_str(match self {
             Self::Checked => "checked",
             Self::Promoted(_) => "promoted",
-            Self::Declined => "declined",
+            Self::Declined | Self::CompiledReplay => "declined",
             Self::Fallback => "fallback",
             Self::Refused => "refused",
         })
@@ -180,14 +182,61 @@ fn effect_policy(how: Use, report: &Draft, replays: bool) -> warpspec_interp::Ef
     }
 }
 
-/// Whether the generator may evaluate part of the spec after the check whatever its verdict:
-/// the cfg's ALIAS over a trace, its VIEW for `-view`, or a POSTCONDITION
-fn replays_after(opts: &CheckOptions, inputs: &Inputs) -> bool {
-    crate::alias::configured(&inputs.cfg).is_some()
-        || (opts.trace_output.view
-            && warpspec_syntax::cfg::parse_file(&inputs.cfg).is_ok_and(|c| c.view.is_some()))
-        || crate::postcondition::Configured::read(&inputs.cfg).any()
+/// Evaluations that may need the generator after an interpreted search
+struct Replays {
+    trace: bool,
+    finalizers: bool,
 }
+
+/// Whether a fresh evaluator can see the same startup as the search
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    Unneeded,
+    Generator,
+    ChangedWorld,
+    Redraw,
+}
+
+impl Replays {
+    fn configured(opts: &CheckOptions, inputs: &Inputs) -> Self {
+        let cfg = warpspec_syntax::cfg::parse_file(&inputs.cfg).ok();
+        Self {
+            trace: cfg
+                .as_ref()
+                .is_some_and(|c| c.alias.is_some() || (opts.trace_output.view && c.view.is_some())),
+            finalizers: cfg.is_some_and(|c| !c.postconditions.is_empty() || !c.possible.is_empty()),
+        }
+    }
+
+    fn plan(
+        &self,
+        opts: &CheckOptions,
+        trace: bool,
+        verdict: &Verdict,
+        draws: Draws,
+        changed_world: bool,
+    ) -> Replay {
+        use crate::postcondition::Plan;
+        let mode = Mode::of(opts.simulate.is_some(), opts.dfid.is_some());
+        // the interpreter already checked _POSSIBLE witnesses during its search
+        let needed = (trace && self.trace)
+            || crate::explain::applies(verdict, opts.generator.ints == Ints::Tlc)
+            || Plan::for_run(mode, verdict, false, self.finalizers, false)
+                == Plan::WitnessAndFinalizers;
+        if !needed {
+            Replay::Unneeded
+        } else if changed_world {
+            Replay::ChangedWorld
+        } else if draws == Draws::Startup {
+            Replay::Redraw
+        } else {
+            Replay::Generator
+        }
+    }
+}
+
+const REDRAW: &str =
+    "an evaluation after the check cannot reuse the interpreter's random startup values";
 
 /// Whether tier 0 is turned off by `WARPSPEC_TIER0`
 pub(crate) fn disabled() -> bool {
@@ -368,30 +417,19 @@ fn after_check(
     opts: &CheckOptions,
     generator: &mut generator::CheckGenerator,
     inputs: &Inputs,
-    trace: bool,
-    verdict: &Verdict,
-    changed_world: bool,
+    replay: Replay,
     regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
-    // `-view` prints the trace as the cfg's VIEW of it, which the generator evaluates
-    let view = || {
-        opts.trace_output.view
-            && warpspec_syntax::cfg::parse_file(&inputs.cfg).is_ok_and(|c| c.view.is_some())
-    };
-    let needed = crate::explain::applies(verdict, opts.generator.ints == Ints::Tlc)
-        || (trace && (crate::alias::configured(&inputs.cfg).is_some() || view()))
-        || crate::postcondition::Configured::read(&inputs.cfg).any();
-    if !needed {
-        return Ok(None);
-    }
-    // the generator would read the files anew, past what tier 0's writes and processes
-    // changed, where TLC evaluates over what its startup read, which tier 0 keeps no record of
-    if changed_world {
-        return Err(Stop::new(
+    match replay {
+        Replay::Unneeded => return Ok(None),
+        Replay::Generator => {}
+        Replay::Redraw => return Err(Stop::new(StopKind::Generation, format!("unsupported by the interpreter: {REDRAW}"))
+            .with_hint("use --cpu-backend auto to compile the search and its later evaluations together")),
+        Replay::ChangedWorld => return Err(Stop::new(
             StopKind::Generation,
             "unsupported by the interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
         )
-        .with_hint("use --cpu-backend auto, which records what its startup read for the evaluations after it"));
+        .with_hint("use --cpu-backend auto, which records what its startup read for the evaluations after it")),
     }
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     let _ = generator.get()?;
@@ -620,14 +658,12 @@ pub(crate) fn fallback(
     let Some((why, recheck)) = handed_on(&v, report.mode) else {
         return v;
     };
-    // a cold check the interpreter declined already met the error and handed it on as one
-    // the compiled pipeline reports with the same exit code, or does not evaluate the spec
-    if recheck.bounded()
-        && report
-            .tier0
-            .as_ref()
-            .is_some_and(|t| t.outcome == Outcome::Declined)
-    {
+    // another interpretation would still lose the startup values on replay. A bounded
+    // recheck also cannot resolve an error the cold interpreter already declined
+    if report.tier0.as_ref().is_some_and(|t| {
+        t.outcome == Outcome::CompiledReplay
+            || (recheck.bounded() && t.outcome == Outcome::Declined)
+    }) {
         return v;
     }
     // an explicit --gpu is never answered on the CPU
@@ -921,6 +957,7 @@ fn run(
 ) -> Result<Option<Verdict>, Stop> {
     let start = Instant::now();
     let how = attempt.role();
+    let replays = Replays::configured(opts, inputs);
     let allow_modes = matches!(how, Use::Only | Use::Fallback);
     let dump_opt = matches!(attempt, Attempt::Only | Attempt::Fallback(_))
         .then(|| {
@@ -952,7 +989,7 @@ fn run(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        effects: effect_policy(how, report, replays_after(opts, inputs)),
+        effects: effect_policy(how, report, replays.trace || replays.finalizers),
         symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
             Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
             Some(SymmetryLiveness::Unreduced) | None => {
@@ -1072,9 +1109,7 @@ fn run(
             opts,
             generator,
             inputs,
-            report.trace.is_some(),
-            &v,
-            r.changed_world,
+            replays.plan(opts, report.trace.is_some(), &v, r.draws, r.changed_world),
             None,
         )?;
         return Ok(Some(v));
@@ -1285,6 +1320,30 @@ fn run(
         }
         return Ok(None);
     }
+    let past_limit = opts
+        .trace_limit
+        .is_some_and(|limit| r.stats.distinct > limit);
+    let lasso = match &r.verdict {
+        warpspec_interp::Verdict::LivenessViolated { lasso, .. } if !opts.no_trace => {
+            Some(lasso.clone())
+        }
+        _ => None,
+    };
+    let error = match &r.verdict {
+        warpspec_interp::Verdict::InvariantError { message, .. }
+        | warpspec_interp::Verdict::NextError { message, .. } => {
+            Some(format!("TLC's error: {message}"))
+        }
+        _ => None,
+    };
+    let totals = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
+    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
+    let trace = lasso.is_some() || (!opts.no_trace && !past_limit && r.trace.is_some());
+    let replay = replays.plan(opts, trace, &v, r.draws, r.changed_world);
+    // hand off before publishing this attempt's prints, trace or verdict
+    if how.speculative() && replay == Replay::Redraw {
+        return declined(report, Outcome::CompiledReplay, REDRAW.to_string());
+    }
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
     report.backend = Some("cpu");
@@ -1318,7 +1377,7 @@ fn run(
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states
     match (r.trace, opts.trace_limit) {
-        (Some(_), Some(limit)) if !opts.no_trace && r.stats.distinct > limit => {
+        (Some(_), Some(limit)) if !opts.no_trace && past_limit => {
             crate::check::note_to(
                 report,
                 opts,
@@ -1335,18 +1394,14 @@ fn run(
     }
     // the compiled pipeline's liveness pass renders its lasso from the graph it checked, with
     // no trace search, so --trace-limit leaves it be
-    if let warpspec_interp::Verdict::LivenessViolated { lasso, .. } = &r.verdict
-        && !opts.no_trace
-    {
-        report.lasso_trace = Some(lasso.json.clone());
-        report.trace_text = Some(lasso.text.clone());
+    if let Some(lasso) = lasso {
+        report.lasso_trace = Some(lasso.json);
+        report.trace_text = Some(lasso.text);
     }
-    if let warpspec_interp::Verdict::InvariantError { message, .. }
-    | warpspec_interp::Verdict::NextError { message, .. } = &r.verdict
-    {
-        crate::check::note_to(report, opts, format!("TLC's error: {message}"));
+    if let Some(error) = error {
+        crate::check::note_to(report, opts, error);
     }
-    report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
+    report.stopped_bfs = totals;
     if let Some(cov) = r.coverage {
         report.diagnostics.coverage = Some(crate::outcome::Coverage {
             actions: cov
@@ -1390,19 +1445,10 @@ fn run(
         }
     }
     report.possible_registers = r.possible;
-    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
     // Only pass final numeric registers when BFS completed cleanly with no trace recovery
     // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
     let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
-    *after = after_check(
-        opts,
-        generator,
-        inputs,
-        report.trace.is_some() || report.lasso_trace.is_some(),
-        &v,
-        r.changed_world,
-        regs,
-    )?;
+    *after = after_check(opts, generator, inputs, replay, regs)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
