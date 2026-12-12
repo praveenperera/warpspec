@@ -1388,6 +1388,28 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
 /// function read in both arms of an `IF`, beside `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["temporal"]);
+    if rng.chance(1, 10) {
+        let (prop, feature) = *rng.pick(&[
+            (r"TRUE \/ <>(x = 1)", "fold_before_assume"),
+            (r"\A i \in {} : x = i", "empty_before_assume"),
+            ("L :: [][x' = 0]_x", "action_before_assume"),
+        ]);
+        features.insert(feature);
+        let body = format!(
+            r"VARIABLE x
+ASSUME FALSE
+Init == x = 0
+Next == x' = 1
+Spec == Init /\ [][Next]_x
+Prop == {prop}
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n".into(),
+            features,
+        };
+    }
     let m = rng.range(3, 4);
     let mut body = String::new();
     let _ = writeln!(body, "VARIABLES x");
@@ -1799,6 +1821,9 @@ mod tests {
             (
                 Template::Temporal,
                 &[
+                    "fold_before_assume",
+                    "empty_before_assume",
+                    "action_before_assume",
                     "box",
                     "labeled_box",
                     "nested_box",

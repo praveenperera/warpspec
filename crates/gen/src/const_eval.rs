@@ -725,6 +725,11 @@ impl EffectBuiltins {
         self.0.borrow().workers()
     }
 
+    /// The mode TLC uses to set up the checker or simulator
+    pub fn run_mode(&self) -> RunMode {
+        self.0.borrow().config.mode
+    }
+
     pub fn value_vec_bound(&self) -> u64 {
         self.0.borrow().value_vec_bound()
     }

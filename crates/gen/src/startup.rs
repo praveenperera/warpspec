@@ -318,15 +318,25 @@ fn tableau(
     if skip_liveness {
         return Ok(());
     }
+    let simulating = matches!(g.builtins.run_mode(), const_eval::RunMode::Simulate { .. });
     let mut live = liveness::Live::classifying();
     let mut whole = true;
     for (n, d) in temporal {
-        whole &= live.property(g, n, &d.body, &None).is_ok();
+        let classified = live.property(g, n, &d.body, &None);
         if let Some((property, error)) = live.tlc_error.take() {
             return Err(Rejected::Temporal { property, error }.into());
         }
+        if let Err(why) = classified {
+            if simulating {
+                bail!("{why}");
+            }
+            whole = false;
+        }
     }
-    if whole && live.tautology() {
+    // ModelChecker rejects zero liveness checkers. Simulator still checks
+    // assumptions and walks traces. Both reject an empty bounded universal
+    // earlier, when SpecProcessor splits the configured properties
+    if !simulating && whole && live.tautology() {
         return Err(Rejected::Tautology.into());
     }
     if liveness::Live::exceeds_tlc_dnf_limit(g, spec_temporal) {

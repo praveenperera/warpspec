@@ -11,6 +11,7 @@
 - When the empty set is tested against a lazy filter, the generator evaluates the base set and leaves the predicate unevaluated, as TLC does.
 - A `POSTCONDITION` that writes a numbered register now reads its new value. Reading a stale value could give the opposite verdict.
 - Compiled checks now use the startup value of `TLCGetOrDefault` in constant definitions and register model values before decoding CBOR. This fixes reversed assumption results and duplicate CSV rows.
+- Simulation now checks assumptions and generates traces when a temporal property simplifies to true. An empty bounded universal in a configured property still gives exit 77.
 
 ## [0.4.0] - 2026-12-11
 
