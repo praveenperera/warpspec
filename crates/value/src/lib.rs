@@ -7,7 +7,12 @@
 //!   formatting (`write_tla`, `to_json`).
 //! - [`kind`]: TLC value-kind clash table (`Top`, `Clash`, `clash`), set representation lattice
 //!   (`SetRep`), and canonical enumeration limits.
-//! - [`error`]: evaluation fault taxonomy (`Fault`, `EvalErrorKind`) and TLC error markers.
+//! - [`error`]: evaluation fault taxonomy (`Fault`), its typed TLC exception classes
+//!   (`FaultClass`, `TlcException`), the TLC-error / refusal partition (`DeferredFault`,
+//!   `Refusal`), and the transitional string markers (`EVAL_ERROR`, `MODULE_MARK`) with a
+//!   lossless bridge (`Fault::from_marked`, `Fault::into_marked`).
+//! - [`obligation`]: proof obligations a value carries (`Carried`, `ObligationSet`,
+//!   `Obligation`) until evidence checked on the value (`Evidence`, `Facts`) discharges them.
 //! - [`list`]: thin-pointer reference-counted immutable slice with cached structural hash and
 //!   model-value flag.
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
@@ -17,11 +22,12 @@ pub mod error;
 pub mod kind;
 pub mod list;
 pub mod memory;
+pub mod obligation;
 pub mod val;
 
 pub use error::{
-    DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, MODULE_MARK, R, eval_error, eval_message,
-    module_error, unmarked,
+    DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK, R, Refusal,
+    TlcException, eval_error, eval_message, module_error, undefined_identifier, unmarked,
 };
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,
@@ -31,6 +37,7 @@ pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
 pub use memory::{
     ADMIT_FROM, BudgetedDeque, BudgetedString, BudgetedVec, Gate, Held, MemoryLimit, held,
 };
+pub use obligation::{Carried, Evidence, Facts, Obligation, ObligationSet, Site, Unmet};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, Listed,
     Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp, definitely_non_enumerable, eq,
