@@ -9,7 +9,6 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 use warpspec_lir::meta::{ModelMeta, Stop as KernelStop};
 
 use crate::check::CheckOptions;
-use crate::outcome::{Stop, StopKind};
 use crate::runner::Simulate;
 
 /// The kernels' error bits, as host/src/generated.rs numbers them
@@ -95,15 +94,18 @@ pub fn deadlock(opts: &CheckOptions, meta: &ModelMeta) -> bool {
     meta.check_deadlock && !opts.no_deadlock
 }
 
-/// The stop for a model whose PROPERTIES need the liveness pass, which a simulation does not
-/// run; the CPU runner refuses it in the same words
-pub fn liveness(opts: &CheckOptions, meta: &ModelMeta) -> Option<Stop> {
+/// The blocker for a model whose PROPERTIES the GPU's walks do not check: they check the
+/// invariants and deadlock, and the CPU runner also checks each step's `[][A]_v` conjuncts,
+/// the initial states' state predicates and each behavior's temporal properties. The default
+/// backend simulates such a model on the CPU, and `--gpu` refuses it
+pub fn liveness(opts: &CheckOptions, meta: &ModelMeta) -> Option<Blocker> {
     (meta.liveness.is_some() && !opts.generator.skip_liveness).then(|| {
-        Stop::new(
-            StopKind::Usage,
-            "--simulate checks invariants and deadlock only, and the cfg's PROPERTIES need the liveness pass: pass --skip-liveness to simulate the safety part",
+        Blocker::new(
+            Kind::Liveness,
+            "--simulate checks the cfg's temporal, action and initial-state PROPERTIES only on the CPU; the GPU's walks check invariants and deadlock",
+            "pass --skip-liveness to walk the invariants and deadlock alone on the GPU",
         )
-        .with_hint("pass --skip-liveness to simulate the invariants and deadlock only")
+        .about(SubjectKind::Flag, "--simulate")
     })
 }
 

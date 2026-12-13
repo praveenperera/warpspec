@@ -20,13 +20,14 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use color_eyre::eyre::{Report, Result, bail};
+use color_eyre::eyre::{Report, Result, bail, eyre};
 use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
 use crate::generated::{Cause, GenArgs, GenSink, SPEC_ERRORS, Spec, Stopped, first_failure};
-use crate::trace::{self, Target};
+use crate::liveness::{ActionFail, BehaviorViolation, action_fail, atom_error, check_behavior};
+use crate::trace::{self, PropertyFailure, Target};
 
 /// How many behaviors to walk, how far, and from which seed
 #[derive(clap::Args, Clone, Copy, Debug)]
@@ -120,13 +121,24 @@ impl<St: Copy> GenSink<St> for Expansion<St> {
     }
 }
 
-/// A behavior that stopped the run: its error bits, the code of the first invariant that
-/// failed, and its states up to the failing one, which for an invariant is the successor that
-/// failed it and otherwise the state whose expansion stopped
+/// How a behavior failed
+enum Fault<St> {
+    /// The spec's errors: its error bits and the code of the first invariant that failed
+    Spec { err: u64, code: u32 },
+    /// A PROPERTY's `[][A]_v` conjunct failed on the behavior's last step
+    Action(ActionFail),
+    /// A temporal PROPERTY fails on the behavior as a whole, which ran to its end
+    Temporal(BehaviorViolation<St>),
+    /// Evaluating a liveness atom on the behavior raised this error
+    Error(String),
+}
+
+/// A behavior that stopped the run: how, and its states up to the failing one, which for an
+/// invariant or a `[][A]_v` conjunct is the successor that failed it, for a temporal property
+/// the behavior's last state, and otherwise the state whose expansion stopped
 struct Failure<St> {
     trace_id: u64,
-    err: u64,
-    code: u32,
+    fault: Fault<St>,
     states: Vec<St>,
 }
 
@@ -167,11 +179,14 @@ struct Plan {
     seed: u64,
     traces: u64,
     depth: u64,
+    /// Whether the PROPERTIES are checked: each step's `[][A]_v` conjuncts, and the temporal
+    /// ones on each behavior that runs to its end
+    live: bool,
 }
 
 /// Walks behavior `id` of block `block`, giving up once `stop` names a lower block; the states
-/// Next generates go into `tally`, `path` and `ex` are scratch space
-fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>) -> Walk<P::St> {
+/// Next generates go into `tally`, `path`, `ex` and `bits` (a step's atoms) are scratch space
+fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>, bits: &mut [u64]) -> Walk<P::St> {
     let mut rng = Rng::for_trace(plan.seed, id);
     let init = P::init();
     path.clear();
@@ -211,12 +226,26 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
         if (n == 0 || ex.kept.is_empty()) && !ex.overflow && plan.deadlock {
             err |= ERR_DEADLOCK;
         }
-        if err != 0 {
-            if let Some(j) = bad {
-                path.push(ex.kept[j]);
-            }
+        if let Some(j) = bad {
+            path.push(ex.kept[j]);
+            return Walk::Failed(Failure { trace_id: id, fault: Fault::Spec { err, code }, states: std::mem::take(path) });
+        }
 
-            return Walk::Failed(Failure { trace_id: id, err, code, states: std::mem::take(path) });
+        // TLC checks a `[][A]_v` conjunct on every successor it generates, after its
+        // invariants, as the search does
+        if plan.live && !P::meta().live.action.is_empty() {
+            for t in &ex.kept {
+                bits.fill(0);
+                let e = P::live_step(&cur, t, true, bits);
+                if let Some(f) = action_fail::<P>(e, bits) {
+                    path.push(*t);
+                    return Walk::Failed(Failure { trace_id: id, fault: Fault::Action(f), states: std::mem::take(path) });
+                }
+            }
+        }
+
+        if err != 0 {
+            return Walk::Failed(Failure { trace_id: id, fault: Fault::Spec { err, code }, states: std::mem::take(path) });
         }
 
         if ex.kept.is_empty() {
@@ -226,7 +255,25 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
         path.push(ex.kept[rng.pick(ex.kept.len())]);
     }
 
+    // TLC checks the temporal properties on each behavior that ends without an error
+    // (`LiveCheck1.checkTrace`), at the depth bound or at a state with no successor
+    if plan.live {
+        let fault = match check_behavior::<P>(path) {
+            Ok(None) => None,
+            Ok(Some(v)) => Some(Fault::Temporal(v)),
+            Err(e) => Some(Fault::Error(format!("{e}"))),
+        };
+        if let Some(fault) = fault {
+            return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path) });
+        }
+    }
+
     Walk::Done { steps: path.len() as u64 - 1 }
+}
+
+/// Scratch space for one step's liveness atoms
+fn step_bits<P: Spec>() -> Vec<u64> {
+    vec![0; P::meta().live.step_atoms.div_ceil(64).max(1)]
 }
 
 /// What one block of behaviors came to
@@ -255,6 +302,7 @@ fn run_walks<P: Spec>(plan: Plan, threads: NonZeroUsize) -> (Tally, Option<Failu
                     let mut mine = Vec::new();
                     let mut path = Vec::with_capacity(plan.depth.min(1 << 16) as usize + 1);
                     let mut ex = Expansion { kept: Vec::new(), generated: 0, overflow: false };
+                    let mut bits = step_bits::<P>();
                     loop {
                         let b = next.fetch_add(1, Ordering::Relaxed);
                         if b >= blocks || b > stop.load(Ordering::Relaxed) {
@@ -263,7 +311,7 @@ fn run_walks<P: Spec>(plan: Plan, threads: NonZeroUsize) -> (Tally, Option<Failu
 
                         let mut out = BlockOut { block: b, tally: Tally::default(), failure: None };
                         for id in b * size..((b + 1) * size).min(plan.traces) {
-                            match walk::<P>(plan, id, b, &stop, &mut out.tally, &mut path, &mut ex) {
+                            match walk::<P>(plan, id, b, &stop, &mut out.tally, &mut path, &mut ex, &mut bits) {
                                 Walk::Done { steps } => {
                                     out.tally.completed += 1;
                                     out.tally.steps += steps;
@@ -313,7 +361,7 @@ fn replay<P: Spec>(plan: Plan, id: u64) -> Result<(Tally, Option<Failure<P::St>>
     let mut tally = Tally::default();
     let mut path = Vec::new();
     let mut ex = Expansion { kept: Vec::new(), generated: 0, overflow: false };
-    Ok(match walk::<P>(plan, id, 0, &AtomicU64::new(u64::MAX), &mut tally, &mut path, &mut ex) {
+    Ok(match walk::<P>(plan, id, 0, &AtomicU64::new(u64::MAX), &mut tally, &mut path, &mut ex, &mut step_bits::<P>()) {
         Walk::Done { steps } => {
             (tally.completed, tally.steps, tally.max_depth) = (1, steps, steps);
             (tally, None)
@@ -328,11 +376,8 @@ fn replay<P: Spec>(plan: Plan, id: u64) -> Result<(Tally, Option<Failure<P::St>>
 pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Value> {
     // the runner's own --threads 0 runs on one worker, which the summary reports
     let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
-    if P::meta().live.on && !args.skip_liveness {
-        bail!("--simulate checks invariants and deadlock only, and the cfg's PROPERTIES need the liveness pass: pass --skip-liveness to simulate the safety part");
-    }
-
-    let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth };
+    let live = P::meta().live.on && !args.skip_liveness;
+    let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, live };
     let start = Instant::now();
     let summary = |t: &Tally, failing: Option<u64>| {
         let secs = start.elapsed().as_secs_f64();
@@ -360,8 +405,28 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         if c != 0 && first_failure(code, c) != code { (c, Some(*s)) } else { (code, bad) }
     });
     if let Some(s) = bad {
-        let f = Failure { trace_id: 0, err: ERR_INVARIANT, code, states: vec![s] };
-        return Err(stopped::<P>(f, !args.trace.no_trace, summary(&Tally::default(), None)));
+        let f = Failure { trace_id: 0, fault: Fault::Spec { err: ERR_INVARIANT, code }, states: vec![s] };
+        return finish::<P>(f, !args.trace.no_trace, summary(&Tally::default(), None));
+    }
+
+    // a PROPERTY's state-predicate conjuncts hold of every initial state, as the search checks
+    // them; TLC's simulator skips them, though a behavior from such a state violates the
+    // property all the same
+    if live {
+        let mut bits = vec![0; P::meta().live.state_atoms.div_ceil(64).max(1)];
+        for s in P::init() {
+            bits.fill(0);
+            atom_error::<P>(0, P::live_state(s, true, &mut bits))?;
+            if let Some(&(name, _)) = P::meta().live.init.iter().find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0) {
+                let traced = !args.trace.no_trace;
+                let mut out = summary(&Tally::default(), None);
+                property(&mut out, "initial", name);
+                if traced {
+                    render_into::<P>(&mut out, trace::render_property::<P>(vec![*s], PropertyFailure::Initial(name)));
+                }
+                return Ok(out);
+            }
+        }
     }
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
@@ -377,7 +442,75 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         (tally, None) => Ok(summary(&tally, None)),
         (tally, Some(f)) => {
             let s = summary(&tally, Some(f.trace_id));
-            Err(stopped::<P>(f, !args.trace.no_trace, s))
+            finish::<P>(f, !args.trace.no_trace, s)
+        }
+    }
+}
+
+/// Marks `out` as the summary of a run a PROPERTY conjunct of `kind` (`initial` or `action`)
+/// failed, as the liveness pass reports one
+fn property(out: &mut Value, kind: &str, name: &str) {
+    out["status"] = json!("property_violated");
+    out["kind"] = json!(kind);
+    out["property"] = json!(name);
+}
+
+/// Prints a rendered counterexample to stderr, as TLC prints it, and puts its JSON in `out`
+fn render_into<P: Spec>(out: &mut Value, r: Result<trace::Rendered>) {
+    match r {
+        Ok(r) => {
+            eprint!("{}", r.text);
+            if let (Some(o), Value::Object(j)) = (out.as_object_mut(), r.json) {
+                o.extend(j);
+            }
+        }
+        Err(e) => eprintln!("no counterexample trace: {e}"),
+    }
+}
+
+/// What the run ends with when behavior `f` failed: a `Stopped` error for the spec's errors,
+/// as the search stops on them, and for a PROPERTY the summary with the liveness pass's
+/// `status`, which the runner prints and exits 1 on; the counterexample when `traced`
+fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Result<Value> {
+    let live = &P::meta().live;
+    match f.fault {
+        Fault::Spec { err, code } => Err(stopped::<P>(err, code, f.states, traced, summary)),
+        Fault::Error(m) => Err(eyre!("{m}")),
+        Fault::Action(ActionFail::Violated(k)) => {
+            let name = live.action[k].0;
+            property(&mut summary, "action", name);
+            if traced {
+                render_into::<P>(&mut summary, trace::render_property::<P>(f.states, PropertyFailure::Action(name)));
+            }
+            Ok(summary)
+        }
+        Fault::Action(ActionFail::Error(k)) => {
+            // TLC reports the failed evaluation with the behavior up to it, as a violation
+            let name = live.action[k].0;
+            if traced {
+                if let Ok(r) = trace::render_property::<P>(f.states, PropertyFailure::ActionError(name)) {
+                    eprint!("{}", r.text);
+                }
+            }
+            Err(atom_error::<P>(live.state_atoms, live.action[k].1 + 1).expect_err("a nonzero atom code is an error"))
+        }
+        Fault::Temporal(v) => {
+            let name = live.checks[v.check].0;
+            summary["status"] = json!("liveness_violated");
+            summary["kind"] = json!("temporal");
+            summary["property"] = json!(name);
+            summary["check"] = json!(v.check);
+            summary["lasso"] = json!({"stem": v.lasso.stem_steps(), "cycle": v.lasso.cycle_steps()});
+            if traced {
+                match trace::render_lasso::<P>(name, &v.lasso) {
+                    Ok(r) => {
+                        eprint!("{}", r.text);
+                        summary["counterexample"] = r.json;
+                    }
+                    Err(e) => eprintln!("no counterexample trace: {e}"),
+                }
+            }
+            Ok(summary)
         }
     }
 }
@@ -385,12 +518,12 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
 /// The error a failed behavior stops the run with: its counterexample when `traced`, the
 /// behavior up to the state it failed at, and the run's summary. An overflow's ends at the
 /// state whose successor overflowed
-fn stopped<P: Spec>(f: Failure<P::St>, traced: bool, summary: Value) -> Report {
+fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, traced: bool, summary: Value) -> Report {
     // a behavior fails one way at its last step: a deadlock, or an invariant before an
     // overflow, as a level ranks them
-    let cause = match Cause::of::<P>(f.err, f.code) {
+    let cause = match Cause::of::<P>(err, code) {
         Ok(Some(c)) => c,
-        Ok(None) => return check_err(f.err).expect_err("a failed behavior has an error bit"),
+        Ok(None) => return check_err(err).expect_err("a failed behavior has an error bit"),
         Err(e) => return e,
     };
     let (inv, target) = match cause {
@@ -399,7 +532,7 @@ fn stopped<P: Spec>(f: Failure<P::St>, traced: bool, summary: Value) -> Report {
         Cause::Overflow => (None, Some(Target::Overflow)),
     };
     let trace = match target.filter(|_| traced) {
-        Some(t) => match trace::path_through::<P>(t, f.states, None).and_then(|p| trace::render::<P>(&p, inv)) {
+        Some(t) => match trace::path_through::<P>(t, states, None).and_then(|p| trace::render::<P>(&p, inv)) {
             Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("no counterexample trace: {e}");
@@ -409,7 +542,7 @@ fn stopped<P: Spec>(f: Failure<P::St>, traced: bool, summary: Value) -> Report {
         None => None,
     };
 
-    Report::new(Stopped { cause, other: f.err & !SPEC_ERRORS, trace, summary: Some(summary) })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, summary: Some(summary) })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

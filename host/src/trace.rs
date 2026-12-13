@@ -593,6 +593,42 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Re
     Ok(Rendered { text, json: json!({"violation": {"kind": kind, "name": name}, "trace": steps}) })
 }
 
+/// A PROPERTY conjunct a behavior violates outside the liveness checks, as TLC reports it
+#[derive(Clone, Copy, Debug)]
+pub enum PropertyFailure<'a> {
+    /// A state predicate false on an initial state
+    Initial(&'a str),
+    /// A `[][A]_v` conjunct false on the behavior's last step
+    Action(&'a str),
+    /// A `[][A]_v` conjunct whose evaluation failed on the behavior's last step
+    ActionError(&'a str),
+}
+
+/// The behavior `states`, which ends in a state that fails `failure`, as TLC prints the
+/// counterexample (`Property P is violated by the initial state:`, `Action property P is
+/// violated.` and the behavior up to this point) and as JSON
+pub fn render_property<P: Spec>(states: Vec<P::St>, failure: PropertyFailure) -> Result<Rendered> {
+    let (kind, name, head) = match failure {
+        PropertyFailure::Initial(n) => ("initial property", n, format!("Error: Property {n} is violated by the initial state:\n")),
+        PropertyFailure::Action(n) => ("action property", n, format!("Error: Action property {n} is violated.\nError: The behavior up to this point is:\n")),
+        PropertyFailure::ActionError(n) => ("action property evaluation error", n, format!("Error: Evaluating action property {n} failed.\nError: The behavior up to this point is:\n")),
+    };
+    let path = path_through::<P>(Target::Deadlock, states, None)?;
+    let mut text = head;
+    let mut steps = Vec::new();
+    let initial = matches!(failure, PropertyFailure::Initial(_));
+    for (i, s) in path.states.iter().enumerate() {
+        if !initial {
+            text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action::<P>(&path, i))));
+        }
+        P::fmt_state(s, &mut text)?;
+        text.push_str("\n\n");
+        steps.push(step_json::<P>(s, i + 1, action::<P>(&path, i), i.checked_sub(1).map(|j| path.slots[j]))?);
+    }
+
+    Ok(Rendered { text, json: json!({"violation": {"kind": kind, "name": name}, "trace": steps}) })
+}
+
 /// A liveness counterexample: a behavior that runs from an initial state through `stem` into
 /// `cycle` and then repeats `cycle` forever. Neither part holds a stuttering step, so a cycle of
 /// one state that no action of Next maps to itself is the behavior stuttering there

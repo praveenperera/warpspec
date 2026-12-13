@@ -571,8 +571,8 @@ fn simulate(
     kernels: &warpspec_cuda::Kernels,
     report: &mut Draft,
 ) -> Result<Stage, Stop> {
-    if let Some(stop) = gpu_sim::liveness(opts, &model.meta) {
-        return Err(stop);
+    if let Some(b) = gpu_sim::liveness(opts, &model.meta) {
+        return to_cpu(opts, report, vec![b]);
     }
     let sim = match Simulator::open(kernels) {
         Ok(s) => s,

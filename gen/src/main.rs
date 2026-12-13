@@ -22,6 +22,7 @@ mod layout;
 mod liveness;
 mod locate;
 mod pinst;
+mod postcond;
 mod stage;
 mod sym;
 mod text;
@@ -115,6 +116,13 @@ struct Args {
     /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_c", "gpu_eligibility"])]
     eval_alias: Option<PathBuf>,
+    /// Instead of generating a model, evaluate the cfg's POSTCONDITIONs after a run: reads
+    /// `{"counts": {key: {"tla": text} | {"error": message}}, "config": text, "counterexample":
+    /// {"states": [{var: TLA+ text}], "steps": [[state, action, next state]]} | null}` from
+    /// this file and writes `{"postconditions": [{name, location, result, message}],
+    /// "printed": [...]}` to OUT, performing the file writes they make
+    #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_c", "gpu_eligibility", "eval_alias"])]
+    eval_postcondition: Option<PathBuf>,
 }
 
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
@@ -2185,6 +2193,8 @@ fn compile_staged(
         })
         .collect::<BTreeSet<_>>()
         .len();
+    // a POSTCONDITION changes no code either; TLC resolves its name before the run
+    postcond::check_names(&g, &cfg.postconditions, &levels).map_err(e)?;
     // the ALIAS changes no code, but one the stager cannot fold is refused now rather than
     // when a trace is printed, tried on an initial state stepping to itself. What it gives
     // there, a `_format` included, is left to the trace's own steps, whose successors differ
@@ -2494,6 +2504,38 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `--eval-postcondition`: the cfg's POSTCONDITIONs evaluated after the run `input` describes,
+/// written to `args.out`
+fn eval_postcondition(args: &Args, input: &Path) -> Result<()> {
+    let Front {
+        modules,
+        mut uses,
+        cfg,
+        scoped_values,
+        cdot,
+        order,
+        ..
+    } = front(args)?;
+    let g = new_gen(
+        &modules,
+        &mut uses,
+        &cfg,
+        &scoped_values,
+        cdot,
+        order,
+        const_eval::Builtins::new(builtins_config(args, &cfg)?),
+    );
+    g.builtins.set_post(postcond::read_run(
+        input,
+        &g,
+        &args.spec,
+        cfg.check_deadlock,
+    )?);
+    let out = postcond::eval_all(&g, &cfg.postconditions, &args.spec).map_err(|m| eyre!(m))?;
+    std::fs::write(&args.out, serde_json::to_string(&out)?)?;
+    Ok(())
+}
+
 /// Where `p` leads, to tell whether two paths name one file before either is written: the
 /// file's canonical path when it exists, else its directory's joined with its name, so
 /// `sub/../m.json` and `m.json` compare equal
@@ -2592,6 +2634,17 @@ fn main() -> Result<()> {
             &[("OUT", &args.out)],
         )?;
         return eval_alias(&args, input);
+    }
+    if let Some(input) = &args.eval_postcondition {
+        distinct_outputs(
+            &[
+                ("SPEC", &args.spec),
+                ("CFG", &args.cfg),
+                ("--eval-postcondition", input),
+            ],
+            &[("OUT", &args.out)],
+        )?;
+        return eval_postcondition(&args, input);
     }
     refuse_shared_outputs(&args)?;
     let lowerings = lowerings(&args);

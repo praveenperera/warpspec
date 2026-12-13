@@ -105,9 +105,31 @@ pub enum Verdict {
     Stopped(Stop),
     /// `--build-only`: the runner is compiled and cached, and no search ran
     Built,
+    /// The run found no error, but a POSTCONDITION did not hold after it
+    Postcondition(Box<PostViolation>),
     /// Ctrl-C, SIGTERM or the checkpoint testing hook paused the search at a level boundary,
     /// whose checkpoint `--recover` resumes; the stats count the search so far
     Paused { stats: Stats, checkpoint: String },
+}
+
+/// The POSTCONDITION that did not hold after a run that found no error
+#[derive(Clone, Debug)]
+pub struct PostViolation {
+    pub name: String,
+    /// TLC's location of its definition's right-hand side
+    pub location: Option<String>,
+    pub failure: PostFailure,
+    /// The search's counts, and `None` after `--simulate`, whose counts the report's
+    /// `simulation` holds
+    pub stats: Option<Stats>,
+}
+
+/// How a POSTCONDITION failed
+#[derive(Clone, Debug, PartialEq)]
+pub enum PostFailure {
+    False,
+    /// Evaluating it failed, with TLC's message
+    Error(String),
 }
 
 #[derive(Clone, Debug)]
@@ -289,10 +311,14 @@ impl Verdict {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Passed(_) | Self::Simulated | Self::Built => 0,
-            Self::Error(EvalError::Assumption(_)) => 10,
+            // TLC maps a false or failed POSTCONDITION to VIOLATION_ASSUMPTION
+            Self::Error(EvalError::Assumption(_)) | Self::Postcondition(_) => 10,
             Self::Deadlock => 11,
-            Self::Violated { .. } | Self::PropertyViolated { .. } => 12,
-            Self::LivenessViolated { .. } => 13,
+            Self::Violated { .. } => 12,
+            // TLC exits as for a temporal property on a false action or initial-state
+            // conjunct (EC.java maps TLC_ACTION_PROPERTY_VIOLATED_BEHAVIOR and
+            // TLC_PROPERTY_VIOLATED_INITIAL to VIOLATION_LIVENESS)
+            Self::PropertyViolated { .. } | Self::LivenessViolated { .. } => 13,
             // TLC's "Evaluating invariant X failed"
             Self::Error(
                 EvalError::Invariant(_) | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
@@ -311,7 +337,8 @@ impl Verdict {
             Self::Passed(_) | Self::Simulated => "ok",
             Self::Violated { .. }
             | Self::PropertyViolated { .. }
-            | Self::LivenessViolated { .. } => "violation",
+            | Self::LivenessViolated { .. }
+            | Self::Postcondition(_) => "violation",
             Self::Deadlock => "deadlock",
             Self::Error(_) => "error",
             Self::Stopped(_) => "stopped",
@@ -329,6 +356,7 @@ impl Verdict {
             Self::PropertyViolated { stats, .. } | Self::LivenessViolated { stats, .. } => {
                 stats.as_ref()
             }
+            Self::Postcondition(p) => p.stats.as_ref(),
             _ => None,
         }
     }
@@ -573,10 +601,13 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             other => Stop::new(StopKind::Runner, format!("runner status: {other}")).into(),
         };
         let lasso_trace = v.get("counterexample").cloned();
+        // a simulated behavior that fails a PROPERTY's action or initial-state conjunct is
+        // its own counterexample
+        let trace = v.get("trace").cloned();
         return RunnerOutcome {
             verdict,
             raw,
-            trace: None,
+            trace,
             lasso_trace,
             trace_text,
             log,
@@ -614,12 +645,6 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         None if msg.contains("--checkpoint and --recover need --skip-liveness") => {
             Stop::new(StopKind::Usage, msg)
                 .with_hint("rerun with --skip-liveness to checkpoint the safety check")
-                .into()
-        }
-        // the simulator refuses a model whose PROPERTIES need the liveness pass
-        None if msg.starts_with("--simulate ") && msg.contains("--skip-liveness") => {
-            Stop::new(StopKind::Usage, msg)
-                .with_hint("pass --skip-liveness to simulate the invariants and deadlock only")
                 .into()
         }
         None if msg.contains("--skip-liveness") => Stop::new(StopKind::Runner, msg)
@@ -741,6 +766,10 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
             || l.starts_with("Error: Evaluating invariant ")
             || l.starts_with("Error: The behavior up to this point is:")
             || l.starts_with("Error: Temporal property ")
+            || l.starts_with("Error: Action property ")
+            || l.starts_with("Error: Evaluating action property ")
+            || (l.starts_with("Error: Property ")
+                && l.ends_with(" is violated by the initial state:"))
     });
     match start {
         Some(idx) => {
@@ -1213,24 +1242,9 @@ mod tests {
         assert!(matches!(passed.verdict, Verdict::Simulated));
         assert_eq!(passed.verdict.exit_code(), 0);
         assert_eq!(passed.simulation.map(|s| s.failing_trace), Some(None));
-        let refused = parse_runner(
-            false,
-            "",
-            "Error: \n   0: --simulate checks invariants and deadlock only, and the cfg's PROPERTIES need the liveness pass: pass --skip-liveness to simulate the safety part\n",
-        );
-        let Verdict::Stopped(stop) = refused.verdict else {
-            panic!("a stop")
-        };
-        assert_eq!(stop.kind, StopKind::Usage);
-        assert!(
-            stop.hint
-                .as_deref()
-                .is_some_and(|h| h.contains("--skip-liveness"))
-        );
-
         let act_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"property_violated","kind":"action","property":"OnlyInc"}"#;
         let act = parse_runner(false, act_stdout, "");
-        assert_eq!(act.verdict.exit_code(), 12);
+        assert_eq!(act.verdict.exit_code(), 13);
         assert!(matches!(
             act.verdict,
             Verdict::PropertyViolated {

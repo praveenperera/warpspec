@@ -1228,8 +1228,10 @@ fn simulate(
     layout: &TraceLayout,
     report: &mut Draft,
 ) -> Result<Stage, Stop> {
-    if let Some(stop) = gpu_sim::liveness(opts, &model.meta) {
-        return Err(stop);
+    if let Some(b) = gpu_sim::liveness(opts, &model.meta) {
+        off_gpu(opts, report, Gpu::Metal, vec![b])?;
+        describe(report, opts, &Backend::Cpu);
+        return Ok(Stage::Then(Backend::Cpu));
     }
     let sim = match Simulator::new(model) {
         Ok(s) => s,

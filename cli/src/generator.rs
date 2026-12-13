@@ -335,16 +335,54 @@ pub fn eval_alias(
     input: &Path,
     out: &Path,
 ) -> Result<(), String> {
+    eval_after_run("--eval-alias", bin, spec, cfg, flags, bundled, input, out)
+}
+
+/// Evaluates the cfg's POSTCONDITIONs after the run `input` describes into `out`
+/// (`tla-gpu-gen --eval-postcondition`), or says why it could not
+pub fn eval_postcondition(
+    bin: &Path,
+    spec: &Path,
+    cfg: &Path,
+    flags: &GenFlags,
+    bundled: &Path,
+    input: &Path,
+    out: &Path,
+) -> Result<(), String> {
+    eval_after_run(
+        "--eval-postcondition",
+        bin,
+        spec,
+        cfg,
+        flags,
+        bundled,
+        input,
+        out,
+    )
+}
+
+/// Runs the generator's evaluation `flag` over `input` once a check ended
+#[allow(clippy::too_many_arguments)]
+fn eval_after_run(
+    flag: &str,
+    bin: &Path,
+    spec: &Path,
+    cfg: &Path,
+    flags: &GenFlags,
+    bundled: &Path,
+    input: &Path,
+    out: &Path,
+) -> Result<(), String> {
     let mut cmd = Command::new(bin);
     cmd.arg(spec)
         .arg(cfg)
         .arg(out)
-        .arg("--eval-alias")
+        .arg(flag)
         .arg(input)
         .current_dir(spec_dir(spec))
         .env("RUST_BACKTRACE", "0")
         .env("RUST_LIB_BACKTRACE", "0");
-    // an ALIAS reads files and the environment as the generation that checked the model did
+    // it reads files and the environment as the generation that checked the model did
     java_io_args(&mut cmd);
     for lib in lib_dirs(flags, bundled) {
         cmd.arg("--lib").arg(lib);

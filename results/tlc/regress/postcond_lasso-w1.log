@@ -1,0 +1,49 @@
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running breadth-first search Model-Checking with fp 81 and seed -217141002871558097 with 1 worker on 10 cores with 3641MB heap and 64MB offheap memory [pid: 375] (Mac OS X 27.2.1 aarch64, Homebrew 27.0.1.0.3 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /Users/praveen/.t3/worktrees/warpspec/v03-sim-liveness-postco-c8c7f5f4ea176a1b/cli/tests/specs/PostCond.tla
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-710606913006489991/Naturals.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-710606913006489991/FiniteSets.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-710606913006489991/TLC.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-710606913006489991/TLCExt.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-710606913006489991/_TLCTrace.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-710606913006489991/Sequences.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-710606913006489991/Integers.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module PostCond
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module PostCond
+Starting... (2026-12-03 14:52:01)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-03 14:52:01.
+Progress(4) at 2026-12-03 14:52:01: 4 states generated, 4 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 4 total distinct states at (2026-12-03 14:52:01)
+Error: Temporal property StaysLow was violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Inc line 8, col 8 to line 8, col 26 of module PostCond>
+x = 1
+
+State 3: <Inc line 8, col 8 to line 8, col 26 of module PostCond>
+x = 2
+
+State 4: <Inc line 8, col 8 to line 8, col 26 of module PostCond>
+x = 3
+
+State 5: Stuttering
+Finished checking temporal properties in 00s at 2026-12-03 14:52:01
+4 states generated, 4 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.
+Finished in 00s at (2026-12-03 14:52:01)
+Trace exploration spec path: ./PostCond_TTrace_1796331120.tla

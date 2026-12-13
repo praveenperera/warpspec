@@ -1,0 +1,29 @@
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running Random Simulation with seed 1 with 1 worker on 10 cores with 3641MB heap and 64MB offheap memory [pid: 292] (Mac OS X 27.2.1 aarch64, Homebrew 27.0.1.0.3 64bit).
+Parsing file /Users/praveen/.t3/worktrees/warpspec/v03-sim-liveness-postco-c8c7f5f4ea176a1b/specs/regress/LiveCounter.tla
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-14701916793287696525/Naturals.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-14701916793287696525/_TLCTrace.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-14701916793287696525/TLC.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-14701916793287696525/TLCExt.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-14701916793287696525/Sequences.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-14701916793287696525/FiniteSets.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-14701916793287696525/Integers.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module LiveCounter
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module LiveCounter
+Starting... (2026-12-03 14:51:50)
+Implied-temporal checking--satisfiability problem has 3 branches.
+Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-03 14:51:50.
+Progress: 1001 states checked, 50 traces generated (trace length: mean=20, var(x)=0, sd=0)
+The number of states generated: 1001
+Simulation using seed 1 and aril 0
+Finished in 00s at (2026-12-03 14:51:50)

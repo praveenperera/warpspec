@@ -40,6 +40,9 @@ pub struct Base {
     /// `ALIAS`: the operator each counterexample state is printed through; it changes no
     /// generated code, only the traces `--eval-alias` rewrites
     pub alias: Option<String>,
+    /// `POSTCONDITION`s, in order: operators evaluated once after the run
+    /// (`--eval-postcondition`), which change no generated code
+    pub postconditions: Vec<String>,
     pub check_deadlock: bool,
 }
 
@@ -63,9 +66,6 @@ pub fn parse(path: &Path) -> Result<Cfg, String> {
 }
 
 fn from_config(c: syntax::Config) -> Result<Cfg, String> {
-    if let Some(n) = c.postconditions.first() {
-        return Err(format!("POSTCONDITION {n} is not supported"));
-    }
     if let Some(n) = &c.periodic {
         return Err(format!("_PERIODIC {n} is not supported"));
     }
@@ -110,6 +110,7 @@ fn from_config(c: syntax::Config) -> Result<Cfg, String> {
             symmetry: c.symmetry.as_ref().map(s),
             view: c.view.as_ref().map(s),
             alias: c.alias.as_ref().map(s),
+            postconditions: names(&c.postconditions),
             check_deadlock: c.check_deadlock(),
         },
         scoped_values: c
@@ -240,14 +241,18 @@ mod tests {
         assert!(err.contains("Main.cfg"), "{err}");
     }
 
+    /// POSTCONDITIONs are kept in order, for the evaluation after the run
+    #[test]
+    fn postconditions_are_kept_in_order() {
+        let c = read("INIT Init\nNEXT Next\nPOSTCONDITION Done\nPOSTCONDITION Counted\n")
+            .expect("a cfg with POSTCONDITIONs");
+        assert_eq!(c.base.postconditions, vec!["Done", "Counted"]);
+    }
+
     /// Entries TLC reads that the generator does not evaluate are refused, not dropped
     #[test]
     fn unsupported_entries_are_refused() {
         let cases = [
-            (
-                "INIT Init\nNEXT Next\nPOSTCONDITION Done\n",
-                "POSTCONDITION Done",
-            ),
             ("INIT Init\nNEXT Next\n_PERIODIC Tick\n", "_PERIODIC Tick"),
             ("CONSTANT F(1) = 2\nINIT Init\n", "F(..) = v"),
             ("CONSTANT I!D = 2\nINIT Init\n", "I!D"),

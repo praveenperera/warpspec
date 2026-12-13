@@ -38,6 +38,33 @@ pub struct Config {
     pub env: Vec<(String, Option<String>)>,
 }
 
+/// What a POSTCONDITION reads of the run it follows, as TLC's `Tool.checkPostCondition`
+/// evaluates it once the run ends: with no current state (`TLCState.Empty`) and the run's
+/// counts and counterexample
+#[derive(Clone, Debug)]
+pub struct PostRun {
+    /// `TLCGet(key)` for each count the run reports (`distinct`, `diameter`, `stats`...):
+    /// the value, or an error: TLC's own (an `eval_error`) where TLC fails reading it in
+    /// this mode, else why warpspec does not have it, which leaves the POSTCONDITION
+    /// unchecked
+    pub counts: BTreeMap<String, R<CV>>,
+    /// `TLCGet("config")`
+    pub config: Option<CV>,
+    /// `TLCExt!CounterExample`, `[action |-> {...}, state |-> {...}]`, or why the run has
+    /// none to give, such as a violation found under `--no-trace`
+    pub counterexample: R<CV>,
+    /// The spec's variables, which `TLCExt!Trace` names as undefined there
+    pub vars: Vec<String>,
+}
+
+/// TLC's `CounterExample` of a run that found no violation: `[action |-> {}, state |-> {}]`
+pub fn no_counterexample() -> CV {
+    CV::rec(vec![
+        ("action".into(), CV::set(Vec::new())),
+        ("state".into(), CV::set(Vec::new())),
+    ])
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -57,6 +84,9 @@ pub enum FrameKind {
     Assume,
     /// A definition without parameters, constant when its value is memoized
     Def,
+    /// A POSTCONDITION, which TLC evaluates once after the run with constant control and
+    /// the run's counts (`PostRun`)
+    PostCondition,
 }
 
 /// One evaluation that TLC performs once when its value is constant
@@ -198,6 +228,9 @@ pub struct Builtins {
     /// Memoized definitions that read a value another definition drew, with the operator
     /// that drew it
     via: RefCell<BTreeMap<String, &'static str>>,
+    /// The run a POSTCONDITION follows, which `TLCGet` and `TLCExt!CounterExample` read
+    /// inside a `FrameKind::PostCondition` frame
+    post: std::cell::OnceCell<PostRun>,
 }
 
 /// The TLC module's operators, evaluated natively unless a definition of the same name
@@ -251,7 +284,8 @@ impl Builtins {
         let mut frames = self.frames.borrow_mut();
         let f = frames.pop().expect("leave without enter");
         self.rng.set(f.outer_rng);
-        let settled = f.kind == FrameKind::Assume || (constant && !f.volatile);
+        let settled = matches!(f.kind, FrameKind::Assume | FrameKind::PostCondition)
+            || (constant && !f.volatile);
         // a constant frame that only read a count, inside an ASSUME, settles with the ASSUME
         if let Some(op) = f.drawn
             && !settled
@@ -326,6 +360,21 @@ impl Builtins {
             .any(|f| f.kind == FrameKind::Assume)
     }
 
+    /// The run a POSTCONDITION encloses the current evaluation of, if one does
+    fn post(&self) -> Option<&PostRun> {
+        let inside = self
+            .frames
+            .borrow()
+            .iter()
+            .any(|f| f.kind == FrameKind::PostCondition);
+        self.post.get().filter(|_| inside)
+    }
+
+    /// Sets the run the POSTCONDITIONs evaluated from now on follow
+    pub fn set_post(&self, run: PostRun) {
+        let _ = self.post.set(run);
+    }
+
     fn in_frame(&self) -> bool {
         !self.frames.borrow().is_empty()
     }
@@ -338,7 +387,7 @@ impl Builtins {
     /// Whether a file write or `TLCSet("exit")` happens here, as TLC performs it once: in an
     /// ASSUME, or in a definition TLC computes before the ASSUMEs
     pub fn performs_effects(&self) -> bool {
-        self.startup.get() || self.in_assume()
+        self.startup.get() || self.in_assume() || self.post().is_some()
     }
 
     /// Whether a builtin failed the way TLC's Java fails since the last call, which makes an
@@ -663,6 +712,18 @@ impl Builtins {
     }
 
     fn tlc_get(&self, k: &CV) -> R<CV> {
+        // a POSTCONDITION reads the counts of the run that ended, at level 0
+        if let (Some(post), CV::Str(s)) = (self.post(), k) {
+            let got = match s.as_str() {
+                "level" => Some(Ok(CV::Int(0))),
+                "config" => post.config.clone().map(Ok),
+                _ => post.counts.get(s).cloned(),
+            };
+            if let Some(r) = got {
+                self.volatile();
+                return r;
+            }
+        }
         match k {
             CV::Int(i) if *i >= 0 => {
                 if !self.in_assume() {
@@ -757,6 +818,9 @@ impl Builtins {
 
     /// `TLCGet("config")`: TLC's breadth-first search, as the generated model runs it
     fn config(&self) -> CV {
+        if let Some(c) = self.post().and_then(|p| p.config.clone()) {
+            return c;
+        }
         CV::rec(vec![
             ("mode".into(), CV::Str("bfs".into())),
             ("deadlock".into(), CV::Bool(self.config.deadlock)),
@@ -790,6 +854,32 @@ impl Builtins {
             ("Json!JsonDeserialize", [CV::Str(p)]) => self.json_deserialize(p),
             ("Json!ndJsonDeserialize", [CV::Str(p)]) => self.nd_json_deserialize(p),
             ("CSV!CSVWrite", [CV::Str(t), v, CV::Str(p)]) => self.csv_write(t, v, p),
+            // the run's counterexample in a POSTCONDITION, and TLC's empty one in an ASSUME,
+            // before the run; TLC does not fold a definition that reads it into a constant
+            ("TLCExt!CounterExample", []) => {
+                if let Some(p) = self.post() {
+                    self.volatile();
+                    return Some(p.counterexample.clone());
+                }
+                if !self.in_assume() {
+                    return Some(Err(per_state(
+                        "TLCExt!CounterExample",
+                        "the counterexample of the run, which TLC reads in a POSTCONDITION",
+                    )));
+                }
+                self.volatile();
+                Ok(no_counterexample())
+            }
+            ("TLCExt!ToTrace", [ce]) => to_trace(ce),
+            // TLC evaluates a POSTCONDITION with no state, so Trace fails there
+            ("TLCExt!Trace", []) if self.post().is_some() => {
+                let vars = &self.post.get().expect("in a postcondition").vars;
+                Err(eval_error(format!(
+                    "In evaluating TLCExt!Trace, the state is not completely specified yet (variable{} {} undefined).",
+                    if vars.len() > 1 { "s" } else { "" },
+                    vars.join(", ")
+                )))
+            }
             _ => return None,
         })
     }
@@ -1540,6 +1630,36 @@ fn java_format(template: &str, params: &[String]) -> R<String> {
         }
     }
     Ok(out)
+}
+
+/// `TLCExt!ToTrace(ce)`: the states of a `CounterExample` in order, `<<s_1, ..., s_n>>`
+fn to_trace(ce: &CV) -> R<CV> {
+    let not_one = || {
+        eval_error(format!(
+            "The first argument of ToTrace should be a CounterExample, but instead it is:\n{}",
+            to_tlc_string(ce)
+        ))
+    };
+    let CV::Rec(fields) = ce else {
+        return Err(not_one());
+    };
+    let states = fields
+        .iter()
+        .find(|(f, _)| f == "state")
+        .map(|(_, v)| v)
+        .ok_or_else(not_one)?;
+    let mut numbered = Vec::new();
+    for s in states.elems()? {
+        match s {
+            CV::Tup(p) if p.len() == 2 => match &p[0] {
+                CV::Int(i) => numbered.push((*i, p[1].clone())),
+                _ => return Err(not_one()),
+            },
+            _ => return Err(not_one()),
+        }
+    }
+    numbered.sort_by_key(|(i, _)| *i);
+    Ok(CV::Tup(numbered.into_iter().map(|(_, s)| s).collect()))
 }
 
 #[cfg(test)]

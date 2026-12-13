@@ -149,7 +149,7 @@ struct Expansion<St> {
 
 /// How a step failed a PROPERTY's `[][A]_v` conjunct, by index into `LIVE_ACTION`
 #[derive(Clone, Copy)]
-enum ActionFail {
+pub(crate) enum ActionFail {
     Violated(usize),
     Error(usize),
 }
@@ -200,6 +200,21 @@ fn state_fp(words: &[u64]) -> u64 {
         .fold(0x243f_6a88_85a3_08d3, |h, &w| fmix(h ^ w))
 }
 
+/// The first `[][A]_v` conjunct a step fails, given its step atom bits and the error code
+/// `live_step` returned: the model evaluates the conjuncts first and in order, stopping at an
+/// error, so the first conjunct that errs or is false is the one TLC reports
+pub(crate) fn action_fail<P: Spec>(e: u32, bits: &[u64]) -> Option<ActionFail> {
+    P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
+        if e == a + 1 {
+            Some(ActionFail::Error(k))
+        } else if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
+            Some(ActionFail::Violated(k))
+        } else {
+            None
+        }
+    })
+}
+
 /// The sink one expansion worker hands the model: it records each successor of `cur`
 struct EdgeSink<'a, P: Spec> {
     nodes: Nodes,
@@ -232,16 +247,7 @@ impl<P: Spec> EdgeSink<'_, P> {
         if real && self.out.action.is_none() {
             // the model evaluates the conjuncts first and in order, stopping at an error, so
             // the first conjunct that errs or fails is the one TLC reports
-            let bits = &self.out.ebits[at..];
-            self.out.action = P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
-                if e == a + 1 {
-                    Some(ActionFail::Error(k))
-                } else if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
-                    Some(ActionFail::Violated(k))
-                } else {
-                    None
-                }
-            });
+            self.out.action = action_fail::<P>(e, &self.out.ebits[at..]);
         }
     }
 }
@@ -324,7 +330,7 @@ impl Violation {
     }
 }
 
-fn atom_error<P: Spec>(base: usize, code: u32) -> Result<()> {
+pub(crate) fn atom_error<P: Spec>(base: usize, code: u32) -> Result<()> {
     if code != 0 {
         let name = P::meta().live.atom_names
             .get(base + code as usize - 1)
@@ -1001,6 +1007,90 @@ fn check_one<P: Spec>(g: &Graph<P::St>, c: &crate::generated::LiveCheck) -> Resu
         nodes: m,
         lasso: Some((stem.iter().map(|&v| p.st[v as usize]).collect(), cycle)),
     })
+}
+
+/// A temporal property one finite behavior violates, as `--simulate` checks it: the index of
+/// the liveness check into `LiveMeta::checks` and the lasso through the behavior's states
+pub(crate) struct BehaviorViolation<St> {
+    pub check: usize,
+    pub lasso: Lasso<St>,
+}
+
+/// Checks every temporal property of the model on the behavior `path` alone, as TLC's
+/// simulator does (`LiveCheck1.checkTrace`): a graph with a node per distinct state of the
+/// path, an edge per step it takes, and the stuttering step every state may take, so a state
+/// the path revisits closes a cycle and its last state stutters forever. The first check that
+/// has a fair accepting cycle is the violation, with its lasso
+pub(crate) fn check_behavior<P: Spec>(path: &[P::St]) -> Result<Option<BehaviorViolation<P::St>>> {
+    let live = &P::meta().live;
+    if live.checks.is_empty() || path.is_empty() {
+        return Ok(None);
+    }
+
+    let sw = live.state_atoms.div_ceil(64).max(1);
+    let ew = live.step_atoms.div_ceil(64).max(1);
+    let mut index = FpMap::default();
+    let mut states: Vec<P::St> = Vec::new();
+    let mut sbits: Vec<u64> = Vec::new();
+    // per node, its distinct successors with the step atoms of the first step taken to each
+    let mut succ: Vec<Vec<(u32, Vec<u64>)>> = Vec::new();
+    let mut node = |s: &P::St, states: &mut Vec<P::St>, sbits: &mut Vec<u64>, succ: &mut Vec<Vec<(u32, Vec<u64>)>>| -> Result<u32> {
+        let fp = state_fp(s.as_ref());
+        if let Some(&id) = index.get(&fp) {
+            return Ok(id);
+        }
+
+        let id = states.len() as u32;
+        index.insert(fp, id);
+        states.push(*s);
+        let at = sbits.len();
+        sbits.resize(at + sw, 0);
+        atom_error::<P>(0, P::live_state(s, false, &mut sbits[at..]))?;
+        succ.push(Vec::new());
+        Ok(id)
+    };
+    let edge = |from: u32, to: u32, s: &P::St, t: &P::St, succ: &mut Vec<Vec<(u32, Vec<u64>)>>| -> Result<()> {
+        if succ[from as usize].iter().any(|&(d, _)| d == to) {
+            return Ok(());
+        }
+
+        let mut bits = vec![0; ew];
+        atom_error::<P>(live.state_atoms, P::live_step(s, t, false, &mut bits))?;
+        succ[from as usize].push((to, bits));
+        Ok(())
+    };
+
+    let mut prev: Option<(u32, P::St)> = None;
+    for s in path {
+        let id = node(s, &mut states, &mut sbits, &mut succ)?;
+        if succ[id as usize].is_empty() {
+            // the stuttering step first, as the search records it
+            edge(id, id, s, s, &mut succ)?;
+        }
+        if let Some((p, ps)) = prev {
+            edge(p, id, &ps, s, &mut succ)?;
+        }
+        prev = Some((id, *s));
+    }
+
+    let mut g = Graph::<P::St> { states, sbits, off: vec![0], dst: Vec::new(), ebits: Vec::new(), init: vec![0], sw, ew };
+    for out in &mut succ {
+        out.sort_unstable_by_key(|&(d, _)| d);
+        for (d, bits) in out.iter() {
+            g.dst.push(*d);
+            g.ebits.extend_from_slice(bits);
+        }
+        g.off.push(g.dst.len());
+    }
+
+    for (k, c) in live.checks.iter().enumerate() {
+        if let Some((stem, cycle)) = check_one::<P>(&g, c)?.lasso {
+            let at = |ids: Vec<u32>| ids.into_iter().map(|i| g.states[i as usize]).collect();
+            return Ok(Some(BehaviorViolation { check: k, lasso: Lasso::new(at(stem), at(cycle))? }));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Behavior steps a product edge `i` out of `v` takes: none for a stuttering step, which a

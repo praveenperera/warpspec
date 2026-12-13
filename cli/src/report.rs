@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, Found, OverflowSite, SimRun, Stats, Verdict,
+    Diagnostics, EvalError, Failure, Found, OverflowSite, PostFailure, SimRun, Stats, Verdict,
 };
+use crate::postcondition::PostReport;
 use crate::runner::Simulate;
 
 /// The cache entry a check used
@@ -117,6 +118,8 @@ pub struct Draft {
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
     pub alias: Option<AliasReport>,
+    /// What the cfg's POSTCONDITIONs gave once the run ended, when it names any
+    pub postcondition: Option<PostReport>,
 }
 
 /// A finished check
@@ -153,6 +156,7 @@ impl Draft {
             continue_search: false,
             diagnostics: Diagnostics::default(),
             alias: None,
+            postcondition: None,
         }
     }
 }
@@ -179,6 +183,16 @@ impl Report {
                 property, lasso, ..
             } => (
                 json!({ "kind": "temporal", "property": property, "lasso": lasso }),
+                Value::Null,
+            ),
+            Verdict::Postcondition(p) => (
+                json!({
+                    "kind": "postcondition",
+                    "property": p.name,
+                    "location": p.location,
+                    "result": match p.failure { PostFailure::False => "false", PostFailure::Error(_) => "error" },
+                    "message": match &p.failure { PostFailure::False => None, PostFailure::Error(m) => Some(m) },
+                }),
                 Value::Null,
             ),
             Verdict::Error(e) => {
@@ -248,6 +262,9 @@ impl Report {
         if let Some(a) = &self.draft.alias {
             out["alias"] = a.to_json();
         }
+        if let Some(p) = &self.draft.postcondition {
+            out["postconditions"] = p.to_json();
+        }
         if self.draft.continue_search {
             out["violations"] = match &self.verdict {
                 Verdict::Violations { found, .. } => found
@@ -270,6 +287,15 @@ impl Report {
             out["dump_dot"] = json!(dump);
         }
         out
+    }
+
+    /// What the POSTCONDITIONs printed, then the one that failed or went unchecked
+    fn print_postconditions(&self) {
+        if let Some(p) = &self.draft.postcondition {
+            for line in p.printed.iter().chain(&p.lines()) {
+                println!("{line}");
+            }
+        }
     }
 
     pub fn print_human(&self) {
@@ -319,7 +345,26 @@ impl Report {
             }
         }
 
+        // TLC evaluates the POSTCONDITIONs before it says a run found no error, and after it
+        // printed the error it found
+        let post_first = matches!(
+            self.verdict,
+            Verdict::Passed(_) | Verdict::Simulated | Verdict::Postcondition(_)
+        );
+        if post_first {
+            self.print_postconditions();
+        }
         match &self.verdict {
+            Verdict::Postcondition(p) => {
+                if let Some(s) = &p.stats {
+                    print_totals(s);
+                }
+                for a in &self.draft.unchecked_assumptions {
+                    println!(
+                        "Warning: {a}. TLC evaluates every ASSUME first, so this result holds only if it is TRUE."
+                    );
+                }
+            }
             Verdict::Passed(s) => {
                 print_stats(s);
                 for a in &self.draft.unchecked_assumptions {
@@ -392,7 +437,10 @@ impl Report {
                 }
                 print_totals(stats);
             }
-            Verdict::Violated { .. } | Verdict::Deadlock | Verdict::LivenessViolated { .. } => {
+            Verdict::Violated { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::LivenessViolated { .. } => {
                 if let Some(t) = &self.draft.trace_text {
                     println!("{t}");
                 } else {
@@ -400,6 +448,9 @@ impl Report {
                 }
             }
             v => println!("{}", describe(v)),
+        }
+        if !post_first {
+            self.print_postconditions();
         }
 
         if let Some(sim) = &self.draft.simulation {
@@ -642,6 +693,9 @@ pub fn describe(v: &Verdict) -> String {
             ),
             None => format!("Error: Temporal property {property} is violated."),
         },
+        Verdict::Postcondition(p) => {
+            crate::postcondition::failure_line(&p.name, p.location.as_deref(), &p.failure)
+        }
         Verdict::Deadlock => "Error: Deadlock reached.".to_string(),
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::Invariant(n)) => format!("Error: Evaluating invariant {n} failed."),

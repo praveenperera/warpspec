@@ -1819,7 +1819,7 @@ State 6: <Send(p2,0)>
             "--gpu",
             "--json",
         ]);
-        assert_eq!(action.status.code(), Some(12), "{}", stdout(&action));
+        assert_eq!(action.status.code(), Some(13), "{}", stdout(&action));
         let v = json(&action);
         assert_eq!(v["backend"], "metal", "{v}");
         assert_eq!(v["violation"]["kind"], "action");
@@ -1880,7 +1880,7 @@ State 6: <Send(p2,0)>
             "--json",
         ];
         let auto = run(&args);
-        assert_eq!(auto.status.code(), Some(12), "{}", stdout(&auto));
+        assert_eq!(auto.status.code(), Some(13), "{}", stdout(&auto));
         let v = json(&auto);
         assert_eq!(v["backend"], "cpu", "{v}");
         assert_eq!(v["violation"]["kind"], "initial", "{v}");
@@ -1920,7 +1920,7 @@ State 6: <Send(p2,0)>
             "--no-trace",
             "--json",
         ]);
-        assert_eq!(init.status.code(), Some(12), "{}", stdout(&init));
+        assert_eq!(init.status.code(), Some(13), "{}", stdout(&init));
         let v = json(&init);
         assert_eq!(v["backend"], "cpu", "{v}");
         assert_eq!(v["violation"]["property"], "P", "{v}");
@@ -2454,7 +2454,7 @@ fn liveness_and_action_properties_check_with_tlc_exit_codes() {
         "--cpu",
         "--json",
     ]);
-    assert_eq!(act_fail.status.code(), Some(12), "{}", stdout(&act_fail));
+    assert_eq!(act_fail.status.code(), Some(13), "{}", stdout(&act_fail));
     let v = json(&act_fail);
     assert_eq!(v["result"], "violation");
     assert_eq!(v["violation"]["kind"], "action");
@@ -3490,27 +3490,9 @@ fn simulate_safe_spec_walks_every_trace() {
     assert!(text.contains("rerun with --seed 11"), "{text}");
 }
 
+/// cli/tests/simulate_properties.rs checks the PROPERTIES a simulation walks
 #[test]
-fn simulate_refuses_unchecked_properties_with_hints() {
-    let live = run(&[
-        "check",
-        "specs/regress/LiveCounter.tla",
-        "specs/regress/LiveCounter.cfg",
-        "--simulate",
-        "--cpu",
-        "--json",
-    ]);
-    assert_eq!(live.status.code(), Some(1), "{}", stdout(&live));
-    let v = json(&live);
-    assert_eq!(v["error"]["kind"], "usage");
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .expect("hint")
-            .contains("--skip-liveness"),
-        "{v}"
-    );
-
+fn simulate_refuses_search_flags() {
     let bfs_flag = run(&[
         "check",
         "cli/tests/specs/Jugs.tla",
@@ -5383,8 +5365,8 @@ fn cpu_backends_agree_on_liveness() {
             "violation",
             13,
         ),
-        (r, "LiveCounter", "LiveCounterAction", &[], "violation", 12),
-        (r, "LiveCounter", "LiveCounterInit", &[], "violation", 12),
+        (r, "LiveCounter", "LiveCounterAction", &[], "violation", 13),
+        (r, "LiveCounter", "LiveCounterInit", &[], "violation", 13),
         (r, "LiveTerm", "LiveTerm", &[], "ok", 0),
         (r, "LiveTerm", "LiveTermEachDone", &[], "violation", 13),
         (r, "LiveLoop", "LiveLoop", &[], "violation", 13),
@@ -5403,19 +5385,19 @@ fn cpu_backends_agree_on_liveness() {
             "violation",
             13,
         ),
-        (r, "LiveReview", "LiveReviewNamed", &[], "violation", 12),
+        (r, "LiveReview", "LiveReviewNamed", &[], "violation", 13),
         (r, "LiveReview", "LiveReviewAngle", &[], "ok", 0),
         (r, "LiveReview", "LiveReviewEnabled", &[], "ok", 0),
         (r, "LiveReview", "LiveReviewIf", &[], "ok", 0),
-        (r, "LiveReview", "LiveReviewInitMany", &[], "violation", 12),
-        (r, "LiveReview", "LiveReviewMixed", &[], "violation", 12),
+        (r, "LiveReview", "LiveReviewInitMany", &[], "violation", 13),
+        (r, "LiveReview", "LiveReviewMixed", &[], "violation", 13),
         (
             r,
             "LiveReview",
             "LiveReviewActionFirst",
             &[],
             "violation",
-            12,
+            13,
         ),
         (r, "ParamStateLive", "ParamStateLive", &[], "ok", 0),
         (
@@ -5462,7 +5444,7 @@ fn cpu_backends_agree_on_liveness() {
             11,
         ),
         (t, "SymOwner", "SymOwner", &[], "ok", 0),
-        (t, "SymOwner", "SymOwnerStays", &[], "violation", 12),
+        (t, "SymOwner", "SymOwnerStays", &[], "violation", 13),
         (t, "SymOwner", "SymOwnerOne", &[], "ok", 0),
     ]
     .into_iter()

@@ -16,6 +16,7 @@ use crate::eligibility::{self, Gpu};
 use crate::generator::{self, GenFlags, Generated};
 use crate::nvrtc_install;
 use crate::outcome::{Diagnostics, Failure, Stop, StopKind, Verdict, parse_runner};
+use crate::postcondition::PostRun;
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
 use crate::runtime;
@@ -58,6 +59,34 @@ pub fn parse_count(s: &str) -> Result<u64, String> {
     };
     n.filter(|&n| n > 0)
         .ok_or_else(|| format!("expected a positive number or 2^k, not {s:?}"))
+}
+
+/// `--simulate`'s optional value, TLC's `-simulate` arguments: `num=N` behaviors
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SimulateArg {
+    pub num: Option<u64>,
+}
+
+/// `--simulate[=num=N]`: TLC's comma-separated `-simulate` arguments, of which warpspec takes
+/// `num`; TLC's `file`, `stats` and `sched` write traces or pick actions in ways it does not
+pub fn parse_simulate(s: &str) -> Result<SimulateArg, String> {
+    let mut arg = SimulateArg::default();
+    for part in s.split(',').filter(|p| !p.is_empty()) {
+        match part.split_once('=') {
+            Some(("num", n)) => arg.num = Some(parse_count(n)?),
+            Some((k @ ("file" | "stats" | "sched"), _)) => {
+                return Err(format!(
+                    "TLC's -simulate {k}= is not supported; warpspec takes num=N (or --num-traces N)"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "expected num=N, as TLC's -simulate num=N, not {part:?}"
+                ));
+            }
+        }
+    }
+    Ok(arg)
 }
 
 /// The most slots a fingerprint table can index: `slot_of` scales a fingerprint's high 32
@@ -200,22 +229,32 @@ pub fn run(opts: CheckOptions) -> Report {
         (None, Some(_)) => Mode::Dfid,
         (None, None) => Mode::Exhaustive,
     };
-    let mut alias = None;
-    let mut verdict = run_into(&opts, &mut draft, &mut alias).unwrap_or_else(Verdict::Stopped);
-    // every backend's trace is in the draft by now, so one pass aliases them all
-    if let Some(a) = &alias {
+    let mut after = AfterRun::default();
+    let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
+    // every backend's run is in the draft by now, so one pass evaluates the POSTCONDITIONs,
+    // over the counterexample's variables before the ALIAS rewrites them
+    if let Some(p) = &after.post {
+        crate::postcondition::apply(p, &mut draft, &mut verdict);
+    }
+    if let Some(a) = &after.alias {
         crate::alias::apply(a, &mut draft, &mut verdict);
     }
     draft.timings.total_s = start.elapsed().as_secs_f64();
     Report { draft, verdict }
 }
 
-/// Runs the check into `report`, setting `alias` when the cfg names an ALIAS its traces are
-/// printed through
+/// What evaluates the cfg's ALIAS and POSTCONDITIONs once a check ended, whatever ran it
+#[derive(Default)]
+struct AfterRun {
+    alias: Option<AliasRun>,
+    post: Option<PostRun>,
+}
+
+/// Runs the check into `report`, setting `after` from what the cfg names to evaluate after it
 fn run_into(
     opts: &CheckOptions,
     report: &mut Draft,
-    alias: &mut Option<AliasRun>,
+    after: &mut AfterRun,
 ) -> Result<Verdict, Stop> {
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     report.simulation = opts.simulate.map(|plan| Simulation { plan, run: None });
@@ -229,7 +268,7 @@ fn run_into(
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
-    *alias = crate::alias::configured(&inputs.cfg).map(|name| AliasRun {
+    after.alias = crate::alias::configured(&inputs.cfg).map(|name| AliasRun {
         name,
         gen_bin: gen_bin.clone(),
         spec: inputs.spec.clone(),
@@ -237,6 +276,15 @@ fn run_into(
         flags: opts.generator.clone(),
         bundled: bundled.modules_dir(),
         cache: cache.clone(),
+    });
+    after.post = crate::postcondition::configured(&inputs.cfg).then(|| PostRun {
+        gen_bin: gen_bin.clone(),
+        spec: inputs.spec.clone(),
+        cfg: inputs.cfg.clone(),
+        flags: opts.generator.clone(),
+        bundled: bundled.modules_dir(),
+        cache: cache.clone(),
+        no_deadlock: opts.no_deadlock,
     });
 
     report.continue_search = opts.continue_search;

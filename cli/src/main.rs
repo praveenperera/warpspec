@@ -29,6 +29,7 @@ mod metal;
 mod nvrtc_install;
 mod outcome;
 mod pause;
+mod postcondition;
 mod proc;
 mod report;
 mod runner;
@@ -225,14 +226,21 @@ struct CheckArgs {
     /// does, to hunt for deep bugs in models too large to search; a failing behavior is its
     /// own counterexample. Checks invariants and deadlock, on the GPU (Metal, or NVIDIA through
     /// NVRTC) when the model is GPU-eligible, else on the CPU; a seed walks the same behaviors
-    /// on either
+    /// on either. The PROPERTIES (each step's [][A]_v, the initial states' state predicates
+    /// and each behavior's temporal properties) are checked on the CPU. `--simulate=num=N`
+    /// walks N behaviors, as TLC's `-simulate num=N` does (`--num-traces` overrides it)
     #[arg(
         long,
+        value_name = "num=N",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_parser = check::parse_simulate,
         conflicts_with_all = ["slots", "compact", "frontier", "spill", "trace_limit", "continue_search", "dfid", "checkpoint", "recover"]
     )]
-    simulate: bool,
+    simulate: Option<check::SimulateArg>,
     /// With --simulate: behaviors to walk (a number or 2^k) [default: 10000]
-    #[arg(long, value_name = "N", value_parser = check::parse_count, requires = "simulate")]
+    #[arg(long, visible_alias = "traces", value_name = "N", value_parser = check::parse_count, requires = "simulate")]
     num_traces: Option<u64>,
     /// With --simulate: the most steps a behavior takes after its initial state (a number or
     /// 2^k) [default: 100]
@@ -461,8 +469,11 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             args.gpu,
         ),
         cpu_backend,
-        simulate: args.simulate.then(|| runner::Simulate {
-            traces: args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
+        simulate: args.simulate.map(|sim| runner::Simulate {
+            traces: args
+                .num_traces
+                .or(sim.num)
+                .unwrap_or(runner::Simulate::DEFAULT_TRACES),
             depth: args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
             seed: args.seed.unwrap_or_else(check::random_seed),
         }),
@@ -670,6 +681,21 @@ mod tests {
             .expect("a simulation");
         assert_eq!((random.traces, random.depth), (16, 7));
         assert!(random.seed < 1 << 53);
+        // TLC's `-simulate num=N`, and `--traces` for `--num-traces`
+        let num = |extra: &[&str]| opts(extra).map(|o| o.simulate.map(|s| s.traces));
+        assert_eq!(num(&["--simulate=num=2^5"]).ok(), Some(Some(32)));
+        assert_eq!(num(&["--simulate", "--traces", "9"]).ok(), Some(Some(9)));
+        assert_eq!(num(&["--simulate="]).ok(), Some(Some(10_000)));
+        assert_eq!(
+            num(&["--simulate=num=3", "--num-traces", "4"]).ok(),
+            Some(Some(4))
+        );
+        assert!(num(&["--simulate=file=out"]).is_err());
+        assert!(num(&["--simulate=num=0"]).is_err());
+        // without `=`, TLC's option is no value of --simulate but the cfg's path
+        let bare = opts(&["--simulate", "num=3"]).expect("the arguments parse");
+        assert_eq!(bare.cfg.as_deref(), Some(std::path::Path::new("num=3")));
+        assert_eq!(bare.simulate.map(|s| s.traces), Some(10_000));
         for flag in [
             &["--compact", "64"][..],
             &["--slots", "64"],

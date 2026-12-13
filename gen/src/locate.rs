@@ -7,13 +7,39 @@ use std::path::Path;
 
 use warpspec_lir::gpu::Location;
 use warpspec_syntax::Range;
-use warpspec_syntax::ast::Unit;
+use warpspec_syntax::ast::{DefKind, Unit};
 
 /// The root module's top-level variables and definitions, and the file name diagnostics give
 pub struct Source {
     file: String,
+    /// The module's name
+    module: String,
     variables: HashMap<String, Range>,
     definitions: HashMap<String, Range>,
+    /// The right-hand side of each operator definition
+    bodies: HashMap<String, Range>,
+}
+
+/// Where a definition's right-hand side lies, as TLC locates an action or a POSTCONDITION:
+/// first and last line and column, counting from 1, and the module
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub begin_line: u32,
+    pub begin_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub module: String,
+}
+
+impl std::fmt::Display for Span {
+    /// TLC's `line 8, col 9 to line 8, col 44 of module M`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "line {}, col {} to line {}, col {} of module {}",
+            self.begin_line, self.begin_col, self.end_line, self.end_col, self.module
+        )
+    }
 }
 
 impl Source {
@@ -23,7 +49,8 @@ impl Source {
         let text = std::fs::read_to_string(path).ok()?;
         let stem = path.file_stem()?.to_string_lossy();
         let module = warpspec_syntax::parse(&stem, &text).ok()?;
-        let (mut variables, mut definitions) = (HashMap::new(), HashMap::new());
+        let (mut variables, mut definitions, mut bodies) =
+            (HashMap::new(), HashMap::new(), HashMap::new());
         for unit in &module.units {
             match unit {
                 Unit::Variables { names, .. } => {
@@ -35,14 +62,19 @@ impl Source {
                     definitions
                         .entry(d.name.name.to_string())
                         .or_insert(d.name.range);
+                    if let DefKind::Op { body, .. } = &d.kind {
+                        bodies.entry(d.name.name.to_string()).or_insert(body.range);
+                    }
                 }
                 _ => {}
             }
         }
         Some(Self {
             file: path.display().to_string(),
+            module: stem.to_string(),
             variables,
             definitions,
+            bodies,
         })
     }
 
@@ -63,6 +95,17 @@ impl Source {
     /// `name[x \in S] ==`
     pub fn definition(&self, name: &str) -> Option<Location> {
         self.definitions.get(name).map(|r| self.at(r))
+    }
+
+    /// Where the right-hand side of the root module's operator `name` lies
+    pub fn body(&self, name: &str) -> Option<Span> {
+        self.bodies.get(name).map(|r| Span {
+            begin_line: r.begin_line,
+            begin_col: r.begin_col,
+            end_line: r.end_line,
+            end_col: r.end_col,
+            module: self.module.clone(),
+        })
     }
 }
 
