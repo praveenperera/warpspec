@@ -198,32 +198,32 @@ pub const GEN_MODELS: &[GenModel] = &[
         "MCGermanCMPWithMutex.cfg",
         SAFETY,
     ),
-    // counterexample trace fixtures (host/src/trace.rs tests); the corpus ones need corpus/examples
+    // counterexample trace fixtures (host/src/trace.rs tests)
     m(
         "trace_diehard",
-        "../corpus/examples/specifications/DieHard",
+        "../crates/gen/fixtures/examples",
         "DieHard.tla",
         "DieHard.cfg",
         &[],
     ),
     m(
         "trace_mcdieharder",
-        "../corpus/examples/specifications/DieHard",
+        "../crates/gen/fixtures/examples",
         "MCDieHarder.tla",
         "MCDieHarder.cfg",
         &[],
     ),
     m(
         "trace_missionaries",
-        "../corpus/examples/specifications/MissionariesAndCannibals",
+        "../crates/gen/fixtures/examples",
         "MissionariesAndCannibals.tla",
         "MissionariesAndCannibals.cfg",
         &[],
     ),
-    // the pinned Toolbox directory also contains a Java override for Bits
+    // keep any local Java override for Bits out of the fixture
     GenModel {
         name: "trace_hanoi",
-        dir: "../corpus/examples/specifications/tower_of_hanoi/Hanoi.toolbox/Model_1",
+        dir: "../crates/gen/fixtures/examples",
         spec: "MC.tla",
         cfg: "MC.cfg",
         extra: &[],
@@ -387,7 +387,7 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     // the coloring pass's fixtures (host/src/fair.rs) besides the ones above, all with GPU
-    // kernels in kernels/src/lib.rs; the corpus ones need corpus/examples
+    // kernels in kernels/src/lib.rs
     m(
         "live_counter",
         "regress",
@@ -489,14 +489,14 @@ pub const GEN_MODELS: &[GenModel] = &[
     ),
     m(
         "live_ewd998_atd",
-        "../corpus/examples/specifications/ewd998",
+        "../crates/gen/fixtures/examples",
         "AsyncTerminationDetection.tla",
         "AsyncTerminationDetection.cfg",
         &[],
     ),
     m(
         "live_aba_asyn_byz",
-        "../corpus/examples/specifications/aba-asyn-byz",
+        "../crates/gen/fixtures/examples",
         "aba_asyn_byz.tla",
         "aba_asyn_byz.cfg",
         &[],
