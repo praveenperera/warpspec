@@ -15,10 +15,31 @@
 //!
 //! Every packed ABI constant and bit-field helper reads its layout from `warpspec_abi`, and
 //! every builder index check saturates or returns [`BuildError`] instead of silently wrapping.
+//!
+//! Every expression family a lowering needs has a direct primitive, so no value's type ever
+//! comes from surrounding Rust text:
+//!
+//! - Value-producing control flow: [`BlockBuilder::switch_val`] (a `match` as a value, any
+//!   [`Ty`] including wide arrays and tuples), [`BlockBuilder::if_val`] (only the branch taken
+//!   runs), [`BlockBuilder::block_val`] and [`BlockBuilder::loop_val`].
+//! - Effect-only control flow: [`BlockBuilder::switch_unit`] (arms that fall through),
+//!   [`BlockBuilder::guard`] and [`BlockBuilder::unwrap_ok`] (fault and disabled-action
+//!   propagation), [`BlockBuilder::matches`] (`matches!` patterns with ranges) and
+//!   [`BlockBuilder::for_range_val`].
+//! - Evaluate-once temporaries ([`BlockBuilder::once`]) for helpers that read an operand more
+//!   than once, and reads through a place ([`StagedPlace::get`]).
+//! - [`words`]: the generator's wide carriers (`u64`, `u128`, `[u64; n]`) with their bitwise,
+//!   shift, field, mask and conversion operations.
+//! - [`state`]: packed state leaves of a `[u64; W]` state of any width, read, written in
+//!   place and packed from scratch.
+//!
+//! Literal indices past an array, literal zero divisors and literal shifts outside the
+//! operand's width are refused as they are built.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ir::{
@@ -27,6 +48,9 @@ use crate::ir::{
     PrunedTrace, SinkCall, Stmt, Table, Ty, UnOp,
 };
 use crate::meta::{self, ModelMeta};
+
+pub mod state;
+pub mod words;
 
 /// Error returned when constructing malformed or ill-typed IR through the builder API.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +111,20 @@ pub enum BuildError {
     CapacityOverflow(&'static str),
     InvalidLiveness(String),
     InvalidMeta(String),
+    /// A literal index past the end of a fixed-length array
+    IndexOutOfBounds {
+        index: u64,
+        len: u64,
+    },
+    /// A literal zero divisor, which the IR leaves undefined
+    DivisionByZero(&'static str),
+    /// A literal shift amount outside `0..bits`, which the IR would silently mask
+    ShiftOutOfRange {
+        amount: i128,
+        bits: u32,
+    },
+    /// A packed leaf or wide carrier whose bits do not fit where they are placed
+    InvalidLayout(String),
 }
 
 impl fmt::Display for BuildError {
@@ -155,6 +193,17 @@ impl fmt::Display for BuildError {
             Self::CapacityOverflow(what) => write!(f, "IR builder capacity overflow: {what}"),
             Self::InvalidLiveness(msg) => write!(f, "invalid liveness tables: {msg}"),
             Self::InvalidMeta(msg) => write!(f, "inconsistent module metadata: {msg}"),
+            Self::IndexOutOfBounds { index, len } => {
+                write!(f, "index {index} out of bounds for array of length {len}")
+            }
+            Self::DivisionByZero(context) => write!(f, "{context}: literal zero divisor"),
+            Self::ShiftOutOfRange { amount, bits } => {
+                write!(
+                    f,
+                    "shift amount {amount} out of range for a {bits}-bit operand"
+                )
+            }
+            Self::InvalidLayout(msg) => write!(f, "invalid packed layout: {msg}"),
         }
     }
 }
@@ -1140,6 +1189,7 @@ pub struct TypedPlace<T: IrType> {
 
 impl<T: IrType> TypedPlace<T> {
     pub fn into_staged(self) -> StagedPlace {
+        let read = place_read(&self.place, T::ir_ty());
         StagedPlace {
             fn_id: self.fn_id,
             place: self.place,
@@ -1147,6 +1197,7 @@ impl<T: IrType> TypedPlace<T> {
             root_name: self.root_name,
             shared: self.shared,
             index_owner: ValOwner::NONE,
+            read,
         }
     }
 }
@@ -1481,6 +1532,19 @@ impl StagedVal {
                 Ty::Int(lhs_int)
             }
         };
+        match (op, lit_int(&rhs.expr), res_ty.int()) {
+            (BinOp::Div, Some(0), _) => return Err(BuildError::DivisionByZero("BinOp::Div")),
+            (BinOp::Rem, Some(0), _) => return Err(BuildError::DivisionByZero("BinOp::Rem")),
+            (BinOp::Shl | BinOp::Shr, Some(amount), Some(i))
+                if amount < 0 || amount >= i128::from(i.bits()) =>
+            {
+                return Err(BuildError::ShiftOutOfRange {
+                    amount,
+                    bits: i.bits(),
+                });
+            }
+            _ => {}
+        }
         let owner = self.owner.merge(rhs.owner);
         Ok(Self {
             expr: Expr {
@@ -1546,6 +1610,33 @@ impl StagedVal {
         self.binary(BinOp::Or, rhs)
     }
 
+    /// The short-circuit conjunction of `conds` left to right, `true` for none: a condition
+    /// runs only when every one before it held
+    pub fn all(conds: Vec<StagedVal>) -> BuildResult<Self> {
+        Self::fold_logical(conds, BinOp::And, true)
+    }
+
+    /// The short-circuit disjunction of `conds` left to right, `false` for none: a condition
+    /// runs only when every one before it failed
+    pub fn any(conds: Vec<StagedVal>) -> BuildResult<Self> {
+        Self::fold_logical(conds, BinOp::Or, false)
+    }
+
+    fn fold_logical(conds: Vec<StagedVal>, op: BinOp, empty: bool) -> BuildResult<Self> {
+        let mut it = conds.into_iter();
+        let Some(first) = it.next() else {
+            return Ok(Self::bool(empty));
+        };
+        if first.expr.ty != Ty::Bool {
+            return Err(BuildError::TypeMismatch {
+                context: "logical fold operand",
+                expected: "Bool".into(),
+                found: first.expr.ty,
+            });
+        }
+        it.try_fold(first, |acc, c| acc.binary(op, c))
+    }
+
     pub fn intrinsic(k: Intrinsic, args: Vec<StagedVal>) -> BuildResult<Self> {
         let arity = match k {
             Intrinsic::Abs
@@ -1592,6 +1683,11 @@ impl StagedVal {
                         expected: format!("{:?}", Ty::Int(lhs_int)),
                         found: args[1].expr.ty.clone(),
                     });
+                }
+                if matches!(k, Intrinsic::DivEuclid | Intrinsic::RemEuclid)
+                    && lit_int(&args[1].expr) == Some(0)
+                {
+                    return Err(BuildError::DivisionByZero("euclidean division"));
                 }
                 Ty::Int(lhs_int)
             }
@@ -1644,7 +1740,7 @@ impl StagedVal {
 
     /// Indexes an array expression by a `u64` index.
     pub fn index(self, idx: StagedVal) -> BuildResult<Self> {
-        let Some((elem_ty, _)) = self.expr.ty.array() else {
+        let Some((elem_ty, len)) = self.expr.ty.array() else {
             return Err(BuildError::TypeMismatch {
                 context: "array index base",
                 expected: "Array".into(),
@@ -1658,6 +1754,7 @@ impl StagedVal {
                 found: idx.expr.ty,
             });
         }
+        check_literal_index(&idx.expr, len)?;
         let elem_ty = elem_ty.clone();
         let owner = self.owner.merge(idx.owner);
         Ok(Self {
@@ -1800,6 +1897,10 @@ impl StagedLocal {
             root_name: self.name.clone(),
             shared: self.shared,
             index_owner: ValOwner::NONE,
+            read: Expr {
+                kind: ExprKind::Local(self.local),
+                ty: self.ty.clone(),
+            },
         }
     }
 }
@@ -1813,11 +1914,21 @@ pub struct StagedPlace {
     root_name: String,
     shared: bool,
     index_owner: ValOwner,
+    /// The same place as an expression that reads it
+    read: Expr,
 }
 
 impl StagedPlace {
     pub fn ty(&self) -> &Ty {
         &self.ty
+    }
+
+    /// Reads the value stored at this place; its index expressions run again on each read
+    pub fn get(&self) -> StagedVal {
+        StagedVal {
+            expr: self.read.clone(),
+            owner: ValOwner::for_fn(self.fn_id).merge(self.index_owner),
+        }
     }
 
     pub fn is_shared(&self) -> bool {
@@ -1830,7 +1941,7 @@ impl StagedPlace {
 
     /// Projects an array element place `self[idx]`.
     pub fn index(self, idx: StagedVal) -> BuildResult<Self> {
-        let Some((elem_ty, _)) = self.ty.array() else {
+        let Some((elem_ty, len)) = self.ty.array() else {
             return Err(BuildError::TypeMismatch {
                 context: "place index base",
                 expected: "Array".into(),
@@ -1844,7 +1955,12 @@ impl StagedPlace {
                 found: idx.expr.ty,
             });
         }
+        check_literal_index(&idx.expr, len)?;
         let elem_ty = elem_ty.clone();
+        let read = Expr {
+            kind: ExprKind::Index(Box::new(self.read), Box::new(idx.expr.clone())),
+            ty: elem_ty.clone(),
+        };
         Ok(Self {
             fn_id: self.fn_id,
             place: Place::Index(Box::new(self.place), Box::new(idx.expr)),
@@ -1852,6 +1968,7 @@ impl StagedPlace {
             root_name: self.root_name,
             shared: self.shared,
             index_owner: self.index_owner.merge(idx.owner),
+            read,
         })
     }
 
@@ -1871,6 +1988,10 @@ impl StagedPlace {
             });
         };
         let field_ty = field_ty.clone();
+        let read = Expr {
+            kind: ExprKind::Field(Box::new(self.read), index),
+            ty: field_ty.clone(),
+        };
         Ok(Self {
             fn_id: self.fn_id,
             place: Place::Field(Box::new(self.place), index),
@@ -1878,6 +1999,7 @@ impl StagedPlace {
             root_name: self.root_name,
             shared: self.shared,
             index_owner: self.index_owner,
+            read,
         })
     }
 }
@@ -3919,6 +4041,397 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
             body,
         });
         Ok(())
+    }
+}
+
+/// One alternative of a [`BlockBuilder::matches`] pattern over an integer, as a `matches!`
+/// arm spells it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CasePat {
+    /// `_`: every value
+    Any,
+    /// A literal: that value only
+    Eq(i128),
+    /// A range with each end included, excluded or open (`lo..=hi`, `lo..hi`, `..=hi`, `lo..`)
+    Range(Bound<i128>, Bound<i128>),
+}
+
+impl<'a, 'm> BlockBuilder<'a, 'm> {
+    /// Whether control can no longer reach the end of the statements built so far
+    pub fn diverges(&self) -> bool {
+        self.stmts.iter().any(stmt_diverges)
+    }
+
+    /// `val` as a value that can be read many times with one evaluation: a literal, constant
+    /// or local read (through literal indices and fields) as is, anything else bound to a
+    /// fresh local named after `hint` first
+    pub fn once(&mut self, hint: &str, val: impl Into<StagedVal>) -> BuildResult<StagedVal> {
+        let val = val.into();
+        if is_pure_path(&val.expr) {
+            self.state.check_expr(&val.expr, val.owner)?;
+            return Ok(val);
+        }
+        Ok(self.let_val(hint, val)?.get())
+    }
+
+    /// A value block of type `ty` whose statements `body_fn` builds and whose value is the one
+    /// it returns (`{ stmts; value }`)
+    pub fn block_val<F>(&mut self, ty: Ty, body_fn: F) -> BuildResult<StagedVal>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<StagedVal>,
+    {
+        self.expr_block(ty, |b, label| {
+            let v = body_fn(b)?;
+            b.yield_to(label, v)
+        })
+    }
+
+    /// `if cond { then } else { els }` as a value of type `ty`: only the branch taken runs,
+    /// so either may call, assign or fault
+    pub fn if_val<FT, FE>(
+        &mut self,
+        ty: Ty,
+        cond: impl Into<StagedVal>,
+        then_fn: FT,
+        else_fn: FE,
+    ) -> BuildResult<StagedVal>
+    where
+        FT: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<StagedVal>,
+        FE: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<StagedVal>,
+    {
+        let cond = cond.into();
+        self.expr_block(ty, |b, label| {
+            b.if_else(
+                cond,
+                |t| {
+                    let v = then_fn(t)?;
+                    t.yield_to(label, v)
+                },
+                |e| {
+                    let v = else_fn(e)?;
+                    e.yield_to(label, v)
+                },
+            )
+        })
+    }
+
+    /// `loop { .. }` as a value of type `ty`: `body_fn` leaves it only through
+    /// [`Self::exit_val`] on the handle it gets, never a bare `break`
+    pub fn loop_val<F>(&mut self, ty: Ty, body_fn: F) -> BuildResult<StagedVal>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>, LabelHandle) -> BuildResult<()>,
+    {
+        self.expr_block(ty, |b, label| b.infinite_loop(|lb| body_fn(lb, label)))
+    }
+
+    /// A `match` on an integer as a value of type `ty`: every arm, the required `default`
+    /// among them, gives its value ([`ValueSwitchBuilder`]), and only the arm taken runs
+    pub fn switch_val<F>(
+        &mut self,
+        ty: Ty,
+        scrutinee: impl Into<StagedVal>,
+        build: F,
+    ) -> BuildResult<StagedVal>
+    where
+        F: FnOnce(&mut ValueSwitchBuilder<'_, '_, 'm>) -> BuildResult<()>,
+    {
+        let scrutinee = scrutinee.into();
+        self.expr_block(ty, |b, label| {
+            b.switch(scrutinee, |sw| {
+                build(&mut ValueSwitchBuilder { inner: sw, label })
+            })
+        })
+    }
+
+    /// A `match` on an integer for its effects, whose arms may fall through to the statement
+    /// after it ([`UnitSwitchBuilder`]); an arm cannot `return`, `break` or `continue` past
+    /// it, as every backend leaves it through its own label
+    pub fn switch_unit<F>(&mut self, scrutinee: impl Into<StagedVal>, build: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut UnitSwitchBuilder<'_, '_, 'm>) -> BuildResult<()>,
+    {
+        let scrutinee = scrutinee.into();
+        self.labeled(|b, label| {
+            b.switch(scrutinee, |sw| {
+                build(&mut UnitSwitchBuilder { inner: sw, label })
+            })
+        })
+    }
+
+    /// `if !cond { on_fail }`, where `on_fail` must leave (return, exit a label, or continue),
+    /// as a fault or a disabled action leaves the expression it stops
+    pub fn guard<F>(&mut self, cond: impl Into<StagedVal>, on_fail: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let cond = cond.into();
+        if cond.expr.ty != Ty::Bool {
+            return Err(BuildError::TypeMismatch {
+                context: "guard condition",
+                expected: "Bool".into(),
+                found: cond.expr.ty,
+            });
+        }
+        self.if_then(cond.logical_not()?, |b| {
+            on_fail(b)?;
+            if b.diverges() {
+                Ok(())
+            } else {
+                Err(BuildError::ControlFlowCrossing(
+                    "a guard's failure branch can fall through; it must return, exit or continue",
+                ))
+            }
+        })
+    }
+
+    /// The value of a fallible `(value, ok)` result such as a fallible [`ArenaFn`] call's,
+    /// evaluated once: when `ok` is false `on_fail` runs and must leave, as [`Self::guard`]
+    pub fn unwrap_ok<F>(
+        &mut self,
+        hint: &str,
+        fallible: impl Into<StagedVal>,
+        on_fail: F,
+    ) -> BuildResult<StagedVal>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let fallible = fallible.into();
+        match fallible.expr.ty.tuple() {
+            Some([_, Ty::Bool]) => {}
+            _ => {
+                return Err(BuildError::TypeMismatch {
+                    context: "unwrap_ok operand",
+                    expected: "Tuple([T, Bool])".into(),
+                    found: fallible.expr.ty,
+                });
+            }
+        }
+        let r = self.once(hint, fallible)?;
+        self.guard(r.clone().field(1)?, on_fail)?;
+        r.field(0)
+    }
+
+    /// Whether integer `x` matches any of `pats` (`matches!(x, ..)`), `x` evaluated once
+    /// and the alternatives tested left to right with short-circuit `||`
+    pub fn matches(&mut self, x: impl Into<StagedVal>, pats: &[CasePat]) -> BuildResult<StagedVal> {
+        let x = x.into();
+        let Some(it) = x.expr.ty.int() else {
+            return Err(BuildError::TypeMismatch {
+                context: "matches scrutinee",
+                expected: "integer".into(),
+                found: x.expr.ty,
+            });
+        };
+        let lit = |v: i128| StagedVal::try_int(it, v);
+        // literals are checked before `x` is bound, so a refused pattern emits nothing
+        for p in pats {
+            match p {
+                CasePat::Any => {}
+                CasePat::Eq(v) => {
+                    lit(*v)?;
+                }
+                CasePat::Range(lo, hi) => {
+                    for b in [lo, hi] {
+                        if let Bound::Included(v) | Bound::Excluded(v) = b {
+                            lit(*v)?;
+                        }
+                    }
+                }
+            }
+        }
+        let x = self.once("ws_m", x)?;
+        let mut tests = Vec::with_capacity(pats.len());
+        for p in pats {
+            let t = match p {
+                CasePat::Any => StagedVal::bool(true),
+                CasePat::Eq(v) => x.clone().eq(lit(*v)?)?,
+                CasePat::Range(lo, hi) => {
+                    let mut parts = Vec::new();
+                    match lo {
+                        Bound::Included(v) => parts.push(x.clone().ge(lit(*v)?)?),
+                        Bound::Excluded(v) => parts.push(x.clone().gt(lit(*v)?)?),
+                        Bound::Unbounded => {}
+                    }
+                    match hi {
+                        Bound::Included(v) => parts.push(x.clone().le(lit(*v)?)?),
+                        Bound::Excluded(v) => parts.push(x.clone().lt(lit(*v)?)?),
+                        Bound::Unbounded => {}
+                    }
+                    StagedVal::all(parts)?
+                }
+            };
+            tests.push(t);
+        }
+        StagedVal::any(tests)
+    }
+
+    /// Half-open range loop `for var in start..end` over a dynamically typed integer, as
+    /// [`Self::for_range`]: the cursor advances before the body, so `continue` never skips it
+    /// and `start..MAX` never overflows
+    pub fn for_range_val<F>(
+        &mut self,
+        var_name: &str,
+        start: impl Into<StagedVal>,
+        end: impl Into<StagedVal>,
+        body_fn: F,
+    ) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>, StagedVal) -> BuildResult<()>,
+    {
+        let (start, end) = (start.into(), end.into());
+        let Some(it) = start.expr.ty.int() else {
+            return Err(BuildError::TypeMismatch {
+                context: "range start",
+                expected: "integer".into(),
+                found: start.expr.ty,
+            });
+        };
+        if end.expr.ty != start.expr.ty {
+            return Err(BuildError::TypeMismatch {
+                context: "range end",
+                expected: format!("{:?}", start.expr.ty),
+                found: end.expr.ty,
+            });
+        }
+        let cursor = self.let_val(&format!("{var_name}_cur"), start)?;
+        let end_local = self.let_val(&format!("{var_name}_end"), end)?;
+        let cond = cursor.get().lt(end_local.get())?;
+        self.while_loop(cond, |b| {
+            let item = b.let_val(var_name, cursor.get())?;
+            let next = cursor.get().wrapping_add(StagedVal::try_int(it, 1)?)?;
+            b.assign_local(&cursor, next)?;
+            body_fn(b, item.get())
+        })
+    }
+
+    /// Leaves value block `label` with `v`, unless the statements already left it
+    fn yield_to(&mut self, label: LabelHandle, v: StagedVal) -> BuildResult<()> {
+        if self.diverges() {
+            return Ok(());
+        }
+        self.exit_val(label, v)
+    }
+}
+
+/// Builder for the arms of a value-producing switch ([`BlockBuilder::switch_val`])
+pub struct ValueSwitchBuilder<'s, 'a, 'm> {
+    inner: &'s mut SwitchBuilder<'a, 'm>,
+    label: LabelHandle,
+}
+
+impl<'m> ValueSwitchBuilder<'_, '_, 'm> {
+    /// The switch's value label, which an arm may leave early through
+    /// [`BlockBuilder::exit_val`] with the switch's value
+    pub fn label(&self) -> LabelHandle {
+        self.label
+    }
+
+    /// Adds an arm taking `cases`, whose statements `body_fn` builds and whose value it returns
+    pub fn arm<F>(&mut self, cases: &[i128], body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<StagedVal>,
+    {
+        let label = self.label;
+        self.inner.arm(cases, |b| {
+            let v = body_fn(b)?;
+            b.yield_to(label, v)
+        })
+    }
+
+    /// Adds the required `default` arm (`_ => ..`)
+    pub fn default<F>(&mut self, body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<StagedVal>,
+    {
+        let label = self.label;
+        self.inner.default(|b| {
+            let v = body_fn(b)?;
+            b.yield_to(label, v)
+        })
+    }
+}
+
+/// Builder for the arms of a switch run for its effects ([`BlockBuilder::switch_unit`])
+pub struct UnitSwitchBuilder<'s, 'a, 'm> {
+    inner: &'s mut SwitchBuilder<'a, 'm>,
+    label: LabelHandle,
+}
+
+impl<'m> UnitSwitchBuilder<'_, '_, 'm> {
+    /// Adds an arm taking `cases`, which continues after the switch when it falls through
+    pub fn arm<F>(&mut self, cases: &[i128], body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let label = self.label;
+        self.inner.arm(cases, |b| {
+            body_fn(b)?;
+            b.leave_unit(label)
+        })
+    }
+
+    /// Adds the required `default` arm (`_ => ..`)
+    pub fn default<F>(&mut self, body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let label = self.label;
+        self.inner.default(|b| {
+            body_fn(b)?;
+            b.leave_unit(label)
+        })
+    }
+}
+
+impl BlockBuilder<'_, '_> {
+    /// Leaves statement block `label`, unless the statements already left it
+    fn leave_unit(&mut self, label: LabelHandle) -> BuildResult<()> {
+        if self.diverges() {
+            return Ok(());
+        }
+        self.exit_unit(label)
+    }
+}
+
+/// The expression reading a [`TypedPlace`]'s place, which is always its local
+fn place_read(place: &Place, ty: Ty) -> Expr {
+    let local = place.root();
+    Expr {
+        kind: ExprKind::Local(local),
+        ty,
+    }
+}
+
+/// The value of `e` when it is an integer literal
+fn lit_int(e: &Expr) -> Option<i128> {
+    match e.kind {
+        ExprKind::Int(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Refuses a literal index at or past `len`, which every backend would reject or trap on
+fn check_literal_index(idx: &Expr, len: u64) -> BuildResult<()> {
+    match lit_int(idx) {
+        Some(v) if u64::try_from(v).map_or(true, |i| i >= len) => {
+            Err(BuildError::IndexOutOfBounds {
+                index: u64::try_from(v).unwrap_or(u64::MAX),
+                len,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `e` reads only locals, constants and literals through field and literal-index
+/// projections, so reading it again gives the same value and has no effect
+fn is_pure_path(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => true,
+        ExprKind::Tuple(xs) => xs.is_empty(),
+        ExprKind::Field(b, _) => is_pure_path(b),
+        ExprKind::Index(b, i) => is_pure_path(b) && lit_int(i).is_some(),
+        _ => false,
     }
 }
 
