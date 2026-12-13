@@ -229,7 +229,7 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: |
           test -n "$BASE"
-          cargo xtask select-audit --base "$BASE" > "$RUNNER_TEMP/modules"
+          cargo xtask select-audit --run-parity --base "$BASE" > "$RUNNER_TEMP/modules"
           cat "$RUNNER_TEMP/modules"
           if [ -s "$RUNNER_TEMP/modules" ]; then
             bash scripts/fetch_test_corpus.sh

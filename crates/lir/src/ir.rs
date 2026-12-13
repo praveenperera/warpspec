@@ -422,7 +422,7 @@ impl HostFn {
     ];
 
     /// Its name in the generated model, after `rt::`
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             HostFn::Level => "level",
             HostFn::RegHas => "reg_has",
@@ -627,7 +627,7 @@ impl ArenaFn {
 
     /// Its name after `gm::`: the generated model's own for the operations it calls by name,
     /// and the frontend's for the buffer and slice calls it rewrites the model's Rust into
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             ArenaFn::Boolean => "boolean",
             ArenaFn::Int => "int",

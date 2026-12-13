@@ -14,7 +14,7 @@
 //! writer can vouch for, so [`Artifact::decode`] is unsafe
 //!
 //! ```text
-//! magic "WSCODE\0\n"  format u32  target (u32 length, bytes)  key (u32 length, bytes)
+//! magic "WSCODE\0\n"  format u32  import hash u64  target (u32 length, bytes)  key (u32 length, bytes)
 //! body length u64  checksum u64
 //! body: meta JSON (u32 length, bytes, Init's states left out)  Init's states (u32 count, u64s)
 //!       arena seed JSON (u32 length, bytes; `null` without an arena)
@@ -31,7 +31,8 @@ use crate::{LiveImage, ModelImage};
 /// (`fast_gen`, `sync_emit`, `on_overflow`); 8: an image's fault codes may carry
 /// `FAULT_MODULE` and its meta `init_constraint_error`; 4 to 6 named other sink layouts, so an
 /// image written with any of them is rebuilt. 9 adds private calls within an image
-pub const FORMAT: u32 = 9;
+/// 10 assigns stable import IDs and checks the import table hash
+pub const FORMAT: u32 = 10;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write
@@ -82,6 +83,7 @@ impl Artifact {
         let mut out = Vec::with_capacity(body.len() + 64 + key.len());
         out.extend_from_slice(MAGIC);
         put_u32(&mut out, FORMAT);
+        out.extend_from_slice(&crate::image::IMPORT_HASH.to_le_bytes());
         put_bytes(&mut out, target.as_bytes());
         put_bytes(&mut out, key);
         out.extend_from_slice(&(body.len() as u64).to_le_bytes());
@@ -112,6 +114,9 @@ impl Artifact {
             ));
         }
         let target = crate::target_id().map_err(|e| e.to_string())?;
+        if r.u64()? != crate::image::IMPORT_HASH {
+            return Err("incompatible .wscode import table".into());
+        }
         let theirs = r.bytes()?;
         if theirs != target.as_bytes() {
             return Err(format!(

@@ -257,3 +257,12 @@ pub fn width(w: u64) -> Module {
     .unwrap();
     m.finish().unwrap()
 }
+
+/// Generate a Rust reference and direct module from the same staged test model
+pub fn differential(args: Vec<std::path::PathBuf>, handles: &[&str]) -> (String, Module) {
+    let (model, report) = direct_lir::stage_with_handles(args, handles).unwrap();
+    (
+        crate::emit::file(&model, &report),
+        direct_lir::lower(&model).unwrap(),
+    )
+}

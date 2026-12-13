@@ -7,9 +7,33 @@ import sys
 from pathlib import Path
 
 
+WORKFLOWS = {
+    "CI": ".github/workflows/ci.yml",
+    "Soundness audit": ".github/workflows/soundness-audit.yml",
+    "FuzzTLA stock matrix": ".github/workflows/fuzztla-matrix.yml",
+    "FuzzTLA nightly": ".github/workflows/fuzztla-nightly.yml",
+    "Nightly soundness": ".github/workflows/nightly-soundness.yml",
+}
+
+
 def github(path):
     repo = os.environ["GITHUB_REPOSITORY"]
     return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"]))
+
+
+def verify_shards(run_id, attempt):
+    path = f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+    jobs = github(path)["jobs"]
+    remaining = {f"test (soundness_audit {i}/18)" for i in range(1, 19)}
+    for job in jobs:
+        name = job["name"]
+        if not name.startswith("test (soundness_audit "):
+            continue
+        if name not in remaining or job["status"] != "completed" or job["conclusion"] != "success":
+            raise ValueError(f"run {run_id} attempt {attempt}: invalid audit job {name}")
+        remaining.remove(name)
+    if remaining:
+        raise ValueError(f"run {run_id} attempt {attempt}: missing {sorted(remaining)}")
 
 
 def verify(record, tag, candidate):
@@ -18,7 +42,10 @@ def verify(record, tag, candidate):
     for run in record["workflows"]:
         run_id = run["run_id"]
         actual = github(f"actions/runs/{run_id}")
+        if run["name"] not in WORKFLOWS:
+            raise ValueError(f"unknown workflow {run['name']}")
         expected = {
+            "path": WORKFLOWS[run["name"]],
             "name": run["name"],
             "run_attempt": run["attempt"],
             "head_sha": candidate,
@@ -28,6 +55,8 @@ def verify(record, tag, candidate):
         for key, value in expected.items():
             if actual[key] != value:
                 raise ValueError(f"run {run_id}: expected {key}={value}, got {actual[key]}")
+        if run["name"] == "Soundness audit":
+            verify_shards(run_id, run["attempt"])
 
 
 if __name__ == "__main__":

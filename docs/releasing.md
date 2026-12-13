@@ -29,7 +29,8 @@ the draft lacked the record, use **Re-run failed jobs** after upload. A full rer
 replaces the draft and requires a new record for the new archive bytes.
 
 The workflow checks the tag commit, version, archive sizes and SHA-256 hashes,
-shard results, and the latest attempt of each recorded GitHub run. A manual run
+workflow paths, and the latest attempt of each recorded GitHub run. All 18 audit
+shard jobs must succeed in that same attempt. A manual run
 uses the published tag and its assets, including the record and `SHA256SUMS.txt`.
 A missing record, changed archive, skipped shard or stale run stops publication.
 

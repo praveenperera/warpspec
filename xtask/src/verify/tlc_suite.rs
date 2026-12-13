@@ -23,7 +23,7 @@
 //!
 //! Each model gets one class, its terminal outcome:
 //!
-//! - `match`: the same exit code and the same counts. On a pass warpspec must report every
+//! - `match`: the same exit code, named violation, trace values, prints and counts. On a pass warpspec must report every
 //!   count TLC reports (generated and distinct states, and the search depth where TLC prints
 //!   it); on a violation or error with the same exit code, each count both report must agree
 //! - `expected_unsupported`: warpspec refused the model at generation (exit 1,
@@ -90,9 +90,48 @@ pub const TEST_MODEL: &str = "tlatools/org.lamport.tlatools/test-model";
 pub const CHECKOUT: &str = "third_party/tlaplus";
 const UPSTREAM: &str = "https://github.com/tlaplus/tlaplus";
 
+/// CPU selection for a cold or forced comparison
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum Backend {
+    AutoCold,
+    Jit,
+    Interp,
+    Rustc,
+}
+
+impl Backend {
+    fn forced(self) -> Option<super::conformance::Engine> {
+        use super::conformance::Engine;
+        match self {
+            Self::AutoCold => None,
+            Self::Jit => Some(Engine::Jit),
+            Self::Interp => Some(Engine::Interp),
+            Self::Rustc => Some(Engine::Rustc),
+        }
+    }
+
+    fn configure(self, cmd: &mut Command) {
+        for key in [
+            "WARPSPEC_CPU_BACKEND",
+            "WARPSPEC_TIER0",
+            "WARPSPEC_TIER0_RACE",
+            "WARPSPEC_TIER0_MAX_MS",
+            "WARPSPEC_TIER0_MAX_STATES",
+        ] {
+            cmd.env_remove(key);
+        }
+        if let Some(engine) = self.forced() {
+            cmd.args(["--cpu-backend", engine.label()]);
+        } else {
+            cmd.arg("--no-cache");
+        }
+    }
+}
+
 /// What one run checks and where it writes
 #[derive(Debug)]
 pub struct SuiteOpts {
+    pub backend: Backend,
     /// The `test-model` directory
     pub test_model: PathBuf,
     pub jar: PathBuf,
@@ -191,10 +230,41 @@ fn pair<'s>(cfg: &str, specs: &'s [String]) -> Option<&'s str> {
     }
 }
 
+/// Observable search output, preserved on oracle cache hits
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observed {
+    pub(super) property: Option<String>,
+    states: Vec<BTreeMap<String, String>>,
+    prints: Vec<String>,
+}
+
+impl Observed {
+    fn difference(&self, other: &Self) -> Option<String> {
+        if self.property.is_some() && self.property != other.property {
+            return Some(format!(
+                "violated property: TLC {:?}, warpspec {:?}",
+                self.property, other.property
+            ));
+        }
+        if self.states != other.states {
+            return Some(format!(
+                "trace differs (TLC {} states, warpspec {})",
+                self.states.len(),
+                other.states.len()
+            ));
+        }
+        if self.prints != other.prints {
+            return Some("printed output differs in value or order".into());
+        }
+        None
+    }
+}
+
 /// How one checker's run on a model ended
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Run {
     Done {
+        observed: Box<Observed>,
         exit: i32,
         /// Distinct and generated states and the search depth, where the checker reported
         /// them; a pass parsed by [`tlc_run`] or [`warpspec_run`] always has both state counts
@@ -300,11 +370,13 @@ impl Recorded {
 pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
     let (
         Run::Done {
+            observed: expected,
             exit: te,
             error: terr,
             ..
         },
         Run::Done {
+            observed: actual,
             exit: we,
             result: wres,
             error: werr,
@@ -327,7 +399,7 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
         };
     };
     if te == we {
-        return match count_mismatch(*te, tlc, ws) {
+        return match count_mismatch(*te, tlc, ws).or_else(|| expected.difference(actual)) {
             Some(why) => (Class::Mismatch, why),
             None => (Class::Match, String::new()),
         };
@@ -426,7 +498,20 @@ pub fn tlc_run(exit: i32, output: &str) -> Run {
         .find(|l| l.starts_with("Error: "))
         .map(|l| clip(l.trim_start_matches("Error: "), 160).to_string())
         .unwrap_or_default();
-    tlc_done(exit, num(2), num(1), depth, error)
+    let observed = Observed {
+        property: super::conformance::violated_property(output),
+        states: super::traces::parse_trace(output, true)
+            .into_iter()
+            .map(|step| {
+                step.vars
+                    .into_iter()
+                    .map(|(name, value)| (name, super::traces::canon_tla(&value)))
+                    .collect()
+            })
+            .collect(),
+        prints: Vec::new(),
+    };
+    tlc_done(exit, num(2), num(1), depth, error, Box::new(observed))
 }
 
 /// TLC's finished run, or no verdict for a pass without its state counts, which leaves
@@ -437,6 +522,7 @@ fn tlc_done(
     generated: Option<u64>,
     depth: Option<u64>,
     error: String,
+    observed: Box<Observed>,
 ) -> Run {
     if exit == 0 && (distinct.is_none() || generated.is_none()) {
         return Run::NoVerdict {
@@ -445,6 +531,7 @@ fn tlc_done(
         };
     }
     Run::Done {
+        observed,
         exit,
         distinct,
         generated,
@@ -457,6 +544,14 @@ fn tlc_done(
 /// The fields of warpspec's `--json` report the suite reads
 #[derive(Deserialize)]
 struct WarpspecReport {
+    cpu_backend: Option<super::conformance::Engine>,
+    cache: Option<Cache>,
+    violation: Option<Violation>,
+    trace: Option<Vec<Step>>,
+    lasso_trace: Option<Lasso>,
+    #[serde(default)]
+    prints: Vec<String>,
+    postcondition: Option<Postcondition>,
     result: String,
     exit_code: i32,
     stats: Option<WarpspecCounts>,
@@ -465,6 +560,33 @@ struct WarpspecReport {
     /// runner's totals, is not always TLC's and is never read
     stopped_bfs: Option<WarpspecCounts>,
     error: Option<WarpspecError>,
+}
+
+#[derive(Deserialize)]
+struct Cache {
+    hit: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Violation {
+    property: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    tla: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Lasso {
+    stem: Vec<Step>,
+    cycle: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+struct Postcondition {
+    #[serde(default)]
+    printed: Vec<String>,
 }
 
 /// A report's `stats` or `stopped_bfs`, which carries every count whenever it is present
@@ -535,6 +657,10 @@ impl WarpspecResult {
 /// object, which must name the process's exit code and a result that exit can have, and on a
 /// pass its counts; any other report is no verdict
 pub fn warpspec_run(exit: i32, report: &str) -> Run {
+    parse_report(exit, report, None)
+}
+
+fn parse_report(exit: i32, report: &str, requested: Option<Backend>) -> Run {
     let no_verdict = |detail: String| Run::NoVerdict {
         exit,
         detail: clip(&detail, 160).to_string(),
@@ -565,6 +691,42 @@ pub fn warpspec_run(exit: i32, report: &str) -> Run {
     if result == WarpspecResult::Ok && r.stats.is_none() {
         return no_verdict("passed without its stats".into());
     }
+    if let Some(requested) = requested
+        && result != WarpspecResult::Stopped
+        && !(result == WarpspecResult::Error && r.cpu_backend.is_none())
+    {
+        let actual_backend = r.cpu_backend;
+        let verified = match requested.forced() {
+            Some(engine) => actual_backend == Some(engine),
+            None => actual_backend.is_some() && !r.cache.is_some_and(|c| c.hit == Some(true)),
+        };
+        if !verified {
+            return no_verdict(format!("requested {requested:?}, got {actual_backend:?}"));
+        }
+    }
+    let steps = match (r.trace, r.lasso_trace) {
+        (Some(_), Some(_)) => return no_verdict("two counterexamples".into()),
+        (Some(steps), None) => steps,
+        (None, Some(lasso)) => lasso.stem.into_iter().chain(lasso.cycle).collect(),
+        (None, None) => vec![],
+    };
+    let observed = Box::new(Observed {
+        property: r.violation.and_then(|v| v.property),
+        states: steps
+            .into_iter()
+            .map(|step| {
+                step.tla
+                    .into_iter()
+                    .map(|(name, value)| (name, super::traces::canon_tla(&value)))
+                    .collect()
+            })
+            .collect(),
+        prints: r
+            .prints
+            .into_iter()
+            .chain(r.postcondition.into_iter().flat_map(|p| p.printed))
+            .collect(),
+    });
     // the totals TLC closes with: tier 0's at the failure that stopped the search, else the
     // search's own
     let counts = r.stopped_bfs.or(r.stats);
@@ -573,6 +735,7 @@ pub fn warpspec_run(exit: i32, report: &str) -> Run {
         .map(|m| clip(m.lines().next().unwrap_or_default(), 160).to_string())
         .unwrap_or_default();
     Run::Done {
+        observed,
         exit,
         distinct: counts.as_ref().map(|c| c.distinct),
         generated: counts.as_ref().map(|c| c.generated),
@@ -1106,6 +1269,7 @@ fn tempfile_dir_path(prefix: &str) -> PathBuf {
 /// warpspec's check of `m`, in the model's directory as TLC's
 fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
     let mut cmd = Command::new(&opts.warpspec);
+    opts.backend.configure(&mut cmd);
     cmd.current_dir(&m.dir)
         .arg("check")
         .arg(format!("{}.tla", m.spec))
@@ -1113,17 +1277,21 @@ fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
         .args(["--cpu", "--tlc-ints", "--json", "--threads"])
         .arg(opts.threads.to_string())
         .env("WARPSPEC_NO_GPU", "1");
-    if let Some(c) = &opts.cache_dir {
+    if opts.backend.forced().is_some()
+        && let Some(c) = &opts.cache_dir
+    {
         cmd.arg("--cache-dir").arg(c);
     }
     Ok(match capture(&mut cmd, Some(opts.timeout))? {
         Waited::TimedOut => Run::Timeout,
-        Waited::Done(c) => warpspec_run(c.status.code().unwrap_or(-1), &c.stdout),
+        Waited::Done(c) => {
+            parse_report(c.status.code().unwrap_or(-1), &c.stdout, Some(opts.backend))
+        }
     })
 }
 
 /// Version tag mixed into portable oracle cache keys so format changes never alias older entries
-const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v3";
+const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v4";
 
 /// Monotonic suffix for atomic cache temp files across parallel workers
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1140,6 +1308,7 @@ const JAVA_ENV: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPT
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum CachedRun {
     Done {
+        observed: Box<Observed>,
         exit: i32,
         distinct: Option<u64>,
         generated: Option<u64>,
@@ -1156,6 +1325,7 @@ impl CachedRun {
     fn from_run(run: &Run, timeout: Duration) -> Option<Self> {
         match run {
             Run::Done {
+                observed,
                 exit,
                 distinct,
                 generated,
@@ -1163,6 +1333,7 @@ impl CachedRun {
                 result,
                 error,
             } => Some(Self::Done {
+                observed: observed.clone(),
                 exit: *exit,
                 distinct: *distinct,
                 generated: *generated,
@@ -1183,14 +1354,16 @@ impl CachedRun {
     fn into_run(self, timeout: Duration) -> Option<Run> {
         match self {
             Self::Done {
+                observed,
                 exit,
                 distinct,
                 generated,
                 depth,
                 result,
                 error,
-            } => match tlc_done(exit, distinct, generated, depth, error) {
+            } => match tlc_done(exit, distinct, generated, depth, error, observed) {
                 Run::Done {
+                    observed,
                     exit,
                     distinct,
                     generated,
@@ -1198,6 +1371,7 @@ impl CachedRun {
                     error,
                     ..
                 } => Some(Run::Done {
+                    observed,
                     exit,
                     distinct,
                     generated,
@@ -1331,10 +1505,20 @@ impl<'a> Oracle<'a> {
         let classpath = std::env::join_paths([self.jar, self.deps, self.test_model])
             .wrap_err("a classpath entry holds the path separator")?;
         let metadir = self.meta.join(m.name.replace('/', "_"));
-        let mut cmd = tlc_command(m, &classpath, &metadir);
+        let prints = tempfile::NamedTempFile::new()?;
+        let mut cmd = tlc_command(m, &classpath, &metadir, prints.path());
         let run = match capture(&mut cmd, Some(self.timeout)).wrap_err("run java for TLC")? {
             Waited::TimedOut => Run::Timeout,
-            Waited::Done(c) => tlc_run(c.status.code().unwrap_or(-1), &c.both()),
+            Waited::Done(c) => {
+                let mut run = tlc_run(c.status.code().unwrap_or(-1), &c.both());
+                if let Run::Done { observed, .. } = &mut run {
+                    observed.prints = fs::read_to_string(prints.path())?
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                }
+                run
+            }
         };
         write_cached(&cached, &run, self.timeout)?;
         Ok(run)
@@ -1349,7 +1533,7 @@ impl<'a> Oracle<'a> {
         push_field(&mut hash, CACHE_FORMAT);
         push_field(&mut hash, TLAPLUS_REV.as_bytes());
         push_field(&mut hash, self.override_classes.as_bytes());
-        for a in command_line(m, "<jar>:<deps>:<test-model>", "<metadir>") {
+        for a in command_line(m, "<jar>:<deps>:<test-model>", "<metadir>", "<prints>") {
             push_field(&mut hash, a.as_bytes());
         }
         push_field(&mut hash, m.name.as_bytes());
@@ -1378,7 +1562,7 @@ impl<'a> Oracle<'a> {
 
 /// Builds the `java` command for TLC with ambient JVM option env vars cleared so cached
 /// answers match the portable key's flags exactly
-fn tlc_command(m: &Model, classpath: &OsStr, metadir: &Path) -> Command {
+fn tlc_command(m: &Model, classpath: &OsStr, metadir: &Path, prints: &Path) -> Command {
     let mut cmd = Command::new("java");
     cmd.current_dir(&m.dir);
     for var in JAVA_ENV {
@@ -1388,6 +1572,7 @@ fn tlc_command(m: &Model, classpath: &OsStr, metadir: &Path) -> Command {
         m,
         &classpath.to_string_lossy(),
         &metadir.to_string_lossy(),
+        &prints.to_string_lossy(),
     ));
     cmd
 }
@@ -1469,11 +1654,13 @@ fn hash_model_dir(dir: &Path) -> Result<String> {
 }
 
 /// java's arguments to check `m`, TLC's JVM flags and its own
-fn command_line(m: &Model, classpath: &str, metadir: &str) -> Vec<String> {
+fn command_line(m: &Model, classpath: &str, metadir: &str, prints: &str) -> Vec<String> {
     let mut args: Vec<String> = JVM.iter().map(|a| a.to_string()).collect();
     args.extend(["-cp".into(), classpath.into(), "tlc2.TLC".into()]);
     args.extend(TLC_FLAGS.iter().map(|a| a.to_string()));
     args.extend([
+        "-userFile".into(),
+        prints.into(),
         "-metadir".into(),
         metadir.into(),
         "-config".into(),
@@ -1751,6 +1938,7 @@ mod tests {
 
     fn done(exit: i32, distinct: Option<u64>, result: &str) -> Run {
         Run::Done {
+            observed: Box::default(),
             exit,
             distinct,
             generated: None,
@@ -1848,6 +2036,10 @@ mod tests {
         assert_eq!(
             t,
             Run::Done {
+                observed: Box::new(Observed {
+                    property: Some("Inv".into()),
+                    ..Observed::default()
+                }),
                 exit: 12,
                 distinct: Some(4),
                 generated: Some(7),
@@ -1881,6 +2073,7 @@ mod tests {
         assert_eq!(
             w,
             Run::Done {
+                observed: Box::default(),
                 exit: 1,
                 distinct: None,
                 generated: None,
@@ -1985,20 +2178,20 @@ mod tests {
     const TLC_PASS: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nRunning breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 16 cores with 3641MB heap and 64MB offheap memory.\nStarting... (2026-12-03 22:38:43)\nComputing initial states...\nFinished computing initial states: 1 distinct state generated at 2026-12-03 22:38:43.\nModel checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = 2.2E-19\n4 states generated, 3 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 3.\nThe average outdegree of the complete state graph is 1 (minimum is 1, the maximum 1 and the 95th percentile is 1).\nFinished in 00s at (2026-12-03 22:38:43)\n";
 
     /// warpspec's `--json` report on the same model, after a progress line
-    const WS_PASS: &str = "{\"kind\":\"bfs\",\"depth\":1,\"generated\":1,\"distinct\":1}\n{\"tool\":\"warpspec\",\"schema_version\":1,\"result\":\"ok\",\"exit_code\":0,\"mode\":\"check\",\"stats\":{\"distinct\":3,\"generated\":4,\"depth\":3,\"init\":1,\"widest_level\":1,\"seconds\":0.001,\"distinct_per_s\":3000.0,\"generated_per_s\":4000.0},\"violation\":null,\"trace\":null,\"error\":null}\n";
+    const WS_PASS: &str = "{\"kind\":\"bfs\",\"depth\":1,\"generated\":1,\"distinct\":1}\n{\"tool\":\"warpspec\",\"schema_version\":1,\"result\":\"ok\",\"exit_code\":0,\"cpu_backend\":\"jit\",\"mode\":\"check\",\"stats\":{\"distinct\":3,\"generated\":4,\"depth\":3,\"init\":1,\"widest_level\":1,\"seconds\":0.001,\"distinct_per_s\":3000.0,\"generated_per_s\":4000.0},\"violation\":null,\"trace\":null,\"error\":null}\n";
 
     /// TLC's report on a liveness violation, with its counts and depth
     const TLC_LIVE: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nStarting... (2026-12-03 22:38:43)\nError: Temporal properties were violated.\nError: The following behavior constitutes a counter-example:\nState 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering\n12 states generated, 6 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 4.\nFinished in 00s at (2026-12-03 22:38:43)\n";
 
     /// warpspec's report on that violation
-    const WS_LIVE: &str = "{\"result\":\"violation\",\"exit_code\":13,\"stats\":{\"distinct\":6,\"generated\":12,\"depth\":4,\"init\":1,\"widest_level\":2,\"seconds\":0.0,\"distinct_per_s\":0.0,\"generated_per_s\":0.0},\"violation\":{\"kind\":\"liveness\",\"property\":\"Live\"},\"error\":null}\n";
+    const WS_LIVE: &str = "{\"result\":\"violation\",\"exit_code\":13,\"stats\":{\"distinct\":6,\"generated\":12,\"depth\":4,\"init\":1,\"widest_level\":2,\"seconds\":0.0,\"distinct_per_s\":0.0,\"generated_per_s\":0.0},\"violation\":{\"kind\":\"liveness\",\"property\":\"Live\"},\"lasso_trace\":{\"stem\":[],\"cycle\":[{\"tla\":{\"x\":\"0\"}}]},\"error\":null}\n";
 
     /// TLC's report on an invariant violation, stopped mid-level with states left on the queue
     const TLC_INV: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nStarting... (2026-12-03 22:38:43)\nError: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 1\n\nState 3: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 2\n\n7 states generated, 4 distinct states found, 2 states left on queue.\nThe depth of the complete state graph search is 3.\nFinished in 00s at (2026-12-03 22:38:43)\n";
 
     /// warpspec's report on that violation: no `stats`, tier 0's totals at the failure in
     /// `stopped_bfs`, and a compiled runner's own totals beside them
-    const WS_INV: &str = "{\"result\":\"violation\",\"exit_code\":12,\"stats\":null,\"stopped_bfs\":{\"depth\":3,\"generated\":7,\"distinct\":4,\"queue\":2,\"init\":1,\"init_generated\":1},\"compiled_bfs\":{\"depth\":2,\"generated\":5,\"distinct\":3,\"queue\":1,\"init\":1,\"init_generated\":1},\"violation\":{\"property\":\"Inv\"},\"trace\":[{},{},{}],\"error\":null}\n";
+    const WS_INV: &str = "{\"result\":\"violation\",\"exit_code\":12,\"stats\":null,\"stopped_bfs\":{\"depth\":3,\"generated\":7,\"distinct\":4,\"queue\":2,\"init\":1,\"init_generated\":1},\"compiled_bfs\":{\"depth\":2,\"generated\":5,\"distinct\":3,\"queue\":1,\"init\":1,\"init_generated\":1},\"violation\":{\"property\":\"Inv\"},\"trace\":[{\"tla\":{\"x\":\"0\"}},{\"tla\":{\"x\":\"1\"}},{\"tla\":{\"x\":\"2\"}}],\"error\":null}\n";
 
     /// The gate over one model `M`, recorded as `was`, from the two checkers' raw reports
     fn gate_reports(was: &str, tlc: Run, ws: Run) -> (Class, Gate) {
@@ -2015,12 +2208,74 @@ mod tests {
     }
 
     #[test]
+    fn compares_violation_trace_and_cached_prints() {
+        let mut tlc = tlc_run(12, TLC_INV);
+        for changed in [
+            WS_INV.replace("Inv", "Wrong"),
+            WS_INV.replace(r#""x":"1""#, r#""x":"9""#),
+        ] {
+            assert_eq!(
+                classify(&tlc, &warpspec_run(12, &changed)).0,
+                Class::Mismatch
+            );
+        }
+        let Run::Done { observed, .. } = &mut tlc else {
+            panic!()
+        };
+        observed.prints = vec!["first".into(), "second".into()];
+        let limit = Duration::from_secs(10);
+        let cached = CachedRun::from_run(&tlc, limit)
+            .unwrap()
+            .into_run(limit)
+            .unwrap();
+        let report = |prints: &[&str]| {
+            let mut v: Value = serde_json::from_str(WS_INV).unwrap();
+            v["prints"] = serde_json::json!(prints);
+            classify(&cached, &warpspec_run(12, &v.to_string())).0
+        };
+        assert_eq!(report(&["first", "second"]), Class::Match);
+        assert_eq!(report(&["first"]), Class::Mismatch);
+        assert_eq!(report(&["second", "first"]), Class::Mismatch);
+    }
+
+    #[test]
+    fn requested_backend_must_run() {
+        for (backend, name) in [
+            (Backend::Jit, "jit"),
+            (Backend::Rustc, "rustc"),
+            (Backend::Interp, "interp"),
+            (Backend::AutoCold, "interp"),
+        ] {
+            let mut cmd = Command::new("warpspec");
+            backend.configure(&mut cmd);
+            for key in ["WARPSPEC_CPU_BACKEND", "WARPSPEC_TIER0"] {
+                assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
+            }
+            let report = WS_PASS.replace("jit", name);
+            assert!(matches!(
+                parse_report(0, &report, Some(backend)),
+                Run::Done { exit: 0, .. }
+            ));
+        }
+        assert!(matches!(
+            parse_report(0, WS_PASS, Some(Backend::Rustc)),
+            Run::NoVerdict { .. }
+        ));
+        let hit = WS_PASS.replace(r#""mode":"check""#, r#""cache":{"hit":true}"#);
+        assert!(matches!(
+            parse_report(0, &hit, Some(Backend::AutoCold)),
+            Run::NoVerdict { .. }
+        ));
+    }
+
+    #[test]
     fn every_corrupted_report_fails_the_gate() {
         // the fixtures agree, so the uncorrupted pair is a match the gate keeps
         let tlc = tlc_run(0, TLC_PASS);
         assert_eq!(
             tlc,
             Run::Done {
+                observed: Box::default(),
                 exit: 0,
                 distinct: Some(3),
                 generated: Some(4),
@@ -2219,6 +2474,13 @@ mod tests {
         assert_eq!(
             ws,
             Run::Done {
+                observed: Box::new(Observed {
+                    property: Some("Inv".into()),
+                    states: ["0", "1", "2"]
+                        .map(|x| BTreeMap::from([("x".into(), x.into())]))
+                        .into(),
+                    prints: vec![]
+                }),
                 exit: 12,
                 distinct: Some(4),
                 generated: Some(7),
@@ -2409,13 +2671,13 @@ mod tests {
         let t = Duration::from_secs(120);
         fs::write(
             &path,
-            r#"{"Done":{"exit":0,"distinct":null,"generated":2,"depth":1,"result":"","error":""}}"#,
+            r#"{"Done":{"observed":{"property":null,"states":[],"prints":[]},"exit":0,"distinct":null,"generated":2,"depth":1,"result":"","error":""}}"#,
         )
         .unwrap();
         assert_eq!(read_cached(&path, t), None);
         fs::write(
             &path,
-            r#"{"Done":{"exit":0,"distinct":1,"generated":2,"depth":1,"result":"","error":""}}"#,
+            r#"{"Done":{"observed":{"property":null,"states":[],"prints":[]},"exit":0,"distinct":1,"generated":2,"depth":1,"result":"","error":""}}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -2461,6 +2723,7 @@ mod tests {
         )
         .unwrap();
         tlc_suite(&SuiteOpts {
+            backend: Backend::AutoCold,
             test_model: root,
             jar,
             warpspec: fake,
@@ -2510,10 +2773,10 @@ mod tests {
     #[test]
     fn runs_tlc_with_a_fixed_seed_and_polynomial() {
         let m = row("M", Class::Match).model;
-        let args = command_line(&m, "cp", "meta").join(" ");
+        let args = command_line(&m, "cp", "meta", "prints").join(" ");
         assert!(
             args.ends_with(
-                "-cp cp tlc2.TLC -workers 1 -noGenerateSpecTE -seed 0 -fp 0 -metadir meta -config M.cfg M"
+                "-cp cp tlc2.TLC -workers 1 -noGenerateSpecTE -seed 0 -fp 0 -userFile prints -metadir meta -config M.cfg M"
             ),
             "{args}"
         );
@@ -2664,6 +2927,7 @@ mod tests {
 
         // populating a finished verdict satisfies the hit without jar or java
         let expected = Run::Done {
+            observed: Box::default(),
             exit: 0,
             distinct: Some(1),
             generated: Some(2),
@@ -2741,7 +3005,7 @@ mod tests {
             let fake_ws = tmp.path().join("fake-warpspec");
             fs::write(
                 &fake_ws,
-                "#!/bin/sh\necho '{\"result\":\"ok\",\"exit_code\":0,\"stats\":{\"distinct\":1,\"generated\":2,\"depth\":1}}'\n",
+                "#!/bin/sh\necho '{\"result\":\"ok\",\"exit_code\":0,\"cpu_backend\":\"jit\",\"stats\":{\"distinct\":1,\"generated\":2,\"depth\":1}}'\n",
             )
             .unwrap();
             fs::set_permissions(&fake_ws, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2753,6 +3017,7 @@ mod tests {
             .unwrap();
             let tsv = tmp.path().join("out.tsv");
             let opts = SuiteOpts {
+                backend: Backend::AutoCold,
                 test_model: root,
                 jar: missing_jar,
                 warpspec: fake_ws,
@@ -2779,7 +3044,7 @@ mod tests {
     #[test]
     fn tlc_command_clears_ambient_java_option_env_vars() {
         let m = row("M", Class::Match).model;
-        let cmd = tlc_command(&m, OsStr::new("cp"), Path::new("meta"));
+        let cmd = tlc_command(&m, OsStr::new("cp"), Path::new("meta"), Path::new("prints"));
         let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
         for var in JAVA_ENV {
             assert_eq!(
@@ -2972,6 +3237,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let expected = Run::Done {
+            observed: Box::default(),
             exit: 0,
             distinct: Some(42),
             generated: Some(99),

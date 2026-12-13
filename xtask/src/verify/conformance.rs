@@ -162,7 +162,7 @@ pub enum Engine {
 }
 
 impl Engine {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Interp => "interp",
             Self::Jit => "jit",
@@ -380,6 +380,23 @@ static TLC_INIT_PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^Error: Property (.+?) is violated by the initial state").expect("valid regex")
 });
 
+pub(super) fn violated_property(output: &str) -> Option<String> {
+    TLC_INV_VIOLATED
+        .captures(output)
+        .map(|c| c[1].to_string())
+        .or_else(|| TLC_TEMP_VIOLATED.captures(output).map(|c| c[1].to_string()))
+        .or_else(|| {
+            TLC_ACTION_PROP_VIOLATED
+                .captures(output)
+                .map(|c| c[1].to_string())
+        })
+        .or_else(|| {
+            TLC_INIT_PROP_VIOLATED
+                .captures(output)
+                .map(|c| c[1].to_string())
+        })
+}
+
 static TLC_TRACE_STATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^State \d+: ").expect("valid regex"));
 
@@ -402,23 +419,11 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
             generated,
             // this gate compares counts and traces, not the search's depth
             depth: _,
+            observed,
             result,
             error,
         } => {
-            let violation = TLC_INV_VIOLATED
-                .captures(output)
-                .map(|c| c[1].to_string())
-                .or_else(|| TLC_TEMP_VIOLATED.captures(output).map(|c| c[1].to_string()))
-                .or_else(|| {
-                    TLC_ACTION_PROP_VIOLATED
-                        .captures(output)
-                        .map(|c| c[1].to_string())
-                })
-                .or_else(|| {
-                    TLC_INIT_PROP_VIOLATED
-                        .captures(output)
-                        .map(|c| c[1].to_string())
-                });
+            let violation = observed.property;
             RunSummary::Done {
                 actual_backend: None,
                 cache_hit: None,

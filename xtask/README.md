@@ -116,6 +116,11 @@ to evaluate; it needs `java` and the jar.
 
 ## TLC's own test models
 
+Use `--backend auto-cold` (the default) to check without a warm cache, or select
+`jit`, `interp` or `rustc`. The suite checks which engine ran. A match also requires
+the same named violation, trace values and ordered prints. TLC writes prints to
+a separate file so they cannot be confused with diagnostic messages.
+
 `cargo xtask verify tlc-suite` runs every model of tlaplus/tlaplus's
 `tlatools/org.lamport.tlatools/test-model` (the specs TLC's own JUnit tests check), at the
 revision the jar is pinned to, through TLC and through `warpspec check --cpu --tlc-ints`, in
@@ -280,10 +285,12 @@ fails when a listed blocker is gone, so the list only shrinks.
 
 ```bash
 python3 scripts/ci_tests.py fast-audit
-cargo xtask select-audit --base origin/master > modules.txt
+cargo xtask select-audit --run-parity --base origin/master > modules.txt
 python3 scripts/ci_tests.py affected-audit modules.txt
 ```
 
+With `--run-parity`, changes to Rust emission, symmetry or direct lowering also run
+the Cranelift differential and direct lowering parity suites.
 The selector compares the base commit with HEAD, including both paths of renames.
 Deleted source files still select their mapped tests. Deleted audit modules and
 removed paths outside the current layout have no tests to select.

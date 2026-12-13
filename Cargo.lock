@@ -1474,6 +1474,7 @@ dependencies = [
  "cranelift-native",
  "libc",
  "serde_json",
+ "tempfile",
  "warpspec-abi",
  "warpspec-gen",
  "warpspec-intern",

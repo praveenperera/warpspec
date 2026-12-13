@@ -213,7 +213,6 @@ jobs:
           echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
 
       - name: Install CommunityModules for file effects
-        if: matrix.template == 'community-io' || matrix.template == 'statement-cache'
         run: |
           jar="$(dirname "$TLA2TOOLS_JAR")/CommunityModules-deps.jar"
           curl -fsSL --retry 3 -o "$jar" "$COMMUNITY_URL"

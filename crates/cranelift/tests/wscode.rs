@@ -90,7 +90,7 @@ fn another_key_a_short_file_and_a_flipped_bit_are_refused() {
     let bytes = a.encode(b"key").expect("encode");
     assert!(decode(&bytes, b"other").is_err());
     assert!(decode(&bytes[..bytes.len() - 1], b"key").is_err());
-    for at in [12, bytes.len() / 2, bytes.len() - 1] {
+    for at in [8, 12, bytes.len() / 2, bytes.len() - 1] {
         let mut bad = bytes.clone();
         bad[at] ^= 0x10;
         assert!(decode(&bad, b"key").is_err(), "a flip at {at}");

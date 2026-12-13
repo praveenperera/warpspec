@@ -106,6 +106,9 @@ pub enum Cmd {
     },
     /// Print affected soundness audit modules, one per line
     SelectAudit {
+        /// Also run both parity suites for generator changes
+        #[arg(long)]
+        run_parity: bool,
         /// Compare HEAD with this commit or ref
         #[arg(long)]
         base: String,
@@ -697,6 +700,9 @@ pub struct VerifyConformanceArgs {
 /// `cargo xtask verify tlc-suite`
 #[derive(Debug, Args)]
 pub struct TlcSuiteArgs {
+    /// CPU backend to compare with TLC
+    #[arg(long, value_enum, default_value = "auto-cold")]
+    pub backend: tlc_suite::Backend,
     /// TLC's test-model directory (default: third_party/tlaplus's, or the main checkout's
     /// from a linked worktree)
     #[arg(long, env = "TLC_TEST_MODEL")]
@@ -877,7 +883,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::ScanFeatures(_) | Cmd::Fuzz(_) => unreachable!("handled before the root is needed"),
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,
-        Cmd::SelectAudit { base } => crate::audit::run(&root, &base)?,
+        Cmd::SelectAudit { base, run_parity } => crate::audit::run(&root, &base, run_parity)?,
         Cmd::PublishOrder => publish::print_order(&root)?,
         Cmd::Publish { dry_run, allow_new } => {
             let mode = if dry_run {
@@ -1081,6 +1087,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     .transpose()?
                     .unwrap_or_else(|| root.join("target/tlc-suite-cache"));
                 let opts = tlc_suite::SuiteOpts {
+                    backend: a.backend,
                     test_model,
                     jar: tools.join("tla2tools.jar"),
                     warpspec: trace_validate::warpspec_bin(&root, a.warpspec)?,

@@ -99,3 +99,27 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     .unwrap();
     assert_eq!(verify().status.code(), Some(1));
 }
+
+#[test]
+fn nightly_runs_every_adversarial_template_with_community_modules() {
+    use xtask::fuzz::templates::Template;
+    let workflow = yaml_rust2::YamlLoader::load_from_str(include_str!(
+        "../../.github/workflows/fuzztla-nightly.yml"
+    ))
+    .unwrap();
+    let job = &workflow[0]["jobs"]["adversarial"];
+    let matrix = job["strategy"]["matrix"]["template"].as_vec().unwrap();
+    let labels: Vec<_> = matrix.iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(labels, Template::ADVERSARIAL.map(Template::label));
+    let install = job["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.contains("CommunityModules-deps.jar"))
+        })
+        .unwrap();
+    assert!(install["if"].is_badvalue());
+}

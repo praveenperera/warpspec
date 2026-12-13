@@ -51,46 +51,116 @@ pub(crate) enum Import {
     I128,
 }
 
-/// The first code of an [`Import::Arena`], past every [`HostFn`]'s
-const ARENA_CODES: u8 = 64;
-const ARENA_CTX_CODE: u8 = u8::MAX - 1;
-// every import's code is distinct, so a file names each one unambiguously
-const _: () = assert!(
-    HostFn::ALL.len() <= ARENA_CODES as usize
-        && ARENA_CODES as usize + ArenaFn::ALL.len() <= ARENA_CTX_CODE as usize
-);
+// wire numbers belong to the file format, not the order of runtime tables
+macro_rules! imports {
+    ($($id:literal => $kind:ident $(($func:path))?),* $(,)?) => {
+        impl Import {
+            const fn code(self) -> u8 {
+                match self {
+                    $(Self::$kind $(($func))? => $id,)*
+                    Self::Host(HostFn::VisitInt | HostFn::VisitBool | HostFn::VisitString |
+                        HostFn::VisitModelValue | HostFn::VisitOpen | HostFn::VisitField |
+                        HostFn::VisitClose | HostFn::VisitHandle) => panic!("interpreter-only visitor"),
+                }
+            }
+
+            const fn from_code(c: u8) -> Option<Self> {
+                match c {
+                    $($id => Some(Self::$kind $(($func))?),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+imports! {
+    0 => Host(HostFn::Level),
+    1 => Host(HostFn::RegHas),
+    2 => Host(HostFn::RegGet),
+    3 => Host(HostFn::RegSet),
+    4 => Host(HostFn::PrBegin),
+    5 => Host(HostFn::PrText),
+    6 => Host(HostFn::PrInt),
+    7 => Host(HostFn::PrNext),
+    8 => Host(HostFn::PrEnd),
+    9 => Host(HostFn::ExpandBegin),
+    64 => Arena(ArenaFn::Boolean),
+    65 => Arena(ArenaFn::Int),
+    66 => Arena(ArenaFn::Interval),
+    67 => Arena(ArenaFn::GetInt),
+    68 => Arena(ArenaFn::GetBool),
+    69 => Arena(ArenaFn::Eq),
+    70 => Arena(ArenaFn::Mem),
+    71 => Arena(ArenaFn::Union),
+    72 => Arena(ArenaFn::Inter),
+    73 => Arena(ArenaFn::Diff),
+    74 => Arena(ArenaFn::Subseteq),
+    75 => Arena(ArenaFn::Card),
+    76 => Arena(ArenaFn::BigUnion),
+    77 => Arena(ArenaFn::Powerset),
+    78 => Arena(ArenaFn::Len),
+    79 => Arena(ArenaFn::Head),
+    80 => Arena(ArenaFn::Tail),
+    81 => Arena(ArenaFn::Append),
+    82 => Arena(ArenaFn::Concat),
+    83 => Arena(ArenaFn::Subseq),
+    84 => Arena(ArenaFn::IsTuple),
+    85 => Arena(ArenaFn::Apply),
+    86 => Arena(ArenaFn::Field),
+    87 => Arena(ArenaFn::Except),
+    88 => Arena(ArenaFn::Range),
+    89 => Arena(ArenaFn::Domain),
+    90 => Arena(ArenaFn::FuncMerge),
+    91 => Arena(ArenaFn::Single),
+    92 => Arena(ArenaFn::MemLazy),
+    93 => Arena(ArenaFn::SubseteqLazy),
+    94 => Arena(ArenaFn::Permute),
+    95 => Arena(ArenaFn::OrbitOk),
+    96 => Arena(ArenaFn::SymLess),
+    97 => Arena(ArenaFn::Members),
+    98 => Arena(ArenaFn::Elems),
+    99 => Arena(ArenaFn::At),
+    100 => Arena(ArenaFn::VecNew),
+    101 => Arena(ArenaFn::VecPush),
+    102 => Arena(ArenaFn::VecPush2),
+    103 => Arena(ArenaFn::SetOfVec),
+    104 => Arena(ArenaFn::SeqOfVec),
+    105 => Arena(ArenaFn::RecOfVec),
+    106 => Arena(ArenaFn::FunOfVec),
+    254 => ArenaCtx,
+    255 => I128,
+}
+
+// FNV-1a in wire order, with a terminator to separate adjacent names
+pub(crate) const IMPORT_HASH: u64 = {
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut id = 0;
+    loop {
+        if let Some(import) = Import::from_code(id) {
+            let name = match import {
+                Import::Host(f) => f.name(),
+                Import::Arena(f) => f.name(),
+                Import::ArenaCtx => "arena_ctx",
+                Import::I128 => "i128_op",
+            }
+            .as_bytes();
+            hash = (hash ^ id as u64).wrapping_mul(0x100000001b3);
+            let mut i = 0;
+            while i < name.len() {
+                hash = (hash ^ name[i] as u64).wrapping_mul(0x100000001b3);
+                i += 1;
+            }
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        if id == u8::MAX {
+            break hash;
+        }
+        id += 1;
+    }
+};
 
 impl Import {
-    fn code(self) -> u8 {
-        match self {
-            Import::Host(f) => HostFn::ALL
-                .iter()
-                .position(|&g| g == f)
-                .expect("every HostFn is in ALL") as u8,
-            Import::Arena(f) => {
-                ARENA_CODES
-                    + ArenaFn::ALL
-                        .iter()
-                        .position(|&g| g == f)
-                        .expect("every ArenaFn is in ALL") as u8
-            }
-            Import::ArenaCtx => ARENA_CTX_CODE,
-            Import::I128 => u8::MAX,
-        }
-    }
-
-    fn from_code(c: u8) -> Option<Self> {
-        match c {
-            u8::MAX => Some(Import::I128),
-            ARENA_CTX_CODE => Some(Import::ArenaCtx),
-            c if c >= ARENA_CODES => ArenaFn::ALL
-                .get(usize::from(c - ARENA_CODES))
-                .copied()
-                .map(Import::Arena),
-            c => HostFn::ALL.get(usize::from(c)).copied().map(Import::Host),
-        }
-    }
-
     /// Where the import is in this process
     fn address(self, hosts: &Hosts) -> Result<usize, Error> {
         let missing = |what: String| Error::new("module", what);
@@ -721,6 +791,26 @@ mod tests {
                 .expect("out-of-range import table must fail load");
             assert_eq!(err.item, "module");
             assert!(err.reason.contains("import table"), "{err}");
+        }
+    }
+
+    #[test]
+    fn import_ids_are_unique_and_reversible() {
+        assert_eq!(IMPORT_HASH, 0xa42e_389e_d83a_e98f);
+        let mut seen = [false; 256];
+        for import in HostFn::ALL
+            .into_iter()
+            .map(Import::Host)
+            .chain(ArenaFn::ALL.into_iter().map(Import::Arena))
+            .chain([Import::ArenaCtx, Import::I128])
+        {
+            let id = import.code();
+            assert!(!seen[usize::from(id)]);
+            seen[usize::from(id)] = true;
+            assert_eq!(Import::from_code(id), Some(import));
+        }
+        for id in 0..=255 {
+            assert_eq!(Import::from_code(id).is_some(), seen[usize::from(id)]);
         }
     }
 }

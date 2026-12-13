@@ -193,3 +193,179 @@ fn pc_a4_agrees_with_rustc() {
 fn voting_agrees_with_rustc() {
     compare("voting", rustc_build!(voting));
 }
+
+#[path = "../../ptx/fixtures/calls/outlined.rs"]
+mod outlined;
+#[path = "differential/walk.rs"]
+mod walk;
+
+use std::{fs, path::Path, process::Command};
+use warpspec_cranelift::{FirstFailure, Hosts, LiveModel, TracedModel};
+use warpspec_lir::ir::Module;
+
+fn jit_graph(module: &Module) -> String {
+    let hosts = Hosts::new(module, None);
+    let jit = CompiledModel::compile_in(module, &hosts).unwrap();
+    let trace = TracedModel::compile_with(module, &hosts).unwrap();
+    let live = LiveModel::compile_with(module, &hosts).unwrap();
+    let init = jit
+        .meta()
+        .init
+        .chunks_exact(jit.words())
+        .map(<[u64]>::to_vec)
+        .collect();
+    walk::walk(init, jit.meta().init_generated, |s, init| {
+        let mut out = StateBuf::new(jit.words());
+        let mut row = walk::Row {
+            hash: jit.fingerprint(s),
+            invariant: jit.invariants_hold(s),
+            count: jit.successors(s, &mut out),
+            generated: out.generated_count(),
+            states: out.states().map(<[u64]>::to_vec).collect(),
+            overflows: out.overflow_count(),
+            pruned: out.pruned().iter().map(|p| p.code).collect(),
+            ..walk::Row::default()
+        };
+        trace.traced_successors(s, &mut |k, t| row.trace.push((k, t.to_vec())));
+        row.fault = trace.first_failure(s, None).map(|f| match f {
+            FirstFailure::Overflow {
+                slot,
+                fault,
+                site,
+                it,
+            } => (slot, fault.unwrap(), site, it),
+            FirstFailure::Pruned { .. } => unreachable!("no pruned code requested"),
+        });
+        if let Some(live) = &live {
+            let mut bits = vec![0; live.state_words()];
+            row.atoms.push((live.live_state(s, init, &mut bits), bits));
+            for t in &row.states {
+                let mut bits = vec![0; live.step_words()];
+                row.atoms
+                    .push((live.live_step(s, t, true, &mut bits), bits));
+            }
+        }
+        row
+    })
+}
+
+fn run(cmd: &mut Command) -> String {
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn feature(stem: &str, flags: &[&str], handles: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let stem = root.join(stem);
+    let mut args = vec![
+        "gen".into(),
+        stem.with_extension("tla"),
+        stem.with_extension("cfg"),
+        dir.path().join("model.rs"),
+    ];
+    args.extend(flags.iter().map(Into::into));
+    let (rust, module) = warpspec_gen::fixtures::differential(args, handles);
+    let rustc = || {
+        let mut cmd = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        cmd.current_dir(dir.path())
+            .args(["--edition=2024", "-C", "overflow-checks=off"]);
+        cmd
+    };
+    let mut build = rustc();
+    if module.intern.is_some() {
+        run(rustc()
+            .args(["--crate-type=rlib", "--crate-name=warpspec_intern"])
+            .arg(root.join("crates/intern/src/lib.rs")));
+        build.args(["--extern", "warpspec_intern=libwarpspec_intern.rlib"]);
+    }
+    assert!(handles.is_empty() || module.intern.is_some());
+    fs::write(dir.path().join("model.rs"), rust).unwrap();
+    for file in ["reference.rs", "walk.rs"] {
+        fs::copy(
+            root.join("crates/cranelift/tests/differential").join(file),
+            dir.path().join(file),
+        )
+        .unwrap();
+    }
+    let exe = dir
+        .path()
+        .join(format!("reference{}", std::env::consts::EXE_SUFFIX));
+    run(build.arg("reference.rs").arg("-o").arg(&exe));
+    let want = run(&mut Command::new(exe));
+    assert_eq!(jit_graph(&module), want, "{}", stem.display());
+}
+
+#[test]
+fn interned_symmetry() {
+    feature("specs/regress/SymQueueGrow", &[], &["q"]);
+}
+
+#[test]
+fn constraint_order() {
+    feature("tests/specs/ConstraintOrder", &[], &[]);
+}
+
+#[test]
+fn action_constraint_and_fault_codes() {
+    feature("crates/ptx/fixtures/AbiFaults", &["--int-bits", "4"], &[]);
+}
+
+#[test]
+fn fallible_view() {
+    feature("specs/regress/ViewEvalError", &[], &[]);
+}
+
+#[test]
+fn family_cursor() {
+    feature("specs/regress/FamilyCut", &[], &[]);
+}
+
+#[test]
+fn packed_quantifiers() {
+    feature("tests/specs/QuantPacked", &["--max-temps", "10000"], &[]);
+}
+
+#[test]
+fn pruned_invariant() {
+    feature("specs/regress/TracePruned", &[], &[]);
+}
+
+#[test]
+fn variant_record_domain() {
+    feature("tests/specs/PacketFields", &[], &[]);
+}
+
+#[test]
+fn empty_tuple() {
+    feature("tests/specs/EmptyLogs", &[], &[]);
+}
+
+#[test]
+fn liveness_atoms() {
+    feature("specs/regress/LiveCounter", &[], &[]);
+}
+
+#[test]
+fn outlined_helpers() {
+    let mut builder = warpspec_lir::build::ModuleBuilder::new();
+    outlined::build(&mut builder).unwrap();
+    let code =
+        warpspec_cranelift::compile_functions(&builder.finish().unwrap(), &["outlined"]).unwrap();
+    // safety: outlined takes and returns a u64, and code owns its address until the last call
+    let call = unsafe {
+        std::mem::transmute::<*const u8, extern "C" fn(u64) -> u64>(code.ptr("outlined").unwrap())
+    };
+    let mut seed = 1u64;
+    for shift in [3, 5, 7, 9] {
+        seed = seed.wrapping_add(seed << shift) ^ (seed >> (shift - 1));
+    }
+    for x in [0, 1, 42, u64::MAX] {
+        assert_eq!(call(x), (x ^ seed).wrapping_mul(27).wrapping_add(6) ^ seed);
+    }
+}

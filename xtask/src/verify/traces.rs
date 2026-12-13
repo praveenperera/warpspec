@@ -306,11 +306,18 @@ fn bare_action(header: &str) -> String {
 
 /// Parses the states of the counterexample a TLC log prints
 pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
+    parse_trace(text, false)
+}
+
+pub(super) fn parse_trace(text: &str, include_lasso: bool) -> Vec<TlcState> {
     let mut states: Vec<TlcState> = Vec::new();
     let mut last: Option<String> = None;
     let mut on = false;
     for line in text.lines() {
-        if line.starts_with("Error: The behavior up to this point is:") {
+        if line.starts_with("Error: The behavior up to this point is:")
+            || (include_lasso
+                && line.starts_with("Error: The following behavior constitutes a counter-example:"))
+        {
             on = true;
             continue;
         }

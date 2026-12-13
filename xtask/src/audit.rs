@@ -21,7 +21,30 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/gen/src/act", &["primed_split", "successor_order"]),
     ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
     ("crates/gen/src/view", &["view"]),
-    ("crates/gen/src/sym", &["symmetry_sets"]),
+    (
+        "crates/gen/src/sym",
+        &[
+            "symmetry_sets",
+            "view_symmetry_cmp",
+            "intern_order",
+            "symmetry_storage",
+        ],
+    ),
+    (
+        "crates/gen/src/direct_lir",
+        &[
+            "view_symmetry_cmp",
+            "intern_order",
+            "emitted_stop",
+            "trace_rebuild",
+            "pruned_invariant",
+            "constraint_errors",
+            "quantifier_bounds",
+            "empty_forms",
+            "domain_forms",
+            "liveness_atoms",
+        ],
+    ),
     ("crates/gen/src/liveness", &["temporal_shape"]),
     ("crates/gen/", &["invariant_order", "gen_error_class"]),
     (
@@ -38,7 +61,19 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/host/", &["stop_counts", "symmetry_storage"]),
     ("crates/store/", &["symmetry_storage", "full_table"]),
     ("crates/trace/", &["trace_validation", "trace_rebuild"]),
-    ("crates/abi/", &["widths", "emitted_stop"]),
+    (
+        "crates/abi/",
+        &[
+            "widths",
+            "emitted_stop",
+            "trace_rebuild",
+            "startup_effects",
+            "first_stop",
+            "replay_raise",
+            "check_order",
+            "check_order_table",
+        ],
+    ),
     ("crates/cachefile/", &["tier0_race"]),
     ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
     ("crates/intern/", &["intern_order"]),
@@ -49,10 +84,57 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/modules/", &["standard_replacement", "java_folds"]),
     ("crates/pcal/", &["startup_errors"]),
+    ("crates/sema/src/actions", &["action_split", "primed_split"]),
+    (
+        "crates/sema/src/overrides",
+        &["overrides", "local_instance"],
+    ),
+    (
+        "crates/sema/src/liveness",
+        &["temporal_shape", "property_names"],
+    ),
+    (
+        "crates/sema/src/let_instance",
+        &["let_instance_params", "local_instance", "let_instance_java"],
+    ),
     ("crates/sema/", &["operator_scope", "instance_refs"]),
     ("crates/tableau/", &["tableau_constants", "temporal_shape"]),
     ("src/interp", &["tier0_values"]),
     ("src/symmetry", &["symmetry_liveness"]),
+    (
+        "src/effects",
+        &[
+            "startup_effects",
+            "runtime_effects",
+            "init_effects",
+            "effect_order",
+            "speculative",
+            "print_order",
+        ],
+    ),
+    (
+        "src/outcome",
+        &[
+            "first_stop",
+            "stop_cause",
+            "stop_totals",
+            "stop_order_totals",
+            "replay_raise",
+            "after_run",
+            "interacting_failures",
+        ],
+    ),
+    (
+        "src/zero_rustc",
+        &[
+            "emitted_stop",
+            "trace_rebuild",
+            "tier0_race",
+            "view_symmetry_cmp",
+            "intern_order",
+            "pruned_invariant",
+        ],
+    ),
     ("src/", &["startup_checks", "exit_codes"]),
     ("tests/support/", SHARED_TESTS),
     ("tests/soundness_audit/support.rs", SHARED_TESTS),
@@ -204,7 +286,18 @@ impl Inventory {
     }
 }
 
-pub(crate) fn run(root: &Path, base: &str) -> Result<()> {
+fn needs_parity(change: &Change<'_>) -> bool {
+    let (Change::Present(path) | Change::Deleted(path)) = change;
+    [
+        "crates/gen/src/emit",
+        "crates/gen/src/sym",
+        "crates/gen/src/direct_lir",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+}
+
+pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
     let inventory = Inventory::parse(&fs::read_to_string(root.join("tests/soundness_audit.rs"))?)?;
     let output = Command::new("git")
         .current_dir(root)
@@ -225,7 +318,21 @@ pub(crate) fn run(root: &Path, base: &str) -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let paths = String::from_utf8(output.stdout)?;
-    for name in inventory.select(changes(&paths)?)? {
+    let changes = changes(&paths)?;
+    if run_parity && changes.iter().any(needs_parity) {
+        for (package, test) in [
+            ("warpspec-cranelift", "differential"),
+            ("warpspec-gen", "direct_lir_parity"),
+        ] {
+            let status = Command::new("cargo")
+                .current_dir(root)
+                .args(["test", "--locked", "-p", package, "--test", test])
+                .stdout(std::process::Stdio::from(std::io::stderr()))
+                .status()?;
+            ensure!(status.success(), "{test} failed");
+        }
+    }
+    for name in inventory.select(changes)? {
         println!("{name}");
     }
     Ok(())
@@ -234,6 +341,48 @@ pub(crate) fn run(root: &Path, base: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_owners_select_their_regressions() {
+        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
+        for (path, module) in [
+            ("crates/abi/src/trace_recovery.rs", "replay_raise"),
+            ("crates/abi/src/effect_gate.rs", "startup_effects"),
+            ("crates/abi/src/check_order.rs", "first_stop"),
+            ("crates/gen/src/direct_lir/hashes.rs", "intern_order"),
+            ("crates/gen/src/sym/direct.rs", "view_symmetry_cmp"),
+            ("crates/sema/src/actions.rs", "action_split"),
+            ("crates/sema/src/overrides.rs", "overrides"),
+            ("crates/sema/src/let_instance.rs", "let_instance_params"),
+            ("crates/sema/src/liveness.rs", "temporal_shape"),
+            ("src/effects.rs", "runtime_effects"),
+            ("src/outcome.rs", "stop_totals"),
+            ("src/zero_rustc/jit.rs", "trace_rebuild"),
+        ] {
+            assert!(
+                inventory
+                    .select([Change::Present(path)])
+                    .unwrap()
+                    .contains(module),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn generator_changes_require_both_parity_suites() {
+        for path in [
+            "emit.rs",
+            "sym/direct.rs",
+            "direct_lir.rs",
+            "direct_lir/live.rs",
+        ] {
+            let path = format!("crates/gen/src/{path}");
+            assert!(needs_parity(&Change::Present(&path)));
+            assert!(needs_parity(&Change::Deleted(&path)));
+        }
+        assert!(!needs_parity(&Change::Present("README.md")));
+    }
 
     #[test]
     fn select_declared_modules_once_in_order() {

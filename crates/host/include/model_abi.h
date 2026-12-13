@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 18, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 19, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -43,7 +43,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 18u
+#define WS_ABI_VERSION 19u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
