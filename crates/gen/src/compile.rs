@@ -1740,7 +1740,7 @@ fn compile_staged(
             vec![b]
         } else {
             // a lazy \cap or \ a successor holds is evaluated after its constraints, below
-            let mut branches = Vec::new();
+            let mut branches = warpspec_value::BudgetedVec::new();
             let mut after_live = false;
             let mut statements = 0usize;
             for action in &plan {
@@ -1753,11 +1753,13 @@ fn compile_staged(
                 after_live |= staged.iter().any(|b| !b.dead && b.failed.is_none());
                 statements =
                     statements.saturating_add(staged.iter().map(|b| b.stmts.len()).sum::<usize>());
-                branches.extend(staged);
+                branches
+                    .append(staged, &g.branch_memory, || "staging Next actions".into())
+                    .map_err(e)?;
                 g.check_branch_totals(branches.len(), statements)
                     .map_err(e)?;
             }
-            branches
+            branches.into_inner()
         };
         if !g.settle_var_set_reps(g.branch_set_reps(&brs)) {
             break;

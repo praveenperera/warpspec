@@ -10,5 +10,8 @@ repository.workspace = true
 warpspec-sema = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 warpspec-intern = { workspace = true }

@@ -906,19 +906,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 cont,
             );
         }
+        // an eager membership walk holds a context per candidate before later
+        // actions can be staged. Account for that storage before copying members
+        let branch_bytes = (dom.len() as u64).saturating_mul(size_of::<Cx>() as u64);
+        self.branch_memory.admit_value_growth(branch_bytes, || {
+            format!("staging {} branches for {v}", dom.len())
+        })?;
         let members: Vec<Option<CV>> = dom.iter().map(|(x, _)| Some(x.clone())).collect();
         let held = self.member_fn_origins(&b0, env, rhs, &s_orig, &members);
         // TLC sorts the set as it ranges over it, before any member's state exists
         self.record_fn_norm(&mut b0, &held.sorted)?;
         self.record_fn_norm(&mut b0, &held.maybe)?;
-        let mut out = Vec::new();
+        let mut out = warpspec_value::BudgetedVec::new();
+        let staging = || format!("staging assignments to {v}");
         let n = dom.len();
         for (i, ((x, g), origins)) in dom.into_iter().zip(held.per).enumerate() {
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
             if b.dead {
-                out.push(b);
+                out.push(b, Some(&self.branch_memory), staging)?;
                 continue;
             }
             self.record_stored(&mut b, v, &origins.flatten())?;
@@ -936,12 +943,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             b.assigns.insert(v.to_string(), val);
             let w = self.run_cont(b, cont)?;
             if i + 1 == n {
-                return Ok(Walk::after(out, w));
+                if out.is_empty() {
+                    return Ok(w);
+                }
+                out.append(w.done, &self.branch_memory, staging)?;
+                return Ok(Walk {
+                    done: out.into_inner(),
+                    tail: w.tail,
+                });
             }
-            out.extend(self.force(w)?);
+            out.append(self.force(w)?, &self.branch_memory, staging)?;
             self.within_cap(&out)?;
         }
-        Ok(out.into())
+        Ok(out.into_inner().into())
     }
 
     /// Streams each member of `h` lazily in TLC's exact enumeration order, invoking `on_member`

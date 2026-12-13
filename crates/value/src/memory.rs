@@ -27,6 +27,34 @@ pub struct MemoryLimit {
     pub resident_growth: Option<u64>,
 }
 
+impl MemoryLimit {
+    /// The process address-space limit shared by generation and search
+    pub fn process() -> Self {
+        Self {
+            address_space: address_space_limit(),
+            resident_growth: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn address_space_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the limit into the rlimit it is given
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut lim) } != 0 {
+        return None;
+    }
+    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
+}
+
+#[cfg(not(unix))]
+fn address_space_limit() -> Option<u64> {
+    None
+}
+
 /// The one owner of a check's memory admission: what the check may hold, and why it stopped
 /// short of it, which every later admission repeats so evaluation that swallows the fault still
 /// unwinds and the check reports `Stop::Memory`.
@@ -355,6 +383,13 @@ impl<T> BudgetedVec<T> {
             self.reserve(new_len - self.inner.len(), gate, label)?;
         }
         self.inner.resize(new_len, value);
+        Ok(())
+    }
+
+    /// Move owned elements into this vector after admitting the complete growth
+    pub fn append(&mut self, values: Vec<T>, gate: &Gate, label: impl FnOnce() -> String) -> R<()> {
+        self.reserve(values.len(), Some(gate), label)?;
+        self.inner.extend(values);
         Ok(())
     }
 

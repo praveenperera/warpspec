@@ -314,28 +314,9 @@ fn unfit(opts: &CheckOptions, generate: bool, role: Use) -> Option<&'static str>
 /// large for either stops with a report rather than abort or swap
 pub(crate) fn memory_limit() -> warpspec_interp::MemoryLimit {
     warpspec_interp::MemoryLimit {
-        address_space: address_space_limit(),
+        address_space: warpspec_interp::MemoryLimit::process().address_space,
         resident_growth: warpspec_store::memory::available().map(|a| a / 4 * 3),
     }
-}
-
-/// The process's address-space limit (`RLIMIT_AS`), none when it has none
-#[cfg(unix)]
-fn address_space_limit() -> Option<u64> {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes the limit into the rlimit it is given
-    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut lim) } != 0 {
-        return None;
-    }
-    (lim.rlim_cur != libc::RLIM_INFINITY).then_some(lim.rlim_cur)
-}
-
-#[cfg(not(unix))]
-fn address_space_limit() -> Option<u64> {
-    None
 }
 
 /// Keeps every thread's allocations in the one heap glibc's `malloc` starts with when the
@@ -345,7 +326,10 @@ fn address_space_limit() -> Option<u64> {
 /// interpreter's thread fills the limit and aborts before its memory gate measures anything
 pub(crate) fn one_heap_under_an_address_limit() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if address_space_limit().is_some() {
+    if warpspec_interp::MemoryLimit::process()
+        .address_space
+        .is_some()
+    {
         // SAFETY: mallopt sets one of malloc's tunables, under malloc's own lock
         unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
     }

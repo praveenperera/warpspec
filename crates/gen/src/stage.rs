@@ -3385,6 +3385,8 @@ pub struct GenCore<'a> {
     /// Cumulative statements cloned across branches during the current walk, bounded so
     /// repeated forks over heavy branches cannot exhaust memory
     pub branch_work: Cell<usize>,
+    /// Memory for live branches, independent of the work spent cloning them
+    pub branch_memory: warpspec_value::Gate,
     pub over_cap: Cell<bool>,
     /// AST addresses of quantifiers or memberships forced to unroll during the current
     /// conjunction retry because a later conjunct split their family loop across slots
