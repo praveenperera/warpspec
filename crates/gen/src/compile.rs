@@ -2724,7 +2724,15 @@ type Errs = Vec<(stage::Cond, stage::Kind, bool, usize)>;
 /// staged past their encoding that it reads and no error before it does: the probe checks only
 /// its errors, so without them one would read the value the encoding holds in place of TLC's
 fn with_witnesses(b: &Cx, oks: Errs) -> Errs {
-    let mut placed: BTreeSet<usize> = oks.iter().map(|o| o.3).collect();
+    // early overflows already have a position in the action. A later expression can
+    // reuse a temp read by an earlier probe without sharing that probe's guards
+    let mut placed: BTreeSet<usize> = b
+        .err_at
+        .iter()
+        .filter(|e| e.5.early_overflow())
+        .map(|e| e.6)
+        .chain(oks.iter().map(|o| o.3))
+        .collect();
     let mut out = Vec::with_capacity(oks.len());
     for ok in oks {
         let mut reads: Option<emit::Reads> = None;

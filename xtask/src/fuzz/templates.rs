@@ -1214,29 +1214,10 @@ fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
 /// assigned back to `s`. TLC builds the filter where `s` holds a built set and keeps a lazy
 /// `SetPredValue` where it holds an unbuilt one (the initial `{<<0, 0>>} \cup ...` or a
 /// product), which agree only for a predicate that raises no error and prints nothing, and
-/// which merge into a union or keep its repeats as the run decides
+/// which merge into a union or keep its repeats as the run decides. A sparse record set
+/// instead tests a filter whose predicate can only read a field after a tag guard
 fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
-    if rng.chance(1, 8) {
-        features.insert("variant_domain");
-        let id = rng.range(1, 9);
-        let key = if rng.chance(1, 2) { "ack" } else { "id" };
-        let body = format!(
-            r#"VARIABLE s
-Init == s = {{[id |-> 0], [id |-> {id}, ack |-> TRUE]}}
-Next == \E p \in s :
-          \/ "{key}" \in DOMAIN p /\ s' = s \ {{p}}
-          \/ "{key}" \notin DOMAIN p /\ s' = s
-TypeOK == s \subseteq ([id : Nat] \cup [id : Nat, ack : BOOLEAN])
-Inv == \A p \in s : ("ack" \in DOMAIN p) = (p.id # 0)
-"#
-        );
-        return TextSpec {
-            module: wrap("", &body),
-            cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", false),
-            features,
-        };
-    }
     let steps = rng.range(2, 4);
     let (init, init_feature) = match rng.below(4) {
         0 => ("{}", "init_empty"),
@@ -1291,6 +1272,35 @@ Inv == \A p \in s : ("ack" \in DOMAIN p) = (p.id # 0)
     if rng.chance(1, 4) {
         features.insert("view");
         extra.push_str("VIEW View\n");
+    }
+    // draw after the other choices so seeds outside this case keep their original spec
+    if rng.chance(1, 8) {
+        let low = rng.range(0, 3);
+        let key = rng.range(1, 4);
+        let body = format!(
+            r#"CONSTANTS Keys
+VARIABLE s
+Choices == {{{key}}}
+Init == s = {{[tag |-> "open", low |-> {low}]}}
+Next == \E p \in s :
+          /\ p \in s
+          /\ p.tag = "open"
+          /\ s' = {{[tag |-> "done", data |-> {{i \in Keys : i > p.low}}, count |-> 1]}}
+TypeOK == s \subseteq ([tag : {{"open"}}, low : 0..3] \cup
+                      [tag : {{"done"}}, data : SUBSET (1..4), count : Nat])
+Inv == \A p \in s : ("low" \in DOMAIN p) = (p.tag = "open")
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(
+                &["Keys <- Choices".into()],
+                &["TypeOK".into(), "Inv".into()],
+                "",
+                false,
+            ),
+            features: BTreeSet::from(["runtime_class_set", "variant_domain", "guarded_filter"]),
+        };
     }
     let mut body = String::new();
     let _ = writeln!(body, "CONSTANTS Flag\nVARIABLES s, n, t");
@@ -1610,6 +1620,8 @@ mod tests {
                         | "INIT" | "NEXT" | "SPECIFICATION" | "PROPERTY" => {
                             vec![rest]
                         }
+                        // a substitution needs both its constant and its operator
+                        "CONSTANTS" if rest.contains(" <- ") => rest.split(" <- ").collect(),
                         // `name = name` pairs: each model value is a declared constant, and a
                         // constant may also take a boolean
                         "CONSTANTS" => rest
@@ -1793,6 +1805,7 @@ mod tests {
                 Template::RuntimeClassSet,
                 &[
                     "variant_domain",
+                    "guarded_filter",
                     "init_empty",
                     "init_enum",
                     "init_lazy_cup",

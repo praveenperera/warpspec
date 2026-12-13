@@ -571,18 +571,41 @@ fn membership_in_a_constant_set_of_one_shape_matches_tlc() {
 /// TLC removes the shorter record first and deadlocks when both packets are gone
 #[test]
 fn membership_in_a_variant_record_domain() {
+    use serde_json::json;
+
+    packet_deadlock(
+        "PacketFields",
+        (4, 5, 3),
+        &[
+            json!({"packets": [{"id": 0}, {"id": 1, "ack": true}]}),
+            json!({"packets": [{"id": 1, "ack": true}]}),
+            json!({"packets": []}),
+        ],
+    );
+}
+
+/// Testing membership reads the packet before the tag guard. Only a request has a low field
+#[test]
+fn a_later_filter_check_stays_behind_its_guard() {
+    use serde_json::json;
+
+    packet_deadlock(
+        "GuardedPacket",
+        (2, 2, 2),
+        &[
+            json!({"packets": [{"tag": "request", "low": 1}]}),
+            json!({"packets": [{"tag": "answer", "data": [2], "count": 1}]}),
+        ],
+    );
+}
+
+fn packet_deadlock(name: &str, counts: (u64, u64, u64), trace: &[serde_json::Value]) {
     use crate::harness::AUTO_COLD;
     use crate::support::{Tlc, assert_report, check, modes, stopped_counts};
-    use serde_json::json;
     use std::path::Path;
 
     let dir = tempfile::tempdir().unwrap();
-    let trace = [
-        json!({"packets": [{"id": 0}, {"id": 1, "ack": true}]}),
-        json!({"packets": [{"id": 1, "ack": true}]}),
-        json!({"packets": []}),
-    ];
-    let spec = Path::new("tests/specs/PacketFields.tla");
+    let spec = Path::new("tests/specs").join(format!("{name}.tla"));
     for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
         for mut args in modes(dir.path(), backend) {
             if !args.is_empty() && matches!(backend, "interp" | AUTO_COLD) {
@@ -590,10 +613,10 @@ fn membership_in_a_variant_record_domain() {
             }
             // either parent can reach the empty set, so compare in TLC's queue order
             args.extend(["--threads", "1"].map(String::from));
-            let at = format!("{backend} {args:?}");
-            let (code, v) = check(spec, &spec.with_extension("cfg"), backend, &args);
-            let v = assert_report(&at, code, v, &Tlc::Deadlock(&trace));
-            assert_eq!(stopped_counts(&v), (4, 5, 3), "{at}: {v}");
+            let at = format!("{name} {backend} {args:?}");
+            let (code, v) = check(&spec, &spec.with_extension("cfg"), backend, &args);
+            let v = assert_report(&at, code, v, &Tlc::Deadlock(trace));
+            assert_eq!(stopped_counts(&v), counts, "{at}: {v}");
         }
     }
 }
