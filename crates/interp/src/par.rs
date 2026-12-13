@@ -96,13 +96,7 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
 fn is_impure_expr(e: &Expr) -> bool {
     match e {
         Expr::Builtin(
-            Bi::Print
-            | Bi::PrintT
-            | Bi::TlcSet
-            | Bi::TlcGetAndSet
-            | Bi::RandomElement
-            | Bi::JavaTime
-            | Bi::DotDiGraph,
+            Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::RandomElement | Bi::JavaTime | Bi::DotDiGraph,
             _,
         ) => true,
         Expr::Builtin(Bi::TlcGet, args) => !matches!(

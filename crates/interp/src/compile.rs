@@ -8,6 +8,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use warpspec_sema::overrides::{
+    ConfigBinding, JavaOverride as Id, OverrideResolution, resolve_declaration,
+};
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
 
 use crate::ir::{Bi, Bind, Expr, FreshVar, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
@@ -211,51 +214,32 @@ fn infix(op: &str) -> Option<Bi> {
 /// `x <- y` too, and whatever the module's text, so such a definition is evaluated as the
 /// method rather than as written. `MapThenFoldSet` has no method and is evaluated as written,
 /// lazily, as are the folds TLC defines through it without one
-pub(crate) fn java_override(module: &str, name: &str) -> Option<(Bi, &'static [u32])> {
-    Some(match (module, name) {
-        ("FiniteSetsExt", "FoldSet") => (Bi::FoldSet, &[2, 0, 0]),
-        ("FiniteSetsExt", "Quantify") => (Bi::Quantify, &[0, 1]),
-        ("Functions", "FoldFunction") => (Bi::FoldFunction, &[2, 0, 0]),
-        ("SequencesExt", "FoldSeq") => (Bi::FoldSeq, &[2, 0, 0]),
-        ("Functions", "FoldFunctionOnSet") => (Bi::FoldFunctionOnSet, &[2, 0, 0, 0]),
-        ("SequencesExt", "FoldLeft") => (Bi::FoldLeft, &[2, 0, 0]),
-        ("SequencesExt", "FoldRight") => (Bi::FoldRight, &[2, 0, 0]),
-        ("SequencesExt", "FoldLeftDomain") => (Bi::FoldLeftDomain, &[2, 0, 0]),
-        ("SequencesExt", "FoldRightDomain") => (Bi::FoldRightDomain, &[2, 0, 0]),
-        ("SequencesExt", "SelectInSeq") => (Bi::SelectInSeq, &[0, 1]),
-        ("SequencesExt", "SelectInSubSeq") => (Bi::SelectInSubSeq, &[0, 0, 0, 1]),
-        ("SequencesExt", "SelectLastInSeq") => (Bi::SelectLastInSeq, &[0, 1]),
-        ("SequencesExt", "SelectLastInSubSeq") => (Bi::SelectLastInSubSeq, &[0, 0, 0, 1]),
-        ("SequencesExt", "RemoveFirstMatch") => (Bi::RemoveFirstMatch, &[0, 1]),
-        ("BagsExt", "FoldBag") => (Bi::FoldBag, &[2, 0, 0]),
-        ("TLCExt", "TLCGetAndSet") => (Bi::TlcGetAndSet, &[0, 2, 0, 0]),
-        ("GraphViz", "DotDiGraph") => (Bi::DotDiGraph, &[0, 1, 1]),
+fn java_override(id: Id) -> Option<(Bi, &'static [u32])> {
+    Some(match id {
+        Id::FoldSet => (Bi::FoldSet, &[2, 0, 0]),
+        Id::Quantify => (Bi::Quantify, &[0, 1]),
+        Id::FoldFunction => (Bi::FoldFunction, &[2, 0, 0]),
+        Id::FoldSeq => (Bi::FoldSeq, &[2, 0, 0]),
+        Id::FoldFunctionOnSet => (Bi::FoldFunctionOnSet, &[2, 0, 0, 0]),
+        Id::FoldLeft => (Bi::FoldLeft, &[2, 0, 0]),
+        Id::FoldRight => (Bi::FoldRight, &[2, 0, 0]),
+        Id::FoldLeftDomain => (Bi::FoldLeftDomain, &[2, 0, 0]),
+        Id::FoldRightDomain => (Bi::FoldRightDomain, &[2, 0, 0]),
+        Id::SelectInSeq => (Bi::SelectInSeq, &[0, 1]),
+        Id::SelectInSubSeq => (Bi::SelectInSubSeq, &[0, 0, 0, 1]),
+        Id::SelectLastInSeq => (Bi::SelectLastInSeq, &[0, 1]),
+        Id::SelectLastInSubSeq => (Bi::SelectLastInSubSeq, &[0, 0, 0, 1]),
+        Id::RemoveFirstMatch => (Bi::RemoveFirstMatch, &[0, 1]),
+        Id::FoldBag => (Bi::FoldBag, &[2, 0, 0]),
+        Id::DotDiGraph => (Bi::DotDiGraph, &[0, 1, 1]),
         _ => return None,
     })
 }
 
-/// Whether `name` is the operator name of any higher-order CommunityModules Java override
 pub(crate) fn is_java_override_name(name: &str) -> bool {
-    matches!(
-        name,
-        "FoldSet"
-            | "Quantify"
-            | "FoldFunction"
-            | "FoldSeq"
-            | "FoldFunctionOnSet"
-            | "FoldLeft"
-            | "FoldRight"
-            | "FoldLeftDomain"
-            | "FoldRightDomain"
-            | "SelectInSeq"
-            | "SelectInSubSeq"
-            | "SelectLastInSeq"
-            | "SelectLastInSubSeq"
-            | "RemoveFirstMatch"
-            | "FoldBag"
-            | "TLCGetAndSet"
-            | "DotDiGraph"
-    )
+    Id::ALL
+        .iter()
+        .any(|&id| id.operator().name == name && java_override(id).is_some())
 }
 
 /// The body of a definition TLC overrides with the Java method `bi`: the method applied to
@@ -284,15 +268,23 @@ pub(crate) fn java_def_body(
     if !library.contains(om) {
         return None;
     }
-    let java = crate::bundled::refused(om, on)
-        || warpspec_sema::shadow::JAVA_DIFFERS
-            .iter()
-            .any(|(m, o)| *m == om && *o == on);
-    match java_override(om, on) {
+    let id = Id::lookup(om, on)?;
+    match resolve_declaration(om, on, params.len(), ConfigBinding::None) {
+        OverrideResolution::SourceDefinition if !matches!(id, Id::Host | Id::Clock) => {
+            return None;
+        }
+        OverrideResolution::Refused(_) => {
+            return Some(unsupported(format!(
+                "{om}!{on}, which TLC computes in Java"
+            )));
+        }
+        _ => {}
+    }
+    match java_override(id) {
         _ if inline_nullary
             && matches!(
                 Java::of(om, on),
-                Some((Java::TlcTrace | Java::CounterExample, 0))
+                Some((Java::Trace | Java::CounterExample, 0))
             )
             && params.is_empty() =>
         {
@@ -310,9 +302,20 @@ pub(crate) fn java_def_body(
                 )))
             }
         }
-        _ if java => Some(unsupported(format!(
-            "{om}!{on}, which TLC computes in Java"
-        ))),
+        _ if matches!(
+            id,
+            Id::SimplePath
+                | Id::IsStronglyConnected
+                | Id::UndirectedSimplePath
+                | Id::UndirectedAreConnectedIn
+                | Id::Host
+                | Id::Clock
+        ) =>
+        {
+            Some(unsupported(format!(
+                "{om}!{on}, which TLC computes in Java"
+            )))
+        }
         Some((bi, arities)) if arities == params => Some(java_body(bi, arities.len())),
         // TLC calls the method with the arguments a definition of another signature passes,
         // which the interpreter does not model
@@ -816,6 +819,17 @@ impl<'a> Compiler<'a> {
             Ast::Str(s) => Expr::Lit(Value::Str(self.g.interner.atom(s))),
             Ast::Bool(b) => Expr::Lit(Value::Bool(*b)),
             Ast::Ident(n) => self.ident(n),
+            Ast::Apply(n, args) if n == warpspec_sema::overrides::STRING_CALLBACK => {
+                let [Ast::Str(name), rest @ ..] = args.as_slice() else {
+                    unreachable!()
+                };
+                let op = match Id::lookup("SequencesExt", name) {
+                    Some(Id::ReplaceFirstSubSeq) => Java::ReplaceFirstSubSeq,
+                    Some(Id::ReplaceAllSubSeqs) => Java::ReplaceAllSubSeqs,
+                    _ => unreachable!(),
+                };
+                Expr::Builtin(Bi::Java(op), rest.iter().map(|a| self.expr(a)).collect())
+            }
             Ast::Apply(n, args) => self.apply(n, args),
             Ast::At => match self.lookup("@") {
                 Some((slot, _)) => Expr::Local(slot),
@@ -1169,13 +1183,7 @@ fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
         | Expr::Compose(..)
         | Expr::Temporal(..)
         | Expr::Builtin(
-            Bi::TlcGet
-            | Bi::TlcSet
-            | Bi::TlcGetAndSet
-            | Bi::RandomElement
-            | Bi::Print
-            | Bi::PrintT
-            | Bi::JavaTime,
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
             _,
         ) => true,
         Expr::Builtin(Bi::Java(op), _) if op.reach() != Reach::Pure => true,

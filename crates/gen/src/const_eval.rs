@@ -1920,17 +1920,10 @@ impl Builtins {
     /// Whether `op` writes a file or stops TLC and must stop the compiled search
     /// without a verdict if reached at run time
     pub fn is_effect(op: &str) -> bool {
-        matches!(
-            op,
-            "Json!JsonSerialize"
-                | "Json!ndJsonSerialize"
-                | "CSV!CSVWrite"
-                | "CSV!CSVWriteRecord"
-                | "CBOR!CBORSerialize"
-                | "IOUtils!IOSerialize"
-                | "IOUtils!Serialize"
-                | "TLCSet(\"exit\")"
-        )
+        op == "TLCSet(\"exit\")"
+            || warpspec_sema::overrides::JavaOverride::qualified(op).is_some_and(|id| {
+                id.operator().effect == warpspec_sema::overrides::OverrideEffect::Write
+            })
     }
 
     /// Notes that evaluating effect `op` for a state stops the run, as the caller raises a
@@ -2600,12 +2593,9 @@ impl Builtins {
             }
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
-            (
-                "Randomization!RandomSubset"
-                | "Randomization!RandomSetOfSubsets"
-                | "Randomization!TestRandomSetOfSubsets",
-                _,
-            ) if !self.in_frame() => {
+            ("Randomization!RandomSubset" | "Randomization!RandomSetOfSubsets", _)
+                if !self.in_frame() =>
+            {
                 let short = op.split_once('!').map_or(op, |(_, s)| s);
                 Err(per_state(
                     short,
@@ -2647,7 +2637,6 @@ impl Builtins {
                 | "IOUtils!Deserialize"
                 | "Randomization!RandomSubset"
                 | "Randomization!RandomSetOfSubsets"
-                | "Randomization!TestRandomSetOfSubsets"
                 | "TLCExt!TLCModelValue"
                 | "TLCExt!TLCGetOrDefault"
                 | "TLCExt!Trace"
@@ -2734,14 +2723,6 @@ impl Builtins {
             ("Randomization!RandomSetOfSubsets", [k, n, s]) => {
                 self.random_set_of_subsets("RandomSetOfSubsets", k, n, s)
             }
-            // five draws of RandomSetOfSubsets, each counted
-            ("Randomization!TestRandomSetOfSubsets", [k, n, s]) => (0..5)
-                .map(|_| {
-                    self.random_set_of_subsets("TestRandomSetOfSubsets", k, n, s)
-                        .and_then(|t| Ok(CV::Int(t.elems()?.len() as i64)))
-                })
-                .collect::<R<Vec<CV>>>()
-                .map(CV::Tup),
             ("TLCExt!TLCModelValue", [CV::Str(m)]) => {
                 self.made_models.insert(m.clone());
                 Ok(CV::Model(m.clone()))

@@ -361,7 +361,9 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     }
     let jvm = crate::startup::jvm_properties(args)?;
     let custom_overrides = jvm.custom_override_classes();
-    if !custom_overrides.is_empty() {
+    if warpspec_sema::overrides::OverrideClasses::detect(&jvm, None)
+        == warpspec_sema::overrides::OverrideClasses::CustomIndex
+    {
         bail!(
             "custom Java module override property -D{}={} is set, which the generator does not execute",
             warpspec_sema::OVERRIDES_PROPERTY,
@@ -2402,7 +2404,7 @@ fn resolve_standard_substitutions(
                     return d.clone();
                 }
                 let (om, on) = written_as(m, d);
-                if warpspec_sema::is_java_override(&om, &on) {
+                if warpspec_sema::overrides::bypasses_body(&om, &on, d.params.len()) {
                     return d.clone();
                 }
                 std::rc::Rc::new(match standard_copy(scopes, m, d) {
@@ -2852,7 +2854,7 @@ fn rename_standard_uses(
                 continue;
             }
             let (om, on) = written_as(md, &d);
-            if warpspec_sema::is_java_override(&om, &on) {
+            if warpspec_sema::overrides::bypasses_body(&om, &on, d.params.len()) {
                 continue;
             }
             if !sharing.contains(&om) {
@@ -3079,7 +3081,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
             let d = md.defs[j].clone();
             let (om, on) = written_as(md, &d);
             if !(STANDARD.contains(&om.as_str()) || uses.java_modules.contains(&om))
-                || !warpspec_sema::is_java_override(&om, &on)
+                || !warpspec_sema::overrides::bypasses_body(&om, &on, d.params.len())
                 || uses.java_differs.contains_key(&om)
                 || is_synthetic_refusal(&d.body)
             {

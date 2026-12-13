@@ -195,7 +195,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.defs.get(n).copied()
     }
 
-    /// Whether evaluating `e` in `env` reaches no operator in [`EFFECTS`], through the
+    /// Whether evaluating `e` in `env` reaches no operator with effects, through the
     /// definitions and operator arguments it names; `seen` holds the bodies already walked,
     /// each with its scope
     fn pure(&self, e: &'a Ast, env: &Env<'a>, seen: &mut HashSet<(usize, u64)>) -> bool {
@@ -360,38 +360,15 @@ fn op_params<'a>(params: &'a [String], arity: &[usize]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The operators whose value depends on what TLC evaluated before them or that act on the
-/// world: TLC's registers, printing, assertions, random choice, the clock and its file and
-/// process I/O
-const EFFECTS: &[&str] = &[
-    "TLCSet",
-    "TLCGet",
-    "Print",
-    "PrintT",
-    "Assert",
-    "RandomElement",
-    "JavaTime",
-    "JsonSerialize",
-    "ndJsonSerialize",
-    "JsonDeserialize",
-    "ndJsonDeserialize",
-    "CSVWrite",
-    "CSVRead",
-    "CSVRecords",
-    "IOSerialize",
-    "IODeserialize",
-    "Serialize",
-    "Deserialize",
-    "IOExec",
-    "IOEnvExec",
-    "IOExecTemplate",
-    "IOEnvExecTemplate",
-];
-
-/// Whether `name`, possibly qualified, is one of [`EFFECTS`]
+/// A fold may discard or repeat calls, including assertions that could fail
 fn is_effect(name: &str) -> bool {
+    use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
     let bare = name.rsplit('!').next().unwrap_or(name);
-    EFFECTS.contains(&bare)
+    bare == "Assert"
+        || JavaOverride::ALL.iter().any(|id| {
+            let op = id.operator();
+            op.name == bare && op.effect != OverrideEffect::Pure
+        })
 }
 
 /// A recursive function `f[s \in SUBSET S] == e` lowers to `f!app($arg) == CASE $arg \in

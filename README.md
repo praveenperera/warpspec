@@ -61,6 +61,8 @@ Long interpreter searches report progress even when you redirect output. Use `WA
 
 A parameterized `INSTANCE` can take operators as arguments. For example, `P(k, F(_, _)) == INSTANCE Sub WITH K <- k, Op <- F` takes a value and a binary operator. The same form works inside `LET`.
 
+Module-scoped config values apply when the Java operator has a different parameter count and TLC keeps the source definition. For example, `CONSTANT factorial = [Combinatorics] 7` assigns the function value itself. The `SequencesExt` replacement operators use Java string rules for strings and the module definitions for other sequences.
+
 ## Commands
 
 ```bash

@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_modules::source;
+use warpspec_sema::overrides::{
+    ConfigBinding, JavaOverride as Id, OverrideResolution, resolve_declaration,
+};
 use warpspec_syntax::lower::{Ast, Decl, Def, Module};
 
 use crate::frontend::Uses;
@@ -32,167 +35,87 @@ pub const LET_CFG_OVERRIDE: &str = "!let-cfg-override";
 /// a Java-overridden operator's evaluation
 pub const JAVA_BUILTIN_PREFIX: &str = "!jb!";
 
-/// Operators TLC replaces with Java whose TLA+ definitions do not say what the Java does:
-/// they are placeholders (`TRUE`, `CHOOSE v : TRUE`) for I/O, randomness, the current trace
-/// or TLC's registers, TLCCache reuses a value TLC computed earlier, or they format or order
-/// values the way TLC's Java does rather than as the definition says. The definition is never
-/// staged: `const_eval::Builtins::java` computes what the Java does where the arguments are
-/// constant and the generator can (the file, process, CSV, Json, Randomization, SVG and
-/// Statistics operators, TLCModelValue, TLCGetOrDefault, TLCFP, atoi and SetToSeq, which the
-/// stager also computes on a runtime set), and [`override_error`] refuses every other call,
-/// with the reason. TestRandomSetOfSubsets is not overridden itself, but its five draws of
-/// RandomSetOfSubsets are computed natively. TLC binds an override by module and operator
-/// name, wherever the module's source comes from, so these are refused for a module of
-/// that name read from disk as well
-const REFUSED: &[(&str, &[&str])] = &[
-    // the sum of the counts each of TLC's workers keeps, which the run's count stands for
-    ("_Possible", &["_Counts"]),
-    (
-        "TLCExt",
-        &[
-            "AssertError",
-            "TLCGetOrDefault",
-            "TLCGetAndSet",
-            "Trace",
-            "CounterExample",
-            "ToTrace",
-            "TLCModelValue",
-            "TLCDefer",
-            "TLCCache",
-            "PickSuccessor",
-            "TLCFP",
-            "TLCEvalDefinition",
-        ],
-    ),
-    (
-        "Randomization",
-        &[
-            "RandomSubset",
-            "RandomSetOfSubsets",
-            "TestRandomSetOfSubsets",
-        ],
-    ),
-    (
-        "IOUtils",
-        &[
-            "IOSerialize",
-            "IODeserialize",
-            "Serialize",
-            "Deserialize",
-            "IOExec",
-            "IOEnvExec",
-            "IOExecTemplate",
-            "IOEnvExecTemplate",
-            "IOEnv",
-            "atoi",
-        ],
-    ),
-    (
-        "CSV",
-        &["CSVWrite", "CSVWriteRecord", "CSVRead", "CSVRecords"],
-    ),
-    (
-        "Json",
-        &[
-            "ToJson",
-            "ToJsonArray",
-            "ToJsonObject",
-            "JsonSerialize",
-            "JsonDeserialize",
-            "ndJsonSerialize",
-            "ndJsonDeserialize",
-        ],
-    ),
-    (
-        "CBOR",
-        &["ToCBOR", "FromCBOR", "CBORSerialize", "CBORDeserialize"],
-    ),
-    ("Statistics", &["ChiSquare"]),
-    (
-        "SVG",
-        &[
-            "NodeOfRingNetwork",
-            "NodesOfDirectedMultiGraph",
-            "PointOnLine",
-            "SVGElemToString",
-        ],
-    ),
-    ("GraphViz", &["DotDiGraph"]),
-    ("VectorClocks", &["CausalOrder"]),
-    ("ShiViz", &["Host", "Clock"]),
-    // TLC's Java orders the sequence by its own set enumeration, not by the definition's
-    // CHOOSE over injective functions
-    ("SequencesExt", &["SetToSeq"]),
-    // TLC's Java returns a lazy KSubsetValue, whose behavior on infinite bases, large sets,
-    // ToString thresholds, and argument errors differs from the TLA+ set-builder definition
-    ("FiniteSetsExt", &["kSubset"]),
+/// Operators lowered to the constant evaluator or refused at the call site
+const EVALUATED: &[Id] = &[
+    Id::Counts,
+    Id::AssertError,
+    Id::TlcGetOrDefault,
+    Id::Trace,
+    Id::CounterExample,
+    Id::ToTrace,
+    Id::TlcModelValue,
+    Id::TlcDefer,
+    Id::TlcCache,
+    Id::PickSuccessor,
+    Id::TlcFp,
+    Id::TlcEvalDefinition,
+    Id::RandomSubset,
+    Id::RandomSetOfSubsets,
+    Id::RandomSubsetSet,
+    Id::IoSerialize,
+    Id::IoDeserialize,
+    Id::Serialize,
+    Id::Deserialize,
+    Id::IoExec,
+    Id::IoEnvExec,
+    Id::IoExecTemplate,
+    Id::IoEnvExecTemplate,
+    Id::IoEnv,
+    Id::Atoi,
+    Id::CsvWrite,
+    Id::CsvWriteRecord,
+    Id::CsvRead,
+    Id::CsvRecords,
+    Id::ToJson,
+    Id::ToJsonArray,
+    Id::ToJsonObject,
+    Id::JsonSerialize,
+    Id::JsonDeserialize,
+    Id::NdJsonSerialize,
+    Id::NdJsonDeserialize,
+    Id::ToCbor,
+    Id::FromCbor,
+    Id::CborSerialize,
+    Id::CborDeserialize,
+    Id::ChiSquare,
+    Id::NodeOfRingNetwork,
+    Id::NodesOfDirectedMultiGraph,
+    Id::PointOnLine,
+    Id::SvgElemToString,
+    Id::DotDiGraph,
+    Id::CausalOrder,
+    Id::Host,
+    Id::Clock,
+    Id::SetToSeq,
+    Id::KSubset,
 ];
 
-/// Operators TLC replaces with Java by module and operator name, wherever the module's
-/// source comes from, that the generator evaluates from their TLA+ definitions: the built-in
-/// text's definitions mean what the Java computes, a modified copy's need not. TLC binds
-/// the Java of tla2tools' class-named modules (Bags, TransitiveClosure, AnySet) whenever the
-/// module is loaded, and the CommunityModules' `@TLAPlusOperator`s with their jar on the
-/// classpath, which the bundled CommunityModules stand for. The operators `NATIVE` computes
-/// whatever the source and those `REFUSED` lists are left out
-const JAVA_DEFINED: &[(&str, &[&str])] = &[
-    (
-        "Bags",
-        &[
-            "BagToSet",
-            "SetToBag",
-            "BagIn",
-            "EmptyBag",
-            "\\oplus",
-            "\\ominus",
-            "BagUnion",
-            "\\sqsubseteq",
-            "BagOfAll",
-            "BagCardinality",
-            "CopiesIn",
-        ],
-    ),
-    ("Bitwise", &["And", "Or", "Xor"]),
-    ("Combinatorics", &["choose", "factorial"]),
-    ("FiniteSetsExt", &["FoldSet"]),
-    (
-        "Functions",
-        &[
-            "AntiFunction",
-            "FoldFunction",
-            "FoldFunctionOnSet",
-            "IsInjective",
-        ],
-    ),
-    ("Graphs", &["IsStronglyConnected", "SimplePath"]),
-    ("UndirectedGraphs", &["AreConnectedIn", "SimplePath"]),
-    (
-        "SequencesExt",
-        &[
-            "AllSubSeqs",
-            "Contains",
-            "FoldLeft",
-            "FoldLeftDomain",
-            "FoldRight",
-            "FoldRightDomain",
-            "FoldSeq",
-            "IsPrefix",
-            "RemoveFirst",
-            "RemoveFirstMatch",
-            "ReplaceAllSubSeqs",
-            "ReplaceFirstSubSeq",
-            "SelectInSeq",
-            "SelectInSubSeq",
-            "SelectLastInSeq",
-            "SelectLastInSubSeq",
-            "SetToSeqs",
-            "Suffixes",
-        ],
-    ),
-    ("TLCExt", &["TLCNoOp"]),
-    ("TransitiveClosure", &["Warshall"]),
-    ("AnySet", &["ANY"]),
-];
+/// Java methods whose bundled TLA+ bodies the generator relies on
+fn source_methods(name: &str) -> impl Iterator<Item = Id> + '_ {
+    Id::ALL.iter().copied().filter(move |id| {
+        id.operator().module == name
+            && id.direct()
+            && !id.standard()
+            && !NATIVE.contains(id)
+            && !EVALUATED.contains(id)
+    })
+}
+
+fn modified_methods(local: &Module) -> Vec<&'static str> {
+    source_methods(&local.name)
+        .filter_map(|id| {
+            let op = id.operator();
+            local
+                .defs
+                .iter()
+                .any(|d| {
+                    d.name == op.name
+                        && warpspec_sema::overrides::installed(op.module, op.name, d.params.len())
+                })
+                .then_some(op.name)
+        })
+        .collect()
+}
 
 /// Collects every identifier and applied operator name referenced inside `a`
 fn collect_refs<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
@@ -274,12 +197,12 @@ fn module_matches(builtin: &Module, local: &Module) -> bool {
     })
 }
 
-/// The operators of `JAVA_DEFINED` that module `name` read from `src` defines with a meaning
+/// The operators of `source_methods` that module `name` read from `src` defines with a meaning
 /// that may not be the Java's, checking `name` in isolation (see [`java_differs_in`] for full
 /// transitive import closure checking)
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn java_differs(name: &str, src: &str) -> Vec<&'static str> {
-    let Some((_, ops)) = JAVA_DEFINED.iter().find(|(m, _)| *m == name) else {
+    if source_methods(name).next().is_none() {
         return Vec::new();
     };
     let Ok(local) = warpspec_syntax::lower::parse_module(name, src) else {
@@ -289,13 +212,10 @@ pub fn java_differs(name: &str, src: &str) -> Vec<&'static str> {
     if module_matches_builtin(name, &local) {
         return Vec::new();
     }
-    ops.iter()
-        .copied()
-        .filter(|op| local.defs.iter().any(|d| d.name == *op))
-        .collect()
+    modified_methods(&local)
 }
 
-/// The operators of `JAVA_DEFINED` that loaded module `name` defines whose TLA+ evaluation
+/// The operators of `source_methods` that loaded module `name` defines whose TLA+ evaluation
 /// may diverge from TLC's Java override because `name` itself or any module in its resolved
 /// transitive `EXTENDS` / `INSTANCE` dependency closure differs from the built-in module text
 pub fn java_differs_in(
@@ -304,7 +224,7 @@ pub fn java_differs_in(
     standard: &HashSet<&str>,
     builtin_text: &HashSet<String>,
 ) -> Vec<&'static str> {
-    let Some((_, ops)) = JAVA_DEFINED.iter().find(|(m, _)| *m == name) else {
+    if source_methods(name).next().is_none() {
         return Vec::new();
     };
     let Some(Ok(local)) = modules.get(name) else {
@@ -335,10 +255,7 @@ pub fn java_differs_in(
     if closure_ok {
         return Vec::new();
     }
-    ops.iter()
-        .copied()
-        .filter(|op| local.defs.iter().any(|d| d.name == *op))
-        .collect()
+    modified_methods(local)
 }
 
 /// Rewrites the body of each operator of `m` named in `differs` (see [`java_differs`]) to
@@ -375,63 +292,39 @@ pub fn modified_java_error(op: &str) -> String {
     )
 }
 
-/// How TLC binds the Java that a native operator reproduces
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Binding {
-    /// The Java overrides the operator itself, by module and operator name, so it applies
-    /// to a module of that name whatever its source
-    Operator,
-    /// The Java overrides a `LOCAL` helper the operator calls, so the operator means the
-    /// Java only when its module is the built-in text
-    Helper,
-}
-
-/// Operators TLC overrides in Java that the evaluator implements itself as TLC does, by module:
-/// Graphs' AreConnectedIn (directed reachability; the definition ranges over the infinite
-/// Seq(G.node)), UndirectedGraphs' ConnectedComponents (whose definition ranges over the
-/// infinite Seq(S)), Bitwise's `^^`, `&` and `|` (the machine operations
-/// of the helpers Xor, And and Or, where the definitions recurse on the bits), Bitwise's
-/// shiftR and Not (32-bit logical shift and complement, which differ from the definitions
-/// for a negative argument), SequencesExt's LongestCommonPrefix, DyadicRationals'
-/// Reduce (a gcd, where the definition's GCD takes Max of an empty set for a zero numerator),
-/// Bags' IsABag, BagsExt's FoldBag (each copy of each key folded onto the accumulator, where
-/// the definition folds each key's images once and counts the base once per key) and
-/// FiniteSetsExt's Quantify (the set listed as `toSetEnum` lists it, which `-maxSetSize`
-/// bounds by the set's form, where the definition bounds the filter it counts)
-const NATIVE: &[(&str, &str, Binding)] = &[
-    ("Graphs", "AreConnectedIn", Binding::Operator),
-    ("UndirectedGraphs", "ConnectedComponents", Binding::Operator),
-    ("Bitwise", "^^", Binding::Helper),
-    ("Bitwise", "&", Binding::Helper),
-    ("Bitwise", "|", Binding::Helper),
-    ("Bitwise", "shiftR", Binding::Operator),
-    ("Bitwise", "Not", Binding::Operator),
-    ("SequencesExt", "LongestCommonPrefix", Binding::Operator),
-    ("DyadicRationals", "Reduce", Binding::Operator),
-    ("Bags", "IsABag", Binding::Operator),
-    ("BagsExt", "FoldBag", Binding::Operator),
-    ("FiniteSetsExt", "Quantify", Binding::Operator),
+/// Implementations provided by the stager when the original definition is in scope
+const NATIVE: &[Id] = &[
+    Id::AreConnectedIn,
+    Id::ConnectedComponents,
+    Id::BitXor,
+    Id::BitAnd,
+    Id::BitOr,
+    Id::BitShiftR,
+    Id::BitNot,
+    Id::LongestCommonPrefix,
+    Id::DyadicReduce,
+    Id::IsABag,
+    Id::FoldBag,
+    Id::Quantify,
 ];
 
-/// Operators the evaluator computes itself, each with the module whose definition it
-/// reproduces: those of the standard modules, which are never lowered, and the CommunityModules
-/// folds, whose definitions recurse through CHOOSE, and Range
-const BUILTIN: &[(&str, &str)] = &[
-    ("Sequences", "Len"),
-    ("Sequences", "Head"),
-    ("Sequences", "Tail"),
-    ("Sequences", "Append"),
-    ("Sequences", "Seq"),
-    ("Sequences", "SubSeq"),
-    ("Sequences", "SelectSeq"),
-    ("FiniteSets", "Cardinality"),
-    ("FiniteSets", "IsFiniteSet"),
-    ("TLC", "Print"),
-    ("TLC", "PrintT"),
-    ("TLC", "Assert"),
-    ("Functions", "Range"),
-    ("Functions", "FoldFunctionOnSet"),
-    ("FiniteSetsExt", "FoldSet"),
+/// Standard operations and bundled folds implemented by the evaluator
+const BUILTIN: &[Id] = &[
+    Id::Len,
+    Id::Head,
+    Id::Tail,
+    Id::Append,
+    Id::Seq,
+    Id::SubSeq,
+    Id::SelectSeq,
+    Id::Cardinality,
+    Id::IsFiniteSet,
+    Id::Print,
+    Id::PrintT,
+    Id::Assert,
+    Id::Range,
+    Id::FoldFunctionOnSet,
+    Id::FoldSet,
 ];
 
 fn owner_of<'a>(modules: &'a [Module], op: &str) -> Option<&'a str> {
@@ -461,21 +354,26 @@ pub fn builtins(
 ) -> HashSet<&'static str> {
     BUILTIN
         .iter()
-        .filter(|(owner, op)| {
+        .map(|id| id.operator())
+        .filter(|row| {
+            let (owner, op) = (row.module, row.name);
             if substituted.contains(op) || scoped_ops.contains(op) {
                 return false;
             }
             owner_of(modules, op)
-                .is_none_or(|origin| origin == *owner && builtin_text.contains(*owner))
+                .is_none_or(|origin| origin == owner && builtin_text.contains(owner))
         })
-        .map(|(_, op)| *op)
+        .map(|row| row.name)
         .collect()
 }
 
 /// Whether the evaluator computes an operator named `op` itself where it is in scope, rather
 /// than staging a definition of it
 pub fn evaluated_natively(op: &str) -> bool {
-    BUILTIN.iter().any(|(_, o)| *o == op) || NATIVE.iter().any(|(_, o, _)| *o == op)
+    BUILTIN
+        .iter()
+        .chain(NATIVE)
+        .any(|id| id.operator().name == op)
 }
 
 /// Whether `src`, the source of module `name`, is the built-in text. Comments, blank lines
@@ -497,50 +395,33 @@ pub(crate) fn natives(
     substituted: &HashSet<&str>,
     scoped_ops: &HashSet<&str>,
 ) -> HashSet<&'static str> {
-    let helper_of = |m: &str, op: &str| match (m, op) {
-        ("Bitwise", "^^") => Some("Xor"),
-        ("Bitwise", "&") => Some("And"),
-        ("Bitwise", "|") => Some("Or"),
-        _ => None,
-    };
     NATIVE
         .iter()
-        .filter(|(m, op, binding)| {
-            let helper_overridden =
-                helper_of(m, op).is_some_and(|h| substituted.contains(h) || scoped_ops.contains(h));
-            !substituted.contains(op)
-                && !scoped_ops.contains(op)
-                && !helper_overridden
-                && uses.java_modules.contains(*m)
-                && (*binding == Binding::Operator || uses.builtin_text.contains(*m))
-                && owner_of(modules, op) == Some(*m)
+        .filter_map(|&id| {
+            let row = id.operator();
+            let (m, op) = (row.module, row.name);
+            let replaced = |name: &str| substituted.contains(name) || scoped_ops.contains(name);
+            (!replaced(op)
+                && !id
+                    .wrapper_helper()
+                    .is_some_and(|h| replaced(h.operator().name))
+                && uses.java_modules.contains(m)
+                && (id.direct() || uses.builtin_text.contains(m))
+                && owner_of(modules, op) == Some(m)
+                && modules
+                    .iter()
+                    .rev()
+                    .flat_map(|md| &md.defs)
+                    .find(|d| d.name == op)
+                    .is_some_and(|d| d.params.len() == row.arity))
+            .then_some(op)
         })
-        .map(|(_, op, _)| *op)
         .collect()
 }
 
-/// Whether TLC computes operator `op` of module `module` in Java, whose definition its lookup
-/// never hands back as one to unfold
-pub fn java_computed(module: &str, op: &str) -> bool {
-    warpspec_sema::is_java_override(module, op)
-        || has_native(module, op)
-        || refused(module, op)
-        || JAVA_DEFINED
-            .iter()
-            .any(|(m, ops)| *m == module && ops.contains(&op))
-}
-
-/// Whether the generator computes operator `op` of module `module` natively, as TLC's Java
-/// override does, when it is in scope
+/// Whether the generator has a native implementation for this declaration
 pub fn has_native(module: &str, op: &str) -> bool {
-    NATIVE.iter().any(|(m, o, _)| *m == module && *o == op)
-}
-
-/// Whether TLC overrides operator `op` of module `module` in a way the generator refuses
-pub fn refused(module: &str, op: &str) -> bool {
-    REFUSED
-        .iter()
-        .any(|(m, ops)| *m == module && ops.contains(&op))
+    Id::lookup(module, op).is_some_and(|id| NATIVE.contains(&id))
 }
 
 /// Whether the Java of refused operator `op` (`Module!Op`) catches or defers evaluating its
@@ -594,7 +475,6 @@ fn refusal_reason(op: &str) -> &'static str {
             "and fingerprints values with a polynomial TLC picks at random for each run"
         }
         "TLCExt!TLCEvalDefinition" => "and evaluates a definition TLC looks up by name",
-        "TLCExt!TLCGetAndSet" => "and updates TLC's register for each worker as it explores",
         "VectorClocks!CausalOrder" => {
             "and orders the hosts by a Java hash map, whose order the generator does not reproduce"
         }
@@ -686,12 +566,20 @@ fn bag_body(def: &Def) -> Option<Ast> {
 /// arguments where `const_eval` can, and otherwise refuses a model that evaluates it; one
 /// that never does still generates
 pub fn lower_overrides(m: &mut Module) {
+    warpspec_sema::overrides::lower_callbacks(m);
     for d in &mut m.defs {
         let body = if m.name == "Bags"
             && let Some(body) = bag_body(d)
         {
             body
-        } else if refused(&m.name, &d.name) {
+        } else if match resolve_declaration(&m.name, &d.name, d.params.len(), ConfigBinding::None) {
+            OverrideResolution::Native(id) => EVALUATED.contains(&id),
+            OverrideResolution::Refused(_) => true,
+            OverrideResolution::SourceDefinition => {
+                matches!(Id::lookup(&m.name, &d.name), Some(Id::Host | Id::Clock))
+            }
+            OverrideResolution::ReplacedByCfg => false,
+        } {
             let op = format!("{}!{}", m.name, d.name);
             // an operator parameter is no value, so the call stays refused, but for the
             // operators the evaluator applies its operator arguments for
@@ -730,10 +618,8 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
             .cloned()
             .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
         let java = uses.java_modules.contains(&om)
-            && NATIVE.iter().any(|(module, op, binding)| {
-                *module == om
-                    && *op == on
-                    && (*binding == Binding::Operator || uses.builtin_text.contains(&om))
+            && Id::lookup(&om, &on).is_some_and(|id| {
+                NATIVE.contains(&id) && (id.direct() || uses.builtin_text.contains(&om))
             });
         if java {
             *d = Rc::new(Def {
@@ -798,7 +684,17 @@ mod tests {
 
     #[test]
     fn every_java_defined_operator_is_defined_in_its_bundled_module() {
-        for (m, ops) in JAVA_DEFINED {
+        for &id in Id::ALL {
+            let m = &id.operator().module;
+            if !source_methods(m).any(|i| i == id)
+                || matches!(
+                    id,
+                    Id::TraceSerialize | Id::TraceDeserialize | Id::TraceState | Id::JsonState
+                )
+            {
+                continue;
+            }
+            let op = id.operator().name;
             let Some(src) = source(m) else {
                 // tla2tools' class-named modules warpspec does not bundle
                 assert!(
@@ -808,16 +704,15 @@ mod tests {
                 continue;
             };
             let module = warpspec_syntax::lower::parse_module(m, src).unwrap();
-            for op in *ops {
-                assert!(
-                    module.defs.iter().any(|d| d.name == *op),
-                    "{m}!{op} is not defined in the bundled source"
-                );
-                assert!(
-                    !refused(m, op) && !has_native(m, op),
-                    "{m}!{op} is listed twice"
-                );
-            }
+
+            assert!(
+                module.defs.iter().any(|d| d.name == op),
+                "{m}!{op} is not defined in the bundled source"
+            );
+            assert!(
+                !EVALUATED.contains(&id) && !has_native(m, op),
+                "{m}!{op} is listed twice"
+            );
         }
     }
 
@@ -874,22 +769,26 @@ mod tests {
 
     #[test]
     fn every_refused_operator_is_defined_in_its_bundled_module() {
-        for (m, ops) in REFUSED {
+        for &id in EVALUATED {
+            if id == Id::RandomSubsetSet {
+                continue;
+            }
+            let m = &id.operator().module;
+            let op = id.operator().name;
             // _Possible is a standard module of SANY's, which the syntax crate holds
             let src = source(m)
                 .or_else(|| {
                     (*m == "_Possible").then_some(include_str!("../../syntax/stdlib/_Possible.tla"))
                 })
                 .unwrap_or_else(|| panic!("{m} is not bundled"));
-            for op in *ops {
-                assert!(
-                    src.lines().any(|l| l.trim_start().starts_with(op)
-                        || l.trim_start()
-                            .strip_prefix("LOCAL ")
-                            .is_some_and(|r| r.starts_with(op))),
-                    "{m}!{op} is not defined in the bundled source"
-                );
-            }
+
+            assert!(
+                src.lines().any(|l| l.trim_start().starts_with(op)
+                    || l.trim_start()
+                        .strip_prefix("LOCAL ")
+                        .is_some_and(|r| r.starts_with(op))),
+                "{m}!{op} is not defined in the bundled source"
+            );
         }
     }
 }

@@ -5,7 +5,7 @@
 //! cfg replacement or another module's definition of the same name is evaluated as written.
 //! What an operator does outside the spec decides where it may run:
 //!
-//! - a pure one (Json's and CBOR's codecs, SVG, ChiSquare, SetToSeq, atoi, TLCModelValue)
+//! - a pure one (JSON encoding, SVG, ChiSquare, SetToSeq, atoi)
 //!   runs wherever TLC evaluates it
 //! - a read (a file, or the environment) runs anywhere too: nothing tier 0 runs changes a
 //!   file during the search, so a read there sees what TLC's would
@@ -54,15 +54,33 @@ pub enum EffectPolicy {
     Withheld,
 }
 
-/// An operator TLC computes in Java that tier 0 computes as well
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Java {
+use warpspec_sema::overrides::JavaOverride as Id;
+pub use warpspec_sema::overrides::OverrideEffect as Reach;
+
+// the interpreter implements a subset of the catalog plus two projections of IOEnv
+macro_rules! implemented {
+    ($($op:ident),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Java { IoEnvField, IoEnvHas, $($op,)* }
+        impl Java {
+            fn id(self) -> Id {
+                match self {
+                    Self::IoEnvField | Self::IoEnvHas => Id::IoEnv,
+                    $(Self::$op => Id::$op,)*
+                }
+            }
+            fn implementation(id: Id) -> Option<Self> {
+                match id {
+                    $(Id::$op => Some(Self::$op),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+implemented! {
     IoEnv,
-    /// `IOEnv.name`, which reads one variable without listing the environment
-    IoEnvField,
-    /// `name \in DOMAIN IOEnv`, which asks whether one variable is set without listing the
-    /// environment
-    IoEnvHas,
     IoExec,
     IoEnvExec,
     IoExecTemplate,
@@ -93,207 +111,69 @@ pub enum Java {
     TlcGetOrDefault,
     SetToSeq,
     SetToSeqs,
-    /// DyadicRationals' LOCAL Reduce, whose Java divides by `gcd(num, den)` from Apache
-    /// Commons Math, where its definition fails on a numerator of 0
     DyadicReduce,
-    /// UndirectedGraphs' ConnectedComponents, which TLC's Java computes by union-find where
-    /// its definition quantifies over `Seq(S)`
     ConnectedComponents,
-    /// VectorClocks' CausalOrder, which TLC's Java sorts by the log's vector clocks where its
-    /// definition CHOOSEs among every order of the log
     CausalOrder,
-    /// SequencesExt's LongestCommonPrefix, which TLC's Java computes over the set as it
-    /// normalizes it, where its definition CHOOSEs among every common prefix
     LongestCommonPrefix,
     IsABag,
     BagIn,
     CopiesIn,
     BagCardinality,
     BagCup,
-    /// Functions' IsInjective, which TLC's Java also computes for a set of records `[a : S]`
-    /// over the sets it lists, where the definition fails on `DOMAIN`
     IsInjective,
     AssertError,
     TlcDefer,
     TlcCache,
     TlcFp,
     PickSuccessor,
-    TlcTrace,
+    Trace,
     CounterExample,
     ToTrace,
     IoSerialize,
     IoDeserialize,
     RandomSubset,
     RandomSetOfSubsets,
-    TestRandomSetOfSubsets,
     RandomSubsetSet,
-    RandomSetOfSubsetsSet,
-    BitAnd,
-    BitOr,
-    BitXor,
+    And,
+    Or,
+    Xor,
     BitNot,
     BitShiftR,
     AreConnectedIn,
-    /// FiniteSetsExt's kSubset, which TLC's Java returns as a lazy KSubsetValue
     KSubset,
+    ReplaceFirstSubSeq,
+    ReplaceAllSubSeqs,
 }
-
-/// What evaluating an operator does beyond computing its value
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reach {
-    /// Nothing: its value follows from its arguments
-    Pure,
-    /// Makes a model value, which CBOR's decoder reads back afterwards
-    Names,
-    /// Reads TLC's registers, which TLC reads at each evaluation
-    Registers,
-    /// Reads a file or the environment
-    Reads,
-    /// Writes a file
-    Writes,
-    /// Starts a process, which may change any file
-    Runs,
-}
-
-/// Each operator by its module and name, with its number of arguments
-const TABLE: &[(&str, &str, Java, usize)] = &[
-    ("IOUtils", "IOEnv", Java::IoEnv, 0),
-    ("IOUtils", "IOExec", Java::IoExec, 1),
-    ("IOUtils", "IOEnvExec", Java::IoEnvExec, 2),
-    ("IOUtils", "IOExecTemplate", Java::IoExecTemplate, 2),
-    ("IOUtils", "IOEnvExecTemplate", Java::IoEnvExecTemplate, 3),
-    ("IOUtils", "Serialize", Java::Serialize, 3),
-    ("IOUtils", "Deserialize", Java::Deserialize, 2),
-    ("IOUtils", "atoi", Java::Atoi, 1),
-    ("CSV", "CSVWrite", Java::CsvWrite, 3),
-    ("CSV", "CSVWriteRecord", Java::CsvWriteRecord, 4),
-    ("CSV", "CSVRead", Java::CsvRead, 3),
-    ("CSV", "CSVRecords", Java::CsvRecords, 1),
-    ("Json", "ToJson", Java::ToJson, 1),
-    ("Json", "ToJsonArray", Java::ToJsonArray, 1),
-    ("Json", "ToJsonObject", Java::ToJsonObject, 1),
-    ("Json", "JsonSerialize", Java::JsonSerialize, 2),
-    ("Json", "JsonDeserialize", Java::JsonDeserialize, 1),
-    ("Json", "ndJsonSerialize", Java::NdJsonSerialize, 2),
-    ("Json", "ndJsonDeserialize", Java::NdJsonDeserialize, 1),
-    ("CBOR", "ToCBOR", Java::ToCbor, 1),
-    ("CBOR", "FromCBOR", Java::FromCbor, 1),
-    ("CBOR", "CBORSerialize", Java::CborSerialize, 2),
-    ("CBOR", "CBORDeserialize", Java::CborDeserialize, 1),
-    ("SVG", "SVGElemToString", Java::SvgElemToString, 1),
-    ("SVG", "NodeOfRingNetwork", Java::NodeOfRingNetwork, 5),
-    ("SVG", "PointOnLine", Java::PointOnLine, 3),
-    ("Statistics", "ChiSquare", Java::ChiSquare, 3),
-    ("TLCExt", "TLCModelValue", Java::TlcModelValue, 1),
-    ("TLCExt", "TLCGetOrDefault", Java::TlcGetOrDefault, 2),
-    ("SequencesExt", "SetToSeq", Java::SetToSeq, 1),
-    ("SequencesExt", "SetToSeqs", Java::SetToSeqs, 1),
-    ("DyadicRationals", "Reduce", Java::DyadicReduce, 1),
-    (
-        "SequencesExt",
-        "LongestCommonPrefix",
-        Java::LongestCommonPrefix,
-        1,
-    ),
-    (
-        "UndirectedGraphs",
-        "ConnectedComponents",
-        Java::ConnectedComponents,
-        1,
-    ),
-    ("VectorClocks", "CausalOrder", Java::CausalOrder, 4),
-    ("Bags", "IsABag", Java::IsABag, 1),
-    ("Bags", "BagIn", Java::BagIn, 2),
-    ("Bags", "CopiesIn", Java::CopiesIn, 2),
-    ("Bags", "BagCardinality", Java::BagCardinality, 1),
-    ("Bags", "\\oplus", Java::BagCup, 2),
-    ("Functions", "IsInjective", Java::IsInjective, 1),
-    ("TLCExt", "AssertError", Java::AssertError, 2),
-    ("TLCExt", "TLCDefer", Java::TlcDefer, 1),
-    ("TLCExt", "TLCCache", Java::TlcCache, 2),
-    ("TLCExt", "TLCFP", Java::TlcFp, 1),
-    ("TLCExt", "PickSuccessor", Java::PickSuccessor, 1),
-    ("TLCExt", "Trace", Java::TlcTrace, 0),
-    ("TLCExt", "CounterExample", Java::CounterExample, 0),
-    ("TLCExt", "ToTrace", Java::ToTrace, 1),
-    ("IOUtils", "IOSerialize", Java::IoSerialize, 3),
-    ("IOUtils", "IODeserialize", Java::IoDeserialize, 2),
-    ("Randomization", "RandomSubset", Java::RandomSubset, 2),
-    (
-        "Randomization",
-        "RandomSetOfSubsets",
-        Java::RandomSetOfSubsets,
-        3,
-    ),
-    (
-        "Randomization",
-        "TestRandomSetOfSubsets",
-        Java::TestRandomSetOfSubsets,
-        3,
-    ),
-    ("Randomization", "RandomSubsetSet", Java::RandomSubsetSet, 3),
-    (
-        "Randomization",
-        "RandomSetOfSubsetsSet",
-        Java::RandomSetOfSubsetsSet,
-        4,
-    ),
-    ("Bitwise", "&", Java::BitAnd, 2),
-    ("Bitwise", "|", Java::BitOr, 2),
-    ("Bitwise", "^^", Java::BitXor, 2),
-    ("Bitwise", "Not", Java::BitNot, 1),
-    ("Bitwise", "shiftR", Java::BitShiftR, 2),
-    ("Graphs", "AreConnectedIn", Java::AreConnectedIn, 3),
-    ("FiniteSetsExt", "kSubset", Java::KSubset, 2),
-];
 
 impl Java {
-    /// The operator TLC's Java computes for operator `op` of module `module`, with its number
-    /// of arguments
     pub fn of(module: &str, op: &str) -> Option<(Java, usize)> {
-        TABLE
-            .iter()
-            .find(|(m, o, ..)| *m == module && *o == op)
-            .map(|&(_, _, j, n)| (j, n))
+        let id = Id::lookup(module, op)?;
+        if id.has_fallback() {
+            return None;
+        }
+        Some((Self::implementation(id)?, id.operator().arity))
     }
 
-    /// Whether TLC replaces the operator itself rather than a helper its bundled body calls
     pub(crate) fn overrides(module: &str, name: &str) -> bool {
-        Self::of(module, name).is_some_and(|(op, _)| {
-            !matches!(
-                op,
-                Self::BitAnd
-                    | Self::BitOr
-                    | Self::BitXor
-                    | Self::TestRandomSetOfSubsets
-                    | Self::RandomSetOfSubsetsSet
-            )
+        Id::lookup(module, name).is_some_and(|id| {
+            id.direct() && !id.has_fallback() && Self::implementation(id).is_some()
         })
     }
 
-    /// Whether any Java-overridden operator in `TABLE` has name `op`
     pub fn has_op_name(op: &str) -> bool {
-        TABLE.iter().any(|(_, o, ..)| *o == op)
+        Id::ALL
+            .iter()
+            .any(|&id| id.operator().name == op && Self::implementation(id).is_some())
     }
 
-    /// The module and the name of the operator whose Java this is
     pub(crate) fn source(self) -> Option<(&'static str, &'static str)> {
-        TABLE
-            .iter()
-            .find(|(.., j, _)| *j == self)
-            .map(|&(m, o, ..)| (m, o))
+        let op = self.id().operator();
+        (!matches!(self, Self::IoEnvField | Self::IoEnvHas)).then_some((op.module, op.name))
     }
 
-    /// `Module!Op`, as messages name it
     pub fn name(self) -> String {
-        if matches!(self, Java::IoEnvField | Java::IoEnvHas) {
-            return "IOUtils!IOEnv".into();
-        }
-        TABLE
-            .iter()
-            .find(|(.., j, _)| *j == self)
-            .map(|(m, o, ..)| format!("{m}!{o}"))
-            .unwrap_or_else(|| format!("{self:?}"))
+        let op = self.id().operator();
+        format!("{}!{}", op.module, op.name)
     }
 
     /// Whether it gives the record of `exitValue`, `stdout` and `stderr` the Java builds
@@ -310,74 +190,36 @@ impl Java {
     /// strings it was given
     pub(crate) fn same_everywhere(self) -> bool {
         use Java::*;
-        match self {
-            Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
-            | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | IsInjective
-            | BagIn | CopiesIn | BagCardinality | BagCup | TlcDefer | BitAnd | BitOr | BitXor
-            | BitNot | BitShiftR | AreConnectedIn | KSubset => true,
-            // these build strings the check may not have interned yet, or apply operators
-            // that may, or depend on `-fp` / search state
-            ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
-            | CausalOrder | AssertError | TlcFp | CounterExample | ToTrace => false,
-            IoEnv
-            | IoEnvField
-            | IoEnvHas
-            | IoExec
-            | IoEnvExec
-            | IoExecTemplate
-            | IoEnvExecTemplate
-            | Serialize
-            | Deserialize
-            | CsvWrite
-            | CsvWriteRecord
-            | CsvRead
-            | CsvRecords
-            | JsonSerialize
-            | JsonDeserialize
-            | NdJsonSerialize
-            | NdJsonDeserialize
-            | CborSerialize
-            | CborDeserialize
-            | TlcGetOrDefault
-            | TlcCache
-            | PickSuccessor
-            | TlcTrace
-            | IoSerialize
-            | IoDeserialize
-            | RandomSubset
-            | RandomSetOfSubsets
-            | TestRandomSetOfSubsets
-            | RandomSubsetSet
-            | RandomSetOfSubsetsSet => false,
-        }
+        self.reach() == Reach::Pure
+            && matches!(
+                self,
+                Atoi | ToCbor
+                    | ChiSquare
+                    | SetToSeq
+                    | SetToSeqs
+                    | NodeOfRingNetwork
+                    | PointOnLine
+                    | DyadicReduce
+                    | ConnectedComponents
+                    | LongestCommonPrefix
+                    | IsABag
+                    | IsInjective
+                    | BagIn
+                    | CopiesIn
+                    | BagCardinality
+                    | BagCup
+                    | And
+                    | Or
+                    | Xor
+                    | BitNot
+                    | BitShiftR
+                    | AreConnectedIn
+                    | KSubset
+            )
     }
 
-    /// What evaluating it does beyond computing its value
     pub fn reach(self) -> Reach {
-        use Java::*;
-        match self {
-            IoEnv | IoEnvField | IoEnvHas | Deserialize | CsvRead | CsvRecords
-            | JsonDeserialize | NdJsonDeserialize | CborDeserialize | IoDeserialize => Reach::Reads,
-            Serialize | CsvWrite | CsvWriteRecord | JsonSerialize | NdJsonSerialize
-            | CborSerialize | IoSerialize => Reach::Writes,
-            IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate => Reach::Runs,
-            TlcModelValue => Reach::Names,
-            TlcGetOrDefault
-            | TlcCache
-            | PickSuccessor
-            | TlcTrace
-            | RandomSubset
-            | RandomSetOfSubsets
-            | TestRandomSetOfSubsets
-            | RandomSubsetSet
-            | RandomSetOfSubsetsSet => Reach::Registers,
-            Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
-            | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
-            | ConnectedComponents | CausalOrder | LongestCommonPrefix | IsABag | IsInjective
-            | BagIn | CopiesIn | BagCardinality | BagCup | AssertError | TlcDefer | TlcFp
-            | CounterExample | ToTrace | BitAnd | BitOr | BitXor | BitNot | BitShiftR
-            | AreConnectedIn | KSubset => Reach::Pure,
-        }
+        self.id().operator().effect
     }
 }
 
@@ -590,6 +432,12 @@ impl<'p> Machine<'p> {
             }
             _ => {}
         }
+        let (args, fallback) = if op.id().has_fallback() {
+            let (body, params) = args.split_last().expect("lowered callback body");
+            (params, Some(body))
+        } else {
+            (args, None)
+        };
         let vals = args
             .iter()
             .map(|a| self.eval(a, env, cx))
@@ -780,6 +628,22 @@ impl<'p> Machine<'p> {
                 // the Java lists the set as TLC normalizes it, which is its order here
                 Ok(Value::tuple(s.members(budget)?))
             }
+            (
+                Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs,
+                [Value::Str(r), Value::Str(s), Value::Str(t)],
+            ) => {
+                let value = warpspec_sema::overrides::replace_string(
+                    op.id(),
+                    r.as_str(),
+                    s.as_str(),
+                    t.as_str(),
+                )
+                .ok_or_else(|| Fault::unsupported(op.name()))?;
+                Ok(str_of(&value))
+            }
+            (Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs, _) => {
+                self.eval(fallback.expect("callback body"), env, cx)
+            }
             (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
             (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
             (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v, self.budget())?)),
@@ -829,7 +693,7 @@ impl<'p> Machine<'p> {
                 let fp = fp64.fingerprint(v, budget)?;
                 Ok(Value::Int(i64::from(fp as i32)))
             }
-            (Java::TlcTrace, []) => {
+            (Java::Trace, []) => {
                 if let Some(prefix) = self.trace_prefix.borrow().clone() {
                     return Ok(Value::tuple(budget.items(prefix)?));
                 }
@@ -883,39 +747,15 @@ impl<'p> Machine<'p> {
             (Java::RandomSetOfSubsets, [k, n, s]) => {
                 self.random_set_of_subsets("RandomSetOfSubsets", k, n, s)
             }
-            (Java::TestRandomSetOfSubsets, [k, n, s]) => {
-                let mut counts = Vec::with_capacity(5);
-                for _ in 0..5 {
-                    let drawn = self.random_set_of_subsets("TestRandomSetOfSubsets", k, n, s)?;
-                    let c = drawn.members(budget)?.len() as i64;
-                    counts.push(Value::Int(c));
-                }
-                Ok(Value::tuple(budget.items(counts)?))
-            }
             (Java::RandomSubsetSet, [k, p, s]) => self.random_subset_set(k, p, s),
-            (Java::RandomSetOfSubsetsSet, [k, n, s, _t]) => {
-                self.random_set_of_subsets("RandomSetOfSubsetsSet", k, n, s)
-            }
-            (Java::BitAnd, [Value::Int(a), Value::Int(b)]) => {
+            (Java::And, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
                 Ok(Value::Int(i64::from((*a as i32) & (*b as i32))))
             }
-            (Java::BitOr, [Value::Int(a), Value::Int(b)]) => {
+            (Java::Or, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
                 Ok(Value::Int(i64::from((*a as i32) | (*b as i32))))
             }
-            (Java::BitXor, [Value::Int(a), Value::Int(b)]) => {
+            (Java::Xor, [Value::Int(a), Value::Int(b), Value::Int(_), Value::Int(_)]) => {
                 Ok(Value::Int(i64::from((*a as i32) ^ (*b as i32))))
-            }
-            // Bitwise defines `x & y`, `x | y` and `x ^^ y` in TLA+ as `IF x >= y THEN ...`,
-            // and only the local helpers they call are Java overrides, so a non-integer
-            // operand fails Integers' `>=` first, a module `EvalException`, not a cast
-            (Java::BitAnd | Java::BitOr | Java::BitXor, [a, b]) => {
-                let (nth, v) = match a {
-                    Value::Int(_) => ("second", b),
-                    _ => ("first", a),
-                };
-                Err(Fault::module(format!(
-                    "The {nth} argument of >= should be an integer, but instead it is:\n{v}"
-                )))
             }
             (Java::BitNot, [Value::Int(a)]) => {
                 let x = *a as i32;

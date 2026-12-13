@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_sema::STANDARD_OPS;
+use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
@@ -1786,8 +1787,9 @@ fn java_defs(modules: &[Module], uses: &Uses) -> HashSet<String> {
                     .map_or((m.name.as_str(), d.name.as_str()), |(om, on)| {
                         (om.as_str(), on.as_str())
                     });
-                (uses.java_modules.contains(om) && crate::bundled::java_computed(om, on))
-                    .then(|| d.name.clone())
+                (uses.java_modules.contains(om)
+                    && warpspec_sema::overrides::installed(om, on, d.params.len()))
+                .then(|| d.name.clone())
             })
         })
         .collect()
@@ -1847,14 +1849,14 @@ pub(crate) fn new_gen<'a>(
             .iter()
             .rev()
             .find_map(|m| {
-                m.defs.iter().find(|d| d.name == op).map(|_| {
+                m.defs.iter().find(|d| d.name == op).map(|d| {
                     let (om, on) = m
                         .origins
                         .get(op)
                         .map_or((m.name.as_str(), op), |(om, on)| (om.as_str(), on.as_str()));
                     (warpspec_sema::shadow::STANDARD.contains(&om)
                         || uses.java_modules.contains(om))
-                        && warpspec_sema::is_java_override(om, on)
+                        && warpspec_sema::overrides::installed(om, on, d.params.len())
                 })
             })
             .unwrap_or(false)
@@ -2096,14 +2098,14 @@ pub(crate) fn new_option_gen<'a>(
             .iter()
             .rev()
             .find_map(|m| {
-                m.defs.iter().find(|d| d.name == op).map(|_| {
+                m.defs.iter().find(|d| d.name == op).map(|d| {
                     let (om, on) = m
                         .origins
                         .get(op)
                         .map_or((m.name.as_str(), op), |(om, on)| (om.as_str(), on.as_str()));
                     (warpspec_sema::shadow::STANDARD.contains(&om)
                         || opt.uses.java_modules.contains(om))
-                        && warpspec_sema::is_java_override(om, on)
+                        && warpspec_sema::overrides::installed(om, on, d.params.len())
                 })
             })
             .unwrap_or(false)
