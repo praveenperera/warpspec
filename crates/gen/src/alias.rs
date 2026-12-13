@@ -600,7 +600,7 @@ fn shaped<'a>(
         }
         Ast::Ident(n) => match lookup_scoped(env, n) {
             Some((Bind::Lazy(a, e2, from), scope)) => {
-                let (a, e2, expr) = (*a, e2.clone(), matches!(from, LazyFrom::Expr));
+                let (a, e2, expr) = (*a, e2.clone(), from.caches_expression());
                 if !expr {
                     return shaped(g, cx, &e2, a, d, in_startup);
                 }

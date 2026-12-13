@@ -133,8 +133,6 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
                 let (code, report) = check(&tla, &conf, backend, &flags);
                 let expected = if wrapped {
                     Tlc::Successor(75, "next_evaluation", &trace)
-                } else if flags.is_empty() {
-                    Tlc::Successor(255, "next_evaluation", &trace)
                 } else {
                     assert_eq!(
                         report["error"]["computing"], "2147483647+1",

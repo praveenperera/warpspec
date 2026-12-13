@@ -14,6 +14,7 @@
 use std::path::Path;
 
 use serde_json::{Value, json};
+use warpspec_abi::effect_gate::OrderedReplay;
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{Found, Stop, StopKind, StopTotals, Verdict};
@@ -220,7 +221,12 @@ fn request(draft: &Draft, verdict: &Verdict) -> Request {
 
 /// Rewrites every trace in `draft` and `verdict` through the ALIAS; stops when the check's
 /// generator can no longer evaluate it
-pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result<(), Stop> {
+pub fn apply(
+    run: &AliasRun,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+    replay: Option<&mut OrderedReplay>,
+) -> Result<(), Stop> {
     let mut report = AliasReport {
         name: run.name.clone(),
         ..AliasReport::default()
@@ -228,7 +234,7 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result
     let req = request(draft, verdict);
     if !req.steps.is_empty() {
         let what = format!("ALIAS {}", run.name);
-        let results = evaluate(&run.check, &what, &req, false)
+        let results = evaluate(&run.check, &what, &req, Render::Alias(replay))
             .map_err(|e| match e {
                 EvalFailure::Generator(stop) => Fallback::Generator(stop),
                 EvalFailure::Failed(m) => Fallback::Unprinted(m),
@@ -322,7 +328,7 @@ fn view_unaliased(
             "and -difftrace's diff over aliased and viewed states is not reproduced".into(),
         ));
     }
-    let viewed = evaluate(&run.check, "-view", req, true).map_err(|e| match e {
+    let viewed = evaluate(&run.check, "-view", req, Render::View).map_err(|e| match e {
         EvalFailure::Generator(s) => Fallback::Generator(s),
         EvalFailure::Failed(m) => stop(m),
     })?;
@@ -372,7 +378,7 @@ pub fn apply_view(
         draft.trace_text = None;
         Ok(false)
     };
-    let results = match evaluate(check, "-view", &req, true) {
+    let results = match evaluate(check, "-view", &req, Render::View) {
         Ok(r) => r,
         Err(EvalFailure::Generator(stop)) => return Err(stop),
         Err(EvalFailure::Failed(e)) => return unprinted(e, draft, verdict),
@@ -484,13 +490,18 @@ pub fn apply_view(
     Ok(true)
 }
 
+enum Render<'a> {
+    Alias(Option<&'a mut OrderedReplay>),
+    View,
+}
+
 /// The generator's steps through `what`, the ALIAS or with `view` the VIEW, one per step of
 /// `req`
 fn evaluate(
     check: &AfterCheck,
     what: &str,
     req: &Request,
-    view: bool,
+    render: Render<'_>,
 ) -> Result<Vec<Value>, EvalFailure> {
     let scratch = check
         .cache
@@ -498,6 +509,10 @@ fn evaluate(
         .map_err(|e| format!("{what}: {e:#}"))?;
     let input = scratch.path().join("states.json");
     let out = scratch.path().join("aliased.json");
+    let (view, replay) = match render {
+        Render::Alias(replay) => (false, replay),
+        Render::View => (true, None),
+    };
     let mut body = json!({ "states": req.states, "steps": req.steps, "view": view });
     // the generator replays the ASSUMEs as the model's generation saw them run
     check.startup_request(&mut body);
@@ -507,7 +522,7 @@ fn evaluate(
     }
     std::fs::write(&input, body.to_string())
         .map_err(|e| format!("{what}: write {}: {e}", input.display()))?;
-    check.eval(After::Alias, &input, &out)?;
+    check.eval(After::Alias(replay), &input, &out)?;
     let text = std::fs::read_to_string(&out)
         .map_err(|e| format!("{what}: read {}: {e}", out.display()))?;
     let v: Value =

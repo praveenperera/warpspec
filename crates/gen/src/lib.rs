@@ -679,7 +679,11 @@ pub fn config_error(message: impl Into<String>) -> color_eyre::Report {
 
 /// `--eval-alias`: each step of the trace states in `input` printed through the cfg's ALIAS,
 /// written to `args.out`
-fn eval_alias(args: &Args, input: &Path) -> Result<()> {
+fn eval_alias(
+    args: &Args,
+    input: &Path,
+    replay: Option<&mut warpspec_abi::effect_gate::OrderedReplay>,
+) -> Result<()> {
     let Front {
         modules,
         option_scopes,
@@ -738,7 +742,14 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     let req: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     // TLC prints the trace through the values its startup computed, as a POSTCONDITION reads
     // them
-    postcondition::replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    postcondition::replay_startup(
+        &mut g,
+        &modules,
+        &option_scopes,
+        &mut opt_gens,
+        &req,
+        const_eval::ReplayPurpose::Evaluate,
+    )?;
     // the states list every set, so the ALIAS reads each variable as the model read it
     alias::hold_stored_sets(&g, &req)?;
     // TLC's -view prints each state through the cfg's VIEW instead
@@ -837,8 +848,24 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         };
         steps.push(out);
     }
-    if !args.no_effects {
-        g.builtins.take_io().apply().map_err(|m| eyre!(m))?;
+    let io = g.builtins.take_io();
+    if !io.writes.is_empty() && !meta::has_withheld() {
+        if args.no_effects {
+            meta::withheld();
+        } else {
+            if let Some(replay) = replay {
+                for _ in &io.writes {
+                    if replay
+                        .emit(warpspec_abi::effect_gate::ExternalEffect::FILE_WRITE)
+                        .is_err()
+                    {
+                        meta::withheld();
+                        return Ok(());
+                    }
+                }
+            }
+            io.apply().map_err(|m| eyre!(m))?;
+        }
     }
     std::fs::write(
         &args.out,
@@ -1110,13 +1137,24 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    run_worker(argv, Some(post))
+    run_worker(argv, Some(Authority::Post(post)))
 }
 
-fn run_worker<I, T>(
-    argv: I,
-    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
-) -> RunOutput
+/// Evaluates the printed trace under the check's ordered replay authority
+pub fn run_replay<I, T>(argv: I, replay: &mut warpspec_abi::effect_gate::OrderedReplay) -> RunOutput
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    run_worker(argv, Some(Authority::Replay(replay)))
+}
+
+enum Authority<'a> {
+    Replay(&'a mut warpspec_abi::effect_gate::OrderedReplay),
+    Post(&'a mut warpspec_abi::effect_gate::PostconditionRun),
+}
+
+fn run_worker<I, T>(argv: I, authority: Option<Authority<'_>>) -> RunOutput
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -1143,7 +1181,7 @@ where
             .stack_size(GEN_STACK)
             .spawn_scoped(scope, move || {
                 meta::enter_in_process();
-                let out = dispatch_on_worker(args, post);
+                let out = dispatch_on_worker(args, authority);
                 let (exit_code, failure, err_line) = match &out {
                     Ok(()) => (None, None, None),
                     Err(e) => {
@@ -1266,10 +1304,7 @@ where
 }
 
 /// Checks the command line's outputs, then dispatches on the current `GEN_STACK` worker thread
-fn dispatch_on_worker(
-    mut args: Args,
-    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
-) -> Result<()> {
+fn dispatch_on_worker(mut args: Args, authority: Option<Authority<'_>>) -> Result<()> {
     // TLC's integers are 32-bit, so an open side gets as many bits, clamped to TLC's range
     if args.tlc_ints {
         args.int_bits = Some(32);
@@ -1281,10 +1316,20 @@ fn dispatch_on_worker(
         return explain::explain_error(&args, input);
     }
     if let Some(input) = &args.eval_postcondition {
+        let post = match authority {
+            Some(Authority::Post(post)) => Some(post),
+            Some(Authority::Replay(_)) => bail!("replay cannot perform postconditions"),
+            None => None,
+        };
         return postcondition::evaluate(&args, input, post);
     }
     if let Some(input) = &args.eval_alias {
-        return eval_alias(&args, input);
+        let replay = match authority {
+            Some(Authority::Replay(replay)) => Some(replay),
+            Some(Authority::Post(_)) => bail!("postcondition cannot perform trace replay"),
+            None => None,
+        };
+        return eval_alias(&args, input, replay);
     }
     let lowerings = lowerings(&args);
     // the file lists one backend's blockers, so it cannot say which of two lowerings refused

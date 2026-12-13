@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_modules::fp64::Fp64;
 use warpspec_sema::jvm::JvmPropertyError;
+use warpspec_sema::overrides::{EffectContext, JavaOverride, OverrideEffect};
 pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
@@ -951,8 +952,8 @@ impl EffectBuiltins {
         Ok(())
     }
 
-    pub fn replayed(&self, state: (Option<Record>, Effects)) {
-        self.0.borrow_mut().replayed(state);
+    pub fn replayed(&self, state: (Option<Record>, Effects), purpose: ReplayPurpose) {
+        self.0.borrow_mut().replayed(state, purpose);
     }
 
     pub fn dump_trace(
@@ -1161,7 +1162,22 @@ pub enum Replay {
     /// After startup replay has finished in an after-check evaluation (`POSTCONDITION`, `ALIAS`,
     /// `--explain-error`): reads live disk, clock, and processes instead of the stale startup
     /// `--io-replay` snapshot, overlaying only writes made after startup replay ended
-    AfterCheck,
+    AfterCheck(ReplayPurpose),
+}
+
+impl Replay {
+    fn after_startup(self) -> bool {
+        matches!(self, Self::AfterCheck(_))
+    }
+}
+
+/// Whether staging follows a real evaluation or inspects possible error paths
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayPurpose {
+    /// A missed effect invalidates the trace or witness
+    Evaluate,
+    /// Staging visits branches past the first failure, which TLC never evaluated
+    Diagnose,
 }
 
 /// A process a round started, after which a file holds what the disk held then plus the
@@ -1645,7 +1661,7 @@ impl Builtins {
             *n
         };
         let key = format!("{frame}#{n}");
-        let known = if self.mode == Replay::AfterCheck {
+        let known = if self.mode.after_startup() {
             None
         } else {
             self.replay
@@ -1665,7 +1681,7 @@ impl Builtins {
                     .unwrap_or(0);
                 // TLC keeps the low 31 bits of a 32-bit int
                 let t = (secs as u32 & 0x7fff_ffff) as i64;
-                if self.mode != Replay::AfterCheck {
+                if !self.mode.after_startup() {
                     TIMES.with(|m| m.borrow_mut().insert(key.clone(), t));
                 }
                 t
@@ -1691,9 +1707,52 @@ impl Builtins {
         self.substituting = on;
     }
 
-    /// Whether this call is part of startup or a postcondition, evaluated once
-    pub fn performs_effects(&self) -> bool {
-        self.startup || self.in_assume() || self.in_post()
+    /// The checker owns effects only during ordered startup and finalization
+    fn effect_context(&self) -> EffectContext {
+        if self.in_post() {
+            EffectContext::RuntimeWithEffects
+        } else if self.mode == Replay::AfterCheck(ReplayPurpose::Evaluate) {
+            EffectContext::Withheld
+        } else if self.startup || self.in_assume() {
+            EffectContext::Startup
+        } else {
+            EffectContext::Runtime
+        }
+    }
+
+    /// Whether a request to stop the checker needs an ordered runtime check
+    pub(crate) fn traps_exit(&self) -> bool {
+        !OverrideEffect::Write.permitted(self.effect_context())
+    }
+
+    /// Trace rendering can repeat only a full file replacement, checked by serialize
+    pub(crate) fn java_effect(&self, id: JavaOverride) -> R<()> {
+        let context = if id == JavaOverride::Serialize && self.printing_alias() {
+            EffectContext::RuntimeWithEffects
+        } else {
+            self.effect_context()
+        };
+        let op = id.operator();
+        if op.effect.permitted(context) {
+            return Ok(());
+        }
+        if context == EffectContext::Withheld {
+            crate::meta::withheld();
+            return Err(format!("{} during trace evaluation", op.name).into());
+        }
+        if id.changes_files() && op.effect == OverrideEffect::Write {
+            if id.runtime_writer() {
+                return Err(format!("{} requires ordered interpreter evaluation", op.name).into());
+            }
+            return Err(format!("{} is unsupported during search", op.name).into());
+        }
+        Ok(())
+    }
+
+    fn skipped_effect(&self) {
+        if self.effect_context() == EffectContext::Withheld {
+            crate::meta::withheld();
+        }
     }
 
     /// Whether this call prints a real trace step rather than checking an alias at startup
@@ -1827,14 +1886,18 @@ impl Builtins {
     /// Ends [`Builtins::replaying`], restoring the record and effects it gave back. What is
     /// evaluated after the replay reads the disk as the run left it, and runs its processes
     /// again, as TLC does, rather than what the replayed run saw
-    pub fn replayed(&mut self, (replay, effects): (Option<Record>, Effects)) {
+    pub fn replayed(
+        &mut self,
+        (replay, effects): (Option<Record>, Effects),
+        purpose: ReplayPurpose,
+    ) {
         self.runs.clear();
         self.last_run = None;
         self.time_reads.clear();
         forget_disk();
         self.replay = replay;
         self.effects = effects;
-        self.mode = Replay::AfterCheck;
+        self.mode = Replay::AfterCheck(purpose);
         self.startup_writes = self.io.writes.len();
     }
 
@@ -1978,9 +2041,7 @@ impl Builtins {
     /// Notes that a print outside every frame, whose value is known only for each state, is
     /// not shown
     pub fn print_skipped(&mut self, op: &str) {
-        if self.mode == Replay::AfterCheck && !self.in_post() {
-            crate::meta::withheld();
-        }
+        self.skipped_effect();
         self.uncached += 1;
         self.skipped_prints += 1;
         if !self.in_frame() {
@@ -2107,6 +2168,7 @@ impl Builtins {
     /// Notes that evaluating effect `op` for a state stops the run, as the caller raises a
     /// check there
     pub fn trap(&mut self, op: &str) {
+        self.skipped_effect();
         self.note(format!(
             "If the search reaches {op} for a state, it stops without a verdict because it cannot reproduce that effect."
         ));
@@ -3216,7 +3278,7 @@ impl Builtins {
     /// round of this generation found it, or as the disk answers now: after the same process
     /// the answer is the same, though a later process may have changed the disk since
     fn probe(&mut self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
-        if self.mode == Replay::AfterCheck {
+        if self.mode.after_startup() {
             return live();
         }
         let count = self.last_run.map_or(0, |l| l.count);
@@ -3283,19 +3345,6 @@ impl Builtins {
             .any(|w| w.mkdir && w.path != dir && w.path.starts_with(dir))
     }
 
-    /// Whether a file write happens here: in an ASSUME or a definition TLC computes before
-    /// the ASSUMEs, whose evaluation TLC performs exactly once
-    fn writes_here(&self, op: &str) -> R<()> {
-        if self.performs_effects() || (self.printing_alias() && op == "Serialize") {
-            Ok(())
-        } else {
-            Err(per_state(
-                op,
-                "a file TLC writes each time it evaluates the call, which the generator does only before the search",
-            ).into())
-        }
-    }
-
     /// Records a file write, which the generator performs once the model is generated:
     /// `compile` may run several times, and a write must happen once
     fn write_file(
@@ -3306,7 +3355,6 @@ impl Builtins {
         mkdir: bool,
         op: &str,
     ) -> R<()> {
-        self.writes_here(op)?;
         let p = self.path(path, op)?;
         // CSVWrite opens the file where it is, which fails without its directory
         if !mkdir
@@ -3337,7 +3385,7 @@ impl Builtins {
     /// started: what an earlier run over the same inputs saw, when this run replays it, or
     /// else the disk
     fn base(&mut self, p: &Path) -> FileWas {
-        if self.mode == Replay::AfterCheck {
+        if self.mode.after_startup() {
             return on_disk_now(p);
         }
         // the key names the process the read follows, as each may change the file, and 0
@@ -3726,7 +3774,7 @@ impl Builtins {
         let key = format!("{call}#{n}");
         self.volatile();
         self.effect(Effect::Runs(argv.join(" ")));
-        let known = if self.mode == Replay::AfterCheck {
+        let known = if self.mode.after_startup() {
             None
         } else {
             self.replay
@@ -3750,7 +3798,7 @@ impl Builtins {
             None => {
                 self.flush_writes()?;
                 let r = self.run_process(op, &argv, &vars)?;
-                if self.mode != Replay::AfterCheck {
+                if !self.mode.after_startup() {
                     RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
                 }
                 r
@@ -3877,6 +3925,7 @@ impl Builtins {
         if self.printing_alias()
             && !(has("CREATE") && has("TRUNCATE_EXISTING") && !has("CREATE_NEW"))
         {
+            self.skipped_effect();
             return None;
         }
         if has("READ") {

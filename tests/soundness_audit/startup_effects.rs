@@ -473,13 +473,10 @@ Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
         write_spec(d, "AliasWrite", tla, cfg);
         let (code, v) = check_in(d, "AliasWrite", backend, &["--dump-dot", "graph.dot"]);
         assert_eq!(code, Some(1), "{backend}: {v}");
-        assert_eq!(v["prints"], serde_json::json!([]), "{v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("trace")),
-            "{v}"
-        );
+        assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        assert!(v["trace"].is_null(), "{v}");
+        assert!(v["postcondition"].is_null(), "{v}");
         for file in ["graph.dot", "alias.csv"] {
             assert!(!d.join(file).exists(), "{backend} published {file}: {v}");
         }
@@ -565,6 +562,49 @@ Post == TLCGet("distinct") = 1 /\ PrintT("post") /\ CSVWrite("%1$s", <<1>>, "eve
             std::fs::read_to_string(d.join("graph.dot")).unwrap(),
             "previous"
         );
+    }
+}
+
+#[test]
+fn an_unreached_search_write_does_not_block_postcondition_replay() {
+    let tla = r#"---- MODULE GuardedWrite ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3 /\ (x = 99 => CSVWrite("%1$s", <<x>>, "unused.csv"))
+Post == TLCGet("distinct") = 3
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
+    for backend in ["interp", crate::harness::AUTO_COLD] {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "GuardedWrite", tla, cfg);
+        let (code, v) = check_in(dir.path(), "GuardedWrite", backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (3, 4, 3));
+        assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{v}");
+        assert!(!dir.path().join("unused.csv").exists(), "{v}");
+    }
+}
+
+#[test]
+fn exit_after_the_last_state_returns_true() {
+    let tla = r#"---- MODULE ExitOnly ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Post == TLCGet("distinct") = 4 /\ TLCSet("exit", TRUE)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "ExitOnly", tla, cfg);
+        let (code, v) = check_in(dir.path(), "ExitOnly", backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (4, 4, 4));
+        assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{v}");
     }
 }
 

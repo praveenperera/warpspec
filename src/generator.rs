@@ -1226,7 +1226,7 @@ fn pass_backtrace_ioenv(cmd: &mut Command) {
 #[derive(Debug)]
 pub enum After<'a> {
     /// The trace states through the cfg's ALIAS (`--eval-alias`)
-    Alias,
+    Alias(Option<&'a mut warpspec_abi::effect_gate::OrderedReplay>),
     /// The cfg's POSTCONDITIONs over the run's counts and counterexample (`--eval-postcondition`)
     Postcondition(&'a mut warpspec_abi::effect_gate::PostconditionRun),
     /// Search-time witness evaluation has no permission to change the world
@@ -1297,7 +1297,7 @@ impl AfterCheck {
             self.cfg.as_os_str().to_os_string(),
             out.as_os_str().to_os_string(),
             OsString::from(match what {
-                After::Alias => "--eval-alias",
+                After::Alias(_) => "--eval-alias",
                 After::Postcondition(_) | After::Witness => "--eval-postcondition",
                 After::Explain => "--explain-error",
             }),
@@ -1343,7 +1343,8 @@ impl AfterCheck {
         }
         let res = match what {
             After::Postcondition(post) => warpspec_gen::run_finalizers(&args, post),
-            After::Alias | After::Witness | After::Explain => {
+            After::Alias(Some(replay)) => warpspec_gen::run_replay(&args, replay),
+            After::Alias(None) | After::Witness | After::Explain => {
                 args.push(OsString::from("--no-effects"));
                 warpspec_gen::run_in_process(&args)
             }

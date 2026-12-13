@@ -760,7 +760,33 @@ fn rebound_bag_domains_are_eager_on_all_storage_modes() {
     assert_every_run("Rebound", &[], &Expect::everywhere(Tlc::Passed((3, 3, 3))));
 }
 
-/// The failing arithmetic operation has the module's exit even without integer diagnostics
+/// TLC raises the overflow before reaching the branch that requests an exit
+#[test]
+fn a_later_exit_cannot_hide_the_first_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = r#"---- MODULE FirstError ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 2147483647
+Next == \/ x' = x + 1
+        \/ TLCSet("exit", TRUE) /\ x' = x
+====
+"#;
+    let (spec, cfg) = write_spec(dir.path(), "FirstError", tla, "INIT Init\nNEXT Next\n");
+    for flags in [vec![], vec!["--tlc-ints".to_string()]] {
+        for backend in ALL_BACKENDS {
+            let (code, v) = check(&spec, &cfg, backend, &flags);
+            let at = format!("{backend} {flags:?}: {v}");
+            assert_eq!(code, Some(255), "{at}");
+            assert_eq!(v["error"]["kind"], "int_overflow", "{at}");
+            assert_eq!(v["error"]["computing"], "2147483647+1", "{at}");
+            assert_eq!(xs(&v), [2147483647], "{at}");
+            assert_eq!(crate::support::stopped_counts(&v), (1, 1, 1), "{at}");
+        }
+    }
+}
+
+/// The failing arithmetic operation has the module's exit in both integer modes
 #[test]
 fn integer_module_faults_keep_the_source_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -773,24 +799,22 @@ fn integer_module_faults_keep_the_source_state() {
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 2147483647 /\\ y = 0\nNext == x' = x /\\ y' = {expr}\n====\n"
         );
         let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
-        for (backend, flags) in ALL_BACKENDS
-            .into_iter()
-            .map(|b| (b, &[][..]))
-            .chain([("interp", &["--tlc-ints".to_string()][..])])
-        {
-            let (code, v) = check(&spec, &cfg, backend, flags);
-            assert_eq!(code, Some(255), "{name} on {backend}: {v}");
-            assert_eq!(
-                v["error"]["kind"],
-                if !flags.is_empty() && name != "DivZero" {
-                    "int_overflow"
-                } else {
-                    "next_evaluation"
-                },
-                "{name} on {backend}: {v}"
-            );
-            assert_eq!(xs(&v), [2147483647], "{name} on {backend}: {v}");
-            assert_eq!(v["trace"][0]["vars"]["y"], 0);
+        for flags in [vec![], vec!["--tlc-ints".to_string()]] {
+            for backend in ALL_BACKENDS {
+                let (code, v) = check(&spec, &cfg, backend, &flags);
+                assert_eq!(code, Some(255), "{name} on {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"],
+                    if name != "DivZero" {
+                        "int_overflow"
+                    } else {
+                        "next_evaluation"
+                    },
+                    "{name} on {backend}: {v}"
+                );
+                assert_eq!(xs(&v), [2147483647], "{name} on {backend}: {v}");
+                assert_eq!(v["trace"][0]["vars"]["y"], 0);
+            }
         }
     }
 }

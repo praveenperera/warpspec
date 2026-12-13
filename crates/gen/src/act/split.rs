@@ -2,9 +2,7 @@
 
 use crate::cv::{CV, Fault, R};
 use crate::level::{DeclaredLevels, Level, Levels};
-use crate::stage::{
-    Act, ActionMember, Bind, Cx, Env, Gen, LazyFrom, PureGen, V, bind, lookup_scoped,
-};
+use crate::stage::{Act, ActionMember, Bind, Cx, Env, Gen, PureGen, V, bind, lookup_scoped};
 use crate::startup::{StartupBinding, StartupScope};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -133,7 +131,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
                 return Lookup::Opaque(Written::NotDefinition);
             }
             let (params, a, scope) = match b {
-                Bind::Lazy(a, scope, LazyFrom::Action) => (&[][..], *a, scope),
+                Bind::Lazy(a, scope, from) if from.is_action_scope() => (&[][..], *a, scope),
                 Bind::Op(params, _, a, scope) => (*params, *a, scope),
                 _ => return Lookup::Opaque(Written::NotDefinition),
             };

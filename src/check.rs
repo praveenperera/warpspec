@@ -5,8 +5,8 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use warpspec_abi::effect_gate::{
-    AfterSearch, ReplayOutcome, SpeculativeReuseProof, SpeculativeRun, StartupDirective,
-    StartupOutcome, StartupStatus, can_reuse_speculative,
+    AfterSearch, OrderedReplay, ReplayOutcome, SpeculativeReuseProof, SpeculativeRun,
+    StartupDirective, StartupOutcome, StartupStatus, can_reuse_speculative,
 };
 
 use warpspec_abi::UNSETTLED_REPLAY;
@@ -1326,13 +1326,13 @@ fn after_search(
             && (draft.trace.is_some()
                 || draft.lasso_trace.is_some()
                 || matches!(verdict, Verdict::Violations { .. })));
-    let replay =
+    let mut replay =
         if needs_replay && (!unresolved(verdict) || matches!(verdict, Verdict::EncodingLimit(_))) {
             Some(gate.ordered_replay().map_err(refused)?)
         } else {
             None
         };
-    let result = replay_search(ctx, check, trace_output, draft, verdict);
+    let result = replay_search(ctx, check, trace_output, draft, verdict, replay.as_mut());
     if let Some(replay) = replay {
         let outcome = if result.is_err() || unresolved(verdict) || draft.view_error.is_some() {
             ReplayOutcome::CancelsFinalizers
@@ -1376,6 +1376,7 @@ fn replay_search(
     trace_output: &mut crate::trace_dump::TraceOutput,
     draft: &mut Draft,
     verdict: &mut Verdict,
+    replay: Option<&mut OrderedReplay>,
 ) -> Result<Option<crate::postcondition::Plan>, Stop> {
     let opts = ctx.opts;
     let log = opts.diagnostics.possible_log.as_deref();
@@ -1455,7 +1456,7 @@ fn replay_search(
                 (true, true) => Unaliased::ViewDiffed,
             },
         };
-        crate::alias::apply(&run, draft, verdict)?;
+        crate::alias::apply(&run, draft, verdict, replay)?;
     } else if trace_output.view && view {
         // TLC's -view prints the states as the cfg's VIEW of them, unless an ALIAS prints
         // them, and diffs them over their variables, so the view diffs them here

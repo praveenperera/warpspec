@@ -24,9 +24,13 @@ use crate::cv::{CV, EvalErrorKind};
 use crate::stage::{Cx, Gen, Kind, Over, Raise, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
+use warpspec_trace::gen_meta::IntError;
+use warpspec_value::Fault;
 
 /// What staging found at the state
 enum Found {
+    /// A module fault with a specific integer diagnostic
+    Integer(IntError),
     /// TLC's error there, with its message and TLC exception class
     Error {
         message: String,
@@ -111,7 +115,14 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     // TLC's error comes after its startup: a definition keeps the value it had then, and the
     // registers hold what the ASSUMEs set, replayed from the run's I/O record
     // (`req["assumed_io"]`), which performs nothing again
-    crate::postcondition::replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    crate::postcondition::replay_startup(
+        &mut g,
+        &modules,
+        &option_scopes,
+        &mut opt_gens,
+        &req,
+        const_eval::ReplayPurpose::Diagnose,
+    )?;
     let site = match req["site"].as_str() {
         Some("next") => Site::Next,
         Some("constraint") => Site::Constraint,
@@ -237,10 +248,19 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             None => Found::Refused(format!("{n} is not a definition of the spec")),
         },
     };
-    let (error, kind, refused) = match found {
-        Found::Error { message, kind } => (Some(message), Some(kind.as_str()), None),
+    let integer = match &found {
+        Found::Integer(error) => Some(error),
+        _ => None,
+    };
+    let (error, kind, refused) = match &found {
+        Found::Integer(error) => (
+            Some(error.message()),
+            Some(EvalErrorKind::Module.as_str()),
+            None,
+        ),
+        Found::Error { message, kind } => (Some(message.clone()), Some(kind.as_str()), None),
         Found::Nothing => (None, None, None),
-        Found::Refused(m) if unknown.is_empty() => (None, None, Some(m)),
+        Found::Refused(m) if unknown.is_empty() => (None, None, Some(m.clone())),
         Found::Refused(m) => (
             None,
             None,
@@ -252,13 +272,21 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     };
     std::fs::write(
         &args.out,
-        serde_json::to_string(&json!({ "error": error, "kind": kind, "refused": refused }))?,
+        serde_json::to_string(
+            &json!({ "error": error, "kind": kind, "refused": refused, "integer": integer }),
+        )?,
     )?;
     Ok(())
 }
 
 /// A staging error: TLC's error when it is one, else what the staging could not do
-fn from_err(m: crate::cv::Fault) -> Found {
+fn from_err(m: Fault) -> Found {
+    // only arithmetic faults can supply a diagnostic, never matching user text
+    if crate::stage::is_int_error(&m)
+        && let Some(error) = IntError::parse(m.message())
+    {
+        return Found::Integer(error);
+    }
     match crate::cv::eval_message(&m) {
         Some(msg) => Found::Error {
             message: msg.to_string(),
@@ -390,10 +418,7 @@ fn next_error<'a>(
             );
         }
         if let Some(f) = b.failed {
-            return Found::Error {
-                message: f.message().to_owned(),
-                kind: f.kind(),
-            };
+            return from_err(f.into_eval_error());
         }
         // A's successor in `A \cdot B` is not explored, so no constraint applies
         if b.ghost {
@@ -490,10 +515,7 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
         }
         let v = v.map_err(from_err)?;
         if let Some(f) = cx.failed.take() {
-            return Err(Found::Error {
-                message: f.message().to_owned(),
-                kind: f.kind(),
-            });
+            return Err(from_err(f.into_eval_error()));
         }
         // TLC expects a Boolean, and a value that is none is its error
         match g.expect_bool(cx, v).map_err(from_err)? {
@@ -575,10 +597,7 @@ fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> F
         return from_err(m);
     }
     if let Some(f) = cx.failed.take() {
-        return Found::Error {
-            message: f.message().to_owned(),
-            kind: f.kind(),
-        };
+        return from_err(f.into_eval_error());
     }
     Found::Nothing
 }

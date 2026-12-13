@@ -150,16 +150,9 @@ fn fallbacks_print_the_state_as_tlc_does() {
         ("NotRecord", "alias_trace_not_record-w1.log"),
         ("Constant", "alias_trace_constant-w1.log"),
     ] {
-        let mut want = states(&tlc(log));
+        let want = states(&tlc(log));
         let out = check(&["check", SPEC, &cfg(alias), "--cpu"]);
-        let mut got = states(&ours(&out));
-        if alias == "Failing" {
-            // TLC's own message for the zero divisor
-            let tlc_msg = want[2].remove("_ALIASEvalError");
-            let msg = got[2].remove("_ALIASEvalError");
-            assert!(tlc_msg.is_some() && msg.is_some(), "{got:?}");
-            assert!(msg.unwrap().contains("6 \\\\div 0"));
-        }
+        let got = states(&ours(&out));
         assert_eq!(got, want, "ALIAS {alias}");
         assert!(
             stdout(&out).contains(&format!("Warning: ALIAS {alias} ")),
@@ -311,7 +304,6 @@ fn shaped_aliases_match_tlc() {
 fn an_error_on_one_state_leaves_the_rest_aliased() {
     let shaped = [
         ("Missing", "missing", "no field missing"),
-        ("EnabledErr", "enabled_err", "6 \\\\div 0"),
         (
             "Asserted",
             "asserted",
@@ -338,6 +330,11 @@ fn an_error_on_one_state_leaves_the_rest_aliased() {
             "alias_cfg_valued-w1.log".to_string(),
             "The alias Valued cannot be a constant.",
         )]);
+    let enabled = check(&["check", SHAPES, &shapes("EnabledErr"), "--cpu"]);
+    assert_eq!(
+        states(&ours(&enabled)),
+        states(&tlc("alias_shapes_enabled_err-w1.log"))
+    );
     for (spec, cfg, log, msg) in cases {
         let mut want = states(&tlc(&log));
         let out = check(&["check", spec, &cfg, "--cpu"]);

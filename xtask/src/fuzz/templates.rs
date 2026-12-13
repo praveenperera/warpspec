@@ -1655,6 +1655,21 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
 /// on it with its core EvalException before it reads any register
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
+    if rng.chance(1, 12) {
+        features.insert("overflow_before_exit");
+        return TextSpec {
+            module: wrap(
+                "",
+                r#"VARIABLE x
+Init == x = 2147483647
+Next == \/ x' = x + 1
+        \/ TLCSet("exit", TRUE) /\ x' = x
+"#,
+            ),
+            cfg: cfg(&[], &[], "", true),
+            features,
+        };
+    }
     if rng.chance(1, 10) {
         // -continue can reach Quit even after Early fails. Only FALSE
         // permits the search to reach Late

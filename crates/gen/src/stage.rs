@@ -1261,9 +1261,6 @@ impl BranchFailure {
     pub fn message(&self) -> &str {
         self.0.message()
     }
-    pub fn kind(&self) -> crate::cv::EvalErrorKind {
-        self.0.eval_error_kind()
-    }
     pub fn check_kind(&self) -> Kind {
         eval_error_check_kind(&self.0.to_fault())
     }
@@ -2741,6 +2738,26 @@ pub enum LazyFrom {
     CallArg(Rc<RefCell<Option<V>>>),
 }
 
+impl LazyFrom {
+    /// Both definitions and arguments can stand for actions during splitting
+    pub(crate) fn is_action_scope(&self) -> bool {
+        match self {
+            Self::Action | Self::ActionLet => true,
+            Self::Expr | Self::CallArg(_) => false,
+        }
+    }
+
+    /// Only a definition contributes its own name to a trace
+    pub(crate) fn names_action(&self) -> bool {
+        matches!(self, Self::ActionLet)
+    }
+
+    /// A call-by-need argument owns a separate cell, not the expression cache
+    pub(crate) fn caches_expression(&self) -> bool {
+        matches!(self, Self::Expr)
+    }
+}
+
 /// What the cfg's substitutions make an operator's name stand for
 enum Replaced<'n> {
     /// The definition of this name
@@ -3256,7 +3273,7 @@ pub(crate) fn frame_id(env: &Env<'_>) -> u64 {
 /// action's is the scope it was written in, as it caches no volatile read
 fn lazy_scope(f: &Frame<'_>) -> u64 {
     match f.b.value() {
-        Bind::Lazy(_, _, LazyFrom::Expr) => f.id,
+        Bind::Lazy(_, _, from) if from.caches_expression() => f.id,
         Bind::Lazy(_, e, _) => frame_id(e),
         _ => f.id,
     }
@@ -18610,9 +18627,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let key = format!("L{:x}.{}.s", a as *const Ast as usize, lazy_scope(f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let was = cx.fresh.take();
-                    let v = self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
-                        self.ev(cx, &e, a)
-                    });
+                    let v = self
+                        .memo_ev_with(cx, key, from.caches_expression(), |cx| self.ev(cx, &e, a));
                     cx.fresh = was;
                     let v = v?;
                     if let Some((uncached, rt_r, rt_s, rt_u, fx_r, fx_s)) = before
@@ -18651,7 +18667,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let key = format!("L{:x}.{}", a as *const Ast as usize, lazy_scope(f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let v = self.scoped(cx, a, |cx| {
-                        self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
+                        self.memo_ev_with(cx, key, from.caches_expression(), |cx| {
                             self.ev(cx, &e, a)
                         })
                     })?;
@@ -20542,20 +20558,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
-                // a generated runner cannot interleave file writes with successor checks
-                use warpspec_sema::overrides::JavaOverride as Id;
-                if let Some(id) = Id::qualified(op)
-                    && id.changes_files()
-                    && id.operator().effect == warpspec_sema::overrides::OverrideEffect::Write
-                    && !self.read_builtins(|b| {
-                        b.performs_effects() || (op == "IOUtils!Serialize" && b.printing_alias())
-                    })
-                {
-                    if !id.runtime_writer() {
-                        return Err(format!("{op} is unsupported during search").into());
-                    }
-                    return Err(format!("{op} requires ordered interpreter evaluation").into());
-                }
+                use warpspec_sema::overrides::JavaOverride;
+                let id = JavaOverride::qualified(op);
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op).into());
                 }
@@ -20581,6 +20585,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     args.push(self.ev(cx, env, p)?);
                     let orig = std::mem::take(&mut cx.fn_origins);
                     self.record_fn_norm(cx, &orig.flatten_conditional())?;
+                }
+                // TLC evaluates the arguments before entering the Java writer
+                if let Some(id) = id {
+                    self.read_builtins(|b| b.java_effect(id))?;
                 }
                 // which arguments TLC holds as functions, which some Java takes only as a
                 // tuple or record, though they are equal values
@@ -20618,7 +20626,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 // staging can continue past a failing check to collect its diagnostics.
                 // Never write a file on a step whose evaluation stopped before the call
-                if op == "IOUtils!Serialize"
+                if id == Some(JavaOverride::Serialize)
                     && self.read_builtins(|b| b.printing_alias())
                     && (crate::alias::first_stop(&cx.checks).is_some()
                         || cx.failed.is_some()
@@ -21339,7 +21347,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             // TLCGetSet tests identity with BoolValue.ValTrue, even for a non-Boolean
             ("TLCSet", [V::C(CV::Str(k)), v])
-                if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
+                if k == "exit" && self.read_builtins(|b| b.traps_exit()) =>
             {
                 let skipped = match v {
                     V::C(CV::Bool(true)) => "false".into(),
@@ -26604,7 +26612,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && let Some((member_scope, LazyFn::Cons(cons), _, _)) =
                 self.lazy_fn(cx, &scope, member, 0)?
             && (matches!(**record, Ast::Record(_))
-                || matches!(&**record, Ast::Ident(n) if matches!(lookup(fenv, n), Some(Bind::Lazy(_, _, LazyFrom::Expr))))
+                || matches!(&**record, Ast::Ident(n) if matches!(lookup(fenv, n), Some(Bind::Lazy(_, _, from)) if from.caches_expression()))
                     && self.recursive_entry(&member_scope, cons.body)
                     && !self.reaches_rt_ops(member, &scope))
         {
@@ -28105,7 +28113,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 )
                                 .into()),
                                 NormStatus::Lazy => {
-                                    if matches!(from, LazyFrom::Expr)
+                                    if from.caches_expression()
                                         && self.lazy_fn_setup_has_effects(e, a, 0)
                                     {
                                         return Err(

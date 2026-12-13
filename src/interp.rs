@@ -177,12 +177,11 @@ struct Replays {
     finalizers: bool,
 }
 
-/// Whether a fresh evaluator can see the same startup as the search
+/// Whether a finished search needs replay. The effect gate owns replay safety
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
     Unneeded,
     Generator,
-    ChangedWorld,
 }
 
 impl Replays {
@@ -203,7 +202,6 @@ impl Replays {
         verdict: &Verdict,
         stopped_bfs: Option<&StopTotals>,
         then_deadlocked: bool,
-        changed_world: bool,
     ) -> Replay {
         use crate::postcondition::Plan;
         let mode = Mode::of(opts.simulate.is_some(), opts.dfid.is_some());
@@ -211,8 +209,7 @@ impl Replays {
         let tlc_ints = opts.generator.ints == Ints::Tlc;
         let needed = (trace && self.trace)
             || crate::explain::needs_class(verdict)
-            || ((tlc_ints || (trace && !changed_world))
-                && crate::explain::applies(verdict, stopped_bfs, tlc_ints))
+            || ((tlc_ints || trace) && crate::explain::applies(verdict, stopped_bfs, tlc_ints))
             || Plan::for_run(
                 mode,
                 verdict,
@@ -223,8 +220,6 @@ impl Replays {
             ) == Plan::WitnessAndFinalizers;
         if !needed {
             Replay::Unneeded
-        } else if changed_world {
-            Replay::ChangedWorld
         } else {
             Replay::Generator
         }
@@ -417,11 +412,6 @@ fn after_check(
     match replay {
         Replay::Unneeded => return Ok(None),
         Replay::Generator => {}
-        Replay::ChangedWorld => return Err(Stop::new(
-            StopKind::Generation,
-            "unsupported by the interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
-        )
-        .with_hint("use --cpu-backend auto, which records what its startup read for the evaluations after it")),
     }
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     let _ = generator.get()?;
@@ -1458,7 +1448,6 @@ fn run(
                 &v,
                 None,
                 false,
-                r.changed_world,
             ),
             r.startup_draws,
             None,
@@ -1764,14 +1753,7 @@ fn run(
         || (!opts.no_trace && !past_limit && r.trace.is_some())
         || stop_trace.as_ref().is_some_and(Option::is_some)
         || found_traced;
-    let replay = replays.plan(
-        opts,
-        trace,
-        &v,
-        totals.as_ref(),
-        then_deadlocked,
-        r.changed_world,
-    );
+    let replay = replays.plan(opts, trace, &v, totals.as_ref(), then_deadlocked);
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
     report.backend = Some("cpu");

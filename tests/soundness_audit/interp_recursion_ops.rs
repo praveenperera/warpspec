@@ -275,6 +275,42 @@ Inv ==
     );
 }
 
+#[test]
+fn zero_argument_action_let_keeps_its_name_and_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = r#"---- MODULE LocalAction ----
+EXTENDS Naturals
+VARIABLE y
+Init == y = 0
+Next == LET Step == y' = y + 2
+        IN Step
+Inv == y < 2
+====
+"#;
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "LocalAction",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for backend in BACKENDS {
+        let (exit, report) = crate::support::check(&spec, &cfg, backend, &[]);
+        assert_eq!(exit, Some(12), "{backend}: {report}");
+        let totals = ["compiled_bfs", "stopped_bfs", "stats"]
+            .into_iter()
+            .map(|field| &report[field])
+            .find(|s| s.is_object())
+            .expect("search counts");
+        for field in ["distinct", "generated", "depth"] {
+            assert_eq!(totals[field], 2, "{backend}: {report}");
+        }
+        assert_eq!(report["violation"]["property"], "Inv");
+        assert_eq!(report["trace"][0]["vars"]["y"], 0);
+        assert_eq!(report["trace"][1]["vars"]["y"], 2);
+        assert_eq!(report["trace"][1]["action"], "Step");
+    }
+}
+
 /// TLC: a `LET`-scoped `INSTANCE` of a module declaring constants or variables wraps its
 /// expanded definitions in a `SubstInNode`, so TLC keeps `I!N` as one action rather than
 /// splitting `I!N == A \/ B` into `<I!B>` (or losing the name to `<Next>`), for both explicit

@@ -117,6 +117,7 @@ pub(crate) fn replay_startup<'a>(
     option_scopes: &'a [OptionScope],
     opt_gens: &mut [stage::Gen<'a>],
     req: &Value,
+    purpose: const_eval::ReplayPurpose,
 ) -> Result<()> {
     g.startup = crate::startup_defs(modules, g)
         .into_iter()
@@ -143,7 +144,7 @@ pub(crate) fn replay_startup<'a>(
     let printed = g.builtins.take_io();
     let assumed = crate::check_assumes(g, modules, option_scopes, opt_gens);
     g.builtins.replace_io(printed);
-    g.builtins.replayed(performed);
+    g.builtins.replayed(performed, purpose);
     g.builtins.finish_draws().map_err(|m| eyre!(m))?;
     // a read or process the record lacks is one TLC did once, before its search, which no
     // evaluation now reproduces
@@ -234,7 +235,14 @@ pub fn evaluate(
                 .map_err(|m| eyre!(m))?;
         }
     }
-    replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    replay_startup(
+        &mut g,
+        &modules,
+        &option_scopes,
+        &mut opt_gens,
+        &req,
+        const_eval::ReplayPurpose::Evaluate,
+    )?;
     // the witness log's states list every set, so each variable is read as the model read it
     crate::alias::hold_stored_sets(&g, &req)?;
     // TLC's `SpecProcessor.getPostConditionSpec()` rejects any cfg POSTCONDITION whose entry

@@ -145,6 +145,17 @@ fn continued_needs_class(raised: &ContinuedRaise) -> bool {
         || (raised.own.is_none() && raised.state.is_some())
 }
 
+/// Both integer modes report a confirmed module overflow. Only TLC mode also
+/// investigates encoding limits that might hide one
+fn integer_error(found: &Value) -> Result<Option<IntError>, Stop> {
+    serde_json::from_value(found["integer"].clone()).map_err(|e| {
+        Stop::new(
+            StopKind::Generation,
+            format!("invalid integer diagnostic: {e}"),
+        )
+    })
+}
+
 /// The class the generator's staging `found` gives the error, if it found one
 fn raised_kind(found: &Value) -> Option<RaisedKind> {
     match pruned_cause(found)? {
@@ -346,8 +357,7 @@ pub fn apply(
             let request = json!({ "state": tla, "level": level, "site": "next" });
             match evaluate(run, &request) {
                 Ok(found) => {
-                    if raised_kind(&found) == Some(RaisedKind::Module)
-                        && let Some(error) = found["error"].as_str().and_then(IntError::parse)
+                    if let Some(error) = integer_error(&found)?
                         && let Some(StopTotals::Interrupted(stop)) = &mut draft.stopped_bfs
                     {
                         stop.raised = Some(EvalError::Int {
@@ -433,8 +443,7 @@ pub fn apply(
         }
     };
     if (tlc_ints || !matches!(site, Site::Invariant { pruned: true, .. }))
-        && raised_kind(&found) == Some(RaisedKind::Module)
-        && let Some(error) = found["error"].as_str().and_then(IntError::parse)
+        && let Some(error) = integer_error(&found)?
     {
         // a breadth-first check reports an invariant's error on a pruned successor as on any
         // successor where the replay told its class, its trace ending in the pruned one; DFID

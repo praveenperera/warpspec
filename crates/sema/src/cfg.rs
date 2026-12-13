@@ -92,6 +92,25 @@ pub struct CfgBase {
 }
 
 impl CfgBase {
+    /// Operators evaluated during search, excluding trace and postcondition finalizers
+    pub fn search_roots(&self) -> impl Iterator<Item = &str> {
+        let defaults = self.spec.is_none();
+        [
+            self.spec.as_deref(),
+            self.init.as_deref().or(defaults.then_some("Init")),
+            self.next.as_deref().or(defaults.then_some("Next")),
+            self.symmetry.as_deref(),
+            self.view.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.invariants.iter().map(String::as_str))
+        .chain(self.properties.iter().map(String::as_str))
+        .chain(self.constraints.iter().map(String::as_str))
+        .chain(self.action_constraints.iter().map(String::as_str))
+        .chain(self.possible.iter().map(String::as_str))
+    }
+
     /// The names of the operators the cfg has TLC evaluate: its SPECIFICATION, INIT, NEXT,
     /// INVARIANTs, PROPERTYs, CONSTRAINTs, ACTION_CONSTRAINTs, SYMMETRY, VIEW, ALIAS,
     /// POSTCONDITIONs and `_POSSIBLE`s.

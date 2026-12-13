@@ -890,6 +890,20 @@ pub(crate) fn constant_value(g: &Gen, what: &str, n: &str, body: &Ast) -> Result
     }
 }
 
+/// Only model generation must hand search writes to the ordered interpreter before
+/// startup commits output. A replay has no search to hand off
+pub(crate) fn check_search_writers(g: &Gen, cfg: &cfg::Base) -> Result<()> {
+    let mut writers = g.startup.iter().cloned().map(|n| (n, false)).collect();
+    for root in cfg.search_roots() {
+        if reaches_act(root, g, &mut writers, |n| {
+            startup_action(n).is_some_and(Id::runtime_writer)
+        }) {
+            bail!("{root} writes a file during search and requires ordered interpreter evaluation");
+        }
+    }
+    Ok(())
+}
+
 /// Computes the constant definitions TLC computes as it processes the spec, before it reads
 /// the cfg's INVARIANTs and long before the ASSUMEs, so what they print, draw and write comes
 /// first; one it cannot compute is computed at its use instead. TLC's order is the spec's
@@ -1028,8 +1042,6 @@ fn startup_plan<'g>(
 ) -> Result<Vec<StartupStep<'g>>, String> {
     let (mut seen, mut strings) = (HashMap::new(), HashMap::new());
     let mut each_use = PerUse::new(g);
-    // a reference to a retained definition reads the value already computed at startup
-    let mut writers = g.startup.iter().cloned().map(|n| (n, false)).collect();
     let mut io = HashMap::new();
     let mut steps = Vec::new();
     let root = modules.last().map(|m| m.name.as_str());
@@ -1125,17 +1137,6 @@ fn startup_plan<'g>(
                 ));
             }
             let state = retention == Retention::PerUse;
-            // decide before any startup output is committed so fallback owns the whole run
-            if state
-                && effects
-                && reaches_act(name, g, &mut writers, |n| {
-                    startup_action(n).is_some_and(Id::runtime_writer)
-                })
-            {
-                return Err(format!(
-                    "{name} writes a file during search and requires ordered interpreter evaluation"
-                ));
-            }
             // TLC keeps the replacement's value on the replacement alone, so each use of
             // the replaced name computes its body anew, printing or reading the file again,
             // while the generator reads the value it kept
@@ -1324,17 +1325,15 @@ fn reaches_act(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, act: fn(&str)
     r
 }
 
+/// An initial-state probe cannot reproduce trace writes or their string order
+pub(crate) fn can_probe_alias(name: &str, g: &Gen) -> bool {
+    let mut retained = g.startup.iter().cloned().map(|n| (n, false)).collect();
+    !reaches_act(name, g, &mut retained, may_write)
+}
+
 /// A string produced by the search may already have a rank before the first ALIAS runs
 pub(crate) fn trace_order_known(cfg: &cfg::Base, g: &Gen) -> bool {
-    let mut roots = cfg.clone();
-    roots.alias = None;
-    roots.postconditions.clear();
-    if roots.spec.is_none() {
-        roots.init.get_or_insert_with(|| "Init".into());
-        roots.next.get_or_insert_with(|| "Next".into());
-    }
-    !roots
-        .named()
+    !cfg.search_roots()
         .any(|n| makes_strings(n, g, &mut HashMap::new()))
         && !cfg
             .alias
