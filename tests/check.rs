@@ -723,14 +723,15 @@ fn a_continued_search_keeps_a_pruned_failure_through_a_spill() {
 #[test]
 fn a_full_table_checks_a_register_writers_successor_as_next_generates_it() {
     // Init's state and successors 1 to 15 fill 16 slots, so x = 16 finds no room, and x = 17
-    // sets the register Inv reads on x = 16: TLC finds Inv false there, as a checked run must,
-    // plain, continued or checkpointed
+    // sets the register Inv reads on x = 16: TLC finds Inv false there on plain and checkpointed
+    // runs, while --continue stops unsettled because TLC's trace recovery re-runs Init and Next
+    // and keeps the registers they write
     let spec = "tests/specs/RegisterRoom.tla";
     let dir = target().join("register-room");
     let _ = std::fs::remove_dir_all(&dir);
     let ck = dir.join("ck");
     let ck = ck.to_str().expect("utf-8");
-    for mode in [&[][..], &["--continue"], &["--checkpoint", ck]] {
+    for mode in [&[][..], &["--checkpoint", ck]] {
         let mut args = vec!["--threads", "1", "--auto-start", "16"];
         args.extend_from_slice(mode);
         let out = runner_bfs_output(spec, &args);
@@ -741,6 +742,17 @@ fn a_full_table_checks_a_register_writers_successor_as_next_generates_it() {
             "{mode:?}: {all}"
         );
     }
+    let out = runner_bfs_output(
+        spec,
+        &["--threads", "1", "--auto-start", "16", "--continue"],
+    );
+    let all = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "--continue: {all}");
+    assert!(
+        all.contains("\"kind\":\"unsettled\"")
+            && all.contains("TLC recovers its trace by running Init and Next again"),
+        "--continue: {all}"
+    );
 }
 
 #[test]

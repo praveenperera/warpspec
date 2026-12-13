@@ -630,9 +630,9 @@ Post == PrintT(<<"POST", Pick>>)
 
 /// Under `--continue`, `x = 1` fails to evaluate `Next` before it generates a successor and
 /// TLC finds it deadlocked: the report names the error beside the deadlock, and a
-/// POSTCONDITION that reads the counterexample of that stop runs on it. With the trace cut
-/// short of the deadlock, the interpreter's check stops at the POSTCONDITION it cannot give
-/// that counterexample, and leaves none of the search it ran in its report
+/// POSTCONDITION that reads the counterexample of that stop runs on it. With `--trace-limit`
+/// cut short of the deadlock, the interpreter stops closed without a verdict and leaves none
+/// of the search it ran in its report
 #[test]
 fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
     let v = validator();
@@ -691,18 +691,23 @@ Post == Cardinality(CounterExample.state) = 2
         );
     }
 
-    let args = [&base[..], &["interp", "--trace-limit", "1"]].concat();
-    let report = check_tier0(&v, &args, &[], 1, "stopped");
-    assert_closed_stop(&report, 0);
-    assert_eq!(report["error"]["kind"], "generation", "{report:#}");
-    let said = report["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        said.contains("POSTCONDITION reads as CounterExample"),
-        "{report:#}"
-    );
-    assert!(report["compiled_bfs"].is_null(), "{report:#}");
-    assert!(report.get("invariants_before_stop").is_none(), "{report:#}");
-    assert!(report.get("error_before_stop").is_none(), "{report:#}");
+    for extra in [
+        &["--trace-limit", "1"][..],
+        &["--no-trace", "--trace-limit", "1"],
+    ] {
+        let args = [&base[..], &["interp"], extra].concat();
+        let report = check_tier0(&v, &args, &[], 1, "stopped");
+        assert_closed_stop(&report, 0);
+        assert_eq!(report["error"]["kind"], "runner", "{report:#}");
+        let said = report["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            said.contains("within --trace-limit (1 states)"),
+            "{report:#}"
+        );
+        assert!(report["compiled_bfs"].is_null(), "{report:#}");
+        assert!(report.get("invariants_before_stop").is_none(), "{report:#}");
+        assert!(report.get("error_before_stop").is_none(), "{report:#}");
+    }
 }
 
 #[test]
