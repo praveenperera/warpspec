@@ -1904,24 +1904,6 @@ impl Builtins {
         }
     }
 
-    /// Whether `op` (`Module!Op`, or `TLCSet("exit")`) writes a file or stops TLC and gives
-    /// TRUE, so a call the generator cannot perform can stop the run where it is reached
-    /// instead of refusing the model
-    pub fn is_effect(op: &str) -> bool {
-        op == "TLCSet(\"exit\")"
-            || warpspec_sema::overrides::JavaOverride::qualified(op).is_some_and(|id| {
-                id.operator().effect == warpspec_sema::overrides::OverrideEffect::Write
-            })
-    }
-
-    /// Notes that evaluating effect `op` for a state stops the run, as the caller raises a
-    /// check there
-    pub fn trap(&mut self, op: &str) {
-        self.note(format!(
-            "{op} for a state stops the run with an evaluation error where it is reached: TLC performs it each time, which the generator does only in an ASSUME"
-        ));
-    }
-
     /// The error for TLC module operator `op` applied to a value known only at run time
     pub fn runtime_refusal(op: &str) -> Option<String> {
         TLC_OPS.contains(&op).then(|| {

@@ -882,8 +882,8 @@ fn print_stats(s: &Stats) {
 /// TLC's closing totals for a search that ran to the end
 fn print_totals(s: &Stats) {
     println!(
-        "{} states generated, {} distinct states found, 0 states left on queue.",
-        s.generated, s.distinct
+        "{} states generated, {} distinct states found, {} states left on queue.",
+        s.generated, s.distinct, s.search.queue
     );
     println!(
         "The depth of the complete state graph search is {}.",

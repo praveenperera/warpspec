@@ -10074,7 +10074,7 @@ fn prints_before_a_false_assumption_are_kept() {
 }
 
 #[test]
-fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
+fn startup_and_runtime_writes_share_one_interpreter_run() {
     let dir = tempfile::tempdir().expect("temp dir");
     let write = |name: &str, text: &str| {
         std::fs::write(dir.path().join(name), text).expect("write spec file");
@@ -10092,7 +10092,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
     let spec = dir.path().join("Effects.tla");
     // file names resolve against the directory warpspec runs in, as against TLC's
     let check = || {
-        let out = warpspec(&[
+        let out = tier0(&[
             "check",
             spec.to_str().expect("utf-8 path"),
             "--cpu",
@@ -10106,8 +10106,6 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
 
     for _ in 0..2 {
         let (code, v) = check();
-        // the generation prints and writes, so it is never served from the cache
-        assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
         assert_eq!(
             v["prints"],
             serde_json::json!(["<<\"mode\", \"bfs\">>"]),
@@ -10117,10 +10115,9 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
             std::fs::read_to_string(dir.path().join("out.json")).expect("out.json"),
             "[1,2]"
         );
-        // the invariant's write is reached at x = 3 and stops the search there
-        assert_eq!(code, Some(76), "{v}");
-        assert_eq!(v["result"], "error", "{v}");
-        assert!(!dir.path().join("late.json").exists());
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(counts(&v), (4, 5, 4));
+        assert_eq!(std::fs::read(dir.path().join("late.json")).unwrap(), b"[3]");
     }
 }
 

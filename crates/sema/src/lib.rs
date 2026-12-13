@@ -13,6 +13,7 @@
 //! - [`spec_processor`]: TLC `.cfg` override and Java-method precedence (`SpecProcessor`).
 
 pub mod cfg;
+pub mod evaluation;
 pub mod jvm;
 pub mod level;
 pub mod order;

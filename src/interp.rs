@@ -1717,6 +1717,7 @@ fn stats(s: &warpspec_interp::Stats) -> Stats {
         generated: s.generated,
         depth: s.depth,
         search: SearchStats {
+            queue: s.queue,
             init: s.init.map(init_totals).unwrap_or_default(),
             widest_level: s.widest_level,
             seconds: s.seconds,

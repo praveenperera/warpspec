@@ -1007,6 +1007,39 @@ impl StartupFail {
     }
 }
 
+/// Evaluates definitions in module order before the checker exists
+fn process_definitions<'a>(m: &Machine<'a>, prog: &'a Program) -> Result<(), Stop> {
+    for step in &prog.startup.steps {
+        let id = match step.kind {
+            StartupKind::Define(id) | StartupKind::Substitute { op: id, .. } => id,
+        };
+        let op = &prog.ops[id as usize];
+        m.startup_at.set(Some(step.at));
+        let result = if op.rec_fn {
+            m.cache_rec_fn_domain(id)
+        } else {
+            m.call_global(id, &[], &None, &Ctx::CONSTANT).map(|_| ())
+        };
+        m.startup_at.set(None);
+        match (result, &step.kind) {
+            (Ok(()), _) => {}
+            (Err(Fault::Unsupported(w)), _) => return Err(Stop::Unsupported(w)),
+            (Err(f), StartupKind::Substitute { constant, by, .. }) => {
+                return Err(Stop::Unsupported(format!(
+                    "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
+                    f.message()
+                )));
+            }
+            (Err(Fault::MaybeEval(w)), _) => return Err(Stop::MaybeEval(w)),
+            // SpecProcessor discards a failed evaluation, so each later reference retries
+            (Err(_), StartupKind::Define(_)) => {
+                op.startup.set(warpspec_sema::evaluation::Startup::PerUse)
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs TLC's startup sequence (constant definitions, cfg substitutions, constant checks, and
 /// `ASSUME`s) on `m`; returns `Ok(Some(fail))` when a spec-processing error or `ASSUME`
 /// fails, or `Ok(None)` when all startup checks pass.
@@ -1014,40 +1047,7 @@ pub(crate) fn run_startup<'a>(
     m: &Machine<'a>,
     prog: &'a Program,
 ) -> Result<Option<StartupFail>, Stop> {
-    let startup = prog.startup.steps.iter().try_for_each(|step| {
-        m.startup_at.set(Some(step.at));
-        match &step.kind {
-            StartupKind::Define(id) => {
-                let res = if prog.ops[*id as usize].rec_fn {
-                    m.cache_rec_fn_domain(*id)
-                } else {
-                    m.call_global(*id, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
-                    _ => Ok(()),
-                }
-            }
-            StartupKind::Substitute { constant, by, op } => {
-                let res = if prog.ops[*op as usize].rec_fn {
-                    m.cache_rec_fn_domain(*op)
-                } else {
-                    m.call_global(*op, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
-                    Ok(()) => Ok(()),
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(f) => Err(Stop::Unsupported(format!(
-                        "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
-                        f.message()
-                    ))),
-                }
-            }
-        }
-    });
-    m.startup_at.set(None);
-    startup?;
+    process_definitions(m, prog)?;
     constant_checks(m, prog, CheckKind::Invariant)?;
     for c in &prog.spec_checks {
         let name = match c {
@@ -1199,42 +1199,7 @@ fn run_with<'a>(
     // TLC computes the cfg's substitutions and the constant definitions before the ASSUMEs,
     // module by module (`load::Startup`), so what they print comes first and the strings they
     // make take TLC's ranks; a definition it cannot compute is computed at its use instead
-    let startup = prog.startup.steps.iter().try_for_each(|step| {
-        m.startup_at.set(Some(step.at));
-        match &step.kind {
-            StartupKind::Define(id) => {
-                let res = if prog.ops[*id as usize].rec_fn {
-                    m.cache_rec_fn_domain(*id)
-                } else {
-                    m.call_global(*id, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
-                    _ => Ok(()),
-                }
-            }
-            // TLC refuses the cfg where computing a definition it substitutes for a constant
-            // fails; the compiled pipeline reports that in TLC's words
-            StartupKind::Substitute { constant, by, op } => {
-                let res = if prog.ops[*op as usize].rec_fn {
-                    m.cache_rec_fn_domain(*op)
-                } else {
-                    m.call_global(*op, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
-                    Ok(()) => Ok(()),
-                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                    Err(f) => Err(Stop::Unsupported(format!(
-                        "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
-                        f.message()
-                    ))),
-                }
-            }
-        }
-    });
-    m.startup_at.set(None);
-    startup?;
+    process_definitions(m, prog)?;
     // TLC reads the cfg in `SpecProcessor.processConfig`'s order: the value each constant
     // invariant computed to, the SPECIFICATION's constant conjuncts, the value each constant
     // property computed to, then whether there is an initial predicate, all before the
@@ -1368,6 +1333,7 @@ fn run_with<'a>(
     // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
     // TLCGet("distinct") starts at 0
     m.diameter.set(Some(1));
+    m.queue.set(crate::eval::Queue::Running);
     m.distinct.set(Some(0));
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
@@ -2877,7 +2843,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let fork = fan
                 .as_mut()
                 .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
-            m.stage.set(crate::eval::Stage::Init);
+            m.stage.set(crate::eval::Stage::Ordered);
             let out = enumerate_init(m, init, &mut next, &mut sink, fork);
             m.stage.set(crate::eval::Stage::Search);
             out
@@ -3052,7 +3018,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut pool: Option<ParPool> = init_pool
             .filter(|p| reuse && par_eligible && p.base_ranked == self.prog.interner.ranked());
 
-        while !level.is_empty() {
+        while !level.is_empty() && m.queue.get() == crate::eval::Queue::Running {
             depth += 1;
             self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
             let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
@@ -3135,6 +3101,9 @@ impl<'m, 'p> Search<'m, 'p> {
                     )? {
                         return Ok(done);
                     }
+                    if m.queue.get() == crate::eval::Queue::Finished {
+                        break;
+                    }
                 }
             }
             self.end_of_level()?;
@@ -3143,7 +3112,9 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             level = next_level;
         }
-        self.stats.queue = 0;
+        if m.queue.get() == crate::eval::Queue::Running {
+            self.stats.queue = 0;
+        }
         if let Some(cont) = self.cont.take()
             && !cont.is_empty()
         {
@@ -3206,7 +3177,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(found.is_none())
             };
             let mut sink = Sink::new(&mut emit);
-            enumerate_named(m, &prog.next, &None, &s, buf, start, &mut sink)
+            m.stage.set(crate::eval::Stage::Ordered);
+            let result = enumerate_named(m, &prog.next, &None, &s, buf, start, &mut sink);
+            m.stage.set(crate::eval::Stage::Search);
+            result
         };
         match &res {
             Ok(extra) => count += *extra,

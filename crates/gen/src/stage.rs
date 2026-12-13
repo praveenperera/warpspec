@@ -20325,17 +20325,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
-                // a file TLC writes for each state stops the run where it is reached, so a
-                // model that never reaches it, such as an export in the disjunct after an
-                // invariant that holds, still checks
-                if crate::const_eval::Builtins::is_effect(op)
+                // a generated runner cannot interleave file writes with successor checks
+                use warpspec_sema::overrides::JavaOverride as Id;
+                if Id::qualified(op).is_some_and(Id::changes_files)
                     && !self.read_builtins(|b| b.performs_effects())
                 {
-                    if self.with_effects(|b| b.trap(op)).is_none() {
-                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                    }
-                    self.check(cx, "false".into(), Kind::Error(Raise::Core));
-                    return Ok(V::C(CV::Bool(true)));
+                    return Err(format!("{op} requires ordered interpreter evaluation"));
                 }
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op));
@@ -21067,29 +21062,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.tlc_eval_within_bound(x)?;
                 Ok(x.clone())
             }
-            // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
-            // any other value leaves the search going
-            ("TLCSet", [V::C(CV::Str(k)), v])
-                if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
-            {
-                match v {
-                    V::C(CV::Bool(true)) => {
-                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                        }
-                        self.check(cx, "false".into(), Kind::Error(Raise::Core));
-                    }
-                    V::C(_) => {}
-                    v => {
-                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
-                        }
-                        let stop = bv(v)?;
-                        self.check(cx, format!("!({stop})"), Kind::Error(Raise::Core));
-                    }
-                }
-                Ok(V::C(CV::Bool(true)))
-            }
+            // only the sequential checker can stop between dequeues
+            ("TLCSet", [V::C(CV::Str(k)), v]) if k == "exit" => match v {
+                V::C(c) if *c != CV::Bool(true) => Ok(V::C(CV::Bool(true))),
+                _ => Err("TLCSet(\"exit\", TRUE) requires ordered interpreter evaluation".into()),
+            },
             // a key that is never an integer or a string is TLC's error whatever value the
             // state gives it, before it reads anything the checker keeps
             ("TLCGet", [k]) if !matches!(k, V::C(_)) && !may_be_get_key(k) => {

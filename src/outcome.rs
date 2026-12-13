@@ -49,8 +49,7 @@ pub struct Stats {
     /// What the runner measures besides the totals
     #[serde(flatten)]
     pub search: SearchStats,
-    /// How far a `--dfid` search went; `None` for the breadth-first search, which always
-    /// runs out of states
+    /// How far a `--dfid` search went, or `None` for a breadth-first search
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dfid: Option<DepthBound>,
 }
@@ -106,6 +105,8 @@ pub struct DepthBound {
 /// A search's measurements beyond TLC's totals
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SearchStats {
+    /// States still waiting when the checker stopped taking work
+    pub queue: u64,
     /// The states Init gave, reported as `init` and `init_generated`
     #[serde(flatten)]
     pub init: InitTotals,
@@ -3184,6 +3185,7 @@ fn stats_of(v: &Value) -> Option<Stats> {
             d => d,
         },
         search: SearchStats {
+            queue: 0,
             init: InitTotals {
                 distinct: init,
                 generated: u("init_generated").unwrap_or(init),

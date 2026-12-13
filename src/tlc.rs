@@ -2128,7 +2128,7 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
                 depth: s.depth,
                 generated: s.generated,
                 distinct: s.distinct,
-                queue: if in_init { s.distinct } else { 0 },
+                queue: if in_init { s.distinct } else { s.search.queue },
                 init: (!in_init).then_some(s.search.init),
             })
         }

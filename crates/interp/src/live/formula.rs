@@ -455,7 +455,7 @@ fn split_prop<'p>(
                     )));
                 }
                 if args.is_empty() {
-                    if op.kept
+                    if op.startup.get().keeps_value()
                         && let Some(v) = op.memo.borrow().clone()
                     {
                         return match v {

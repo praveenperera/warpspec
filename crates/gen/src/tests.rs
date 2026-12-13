@@ -1530,11 +1530,9 @@ fn java_overrides_are_refused() {
     );
 }
 
-/// What TLC's Java computes for each state is refused naming the operator and where the
-/// spec calls it; a file write for a state stops the run where it is reached instead, so
-/// a model that never reaches it still generates
+/// Generated checks refuse calls that require ordered state enumeration
 #[test]
-fn java_operators_for_each_state_are_refused_or_stop_the_run() {
+fn java_operators_requiring_order_are_refused() {
     let behavior = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     // the level and the registers TLC keeps as it explores run in the checker's runtime
     // (`rt.rs`), so a model that reads or writes them for each state generates
@@ -1603,9 +1601,8 @@ fn java_operators_for_each_state_are_refused_or_stop_the_run() {
             "{case}: {err}"
         );
     }
-    // a constant drawn once, as TLC draws it, generates, as does an export the
-    // invariant reaches only if Inv fails, which stops the run there
-    let report = compile_report(
+    // an export guarded by a state predicate still requires ordered evaluation
+    let err = compile_report(
             "ok",
             &[(
                 "Main",
@@ -1613,16 +1610,8 @@ fn java_operators_for_each_state_are_refused_or_stop_the_run() {
             )],
             behavior,
         )
-        .expect("generates");
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.starts_with("Json!JsonSerialize for a state stops the run")),
-        "{:?}",
-        report.notes
-    );
-    assert!(report.io.writes.is_empty(), "{:?}", report.io.writes);
+        .err().expect("ordered evaluation required");
+    assert!(format!("{err:?}").contains("ordered interpreter evaluation"));
 }
 
 /// Json and CSV calls in the ASSUMEs read and write files once, after the last round of
@@ -1706,8 +1695,8 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
         report.notes
     );
 
-    // a write inside a print still stops the run where it is reached
-    let report = compile_report(
+    // a print must not hide a write from the generator
+    let err = compile_report(
             "printwrite",
             &[(
                 "Main",
@@ -1715,16 +1704,8 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
             )],
             behavior,
         )
-        .expect("generates");
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.starts_with("Json!JsonSerialize for a state stops the run")),
-        "{:?}",
-        report.notes
-    );
-
+        .err().expect("ordered evaluation required");
+    assert!(format!("{err:?}").contains("ordered interpreter evaluation"));
     // TLC exits 10 on each: a Java failure in an ASSUME is not an ASSUME left unchecked
     for (case, body) in [
         (

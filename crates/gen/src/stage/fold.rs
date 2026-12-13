@@ -362,12 +362,12 @@ fn op_params<'a>(params: &'a [String], arity: &[usize]) -> Vec<&'a str> {
 
 /// A fold may discard or repeat calls, including assertions that could fail
 fn is_effect(name: &str) -> bool {
-    use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
+    use warpspec_sema::overrides::JavaOverride;
     let bare = name.rsplit('!').next().unwrap_or(name);
     bare == "Assert"
         || JavaOverride::ALL.iter().any(|id| {
             let op = id.operator();
-            op.name == bare && op.effect != OverrideEffect::Pure
+            op.name == bare && !id.pure()
         })
 }
 

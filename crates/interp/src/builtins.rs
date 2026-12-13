@@ -766,12 +766,33 @@ impl<'p> Machine<'p> {
                 let k = ev(0)?;
                 let v = ev(1)?;
                 match k {
+                    Value::Str(ref name) if name.as_str() == "exit" => {
+                        if matches!(v, Value::Bool(true)) && self.startup_at.get().is_none() {
+                            use crate::eval::Queue;
+                            if self.queue.get() == Queue::Absent {
+                                return Err(Fault::unsupported(
+                                    "TLCSet(\"exit\", TRUE) outside breadth-first search",
+                                ));
+                            }
+                            self.queue.set(Queue::Finished);
+                        }
+                        Ok(Value::TRUE)
+                    }
                     Value::Int(i) if i < 0 => Err(Fault::module(format!(
                         "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
                     ))),
                     // in Init, TLC's main thread sets every worker's register; here one search
                     // stands for them all, as one worker that took every step
                     k if let Some(r) = Register::of(&k) => {
+                        if self.startup_at.get().is_some() {
+                            // before the checker exists, named writes succeed and numeric ones fail
+                            return match r {
+                                Register::Named(_) => Ok(Value::TRUE),
+                                Register::Index(_) => {
+                                    Err(Fault::eval("TLCSet before worker initialization"))
+                                }
+                            };
+                        }
                         let v = v.normalized(self.budget())?;
                         self.regs.borrow_mut().insert(r, v);
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));

@@ -739,6 +739,8 @@ pub(crate) struct Machine<'p> {
     /// Whether TLC is still computing what it computes once at startup, where a file write
     /// or a process runs once, or searching, where it would run for each state
     pub stage: Cell<Stage>,
+    /// A stop finishes the current enumeration before the next dequeue
+    pub queue: Cell<Queue>,
     /// The model values `TLCModelValue` made, which CBOR's decoder reads back
     pub made_models: RefCell<std::collections::HashSet<String>>,
     /// The model values `TLCModelValue` made, in creation order (for TLCFP / IOSerialize)
@@ -782,9 +784,19 @@ pub(crate) struct Machine<'p> {
     pub(crate) lazy_filters: RefCell<BudgetedVec<LazyFilterEntry<'p>>>,
 }
 
+/// Whether the BFS checker can accept another dequeue
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Queue {
+    Absent,
+    Running,
+    Finished,
+}
+
 /// What TLC is computing
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
+    /// Sequential BFS enumeration including inline state checks, outside replay
+    Ordered,
     /// The constant definitions, constant checks and ASSUMEs, each evaluated once
     Startup,
     /// Computing initial states from Init
@@ -865,6 +877,11 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
 }
 
 impl<'p> Machine<'p> {
+    /// Whether the caller can discard this run
+    pub(crate) fn cancellable(&self) -> bool {
+        self.cutoff.cancel.is_some()
+    }
+
     /// The machine on a thread whose stack is `stack` bytes deep, giving up once `cutoff`
     /// passes and short of the memory `memory` lets the check hold
     pub(crate) fn with_limits(
@@ -900,6 +917,7 @@ impl<'p> Machine<'p> {
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
             stage: Cell::new(Stage::Startup),
+            queue: Cell::new(Queue::Absent),
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
@@ -1600,7 +1618,7 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::BigUnion, _) => true,
             Expr::Call(id, args) if args.is_empty() => {
                 let op = &self.prog.ops[*id as usize];
-                !op.kept && matches!(op.body, Expr::Builtin(Bi::BigUnion, _))
+                !op.startup.get().keeps_value() && matches!(op.body, Expr::Builtin(Bi::BigUnion, _))
             }
             _ => false,
         };
@@ -1818,7 +1836,8 @@ impl<'p> Machine<'p> {
                 let op = &self.prog.ops[*id as usize];
                 match &op.body {
                     Expr::SetFilter(b, body)
-                        if op.params.is_empty() && (!op.kept || op.memo.borrow().is_none()) =>
+                        if op.params.is_empty()
+                            && (!op.startup.get().keeps_value() || op.memo.borrow().is_none()) =>
                     {
                         Some(((b, body), None))
                     }
@@ -2016,7 +2035,7 @@ impl<'p> Machine<'p> {
                 if !op.params.is_empty() {
                     return None;
                 }
-                if !op.kept {
+                if !op.startup.get().keeps_value() {
                     return Some(Written::Members(xs, None, *cx, None));
                 }
                 if let Some(v) = &*op.memo.borrow() {
@@ -2409,16 +2428,20 @@ impl<'p> Machine<'p> {
     }
 
     /// Returns `op`'s cached domain sets if already stored, otherwise evaluates `binds` (under
-    /// `Ctx::CONSTANT` when `op.kept_rec_dom` is true) and caches them without holding a
+    /// `Ctx::CONSTANT` when `op.startup.get().keeps_domain()` is true) and caches them without holding a
     /// `RefCell` borrow across `bind_sets` or `store_rec_dom`
     fn get_or_eval_rec_dom(&self, op: &'p OpDef, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
         let cached = op.rec_dom.borrow().clone();
         if let Some(sets) = cached {
             return Ok(sets);
         }
-        let dom_cx = if op.kept_rec_dom { &Ctx::CONSTANT } else { cx };
+        let dom_cx = if op.startup.get().keeps_domain() {
+            &Ctx::CONSTANT
+        } else {
+            cx
+        };
         let sets = self.bind_sets(binds, &None, dom_cx)?;
-        if op.kept_rec_dom {
+        if op.startup.get().keeps_domain() {
             self.store_rec_dom(op, sets.clone())?;
         }
         Ok(sets)
@@ -2429,7 +2452,7 @@ impl<'p> Machine<'p> {
     /// a lazy `FcnLambdaValue` with its domain evaluated once while leaving entries unbuilt
     pub(crate) fn cache_rec_fn_domain(&self, id: OpId) -> R<()> {
         let op = &self.prog.ops[id as usize];
-        if !op.kept_rec_dom || op.rec_dom.borrow().is_some() {
+        if !op.startup.get().keeps_domain() || op.rec_dom.borrow().is_some() {
             return Ok(());
         }
         let Expr::FuncCons(binds, _) = &op.body else {
@@ -2456,7 +2479,7 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
-            if op.kept {
+            if op.startup.get().keeps_value() {
                 return self.call_global(id, args, env, cx).map(Callable::Val);
             }
             if op.rec_fn
@@ -2497,7 +2520,7 @@ impl<'p> Machine<'p> {
         }
         if let Some(owner_id) = op.rec_dom_owner {
             let owner = &self.prog.ops[owner_id as usize];
-            if owner.kept_rec_dom {
+            if owner.startup.get().keeps_domain() {
                 return self.eval_rec_fn_app(op, owner, args, env, cx, Some(mode));
             }
         }
@@ -2715,7 +2738,7 @@ impl<'p> Machine<'p> {
     ) -> R<Value> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
-            if op.kept {
+            if op.startup.get().keeps_value() {
                 if let Some(v) = &*op.memo.borrow() {
                     return Ok(v.clone());
                 }
@@ -2773,7 +2796,7 @@ impl<'p> Machine<'p> {
         }
         if let Some(owner_id) = op.rec_dom_owner {
             let owner = &self.prog.ops[owner_id as usize];
-            if owner.kept_rec_dom {
+            if owner.startup.get().keeps_domain() {
                 return match self.eval_rec_fn_app(op, owner, args, env, cx, None)? {
                     Callable::Val(v) => Ok(v),
                     Callable::Lambda { .. } => unreachable!("non-lazy rec_fn_app returns Val"),

@@ -1203,6 +1203,28 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
     let m = rng.range(2, 4);
+    // a cached stop precedes the checker, a direct call stops the next dequeue
+    if rng.below(4) == 0 {
+        let (pre, guard, site) = match rng.below(3) {
+            0 => (
+                r#"Stop == TLCSet("exit", TRUE)
+ASSUME Stop"#,
+                "TRUE",
+                "cached_exit",
+            ),
+            1 => (r#"ASSUME TLCSet("exit", TRUE)"#, "TRUE", "assume_exit"),
+            _ => ("", r#"TLCSet("exit", TRUE)"#, "next_exit"),
+        };
+        features.insert(site);
+        let body = format!(
+            "VARIABLE x\n{pre}\nInit == x = 0\nNext == x < {m} /\\ x' \\in {{x+1,x+2}} /\\ ({guard})\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     let at = rng.range(1, m - 1);
     let (key, key_feature) = match rng.below(7) {
         0 => ("TRUE".to_string(), "key_bool"),
@@ -1822,6 +1844,9 @@ mod tests {
             (
                 Template::TlcgetKey,
                 &[
+                    "cached_exit",
+                    "assume_exit",
+                    "next_exit",
                     "key_bool",
                     "key_tuple",
                     "key_negative",
