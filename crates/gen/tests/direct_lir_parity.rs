@@ -65,36 +65,39 @@ fn compare_staged(
     let legacy = warpspec_lir::lower(&reference_source(model, report)).unwrap();
     assert_eq!(direct.meta, legacy.meta);
     assert_eq!(direct.intern, legacy.intern);
-    if !direct.meta.pruned_checks {
-        let jit = warpspec_cranelift::CompiledModel::compile(&direct).unwrap();
-        let reference = warpspec_cranelift::CompiledModel::compile(&legacy).unwrap();
-        let traces = warpspec_cranelift::TracedModel::compile(&direct).unwrap();
-        let old_traces = warpspec_cranelift::TracedModel::compile(&legacy).unwrap();
-        for s in &model.init {
-            let trace = |tr: &warpspec_cranelift::TracedModel| {
-                let mut edges = vec![];
-                tr.traced_successors(s, &mut |k, t| edges.push((k, t.to_vec())));
-                (edges, tr.first_failure(s, None))
-            };
-            assert_eq!(trace(&traces), trace(&old_traces));
-            let mut a = warpspec_cranelift::StateBuf::new(model.layout.words);
-            let mut b = warpspec_cranelift::StateBuf::new(model.layout.words);
-            assert_eq!(jit.successors(s, &mut a), reference.successors(s, &mut b));
-            assert_eq!(a.words(), b.words());
-            assert_eq!(jit.invariants_hold(s), reference.invariants_hold(s));
-            assert_eq!(jit.fingerprint(s), reference.fingerprint(s));
-        }
-    }
     if !direct.meta.pruned_checks && direct.intern.is_none() {
         for dialect in [Dialect::Cuda, Dialect::Msl] {
             let gpu = warpspec_lir::lower_module(direct.clone(), "Main", dialect).unwrap();
             assert_eq!(gpu.meta.words, model.layout.words);
+            let old = warpspec_lir::lower_module(legacy.clone(), "Main", dialect).unwrap();
+            assert_eq!(gpu.meta, old.meta);
+            assert_eq!(gpu.live_off, old.live_off);
             assert!(!gpu.code.is_empty());
         }
     }
     walk(&direct, &legacy, model.slots.len())
 }
 fn walk(direct: &Module, legacy: &Module, slots: usize) -> (usize, usize, usize) {
+    let check_jit = (!direct.meta.pruned_checks).then(|| {
+        let jit = warpspec_cranelift::CompiledModel::compile(direct).unwrap();
+        let reference = warpspec_cranelift::CompiledModel::compile(legacy).unwrap();
+        let traces = warpspec_cranelift::TracedModel::compile(direct).unwrap();
+        let old_traces = warpspec_cranelift::TracedModel::compile(legacy).unwrap();
+        move |s: &[u64]| {
+            let trace = |tr: &warpspec_cranelift::TracedModel| {
+                let mut edges = vec![];
+                tr.traced_successors(s, &mut |k, t| edges.push((k, t.to_vec())));
+                (edges, tr.first_failure(s, None))
+            };
+            assert_eq!(trace(&traces), trace(&old_traces));
+            let mut a = warpspec_cranelift::StateBuf::new(direct.meta.words as usize);
+            let mut b = warpspec_cranelift::StateBuf::new(direct.meta.words as usize);
+            assert_eq!(jit.successors(s, &mut a), reference.successors(s, &mut b));
+            assert_eq!(a.words(), b.words());
+            assert_eq!(jit.invariants_hold(s), reference.invariants_hold(s));
+            assert_eq!(jit.fingerprint(s), reference.fingerprint(s));
+        }
+    });
     let a = Interp::new(direct).unwrap();
     let b = Interp::new(legacy).unwrap();
     let mut queue: VecDeque<_> = direct
@@ -111,6 +114,14 @@ fn walk(direct: &Module, legacy: &Module, slots: usize) -> (usize, usize, usize)
             continue;
         }
         assert!(seen.len() <= 1024);
+        if let Some(check) = &check_jit {
+            let Value::Array(xs) = &s else { unreachable!() };
+            check(
+                &xs.iter()
+                    .map(|x| u64::try_from(x.bits().unwrap()).unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
         let same = |name: &str, mut args: Vec<Value>| {
             let mut copy = args.clone();
             let x = a.call(name, &mut args, None).unwrap();
@@ -118,6 +129,9 @@ fn walk(direct: &Module, legacy: &Module, slots: usize) -> (usize, usize, usize)
             assert_eq!((name, &x, args), (name, &y, copy));
             x
         };
+        if direct.meta.symmetry {
+            same("canon", vec![s.clone()]);
+        }
         for name in ["fingerprint", "fingerprint_hi", "enabled"] {
             same(name, vec![s.clone()]);
         }
@@ -408,23 +422,6 @@ Changes == [][x' # x]_x",
 #[test]
 fn interned_quantifiers() {
     use warpspec_cranelift::Arena;
-    use warpspec_lir::{interp::Error, ir::ArenaFn};
-    struct Host(std::sync::Arc<Arena>, usize);
-    impl Sink for Host {
-        fn generated(&mut self) {
-            self.1 += 1
-        }
-        fn overflow(&mut self) {
-            panic!("unexpected overflow")
-        }
-        fn emit(&mut self, _: Value) {}
-        fn pruned(&mut self, _: u32) {
-            panic!("unexpected pruning")
-        }
-        fn arena(&mut self, op: ArenaFn, args: &[Value]) -> Result<Value, Error> {
-            self.0.eval(op, args).map_err(Error::Malformed)
-        }
-    }
     let d = tempfile::tempdir().unwrap();
     let file = |ext: &str| d.path().join(format!("Main.{ext}"));
     fs::write(
@@ -449,17 +446,31 @@ All == \A i \in x : i # 3
     let legacy = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
     assert_eq!(direct.intern, legacy.intern);
     let run = |module: &Module| {
-        let mut host = Host(Arena::new(module.intern.as_ref().unwrap()), 0);
+        let mut host = CorpusHost {
+            arena: Some(Arena::new(module.intern.as_ref().unwrap())),
+            events: Events::default(),
+        };
         let it = Interp::new(module).unwrap();
         let s = state(&module.meta.init);
         let inv = it
             .call("invariants_hold", &mut [s.clone()], Some(&mut host))
             .unwrap();
         let n = it.call("successors", &mut [s], Some(&mut host)).unwrap();
-        (inv.bits(), n.bits(), host.1)
+        (inv.bits(), n.bits(), host.events)
     };
     assert_eq!(run(&direct), run(&legacy));
-    assert_eq!(run(&direct), (Some(2), Some(1), 1));
+    assert_eq!(
+        run(&direct),
+        (
+            Some(2),
+            Some(1),
+            Events {
+                generated: 1,
+                overflow: 0,
+                states: vec![state(&direct.meta.init)]
+            }
+        )
+    );
 }
 #[test]
 fn sparse_insert_remove() {
@@ -576,4 +587,227 @@ Key == 1 \div x",
         &[],
     );
     assert_eq!(compare_staged(&m, &r), (1, 0, 1));
+}
+
+#[test]
+fn factored_symmetry() {
+    let (m, r) = stage(
+        r"EXTENDS TLC
+CONSTANTS a,b,c,d,e,f,g,h
+P == {a,b,c,d}
+R == {e,f,g,h}
+VARIABLES x,y
+Init == /\ x \in P /\ y \in R
+Next == UNCHANGED <<x,y>>
+Sym == Permutations(P) \cup Permutations(R)",
+        "CONSTANTS a=a b=b c=c d=d e=e f=f g=g h=h\nSYMMETRY Sym",
+        &[],
+    );
+    assert!(m.canon.is_some());
+    assert_eq!(compare_staged(&m, &r), (16, 0, 0));
+}
+
+#[test]
+fn probe_before_guard() {
+    let (m, r) = stage(
+        r"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == /\ 1 \div x > 0 /\ x # 0 /\ x' = 1",
+        "",
+        &[],
+    );
+    assert!(m.slots.iter().any(|sl| sl.cx.probe));
+    assert_eq!(compare_staged(&m, &r), (1, 0, 2));
+}
+
+#[test]
+fn constraint_faults() {
+    for cfg in ["CONSTRAINT Bound", "ACTION_CONSTRAINT Act"] {
+        assert_eq!(
+            compare(
+                r"EXTENDS Naturals
+VARIABLE x
+Init == x = 1
+Next == x' = 0
+Bound == 1 \div x > 0
+Act == 1 \div x' > 0",
+                cfg,
+                &[]
+            ),
+            (1, 0, 1)
+        );
+    }
+}
+
+#[test]
+fn composed_fault() {
+    assert_eq!(
+        compare(
+            r"EXTENDS Naturals
+VARIABLE x
+Init == x = 1
+First == x' = x-1
+Second == x' = 1 \div x
+Next == First \cdot Second",
+            "",
+            &[]
+        ),
+        (1, 0, 1)
+    );
+}
+
+#[test]
+fn initial_faults() {
+    for (init, cfg, kind) in [
+        ("x = 0", "VIEW Key", 0),
+        ("x = 0", "CONSTRAINT Bound", 1),
+        ("x = 0 /\\ 1 \\div x > 0", "", 2),
+    ] {
+        let (m, r) = stage(
+            &format!(
+                r"EXTENDS Naturals
+VARIABLE x
+Init == x = 1 \/ ({init})
+Next == UNCHANGED x
+Key == 1 \div x
+Bound == Key > 0"
+            ),
+            cfg,
+            &[],
+        );
+        let direct = lower(&m).unwrap();
+        let old = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
+        assert_eq!(direct.meta, old.meta);
+        let meta = direct.meta;
+        assert_eq!(
+            [
+                meta.view_init_error,
+                !meta.init_constraint_error.is_empty(),
+                !meta.init_error.is_empty()
+            ],
+            [kind == 0, kind == 1, kind == 2]
+        );
+    }
+}
+
+/// Bounded first-state comparison for each regression module with a matching configuration
+#[test]
+#[ignore = "full regression corpus"]
+fn regression_corpus() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(compare_corpus)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn compare_corpus() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
+    let mut specs: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "tla") && p.with_extension("cfg").exists())
+        .collect();
+    specs.sort();
+    let mut compared = 0;
+    let mut staging = 0;
+    let mut unsupported = 0;
+    let mut bridge = 0;
+    for spec in &specs {
+        eprint!("{}: ", spec.file_stem().unwrap().to_string_lossy());
+        let Ok((m, r)) = stage_model([
+            "gen".into(),
+            spec.clone(),
+            spec.with_extension("cfg"),
+            "out.rs".into(),
+        ]) else {
+            staging += 1;
+            eprintln!("not staged");
+            continue;
+        };
+        let direct = match lower(&m) {
+            Ok(d) => d,
+            Err(e) => {
+                unsupported += 1;
+                eprintln!("direct refusal: {e}");
+                continue;
+            }
+        };
+        let old = match warpspec_lir::lower(&reference_source(&m, &r)) {
+            Ok(d) => d,
+            Err(e) => {
+                bridge += 1;
+                eprintln!("bridge refusal: {e}");
+                continue;
+            }
+        };
+        assert_eq!(direct.meta, old.meta, "{spec:?}");
+        assert_eq!(direct.intern, old.intern, "{spec:?}");
+        let run = |module: &Module| {
+            let it = Interp::new(module).unwrap().with_stack_budget(32 << 20);
+            let mut host = CorpusHost {
+                events: Events::default(),
+                arena: module.intern.as_ref().map(warpspec_cranelift::Arena::new),
+            };
+            let mut outputs = vec![];
+            if let Some(words) = m.init.first() {
+                let s = state(words);
+                let mut call = |name: &str, mut args: Vec<Value>| {
+                    let v = it
+                        .call(name, &mut args, Some(&mut host))
+                        .unwrap_or_else(|e| panic!("{spec:?} {name}: {e:?}"));
+                    outputs.push((v, args));
+                };
+                for name in ["enabled", "fingerprint", "invariants_hold", "successors"] {
+                    call(name, vec![s.clone()]);
+                }
+                for i in 0..m.slots.len() {
+                    call(
+                        "fault",
+                        vec![s.clone(), s.clone(), Value::int(Int::U32, i as i128)],
+                    );
+                }
+            }
+            (outputs, host.events)
+        };
+        assert_eq!(run(&direct), run(&old), "{spec:?}");
+        compared += 1;
+        eprintln!("matched");
+    }
+    eprintln!(
+        "{} pairs: {compared} matched, {staging} not staged, {unsupported} direct refusals, {bridge} bridge refusals",
+        specs.len()
+    );
+    assert!(compared > 100);
+}
+
+struct CorpusHost {
+    events: Events,
+    arena: Option<std::sync::Arc<warpspec_cranelift::Arena>>,
+}
+impl Sink for CorpusHost {
+    fn generated(&mut self) {
+        self.events.generated()
+    }
+    fn overflow(&mut self) {
+        self.events.overflow()
+    }
+    fn emit(&mut self, s: Value) {
+        self.events.emit(s)
+    }
+    fn pruned(&mut self, k: u32) {
+        self.events.pruned(k)
+    }
+    fn arena(
+        &mut self,
+        op: warpspec_lir::ir::ArenaFn,
+        args: &[Value],
+    ) -> Result<Value, warpspec_lir::interp::Error> {
+        self.arena
+            .as_ref()
+            .unwrap()
+            .eval(op, args)
+            .map_err(warpspec_lir::interp::Error::Malformed)
+    }
 }

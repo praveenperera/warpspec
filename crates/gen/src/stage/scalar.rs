@@ -1,0 +1,227 @@
+//! Closed scalar vocabulary at the staging boundary, before model rendering
+use super::temp::{self, Temp};
+use warpspec_lir::ir::{BinOp, Int, Intrinsic};
+
+/// One postfix operation on staged scalar values
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Op {
+    Temp(Temp),
+    Number(i128, Option<Int>),
+    Bool(bool),
+    Cast(Int),
+    Select,
+    Neg,
+    Not,
+    Index,
+    Field(u32),
+    Binary(BinOp),
+    Unary(Intrinsic),
+    Method(Intrinsic),
+}
+
+type R<T> = Result<T, ()>;
+pub(crate) fn parse(s: &str) -> Option<Box<[Op]>> {
+    let mut input = Operands {
+        rest: s,
+        ops: vec![],
+    };
+    input.expr(0, 0).ok()?;
+    input
+        .rest
+        .trim()
+        .is_empty()
+        .then(|| input.ops.into_boxed_slice())
+}
+struct Operands<'a> {
+    rest: &'a str,
+    ops: Vec<Op>,
+}
+impl Operands<'_> {
+    fn take(&mut self, token: &str) -> bool {
+        if let Some(rest) = self.rest.trim_start().strip_prefix(token) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, token: &str) -> R<()> {
+        if self.take(token) { Ok(()) } else { Err(()) }
+    }
+    fn int(&mut self) -> Option<Int> {
+        let s = self.rest.trim_start();
+        let end = s
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(s.len());
+        let i = Int::from_rust(&s[..end])?;
+        self.rest = &s[end..];
+        Some(i)
+    }
+    fn atom(&mut self, depth: usize) -> R<()> {
+        self.rest = self.rest.trim_start();
+        if self.take("(") {
+            self.expr(0, depth)?;
+            self.expect(")")?;
+            return Ok(());
+        }
+        if self.take("if ") {
+            self.expr(0, depth)?;
+            self.expect("{")?;
+            self.expr(0, depth)?;
+            self.expect("}")?;
+            self.expect("else")?;
+            self.expect("{")?;
+            self.expr(0, depth)?;
+            self.expect("}")?;
+            return self.push(Op::Select);
+        }
+        if self.take("true") {
+            return self.push(Op::Bool(true));
+        }
+        if self.take("false") {
+            return self.push(Op::Bool(false));
+        }
+        if self.take("!") {
+            self.expr(12, depth)?;
+            return self.push(Op::Not);
+        }
+        if self.take("-") {
+            self.expr(12, depth)?;
+            return self.push(Op::Neg);
+        }
+        if let Some((range, t)) = temp::refs(self.rest).next().filter(|(r, _)| r.start == 0) {
+            self.rest = &self.rest[range.end..];
+            return self.push(Op::Temp(t));
+        }
+        for (name, ty, n) in [
+            ("u64::MAX", Int::U64, i128::from(u64::MAX)),
+            ("u32::MAX", Int::U32, i128::from(u32::MAX)),
+            ("i64::MAX", Int::I64, i128::from(i64::MAX)),
+            ("i64::MIN", Int::I64, i128::from(i64::MIN)),
+        ] {
+            if self.take(name) {
+                return self.push(Op::Number(n, Some(ty)));
+            }
+        }
+        let radix = if self.take("0x") { 16 } else { 10 };
+        let end = self
+            .rest
+            .find(|c: char| !c.is_digit(radix) && c != '_')
+            .unwrap_or(self.rest.len());
+        let n = i128::from_str_radix(&self.rest[..end].replace('_', ""), radix).map_err(|_| ())?;
+        self.rest = &self.rest[end..];
+        let ty = self.int();
+        self.push(Op::Number(n, ty))
+    }
+    fn push(&mut self, op: Op) -> R<()> {
+        self.ops.push(op);
+        Ok(())
+    }
+    fn expr(&mut self, min: u8, depth: usize) -> R<()> {
+        use BinOp::*;
+
+        if depth > 96 {
+            return Err(());
+        }
+        self.atom(depth + 1)?;
+        loop {
+            self.rest = self.rest.trim_start();
+            if min <= 11 && self.take("as ") {
+                let ty = self.int().ok_or(())?;
+                self.push(Op::Cast(ty))?;
+                continue;
+            }
+            if self.take("[") {
+                self.expr(0, depth + 1)?;
+                self.expect("]")?;
+                self.push(Op::Index)?;
+                continue;
+            }
+            if self.take(".") {
+                if self.rest.starts_with(|c: char| c.is_ascii_digit()) {
+                    let end = self
+                        .rest
+                        .find(|c: char| !c.is_ascii_digit())
+                        .unwrap_or(self.rest.len());
+                    let k = self.rest[..end].parse().map_err(|_| ())?;
+                    self.rest = &self.rest[end..];
+                    self.push(Op::Field(k))?;
+                    continue;
+                }
+                if let Some((token, op)) = [
+                    ("wrapping_add(", Add),
+                    ("wrapping_sub(", Sub),
+                    ("wrapping_mul(", Mul),
+                ]
+                .into_iter()
+                .find(|(t, _)| self.rest.starts_with(t))
+                {
+                    self.expect(token)?;
+                    self.expr(0, depth + 1)?;
+                    self.expect(")")?;
+                    self.push(Op::Binary(op))?;
+                    continue;
+                }
+                let op = if self.take("count_ones()") {
+                    Intrinsic::CountOnes
+                } else if self.take("trailing_zeros()") {
+                    Intrinsic::TrailingZeros
+                } else if self.take("leading_zeros()") {
+                    Intrinsic::LeadingZeros
+                } else if self.take("reverse_bits()") {
+                    Intrinsic::ReverseBits
+                } else {
+                    let (name, op) = [
+                        ("rem_euclid(", Intrinsic::RemEuclid),
+                        ("div_euclid(", Intrinsic::DivEuclid),
+                        ("wrapping_shl(", Intrinsic::WrappingShl),
+                        ("wrapping_shr(", Intrinsic::WrappingShr),
+                        ("min(", Intrinsic::Min),
+                        ("max(", Intrinsic::Max),
+                    ]
+                    .into_iter()
+                    .find(|(name, _)| self.rest.starts_with(name))
+                    .ok_or(())?;
+                    self.expect(name)?;
+                    self.expr(0, depth + 1)?;
+                    self.expect(")")?;
+                    self.push(Op::Method(op))?;
+                    continue;
+                };
+                self.push(Op::Unary(op))?;
+                continue;
+            }
+            let Some((token, prec, op)) = [
+                ("||", 1, Or),
+                ("&&", 2, And),
+                ("==", 3, Eq),
+                ("!=", 3, Ne),
+                ("<=", 3, Le),
+                (">=", 3, Ge),
+                ("<<", 7, Shl),
+                (">>", 7, Shr),
+                ("<", 3, Lt),
+                (">", 3, Gt),
+                ("|", 4, BitOr),
+                ("^", 5, BitXor),
+                ("&", 6, BitAnd),
+                ("+", 8, Add),
+                ("-", 8, Sub),
+                ("*", 9, Mul),
+                ("/", 9, Div),
+                ("%", 9, Rem),
+            ]
+            .into_iter()
+            .find(|(s, _, _)| self.rest.starts_with(s)) else {
+                break;
+            };
+            if prec < min {
+                break;
+            }
+            self.rest = &self.rest[token.len()..];
+            self.expr(prec + 1, depth + 1)?;
+            self.push(Op::Binary(op))?;
+        }
+        Ok(())
+    }
+}

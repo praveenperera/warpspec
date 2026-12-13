@@ -1150,7 +1150,7 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
     let mut flat = Vec::new();
     let mut cache = SymCache::default();
     let images = images(layout, group, &mut tables, &mut flat, &mut cache)?;
-    Ok(tables_src(layout, &[images], &flat))
+    Ok(plan(layout, &[images], flat).source())
 }
 
 /// The images of the elements of `group` over `layout`, their remap tables added to `tables`
@@ -1192,7 +1192,10 @@ fn images<'a>(
 
 /// `canon` for a SYMMETRY group, with how it walks the group
 pub struct Canon {
-    pub src: String,
+    tables: Tables,
+    flat: Vec<u64>,
+    group: Vec<Perm>,
+    at: Vec<usize>,
     pub walk: Walk,
 }
 
@@ -1344,22 +1347,14 @@ pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
             )?);
         }
         if independent(&factors, layout.words) {
-            return Ok(Canon {
-                src: tables_src(layout, &factors, &flat),
-                walk: Walk::Factored {
-                    orders: factors.iter().map(|f| f.len() + 1).collect(),
-                },
-            });
+            return Ok(plan(layout, &factors, flat));
         }
     }
     let g = group(gens)?;
     let mut tables = HashMap::new();
     let mut flat = Vec::new();
     let imgs = images(layout, &g, &mut tables, &mut flat, &mut cache)?;
-    Ok(Canon {
-        src: tables_src(layout, &[imgs], &flat),
-        walk: Walk::Whole { order: g.len() + 1 },
-    })
+    Ok(plan(layout, &[imgs], flat))
 }
 
 /// The generators split by the model values they move: two generators that move a common
@@ -1504,7 +1499,7 @@ fn independent(factors: &[Vec<Image>], words: usize) -> bool {
 /// Rust source for `canon` over the images of `factors`, one factor's elements after
 /// another's, each factor's images taken of the least image the factors before it left; one
 /// factor holding the whole group's elements is the plain least image
-fn tables_src(layout: &Layout, factors: &[Vec<Image>], flat: &[u64]) -> String {
+fn plan(layout: &Layout, factors: &[Vec<Image>], flat: Vec<u64>) -> Canon {
     let mut t = Tables::default();
     for f in factors {
         for i in f {
@@ -1512,214 +1507,243 @@ fn tables_src(layout: &Layout, factors: &[Vec<Image>], flat: &[u64]) -> String {
         }
     }
     let group: Vec<Perm> = factors.iter().flatten().map(|i| i.perm.clone()).collect();
-    let group_len = group.len();
+
     t.shift_at.push(t.shifts.len());
     t.look_at.push(t.looks.len());
     t.dyn_at.push(t.dyns.len());
-    let interned = !t.dyns.is_empty();
+    let mut at = vec![0];
+    for f in factors {
+        at.push(at.last().unwrap() + f.len());
+    }
+    let walk = if factors.len() == 1 {
+        Walk::Whole {
+            order: group.len() + 1,
+        }
+    } else {
+        Walk::Factored {
+            orders: factors.iter().map(|f| f.len() + 1).collect(),
+        }
+    };
+    Canon {
+        tables: t,
+        flat,
+        group,
+        at,
+        walk,
+    }
+}
 
-    let mut o = String::new();
-    let hex = |m: u64| format!("{m:#x}");
-    writeln!(
-        o,
-        "/// SYMMETRY: the group's elements other than the identity"
-    )
-    .unwrap();
-    writeln!(o, "const SYM_N: usize = {group_len};").unwrap();
-    writeln!(
+impl Canon {
+    pub(crate) fn source(&self) -> String {
+        let Self {
+            tables: t,
+            flat,
+            group,
+            at,
+            ..
+        } = self;
+        let group_len = group.len();
+        let interned = !t.dyns.is_empty();
+
+        let mut o = String::new();
+        let hex = |m: u64| format!("{m:#x}");
+        writeln!(
+            o,
+            "/// SYMMETRY: the group's elements other than the identity"
+        )
+        .unwrap();
+        writeln!(o, "const SYM_N: usize = {group_len};").unwrap();
+        writeln!(
         o,
         "/// Where the masked shifts building word w of element k's image start: entry k * W + w"
     )
     .unwrap();
-    writeln!(
-        o,
-        "const SYM_SHIFT_AT: [u32; {}] = [{}];",
-        t.shift_at.len(),
-        row(&t.shift_at)
-    )
-    .unwrap();
-    writeln!(o, "/// (source word, left shift, right shift, source mask)").unwrap();
-    o.push_str(&table_const(
-        "SYM_SHIFT",
-        "(u32, u32, u32, u64)",
-        t.shifts
-            .iter()
-            .map(|(w, l, r, m)| format!("({w}, {l}, {r}, {})", hex(*m)))
-            .collect(),
-        "(0, 0, 0, 0)",
-    ));
-    writeln!(
-        o,
-        "/// Where the table lookups building word w of element k's image start"
-    )
-    .unwrap();
-    writeln!(
-        o,
-        "const SYM_LOOK_AT: [u32; {}] = [{}];",
-        t.look_at.len(),
-        row(&t.look_at)
-    )
-    .unwrap();
-    let ext = t.extended();
-    if ext {
         writeln!(
+            o,
+            "const SYM_SHIFT_AT: [u32; {}] = [{}];",
+            t.shift_at.len(),
+            row(&t.shift_at)
+        )
+        .unwrap();
+        writeln!(o, "/// (source word, left shift, right shift, source mask)").unwrap();
+        o.push_str(&table_const(
+            "SYM_SHIFT",
+            "(u32, u32, u32, u64)",
+            t.shifts
+                .iter()
+                .map(|(w, l, r, m)| format!("({w}, {l}, {r}, {})", hex(*m)))
+                .collect(),
+            "(0, 0, 0, 0)",
+        ));
+        writeln!(
+            o,
+            "/// Where the table lookups building word w of element k's image start"
+        )
+        .unwrap();
+        writeln!(
+            o,
+            "const SYM_LOOK_AT: [u32; {}] = [{}];",
+            t.look_at.len(),
+            row(&t.look_at)
+        )
+        .unwrap();
+        let ext = t.extended();
+        if ext {
+            writeln!(
             o,
             "/// (source word, source bit, width, high part's word, bit, width, destination bit, right shift, destination mask, table offset, first condition, end)"
         )
         .unwrap();
-        o.push_str(&table_const(
-            "SYM_LOOK",
-            "(u32, u32, u32, u32, u32, u32, u32, u32, u64, u32, u32, u32)",
-            t.looks
-                .iter()
-                .map(|l| {
-                    let hi = l.src.hi().unwrap_or(Pos {
-                        id: 0,
-                        w: 0,
-                        off: 0,
-                        width: 0,
-                    });
-                    format!(
-                        "({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
-                        l.src.lo().w,
-                        l.src.lo().off,
-                        l.src.lo().width,
-                        hi.w,
-                        hi.off,
-                        hi.width,
-                        l.dst.off,
-                        l.dshr,
-                        hex(crate::stage::mask(l.dst.width)),
-                        l.tab,
-                        l.c0,
-                        l.c1
-                    )
-                })
-                .collect(),
-            "(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
-        ));
-        let mut sorts = Vec::new();
-        let mut slots = Vec::new();
-        for (n, qs) in t.sorts.values() {
-            sorts.push(format!(
-                "({}, {}, {}, {}, {})",
-                n.w,
-                n.off,
-                n.width,
-                slots.len(),
-                qs.len()
+            o.push_str(&table_const(
+                "SYM_LOOK",
+                "(u32, u32, u32, u32, u32, u32, u32, u32, u64, u32, u32, u32)",
+                t.looks
+                    .iter()
+                    .map(|l| {
+                        let hi = l.src.hi().unwrap_or(Pos {
+                            id: 0,
+                            w: 0,
+                            off: 0,
+                            width: 0,
+                        });
+                        format!(
+                            "({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+                            l.src.lo().w,
+                            l.src.lo().off,
+                            l.src.lo().width,
+                            hi.w,
+                            hi.off,
+                            hi.width,
+                            l.dst.off,
+                            l.dshr,
+                            hex(crate::stage::mask(l.dst.width)),
+                            l.tab,
+                            l.c0,
+                            l.c1
+                        )
+                    })
+                    .collect(),
+                "(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
             ));
-            slots.extend(
-                qs.iter()
-                    .map(|q| format!("({}, {}, {})", q.w, q.off, q.width)),
-            );
-        }
-        writeln!(o, "/// The sparse sets whose slots an image sorts again").unwrap();
-        writeln!(o, "const SYM_SORT_N: usize = {};", sorts.len()).unwrap();
-        writeln!(
-            o,
-            "/// (member count's word, bit, width, first slot, slots)"
-        )
-        .unwrap();
-        o.push_str(&table_const(
-            "SYM_SORT",
-            "(u32, u32, u32, u32, u32)",
-            sorts,
-            "(0, 0, 0, 0, 0)",
-        ));
-        writeln!(o, "/// (word, bit, width) of each slot").unwrap();
-        o.push_str(&table_const(
-            "SYM_SLOT",
-            "(u32, u32, u32)",
-            slots,
-            "(0, 0, 0)",
-        ));
-    } else {
-        writeln!(
+            let mut sorts = Vec::new();
+            let mut slots = Vec::new();
+            for (n, qs) in t.sorts.values() {
+                sorts.push(format!(
+                    "({}, {}, {}, {}, {})",
+                    n.w,
+                    n.off,
+                    n.width,
+                    slots.len(),
+                    qs.len()
+                ));
+                slots.extend(
+                    qs.iter()
+                        .map(|q| format!("({}, {}, {})", q.w, q.off, q.width)),
+                );
+            }
+            writeln!(o, "/// The sparse sets whose slots an image sorts again").unwrap();
+            writeln!(o, "const SYM_SORT_N: usize = {};", sorts.len()).unwrap();
+            writeln!(
+                o,
+                "/// (member count's word, bit, width, first slot, slots)"
+            )
+            .unwrap();
+            o.push_str(&table_const(
+                "SYM_SORT",
+                "(u32, u32, u32, u32, u32)",
+                sorts,
+                "(0, 0, 0, 0, 0)",
+            ));
+            writeln!(o, "/// (word, bit, width) of each slot").unwrap();
+            o.push_str(&table_const(
+                "SYM_SLOT",
+                "(u32, u32, u32)",
+                slots,
+                "(0, 0, 0)",
+            ));
+        } else {
+            writeln!(
             o,
             "/// (source word, source bit, width, destination bit, table offset, first condition, end)"
         )
         .unwrap();
-        o.push_str(&table_const(
-            "SYM_LOOK",
-            "(u32, u32, u32, u32, u32, u32, u32)",
-            t.looks
-                .iter()
-                .map(|l| {
-                    format!(
-                        "({}, {}, {}, {}, {}, {}, {})",
-                        l.src.lo().w,
-                        l.src.lo().off,
-                        l.src.lo().width,
-                        l.dst.off,
-                        l.tab,
-                        l.c0,
-                        l.c1
-                    )
-                })
-                .collect(),
-            "(0, 0, 0, 0, 0, 0, 0)",
-        ));
-    }
-    writeln!(
+            o.push_str(&table_const(
+                "SYM_LOOK",
+                "(u32, u32, u32, u32, u32, u32, u32)",
+                t.looks
+                    .iter()
+                    .map(|l| {
+                        format!(
+                            "({}, {}, {}, {}, {}, {}, {})",
+                            l.src.lo().w,
+                            l.src.lo().off,
+                            l.src.lo().width,
+                            l.dst.off,
+                            l.tab,
+                            l.c0,
+                            l.c1
+                        )
+                    })
+                    .collect(),
+                "(0, 0, 0, 0, 0, 0, 0)",
+            ));
+        }
+        writeln!(
         o,
         "/// (word, bit, width, codes): a lookup applies only when each of its fields holds one of the codes"
     )
     .unwrap();
-    o.push_str(&table_const(
-        "SYM_COND",
-        "(u32, u32, u32, u64)",
-        t.conds
-            .iter()
-            .map(|c| format!("({}, {}, {}, {})", c.w, c.off, c.width, hex(c.mask)))
-            .collect(),
-        "(0, 0, 0, 0)",
-    ));
-    writeln!(o, "/// Remap tables, flat").unwrap();
-    o.push_str(&table_const(
-        "SYM_TAB",
-        "u64",
-        flat.iter().map(|x| hex(*x)).collect(),
-        "0",
-    ));
-    if interned {
-        o.push_str(&dyn_src(&t, &group));
-    }
-    o.push_str(SYM_FIELD);
-    if factors.len() == 1 {
-        let dyn_loop = if interned {
-            "            x |= sym_dyn(s, k, g);\n"
+        o.push_str(&table_const(
+            "SYM_COND",
+            "(u32, u32, u32, u64)",
+            t.conds
+                .iter()
+                .map(|c| format!("({}, {}, {}, {})", c.w, c.off, c.width, hex(c.mask)))
+                .collect(),
+            "(0, 0, 0, 0)",
+        ));
+        writeln!(o, "/// Remap tables, flat").unwrap();
+        o.push_str(&table_const(
+            "SYM_TAB",
+            "u64",
+            flat.iter().map(|x| hex(*x)).collect(),
+            "0",
+        ));
+        if interned {
+            o.push_str(&dyn_src(t, group));
+        }
+        o.push_str(SYM_FIELD);
+        if at.len() == 2 {
+            let dyn_loop = if interned {
+                "            x |= sym_dyn(s, k, g);\n"
+            } else {
+                ""
+            };
+            o.push_str(&(if ext { CANON_EXT } else { CANON }).replace("@DYN@", dyn_loop));
         } else {
-            ""
-        };
-        o.push_str(&(if ext { CANON_EXT } else { CANON }).replace("@DYN@", dyn_loop));
-    } else {
-        debug_assert!(!ext && !interned);
-        writeln!(
+            debug_assert!(!ext && !interned);
+            writeln!(
             o,
             "/// SYMMETRY: the factors of the group, a direct product, whose least images `canon` finds in turn"
         )
         .unwrap();
-        writeln!(o, "const SYM_FACTORS: usize = {};", factors.len()).unwrap();
-        writeln!(
-            o,
-            "/// Where each factor's elements start among the elements, and where the last ends"
-        )
-        .unwrap();
-        let mut at = vec![0usize];
-        for f in factors {
-            at.push(at.last().unwrap() + f.len());
+            writeln!(o, "const SYM_FACTORS: usize = {};", at.len() - 1).unwrap();
+            writeln!(
+                o,
+                "/// Where each factor's elements start among the elements, and where the last ends"
+            )
+            .unwrap();
+            writeln!(
+                o,
+                "const SYM_FACTOR_AT: [u32; {}] = [{}];",
+                at.len(),
+                row(at)
+            )
+            .unwrap();
+            o.push_str(FACTORED);
         }
-        writeln!(
-            o,
-            "const SYM_FACTOR_AT: [u32; {}] = [{}];",
-            at.len(),
-            row(&at)
-        )
-        .unwrap();
-        o.push_str(FACTORED);
+        o
     }
-    o
 }
 
 /// Reads a single-word field from `s`

@@ -1078,7 +1078,7 @@ fn compile_staged(
                     ),
                 });
                 sym_gens = gens;
-                Some(c.src)
+                Some(c)
             }
         }
     };

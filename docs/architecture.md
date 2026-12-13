@@ -505,12 +505,14 @@ The library function `warpspec_gen::direct_lir::lower` builds a LIR module from 
 | Values | Packed scalar leaves, tuples, records, nullable variants, functions, bitsets, sparse insertion and filtering, and sequences with scalar carriers |
 | State width | State arrays have no fixed word limit. Tests cover 1 through 19 words and a separate 18-word model with 513 slots. |
 | Interned values | Arena seeds, scalar calls, and existential and universal loops with staged Boolean predicates |
-| Checks | Invariants, state and action constraints, views, packed symmetry images, and infallible state and step atoms with temporal tables |
-| Scalar expressions | State reads and runtime operations have typed nodes. Remaining scalar fragments use a restricted grammar of temporary tokens, literals, casts, arithmetic, bit operations, comparisons, projections and conditionals. |
+| Checks | Invariants, state and action constraints, views, whole and factored packed symmetry groups, and infallible state and step atoms with temporal tables |
+| Scalar expressions | State reads and runtime operations have typed nodes. The stager converts scalar fragments to postfix operations over temporary tokens, literals, casts, arithmetic, bit operations, inclusive enum ranges, comparisons, projections and conditionals. Opaque blocks remain Rust-only. |
 
 As with `warpspec_lir::lower`, a module that omits checks on pruned successors carries `pruned_checks` without `pruned_lowered`. Search backends refuse it. The direct path does not supply pruned trace decoders. It also does not cover pruned initial failures, host effects, family cursors, fallible temporal atoms, sparse or arena symmetry, lazy arena sets, other arena folds, array-carrier sequence helpers, or arbitrary raw statement blocks.
 
-Run `cargo test --locked -p warpspec-gen --test direct_lir_parity` to compare both paths on the same staged inputs.
+Run `cargo test --locked -p warpspec-gen --test direct_lir_parity` to compare both paths on the same staged inputs. The test entry point uses the CLI's representation retries with effects disabled. The CLI still renders Rust to measure code size during those retries. The direct builder only takes the resulting model.
+
+Add `regression_corpus -- --ignored --nocapture` to compare metadata and the first initial state, when present, for each regression module with a same-name configuration. The sweep counts staging failures and refusals from each backend separately from matches.
 
 ## One emit site
 

@@ -1798,7 +1798,7 @@ fn fmix(mut x: u64) -> u64 {
 "#,
     );
     if let Some(c) = &m.canon {
-        o.push_str(c);
+        o.push_str(&c.source());
     }
     // under SYMMETRY every hash below reads the orbit's least member
     let canon = if m.canon.is_some() {

@@ -52,6 +52,7 @@ pub use repr::{Forms, Intv, Place, Repr, Seen};
 pub mod cond;
 pub mod expr;
 mod narrow;
+pub mod scalar;
 mod stmts;
 pub mod temp;
 pub use cond::Cond;
@@ -6462,7 +6463,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     pub fn t(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
-        self.bind_expr(cx, ty, StageExpr::raw(expr))
+        self.bind_with(cx, ty, format!("{ty}={expr}"), || StageExpr::raw(expr))
     }
 
     fn read_leaf(&self, cx: &mut Cx, src: &'static str, p: &Pos) -> String {
@@ -6482,14 +6483,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     fn bind_expr(&self, cx: &mut Cx, ty: &str, expr: StageExpr) -> String {
-        let key = format!("{ty}={expr}");
+        self.bind_with(cx, ty, format!("{ty}={expr}"), || expr)
+    }
+    fn bind_with(
+        &self,
+        cx: &mut Cx,
+        ty: &str,
+        key: String,
+        expr: impl FnOnce() -> StageExpr,
+    ) -> String {
         if let Some(v) = cx.cse.get(&key) {
             return v.clone();
         }
         let n = self.tmp.get();
         self.tmp.set(n + 1);
         let name = Temp(n).to_string();
-        cx.stmts.push(Stmt::pure(Temp(n), ty, expr));
+        cx.stmts.push(Stmt::pure(Temp(n), ty, expr()));
         cx.cse.insert(key, name.clone());
         name
     }
@@ -7820,6 +7829,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
+    fn match_codes(&self, cx: &mut Cx, c: &str, ranges: Vec<(usize, usize)>) -> String {
+        let op = expr::RuntimeOp::Match {
+            index: StageExpr::raw(c),
+            ranges,
+        };
+        self.bind_expr(cx, "bool", StageExpr::runtime(op))
+    }
+
     /// `c` as one of the members `ix` of its universe
     fn one_of(&self, cx: &mut Cx, c: &str, ix: &[usize]) -> V {
         match ix {
@@ -7838,13 +7855,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         end += 1;
                     }
                     if end - k >= 2 {
-                        pats.push(format!("{}..={}", ix[k], ix[end]));
+                        pats.push((ix[k], ix[end]));
                     } else {
-                        pats.extend(ix[k..=end].iter().map(|i| i.to_string()));
+                        pats.extend(ix[k..=end].iter().map(|&i| (i, i)));
                     }
                     k = end + 1;
                 }
-                V::B(self.t(cx, "bool", format!("matches!({c}, {})", pats.join(" | "))))
+                V::B(self.match_codes(cx, c, pats))
             }
         }
     }
@@ -8297,19 +8314,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             V::C(atom) if crate::ty::is_atom_shape(atom) => V::C(CV::Bool(false)),
             V::C(names) => V::C(CV::Bool(name.member(names, &self.order)?)),
             V::E(u, c) => {
-                let has: Vec<String> = u
+                let has: Vec<_> = u
                     .list
                     .iter()
                     .enumerate()
                     .filter(|(_, sh)| name.member(sh, &self.order).unwrap_or(false))
-                    .map(|(i, _)| i.to_string())
+                    .map(|(i, _)| (i, i))
                     .collect();
                 if has.len() == u.len() {
                     V::C(CV::Bool(true))
                 } else if has.is_empty() {
                     V::C(CV::Bool(false))
                 } else {
-                    V::B(self.t(cx, "bool", format!("matches!({c}, {})", has.join(" | "))))
+                    V::B(self.match_codes(cx, c, has))
                 }
             }
             _ => return Err(format!("field set {shape:?}").into()),
@@ -8527,13 +8544,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(None);
                 }
                 if stop {
-                    stops.push(i.to_string());
+                    stops.push((i, i));
                 }
             }
             let here = match stops.len() {
                 0 => continue,
                 n if n == u.list.len() => V::C(CV::Bool(true)),
-                _ => V::B(self.t(cx, "bool", format!("matches!({c}, {})", stops.join(" | ")))),
+                _ => V::B(self.match_codes(cx, c, stops)),
             };
             let here = self.and(cx, at.clone(), here)?;
             err = self.or(cx, err, here)?;
@@ -8565,17 +8582,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if !self.holds_record(v) {
             return None;
         }
-        let recs: Vec<String> = u
+        let recs: Vec<_> = u
             .list
             .iter()
             .enumerate()
             .filter(|(_, sh)| !crate::ty::is_atom_shape(sh))
-            .map(|(i, _)| i.to_string())
+            .map(|(i, _)| (i, i))
             .collect();
         Some(if recs.is_empty() {
             V::C(CV::Bool(false))
         } else {
-            V::B(self.t(cx, "bool", format!("matches!({c}, {})", recs.join(" | "))))
+            V::B(self.match_codes(cx, c, recs))
         })
     }
 
@@ -12029,22 +12046,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if ws.is_empty() {
                         return Ok(C(CV::Bool(false)));
                     }
-                    let word = if ws.len() == 1 {
-                        format!("({} & {:#x}u64)", ws[0].0, ws[0].1)
-                    } else {
-                        let arms: Vec<String> = ws
-                            .iter()
-                            .enumerate()
-                            .map(|(k, (code, m))| format!("{k} => {code} & {m:#x}u64,"))
-                            .collect();
-                        format!("(match {c} >> 6 {{ {} _ => 0u64 }})", arms.join(" "))
-                    };
-                    let code = format!("({word} >> ({c} & 63)) & 1 != 0");
                     let op = expr::RuntimeOp::BitMember {
-                        index: c.clone(),
-                        words: ws.clone(),
+                        index: StageExpr::raw(c),
+                        words: ws.iter().map(|(w, m)| (StageExpr::raw(w), *m)).collect(),
                     };
-                    return Ok(B(self.bind_expr(cx, "bool", StageExpr::runtime(op, code))));
+                    return Ok(B(self.bind_expr(cx, "bool", StageExpr::runtime(op))));
                 }
                 if holds_map(x) {
                     return self.map_in_bits(cx, x, u, ws);
@@ -22129,7 +22135,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn apply(&self, cx: &mut Cx, f: &V, k: &V) -> R<V> {
         if Self::any_h(f, k) {
             let (a, b) = (self.lift(cx, f)?, self.lift(cx, k)?);
-            return Ok(V::H(self.h_call(cx, "u32", "apply", &format!("{a}, {b}"))));
+            return Ok(V::H(self.h_call(
+                cx,
+                "u32",
+                "apply",
+                [a.to_string(), b.to_string()],
+            )));
         }
         if matches!(f, V::RtFun(..)) {
             return self.rtfun_apply(cx, f, k);
@@ -22555,7 +22566,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     cx,
                     "u32",
                     "field",
-                    &format!("{h}, {id}u32"),
+                    [h.to_string(), format!("{id}u32")],
                 )))
             }
             V::Rec(fs) => fs
@@ -24484,13 +24495,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .all(|&t| stops(t) == (t != Top::Int && t != Top::Model(None)))
             {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Int)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
                 self.check(cx, format!("{t}.1"), kind);
                 return Ok(());
             }
             if kinds.iter().all(|&t| stops(t) == (t != Top::Str)) {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Str)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
                 self.check(cx, format!("{t}.0"), kind);
                 return Ok(());
             }
@@ -24499,13 +24510,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .all(|&t| stops(t) == (t != Top::Str && t != Top::Model(None)))
             {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Str)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
                 self.check(cx, format!("{t}.1"), kind);
                 return Ok(());
             }
             if kinds.iter().all(|&t| stops(t) == (t == Top::Model(None))) {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Int)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
                 self.check(cx, format!("({t}.0 || !{t}.1)"), kind);
                 return Ok(());
             }
@@ -31159,7 +31170,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 cx,
                 "u32",
                 "concat",
-                &format!("{a}, {b}"),
+                [a.to_string(), b.to_string()],
                 Raise::Module,
             )));
         }
@@ -31270,11 +31281,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     cx,
                     "u32",
                     "interval",
-                    &format!(
-                        "{}, {}",
-                        int_arg(a, IntArg::Cast)?,
-                        int_arg(b, IntArg::Cast)?
-                    ),
+                    [int_arg(a, IntArg::Cast)?, int_arg(b, IntArg::Cast)?],
                 );
                 return Ok(V::H(h));
             }
@@ -31289,11 +31296,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 cx,
                 "u32",
                 "interval",
-                &format!(
-                    "{}, {}",
-                    int_arg(a, IntArg::Cast)?,
-                    int_arg(b, IntArg::Cast)?
-                ),
+                [int_arg(a, IntArg::Cast)?, int_arg(b, IntArg::Cast)?],
             );
             return Ok(V::H(h));
         }
