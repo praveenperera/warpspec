@@ -288,6 +288,7 @@
           "$ref": "#/$defs/count",
           "description": "Every state Init generated, repeats and pruned ones included, when the search counted them apart from the distinct ones"
         },
+        "queue": { "$ref": "#/$defs/count", "description": "States left on the BFS queue when the search ended" },
         "widest_level": { "$ref": "#/$defs/count" },
         "seconds": { "$ref": "#/$defs/seconds" },
         "distinct_per_s": { "$ref": "#/$defs/rate" },

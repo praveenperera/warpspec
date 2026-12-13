@@ -37,7 +37,7 @@ use crate::compile::{Compiler, DefScope, FreshScopes, Globals, Scope};
 use crate::error::{Fault, R};
 use crate::eval::{Env, SubstMemo};
 use crate::ir::{Bi, Expr, OpDef, OpId};
-use crate::java::{EffectPolicy, Java, Reach};
+use crate::java::{EffectPolicy, Java};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 
 mod locals;
@@ -226,14 +226,7 @@ pub(crate) enum OnFull {
 /// Whether `e` calls one of TLC's runtime operators, whose effects or values depend on when
 /// TLC evaluates them
 fn calls_runtime(e: &Expr) -> bool {
-    if matches!(
-        e,
-        Expr::Builtin(
-            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
-            _
-        )
-    ) || matches!(e, Expr::Builtin(Bi::Java(j), _) if j.reach() != Reach::Pure)
-    {
+    if matches!(e, Expr::Builtin(bi, _) if bi.impure()) {
         return true;
     }
     let mut any = false;
@@ -2400,13 +2393,14 @@ impl<'a> Loader<'a> {
                         .filter(|&b| self.defs[b as usize].params.is_empty()),
                     None => Some(id as OpId),
                 };
-                if let Some(e) =
-                    effective.filter(|&e| ops[e as usize].kept || ops[e as usize].kept_rec_dom)
-                {
+                if let Some(e) = effective.filter(|&e| {
+                    ops[e as usize].startup.get().keeps_value()
+                        || ops[e as usize].startup.get().keeps_domain()
+                }) {
                     // the built-in modules' definitions are TLC's, whose Java the generator
                     // shares the interpreter's refusal of where a spec reaches it
                     if !self.standard.library.contains(&m.name) {
-                        if ops[e as usize].kept_rec_dom {
+                        if ops[e as usize].startup.get().keeps_domain() {
                             if let Expr::FuncCons(binds, _) = &ops[e as usize].body {
                                 for b in binds {
                                     if let Some(why) = expr_unevaluated(&b.set, &unevaluated) {
@@ -3045,8 +3039,7 @@ impl<'a> Loader<'a> {
                     read_once,
                     body,
                     constant: false,
-                    kept: false,
-                    kept_rec_dom: false,
+                    startup: Default::default(),
                     memo: RefCell::new(None),
                     rec_dom: RefCell::new(None),
                     least_level: 0,
@@ -3108,15 +3101,16 @@ impl<'a> Loader<'a> {
             // the definition it copies; a recursive function definition (`OPCODE_rfs`) builds
             // a lazy `FcnLambdaValue` at startup in TLC, evaluating its domain once without
             // eagerly computing its entries
-            let keepable = op.constant
+            let keepable = op.params.is_empty()
                 && !v
                 && i < self.defs.len()
                 && !self.statement(i)
                 && !copy_ids.contains(&(i as OpId))
                 && !java_clean_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
-            op.kept = keepable && !op.rec_fn;
-            op.kept_rec_dom = keepable && op.rec_fn;
+            op.startup.set(warpspec_sema::evaluation::Startup::of(
+                l, keepable, op.rec_fn,
+            ));
             // a substitution by a variable, or by a constant, costs less to read than to keep
             op.subst = (!op.constant
                 && op.params.is_empty()
@@ -3364,7 +3358,7 @@ impl<'a> Loader<'a> {
             )
         };
         let startup_check = |kind: CheckKind, n: &cfg::Name, id: OpId| {
-            let at_startup = ops[id as usize].kept && !literal(id);
+            let at_startup = ops[id as usize].startup.get().keeps_value() && !literal(id);
             (at_startup && !self.replace.contains_key(&n.name)).then(|| ConstantCheck {
                 kind,
                 name: n.name.clone(),
@@ -3613,10 +3607,7 @@ impl<'a> Loader<'a> {
                                 *ctx = true;
                                 *state_level = true;
                             }
-                            Bi::Java(j)
-                                if matches!(j, Java::TlcFp)
-                                    || j.reach() != crate::java::Reach::Pure =>
-                            {
+                            Bi::Java(j) if matches!(j, Java::TlcFp) || !j.id().pure() => {
                                 *ctx = true;
                             }
                             _ => {}
@@ -3704,8 +3695,8 @@ impl<'a> Loader<'a> {
         // holding the value its first use after startup gives
         let effects = op_effects(&ops);
         for (id, op) in ops.iter_mut().enumerate() {
-            if op.kept && effects[id] && !startup.eager[id] {
-                op.kept = false;
+            if op.startup.get().keeps_value() && effects[id] && !startup.eager[id] {
+                op.startup.set(warpspec_sema::evaluation::Startup::PerUse);
             }
         }
         // TLC computes a cfg substitution's definition once for it, then each definition
@@ -3713,7 +3704,7 @@ impl<'a> Loader<'a> {
         // order, than the root module's order tier 0 follows
         let writes = ops_reaching(
             &ops,
-            |bi| matches!(bi, Bi::Java(j) if j.reach() == Reach::Write),
+            |bi| matches!(bi, Bi::Java(j) if j.id().changes_files()),
         );
         if let Some(root) = self.modules.last() {
             for step in &startup.steps {
@@ -3882,7 +3873,7 @@ impl<'a> Loader<'a> {
                         | Bi::Print
                         | Bi::PrintT
                         | Bi::JavaTime
-                ) || matches!(bi, Bi::Java(j) if j.reach() != Reach::Pure)
+                ) || matches!(bi, Bi::Java(j) if !j.id().pure())
             };
             let hit = ops_reaching(&ops, leaf);
             init.iter()
@@ -4613,7 +4604,7 @@ impl<'a> Loader<'a> {
                 "the SPECIFICATION's conjunct {n}, which is above state level"
             ))),
             Some((id, d)) if d.params.is_empty() && !self.above_constant(&ident) => {
-                if ops[id as usize].kept && !self.replace.contains_key(n) {
+                if ops[id as usize].startup.get().keeps_value() && !self.replace.contains_key(n) {
                     out.checks.push(SpecConstant::Def(n.to_string(), id));
                     Ok(())
                 } else {
@@ -5150,11 +5141,8 @@ fn has_effects(e: &Expr) -> bool {
 
 /// Whether `bi` is an operator with an effect [`op_effects`] looks for
 fn is_effect_bi(bi: &Bi) -> bool {
-    match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
-        Bi::Java(j) => j.reach() != Reach::Pure,
-        _ => false,
-    }
+    bi.effect_source()
+        .is_some_and(|id| !id.pure() && !id.per_use())
 }
 
 /// Which operators may print, set TLC's registers, read or write a file, start a process or
@@ -5172,21 +5160,20 @@ fn op_effects(ops: &[OpDef]) -> Vec<bool> {
 /// definitions without parameters and the `assumes` reach, and the definitions the cfg names
 /// are among them
 fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> Vec<bool> {
-    let reach = |bi: &Bi| match bi {
-        Bi::Java(j) => Some(j.reach()),
-        _ => None,
-    };
-    let changes = ops_reaching(ops, |bi| {
-        matches!(reach(bi), Some(Reach::Write | Reach::Process))
-    });
+    let changes = ops_reaching(
+        ops,
+        |bi| matches!(bi, Bi::Java(j) if j.id().changes_files()),
+    );
     let changes_files = ops
         .iter()
         .zip(&changes)
         .any(|(op, &c)| c && op.params.is_empty())
         || assumes.iter().any(|(_, e)| {
-            expr_reaches(e, &changes, |bi| {
-                matches!(reach(bi), Some(Reach::Write | Reach::Process))
-            })
+            expr_reaches(
+                e,
+                &changes,
+                |bi| matches!(bi, Bi::Java(j) if j.id().changes_files()),
+            )
         });
     let mut shows = ops_reaching(ops, |bi| match bi {
         Bi::Print | Bi::PrintT | Bi::TlcSet => true,
@@ -5194,7 +5181,7 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
         // draw for an extending module is unobservable unless it also makes strings whose
         // interning order would shift; under -seed an extra draw would shift later draws
         Bi::RandomElement => seeded,
-        Bi::Java(j) => !matches!(j.reach(), Reach::Pure | Reach::Read),
+        Bi::Java(j) => !j.id().pure() && !j.id().reads_file(),
         _ => false,
     });
     if !seeded {
@@ -5207,17 +5194,13 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
     if !changes_files {
         return shows;
     }
-    let reads = ops_reaching(ops, |bi| matches!(reach(bi), Some(Reach::Read)));
+    let reads = ops_reaching(ops, |bi| matches!(bi, Bi::Java(j) if j.id().reads_file()));
     shows.iter().zip(&reads).map(|(&s, &r)| s || r).collect()
 }
 
 /// Whether `e` is an operator with an effect [`has_effects`] looks for
 fn is_effect(e: &Expr) -> bool {
-    match e {
-        Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _) => true,
-        Expr::Builtin(Bi::Java(op), _) => op.reach() != Reach::Pure,
-        _ => false,
-    }
+    matches!(e, Expr::Builtin(bi, _) if is_effect_bi(bi))
 }
 
 /// The model values a cfg value names, recording first-seen order for TLC's model indices
@@ -5403,19 +5386,9 @@ fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
     }
 }
 
-/// Which operators must run at each use. TLC can fold `TLCGetOrDefault` to the default
-/// and `TLCSet` to TRUE for a named register. The evaluated key decides whether it folds
+/// Operators evaluated at each use even when their arguments are constant
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
-    ops_reaching(ops, |bi| {
-        matches!(
-            bi,
-            Bi::TlcGet
-                | Bi::TlcGetAndSet
-                | Bi::Java(
-                    Java::Trace | Java::CounterExample | Java::TlcCache | Java::PickSuccessor,
-                )
-        )
-    })
+    ops_reaching(ops, |bi| bi.effect_source().is_some_and(|id| id.per_use()))
 }
 
 /// Only nullary substitutions share a LET cache. Refuse a cached substitution that
@@ -5428,17 +5401,7 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
             Expr::Enabled(_) | Expr::Temporal(..) | Expr::Unsupported(_) | Expr::CallLocal(..) => {
                 true
             }
-            Expr::Builtin(bi, _) => match bi {
-                Bi::TlcGet
-                | Bi::TlcSet
-                | Bi::DotDiGraph
-                | Bi::RandomElement
-                | Bi::Print
-                | Bi::PrintT
-                | Bi::JavaTime => true,
-                Bi::Java(op) => op.reach() != Reach::Pure,
-                _ => false,
-            },
+            Expr::Builtin(bi, _) => bi.impure(),
             _ => false,
         }
     }
@@ -5478,17 +5441,7 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
 fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching_expr(ops, |e| match e {
         Expr::Enabled(_) | Expr::Temporal(..) | Expr::Unsupported(_) => true,
-        Expr::Builtin(bi, _) => match bi {
-            Bi::TlcGet
-            | Bi::TlcSet
-            | Bi::DotDiGraph
-            | Bi::RandomElement
-            | Bi::Print
-            | Bi::PrintT
-            | Bi::JavaTime => true,
-            Bi::Java(op) => op.reach() != Reach::Pure,
-            _ => false,
-        },
+        Expr::Builtin(bi, _) => bi.impure(),
         _ => false,
     })
 }

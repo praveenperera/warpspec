@@ -743,6 +743,18 @@ impl<'p> Machine<'p> {
                 let k = ev(0)?;
                 let v = ev(1)?;
                 match k {
+                    Value::Str(ref name) if name.as_str() == "exit" => {
+                        if matches!(v, Value::Bool(true)) && self.startup_at.get().is_none() {
+                            use crate::eval::Queue;
+                            if self.queue.get() == Queue::Absent {
+                                return Err(Fault::unsupported(
+                                    "TLCSet(\"exit\", TRUE) outside breadth-first search",
+                                ));
+                            }
+                            self.queue.set(Queue::Finished);
+                        }
+                        Ok(Value::TRUE)
+                    }
                     Value::Int(i) if i < 0 => Err(Fault::module(format!(
                         "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
                     ))),

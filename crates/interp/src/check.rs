@@ -1310,6 +1310,7 @@ fn run_with<'a, F: FnMut(Progress)>(
     // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
     // TLCGet("distinct") starts at 0
     m.diameter.set(Some(1));
+    m.queue.set(crate::eval::Queue::Running);
     m.distinct.set(Some(0));
     if let Some(message) = check_assumptions(m)? {
         return failed(Verdict::Assumption { message }, under_symmetry);
@@ -2814,7 +2815,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let fork = fan
                 .as_mut()
                 .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
-            m.enter_stage(crate::eval::Stage::Init);
+            m.enter_stage(crate::eval::Stage::Ordered);
             let out = enumerate_init(m, init, &mut next, &mut sink, fork);
             m.enter_stage(crate::eval::Stage::Search);
             out
@@ -2990,7 +2991,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut pool: Option<ParPool> = init_pool
             .filter(|p| reuse && par_eligible && p.base_ranked == self.prog.interner.ranked());
 
-        while !level.is_empty() {
+        while !level.is_empty() && m.queue.get() == crate::eval::Queue::Running {
             depth += 1;
             self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
             let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
@@ -3052,6 +3053,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 )? {
                     return Ok(done);
                 }
+                if m.queue.get() == crate::eval::Queue::Finished { break; }
             }
             self.end_of_level()?;
             if let Some(w) = &mut self.dump {
@@ -3059,7 +3061,9 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             level = next_level;
         }
-        self.stats.queue = 0;
+        if m.queue.get() == crate::eval::Queue::Running {
+            self.stats.queue = 0;
+        }
         if let Some(cont) = self.cont.take()
             && !cont.is_empty()
         {
@@ -3132,7 +3136,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(found.is_none())
             };
             let mut sink = Sink::new(&mut emit);
-            enumerate_named(m, &prog.next, &None, &s, buf, start, &mut sink)
+            m.enter_stage(crate::eval::Stage::Ordered);
+            let result = enumerate_named(m, &prog.next, &None, &s, buf, start, &mut sink);
+            m.enter_stage(crate::eval::Stage::Search);
+            result
         };
         match &res {
             Ok(extra) => count += *extra,

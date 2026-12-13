@@ -30,7 +30,6 @@ use crate::early::{self, Decided, Known};
 use crate::error::{DeferredFault, Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::ir::{Bi, Expr};
-use crate::java::Reach;
 use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{Program, WorkerSnapshot, load_for_worker};
@@ -95,16 +94,11 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
 
 fn is_impure_expr(e: &Expr) -> bool {
     match e {
-        Expr::Builtin(
-            Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::RandomElement | Bi::JavaTime | Bi::DotDiGraph,
-            _,
-        ) => true,
         Expr::Builtin(Bi::TlcGet, args) => !matches!(
             args.as_slice(),
             [Expr::Lit(Value::Str(s))] if matches!(s.as_str(), "level" | "config")
         ),
-        Expr::Builtin(Bi::Java(crate::java::Java::TlcFp), _) => true,
-        Expr::Builtin(Bi::Java(j), _) => j.reach() != Reach::Pure,
+        Expr::Builtin(bi, _) => bi.impure(),
         _ => false,
     }
 }

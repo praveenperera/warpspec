@@ -1387,6 +1387,28 @@ Post == TLCSet(1, 5) /\ TLCGet(1) = {expected}
         };
     }
     let m = rng.range(2, 4);
+    // a cached stop precedes the checker, a direct call stops the next dequeue
+    if rng.below(4) == 0 {
+        let (pre, guard, site) = match rng.below(3) {
+            0 => (
+                r#"Stop == TLCSet("exit", TRUE)
+ASSUME Stop"#,
+                "TRUE",
+                "cached_exit",
+            ),
+            1 => (r#"ASSUME TLCSet("exit", TRUE)"#, "TRUE", "assume_exit"),
+            _ => ("", r#"TLCSet("exit", TRUE)"#, "next_exit"),
+        };
+        features.insert(site);
+        let body = format!(
+            "VARIABLE x\n{pre}\nInit == x = 0\nNext == x < {m} /\\ x' \\in {{x+1,x+2}} /\\ ({guard})\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     let at = rng.range(1, m - 1);
     let (key, key_feature) = match rng.below(7) {
         0 => ("TRUE".to_string(), "key_bool"),
@@ -2067,6 +2089,8 @@ mod tests {
                     "startup_replay_inverse",
                     "assume_exit",
                     "guarded_exit",
+                    "cached_exit",
+                    "next_exit",
                     "key_bool",
                     "key_tuple",
                     "key_negative",

@@ -7,12 +7,9 @@
 //!
 //! - a pure one (JSON encoding, SVG, ChiSquare, SetToSeq, atoi)
 //!   runs wherever TLC evaluates it
-//! - a read (a file, or the environment) runs anywhere too: nothing tier 0 runs changes a
-//!   file during the search, so a read there sees what TLC's would
-//! - a file write or a process runs only in the definitions and ASSUMEs TLC evaluates once
-//!   at startup, and only when the check's [`EffectPolicy`] performs effects: TLC performs
-//!   one each time it evaluates the call, which for a state tier 0 does not promise to
-//!   match, and a speculative check must leave the world as it found it
+//! - file reads observe prior writes in the same check
+//! - only a committed check may start a process or write a file. During state enumeration
+//!   only the ordered BFS path can perform the supported writes
 //!
 //! Where TLC's answer rests on what tier 0 cannot reproduce (a Java exception's text, a
 //! Java hash map's order, a value the Java holds as a function where an equal tuple or
@@ -44,8 +41,7 @@ pub enum EffectPolicy {
     /// the compiled pipeline that ran before this check did them already and TLC does each
     /// once
     Performed,
-    /// Writes the files and starts the processes the startup definitions and ASSUMEs call
-    /// for, once each, in TLC's order, as TLC does
+    /// Performs startup effects and supported sequential runtime writes
     Perform,
     /// Writes and starts nothing, and refuses the spec at the first operator that would, as
     /// the check would perform them alone, and an evaluation after it (an ALIAS, a VIEW, a
@@ -71,7 +67,7 @@ macro_rules! implemented {
             $op,)*
         }
         impl Java {
-            fn id(self) -> Id {
+            pub(crate) fn id(self) -> Id {
                 match self {
                     Self::IoEnvField | Self::IoEnvHas => Id::IoEnv,
                     $(Self::$op => Id::$op,)*
@@ -816,12 +812,17 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Refuses an operator that changes what lies outside the spec where tier 0 does not
-    /// perform it: during Init or Search, or under any [`EffectPolicy`] but `Perform`
+    /// Permits external changes only during committed evaluation in TLC order
     fn changes_world(&self, op: Java, what: &str) -> R<()> {
-        if self.stage.get() != Stage::Startup {
+        use warpspec_sema::overrides::EffectContext;
+        let context = match self.stage.get() {
+            Stage::Startup => EffectContext::Startup,
+            Stage::Ordered if op.id().runtime_writer() => EffectContext::RuntimeWithEffects,
+            _ => EffectContext::Runtime,
+        };
+        if !op.reach().permitted(context) || self.cancellable() {
             return Err(Fault::unsupported(format!(
-                "{} {what}, which TLC does each time it evaluates the call, for each state; the interpreter does it only in the definitions and ASSUMEs TLC evaluates once at startup",
+                "{} {what}, which requires ordered evaluation outside replay",
                 op.name()
             )));
         }

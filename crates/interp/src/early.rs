@@ -297,7 +297,9 @@ pub(crate) fn conjuncts(ops: &[OpDef], constraints: &[Expr]) -> Vec<Conjunct> {
         };
         match &op.body {
             // a kept definition is computed once, so it is asked whole; `_Track` calls pass arguments
-            Expr::And(xs) if !op.kept && op.params.is_empty() && args.is_empty() => {
+            Expr::And(xs)
+                if !op.startup.get().keeps_value() && op.params.is_empty() && args.is_empty() =>
+            {
                 for (k, x) in xs.iter().enumerate() {
                     out.push(Conjunct {
                         at: ConjunctAt::Part(*id, k),

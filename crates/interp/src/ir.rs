@@ -1,7 +1,7 @@
 //! The resolved expression tree the interpreter evaluates: names bound to local slots, state
 //! variables, operators or built-in operators once, when the spec loads
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::value::{Atom, Value};
@@ -157,9 +157,8 @@ pub struct OpDef {
     pub body: Expr,
     /// Whether the body reads no variable, primed or not, at any depth
     pub constant: bool,
-    /// Whether TLC can keep this constant definition's value if startup computes it
-    /// successfully. A failed definition runs again at each use
-    pub kept: bool,
+    /// What TLC retains after computing the definition at startup
+    pub startup: Cell<warpspec_sema::evaluation::Startup>,
     /// The kept value of a constant zero-argument definition
     pub memo: RefCell<Option<Value>>,
     /// The least level of its body (0 constant, 1 state, 2 action, 3 temporal): SANY's for a
@@ -183,10 +182,7 @@ pub struct OpDef {
     /// Whether this zero-argument definition is a recursive function definition (`f[x \in S] == e`),
     /// which TLC represents as a lazy `FcnLambdaValue` (`OPCODE_rfs`) and never eagerly builds at startup
     pub rec_fn: bool,
-    /// Whether a constant recursive function definition caches its evaluated domain sets at startup
-    /// (matching TLC's `FcnLambdaValue` startup domain evaluation while keeping entries lazy)
-    pub kept_rec_dom: bool,
-    /// The domain sets evaluated once for a constant recursive function definition (`kept_rec_dom`)
+    /// The domain sets evaluated once for a constant recursive function definition
     pub(crate) rec_dom: RefCell<Option<Vec<Value>>>,
     /// For a recursive function's application helper (`f!app`), the `OpId` of `f` so it reuses
     /// `f`'s cached domain instead of re-evaluating the domain expression on every recursive call
@@ -472,5 +468,27 @@ impl Expr {
                 args.iter_mut().for_each(f);
             }
         }
+    }
+}
+
+impl Bi {
+    /// Catalog identity for builtins that can depend on evaluation order
+    pub(crate) fn effect_source(self) -> Option<warpspec_sema::overrides::JavaOverride> {
+        use warpspec_sema::overrides::JavaOverride as Id;
+        Some(match self {
+            Self::Java(j) => j.id(),
+            Self::TlcGet => Id::TlcGet,
+            Self::TlcSet => Id::TlcSet,
+            Self::Print => Id::Print,
+            Self::PrintT => Id::PrintT,
+            Self::JavaTime => Id::JavaTime,
+            Self::RandomElement => Id::RandomElement,
+            _ => return None,
+        })
+    }
+
+    /// Whether memoizing a value across calls can hide effects or stale reads
+    pub(crate) fn impure(self) -> bool {
+        matches!(self, Self::DotDiGraph) || self.effect_source().is_some_and(|id| !id.pure())
     }
 }

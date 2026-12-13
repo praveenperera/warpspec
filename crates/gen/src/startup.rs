@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_sema::STANDARD_OPS;
+use warpspec_sema::evaluation::Startup as Retention;
 use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
@@ -1025,6 +1026,8 @@ fn startup_plan<'g>(
 ) -> Result<Vec<StartupStep<'g>>, String> {
     let (mut seen, mut strings) = (HashMap::new(), HashMap::new());
     let mut each_use = PerUse::new(g);
+    // a reference to a retained definition reads the value already computed at startup
+    let mut writers = g.startup.iter().cloned().map(|n| (n, false)).collect();
     let mut io = HashMap::new();
     let mut steps = Vec::new();
     let root = modules.last().map(|m| m.name.as_str());
@@ -1109,7 +1112,25 @@ fn startup_plan<'g>(
                 Some(_) => continue,
                 None => d.name.as_str(),
             };
-            let (effects, state) = (reach_effects(name, g, &mut seen), each_use.is(name));
+            let effects = reach_effects(name, g, &mut seen);
+            let retention = each_use.retention(name);
+            if effects && retention.keeps_domain() {
+                return Err(format!(
+                    "the recursive function {name} requires ordered interpreter evaluation of its domain"
+                ));
+            }
+            let state = retention == Retention::PerUse;
+            // decide before any startup output is committed so fallback owns the whole run
+            if state
+                && effects
+                && reaches_act(name, g, &mut writers, |n| {
+                    startup_action(n).map(Id::runtime_writer)
+                })
+            {
+                return Err(format!(
+                    "{name} writes a file during search and requires ordered interpreter evaluation"
+                ));
+            }
             // TLC keeps the replacement's value on the replacement alone, so each use of
             // the replaced name computes its body anew, printing or reading the file again,
             // while the generator reads the value it kept
@@ -1180,7 +1201,7 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
 /// Whether the definition named `n` may print or read or write a file as it is computed,
 /// through every name its body uses: with draws treated separately
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
-    reaches_act(n, g, seen, |a| observable(a) && !draw(a))
+    reaches_act(n, g, seen, |a| startup_action(a).is_some_and(|id| id.operator().effect != OverrideEffect::Random))
 }
 
 /// Whether TLC computing the definition named `n` once more may show: it prints, draws,
@@ -1188,8 +1209,8 @@ fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
 /// that only reads files the spec never changes gives the same value and leaves no mark each
 /// time TLC computes it, so the generator's one computation stands for all of them
 fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[Module]) -> bool {
-    let shows = |a: &str| observable(a) && !READS.contains(&a);
-    let reads = |a: &str| READS.contains(&a);
+    let shows = |a: &str| startup_action(a).is_some_and(|id| !id.reads_file());
+    let reads = |a: &str| startup_action(a).is_some_and(Id::reads_file);
     reaches_act(n, g, &mut HashMap::new(), shows)
         || (reaches_act(n, g, &mut HashMap::new(), reads)
             && *writes.get_or_insert_with(|| changes_files(g, modules)))
@@ -1422,47 +1443,17 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
     Ok(())
 }
 
-/// The observable operators that only read a file, giving the same value each time while the
-/// file is unchanged
-const READS: &[&str] = &[
-    "Json!JsonDeserialize",
-    "Json!ndJsonDeserialize",
-    "IOUtils!Deserialize",
-    "CSV!CSVRead",
-    "CSV!CSVRecords",
-    "CBOR!CBORDeserialize",
-];
-
-/// A file can also change when TLC starts a process
-fn may_write(op: &str) -> bool {
-    const_eval::Builtins::is_effect(op)
-        || matches!(
-            op,
-            "IOUtils!IOExec"
-                | "IOUtils!IOEnvExec"
-                | "IOUtils!IOExecTemplate"
-                | "IOUtils!IOEnvExecTemplate"
-        )
+/// Startup evaluation can observe I/O and random draws
+fn startup_action(name: &str) -> Option<Id> {
+    standard_override(name).filter(|id| id.ordered())
 }
 
-fn draw(op: &str) -> bool {
-    matches!(
-        op,
-        "RandomElement"
-            | "Randomization!RandomSubset"
-            | "Randomization!RandomSetOfSubsets"
-            | "Randomization!TestRandomSetOfSubsets"
-    )
+fn may_write(name: &str) -> bool {
+    standard_override(name).is_some_and(Id::changes_files)
 }
 
-/// Operators whose effects or values depend on the order of startup definitions: every
-/// operator that may write a file or start a process ([`may_write`]) among them, so the two
-/// never disagree on what a startup definition can change
-fn observable(op: &str) -> bool {
-    matches!(op, "Print" | "PrintT" | "JavaTime")
-        || draw(op)
-        || READS.contains(&op)
-        || may_write(op)
+fn standard_override(name: &str) -> Option<Id> {
+    Id::qualified(name).or_else(|| Id::ALL.iter().copied().find(|id| id.operator().name == name))
 }
 
 /// The body of definition `r` when TLC computes it once at startup as a constant: it has no
@@ -1485,13 +1476,12 @@ pub(crate) fn reach_effects(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) 
     // the default is read before the checker exists. A model value registered
     // here must already be known when a later definition decodes CBOR
     reaches_act(n, g, seen, |m| {
-        observable(m) || matches!(m, "TLCExt!TLCGetOrDefault" | "TLCExt!TLCModelValue")
+        startup_action(m).is_some() || matches!(m, "TLCExt!TLCGetOrDefault" | "TLCExt!TLCModelValue")
     })
 }
 
-/// Which definitions TLC computes at each use rather than once at startup: those whose level
-/// TLC bounds above constant (`getLevelBound`), and those reaching `TLCSet`, whose register
-/// write the generator makes at each use
+/// The generator leaves register writes to the caller because a numeric write can fail
+/// before the checker exists and must then run again on each use
 pub(crate) struct PerUse<'g, 'a> {
     g: &'g Gen<'a>,
     levels: level::DefLevels<'g, 'a>,
@@ -1507,10 +1497,30 @@ impl<'g, 'a> PerUse<'g, 'a> {
         }
     }
 
-    /// Whether TLC computes the name `n` at each use
+    /// The object the generator can retain for a constant definition
+    fn retention(&mut self, n: &str) -> Retention {
+        let level = self.levels.name(n);
+        if level != Level::Constant {
+            return Retention::PerUse;
+        }
+        let eligible = !reaches_act(n, self.g, &mut self.sets, |m| {
+            standard_override(m).is_some_and(|id| id.per_use() || id == Id::TlcSet)
+        });
+        let recursive = self
+            .g
+            .defs
+            .get(n)
+            .is_some_and(|d| matches!(d.body, Ast::FuncCons(..)))
+            && self.g.is_recursive_name(
+                &None,
+                &format!("{n}{}", warpspec_syntax::lower::FUNCTION_APP),
+            );
+        Retention::of(level, eligible, recursive)
+    }
+
+    /// Whether the generator must evaluate the name at each use
     pub(crate) fn is(&mut self, n: &str) -> bool {
-        self.levels.name(n) > Level::Constant
-            || reaches_act(n, self.g, &mut self.sets, |m| m == "TLCSet")
+        self.retention(n) == Retention::PerUse
     }
 }
 
@@ -1529,7 +1539,7 @@ fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) {
 /// constant level once at startup and keeps its value; only those reaching such an operator
 /// are evaluated here, as the others have the same value whenever they are computed, and a
 /// read among them must come before a later definition's write to the same file. One that
-/// reaches a variable, `TLCGet` or `TLCSet` is not at constant level, and TLC computes it at
+/// reaches a variable or `TLCGet` is above constant level, and TLC computes it at
 /// each use
 pub(crate) fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
     let mut seen = HashMap::new();
@@ -2395,15 +2405,6 @@ pub(crate) fn view_uses_unfixed_or_runtime(g: &Gen, a: &Ast, fixed: &BTreeSet<St
         seen: &mut HashSet<usize>,
         local: &mut Vec<String>,
     ) -> bool {
-        const RUNTIME_OPS: &[&str] = &[
-            "TLCGet",
-            "TLCSet",
-            "TLCGetAndSet",
-            "Print",
-            "PrintT",
-            "RandomElement",
-            "JavaTime",
-        ];
         if above_constant_shallow(a) {
             return true;
         }
@@ -2423,7 +2424,9 @@ pub(crate) fn view_uses_unfixed_or_runtime(g: &Gen, a: &Ast, fixed: &BTreeSet<St
                 return true;
             }
             let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-            if RUNTIME_OPS.contains(&r)
+            if Id::ALL
+                .iter()
+                .any(|id| id.operator().name == r && !id.pure())
                 && !g.defs.contains_key(r)
                 && !g.consts.contains_key(r)
                 && !g.vars.iter().any(|v| v == r)

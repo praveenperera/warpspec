@@ -989,7 +989,7 @@ fn print_stats(s: &Stats) {
 
 /// TLC's closing totals for a search that ran to the end
 fn print_totals(s: &Stats) {
-    print_totals_queued(s, 0);
+    print_totals_queued(s, s.search.queue);
 }
 
 /// TLC's closing totals with `queue` states left to expand

@@ -1917,23 +1917,6 @@ impl Builtins {
         }
     }
 
-    /// Whether `op` writes a file or stops TLC and must stop the compiled search
-    /// without a verdict if reached at run time
-    pub fn is_effect(op: &str) -> bool {
-        op == "TLCSet(\"exit\")"
-            || warpspec_sema::overrides::JavaOverride::qualified(op).is_some_and(|id| {
-                id.operator().effect == warpspec_sema::overrides::OverrideEffect::Write
-            })
-    }
-
-    /// Notes that evaluating effect `op` for a state stops the run, as the caller raises a
-    /// check there
-    pub fn trap(&mut self, op: &str) {
-        self.note(format!(
-            "If the search reaches {op} for a state, it stops without a verdict because it cannot reproduce that effect."
-        ));
-    }
-
     /// The error for TLC module operator `op` applied to a value known only at run time
     pub fn runtime_refusal(op: &str) -> Option<String> {
         TLC_OPS.contains(&op).then(|| {
