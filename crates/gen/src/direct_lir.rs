@@ -4,7 +4,7 @@ mod hashes;
 mod live;
 mod scalar;
 use crate::{
-    Args, Model, Slot,
+    Args, InitStop, Model, Slot,
     emit::{self, FaultStage},
     stage::{self, Kind, Mult, Raise},
 };
@@ -43,6 +43,11 @@ pub fn stage_with_handles(
     handles: &[&str],
 ) -> color_eyre::Result<(Model, crate::Report)> {
     let mut args = Args::try_parse_from(args)?;
+    crate::const_eval::begin_generation();
+    crate::ty::NULLABLE_RECORDS.set(crate::ty::Nullable::Variant);
+    stage::DYN_WANT.with(|w| w.borrow_mut().clear());
+    stage::SPARSIFIED.with(|s| s.borrow_mut().clear());
+    stage::UNROLLED_MEMBERS.with(|u| u.set(false));
     for name in handles {
         args.dyn_vars
             .insert((*name).into(), "explicit handle representation".into());
@@ -73,14 +78,11 @@ fn build(m: &Model) -> R<Module> {
     if m.rt.is_some() {
         return refuse("host effects");
     }
-    if m.init_error.is_some() || !m.init_pruned.is_empty() {
-        return refuse("initial error or pruned initial check");
+    if !m.init_pruned.is_empty() {
+        return refuse("pruned initial check");
     }
-    if m.wide_forks || m.slots.iter().any(|s| !s.cx.family.is_empty()) {
-        return refuse("wide fork or family cursor");
-    }
-    if m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
-        return refuse("fallible view");
+    if m.slots.iter().any(|s| !s.cx.family.is_empty()) {
+        return refuse("family cursor");
     }
     let mut out = ModuleBuilder::new();
     let words = m.layout.words as u64;
@@ -106,6 +108,12 @@ fn build(m: &Model) -> R<Module> {
         out.meta_mut().init_at = m.init_at.clone()
     }
     out.meta_mut().view = m.view.is_some();
+    match &m.init_error {
+        Some(InitStop::View) => out.meta_mut().view_init_error = true,
+        Some(InitStop::Eval(reason)) => out.meta_mut().init_error = reason.clone(),
+        Some(InitStop::Constraint(reason)) => out.meta_mut().init_constraint_error = reason.clone(),
+        None => {}
+    }
     out.meta_mut().pruned_checks = m.slots.iter().any(|s| s.pruned.is_some());
     if m.view.is_none()
         && m.canon.is_none()
@@ -134,6 +142,9 @@ fn build(m: &Model) -> R<Module> {
     }
     out.add_abi_model_consts()?;
     out.add_u64_const("W", words)?;
+    out.add_u64_const("SLOTS", u64::from(n))?;
+    out.add_bool_const("SYMMETRY", m.canon.is_some())?;
+    out.add_bool_const("INIT_ERROR", out.meta().view_init_error)?;
     out.add_u64_const("INIT_GENERATED", m.init_generated as u64)?;
     out.add_bool_const("CHECK_DEADLOCK", m.check_deadlock)?;
     out.add_bool_const("INV_ONE_CODE", one)?;
@@ -157,6 +168,15 @@ fn build(m: &Model) -> R<Module> {
         }
         b.ret(mask.get())
     })?;
+    if let Some(view) = m.view.as_ref().filter(|v| !v.ok.is_true()) {
+        out.func("view_ok", Ty::Bool, false, |f| {
+            let s = f.param("s", array(words), Pass::Ref)?;
+            let mut b = f.body();
+            let stmts = emit::needed(&view.stmts, &[view.ok.code()]);
+            let vars = Values::bind(&mut b, s.get(), &stmts)?;
+            b.ret(vars.cond(view.ok.code())?)
+        })?;
+    }
     for mode in [Mode::Build, Mode::Fault] {
         out.func(
             match mode {
@@ -183,43 +203,6 @@ fn build(m: &Model) -> R<Module> {
             },
         )?;
     }
-    out.func("successors", U32, true, |f| {
-        let s = f.param("s", array(words), Pass::Ref)?;
-        let mut b = f.body();
-        let mask = b.let_val("mask", b.call("enabled", vec![Arg::local_ref(&s)])?)?;
-        let count = b.let_typed("count", TypedVal::lit(0u32))?;
-        b.for_range("k", TypedVal::lit(0u32), TypedVal::lit(n), |b, k| {
-            let k = k.into_val();
-            let word = mask
-                .get()
-                .index(k.clone().shift_right(Val::u32(6))?.cast(Int::U64)?)?;
-            let bit = Val::u64(1).shift_left(k.clone().bit_and(Val::u32(63))?)?;
-            b.guard(word.bit_and(bit)?.ne(Val::u64(0))?, |b| b.continue_loop())?;
-            let t = b.let_val("t", s.get())?;
-            let r = b.let_val(
-                "r",
-                b.call(
-                    "build",
-                    vec![Arg::local_ref(&s), Arg::local_ref(&t), Arg::value(k)],
-                )?,
-            )?;
-            let outcome = packed::build_outcome(TypedVal::from_val(r.get())?).into_val();
-            b.guard(outcome.clone().ne(Val::u32(abi::DISABLED))?, |b| {
-                b.continue_loop()
-            })?;
-            let copies = packed::build_raw_count(TypedVal::from_val(r.get())?);
-            let total = packed::saturating_add_u32(b, count.get(), copies.clone())?;
-            b.assign_typed(&count, total)?;
-            b.for_range("copy", TypedVal::lit(0u32), copies, |b, _| {
-                b.sink_generated()?;
-                b.if_then(outcome.clone().eq(Val::u32(abi::BUILT))?, |b| {
-                    b.sink_emit(t.get())
-                })?;
-                b.if_then(outcome.eq(Val::u32(abi::OVERFLOW))?, |b| b.sink_overflow())
-            })
-        })?;
-        b.ret(count.get())
-    })?;
     for name in ["invariants_hold", "invariant_failed"] {
         out.func(name, U32, false, |f| {
             let s = f.param("s", array(words), Pass::Ref)?;
@@ -260,6 +243,62 @@ fn build(m: &Model) -> R<Module> {
             b.ret(Val::u32(0))
         })?;
     }
+    out.func("successors", U32, true, |f| {
+        let s = f.param("s", array(words), Pass::Ref)?;
+        let mut b = f.body();
+        let mask = b.let_val("mask", b.call("enabled", vec![Arg::local_ref(&s)])?)?;
+        let count = b.let_typed("count", TypedVal::lit(0u32))?;
+        b.for_range("k", TypedVal::lit(0u32), TypedVal::lit(n), |b, k| {
+            let k = k.into_val();
+            let word = mask
+                .get()
+                .index(k.clone().shift_right(Val::u32(6))?.cast(Int::U64)?)?;
+            let bit = Val::u64(1).shift_left(k.clone().bit_and(Val::u32(63))?)?;
+            b.guard(word.bit_and(bit)?.ne(Val::u64(0))?, |b| b.continue_loop())?;
+            let t = b.let_val("t", s.get())?;
+            let r = b.let_val(
+                "r",
+                b.call(
+                    "build",
+                    vec![Arg::local_ref(&s), Arg::local_ref(&t), Arg::value(k)],
+                )?,
+            )?;
+            let outcome = packed::build_outcome(TypedVal::from_val(r.get())?).into_val();
+            b.guard(outcome.clone().ne(Val::u32(abi::DISABLED))?, |b| {
+                b.continue_loop()
+            })?;
+            let raw = packed::build_raw_count(TypedVal::from_val(r.get())?);
+            let wide = raw.clone().eq(TypedVal::lit(0u32));
+            let copies = wide.clone().select(TypedVal::lit(1u32), raw);
+            let total = packed::saturating_add_u32(b, count.get(), copies.clone())?;
+            b.assign_typed(&count, total)?;
+            b.for_range("copy", TypedVal::lit(0u32), copies, |b, _| {
+                b.sink_generated()?;
+                b.if_then(outcome.clone().eq(Val::u32(abi::BUILT))?, |b| {
+                    b.sink_emit(t.get())
+                })?;
+                b.if_then(outcome.clone().eq(Val::u32(abi::OVERFLOW))?, |b| {
+                    b.sink_overflow()
+                })
+            })?;
+            // a single representative suffices when its invariant already fails
+            b.if_then(wide, |b| {
+                if m.wide_forks {
+                    let failed = b
+                        .call("invariants_hold", vec![Arg::local_ref(&t)])?
+                        .ne(Val::u32(0))?;
+                    let report = outcome
+                        .eq(Val::u32(abi::BUILT))?
+                        .and(failed)?
+                        .logical_not()?;
+                    b.if_then(report, |b| b.sink_overflow())
+                } else {
+                    b.sink_overflow()
+                }
+            })
+        })?;
+        b.ret(count.get())
+    })?;
     if m.canon.is_some() {
         crate::sym::direct::canon(&mut out, &m.layout, &m.sym_gens)?;
     }
@@ -316,9 +355,16 @@ fn slot(
     for c in &sl.cx.post {
         b.guard(v.cond(c)?, |b| b.ret(Val::u32(disabled)))?;
     }
-    let count = match mult {
-        Mult::Const(n) if n != 0 => n,
-        _ => return refuse("variable or overflowing fork count"),
+    let count = if mode == Mode::Fault || sl.cx.probe {
+        Val::u32(1)
+    } else {
+        v.count(b, mult)?
+    };
+    let packed = |outcome: abi::BuildOutcome| {
+        count
+            .clone()
+            .shift_left(Val::u32(abi::COUNT_SHIFT))?
+            .bit_or(Val::u32(outcome.to_bits()))
     };
     let stop = |b: &mut BlockBuilder<'_, '_>, cond: &str, kind, site, stage| {
         b.guard(v.cond(cond)?, |b| {
@@ -326,10 +372,7 @@ fn slot(
                 return b.ret(Val::u32(fault(kind, stage)));
             }
             b.assign(t.place().index(Val::u64(0))?, Val::u64(site))?;
-            b.ret(Val::u32(abi::pack_build(
-                abi::BuildOutcome::Overflow,
-                count,
-            )))
+            b.ret(packed(abi::BuildOutcome::Overflow)?)
         })
     };
     if sl.cx.probe {
@@ -346,11 +389,11 @@ fn slot(
     }
     let prune = |b: &mut BlockBuilder<'_, '_>, c: &str| {
         b.guard(v.cond(c)?, |b| {
-            b.ret(Val::u32(if mode == Mode::Fault {
-                0
+            b.ret(if mode == Mode::Fault {
+                Val::u32(0)
             } else {
-                abi::pack_build(abi::BuildOutcome::Constrained, count)
-            }))
+                packed(abi::BuildOutcome::Constrained)?
+            })
         })
     };
     let group = |b: &mut BlockBuilder<'_, '_>, stops: Vec<emit::Stop>, prunes: Vec<String>| {
@@ -379,11 +422,18 @@ fn slot(
     group(b, plan.stops_action, plan.action_cons)?;
     group(b, plan.stops_fp, plan.fp_cons)?;
     group(b, plan.ovf, vec![])?;
+    let check_view = m.view.as_ref().is_some_and(|v| !v.ok.is_true());
     if mode == Mode::Fault {
-        return b.ret(Val::u32(0));
+        return b.ret(Val::u32(if check_view { abi::FAULT_OVERFLOW } else { 0 }));
     }
     write(b, t, &v, &sl.writes)?;
-    b.ret(Val::u32(abi::pack_build(abi::BuildOutcome::Built, count)))
+    if check_view {
+        b.guard(b.call("view_ok", vec![Arg::local_ref(t)])?, |b| {
+            b.assign(t.place().index(Val::u64(0))?, Val::u64(abi::NO_SITE))?;
+            b.ret(packed(abi::BuildOutcome::Overflow)?)
+        })?;
+    }
+    b.ret(packed(abi::BuildOutcome::Built)?)
 }
 
 fn write(

@@ -55,14 +55,28 @@ fn state(words: &[u64]) -> Value {
 }
 fn compare(body: &str, cfg: &str, flags: &[&str]) -> (usize, usize, usize) {
     let (model, report) = stage(body, cfg, flags);
-    let direct = lower(&model).unwrap();
-    let legacy = warpspec_lir::lower(&reference_source(&model, &report)).unwrap();
+    compare_staged(&model, &report)
+}
+fn compare_staged(
+    model: &warpspec_gen::Model,
+    report: &warpspec_gen::Report,
+) -> (usize, usize, usize) {
+    let direct = lower(model).unwrap();
+    let legacy = warpspec_lir::lower(&reference_source(model, report)).unwrap();
     assert_eq!(direct.meta, legacy.meta);
     assert_eq!(direct.intern, legacy.intern);
     if !direct.meta.pruned_checks {
         let jit = warpspec_cranelift::CompiledModel::compile(&direct).unwrap();
         let reference = warpspec_cranelift::CompiledModel::compile(&legacy).unwrap();
+        let traces = warpspec_cranelift::TracedModel::compile(&direct).unwrap();
+        let old_traces = warpspec_cranelift::TracedModel::compile(&legacy).unwrap();
         for s in &model.init {
+            let trace = |tr: &warpspec_cranelift::TracedModel| {
+                let mut edges = vec![];
+                tr.traced_successors(s, &mut |k, t| edges.push((k, t.to_vec())));
+                (edges, tr.first_failure(s, None))
+            };
+            assert_eq!(trace(&traces), trace(&old_traces));
             let mut a = warpspec_cranelift::StateBuf::new(model.layout.words);
             let mut b = warpspec_cranelift::StateBuf::new(model.layout.words);
             assert_eq!(jit.successors(s, &mut a), reference.successors(s, &mut b));
@@ -449,20 +463,21 @@ All == \A i \in x : i # 3
 }
 #[test]
 fn sparse_insert_remove() {
-    assert_eq!(
-        compare(
-            r"EXTENDS Naturals, FiniteSets
+    let (m, r) = stage(
+        r"EXTENDS Naturals, FiniteSets
 VARIABLE x
 Init == x = {4000}
 Next == \/ x' = x \cup {1}
         \/ x' = x \ {1}
 TypeOK == /\ x \subseteq 1..10000 /\ Cardinality(x) <= 3
 OK == 1 \notin x",
-            "INVARIANT TypeOK OK",
-            &[]
-        ),
-        (2, 1, 0)
+        "INVARIANT TypeOK OK",
+        &[],
     );
+    assert!(m.layout.vars[0].1.holds_sparse());
+    assert!(!m.sparse.build.is_empty());
+    assert!(!m.sparse.keep.is_empty());
+    assert_eq!(compare_staged(&m, &r), (2, 1, 0));
 }
 #[test]
 fn nullable_record() {
@@ -485,6 +500,7 @@ fn regression_specs() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
     for (spec, cfg, count) in [
         ("LiveCounter", "LiveCounterUnfair", 4),
+        ("LiveCounter", "LiveCounter", 4),
         ("GuardedEnumCounter", "GuardedEnumCounter", 4),
     ] {
         let (m, r) = stage_model([
@@ -513,4 +529,51 @@ Next == /\ PrintT(x) /\ x' = ~x",
     );
     let warpspec_gen::direct_lir::DirectLowerUnsupported(reason) = lower(&m).unwrap_err();
     assert!(reason.contains("host effects"), "{reason}");
+}
+
+#[test]
+fn copy_counts() {
+    let spec = r"EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..1
+Next == /\ \E a \in 1..3 : a > x
+        /\ x' = 1";
+    assert_eq!(compare(spec, "", &[]), (2, 0, 0));
+    let spec = r"EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..1
+Next == /\ \A i \in 1..31 : (TRUE \/ TRUE)
+        /\ x' = 1
+OK == x = 0";
+    for (cfg, expected) in [("", 1), ("INVARIANT OK", 0)] {
+        let (m, r) = stage(spec, cfg, &[]);
+        let direct = lower(&m).unwrap();
+        let legacy = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
+        for module in [&direct, &legacy] {
+            let it = Interp::new(module).unwrap();
+            let mut ev = Events::default();
+            let n = it
+                .call("successors", &mut [state(&[0])], Some(&mut ev))
+                .unwrap();
+            assert_eq!(n.bits(), Some(1));
+            assert_eq!(
+                (ev.generated, ev.overflow, ev.states),
+                (1, expected, vec![state(&[1])])
+            );
+        }
+    }
+}
+
+#[test]
+fn fallible_view() {
+    let (m, r) = stage(
+        r"EXTENDS Naturals
+VARIABLE x
+Init == x = 1
+Next == x' = 0
+Key == 1 \div x",
+        "VIEW Key",
+        &[],
+    );
+    assert_eq!(compare_staged(&m, &r), (1, 0, 1));
 }
