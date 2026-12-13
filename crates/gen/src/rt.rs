@@ -16,9 +16,11 @@
 //! print's text is TLC's one-line form of the value, passed as bytes, with the integers left
 //! to the runtime; the runtime wraps it at 80 columns as TLC does
 
+use crate::stage::{StageExpr, expr::RuntimeOp};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use warpspec_lir::ir::HostFn;
 
 use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
@@ -416,10 +418,10 @@ pub struct RtModel {
 pub struct RtConstraint {
     pub stmts: Vec<crate::stage::Stmt>,
     /// Whether the conjuncts hold, which prunes the successor where they do not
-    pub holds: String,
+    pub holds: crate::stage::Root,
     /// The checks evaluating them raised, each of which stops the run where it fails, in
     /// evaluation order, with what it stops the run as
-    pub checks: Vec<(String, Kind)>,
+    pub checks: Vec<(crate::stage::Root, Kind)>,
     /// The temps of its effects, in evaluation order
     pub effects: Vec<String>,
 }
@@ -601,7 +603,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             When::Next => {
                 self.rt.note("TLCGet(\"level\")");
                 let past = past.unwrap_or(0);
-                let l = self.ti(cx, "rt::level()".into(), Some((1, max - past.max(0))));
+                let l = self.runtime_int(
+                    cx,
+                    RuntimeOp::Host(HostFn::Level, vec![]),
+                    Some((1, max - past.max(0))),
+                );
                 if past == 0 {
                     return Ok(l);
                 }
@@ -610,7 +616,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             When::Successor => {
                 self.rt.note("TLCGet(\"level\")");
-                let l = self.ti(cx, "rt::level()".into(), Some((0, max - 1)));
+                let l = self.runtime_int(
+                    cx,
+                    RuntimeOp::Host(HostFn::Level, vec![]),
+                    Some((0, max - 1)),
+                );
                 let V::I(l) = l else { unreachable!() };
                 self.ti(cx, format!("{l} + 1"), Some((1, max)))
             }
@@ -641,14 +651,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         // each read is its own call, so a write between two reads is seen; in Next a read the
         // slots of one state share reads once, as TLC evaluates a shared prefix once
         let fx = self.fx_id(cx);
-        let has = self.fresh(cx, "bool", format!("rt::reg_has({fx}, {i}i64)"));
+        let has = self.host(cx, HostFn::RegHas, [fx.clone(), format!("{i}i64").into()]);
         // TLCGet's `@Evaluation` override re-raises TLCGetSet's EvalException through
         // `Assert.fail`, a runtime exception, which TLC's search exits 75 on
         self.check(cx, has, Kind::Error(crate::stage::Raise::Core));
-        Ok(V::I(self.fresh(
+        Ok(V::I(self.host(
             cx,
-            "i64",
-            format!("rt::reg_get({fx}, {i}i64)"),
+            HostFn::RegGet,
+            [fx, format!("{i}i64").into()],
         )))
     }
 
@@ -701,10 +711,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         };
         if let Some(on) = self.effect_guard(cx)? {
             let fx = self.fx_id(cx);
-            let t = self.fresh(
+            let t = self.host(
                 cx,
-                "u64",
-                format!("rt::reg_set({on}, {fx}, {i}i64, {code})"),
+                HostFn::RegSet,
+                [on.into(), fx, format!("{i}i64").into(), code.into()],
             );
             Effects::push_run(cx, t);
         }
@@ -764,7 +774,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return Ok(());
         };
         let fx = self.fx_id(cx);
-        let tok = self.fresh(cx, "u64", format!("rt::pr_begin({on}, {fx})"));
+        let tok = self.host(cx, HostFn::PrBegin, [on.into(), fx]);
         let mut o = Out {
             tok,
             text: String::new(),
@@ -774,12 +784,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         for (i, v) in vals.iter().enumerate() {
             if i > 0 {
                 self.flush(cx, &mut o);
-                o.tok = self.fresh(cx, "u64", format!("rt::pr_next({}, true)", o.tok));
+                o.tok = self.host(cx, HostFn::PrNext, [o.tok.into(), StageExpr::raw("true")]);
             }
             self.print_value(cx, &mut o, "true", v)?;
         }
         self.flush(cx, &mut o);
-        let end = self.fresh(cx, "u64", format!("rt::pr_end({}, true)", o.tok));
+        let end = self.host(cx, HostFn::PrEnd, [o.tok.into(), StageExpr::raw("true")]);
         Effects::push_run(cx, end);
         Ok(())
     }
@@ -805,14 +815,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// it with an earlier one does not repeat it from the same state; 0 elsewhere, where each
     /// evaluation is its own. Inside a runtime loop the number is mixed with the iteration's,
     /// since each iteration evaluates the effect again
-    fn fx_id(&self, cx: &Cx) -> String {
+    fn fx_id(&self, cx: &Cx) -> StageExpr {
         if cx.when != When::Next {
-            return "0u64".into();
+            return StageExpr::raw("0u64");
         }
         let id = self.rt.next_fx();
         match &cx.fx_salt {
-            Some(salt) => format!("rt::fx_at({id}u64, {salt})"),
-            None => format!("{id}u64"),
+            Some(salt) => StageExpr::runtime(RuntimeOp::Effect(id, salt.clone())),
+            None => StageExpr::raw(format!("{id}u64")),
         }
     }
 
@@ -859,6 +869,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }))
     }
 
+    fn host<const N: usize>(&self, cx: &mut Cx, op: HostFn, args: [StageExpr; N]) -> String {
+        let ty = match op.sig().1 {
+            warpspec_lir::ir::Ty::Bool => "bool",
+            warpspec_lir::ir::Ty::Int(i) => i.rust_name(),
+            _ => unreachable!("host scalar"),
+        };
+        self.fresh_expr(cx, ty, StageExpr::runtime(RuntimeOp::Host(op, args.into())))
+    }
+
     /// A temp for `expr` that no other staging reuses, as each runtime call is its own
     pub(crate) fn fresh(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
         self.fresh_expr(cx, ty, crate::stage::StageExpr::raw(expr))
@@ -899,15 +918,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let mut b = [0u8; 8];
             b[..chunk.len()].copy_from_slice(chunk);
             let word = u64::from_le_bytes(b);
-            o.tok = self.fresh(
+            o.tok = self.host(
                 cx,
-                "u64",
-                format!(
-                    "rt::pr_text({}, {}, {word:#x}u64, {}u32)",
-                    o.tok,
-                    o.on,
-                    chunk.len()
-                ),
+                HostFn::PrText,
+                [
+                    o.tok.clone(),
+                    o.on.clone(),
+                    format!("{word:#x}u64"),
+                    format!("{}u32", chunk.len()),
+                ]
+                .map(StageExpr::raw),
             );
         }
     }
@@ -926,8 +946,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             V::C(c) => self.put(cx, o, on, &tlc_text(c)),
             V::I(c) => {
                 if !o.muted {
-                    self.flush(cx, o);
-                    o.tok = self.fresh(cx, "u64", format!("rt::pr_int({}, {on}, {c})", o.tok));
+                self.flush(cx, o);
+                o.tok = self.host(
+                    cx,
+                    HostFn::PrInt,
+                    [o.tok.clone(), on.into(), c.clone()].map(StageExpr::raw),
+                );
                 }
             }
             V::B(c) => {

@@ -1,8 +1,10 @@
 //! Scalar operands of staged roots and bindings
+mod arena;
+mod loops;
 use crate::stage::{
     Stmt,
     expr::{ExprKind, StageExpr},
-    scalar::{Op, Root},
+    scalar::{Op, Root, Wide},
     temp::Temp,
 };
 use std::collections::HashMap;
@@ -12,13 +14,38 @@ use warpspec_lir::{
 };
 
 #[derive(Clone, Default)]
-pub(super) struct Values(HashMap<Temp, Val>);
+pub(super) struct Values {
+    temps: HashMap<Temp, Val>,
+    cursor: Option<Val>,
+    scratch: Option<Val>,
+    iterations: HashMap<usize, Val>,
+    reached: Vec<Val>,
+}
 
 fn unsupported(s: &str) -> BuildError {
     BuildError::InvalidMeta(format!("unsupported staged scalar: {s:?}"))
 }
 
 impl Values {
+    pub(super) fn shared(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: Val,
+        block: &mut crate::emit::Block,
+        stmts: &[Stmt],
+    ) -> R<usize> {
+        let mut n = 0;
+        for st in stmts {
+            if let Some(expr) = block.bind(st) {
+                let def = Stmt::pure(st.name(), st.ty(), expr);
+                *self = std::mem::take(self).extend(b, s.clone(), None, &[def])?;
+                n += 1;
+            } else if let Some(alias) = block.alias(st.name()) {
+                self.temps.insert(st.name(), self.get(alias)?);
+            }
+        }
+        Ok(n)
+    }
     pub fn bind(b: &mut BlockBuilder<'_, '_>, state: Val, stmts: &[Stmt]) -> R<Self> {
         Self::transition(b, state, None, stmts)
     }
@@ -30,7 +57,7 @@ impl Values {
     ) -> R<Self> {
         Self::default().extend(b, state, next, stmts)
     }
-    fn extend(
+    pub(super) fn extend(
         mut self,
         b: &mut BlockBuilder<'_, '_>,
         state: Val,
@@ -39,10 +66,14 @@ impl Values {
     ) -> R<Self> {
         let vars = &mut self;
         for st in stmts {
+            if vars.temps.contains_key(&st.name()) {
+                continue;
+            }
             let ty = annotation(st.ty())?;
             let v = match st.expr().kind() {
                 ExprKind::Runtime(op, _) => vars.runtime(b, op, state.clone(), next.clone())?,
                 ExprKind::Temp(t) => vars.get(*t)?,
+                ExprKind::Scalar(_, ops) => vars.eval(ops, ty.clone(), Some(b))?,
                 ExprKind::Read {
                     source,
                     word,
@@ -66,13 +97,13 @@ impl Values {
             if *v.ty() != ty {
                 return Err(unsupported(st.ty()));
             }
-            vars.0
+            vars.temps
                 .insert(st.name(), b.let_val(&format!("v{}", st.name().0), v)?.get());
         }
         Ok(self)
     }
     fn get(&self, t: Temp) -> R<Val> {
-        self.0
+        self.temps
             .get(&t)
             .cloned()
             .ok_or_else(|| unsupported("unbound temp"))
@@ -90,7 +121,7 @@ impl Values {
         self.value(s, Ty::Int(Int::U64))
     }
     fn value(&self, s: &Root, ty: Ty) -> R<Val> {
-        self.eval(s.ops().ok_or_else(|| unsupported(s))?, ty)
+        self.eval(s.ops().ok_or_else(|| unsupported(s))?, ty, None)
     }
     fn operand(&self, e: &StageExpr, ty: Ty) -> R<Val> {
         match e.kind() {
@@ -101,16 +132,72 @@ impl Values {
                 }
                 Ok(v)
             }
-            ExprKind::Scalar(_, ops) => self.eval(ops, ty),
+            ExprKind::Runtime(op, _) => match **op {
+                crate::stage::expr::RuntimeOp::Lazy(k) => Ok(Val::u32(k)),
+                _ => Err(unsupported("nested runtime")),
+            },
+            ExprKind::Scalar(_, ops) => self.eval(ops, ty, None),
             _ => Err(unsupported(&e.to_string())),
         }
     }
-    fn eval(&self, ops: &[Op], ty: Ty) -> R<Val> {
+    fn eval(&self, ops: &[Op], ty: Ty, mut block: Option<&mut BlockBuilder<'_, '_>>) -> R<Val> {
         let mut stack = Vec::new();
         let pop = |s: &mut Vec<Operand>| s.pop().ok_or_else(|| unsupported("scalar arity"));
         for &op in ops {
             let v = match op {
                 Op::Temp(t) => self.get(t)?,
+                Op::Array(n) => {
+                    let start = stack
+                        .len()
+                        .checked_sub(n)
+                        .ok_or_else(|| unsupported("array arity"))?;
+                    Val::array(
+                        super::U64,
+                        stack
+                            .drain(start..)
+                            .map(|x: Operand| x.resolve(Some(Int::U64)))
+                            .collect::<R<_>>()?,
+                    )?
+                }
+                Op::Fill(n) => Val::fill(pop(&mut stack)?.resolve(Some(Int::U64))?, n),
+                Op::Wide(n, op) => {
+                    use warpspec_lir::build::words::Carrier;
+                    let b = block
+                        .as_deref_mut()
+                        .ok_or_else(|| unsupported("wide root without binding"))?;
+                    let w = Carrier::new(n)?;
+                    let rhs = pop(&mut stack)?;
+                    match op {
+                        Wide::Not => w.not(b, rhs.resolve(None)?)?,
+                        Wide::Convert(to) => {
+                            Carrier::conv(w, Carrier::new(to)?, b, rhs.resolve(None)?)?
+                        }
+                        Wide::And => {
+                            w.and(b, pop(&mut stack)?.resolve(None)?, rhs.resolve(None)?)?
+                        }
+                        Wide::Or => w.or(b, pop(&mut stack)?.resolve(None)?, rhs.resolve(None)?)?,
+                        Wide::Shl => w.shl_dyn(
+                            b,
+                            pop(&mut stack)?.resolve(None)?,
+                            rhs.resolve(Some(Int::U32))?,
+                        )?,
+                        Wide::Shr => w.shr_dyn(
+                            b,
+                            pop(&mut stack)?.resolve(None)?,
+                            rhs.resolve(Some(Int::U32))?,
+                        )?,
+                    }
+                }
+                Op::Cursor => self.cursor.clone().ok_or_else(|| unsupported("cursor"))?,
+                Op::Scratch => self
+                    .scratch
+                    .clone()
+                    .ok_or_else(|| unsupported("loop state"))?,
+                Op::Reached(k) => self
+                    .reached
+                    .get(k)
+                    .cloned()
+                    .ok_or_else(|| unsupported("loop level"))?,
                 Op::Bool(x) => Val::bool(x),
                 Op::Number(n, None) => {
                     stack.push(Operand::Literal(n));
@@ -124,7 +211,12 @@ impl Values {
                     Val::select(pop(&mut stack)?.resolve(None)?, yes, no)?
                 }
                 Op::Not => {
-                    let x = pop(&mut stack)?.resolve(None)?;
+                    let arg = pop(&mut stack)?;
+                    if let Operand::Literal(n) = arg {
+                        stack.push(Operand::Complement(n));
+                        continue;
+                    }
+                    let x = arg.resolve(None)?;
                     if *x.ty() == Ty::Bool {
                         x.logical_not()?
                     } else {
@@ -139,7 +231,7 @@ impl Values {
                         ));
                         continue;
                     }
-                    Operand::Value(x) => x.wrapping_neg()?,
+                    x => x.resolve(ty.int())?.wrapping_neg()?,
                 },
                 Op::Field(k) => pop(&mut stack)?.resolve(None)?.field(k)?,
                 Op::Index => {
@@ -179,6 +271,9 @@ impl Values {
 }
 
 fn annotation(s: &str) -> R<Ty> {
+    if s == "&[u32]" {
+        return Ok(Ty::Tuple(vec![super::U32, super::U64]));
+    }
     if s == "bool" {
         return Ok(Ty::Bool);
     }
@@ -197,12 +292,13 @@ fn annotation(s: &str) -> R<Ty> {
 // an unsuffixed literal takes its width from the other operand or its binding
 enum Operand {
     Literal(i128),
+    Complement(i128),
     Value(Val),
 }
 impl Operand {
     fn width(&self) -> Option<Int> {
         match self {
-            Self::Literal(_) => None,
+            Self::Literal(_) | Self::Complement(_) => None,
             Self::Value(v) => v.ty().int(),
         }
     }
@@ -211,6 +307,7 @@ impl Operand {
             Self::Literal(n) => {
                 Val::try_int(hint.ok_or_else(|| unsupported("ambiguous integer"))?, n)
             }
+            Self::Complement(n) => Self::Literal(n).resolve(hint)?.bit_not(),
             Self::Value(v) => Ok(v),
         }
     }
@@ -231,6 +328,97 @@ impl Values {
         use crate::stage::expr::RuntimeOp;
         use warpspec_lir::ir::ArenaFn;
         match op {
+            RuntimeOp::Recur { .. } | RuntimeOp::Witness { .. } => {
+                self.loop_value(b, op, state, next)
+            }
+            // the branch selected by a literal zero returns zero; its independent check
+            // decides whether TLC actually evaluates the invalid operation
+            RuntimeOp::ZeroQuotient(..) | RuntimeOp::ZeroRemainder(..) => Ok(Val::i64(0)),
+            RuntimeOp::Members(h) => {
+                Val::arena(ArenaFn::Members, vec![self.operand(h, super::U32)?])
+            }
+            RuntimeOp::MemberCount(ms) => self
+                .operand(ms, ArenaFn::Members.sig().1)?
+                .field(0)?
+                .field(1),
+            RuntimeOp::MemberAt(ms, at) => {
+                let slice = self.operand(ms, ArenaFn::Members.sig().1)?.field(0)?;
+                let at = self.operand(at, super::U64)?;
+                b.if_val(
+                    super::U32,
+                    at.clone().lt(slice.clone().field(1)?)?,
+                    |_| Val::arena(ArenaFn::At, vec![slice.field(0)?, at]),
+                    |_| Ok(Val::u32(0)),
+                )
+            }
+            RuntimeOp::Gcd(x, y) => {
+                let abs = |e| -> R<Val> {
+                    let x = self.operand(e, Ty::Int(Int::I64))?;
+                    Val::select(x.clone().lt(Val::i64(0))?, x.clone().wrapping_neg()?, x)
+                };
+                let a = b.let_val("a", abs(x)?)?;
+                let d = b.let_val("d", abs(y)?)?;
+                b.while_loop(d.get().ne(Val::i64(0))?, |b| {
+                    let t = b.let_val("rem", a.get().rem_trunc(d.get())?)?;
+                    b.assign_local(&a, d.get())?;
+                    b.assign_local(&d, t.get())
+                })?;
+                Ok(a.get())
+            }
+            RuntimeOp::NextSubset(x, y) => subset(
+                b,
+                self.operand(x, super::U64)?,
+                self.operand(y, super::U64)?,
+            ),
+            RuntimeOp::Wide { source, parts } => {
+                let s = match source {
+                    crate::stage::expr::StateSource::Current => state,
+                    crate::stage::expr::StateSource::Next => {
+                        next.ok_or_else(|| unsupported("next state"))?
+                    }
+                };
+                let (_, words) = s.ty().array().ok_or_else(|| unsupported("state"))?;
+                let mut xs = parts
+                    .iter()
+                    .map(|&(w, off, width)| {
+                        state::read(s.clone(), state::Leaf::new(words, w as u64, off, width)?)
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                if xs.len() == 2 {
+                    let hi = xs.remove(1).cast(Int::U128)?.shift_left(Val::u32(64))?;
+                    xs.remove(0).cast(Int::U128)?.bit_or(hi)
+                } else {
+                    Val::array(super::U64, xs)
+                }
+            }
+            RuntimeOp::JavaNot(n) => {
+                let x = self.operand(n, Ty::Int(Int::I64))?.cast(Int::I32)?;
+                let dist = Val::intrinsic(Intrinsic::LeadingZeros, vec![x.clone()])?
+                    .wrapping_sub(Val::u32(1))?
+                    .bit_and(Val::u32(31))?;
+                x.bit_not()?
+                    .bit_and(Val::try_int(Int::I32, i32::MAX.into())?.shift_right(dist)?)?
+                    .cast(Int::I64)
+            }
+            RuntimeOp::Host(op, args) => {
+                let args = args
+                    .iter()
+                    .zip(op.sig().0)
+                    .map(|(x, t)| match x.kind() {
+                        ExprKind::Runtime(op, _) => self.effect(b, op),
+                        _ => self.operand(x, t),
+                    })
+                    .collect::<R<_>>()?;
+                Val::host(*op, args)
+            }
+            RuntimeOp::Lazy(k) => Ok(Val::u32(*k)),
+            RuntimeOp::Lookup { table, code, last } => {
+                let mut i = self.operand(code, super::U64)?;
+                if let Some(last) = last {
+                    i = Val::intrinsic(Intrinsic::Min, vec![i, Val::u64(*last as u64)])?;
+                }
+                b.const_val(&format!("UH{table}"))?.index(i)
+            }
             RuntimeOp::Match { index, ranges } => {
                 let index = b.once("code", self.operand(index, super::U64)?)?;
                 let found = b.let_val("found", Val::bool(false))?;
@@ -301,46 +489,13 @@ impl Values {
                     |_| Ok(Val::tuple(vec![unused, Val::bool(true)])),
                 )
             }
-            RuntimeOp::Quantify {
-                all,
-                domain,
-                elem,
-                body,
-                checks,
-                flags,
-                predicate,
-            } => {
-                let members = Val::arena(
-                    ArenaFn::Members,
-                    vec![self.operand(domain, Ty::Int(Int::U32))?],
-                )?;
-                let members = b.let_val("members", members)?;
-                let slice = members.get().field(0)?;
-                let acc = b.let_val("acc", Val::bool(*all))?;
-                let oks = (0..*flags)
-                    .map(|k| b.let_val(&format!("ok{k}"), Val::bool(true)))
-                    .collect::<R<Vec<_>>>()?;
-                b.for_range_val("member", Val::u64(0), slice.clone().field(1)?, |b, i| {
-                    let item = Val::arena(ArenaFn::At, vec![slice.field(0)?, i])?;
-                    let mut vars = self.clone();
-                    vars.0.insert(*elem, b.let_val("elem", item)?.get());
-                    let vars = vars.extend(b, state, next, body)?;
-                    for (check, k) in checks {
-                        b.guard(vars.operand(check, Ty::Bool)?, |b| {
-                            b.assign_local(&oks[*k], Val::bool(false))?;
-                            b.break_loop()
-                        })?;
-                    }
-                    let value = vars.operand(predicate, Ty::Bool)?;
-                    b.if_then(value.ne(Val::bool(*all))?, |b| {
-                        b.assign_local(&acc, Val::bool(!all))?;
-                        b.break_loop()
-                    })
-                })?;
-                let mut result = vec![acc.get(), members.get().field(1)?, Val::bool(true)];
-                result.extend(oks.iter().map(|x| x.get()));
-                Ok(Val::tuple(result))
-            }
+            RuntimeOp::Construct(c, g) => self.construct(b, c, g.as_ref()),
+            RuntimeOp::IsTuple(h, n) => Val::arena(
+                ArenaFn::IsTuple,
+                vec![self.operand(h, super::U32)?, Val::u64(*n as u64)],
+            ),
+            RuntimeOp::Fold { .. } => self.fold(b, op, state, next),
+            RuntimeOp::Iteration(..) | RuntimeOp::Effect(..) => self.effect(b, op),
         }
     }
 }
@@ -437,4 +592,107 @@ impl Values {
             }
         }
     }
+}
+
+impl Values {
+    pub(super) fn with_cursor(cursor: Option<Val>) -> Self {
+        Self {
+            cursor,
+            ..Self::default()
+        }
+    }
+    pub(super) fn advance(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        s: Val,
+        cursor: &warpspec_lir::build::StagedLocal,
+        levels: &[crate::stage::Level],
+    ) -> R<()> {
+        let mut on = Val::bool(true);
+        for level in levels {
+            on = b
+                .let_val("reached", on.and(self.operand(&level.has, Ty::Bool)?)?)?
+                .get();
+            self.reached.push(on.clone());
+        }
+        let adv = b.let_val("advanced", Val::bool(false))?;
+        for (j, l) in levels.iter().enumerate().rev() {
+            b.if_then(adv.get().logical_not()?, |b| {
+                let nx = b.if_val(
+                    super::U64,
+                    self.reached[j].clone(),
+                    |b| match l.next.kind() {
+                        ExprKind::Runtime(op, _) => self.runtime(b, op, s.clone(), None),
+                        _ => self.operand(&l.next, super::U64),
+                    },
+                    |_| Ok(Val::u64(0)),
+                )?;
+                let nx = b.let_val("next", nx)?;
+                b.assign(cursor.place().index(Val::u64(j as u64))?, nx.get())?;
+                b.assign_local(&adv, nx.get().ne(Val::u64(0))?)
+            })?;
+        }
+        Ok(())
+    }
+    pub(super) fn reached(&self, depth: usize) -> R<Val> {
+        if depth == 0 {
+            return Ok(Val::bool(true));
+        }
+        self.reached
+            .get(depth - 1)
+            .cloned()
+            .ok_or_else(|| unsupported("family depth"))
+    }
+}
+
+// TLC enumerates subsets by cardinality, then lexicographically within a size
+fn subset(b: &mut BlockBuilder<'_, '_>, sub: Val, avail: Val) -> R<Val> {
+    let top = |x| Val::u32(63).wrapping_sub(Val::intrinsic(Intrinsic::LeadingZeros, vec![x])?);
+    let lower = |k| Val::u64(1).shift_left(k)?.wrapping_sub(Val::u64(1));
+    let free = avail.clone().bit_and(sub.clone().bit_not()?)?;
+    let below = b.once(
+        "below",
+        sub.clone()
+            .bit_and(lower(top(free.bit_or(Val::u64(1))?)?)?)?,
+    )?;
+    let grow = b.once("grow", below.clone().eq(Val::u64(0))?)?;
+    let p = b.once("p", Val::select(grow.clone(), Val::u32(0), top(below)?)?)?;
+    let above = b.once(
+        "above",
+        Val::u64(2)
+            .shift_left(p.clone())?
+            .wrapping_sub(Val::u64(1))?
+            .bit_not()?,
+    )?;
+    let rest = b.once("rest", avail.clone().bit_and(above.clone())?)?;
+    let low_bit = |x: Val| x.clone().bit_and(x.wrapping_neg()?);
+    let q = low_bit(rest.clone())?;
+    let out = b.let_val(
+        "subset",
+        Val::select(
+            grow.clone(),
+            Val::u64(0),
+            sub.clone().bit_and(lower(p)?)?.bit_or(q.clone())?,
+        )?,
+    )?;
+    let from = b.let_val(
+        "from",
+        Val::select(grow.clone(), avail.clone(), rest.bit_and(q.bit_not()?)?)?,
+    )?;
+    let ones = |x| Val::intrinsic(Intrinsic::CountOnes, vec![x]);
+    let count = Val::select(
+        grow,
+        ones(sub.clone())?.wrapping_add(Val::u32(1))?,
+        ones(sub.clone().bit_and(above)?)?,
+    )?;
+    b.for_range_val("i", Val::u32(0), count, |b, _| {
+        let bit = low_bit(from.get())?;
+        b.assign_local(&out, out.get().bit_or(bit.clone())?)?;
+        b.assign_local(&from, from.get().bit_and(bit.bit_not()?)?)
+    })?;
+    Val::select(
+        sub.eq(avail)?,
+        Val::u64(0),
+        out.get().bit_or(Val::u64(1 << 63))?,
+    )
 }

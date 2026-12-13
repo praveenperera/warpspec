@@ -1,8 +1,8 @@
 //! Walk the canonicalizer's tables without expanding the group into code
 use super::Canon;
 use warpspec_lir::{
-    build::{BuildError, BuildResult as R, ModuleBuilder, StagedVal as V},
-    ir::{Int, Pass, Ty},
+    build::{BlockBuilder, BuildResult as R, ModuleBuilder, StagedLocal, StagedVal as V, state},
+    ir::{ArenaFn, Int, Pass, Ty},
 };
 
 fn table(out: &mut ModuleBuilder, name: &str, items: impl Iterator<Item = u64>) -> R<V> {
@@ -24,11 +24,6 @@ fn field(src: V, w: V, off: V, mask: V) -> R<V> {
 
 pub(crate) fn canon(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> {
     let t = &plan.tables;
-    if !t.sorts.is_empty() || !t.dyns.is_empty() {
-        return Err(BuildError::InvalidLayout(
-            "sparse or interned symmetry".into(),
-        ));
-    }
     let ty = Ty::Array(Box::new(Ty::Int(Int::U64)), words);
     let offsets = |out: &mut ModuleBuilder, name, xs: &[usize]| {
         table(out, name, xs.iter().map(|&x| x as u64))
@@ -69,6 +64,38 @@ pub(crate) fn canon(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
     let co = column!("SYM_CO", t.conds, r, r.off);
     let cm = column!("SYM_CM", t.conds, r, crate::stage::mask(r.width));
     let codes = column!("SYM_CODES", t.conds, r, r.mask);
+    let dyns = if t.dyns.is_empty() {
+        None
+    } else {
+        Some((
+            offsets(out, "SYM_DYN_AT", &t.dyn_at)?,
+            column!("SYM_DW", t.dyns, r, r.0),
+            column!("SYM_DO", t.dyns, r, r.1),
+            column!("SYM_DTO", t.dyns, r, r.2),
+            column!("SYM_D0", t.dyns, r, r.3),
+            column!("SYM_D1", t.dyns, r, r.4),
+        ))
+    };
+    let mut sorts = vec![];
+    for (j, (n, slots)) in t.sorts.values().enumerate() {
+        let at = state::Leaf::new(words, n.w as u64, n.off, n.width)?;
+        let ws = table(
+            out,
+            &format!("SYM_SLOT_W{j}"),
+            slots.iter().map(|p| p.w as u64),
+        )?;
+        let offs = table(
+            out,
+            &format!("SYM_SLOT_OFF{j}"),
+            slots.iter().map(|p| p.off as u64),
+        )?;
+        let masks = table(
+            out,
+            &format!("SYM_SLOT_MASK{j}"),
+            slots.iter().map(|p| crate::stage::mask(p.width)),
+        )?;
+        sorts.push((at, slots.len() as u64, ws, offs, masks));
+    }
     out.meta_mut().symmetry = true;
     out.func("canon", ty.clone(), false, |f| {
         let s = f.param("s", ty, Pass::Ref)?;
@@ -86,7 +113,9 @@ pub(crate) fn canon(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
                     b.for_range_val("word", V::u64(0), V::u64(words), |b, w| {
                         let g = b.once(
                             "group",
-                            k.wrapping_mul(V::u64(words))?.wrapping_add(w.clone())?,
+                            k.clone()
+                                .wrapping_mul(V::u64(words))?
+                                .wrapping_add(w.clone())?,
                         )?;
                         let x = b.let_val("bits", V::u64(0))?;
                         let (first, last) = range(&shifts, &g)?;
@@ -123,8 +152,42 @@ pub(crate) fn canon(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
                                 b.assign_local(&x, x.get().bit_or(mapped)?)
                             })
                         })?;
+                        if let Some((at, sw, so, dst, c0, c1)) = &dyns {
+                            let (a, z) = range(at, &g)?;
+                            b.for_range_val("handle", a, z, |b, i| {
+                                let at = |col: &V| col.clone().index(i.clone());
+                                let on = b.let_val("on", V::bool(true))?;
+                                b.for_range_val("condition", at(c0)?, at(c1)?, |b, c| {
+                                    let read = |col: &V| col.clone().index(c.clone());
+                                    let index =
+                                        field(src.get(), read(&cw)?, read(&co)?, read(&cm)?)?;
+                                    let bit =
+                                        read(&codes)?.shift_right(index)?.bit_and(V::u64(1))?;
+                                    b.assign_local(&on, on.get().and(bit.ne(V::u64(0))?)?)
+                                })?;
+                                b.if_then(on.get(), |b| {
+                                    let h = field(
+                                        src.get(),
+                                        at(sw)?,
+                                        at(so)?,
+                                        V::u64(u32::MAX.into()),
+                                    )?
+                                    .cast(Int::U32)?;
+                                    let perm = V::arena(
+                                        ArenaFn::Permute,
+                                        vec![h, k.clone().cast(Int::U32)?],
+                                    )?
+                                    .cast(Int::U64)?;
+                                    b.assign_local(&x, x.get().bit_or(perm.shift_left(at(dst)?)?)?)
+                                })
+                            })?;
+                        }
                         b.assign(image.place().index(w)?, x.get())
                     })?;
+                    for (at, n, ws, off, masks) in &sorts {
+                        let size = b.let_val("size", state::read(image.get(), *at)?)?;
+                        sort(b, &image, size.get(), *n, ws, off, masks)?;
+                    }
                     b.if_then(image.get().lt(best.get())?, |b| {
                         b.assign_local(&best, image.get())
                     })
@@ -132,5 +195,63 @@ pub(crate) fn canon(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
             },
         )?;
         b.ret(best.get())
+    })
+}
+
+pub(crate) fn permutations(plan: &Canon) -> Vec<Vec<(String, String)>> {
+    if plan.tables.dyns.is_empty() {
+        return vec![];
+    }
+    plan.group
+        .iter()
+        .map(|p| p.iter().map(|(a, b)| (a.clone(), b.clone())).collect())
+        .collect()
+}
+
+// only occupied keys take part in insertion sort; padding is canonical zero
+fn sort(
+    b: &mut BlockBuilder<'_, '_>,
+    image: &StagedLocal,
+    size: V,
+    n: u64,
+    ws: &V,
+    off: &V,
+    masks: &V,
+) -> R<()> {
+    let read = |i: V| {
+        field(
+            image.get(),
+            ws.clone().index(i.clone())?,
+            off.clone().index(i.clone())?,
+            masks.clone().index(i)?,
+        )
+    };
+    let store = |b: &mut BlockBuilder<'_, '_>, i: V, v: V| {
+        let place = image.place().index(ws.clone().index(i.clone())?)?;
+        let shift = off.clone().index(i.clone())?;
+        let mask = masks.clone().index(i)?.shift_left(shift.clone())?;
+        b.assign(
+            place.clone(),
+            place
+                .get()
+                .bit_and(mask.bit_not()?)?
+                .bit_or(v.shift_left(shift)?)?,
+        )
+    };
+    b.for_range_val("slot", V::u64(0), V::u64(n), |b, i| {
+        b.if_then(i.clone().ge(size)?, |b| {
+            store(b, i.clone(), V::u64(0))?;
+            b.continue_loop()
+        })?;
+        let x = b.let_val("key", read(i.clone())?)?;
+        let j = b.let_val("pos", i)?;
+        b.while_loop(j.get().gt(V::u64(0))?, |b| {
+            let prev = j.get().wrapping_sub(V::u64(1))?;
+            let y = b.let_val("previous", read(prev.clone())?)?;
+            b.if_then(y.get().le(x.get())?, |b| b.break_loop())?;
+            store(b, j.get(), y.get())?;
+            b.assign_local(&j, prev)
+        })?;
+        store(b, j.get(), x.get())
     })
 }

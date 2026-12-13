@@ -6,7 +6,7 @@ use warpspec_gen::direct_lir::{lower, reference_source, stage_model};
 use warpspec_lir::{
     Dialect,
     interp::{Interp, Sink, Value},
-    ir::{Int, Module},
+    ir::{HostFn, Int, Module},
 };
 
 #[derive(Debug, Default, PartialEq)]
@@ -14,6 +14,7 @@ struct Events {
     generated: usize,
     overflow: usize,
     states: Vec<Value>,
+    pruned: Vec<u32>,
 }
 impl Sink for Events {
     fn generated(&mut self) {
@@ -471,6 +472,7 @@ All == \A i \in x : i # 3
         let mut host = CorpusHost {
             arena: Some(Arena::new(module.intern.as_ref().unwrap())),
             events: Events::default(),
+            rt: TestRuntime::default(),
         };
         let it = Interp::new(module).unwrap();
         let s = state(&module.meta.init);
@@ -489,6 +491,7 @@ All == \A i \in x : i # 3
             Events {
                 generated: 1,
                 overflow: 0,
+                pruned: vec![],
                 states: vec![state(&direct.meta.init)]
             }
         )
@@ -551,8 +554,8 @@ fn regression_specs() {
 }
 
 #[test]
-fn refuses_effectful_models() {
-    let (m, _) = stage(
+fn print_events_are_ordered() {
+    let (m, r) = stage(
         r"EXTENDS TLC
 VARIABLE x
 Init == x = FALSE
@@ -560,8 +563,26 @@ Next == /\ PrintT(x) /\ x' = ~x",
         "",
         &[],
     );
-    let warpspec_gen::direct_lir::DirectLowerUnsupported(reason) = lower(&m).unwrap_err();
-    assert!(reason.contains("host effects"), "{reason}");
+    let d = lower(&m).unwrap();
+    let old = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
+    assert!(d.meta.runtime && d.meta.prints);
+    for module in [&d, &old] {
+        let mut host = CorpusHost {
+            rt: TestRuntime::default(),
+            events: Events::default(),
+            arena: None,
+        };
+        let n = Interp::new(module)
+            .unwrap()
+            .call("successors", &mut [state(&[0])], Some(&mut host))
+            .unwrap();
+        assert_eq!(n.bits(), Some(1));
+        assert_eq!(host.events.states, vec![state(&[1])]);
+        assert_eq!(host.rt.calls.first().unwrap().0, HostFn::ExpandBegin);
+        assert_eq!(host.rt.calls.last().unwrap().0, HostFn::PrEnd);
+        assert!(host.rt.calls.iter().any(|(f, args)| *f == HostFn::PrText
+            && args[2].bits() == Some(u64::from_le_bytes(*b"FALSE\0\0\0").into())));
+    }
 }
 
 #[test]
@@ -748,52 +769,22 @@ fn compare_corpus() {
             eprintln!("not staged");
             continue;
         };
-        let direct = match lower(&m) {
-            Ok(d) => d,
-            Err(e) => {
-                unsupported += 1;
-                eprintln!("direct refusal: {e}");
-                continue;
-            }
-        };
-        let old = match warpspec_lir::lower(&reference_source(&m, &r)) {
-            Ok(d) => d,
-            Err(e) => {
-                bridge += 1;
-                eprintln!("bridge refusal: {e}");
-                continue;
-            }
+        let direct = lower(&m);
+        let old = warpspec_lir::lower(&reference_source(&m, &r));
+        if let Err(e) = &direct {
+            unsupported += 1;
+            eprintln!("direct refusal: {e}");
+        }
+        if let Err(e) = &old {
+            bridge += 1;
+            eprintln!("bridge refusal: {e}");
+        }
+        let (Ok(direct), Ok(old)) = (direct, old) else {
+            continue;
         };
         assert_eq!(direct.meta, old.meta, "{spec:?}");
         assert_eq!(direct.intern, old.intern, "{spec:?}");
-        let run = |module: &Module| {
-            let it = Interp::new(module).unwrap().with_stack_budget(32 << 20);
-            let mut host = CorpusHost {
-                events: Events::default(),
-                arena: module.intern.as_ref().map(warpspec_cranelift::Arena::new),
-            };
-            let mut outputs = vec![];
-            if let Some(words) = m.init.first() {
-                let s = state(words);
-                let mut call = |name: &str, mut args: Vec<Value>| {
-                    let v = it
-                        .call(name, &mut args, Some(&mut host))
-                        .unwrap_or_else(|e| panic!("{spec:?} {name}: {e:?}"));
-                    outputs.push((v, args));
-                };
-                for name in ["enabled", "fingerprint", "invariants_hold", "successors"] {
-                    call(name, vec![s.clone()]);
-                }
-                for i in 0..m.slots.len() {
-                    call(
-                        "fault",
-                        vec![s.clone(), s.clone(), Value::int(Int::U32, i as i128)],
-                    );
-                }
-            }
-            (outputs, host.events)
-        };
-        assert_eq!(run(&direct), run(&old), "{spec:?}");
+        compare_hooks(&m, &direct, &old, spec, false);
         compared += 1;
         eprintln!("matched");
     }
@@ -802,16 +793,20 @@ fn compare_corpus() {
         specs.len()
     );
     assert!(
-        compared >= 414,
+        compared >= 567 && unsupported == 0 && bridge == 0 && compared + staging == specs.len(),
         "regression coverage fell to {compared} pairs"
     );
 }
 
 struct CorpusHost {
+    rt: TestRuntime,
     events: Events,
     arena: Option<std::sync::Arc<warpspec_cranelift::Arena>>,
 }
 impl Sink for CorpusHost {
+    fn runtime(&mut self, f: HostFn, args: &[Value]) -> Result<Value, warpspec_lir::interp::Error> {
+        Ok(self.rt.call(f, args))
+    }
     fn generated(&mut self) {
         self.events.generated()
     }
@@ -822,7 +817,7 @@ impl Sink for CorpusHost {
         self.events.emit(s)
     }
     fn pruned(&mut self, k: u32) {
-        self.events.pruned(k)
+        self.events.pruned.push(k)
     }
     fn arena(
         &mut self,
@@ -835,4 +830,350 @@ impl Sink for CorpusHost {
             .eval(op, args)
             .map_err(warpspec_lir::interp::Error::Malformed)
     }
+}
+
+fn compare_hooks(
+    m: &warpspec_gen::Model,
+    direct: &Module,
+    old: &Module,
+    spec: &std::path::Path,
+    optimized: bool,
+) {
+    match (&direct.live, &old.live) {
+        (warpspec_lir::ir::Liveness::Lowered(a), warpspec_lir::ir::Liveness::Lowered(b)) => {
+            assert_eq!(a.tables, b.tables, "{spec:?}")
+        }
+        (a, b) => assert_eq!(a, b, "{spec:?}"),
+    }
+    let run = |module: &Module| {
+        let it = Interp::new(module).unwrap().with_stack_budget(32 << 20);
+        let mut host = CorpusHost {
+            events: Events::default(),
+            rt: TestRuntime::default(),
+            arena: module.intern.as_ref().map(warpspec_cranelift::Arena::new),
+        };
+        let mut outputs = vec![];
+        if module.meta.runtime {
+            outputs.push((
+                it.call("rt_start", &mut [], Some(&mut host)).unwrap(),
+                vec![],
+            ));
+        }
+        if let Some(words) = m.init.first() {
+            let s = state(words);
+            let mut call = |name: &str, mut args: Vec<Value>| {
+                let v = it
+                    .call(name, &mut args, Some(&mut host))
+                    .unwrap_or_else(|e| panic!("{spec:?} {name}: {e:?}"));
+                outputs.push((v, args));
+            };
+            for name in ["enabled", "fingerprint", "invariants_hold", "successors"] {
+                call(name, vec![s.clone()]);
+            }
+            if let warpspec_lir::ir::Liveness::Lowered(l) = &module.live {
+                let empty = state(&vec![0; l.state_words() as usize]);
+                call("live_init", vec![s.clone(), empty.clone()]);
+                if module.meta.view {
+                    call("live_tableau", vec![s.clone(), empty.clone()]);
+                }
+                for flag in [false, true] {
+                    call(
+                        "live_state",
+                        vec![s.clone(), Value::Bool(flag), empty.clone()],
+                    );
+                    call(
+                        "live_step",
+                        vec![
+                            s.clone(),
+                            s.clone(),
+                            Value::Bool(flag),
+                            state(&vec![0; l.step_words() as usize]),
+                        ],
+                    );
+                }
+                call("live_step_fault", vec![s.clone(), s.clone()]);
+                for k in 0..l.state_atoms + l.step_atoms {
+                    call(
+                        "live_atom_fault",
+                        vec![s.clone(), s.clone(), Value::int(Int::U32, k.into())],
+                    );
+                }
+            }
+            let depth = m
+                .slots
+                .iter()
+                .map(|x| x.cx.family.len())
+                .max()
+                .unwrap_or_default();
+            for i in 0..m.slots.len() {
+                let mut args = vec![s.clone(), s.clone(), Value::int(Int::U32, i as i128)];
+                if depth > 0 {
+                    args.push(state(&vec![0; depth]));
+                }
+                call("fault", args);
+            }
+        }
+        (outputs, host.events, host.rt.calls)
+    };
+    let expected = run(old);
+    assert_eq!(run(direct), expected, "{spec:?}");
+    if optimized {
+        for module in [direct, old] {
+            assert_eq!(
+                run(&warpspec_lir::opt::optimize(module)),
+                expected,
+                "{spec:?}"
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct TestRuntime {
+    calls: Vec<(HostFn, Vec<Value>)>,
+    regs: std::collections::HashMap<i64, i64>,
+    reads: std::collections::HashMap<u64, Option<i64>>,
+    done: HashSet<u64>,
+}
+impl TestRuntime {
+    fn call(&mut self, f: HostFn, args: &[Value]) -> Value {
+        self.calls.push((f, args.to_vec()));
+        let a = |i: usize| args[i].bits().unwrap() as u64;
+        match f {
+            HostFn::ExpandBegin => {
+                self.reads.clear();
+                self.done.clear();
+            }
+            HostFn::Level => return Value::int(Int::I64, 1),
+            HostFn::RegSet => {
+                if a(0) != 0 && (a(1) == 0 || self.done.insert(a(1))) {
+                    self.regs.insert(a(2) as i64, a(3) as i64);
+                }
+            }
+            HostFn::RegHas | HostFn::RegGet => {
+                let current = self.regs.get(&(a(1) as i64)).copied();
+                let val = if a(0) == 0 {
+                    current
+                } else {
+                    *self.reads.entry(a(0)).or_insert(current)
+                };
+                return if f == HostFn::RegHas {
+                    Value::Bool(val.is_some())
+                } else {
+                    Value::int(Int::I64, val.unwrap_or_default().into())
+                };
+            }
+            HostFn::PrBegin | HostFn::PrText | HostFn::PrInt | HostFn::PrNext | HostFn::PrEnd => {}
+            _ => panic!("unexpected runtime call {f:?}"),
+        }
+        Value::int(Int::U64, 0)
+    }
+}
+
+thread_local! {
+    static RUNTIME:std::cell::RefCell<TestRuntime>=std::cell::RefCell::default();
+}
+
+fn jit_runtime() -> warpspec_cranelift::Runtime {
+    // the test runtime records exactly the same typed calls as the interpreter sink
+    macro_rules! entry {
+        ($name:ident,$op:ident, $ret:ty, $($x:ident:$ty:ty),*)=>{
+            extern "C" fn $name($($x:$ty),*)->$ret {
+                let op=HostFn::$op;
+                let args=op.sig().0.into_iter().zip([$($x as i128),*] as [i128; _]).map(|(ty,n)|match ty {
+                    warpspec_lir::ir::Ty::Bool=>Value::Bool(n!=0),
+                    warpspec_lir::ir::Ty::Int(i)=>Value::int(i,n),
+                    _=>unreachable!()
+                }).collect::<Vec<_>>();
+                RUNTIME.with_borrow_mut(|rt|rt.call(op,&args).bits().unwrap() as $ret)
+            }
+        }
+    }
+    entry!(level, Level, i64,);
+    entry!(has,RegHas,u8,x:u64,i:i64);
+    entry!(get,RegGet,i64,x:u64,i:i64);
+    entry!(set,RegSet,u64,on:u8,x:u64,i:i64,v:i64);
+    entry!(begin,PrBegin,u64,on:u8,x:u64);
+    entry!(text,PrText,u64,t:u64,on:u8,w:u64,n:u32);
+    entry!(int,PrInt,u64,t:u64,on:u8,v:i64);
+    entry!(next,PrNext,u64,t:u64,on:u8);
+    entry!(end,PrEnd,u64,t:u64,on:u8);
+    entry!(expand, ExpandBegin, u64,);
+    // safety: the functions above have the C ABI of HostFn::ALL, with Boolean arguments in i8
+    unsafe {
+        warpspec_cranelift::Runtime::new(
+            [
+                level as *const (),
+                has as *const (),
+                get as *const (),
+                set as *const (),
+                begin as *const (),
+                text as *const (),
+                int as *const (),
+                next as *const (),
+                end as *const (),
+                expand as *const (),
+            ]
+            .map(|p| p as usize),
+        )
+    }
+}
+
+fn compare_backends(name: &str, d: &Module, old: &Module) {
+    use warpspec_cranelift::{CompiledModel, Hosts, LiveModel, StateBuf, TracedModel};
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        let emit = |m: &Module| {
+            warpspec_lir::lower_module(m.clone(), name, dialect)
+                .map(|gpu| {
+                    assert!(!gpu.code.is_empty());
+                    (gpu.meta, gpu.live_off)
+                })
+                .map_err(|e| e.kind)
+        };
+        assert_eq!(emit(d), emit(old), "{name}");
+    }
+    let run = |m: &Module| {
+        RUNTIME.with_borrow_mut(|rt| *rt = TestRuntime::default());
+        let hosts = Hosts::new(m, m.meta.runtime.then(jit_runtime));
+        let jit = CompiledModel::compile_in(m, &hosts).unwrap();
+        let trace = TracedModel::compile_with(m, &hosts).unwrap();
+        let live = LiveModel::compile_with(m, &hosts).unwrap();
+        if let Some(start) = jit.entry_points().rt_start {
+            // safety: the compiled model owns the entry point for this call
+            assert_eq!(unsafe { start() }, 0);
+        }
+        let mut results = vec![];
+        let mut pending: VecDeque<_> = m
+            .meta
+            .init
+            .chunks_exact(jit.words())
+            .take(2)
+            .map(<[_]>::to_vec)
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(s) = pending.pop_front() {
+            if !seen.insert(s.clone()) {
+                continue;
+            }
+            let mut buf = StateBuf::new(jit.words());
+            let n = jit.successors(&s, &mut buf);
+            let mut edges = vec![];
+            trace.traced_successors(&s, &mut |k, t| edges.push((k, t.to_vec())));
+            let first = trace.first_failure(&s, None);
+            let atoms = live.as_ref().map(|l| {
+                let mut state = vec![0; l.state_words()];
+                let mut step = vec![0; l.step_words()];
+                let a = l.live_state(&s, true, &mut state);
+                let b = l.live_step(&s, &s, true, &mut step);
+                (a, b, state, step, l.step_fault(&s, &s))
+            });
+            results.push((
+                jit.invariants_hold(&s),
+                jit.fingerprint(&s),
+                jit.fingerprint_hi(&s),
+                n,
+                buf.generated_count(),
+                buf.overflow_count(),
+                buf.words().to_vec(),
+                buf.events().to_vec(),
+                edges,
+                first,
+                atoms,
+            ));
+            if results.len() >= 4 {
+                break;
+            }
+            pending.extend(
+                buf.words()
+                    .chunks_exact(jit.words())
+                    .take(4)
+                    .map(<[_]>::to_vec),
+            );
+        }
+        assert!(m.meta.init.is_empty() || !results.is_empty());
+        (
+            results,
+            RUNTIME.with_borrow_mut(|rt| std::mem::take(&mut rt.calls)),
+        )
+    };
+    assert_eq!(run(d), run(old), "{name}");
+}
+
+#[test]
+fn staged_backend_parity() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
+            for name in [
+                "JavaBits",
+                "DyadicMsgs",
+                "RecTailLoop",
+                "AngleWitness",
+                "SeqTailWord",
+                "TraceWideSeq",
+                "RuntimeRegisterIf",
+                "RuntimePrintPrunedFamily",
+                "InternLoopEffects",
+                "InternLazyProduct",
+                "InternLive",
+                "InternShapes",
+                "FamilyLoops",
+                "FamilyCut",
+                "InternActionNest",
+                "LiveInitPropOrder",
+                "LiveSquareOrder",
+                "LiveStepEvalArena",
+                "SymSparse",
+                "InternSymSeqs",
+                "InitPrunedInvError",
+                "LiveInitPruneDiv",
+                "SpillAllPruned",
+                "LazyConstDom",
+                "LazyMemoCheck",
+            ] {
+                eprintln!("checking {name}");
+                let spec = dir.join(format!("{name}.tla"));
+                let (m, r) = stage_model([
+                    "gen".into(),
+                    spec.clone(),
+                    spec.with_extension("cfg"),
+                    "out.rs".into(),
+                ])
+                .unwrap();
+                let source = reference_source(&m, &r);
+                let d = lower(&m).unwrap();
+                let (d, old) = if d.meta.pruned_checks {
+                    (
+                        warpspec_gen::direct_lir::lower_checking_pruned(&m).unwrap(),
+                        warpspec_lir::rust::lower_checking_pruned(&source).unwrap(),
+                    )
+                } else {
+                    (d, warpspec_lir::lower(&source).unwrap())
+                };
+                assert_eq!(d.meta, old.meta, "{name}");
+                assert_eq!(d.intern, old.intern, "{name}");
+                if !m.init_pruned.is_empty() {
+                    let direct = warpspec_lir::pruned::Decoder::new(&d).unwrap();
+                    let reference = warpspec_lir::pruned::Decoder::new(&old).unwrap();
+                    let expected = if name == "InitPrunedInvError" {
+                        vec![warpspec_abi::INV_EVAL_ERROR | 1; 2]
+                    } else {
+                        vec![1]
+                    };
+                    assert_eq!(d.meta.init_pruned, expected);
+                    for (j, p) in m.init_pruned.iter().enumerate() {
+                        for i in 0..p.vals.len() {
+                            assert!(!direct.init_var(j, i).is_empty());
+                            assert_eq!(direct.init_var(j, i), reference.init_var(j, i));
+                        }
+                    }
+                }
+                compare_hooks(&m, &d, &old, &spec, true);
+                compare_backends(name, &d, &old);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -37,7 +37,7 @@ use member::{Members, Search};
 pub(crate) use nested::NestedReps;
 use nested::join_nested;
 pub(crate) use stored::Over;
-mod rec;
+pub(crate) mod rec;
 mod set_build;
 mod words;
 use map::holds_map;
@@ -1510,7 +1510,7 @@ pub struct Cx {
     pub effects: crate::rt::Effects,
     /// Inside a runtime loop: the code of a number for the iteration, which each effect's
     /// number is mixed with so every iteration's effect is its own (`rt::fx_at`)
-    pub fx_salt: Option<String>,
+    pub fx_salt: Option<StageExpr>,
     /// In Init, the variable Init's last conjunct `v \in S` assigns and the members of the
     /// constant set S, kept as this one branch rather than one per member: the branch stands
     /// for one initial state per member (`Cx::init_states`)
@@ -2110,7 +2110,7 @@ struct ByWord {
 
 /// One loop level of a family slot, whose builder takes the level's value from cursor
 /// `it[j]`: 0 is the first value of its domain, any other the one stepping left there
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Level {
     /// Which `\\E` binding the level walks, shared by the branches its body forks into, so a
     /// witness search walks them in one loop (see `Gen::witness_groups`)
@@ -2121,9 +2121,9 @@ pub struct Level {
     /// The temp holding the value the level is at
     pub cur: String,
     /// Whether the domain has a value at all
-    pub has: String,
+    pub has: StageExpr,
     /// The cursor of the value after the current one, 0 after the last
-    pub next: String,
+    pub next: StageExpr,
 }
 
 /// A check's slot in `Cx::checks`, its guard temp (None: unguarded), and for a check kept
@@ -6483,7 +6483,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.bind_expr(cx, "u64", expr)
     }
 
-    fn bind_expr(&self, cx: &mut Cx, ty: &str, expr: StageExpr) -> String {
+    pub(crate) fn bind_expr(&self, cx: &mut Cx, ty: &str, expr: StageExpr) -> String {
         self.bind_with(cx, ty, format!("{ty}={expr}"), || expr)
     }
     fn bind_with(
@@ -6507,6 +6507,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// A runtime integer temp, with the bounds known for it at generation time
     pub fn ti(&self, cx: &mut Cx, expr: String, r: Option<(i64, i64)>) -> V {
         let c = self.t(cx, "i64", expr);
+        self.bounded(c, r)
+    }
+
+    pub(crate) fn runtime_int(&self, cx: &mut Cx, op: expr::RuntimeOp, r: Option<(i64, i64)>) -> V {
+        let c = self.bind_expr(cx, "i64", StageExpr::runtime(op));
+        self.bounded(c, r)
+    }
+
+    fn bounded(&self, c: String, r: Option<(i64, i64)>) -> V {
         if let Some((lo, hi)) = r {
             // a temp reused for the same expression keeps both bounds, which both hold
             let mut ib = self.ibounds.borrow_mut();
@@ -7197,6 +7206,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         ra: Option<(i64, i64)>,
         b: &V,
     ) -> R<V> {
+        // the caller has already staged TLC's error under the expression's reach guard
+        if matches!(b, V::C(CV::Int(0))) {
+            let x = StageExpr::raw(x);
+            let op = match op {
+                "\\div" => expr::RuntimeOp::ZeroQuotient(x, y),
+                "%" => expr::RuntimeOp::ZeroRemainder(x, y),
+                _ => unreachable!(),
+            };
+            return Ok(self.runtime_int(cx, op, None));
+        }
         Ok(match op {
             "\\div" => {
                 // flooring is monotone in x, decreasing for a negative divisor
@@ -16958,6 +16977,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Lay::Wide(ps, t) => {
                 let w = Word::of(t);
+                if matches!(src, "s" | "t") {
+                    let source = if src == "s" {
+                        expr::StateSource::Current
+                    } else {
+                        expr::StateSource::Next
+                    };
+                    let raw = self.bind_expr(
+                        cx,
+                        &w.ty(),
+                        StageExpr::runtime(expr::RuntimeOp::Wide {
+                            source,
+                            parts: ps.iter().map(|p| (p.w, p.off, p.width)).collect(),
+                        }),
+                    );
+                    self.reads.borrow_mut().insert(raw.clone(), (src, ps[0].id));
+                    return Ok(V::Seq(Rc::new(t.clone()), raw, self.untracked_repr()));
+                }
                 // every part but the last fills its word
                 let words: Vec<String> = ps
                     .iter()
@@ -23459,11 +23495,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // Euclid's algorithm on magnitudes, as ArithmeticUtils.gcd; 0 only for 0/0, which
         // Java's division then stops on, and 2^31 only for two operands of -2^31, which
         // ArithmeticUtils.gcd stops on
-        let g = self.ti(
+        let g = self.runtime_int(
             cx,
-            format!(
-                "{{ let (mut a, mut b) = (({ni}).abs(), ({di}).abs()); while b != 0 {{ let t = a % b; a = b; b = t; }} a }}"
-            ),
+            expr::RuntimeOp::Gcd(StageExpr::raw(&ni), StageExpr::raw(&di)),
             None,
         );
         let gi = iv(&g)?;
@@ -23521,11 +23555,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => i32::MAX as i64,
         };
         let ns = int_arg(&n, IntArg::Cast)?;
-        Ok(self.ti(
+        Ok(self.runtime_int(
             cx,
-            format!(
-                "{{ let x = ({ns}) as i32; (!x & (i32::MAX >> ((x.leading_zeros() as i32 - 1) & 31))) as i64 }}"
-            ),
+            expr::RuntimeOp::JavaNot(StageExpr::raw(ns)),
             Some((0, hi)),
         ))
     }
@@ -24496,13 +24528,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .all(|&t| stops(t) == (t != Top::Int && t != Top::Model(None)))
             {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Int)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
+                let t = self.h_try(cx, "bool", "mem_lazy", [StageExpr::raw(h), l]);
                 self.check(cx, format!("{t}.1"), kind);
                 return Ok(());
             }
             if kinds.iter().all(|&t| stops(t) == (t != Top::Str)) {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Str)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
+                let t = self.h_try(cx, "bool", "mem_lazy", [StageExpr::raw(h), l]);
                 self.check(cx, format!("{t}.0"), kind);
                 return Ok(());
             }
@@ -24511,13 +24543,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .all(|&t| stops(t) == (t != Top::Str && t != Top::Model(None)))
             {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Str)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
+                let t = self.h_try(cx, "bool", "mem_lazy", [StageExpr::raw(h), l]);
                 self.check(cx, format!("{t}.1"), kind);
                 return Ok(());
             }
             if kinds.iter().all(|&t| stops(t) == (t == Top::Model(None))) {
                 let l = self.h_lazy(&CV::Sym(Box::new(Sym::Int)))?;
-                let t = self.h_try(cx, "bool", "mem_lazy", [h.to_string(), l.to_string()]);
+                let t = self.h_try(cx, "bool", "mem_lazy", [StageExpr::raw(h), l]);
                 self.check(cx, format!("({t}.0 || !{t}.1)"), kind);
                 return Ok(());
             }

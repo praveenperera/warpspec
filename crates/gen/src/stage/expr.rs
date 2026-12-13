@@ -47,9 +47,66 @@ pub enum ExprKind {
     Scalar(Box<str>, Box<[super::scalar::Op]>),
 }
 
+/// A collection of interned handles, in evaluation order
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Collection {
+    Set(Vec<StageExpr>),
+    Seq(Vec<StageExpr>, Option<StageExpr>),
+    Record(Vec<(StageExpr, StageExpr)>),
+    Function(Vec<(StageExpr, StageExpr)>),
+}
+impl Collection {
+    fn entries(&self) -> Vec<&StageExpr> {
+        match self {
+            Self::Set(xs) => xs.iter().collect(),
+            Self::Seq(xs, n) => xs.iter().chain(n).collect(),
+            Self::Record(xs) | Self::Function(xs) => xs.iter().flat_map(|(a, b)| [a, b]).collect(),
+        }
+    }
+}
+
 /// Runtime operations recorded before their operands are rendered
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeOp {
+    Construct(Collection, Option<StageExpr>),
+    IsTuple(StageExpr, usize),
+    ZeroQuotient(StageExpr, String),
+    ZeroRemainder(StageExpr, String),
+    Iteration(usize, Option<StageExpr>),
+    Effect(u64, StageExpr),
+    Recur {
+        source: &'static str,
+        id: usize,
+        first: Vec<StageExpr>,
+        body: Vec<super::Stmt>,
+        failures: Vec<(StageExpr, usize)>,
+        stop: StageExpr,
+        next: Vec<StageExpr>,
+        guard: Option<StageExpr>,
+    },
+    Witness {
+        cursor: Rc<str>,
+        levels: Vec<Vec<super::Level>>,
+        body: Vec<super::Stmt>,
+        tests: Vec<Vec<(StageExpr, u64)>>,
+    },
+    NextSubset(StageExpr, StageExpr),
+    Gcd(StageExpr, StageExpr),
+    Members(StageExpr),
+    MemberCount(StageExpr),
+    MemberAt(StageExpr, StageExpr),
+    Wide {
+        source: StateSource,
+        parts: Vec<(usize, u32, u32)>,
+    },
+    JavaNot(StageExpr),
+    Host(warpspec_lir::ir::HostFn, Vec<StageExpr>),
+    Lazy(u32),
+    Lookup {
+        table: usize,
+        code: StageExpr,
+        last: Option<usize>,
+    },
     /// Membership in disjoint inclusive ranges of enum codes
     Match {
         index: StageExpr,
@@ -73,14 +130,15 @@ pub enum RuntimeOp {
         args: Vec<StageExpr>,
         guard: Option<StageExpr>,
     },
-    Quantify {
-        all: bool,
+    Fold {
+        fold: super::dynv::Fold,
+        decode: bool,
         domain: StageExpr,
         elem: Temp,
         body: Vec<super::Stmt>,
         checks: Vec<(StageExpr, usize)>,
         flags: usize,
-        predicate: StageExpr,
+        value: StageExpr,
     },
 }
 
@@ -95,6 +153,70 @@ impl RuntimeOp {
             }
         };
         match self {
+            Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
+            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
+                add(x.deps());
+                add(y.deps());
+            }
+            Self::Members(x)
+            | Self::MemberCount(x)
+            | Self::JavaNot(x)
+            | Self::Lookup { code: x, .. } => add(x.deps()),
+            Self::Host(_, xs) => {
+                for x in xs {
+                    add(x.deps());
+                }
+            }
+            Self::Recur {
+                first,
+                body,
+                failures,
+                stop,
+                next,
+                guard,
+                ..
+            } => {
+                for x in guard.iter().chain(first) {
+                    add(x.deps());
+                }
+                for st in body {
+                    add(&[st.name()]);
+                    add(st.deps());
+                }
+                for (x, _) in failures {
+                    add(x.deps());
+                }
+                add(stop.deps());
+                for x in next {
+                    add(x.deps());
+                }
+            }
+            Self::Witness {
+                levels,
+                body,
+                tests,
+                ..
+            } => {
+                for st in body {
+                    add(&[st.name()]);
+                    add(st.deps());
+                }
+                for l in levels.iter().flatten() {
+                    add(l.has.deps());
+                    add(l.next.deps());
+                }
+                for (x, _) in tests.iter().flatten() {
+                    add(x.deps());
+                }
+            }
+            Self::Construct(c, g) => {
+                for x in g.iter().chain(c.entries()) {
+                    add(x.deps());
+                }
+            }
+            Self::ZeroQuotient(x, _) | Self::ZeroRemainder(x, _) | Self::IsTuple(x, _) => {
+                add(x.deps())
+            }
             Self::Match { index, .. } => add(index.deps()),
             Self::BitMember { index, words } => {
                 if words.len() != 1 {
@@ -115,12 +237,12 @@ impl RuntimeOp {
                     add(x.deps());
                 }
             }
-            Self::Quantify {
+            Self::Fold {
                 domain,
                 elem,
                 body,
                 checks,
-                predicate,
+                value,
                 ..
             } => {
                 add(domain.deps());
@@ -132,7 +254,7 @@ impl RuntimeOp {
                 for (check, _) in checks {
                     add(check.deps());
                 }
-                add(predicate.deps());
+                add(value.deps());
             }
         }
         deps.into()
@@ -146,6 +268,111 @@ impl RuntimeOp {
                 .join(", ")
         };
         match self {
+            Self::Iteration(n, outer) => match outer {
+                Some(x) => format!("rt::fx_at({x}, it{n} as u64)"),
+                None => format!("it{n} as u64"),
+            },
+            Self::Effect(id, salt) => format!("rt::fx_at({id}u64, {salt})"),
+            Self::Witness {
+                cursor,
+                levels,
+                body,
+                tests,
+            } => super::witness::render(cursor, levels, body, tests),
+            Self::Recur {
+                source: src,
+                id,
+                first,
+                body,
+                failures,
+                stop,
+                next,
+                guard,
+            } => {
+                use super::rec::{DEEP_BIT, MAX_ITERS};
+                let w = first.len();
+                let (fl, it) = (format!("rf{id}"), format!("ri{id}"));
+                let mut flags = String::new();
+                for (f, bit) in failures {
+                    flags.push_str(&format!("if {f} {{ {fl} |= 1 << {bit}; }} else "));
+                }
+                if !flags.is_empty() {
+                    flags.push_str("{} ");
+                }
+                let outs = (0..w)
+                    .map(|i| format!("{src}[{i}]"))
+                    .chain([fl.clone()])
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let looped = format!(
+                    "{{ let mut {src}: [u64; {w}] = [{first}]; let mut {fl}: u64 = 0; let mut {it}: u64 = 0; loop {{ {body} {flags}if {fl} != 0 || {stop} {{ break; }} {it} += 1; if {it} >= {MAX_ITERS} {{ {fl} |= 1 << {DEEP_BIT}; break; }} {src} = [{next}]; }} [{outs}] }}",
+                    first = list(first),
+                    body = super::Stmt::join_rendered(body),
+                    next = list(next)
+                );
+                match guard {
+                    Some(reach) => format!("if {reach} {looped} else {{ [0u64; {}] }}", w + 1),
+                    None => looped,
+                }
+            }
+            Self::Wide { source, parts } => {
+                let src = match source {
+                    StateSource::Current => "s",
+                    StateSource::Next => "t",
+                };
+                let words = parts
+                    .iter()
+                    .map(|&(w, off, width)| match width {
+                        64 => format!("{src}[{w}]"),
+                        _ => format!("(({src}[{w}] >> {off}) & {:#x})", super::mask(width)),
+                    })
+                    .collect::<Vec<_>>();
+                match words.as_slice() {
+                    [lo, hi] => format!("({lo} as u128) | ({hi} as u128) << 64"),
+                    _ => format!("[{}]", words.join(", ")),
+                }
+            }
+            Self::NextSubset(sub, walked) => format!(
+                "if {sub} == {walked} {{ 0 }} else {{ subset_next({sub}, {walked}) | (1u64 << 63) }}"
+            ),
+            Self::Gcd(ni, di) => format!(
+                "{{ let (mut a, mut b) = (({ni}).abs(), ({di}).abs()); while b != 0 {{ let t = a % b; a = b; b = t; }} a }}"
+            ),
+            Self::Members(h) => format!("gm::members(arena(), {h})"),
+            Self::MemberCount(ms) => format!("{ms}.0.len() as u64"),
+            Self::MemberAt(ms, at) => format!("{ms}.0.get({at} as usize).copied().unwrap_or(0)"),
+            Self::JavaNot(ns) => format!(
+                "{{ let x = ({ns}) as i32; (!x & (i32::MAX >> ((x.leading_zeros() as i32 - 1) & 31))) as i64 }}"
+            ),
+            Self::Host(op, xs) => format!("rt::{}({})", op.name(), list(xs)),
+            Self::Lazy(k) => format!("lazy{k}()"),
+            Self::Lookup { table, code, last } => match last {
+                None => format!("UH{table}[({code}) as usize]"),
+                Some(last) => format!("UH{table}[(({code}) as usize).min({last})]"),
+            },
+            Self::ZeroQuotient(x, y) => format!(
+                "if {y} == 0 {{ 0 }} else {{ {x}.div_euclid({y}) - (({y} < 0 && {x}.rem_euclid({y}) != 0) as i64) }}"
+            ),
+            Self::ZeroRemainder(x, y) => {
+                format!("if {y} == 0 {{ 0 }} else {{ {x}.rem_euclid({y}) }}")
+            }
+            Self::IsTuple(h, n) => format!("gm::is_tuple(arena(), {h}, {n})"),
+            Self::Construct(c, g) => {
+                let pairs = |xs: &[(StageExpr, StageExpr)]| {
+                    xs.iter()
+                        .map(|(a, b)| format!("({a}, {b})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let (name, args) = match c {
+                    Collection::Set(xs) => ("set_of", format!("&[{}]", list(xs))),
+                    Collection::Seq(xs, None) => ("seq_of", format!("&[{}]", list(xs))),
+                    Collection::Seq(xs, Some(n)) => ("seq_of", format!("&[{}][..{n}]", list(xs))),
+                    Collection::Record(xs) => ("rec_of", format!("&[{}]", pairs(xs))),
+                    Collection::Function(xs) => ("fun_of", format!("&[{}]", pairs(xs))),
+                };
+                arena_call(name, &args, g.as_ref(), "gm::boolean(arena(), false)")
+            }
             Self::Match { index, ranges } => {
                 let pats = ranges
                     .iter()
@@ -197,14 +424,15 @@ impl RuntimeOp {
                 };
                 arena_call(op.name(), &list(args), guard.as_ref(), unread)
             }
-            Self::Quantify {
-                all,
+            Self::Fold {
+                fold,
+                decode,
                 domain,
                 elem,
                 body,
                 checks,
                 flags,
-                predicate,
+                value,
             } => {
                 let mut stmts = super::Stmt::join_rendered(body);
                 let mut checks = checks.as_slice();
@@ -218,19 +446,84 @@ impl RuntimeOp {
                     stmts.push_str(&format!(" if !({cs}) {{ ok{k} = false; break; }}"));
                     checks = &checks[n..];
                 }
-                let step = if *all {
-                    format!("if !({predicate}) {{ acc = false; break; }}")
+                use super::dynv::{Fold, Walk};
+                let src = if *fold == Fold::Select {
+                    "elems"
                 } else {
-                    format!("if {predicate} {{ acc = true; break; }}")
+                    "members"
+                };
+                let walk = if *fold == Fold::Prod(Walk::FirstThenReverse) {
+                    "gm::forall_walk(ms)"
+                } else {
+                    "ms.iter()"
+                };
+                let value = if *decode {
+                    let (x, op) = if matches!(fold, Fold::Prod(_) | Fold::Sum) {
+                        ("i", "get_int")
+                    } else {
+                        ("b", "get_bool")
+                    };
+                    format!(
+                        "{{ let ({x}, ok) = gm::{op}(arena(), {value}); if !ok {{ ok0 = false; break; }} {x} }}"
+                    )
+                } else {
+                    value.to_string()
+                };
+                let (init, step, ret) = match fold {
+                    Fold::All => (
+                        "true",
+                        format!("if !({value}) {{ acc = false; break; }}"),
+                        "(acc, true)",
+                    ),
+                    Fold::Any => (
+                        "false",
+                        format!("if {value} {{ acc = true; break; }}"),
+                        "(acc, true)",
+                    ),
+                    Fold::Choose => (
+                        "u32::MAX",
+                        format!("if {value} {{ acc = {elem}; break; }}"),
+                        "if acc == u32::MAX { (0u32, false) } else { (acc, true) }",
+                    ),
+                    Fold::Filter => (
+                        "Vec::new()",
+                        format!("if {value} {{ acc.push({elem}); }}"),
+                        "gm::set_of(arena(), &acc)",
+                    ),
+                    Fold::Select => (
+                        "Vec::new()",
+                        format!("if {value} {{ acc.push({elem}); }}"),
+                        "gm::seq_of(arena(), &acc)",
+                    ),
+                    Fold::Map => (
+                        "Vec::new()",
+                        format!("acc.push({value});"),
+                        "gm::set_of(arena(), &acc)",
+                    ),
+                    Fold::Fun => (
+                        "Vec::new()",
+                        format!("acc.push(({elem}, {value}));"),
+                        "gm::fun_of(arena(), &acc)",
+                    ),
+                    Fold::Sum => (
+                        "0i64",
+                        format!("acc = acc.saturating_add({value});"),
+                        "(acc, true)",
+                    ),
+                    Fold::Prod(_) => (
+                        "1i64",
+                        format!("acc = acc.saturating_mul({value}); if acc == 0 {{ break; }}"),
+                        "(acc, true)",
+                    ),
                 };
                 let flags = (0..*flags).map(|k| format!("ok{k}")).collect::<Vec<_>>();
-                let init = flags
+                let flag_init = flags
                     .iter()
                     .map(|f| format!("let mut {f} = true;"))
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!(
-                    "{{ let (ms, okm) = gm::members(arena(), {domain}); let mut acc = {all}; {init} for (it{}, &{elem}) in ms.iter().enumerate() {{ {stmts} {step} }} let (r, okr) = (acc, true); (r, okm, okr, {}) }}",
+                    "{{ let (ms, okm) = gm::{src}(arena(), {domain}); let mut acc = {init}; {flag_init} for (it{}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm, okr, {}) }}",
                     elem.0,
                     flags.join(", ")
                 )
@@ -242,6 +535,69 @@ impl RuntimeOp {
         let mut op = self.clone();
         let rename = |x: &mut StageExpr| *x = x.rename(f);
         match &mut op {
+            Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
+            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
+                rename(x);
+                rename(y);
+            }
+            Self::Members(x)
+            | Self::MemberCount(x)
+            | Self::JavaNot(x)
+            | Self::Lookup { code: x, .. } => rename(x),
+            Self::Host(_, xs) => xs.iter_mut().for_each(rename),
+            Self::Recur {
+                first,
+                body,
+                failures,
+                stop,
+                next,
+                guard,
+                ..
+            } => {
+                guard.iter_mut().chain(first).chain(next).for_each(rename);
+                rename(stop);
+                for (x, _) in failures {
+                    rename(x);
+                }
+                for st in body {
+                    st.name = f(st.name).unwrap_or(st.name);
+                    rename(&mut st.expr);
+                }
+            }
+            Self::Witness {
+                levels,
+                body,
+                tests,
+                ..
+            } => {
+                for st in body {
+                    st.name = f(st.name).unwrap_or(st.name);
+                    rename(&mut st.expr);
+                }
+                for l in levels.iter_mut().flatten() {
+                    rename(&mut l.has);
+                    rename(&mut l.next);
+                }
+                for (x, _) in tests.iter_mut().flatten() {
+                    rename(x);
+                }
+            }
+            Self::Construct(c, g) => {
+                if let Some(g) = g {
+                    rename(g);
+                }
+                match c {
+                    Collection::Set(xs) => xs.iter_mut().for_each(rename),
+                    Collection::Seq(xs, n) => xs.iter_mut().chain(n).for_each(rename),
+                    Collection::Record(xs) | Collection::Function(xs) => {
+                        for (x, y) in xs {
+                            rename(x);
+                            rename(y);
+                        }
+                    }
+                }
+            }
+            Self::ZeroQuotient(x, _) | Self::ZeroRemainder(x, _) | Self::IsTuple(x, _) => rename(x),
             Self::Match { index, .. } => rename(index),
             Self::BitMember { index, words } => {
                 rename(index);
@@ -253,16 +609,16 @@ impl RuntimeOp {
                 keys.iter_mut().chain(guards).for_each(rename)
             }
             Self::Call { args, guard, .. } => args.iter_mut().chain(guard).for_each(rename),
-            Self::Quantify {
+            Self::Fold {
                 domain,
                 elem,
                 body,
                 checks,
-                predicate,
+                value,
                 ..
             } => {
                 rename(domain);
-                rename(predicate);
+                rename(value);
                 *elem = f(*elem).unwrap_or(*elem);
                 for st in body {
                     st.name = f(st.name).unwrap_or(st.name);
@@ -297,8 +653,13 @@ pub enum StateSource {
     Next,
 }
 
+impl From<String> for StageExpr {
+    fn from(code: String) -> Self {
+        Self::raw(code)
+    }
+}
 impl StageExpr {
-    pub(super) fn runtime(op: RuntimeOp) -> Self {
+    pub(crate) fn runtime(op: RuntimeOp) -> Self {
         let code = op.render();
         let deps = op.dependencies();
         Self(Rc::new(Node {
@@ -360,9 +721,21 @@ impl StageExpr {
             ExprKind::Read { .. } => self.clone(),
             ExprKind::Temp(t) => Self::temp(rename(*t).unwrap_or(*t)),
             ExprKind::Runtime(op, _) => Self::runtime(op.renamed(rename)),
-            ExprKind::Scalar(code, _) | ExprKind::Raw(code) => {
-                Self::raw(temp::rename(code, rename))
+            ExprKind::Scalar(code, ops) => {
+                // the model already owns its helpers; renaming must not consult another staging
+                let code = temp::rename(code, rename);
+                let mut ops = ops.clone();
+                for op in &mut ops {
+                    if let super::scalar::Op::Temp(t) = op {
+                        *t = rename(*t).unwrap_or(*t);
+                    }
+                }
+                Self(Rc::new(Node {
+                    deps: dependencies(&code),
+                    kind: ExprKind::Scalar(code.into(), ops),
+                }))
             }
+            ExprKind::Raw(code) => Self::raw(temp::rename(code, rename)),
         }
     }
 

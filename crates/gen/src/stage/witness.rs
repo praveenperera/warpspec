@@ -32,11 +32,6 @@ impl Codes {
     }
 }
 
-/// The ids of the loop levels a branch walks
-fn level_ids(b: &Cx) -> Vec<usize> {
-    b.family.iter().map(|l| l.id).collect()
-}
-
 /// Consecutive branches of a witness search that walk the same first loop level, which forked
 /// from one `\\E`'s body, as the groups one witness loop each walks; a branch with no loop
 /// level is a group of its own
@@ -63,15 +58,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// A loop level of a fresh `\\E` binding, at the value in `cur`
-    pub fn loop_level(&self, site: usize, cur: String, has: String, next: String) -> Level {
+    pub fn loop_level(
+        &self,
+        site: usize,
+        cur: String,
+        has: String,
+        next: impl Into<StageExpr>,
+    ) -> Level {
         let id = self.tmp.get();
         self.tmp.set(id + 1);
         Level {
             id,
             site,
             cur,
-            has,
-            next,
+            has: StageExpr::raw(has),
+            next: next.into(),
         }
     }
 
@@ -154,7 +155,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             tests.push(mine);
         }
 
-        let mut stmts = String::new();
+        let mut stmts = Vec::new();
         let mut put = HashSet::new();
         for st in group
             .iter()
@@ -163,27 +164,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .chain(&inner.stmts)
         {
             if put.insert(st) {
-                use std::fmt::Write;
-                let _ = write!(stmts, "{st} ");
+                stmts.push(st.clone());
             }
         }
-        let n = group.iter().map(|b| b.family.len()).max().unwrap_or(0);
-        let idx: Vec<usize> = (0..group.len()).collect();
-        let body = if group.iter().all(|b| level_ids(b) == level_ids(first)) {
-            witness_flat(&cur, &first.family, &stmts, &tests)
-        } else {
-            let mut body = String::new();
-            witness_nested(&mut body, &cur, group, &idx, 0, &stmts, &tests);
-            body
+        let op = expr::RuntimeOp::Witness {
+            cursor: cur,
+            levels: group.iter().map(|b| b.family.clone()).collect(),
+            body: stmts,
+            tests: tests
+                .iter()
+                .map(|xs| xs.iter().map(|(x, v)| (StageExpr::raw(x), *v)).collect())
+                .collect(),
         };
-        let zeros = vec!["0"; n].join(", ");
-        let w = self.fresh(
-            out,
-            "u64",
-            format!(
-                "{{ let mut {cur}: [u64; {n}] = [{zeros}]; let mut w: u64 = 0; 'w: {{ {body} }} w }}"
-            ),
-        );
+        let w = self.fresh_expr(out, "u64", StageExpr::runtime(op));
         let found = if tests.iter().flatten().any(|(_, c)| *c == FOUND) {
             V::B(self.t(out, "bool", format!("{w} == {FOUND}")))
         } else {
@@ -196,10 +189,33 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 }
 
+pub(super) fn render(
+    cur: &str,
+    group: &[Vec<Level>],
+    stmts: &[Stmt],
+    tests: &[Vec<(StageExpr, u64)>],
+) -> String {
+    let n = group.iter().map(Vec::len).max().unwrap_or(0);
+    let idx: Vec<_> = (0..group.len()).collect();
+    let stmts = stmts.iter().map(|s| format!("{s} ")).collect::<String>();
+    let body = if group
+        .iter()
+        .all(|b| b.iter().map(|l| l.id).eq(group[0].iter().map(|l| l.id)))
+    {
+        witness_flat(cur, &group[0], &stmts, tests)
+    } else {
+        let mut body = String::new();
+        witness_nested(&mut body, cur, group, &idx, 0, &stmts, tests);
+        body
+    };
+    let zeros = vec!["0"; n].join(", ");
+    format!("{{ let mut {cur}: [u64; {n}] = [{zeros}]; let mut w: u64 = 0; 'w: {{ {body} }} w }}")
+}
+
 /// The loop of branches that all walk the levels `lv`, which steps their cursor as the
 /// slot builder's odometer does (`emit::slot_body`): the innermost level with a value after
 /// its current one advances, and the levels inside it restart
-fn witness_flat(cur: &str, lv: &[Level], stmts: &str, tests: &[Vec<(String, u64)>]) -> String {
+fn witness_flat(cur: &str, lv: &[Level], stmts: &str, tests: &[Vec<(StageExpr, u64)>]) -> String {
     let mut body = stmts.to_string();
     for (j, l) in lv.iter().enumerate() {
         let outer = if j == 0 {
@@ -233,16 +249,16 @@ fn witness_flat(cur: &str, lv: &[Level], stmts: &str, tests: &[Vec<(String, u64)
 fn witness_nested(
     body: &mut String,
     cur: &str,
-    group: &[Cx],
+    group: &[Vec<Level>],
     idx: &[usize],
     d: usize,
     stmts: &str,
-    tests: &[Vec<(String, u64)>],
+    tests: &[Vec<(StageExpr, u64)>],
 ) {
     let mut i = 0;
     while i < idx.len() {
         let b = &group[idx[i]];
-        let Some(l) = b.family.get(d) else {
+        let Some(l) = b.get(d) else {
             for (c, code) in &tests[idx[i]] {
                 body.push_str(&format!("if {c} {{ w = {code}; break 'w; }} "));
             }
@@ -250,7 +266,7 @@ fn witness_nested(
             continue;
         };
         let mut j = i + 1;
-        while j < idx.len() && group[idx[j]].family.get(d).map(|m| m.id) == Some(l.id) {
+        while j < idx.len() && group[idx[j]].get(d).map(|m| m.id) == Some(l.id) {
             j += 1;
         }
         let outer = if d == 0 {

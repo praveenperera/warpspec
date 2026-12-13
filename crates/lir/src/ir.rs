@@ -1081,6 +1081,8 @@ pub enum LazySet {
     RecSet(Vec<(u32, LazySet)>),
     Product(Vec<LazySet>),
     Cup(Box<LazySet>, Box<LazySet>),
+    /// Every value, including model values
+    Any,
 }
 
 /// One call a trace decoder makes on its value visitor

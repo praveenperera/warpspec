@@ -67,7 +67,7 @@ pub fn needed(stmts: &[Stmt], roots: &[&str]) -> Vec<Stmt> {
 }
 
 /// The lets one scope of `enabled` holds before the next slot opens a new one
-const ENABLED_LETS: usize = 512;
+pub(crate) const ENABLED_LETS: usize = 512;
 
 /// Straight-line statements written into one block, each temp defined once: a statement
 /// another list already wrote is skipped, as a temp's name is its definition, and a reusable
@@ -87,6 +87,15 @@ pub struct Block {
 impl Block {
     /// `stmt` with the dropped temps it reads renamed, or None where it is not written
     pub fn push(&mut self, stmt: &Stmt) -> Option<String> {
+        self.bind(stmt)
+            .map(|expr| format!("let {}: {} = {expr};", stmt.name(), stmt.ty()))
+    }
+
+    pub(crate) fn alias(&self, t: Temp) -> Option<Temp> {
+        self.ren.get(&t).copied()
+    }
+
+    pub(crate) fn bind(&mut self, stmt: &Stmt) -> Option<StageExpr> {
         let name = stmt.name();
         if !self.defined.insert(name) {
             return None;
@@ -94,7 +103,7 @@ impl Block {
         let expr = stmt.expr().renamed(|t| self.ren.get(&t).copied());
         // runtime effects and local loops are marked non-reusable when staged (`Stmt::impure`)
         if !stmt.reusable() {
-            return Some(format!("let {name}: {} = {expr};", stmt.ty()));
+            return Some(expr);
         }
         let key = (Rc::from(stmt.ty()), expr);
         match self.values.get(&key) {
@@ -103,7 +112,7 @@ impl Block {
                 None
             }
             None => {
-                let rendered = format!("let {name}: {} = {};", key.0, key.1);
+                let rendered = key.1.clone();
                 self.values.insert(key, name);
                 Some(rendered)
             }
@@ -2100,6 +2109,106 @@ fn state_atoms(o: &mut String, l: &crate::liveness::LiveCode, ks: &[usize], init
     writeln!(o, "        0\n    }}\n").unwrap();
 }
 
+pub(crate) enum Step<'a> {
+    Atom(usize),
+    Node(&'a [u32], usize),
+}
+pub(crate) fn push_node<'a>(
+    steps: &mut Vec<Step<'a>>,
+    node: &'a [u32],
+    can_err: &impl Fn(usize) -> bool,
+) {
+    if let Some(last) = node.iter().rposition(|&lit| can_err((lit >> 1) as usize)) {
+        if last == 0 {
+            steps.push(Step::Atom((node[0] >> 1) as usize));
+        } else {
+            steps.push(Step::Node(node, last));
+        }
+    }
+}
+
+pub(crate) fn state_steps(l: &crate::liveness::LiveCode) -> (Vec<Step<'_>>, Vec<Step<'_>>) {
+    let can_err = |k: usize| !l.state[k].1.is_empty();
+    let mut init_preds: Vec<usize> = Vec::new();
+    for &(_, k) in &l.inits {
+        if can_err(k) && !init_preds.contains(&k) {
+            init_preds.push(k);
+        }
+    }
+    let push_expanded = |steps: &mut Vec<Step<'_>>, sol: &crate::liveness::Solution| {
+        for &a in &sol.action {
+            if a & 1 == 0 && can_err((a >> 1) as usize) {
+                steps.push(Step::Atom((a >> 1) as usize));
+            }
+        }
+        for &a in &sol.state {
+            if can_err(a as usize) {
+                steps.push(Step::Atom(a as usize));
+            }
+        }
+    };
+    let mut init_steps = Vec::new();
+    // 1. LiveCheck.addInitState: initial tableau nodes in solution order
+    for sol in &l.solutions {
+        for node in &sol.nodes[..sol.init_nodes] {
+            push_node(&mut init_steps, node, &can_err);
+        }
+    }
+    // 2. PROPERTIES' initial predicates in cfg order
+    for &k in &init_preds {
+        init_steps.push(Step::Atom(k));
+    }
+    // 3. expansion-time checks for each solution in order, including non-initial tableau
+    // nodes reached when this initial state is later expanded (stuttering or as successor)
+    for sol in &l.solutions {
+        push_expanded(&mut init_steps, sol);
+        for node in &sol.nodes[sol.init_nodes..] {
+            push_node(&mut init_steps, node, &can_err);
+        }
+    }
+    let mut other_steps = Vec::new();
+    // 1. LiveCheck.addNextState: all tableau nodes in solution order
+    for sol in &l.solutions {
+        for node in &sol.nodes {
+            push_node(&mut other_steps, node, &can_err);
+        }
+    }
+    // 2. expansion-time checks for each solution in order
+    for sol in &l.solutions {
+        push_expanded(&mut other_steps, sol);
+    }
+
+    (init_steps, other_steps)
+}
+pub(crate) fn step_order(l: &crate::liveness::LiveCode) -> (Vec<usize>, usize) {
+    let mut order: Vec<usize> = Vec::new();
+    for &(_, k) in &l.actions {
+        if !order.contains(&k) {
+            order.push(k);
+        }
+    }
+    // the [][A]_v conjuncts' atoms come first
+    let actions = order.len();
+    // remaining step atoms follow TLC's solution order so each solution's first error wins
+    for sol in &l.solutions {
+        for &a in &sol.action {
+            if a & 1 != 0 {
+                let k = (a >> 1) as usize;
+                if !order.contains(&k) {
+                    order.push(k);
+                }
+            }
+        }
+    }
+    for k in 0..l.step.len() {
+        if !order.contains(&k) {
+            order.push(k);
+        }
+    }
+
+    (order, actions)
+}
+
 /// The `live` module: the liveness pass's atoms, fairness and tableaux. The host's liveness
 /// pass reads all of it; the GPU's (host/src/fair.rs, kernels/src/lib.rs) evaluates the atoms
 /// on the device, so they are inlined like the successor function
@@ -2157,19 +2266,6 @@ pub mod live {{
     let any_err = (0..l.state.len()).any(can_err);
     // build the ordered schedule of steps for one branch (`init` or `!init`): either a
     // single error-capable atom or a tableau node with at least one error-capable literal
-    enum Step<'a> {
-        Atom(usize),
-        Node(&'a [u32], usize),
-    }
-    fn push_node<'a>(steps: &mut Vec<Step<'a>>, node: &'a [u32], can_err: &impl Fn(usize) -> bool) {
-        if let Some(last) = node.iter().rposition(|&lit| can_err((lit >> 1) as usize)) {
-            if last == 0 {
-                steps.push(Step::Atom((node[0] >> 1) as usize));
-            } else {
-                steps.push(Step::Node(node, last));
-            }
-        }
-    }
     let emit_branch = |o: &mut String, block: &Block, steps: &[Step<'_>], pad: &str| {
         let mut uses = vec![0usize; l.state.len()];
         for st in steps {
@@ -2321,54 +2417,7 @@ pub mod live {{
             )
             .unwrap();
         }
-        let mut init_preds: Vec<usize> = Vec::new();
-        for &(_, k) in &l.inits {
-            if can_err(k) && !init_preds.contains(&k) {
-                init_preds.push(k);
-            }
-        }
-        let push_expanded = |steps: &mut Vec<Step<'_>>, sol: &crate::liveness::Solution| {
-            for &a in &sol.action {
-                if a & 1 == 0 && can_err((a >> 1) as usize) {
-                    steps.push(Step::Atom((a >> 1) as usize));
-                }
-            }
-            for &a in &sol.state {
-                if can_err(a as usize) {
-                    steps.push(Step::Atom(a as usize));
-                }
-            }
-        };
-        let mut init_steps = Vec::new();
-        // 1. LiveCheck.addInitState: initial tableau nodes in solution order
-        for sol in &l.solutions {
-            for node in &sol.nodes[..sol.init_nodes] {
-                push_node(&mut init_steps, node, &can_err);
-            }
-        }
-        // 2. PROPERTIES' initial predicates in cfg order
-        for &k in &init_preds {
-            init_steps.push(Step::Atom(k));
-        }
-        // 3. expansion-time checks for each solution in order, including non-initial tableau
-        // nodes reached when this initial state is later expanded (stuttering or as successor)
-        for sol in &l.solutions {
-            push_expanded(&mut init_steps, sol);
-            for node in &sol.nodes[sol.init_nodes..] {
-                push_node(&mut init_steps, node, &can_err);
-            }
-        }
-        let mut other_steps = Vec::new();
-        // 1. LiveCheck.addNextState: all tableau nodes in solution order
-        for sol in &l.solutions {
-            for node in &sol.nodes {
-                push_node(&mut other_steps, node, &can_err);
-            }
-        }
-        // 2. expansion-time checks for each solution in order
-        for sol in &l.solutions {
-            push_expanded(&mut other_steps, sol);
-        }
+        let (init_steps, other_steps) = state_steps(l);
         writeln!(o, "        if init {{").unwrap();
         emit_branch(o, &block, &init_steps, "            ");
         writeln!(o, "        }} else {{").unwrap();
@@ -2488,37 +2537,14 @@ pub mod live {{
     .unwrap();
     // TLC checks [][A]_v conjuncts as it generates each transition, before any liveness
     // predicate, so their errors must come before any other atom's
-    let mut order: Vec<usize> = Vec::new();
-    for &(_, k) in &l.actions {
-        if !order.contains(&k) {
-            order.push(k);
-        }
-    }
-    // the [][A]_v conjuncts' atoms come first
-    let actions = order.len();
-    // remaining step atoms follow TLC's solution order so each solution's first error wins
-    for sol in &l.solutions {
-        for &a in &sol.action {
-            if a & 1 != 0 {
-                let k = (a >> 1) as usize;
-                if !order.contains(&k) {
-                    order.push(k);
-                }
-            }
-        }
-    }
-    for k in 0..l.step.len() {
-        if !order.contains(&k) {
-            order.push(k);
-        }
-    }
+    let (order, actions) = step_order(l);
     // the atoms evaluated on every step share one block; consecutive atoms evaluated only on
     // a real transition share one `if real` block that reads what is already in `shared`
     let mut shared = Block::default();
     let mut real_block: Option<Block> = None;
     for &k in &order {
         let (stmts, h, oks) = &l.step[k];
-        let oks: Vec<String> = oks.iter().map(|(c, _)| c.clone()).collect();
+        let oks: Vec<String> = oks.iter().map(|(c, _)| c.to_string()).collect();
         let mut roots: Vec<&str> = vec![h];
         roots.extend(oks.iter().map(|c| c.as_str()));
         // TLC checks a PROPERTY's [][A]_v only on the transitions it generates
@@ -2566,23 +2592,24 @@ pub mod live {{
 
     // Emit consecutive fault checks sharing the same `FAULT_*` code as one branch so cold
     // fault paths stay compact and match the first failing check's code exactly
-    let emit_fault_runs = |o: &mut String, ind: &str, block: &Block, oks: &[(String, Kind)]| {
-        let mut i = 0;
-        while i < oks.len() {
-            let code = fault_code(oks[i].1);
-            let mut run = Vec::new();
-            while i < oks.len() && fault_code(oks[i].1) == code {
-                run.push(block.rename(&oks[i].0));
-                i += 1;
+    let emit_fault_runs =
+        |o: &mut String, ind: &str, block: &Block, oks: &[(crate::stage::Root, Kind)]| {
+            let mut i = 0;
+            while i < oks.len() {
+                let code = fault_code(oks[i].1);
+                let mut run = Vec::new();
+                while i < oks.len() && fault_code(oks[i].1) == code {
+                    run.push(block.rename(&oks[i].0));
+                    i += 1;
+                }
+                writeln!(
+                    o,
+                    "{ind}if !({}) {{\n{ind}    return {code};\n{ind}}}",
+                    conj(&run),
+                )
+                .unwrap();
             }
-            writeln!(
-                o,
-                "{ind}if !({}) {{\n{ind}    return {code};\n{ind}}}",
-                conj(&run),
-            )
-            .unwrap();
-        }
-    };
+        };
 
     // step_fault: the [][A]_v conjuncts' checks again, told apart, on the cold path a run
     // takes once `step` reported one of them raised an error
@@ -2620,22 +2647,24 @@ pub mod live {{
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {{"
     )
     .unwrap();
-    let fault_checks =
-        |o: &mut String, k: usize, stmts: &[crate::stage::Stmt], oks: &[(String, Kind)]| {
-            if oks.is_empty() {
-                return;
+    let fault_checks = |o: &mut String,
+                        k: usize,
+                        stmts: &[crate::stage::Stmt],
+                        oks: &[(crate::stage::Root, Kind)]| {
+        if oks.is_empty() {
+            return;
+        }
+        let roots: Vec<&str> = oks.iter().map(|(c, _)| c.as_str()).collect();
+        let mut block = Block::default();
+        writeln!(o, "        if k == {k} {{").unwrap();
+        for st in needed(stmts, &roots) {
+            if let Some(st) = block.push(&st) {
+                writeln!(o, "            {st}").unwrap();
             }
-            let roots: Vec<&str> = oks.iter().map(|(c, _)| c.as_str()).collect();
-            let mut block = Block::default();
-            writeln!(o, "        if k == {k} {{").unwrap();
-            for st in needed(stmts, &roots) {
-                if let Some(st) = block.push(&st) {
-                    writeln!(o, "            {st}").unwrap();
-                }
-            }
-            emit_fault_runs(o, "            ", &block, oks);
-            writeln!(o, "        }}").unwrap();
-        };
+        }
+        emit_fault_runs(o, "            ", &block, oks);
+        writeln!(o, "        }}").unwrap();
+    };
     for (k, (_, oks)) in l.state.iter().enumerate() {
         fault_checks(o, k, &l.state_stmts, oks);
     }
