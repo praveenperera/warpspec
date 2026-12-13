@@ -335,12 +335,17 @@ fn interpreter_searches_to_tlc_counts() {
 #[test]
 fn interpreter_reports_panics_fuel_and_malformed_ir() {
     let src = format!(
-        "{}\nfn div(a: i32, b: i32) -> i32 {{ a / b }}\nfn spin(a: u32) -> u32 {{ let mut x = a; loop {{ x = x.wrapping_add(1); }}; }}\nfn at(a: u64) -> u32 {{ TABLE[a as usize] }}\nfn bump2(x: &mut u32) {{ h_bump(x, 2); }}\n",
+        "{}\nfn floor(a: i64, b: i64) -> i64 {{ a.div_euclid(b) }}\nfn div(a: i32, b: i32) -> i32 {{ a / b }}\nfn spin(a: u32) -> u32 {{ let mut x = a; loop {{ x = x.wrapping_add(1); }}; }}\nfn at(a: u64) -> u32 {{ TABLE[a as usize] }}\nfn bump2(x: &mut u32) {{ h_bump(x, 2); }}\n",
         case::PRELUDE
     );
     let m = lower(&src).expect("lowers");
     let it = Interp::new(&m).unwrap().with_fuel(10_000);
     let i32_ = |v: i128| Value::Int(warpspec_lir::ir::Int::I32, v);
+    let i64_ = |v: i64| Value::Int(warpspec_lir::ir::Int::I64, i128::from(v));
+    let overflow = it
+        .call("floor", &mut [i64_(i64::MIN), i64_(-1)], None)
+        .unwrap_err();
+    assert!(overflow.to_string().contains("overflow"), "{overflow}");
     let e = it.call("div", &mut [i32_(1), i32_(0)], None).unwrap_err();
     assert!(e.to_string().contains("divide by zero"), "{e}");
     let e = it

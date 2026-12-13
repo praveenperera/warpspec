@@ -308,3 +308,43 @@ C == PrintT(_Counts)
         );
     }
 }
+
+#[test]
+fn default_successor_overflow_keeps_the_module_exit_and_trace() {
+    for (cfg, states, computing) in [
+        ("Add", &[2147483647][..], "2147483647+1"),
+        ("Pow63", &[0], "2^63"),
+        ("Level", &[2147483646, 2147483647], "2147483647+1"),
+    ] {
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                "tests/specs/tlc_ints/Overflow.tla",
+                &format!("tests/specs/tlc_ints/{cfg}.cfg"),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
+            assert_eq!(v["error"]["computing"], computing, "{v}");
+            let totals = if v["stopped_bfs"].is_object() {
+                &v["stopped_bfs"]
+            } else {
+                &v["compiled_bfs"]
+            };
+            for key in ["depth", "generated", "distinct"] {
+                assert_eq!(totals[key], states.len(), "{v}");
+            }
+            assert_eq!(totals["queue"], 0, "{v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), states.len(), "{v}");
+            for (step, x) in states.iter().enumerate() {
+                assert_eq!(v["trace"][step]["vars"]["x"], *x, "{v}");
+            }
+        }
+    }
+}

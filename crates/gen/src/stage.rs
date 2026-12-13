@@ -5062,7 +5062,6 @@ pub(crate) fn untagged(v: &V) -> &V {
     }
 }
 
-/// The non-negative greatest common divisor, 0 only for gcd(0, 0)
 /// Whether every value `v` can take is a set
 fn surely_set(v: &V) -> bool {
     match v {
@@ -5082,8 +5081,9 @@ fn surely_set(v: &V) -> bool {
     }
 }
 
-fn gcd(a: i64, b: i64) -> i64 {
-    let (mut a, mut b) = (a.abs(), b.abs());
+/// The magnitude can exceed the signed range for the most negative input
+fn gcd(a: i64, b: i64) -> u64 {
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
     while b != 0 {
         (a, b) = (b, a % b);
     }
@@ -23311,11 +23311,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let g = gcd(*n, *d);
             // ArithmeticUtils.gcd fails on a gcd of 2^31, which only two operands of -2^31
             // give
-            if g > i32::MAX as i64 {
+            if g > i32::MAX as u64 {
                 return Err(crate::cv::module_error(
                     "DyadicRationals!Reduce: the gcd overflows an int".into(),
                 ));
             }
+            let g = g as i64;
             if g == 0 {
                 return Err(crate::cv::module_error(
                     "DyadicRationals!Reduce of 0/0".into(),

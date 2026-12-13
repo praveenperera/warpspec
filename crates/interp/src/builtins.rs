@@ -35,9 +35,10 @@ pub(crate) fn mod_int(v: &Value) -> R<i64> {
 /// The integer value of `v` as an argument of the TLC override `method` of `Integers`, whose
 /// Java parameters are `IntValue`s: any other value fails the cast as TLC calls the method,
 /// a runtime exception (exit 75 computing a successor) rather than a module `EvalException`
-fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i64> {
+fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i32> {
     match v {
-        Value::Int(i) => Ok(*i),
+        Value::Int(i) => i32::try_from(*i)
+            .map_err(|_| Fault::unsupported(format!("integer operand {i} outside TLC's range"))),
         // the signature is spelled out only on the error path, as every arithmetic step
         // passes through here
         v => Err(Fault::eval(format!(
@@ -353,7 +354,7 @@ impl<'p> Machine<'p> {
         let cast = |ret: &str, name: &str| -> R<(i64, i64)> {
             let (a, b) = both()?;
             let m = || int_method(ret, name, 2);
-            Ok((cast_int(&a, m)?, cast_int(&b, m)?))
+            Ok((i64::from(cast_int(&a, m)?), i64::from(cast_int(&b, m)?)))
         };
         match bi {
             Bi::Plus => {
@@ -416,7 +417,7 @@ impl<'p> Machine<'p> {
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(a, b))))
             }
             Bi::Neg => {
-                let a = cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?;
+                let a = i64::from(cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?);
                 int(-a, || format!("-{a}"))
             }
             Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),

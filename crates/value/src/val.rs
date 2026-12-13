@@ -1487,12 +1487,12 @@ impl Part for (Value, Value) {
     }
 }
 
-/// How many members `a..b` has
+/// The interval length for resource limits, saturated for the full signed range
 fn interval_len(a: i64, b: i64) -> u64 {
     if b < a {
         0
     } else {
-        (i128::from(b) - i128::from(a) + 1) as u64
+        b.abs_diff(a).saturating_add(1)
     }
 }
 
@@ -3516,6 +3516,7 @@ pub fn fingerprinted(v: &Value) {
 /// How many members a lazy set has, or None when infinite or too many to count
 pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
     Ok(match l {
+        Lazy::Interval(a, b) if *a == i64::MIN && *b == i64::MAX => None,
         Lazy::Interval(a, b) => Some(interval_len(*a, *b)),
         Lazy::Cup(..) => {
             if is_unlisted(l) {
@@ -4997,6 +4998,16 @@ mod tests {
             materialize(&Lazy::Subset(interval(1, 65)), B),
             Err(Fault::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn full_interval_does_not_wrap_to_an_empty_set() {
+        let full = Lazy::Interval(i64::MIN, i64::MAX);
+        assert_eq!(lazy_len(&full, B).unwrap(), None);
+        assert_eq!(
+            lazy_len(&Lazy::Interval(i64::MIN, i64::MAX - 1), B).unwrap(),
+            Some(u64::MAX)
+        );
     }
 
     fn interval(a: i64, b: i64) -> Value {

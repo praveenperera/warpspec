@@ -46,7 +46,7 @@ FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv
 xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 --archive <dir> FuzzInput.cfg FuzzInput.tla
 ```
 
-The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24` using the pinned `--warpspec` binary (a bare name is looked up on `PATH` first, as a shell would, skipping files this user may not execute) and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
+The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --tlc-ints --threads 1 --json --no-trace --no-cache --slots 2^24` using the pinned `--warpspec` binary (a bare name is looked up on `PATH` first, as a shell would, skipping files this user may not execute) and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
 
 | warpspec result | Adapter exit status | FuzzTLA verdict |
 |---|---:|---|
@@ -56,12 +56,12 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | invariant or `[]P` property violated | 12 | `counterexample` |
 | temporal, initial-state or action property violated | 13 | `counterexample` |
 | a false `Assert` in an action or a `[][A]_v` property | 14 | `fail` |
-| an action whose evaluation failed (`next_evaluation`), or an error evaluating Init | 75, or 255 for a standard module's error such as `\div` by zero | `fail` |
+| an action whose evaluation failed (`next_evaluation`), or an error evaluating Init | 75 | `fail` |
 | an invariant whose evaluation failed | 76, or 75 on an initial state or where TLC's replay of the step fails another invariant evaluation | `fail` (spec_eval) |
-| another error evaluating a `[][A]_v` property | 75, or 255 for a standard module's error | `fail` |
+| another error evaluating a `[][A]_v` property | 75 | `fail` |
 | `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
 | `property_evaluation`: a PROPERTY's initial predicate, or a temporal state predicate as TLC computes Init again after another raised, failed to evaluate on an initial state | 75 | `fail` |
-| `temporal_evaluation`: a constant part of a PROPERTY failed to evaluate as TLC built its tableau, or a temporal PROPERTY's state predicate failed to evaluate on an initial state, and TLC's second pass over Init raised nothing | 255 | `fail` |
+| `temporal_evaluation`: a constant part of a PROPERTY failed to evaluate as TLC built its tableau, or a temporal PROPERTY's state predicate failed to evaluate on an initial state, and TLC's second pass over Init raised nothing | 75 | `fail` |
 | `invariant_level`: an INVARIANT with primes or temporal operators, refused before any state | 76 | `fail` |
 | `tautology`: PROPERTY temporal formulas that simplify to a tautology, refused before any state | 77 | `fail` |
 | `init_evaluation`: computing the initial states, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
@@ -72,7 +72,9 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | warpspec fault: build failure, runner crash, unreadable output, or an exit status other than the one its report names (such as a signal after a complete report) | 3 | `crash`: never compared |
 | ran past the adapter's limit | 4 | `crash`: never compared |
 
-warpspec raises `encoding_overflow` only for a successor value outside its state encoding; an action whose evaluation failed is reported as TLC reports it (`next_evaluation`, or `assert` for a false `Assert`), and the adapter passes that on with TLC's exit code. `warpspec check` widens its layout and checks again when a successor's integer or sequence outgrows it ([Widening the layout](architecture.md#widening-the-layout)), so an encoding stop the adapter sees is one that outlasted `--int-bits 32` and `--seq-words 16` or that no wider layout holds. An encoding stop is never passed on as a TLC failure, which FuzzTLA would compare with TLC's evaluation errors. A report from an older warpspec, which raised `encoding_overflow` for a failed action too, is still filed as unconfirmed rather than as agreement. `fuzz report` sorts it out from the tag line. An initial value outside the encoding is the same stop in the first state: Init produced the value, so the range or shape warpspec inferred is wrong, and filing it as a refusal would hide a wrong encoding (such as a range tightened from an invariant that Init already violates). `fuzz report` also reads an older adapter's `refused unsupported: initial value … does not fit …` tag this way.
+The checker exits 255 for arithmetic overflow in an action and 75 for overflow in Init. Both adapter modes send 75 for an evaluation error with exit 255 unless the diagnostic says “TLC can't handle a number this big.” Stock FuzzTLA recognizes 255 only with that message. The diagnostic keeps the original exit code.
+
+warpspec raises `encoding_overflow` only for a successor value outside its state encoding; an action whose evaluation failed is reported as TLC reports it (`next_evaluation`, or `assert` for a false `Assert`), and the adapter retains the checker exit code in its diagnostic. `warpspec check` widens its layout and checks again when a successor's integer or sequence outgrows it ([Widening the layout](architecture.md#widening-the-layout)), so an encoding stop the adapter sees is one that outlasted `--int-bits 32` and `--seq-words 16` or that no wider layout holds. An encoding stop is never passed on as a TLC failure, which FuzzTLA would compare with TLC's evaluation errors. A report from an older warpspec, which raised `encoding_overflow` for a failed action too, is still filed as unconfirmed rather than as agreement. `fuzz report` sorts it out from the tag line. An initial value outside the encoding is the same stop in the first state: Init produced the value, so the range or shape warpspec inferred is wrong, and filing it as a refusal would hide a wrong encoding (such as a range tightened from an invariant that Init already violates). `fuzz report` also reads an older adapter's `refused unsupported: initial value … does not fit …` tag this way.
 
 FuzzTLA treats an exit status outside TLC's table as a crash and leaves that entry out of every comparison, so a refusal can never count as agreement. The adapter's first output line is a tag such as `warpspec-fuzz: refused unsupported: <message>` or `warpspec-fuzz: encoding: <message>`. FuzzTLA saves that line in the entry's `.stacktrace` file, and `fuzz report` reads it back.
 

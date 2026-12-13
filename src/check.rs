@@ -1922,6 +1922,15 @@ fn prepare_with_generate(
         // TLC's Init check order (e.g. --simulate checks invariants before a CONSTRAINT error)
         Err(f) => {
             refuse_init_cut(opts, f.init_cut)?;
+            if f.init_cut.before_first && report.mode == Mode::Exhaustive {
+                report.stopped_bfs = Some(StopTotals::Compiled(BfsTotals {
+                    depth: 0,
+                    generated: 0,
+                    distinct: 0,
+                    queue: 0,
+                    init: None,
+                }));
+            }
             report.prints = f.prints;
             report.generator_effects = Some(f.effects);
             return Ok(Prep::Done(*f.verdict));

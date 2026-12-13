@@ -738,6 +738,10 @@ fn compile_staged(
                         .collect::<Option<Vec<_>>>()
                         .and_then(|f| f.first().copied())
                     {
+                        meta::init_cut(InitCut {
+                            before_first: true,
+                            ..InitCut::default()
+                        });
                         return Err(init_eval_error(why));
                     }
                     for b in &brs {
@@ -1160,6 +1164,10 @@ fn compile_staged(
             };
             if emitted == 0 {
                 flush_init_prints(&g.builtins, start.iter().map(|(_, x)| x));
+                meta::init_cut(InitCut {
+                    before_first: true,
+                    ..InitCut::default()
+                });
                 return Err(init_eval_error(why));
             }
             // TLC checks each initial state as Init finds it, so the run checks the states

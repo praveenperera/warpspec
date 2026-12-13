@@ -30,6 +30,7 @@ use crate::util::{self, Waited};
 
 /// The prefix of the adapter's first output line, which `fuzz report` parses
 pub const TAG: &str = "warpspec-fuzz:";
+const INTEGER_TOO_BIG: &str = "TLC can't handle a number this big.";
 
 /// Exit status for a refusal, outside TLC's table so FuzzTLA files it as a crash
 pub const EXIT_REFUSED: u8 = 1;
@@ -114,11 +115,13 @@ impl Outcome {
         }
     }
 
-    /// The exit status FuzzTLA classifies, TLC's for every verdict TLC can give
+    /// Stock FuzzTLA accepts 255 only for an oversized literal. Keep the raw exit in the
+    /// diagnostic and send its evaluation status for other module errors
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Passed { .. } => 0,
             Self::Counterexample { exit, .. } => *exit as u8,
+            Self::EvalError { exit: 255, message } if !message.contains(INTEGER_TOO_BIG) => 75,
             Self::EvalError { exit, .. } | Self::Rejected { exit, .. } => *exit,
             Self::EncodingStop { .. } => EXIT_ENCODING,
             Self::Refused { .. } => EXIT_REFUSED,
@@ -345,11 +348,7 @@ impl Outcome {
                 message: first_error(),
             },
             Some(255) => {
-                // Stock FuzzTLA's TlcOutcomeClassifier only treats exit 255 as SPEC_EVAL when
-                // the diagnostic names TLC's integer-overflow string; other CLI 255 evaluation
-                // errors (e.g. \div by zero, SubSeq out of range) map to SPEC_EVAL (75) so
-                // FuzzTLA compares them as evaluation failures rather than filing a crash.
-                // Never mask an inconclusive encoding stop as an evaluation failure.
+                // never mask an inconclusive encoding stop as an evaluation failure
                 let message = first_error();
                 let lower = combined.to_ascii_lowercase();
                 if init_outside_encoding(&combined)
@@ -357,13 +356,13 @@ impl Outcome {
                     || lower.contains("encoding limit")
                 {
                     Self::EncodingStop { message }
+                } else if combined.contains(INTEGER_TOO_BIG) {
+                    Self::EvalError {
+                        exit: 255,
+                        message: INTEGER_TOO_BIG.into(),
+                    }
                 } else {
-                    let exit = if combined.contains("TLC can't handle a number this big.") {
-                        255
-                    } else {
-                        75
-                    };
-                    Self::EvalError { exit, message }
+                    Self::EvalError { exit: 255, message }
                 }
             }
             Some(code @ (150 | 151)) => Self::Rejected {
@@ -733,6 +732,7 @@ pub fn warpspec_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Comman
         .arg(cfg)
         .args([
             "--cpu",
+            "--tlc-ints",
             "--threads",
             "1",
             "--json",
@@ -1152,6 +1152,37 @@ mod tests {
     }
 
     #[test]
+    fn stock_fuzztla_gets_an_evaluation_failure_from_both_checkers() {
+        let cli = Outcome::from_tlc_output(
+            "Error: Overflow when computing 2147483647+1\n",
+            "",
+            Some(255),
+        );
+        let json = Outcome::from_report(
+            r#"{"result":"error","exit_code":255,"error":{"kind":"int_overflow","message":"Error: Overflow when computing 2147483647+1"}}"#,
+            Some(255),
+        );
+        for outcome in [cli, json] {
+            assert_eq!(outcome.exit_code(), 75);
+            assert_eq!(outcome.verdict(), Verdict::Fail);
+            assert!(outcome.render().contains("error exit=255"));
+            assert!(
+                outcome
+                    .render()
+                    .contains("Overflow when computing 2147483647+1")
+            );
+        }
+        let literal = Outcome::from_tlc_output(
+            "Error: Earlier diagnostic.\nError: TLC can't handle a number this big.\n",
+            "",
+            Some(255),
+        );
+        assert_eq!(literal.exit_code(), 255);
+        let panic = Outcome::from_tlc_output("", "thread 'main' panicked at arithmetic", Some(101));
+        assert_eq!(panic.exit_code(), EXIT_FAULT);
+    }
+
+    #[test]
     fn tlc_output_maps_to_fuzztla_outcomes() {
         let pass = "TLC2 Version 2.19\nModel checking completed. No error has been found.\n15 states generated, 7 distinct states found, 0 states left on queue.\n";
         assert_eq!(
@@ -1198,12 +1229,10 @@ mod tests {
                 message: "Evaluating Next failed.".into()
             }
         );
-        // Exit 255 without TLC's integer-overflow marker maps to SPEC_EVAL (75) so stock
-        // FuzzTLA compares it as an evaluation failure rather than filing a crash.
         assert_eq!(
             Outcome::from_tlc_output("Error: Division by zero.\n", "", Some(255)),
             Outcome::EvalError {
-                exit: 75,
+                exit: 255,
                 message: "Division by zero.".into()
             }
         );
