@@ -5931,15 +5931,6 @@ impl<'m, 'p> Search<'m, 'p> {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
             RecoveryPasses::Twice(_) => pass(None)?,
         };
-        if let Some(walk) = plan.counterexample(path.last().is_some_and(|step| step.2)) {
-            let evidence = pass(Some(walk))?;
-            if [evidence.prefix, evidence.last_state, evidence.final_step]
-                .iter()
-                .any(|step| !matches!(step, StepEvidence::Clean | StepEvidence::NotRequired))
-            {
-                return Err(recovery("a different counterexample for the postcondition"));
-            }
-        }
         let effects = if writes == m.reg_writes.get() && prints == m.prints.borrow().len() {
             tr::EffectEvidence::NoEffects
         } else {
@@ -5954,11 +5945,27 @@ impl<'m, 'p> Search<'m, 'p> {
                 second,
             },
         );
+        let decided = if let Some(walk) = decided.counterexample(
+            path.last().is_some_and(|step| step.2),
+            self.prog.observe_counterexample,
+        ) {
+            decided
+                .with_worker(pass(Some(walk))?)
+                .ok_or_else(|| recovery("a different counterexample for the postcondition"))?
+        } else {
+            decided
+        };
         match decided.outcome() {
             TraceRecoveryOutcome::Succeeded => Ok(decided),
             TraceRecoveryOutcome::FailedLikeTlc(f)
                 if f.phase() == RecoveryPhase::FinalActionRebuild
-                    && f.kind() == tr::RecoveryFailureKind::EvalFault =>
+                    && matches!(
+                        f.kind(),
+                        tr::RecoveryFailureKind::EvalFault(_)
+                            | tr::RecoveryFailureKind::TooManyNextStates
+                            | tr::RecoveryFailureKind::NullSuccessor
+                            | tr::RecoveryFailureKind::RecoveredNull
+                    ) =>
             {
                 Ok(decided)
             }
@@ -6086,6 +6093,7 @@ impl<'m, 'p> Search<'m, 'p> {
             // the action the match is in, once found
             let mut matched: Option<u64> = None;
             let mut action: Option<(u64, u64)> = None;
+            let mut over_cap = false;
             let boundary = Cell::new(None);
             m.level.set(depth);
             if prog.uses_random_search {
@@ -6111,7 +6119,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                     };
                     if count > cap {
-                        *problem = Some("an action generating more than -maxSetSize successors");
+                        over_cap = true;
                         return Ok(false);
                     }
                     if matched.is_some() {
@@ -6170,6 +6178,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 enumerate_named(m, from, &mut buf, &mut sink)
             };
             buf.iter_mut().for_each(|x| *x = None);
+            let final_action = j + 2 > expanded;
+            if over_cap {
+                if !final_action || problem.is_some() {
+                    return Err(recovery(
+                        "an action generating more than -maxSetSize successors",
+                    ));
+                }
+                evidence.final_step =
+                    StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::TooManyNextStates);
+                return Ok(evidence);
+            }
             match res {
                 Ok(_) => {}
                 // TLC never generates an action after the match's
@@ -6178,18 +6197,13 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Err(f.fault);
                     }
                 }
-                // a constraint fault already fixed the exit before TLC prints its trace
-                Err(f)
-                    if held
-                        && matches!(f.fault, Fault::Assert(_))
-                        && matches!(
-                            plan.context().failure,
-                            TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(_))
-                        )
-                        && plan.context().mode == CheckMode::Bfs =>
-                {
+                // TLC builds the entire matching action before it compares successors
+                Err(f) if final_action && problem.is_none() => {
+                    let Some(kind) = Raised::of(&f.fault).and_then(Raised::kind) else {
+                        return Err(recovered_fault(f.fault));
+                    };
                     evidence.final_step =
-                        StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::EvalFault);
+                        StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::EvalFault(kind));
                     return Ok(evidence);
                 }
                 Err(f) => return Err(recovered_fault(f.fault)),

@@ -377,6 +377,11 @@ pub(crate) enum Reach {
 }
 
 impl Reach {
+    /// A packed fork proves the cap was crossed only in an action TLC builds
+    pub(crate) fn exceeds_cap(self, site: Option<u64>, cap: u64) -> bool {
+        self == Self::Built && site == Some(warpspec_abi::FORK_SITE) && cap <= u64::from(warpspec_abi::MULT_MAX)
+    }
+
     pub(crate) fn in_model(meta: &crate::generated::SpecMeta, slot: u32, k: u32) -> Self {
         match (meta.tlc_action_ids.get(slot as usize), meta.tlc_action_ids.get(k as usize)) {
             (Some(a), Some(b)) if slot <= k || a == b => Self::Built,
@@ -415,6 +420,8 @@ fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> St
     match regs.again(|| P::next_overflow_action(from, PrunedChecks::Checked)) {
         NextOverflow::None => {}
         NextOverflow::Action(OverflowAction::Slot { slot, .. }) if Reach::in_model(P::meta(), slot, k) == Reach::Skipped => {}
+        NextOverflow::Action(OverflowAction::Slot { slot, site, .. }) if Reach::in_model(P::meta(), slot, k).exceeds_cap(site, cap) =>
+            return StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates),
         NextOverflow::Action(_) | NextOverflow::Unknown => return StepEvidence::Undetermined(tr::Uncertainty::RaisedClass),
     }
     #[derive(Default)]
@@ -528,7 +535,7 @@ pub(crate) fn unsupported(e: color_eyre::Report) -> crate::HostStop {
 /// check the action again before it can group failures
 pub(crate) enum SearchRecovery {
     Bfs(Option<TraceRebuild>, tr::StorageMode),
-    Continue(tr::StorageMode),
+    Continue(tr::StorageMode, tr::DeadlockAfterError),
 }
 
 fn path_overflow<P: Spec>(p: &Path<P::St>, checks: PrunedChecks) -> Option<OverflowAction> {
@@ -556,9 +563,15 @@ pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t:
     }
     if let tr::TraceRecoveryOutcome::FailedLikeTlc(failure) = decision.outcome()
         && failure.phase() == RecoveryPhase::FinalActionRebuild
-        && failure.kind() == RecoveryFailureKind::EvalFault
     {
-        rebuild.get_or_insert(TraceRebuild::NullSuccessor);
+        match failure.kind() {
+            RecoveryFailureKind::RecoveredNull => *rebuild = Some(TraceRebuild::RecoveredNull),
+            RecoveryFailureKind::NullSuccessor => *rebuild = Some(TraceRebuild::NullSuccessor),
+            RecoveryFailureKind::TooManyNextStates => *rebuild = Some(TraceRebuild::TooManyNextStates),
+            RecoveryFailureKind::EvalFault(_) | RecoveryFailureKind::NoMatchingInitialState
+            | RecoveryFailureKind::NoMatchingTransition | RecoveryFailureKind::PrunedByConstraint
+            | RecoveryFailureKind::PrunedSymmetryTwin | RecoveryFailureKind::ActionSplitAmbiguous => {}
+        }
     }
     decision.emission_for(decision.plan().context().display, limited)
 }
@@ -569,9 +582,9 @@ pub(crate) fn decide<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: Trace
 }
 
 fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, search: SearchRecovery, overflow: Option<OverflowAction>) -> tr::DecidedRecovery {
-    let (mode, storage) = match search {
-        SearchRecovery::Bfs(_, storage) => (CheckMode::Bfs, storage),
-        SearchRecovery::Continue(storage) => (CheckMode::Continue, storage),
+    let (mode, storage, after) = match search {
+        SearchRecovery::Bfs(_, storage) => (CheckMode::Bfs, storage, tr::DeadlockAfterError::NotReported),
+        SearchRecovery::Continue(storage, after) => (CheckMode::Continue, storage, after),
     };
     let expanded = if p.fingerprint_steps().is_empty() { ExpandedState::Initial } else { ExpandedState::Reached };
     let failure = match p.target {
@@ -583,7 +596,7 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
             TraceFailure::EvalError(EvalErrorSite::SuccessorUnassigned(expanded))
         }
         Target::Overflow | Target::Atom(_) => {
-            TraceFailure::EvalError(EvalErrorSite::Expansion(expanded, tr::DeadlockAfterError::NotReported))
+            TraceFailure::EvalError(EvalErrorSite::Expansion(expanded, after))
         }
         Target::Property(..) if p.len() == 1 => TraceFailure::InitialProperty,
         Target::Property(..) => TraceFailure::ActionProperty(expanded),
@@ -625,12 +638,13 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
     }
     if plan.performs(RecoveryPhase::FinalActionRebuild) {
         pass.final_step = match search {
-            SearchRecovery::Bfs(Some(TraceRebuild::Raised(_) | TraceRebuild::NullSuccessor), _) => StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault),
+            SearchRecovery::Bfs(Some(TraceRebuild::NullSuccessor | TraceRebuild::RecoveredNull), _) => StepEvidence::FailsLikeTlc(RecoveryFailureKind::NullSuccessor),
+            SearchRecovery::Bfs(Some(TraceRebuild::Raised(r)), _) => StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault(r.kind())),
             SearchRecovery::Bfs(Some(TraceRebuild::TooManyNextStates), _) => {
                 StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates)
             }
             SearchRecovery::Bfs(Some(TraceRebuild::Unknown), _) => StepEvidence::Undetermined(tr::Uncertainty::RaisedClass),
-            SearchRecovery::Bfs(None, _) | SearchRecovery::Continue(_) => {
+            SearchRecovery::Bfs(None, _) | SearchRecovery::Continue(..) => {
                 final_action::<P>(p, t.max_set_size, overflow)
             }
         };
@@ -646,11 +660,13 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
         Some(runtime) if plan.evaluates_effects() => match runtime.recovery {
             Some(fx) if !fx.active() => tr::EffectEvidence::NoEffects,
             // continued violations need their effects before the search advances
-            Some(fx) if (mode == CheckMode::Bfs || !runtime.one_worker) && crate::rt::recover(|| {
-                if !replay::<P>(&plan, p, overflow, fx, t.max_set_size, &mut pass, &mut second) { return false; }
-                let outcome = decide(pass, second, tr::EffectEvidence::ReplayedAsTlc).outcome();
-                outcome.settled() && !outcome.exits_run()
-            }) => tr::EffectEvidence::ReplayedAsTlc,
+            Some(fx) if mode == CheckMode::Bfs || !runtime.one_worker => {
+                if let Some(verified) = crate::rt::recover(|| {
+                    replay::<P>(&plan, p, overflow, fx, t, &mut pass, &mut second)
+                        .filter(|d| d.outcome().settled() && !d.outcome().exits_run())
+                }) { return verified; }
+                tr::EffectEvidence::NotReplayed
+            }
             None if !runtime.one_worker && !runtime.prints && !crate::rt::init_prints() => tr::EffectEvidence::NoEffects,
             _ => tr::EffectEvidence::NotReplayed,
         },
@@ -676,8 +692,9 @@ impl<St> GenSink<St> for UntilFault {
 }
 
 /// Replay only TLC's walks, from the registers the previous walk left behind
-fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, cap: u64, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> bool {
+fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, t: TraceArgs, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> Option<tr::DecidedRecovery> {
     use tr::RecoveryVisibility::TlcVisibleEffects;
+    let cap = t.max_set_size;
     let visible = |phase| plan.effects(phase) == Some(TlcVisibleEffects);
     let prefix = p.fingerprint_steps().len();
     let walk = |pass: &mut tr::PassEvidence, counterexample: Option<tr::CounterexampleRecovery>| {
@@ -697,7 +714,7 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
             {
                 // the sink cannot attribute pruned copies to an action or identify the
                 // precise cap crossing, and mutable registers can move the fault
-                if kind != RecoveryFailureKind::EvalFault || P::meta().pruned_checks
+                if !matches!(kind, RecoveryFailureKind::EvalFault(_)) || P::meta().pruned_checks
                     || crate::generated::writes_registers::<P>() { return false; }
                 let mut sink = UntilFault::default();
                 return fx.recover_action(slot, i as u64 + 1, || {
@@ -732,7 +749,7 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
                 if phase == RecoveryPhase::FinalActionRebuild && matched.is_none()
                     && pass.final_step == StepEvidence::Clean
                     && P::meta().tlc_action_ids.last().is_some_and(|&id| action == crate::generated::ActionKey::Index(id))
-                    && !P::meta().pruned_checks && !P::meta().view && !P::meta().symmetry && counterexample.is_none() {
+                    && !P::meta().pruned_checks && !P::meta().view && !P::meta().symmetry {
                     pass.final_step = StepEvidence::FailsLikeTlc(plan.exhausted_actions(phase));
                     return true;
                 }
@@ -769,13 +786,21 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
         }
         true
     };
-    let known_fault = matches!(first.final_step, StepEvidence::FailsLikeTlc(_));
-    if !walk(first, None) { return false; }
-    // a failure generating the action also occurs during the counterexample walk;
-    // a null successor fails later, in the printer, before that walk
-    if !known_fault && matches!(first.final_step, StepEvidence::FailsLikeTlc(_)) { return true; }
-    if matches!(plan.passes(), tr::RecoveryPasses::Twice(_)) && !walk(second, None) { return false; }
-    plan.counterexample(p.pruned.is_some()).is_none_or(|walk_kind| walk(&mut *first, Some(walk_kind)))
+    if !walk(first, None) { return None; }
+    if matches!(plan.passes(), tr::RecoveryPasses::Twice(_)) && !walk(second, None) { return None; }
+    let decided = tr::decide_recovery(plan, tr::RecoveryObservation {
+        path: tr::PathEvidence::SearchStates, effects: tr::EffectEvidence::ReplayedAsTlc,
+        first: *first, second: *second,
+    });
+    let observed = tr::WorkerObservers::from_sources(t.counterexample, P::meta().runtime.is_some_and(|r| r.prints) || crate::rt::init_prints());
+    let Some(kind) = decided.counterexample(p.pruned.is_some(), observed) else { return Some(decided); };
+    // the worker starts afresh; a null from the printer is not a failed build
+    let mut worker = *first;
+    if worker.final_step == StepEvidence::FailsLikeTlc(RecoveryFailureKind::NullSuccessor) {
+        worker.final_step = StepEvidence::Clean;
+    }
+    if !walk(&mut worker, Some(kind)) { return None; }
+    decided.with_worker(worker)
 }
 
 /// Whether the verified behavior has a printable representation
@@ -3384,6 +3409,17 @@ pub(crate) mod tests {
         assert_eq!(reconstruct::<D>(target, PrunedChecks::Checked, 2, through).unwrap().states.len(), 7);
         let e = reconstruct::<D>(target, PrunedChecks::Checked, 2, through - 1).unwrap_err().to_string();
         assert!(e.contains("--trace-limit"), "{e}");
+    }
+
+    #[test]
+    fn only_a_reached_fork_proves_the_action_exceeds_the_cap() {
+        let cap = u64::from(warpspec_abi::MULT_MAX);
+        let fork = Some(warpspec_abi::FORK_SITE);
+        assert!(Reach::Built.exceeds_cap(fork, cap));
+        assert!(!Reach::Built.exceeds_cap(fork, cap + 1));
+        assert!(!Reach::Built.exceeds_cap(None, cap));
+        assert!(!Reach::Skipped.exceeds_cap(fork, cap));
+        assert!(!Reach::Unknown.exceeds_cap(fork, cap));
     }
 
     /// A slot past the one a trace ends at is surely skipped only where both have names and

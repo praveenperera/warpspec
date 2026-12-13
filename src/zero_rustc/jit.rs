@@ -1048,9 +1048,7 @@ unsafe extern "C" fn overflow_fault(ctx: *mut c_void, s: *const u64) -> u32 {
     };
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
-    first_overflow(traced, st)
-        .and_then(|(_, fault, _)| fault)
-        .unwrap_or(0)
+    first_overflow(traced, st).map_or(0, |(_, fault, _)| fault.to_code())
 }
 
 unsafe extern "C" fn overflow_next(ctx: *mut c_void, s: *const u64, slot_out: *mut u32) -> u32 {
@@ -1061,10 +1059,12 @@ unsafe extern "C" fn overflow_next(ctx: *mut c_void, s: *const u64, slot_out: *m
     // SAFETY: the ABI passes one state and a writable slot_out
     let st = unsafe { state(m, s) };
     match traced.first_failure_skipping(st, Some(PRUNED_TRUNCATED), FAULT_PRUNING) {
-        Some(FirstFailure::Overflow { slot, fault, .. }) => {
+        Some(FirstFailure::Overflow {
+            slot, fault, site, ..
+        }) => {
             // SAFETY: the ABI's overflow_next contract
             unsafe { *slot_out = slot };
-            fault.unwrap_or(Fault::Overflow.code())
+            warpspec_abi::fault::NextFault::from_build(fault.to_code(), Some(site)).code()
         }
         Some(FirstFailure::Pruned { slot }) => {
             // SAFETY: the ABI's overflow_next contract
@@ -1171,15 +1171,12 @@ unsafe extern "C" fn decode_overflow_var(
     // the build `overflow_slot` names, which `overflow_fault` flags FAULT_PRUNING when its
     // check ran on the successor Next built
     let Some(FirstFailure::Overflow {
-        slot,
-        fault: Some(code),
-        it,
-        ..
+        slot, fault, it, ..
     }) = traced.first_failure(st, Some(PRUNED_TRUNCATED))
     else {
         return 1;
     };
-    if code & FAULT_PRUNING == 0 {
+    if !fault.is_pruning() {
         return 1;
     }
     let arena = m.hosts.arena.as_deref().map(JitArena);
@@ -1225,8 +1222,7 @@ unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
     let st = unsafe { state(m, s) };
     // the model's NO_SITE names none, as 0 does here
     first_overflow(traced, st)
-        .and_then(|(_, _, site)| site)
-        .and_then(|site| site.checked_add(1))
+        .and_then(|(_, _, site)| site.checked_add(1))
         .unwrap_or(0)
 }
 
@@ -1234,13 +1230,15 @@ unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
 /// overflows or raises an error, or whose pruned successor has a sequence its slot cut short,
 /// which the CPU search, checking pruned states, counts as an overflow too; with its slot,
 /// what stopped it as a `FAULT_*` code, and the site its failed check names
-fn first_overflow(traced: &TracedModel, st: &[u64]) -> Option<(u32, Option<u32>, Option<u64>)> {
+fn first_overflow(traced: &TracedModel, st: &[u64]) -> Option<(u32, warpspec_abi::FaultKind, u64)> {
     Some(match traced.first_failure(st, Some(PRUNED_TRUNCATED))? {
         FirstFailure::Overflow {
             slot, fault, site, ..
-        } => (slot, fault, Some(site)),
+        } => (slot, fault, site),
         // a cut is a value the encoding cannot hold, whatever error a later build raises
-        FirstFailure::Pruned { slot } => (slot, Some(Fault::Overflow.code()), Some(TRUNCATED_SITE)),
+        FirstFailure::Pruned { slot } => {
+            (slot, warpspec_abi::FaultKind::EncodingLimit, TRUNCATED_SITE)
+        }
     })
 }
 

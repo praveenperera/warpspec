@@ -666,6 +666,20 @@ impl RecoveryEffects {
         !self.through.is_empty() || !self.init().is_empty()
     }
 
+    /// Continued violations have no worker walk. The deepest occurrence includes
+    /// every recovery phase any shorter trace of this kind can reach
+    pub(crate) fn active_for_repeated_check(self, depth: u64) -> bool {
+        use warpspec_abi::trace_recovery::{ExpandedState, FinalActionRebuild, InvariantSite, StateSource, TraceFailure, recovery_requirements};
+        let site = match depth {
+            1 => InvariantSite::InitialState,
+            2 => InvariantSite::Successor(ExpandedState::Initial),
+            _ => InvariantSite::Successor(ExpandedState::Reached),
+        };
+        let walk = recovery_requirements(crate::check_order::CheckMode::Continue, TraceFailure::Invariant(site), Default::default());
+        (walk.tlc_states() == StateSource::RecoveredFromFingerprint && self.active())
+            || (walk.final_action() == FinalActionRebuild::RebuildFromParent && !self.through.is_empty())
+    }
+
     pub(crate) fn recover_init(self) -> bool {
         if self.init_reads {
             // Init was evaluated against the ASSUME seeds, not its own final writes
@@ -699,7 +713,7 @@ impl RecoveryEffects {
 }
 
 /// Commit the entire recovery together, never a partial pass or a diagnostic walk
-pub(crate) fn recover(run: impl FnOnce() -> bool) -> bool {
+pub(crate) fn recover<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
     struct Recovery {
         before: Option<BTreeMap<i64, i64>>,
         was: Mute,
@@ -713,12 +727,12 @@ pub(crate) fn recover(run: impl FnOnce() -> bool) -> bool {
     }
     let mut recovery = Recovery { before: Some(snapshot()), was: mute(Mute::Off) };
     RECOVERY_LINES.replace(Some(Vec::new()));
-    if !run() { return false; }
+    let verified = run()?;
     let lines = RECOVERY_LINES.take().expect("recovery captures prints");
     recovery.before = None;
     drop(recovery);
     for line in lines { print_line(&line); }
-    true
+    Some(verified)
 }
 
 /// The runtime as C function pointers, in the order of the model ABI's `ws_runtime`

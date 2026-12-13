@@ -1192,3 +1192,33 @@ fn init_order_resolves_earliest_failing_initial_state() {
 fn want_failure(r: &Run) -> (u64, Ended) {
     r.1.expect("a failing behavior")
 }
+
+/// A failed representative suppresses a second search error, not the trace's fork site
+#[test]
+fn trace_kernels_keep_the_fork_site_beside_a_false_invariant() {
+    let m = model("fork_violation");
+    let it = Interp::new(&m).expect("an interpreter");
+    let got = ptx_traced(&ptx(&m), m.meta.words, 1, &[0]).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, &[0]).as_ref());
+    assert_eq!((got.generated, got.over, got.site), (1, 0, FORK_SITE));
+    assert_eq!(got.kept.len(), 1);
+    assert_ne!(got.kept[0].3, 0);
+}
+
+#[test]
+fn a_failed_wide_build_reports_only_its_check() {
+    let m = model("fork_fault");
+    let it = Interp::new(&m).expect("an interpreter");
+    let mut args = [state(&[0]), state(&[0]), Value::Int(Int::U32, 0)];
+    let raw = it.call("build", &mut args, None).unwrap();
+    assert_eq!(scalar(&raw) as u32, warpspec_abi::OVERFLOW);
+    let mut sink = Rec::default();
+    interp_call(&it, "successors", &[0], Some(&mut sink)).unwrap();
+    assert!(matches!(
+        sink.events.as_slice(),
+        [RecEvent::Overflow { at_gen: 1 }]
+    ));
+    let got = ptx_traced(&ptx(&m), m.meta.words, 1, &[0]).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, &[0]).as_ref());
+    assert_eq!((got.generated, got.over, got.site), (1, 0, 0));
+}

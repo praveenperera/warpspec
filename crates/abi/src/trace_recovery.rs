@@ -90,6 +90,9 @@ impl TraceSlots {
         }
     }
 
+    /// A zero count on an enabled, non-faulting build names this site, not a state word
+    pub const FORK_SITE: u64 = crate::FORK_SITE;
+
     /// The mask and shift used by each slot walker, including the zero-count sentinel
     pub const PACKING: (u32, u32) = (crate::OUTCOME_MASK, crate::COUNT_SHIFT);
 }
@@ -670,7 +673,7 @@ pub enum CounterexampleRecovery {
 impl RecoveryPlan {
     /// The separate walk made by Worker.doNextSetErr. Continued violations go
     /// directly to printTrace, while deadlocks still go through doNextSetErr
-    pub const fn counterexample(&self, pruned: bool) -> Option<CounterexampleRecovery> {
+    const fn worker_walk(&self, pruned: bool) -> Option<CounterexampleRecovery> {
         use CounterexampleRecovery::{HeldParent, KeptSuccessor};
         match (self.context.mode, self.context.failure) {
             (
@@ -750,7 +753,7 @@ impl RecoveryPlan {
 
     /// Whether printing or building the worker counterexample can run visible effects
     pub const fn evaluates_effects(&self) -> bool {
-        self.tlc_evaluates() || self.counterexample(false).is_some()
+        self.tlc_evaluates() || self.worker_walk(false).is_some()
     }
 
     /// Whether an engine must give evidence of what TLC meets in `phase`, in each pass, before
@@ -772,7 +775,7 @@ impl RecoveryPlan {
                 RecoveryPhase::FinalActionRebuild
             )
         ) {
-            RecoveryFailureKind::EvalFault
+            RecoveryFailureKind::NullSuccessor
         } else {
             RecoveryFailureKind::NoMatchingTransition
         }
@@ -791,8 +794,16 @@ impl RecoveryPlan {
             RecoveryFailureKind::NoMatchingInitialState => {
                 matches!(phase, RecoveryPhase::PrefixRecovery)
             }
+            RecoveryFailureKind::RecoveredNull => false,
+            RecoveryFailureKind::NullSuccessor => {
+                matches!(phase, RecoveryPhase::FinalActionRebuild)
+                    && matches!(
+                        self.exhausted_actions(phase),
+                        RecoveryFailureKind::NullSuccessor
+                    )
+            }
             RecoveryFailureKind::NoMatchingTransition
-            | RecoveryFailureKind::EvalFault
+            | RecoveryFailureKind::EvalFault(_)
             | RecoveryFailureKind::TooManyNextStates
             | RecoveryFailureKind::ActionSplitAmbiguous => true,
             RecoveryFailureKind::PrunedByConstraint => twin_phase && f.view && f.prunes(),
@@ -816,19 +827,10 @@ impl RecoveryPlan {
 
     /// Whether warpspec models what TLC prints and does when its recovery fails this way: not
     /// for a liveness behavior, whose recovery `LiveWorker` reports its own way, not for a
-    /// failure in a two-pass recovery, and not for a successor rebuilt from an initial state
-    /// that no action gives again, which `TLCTrace.printTrace` never checks
-    pub const fn models_failure(&self, failure: RecoveryFailure) -> bool {
-        if matches!(self.requirements.shape, TraceShape::Behavior)
-            || matches!(self.requirements.passes, RecoveryPasses::Twice(_))
-        {
-            return false;
-        }
-        !matches!(failure.kind, RecoveryFailureKind::NoMatchingTransition)
-            || matches!(
-                self.exhausted_actions(failure.phase),
-                RecoveryFailureKind::NoMatchingTransition
-            )
+    /// failure in a two-pass recovery
+    pub const fn models_failure(&self) -> bool {
+        !matches!(self.requirements.shape, TraceShape::Behavior)
+            && !matches!(self.requirements.passes, RecoveryPasses::Twice(_))
     }
 }
 
@@ -849,9 +851,13 @@ pub enum RecoveryFailureKind {
     /// Under SYMMETRY, a pruned successor in the same symmetry class comes before the state
     /// the search found, and TLC prints that twin instead and goes on from it
     PrunedSymmetryTwin,
+    /// The initial parent's missing successor reaches the printer, not System.exit
+    NullSuccessor,
+    /// The printer failed but the worker independently verified the entire path
+    RecoveredNull,
     /// Generating, fingerprinting or printing a successor raises an error TLC raises
     /// too, which `ModelChecker.printTraceAndStop` reports as EC 1000, ending the trace
-    EvalFault,
+    EvalFault(crate::RaisedKind),
     /// An action reached generates more successors than TLC's `StateVec` cap (`-maxSetSize`),
     /// and TLC throws `Too many possible next states`, ending the trace
     TooManyNextStates,
@@ -866,8 +872,7 @@ pub enum TlcRecoveryEffect {
     /// TLC prints EC 2123 and EC 2128 and calls `System.exit(1)`, so the run exits 1 whatever
     /// its verdict, with no postconditions and no `-dumpTrace`
     ExitsRun,
-    /// TLC stops printing the trace there with EC 1000 and skips its postconditions and
-    /// `-dumpTrace`, and the verdict of an ending search stands
+    /// TLC stops printing with EC 1000. The verdict of an ending search stands
     EndsTrace,
     /// TLC prints another state or action and goes on recovering from what it found, with
     /// no error
@@ -876,23 +881,41 @@ pub enum TlcRecoveryEffect {
 
 impl RecoveryFailureKind {
     /// Every kind, for callers that cover each one
-    pub const ALL: [RecoveryFailureKind; 7] = [
+    pub const ALL: [RecoveryFailureKind; 13] = [
         Self::NoMatchingInitialState,
         Self::NoMatchingTransition,
+        Self::NullSuccessor,
+        Self::RecoveredNull,
         Self::PrunedByConstraint,
         Self::PrunedSymmetryTwin,
-        Self::EvalFault,
+        Self::EvalFault(crate::RaisedKind::Core),
+        Self::EvalFault(crate::RaisedKind::Module),
+        Self::EvalFault(crate::RaisedKind::Assert),
+        Self::EvalFault(crate::RaisedKind::Undefined),
+        Self::EvalFault(crate::RaisedKind::Unknown),
         Self::TooManyNextStates,
         Self::ActionSplitAmbiguous,
     ];
+
+    /// A printer-only failure does not prevent Worker.doPostCondition from
+    /// constructing a fresh counterexample
+    pub const fn blocks_finalizers(self) -> bool {
+        !matches!(self, Self::RecoveredNull)
+            && matches!(
+                self.tlc_effect(),
+                TlcRecoveryEffect::ExitsRun | TlcRecoveryEffect::EndsTrace
+            )
+    }
 
     /// What this failure does to TLC's printing of the trace
     pub const fn tlc_effect(self) -> TlcRecoveryEffect {
         match self {
             Self::NoMatchingTransition => TlcRecoveryEffect::ExitsRun,
-            Self::NoMatchingInitialState | Self::EvalFault | Self::TooManyNextStates => {
-                TlcRecoveryEffect::EndsTrace
-            }
+            Self::NullSuccessor
+            | Self::RecoveredNull
+            | Self::NoMatchingInitialState
+            | Self::EvalFault(_)
+            | Self::TooManyNextStates => TlcRecoveryEffect::EndsTrace,
             Self::PrunedByConstraint | Self::PrunedSymmetryTwin | Self::ActionSplitAmbiguous => {
                 TlcRecoveryEffect::PrintsOther
             }
@@ -1005,14 +1028,10 @@ impl TraceRecoveryOutcome {
         }
     }
 
-    /// Whether TLC skips its postconditions and `-dumpTrace` files, which it does only where
-    /// its trace printing ended with an error, whatever warpspec shows
+    /// Whether the failure prevents the worker from reaching postconditions or a trace dump
     pub const fn skips_postconditions(self) -> bool {
         match self {
-            Self::FailedLikeTlc(f) => matches!(
-                f.kind.tlc_effect(),
-                TlcRecoveryEffect::ExitsRun | TlcRecoveryEffect::EndsTrace
-            ),
+            Self::FailedLikeTlc(f) => f.kind.blocks_finalizers(),
             Self::Succeeded | Self::Unresolved(_) => false,
         }
     }
@@ -1150,7 +1169,73 @@ pub struct DecidedRecovery {
     outcome: TraceRecoveryOutcome,
 }
 
+/// Whether the worker walk can affect observable output
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerObservers {
+    /// The terminal walk has no visible effects
+    None,
+    /// A postcondition, dump or external effect observes the walk
+    Present,
+}
+
+impl WorkerObservers {
+    /// Combine the requested finalizers and the model's effect capabilities
+    pub const fn from_sources(finalizer: bool, visible_effects: bool) -> Self {
+        if finalizer || visible_effects {
+            Self::Present
+        } else {
+            Self::None
+        }
+    }
+}
+
 impl DecidedRecovery {
+    /// A failed printer does not prove that the worker also missed the successor
+    pub fn with_worker(mut self, worker: PassEvidence) -> Option<Self> {
+        use RecoveryFailureKind as K;
+        use StepEvidence::{Clean, FailsLikeTlc, NotRequired};
+        if !matches!(worker.prefix, Clean | NotRequired)
+            || !matches!(worker.last_state, Clean | NotRequired)
+        {
+            return None;
+        }
+        match (&mut self.outcome, worker.final_step) {
+            (TraceRecoveryOutcome::FailedLikeTlc(f), step) if f.kind == K::NullSuccessor => {
+                match step {
+                    Clean => f.kind = K::RecoveredNull,
+                    FailsLikeTlc(K::NoMatchingTransition | K::NullSuccessor) => {}
+                    _ => return None,
+                }
+            }
+            // the worker stops at the same action error before calling any finalizer
+            (TraceRecoveryOutcome::FailedLikeTlc(f), FailsLikeTlc(kind))
+                if f.phase == RecoveryPhase::FinalActionRebuild
+                    && f.kind == kind
+                    && kind.blocks_finalizers() => {}
+            (TraceRecoveryOutcome::Succeeded, Clean | NotRequired) => {}
+            _ => return None,
+        }
+        Some(self)
+    }
+
+    /// Worker.doNextSetErr builds its own counterexample after printTraceAndStop
+    /// returns, even when the printer threw. Only an exit or an unsettled trace
+    /// precludes the walk. Without observers its terminal effects are dead
+    pub const fn counterexample(
+        &self,
+        pruned: bool,
+        observed: WorkerObservers,
+    ) -> Option<CounterexampleRecovery> {
+        if matches!(observed, WorkerObservers::Present)
+            && self.outcome.settled()
+            && !self.outcome.exits_run()
+        {
+            self.plan.worker_walk(pruned)
+        } else {
+            None
+        }
+    }
+
     /// Apply a display limit after recovery without changing the evidence or outcome
     pub const fn emission_for(
         mut self,
@@ -1203,6 +1288,7 @@ const fn read_pass(
     path: PathEvidence,
 ) -> Result<PassFindings, UnresolvedRecoveryReason> {
     use UnresolvedRecoveryReason as Why;
+
     let mut found = PassFindings {
         ended: None,
         other: None,
@@ -1248,6 +1334,10 @@ const fn read_pass(
                 });
             }
             StepEvidence::FailsLikeTlc(kind) => {
+                let kind = match kind {
+                    RecoveryFailureKind::NoMatchingTransition => plan.exhausted_actions(phase),
+                    other => other,
+                };
                 if !plan.admits(phase, kind) {
                     return Err(Why::PlanDisagreement(phase));
                 }
@@ -1255,7 +1345,7 @@ const fn read_pass(
                     return Err(Why::FailsWhileContinuing(kind));
                 }
                 let failure = RecoveryFailure { phase, kind };
-                if !plan.models_failure(failure) {
+                if !plan.models_failure() {
                     return Err(Why::UnmodeledFailure(failure));
                 }
                 match kind.tlc_effect() {
@@ -1503,6 +1593,7 @@ mod tests {
     use StepEvidence::{Clean, FailsLikeTlc, NotGathered, NotRequired, Undetermined};
     use TraceRecoveryOutcome::{Succeeded, Unresolved};
     use UnresolvedRecoveryReason as Why;
+    const EVAL_FAULT: K = K::EvalFault(crate::RaisedKind::Core);
 
     const NONE: SpecFeatures = SpecFeatures {
         symmetry: false,
@@ -2260,7 +2351,7 @@ mod tests {
         for later in [
             NotGathered,
             Undetermined(Uncertainty::MaxSetSize),
-            FailsLikeTlc(K::EvalFault),
+            FailsLikeTlc(EVAL_FAULT),
         ] {
             let o = seen(
                 PathEvidence::SearchStates,
@@ -2331,7 +2422,7 @@ mod tests {
             pass(
                 Undetermined(Uncertainty::RaisedClass),
                 Clean,
-                FailsLikeTlc(K::EvalFault),
+                FailsLikeTlc(EVAL_FAULT),
             ),
         );
         assert_eq!(
@@ -2389,11 +2480,8 @@ mod tests {
             decide_recovery_outcome(&plan, o),
             Unresolved(Why::PlanDisagreement(Final))
         );
-        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(K::EvalFault)));
-        assert_eq!(
-            decide_recovery_outcome(&plan, o),
-            failed(Final, K::EvalFault)
-        );
+        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(EVAL_FAULT)));
+        assert_eq!(decide_recovery_outcome(&plan, o), failed(Final, EVAL_FAULT));
         // a successor of an initial state: only the final step is rebuilt, and TLC never
         // checks whether it found it, so only the printer fault is modeled
         let plan = plan_for(
@@ -2412,20 +2500,29 @@ mod tests {
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::UnmodeledFailure(RecoveryFailure {
-                phase: Final,
-                kind: K::NoMatchingTransition
-            }))
+            failed(Final, K::NullSuccessor)
         );
-        let o = seen(
-            at,
-            pass(NotRequired, NotRequired, FailsLikeTlc(K::EvalFault)),
+        let o = seen(at, pass(NotRequired, NotRequired, FailsLikeTlc(EVAL_FAULT)));
+        assert_eq!(decide_recovery_outcome(&plan, o), failed(Final, EVAL_FAULT));
+        assert_eq!(plan.exhausted_actions(Final), K::NullSuccessor);
+        let d = decide_recovery(
+            &plan,
+            seen(
+                at,
+                pass(
+                    NotRequired,
+                    NotRequired,
+                    FailsLikeTlc(plan.exhausted_actions(Final)),
+                ),
+            ),
         );
+        assert_eq!(d.outcome(), failed(Final, K::NullSuccessor));
+        assert!(d.outcome().skips_postconditions());
         assert_eq!(
-            decide_recovery_outcome(&plan, o),
-            failed(Final, K::EvalFault)
+            d.counterexample(false, WorkerObservers::Present),
+            Some(CounterexampleRecovery::KeptSuccessor)
         );
-        assert_eq!(plan.exhausted_actions(Final), K::EvalFault);
+        assert_eq!(d.counterexample(false, WorkerObservers::None), None);
         // from a reached state the miss exits as TLC's does
         let plan = plan_for(CheckMode::Bfs, NONE, SUCC_REACHED, full);
         assert_eq!(plan.exhausted_actions(Final), K::NoMatchingTransition);
@@ -2444,10 +2541,10 @@ mod tests {
             TraceFailure::ActionProperty(Reached),
             full,
         );
-        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(K::EvalFault)));
+        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(EVAL_FAULT)));
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::FailsWhileContinuing(K::EvalFault))
+            Unresolved(Why::FailsWhileContinuing(EVAL_FAULT))
         );
         // a false initial predicate ends a -continue search, unlike a false invariant there
         assert_eq!(
@@ -2478,11 +2575,8 @@ mod tests {
             full,
         );
         assert_eq!(plan.continuation(), SearchContinuation::Ending);
-        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(K::EvalFault)));
-        assert_eq!(
-            decide_recovery_outcome(&plan, o),
-            failed(Final, K::EvalFault)
-        );
+        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(EVAL_FAULT)));
+        assert_eq!(decide_recovery_outcome(&plan, o), failed(Final, EVAL_FAULT));
         // a liveness trace is recovered by fingerprint even where the search holds states, and
         // a failure there is not modeled
         for mode in SEARCH_MODES {
@@ -2611,7 +2705,7 @@ mod tests {
                 Unresolved(Why::EvidenceNotGathered(phase))
             );
             // a failure in either pass is not modeled
-            let fails = pass_of(&plan, FailsLikeTlc(K::EvalFault));
+            let fails = pass_of(&plan, FailsLikeTlc(EVAL_FAULT));
             let o = RecoveryObservation {
                 second: first,
                 ..seen(PathEvidence::SearchStates, fails)
@@ -2620,7 +2714,7 @@ mod tests {
                 decide_recovery_outcome(&plan, o),
                 Unresolved(Why::UnmodeledFailure(RecoveryFailure {
                     phase,
-                    kind: K::EvalFault
+                    kind: EVAL_FAULT
                 }))
             );
             let o = RecoveryObservation {
@@ -2631,7 +2725,7 @@ mod tests {
                 decide_recovery_outcome(&plan, o),
                 Unresolved(Why::UnmodeledFailure(RecoveryFailure {
                     phase,
-                    kind: K::EvalFault
+                    kind: EVAL_FAULT
                 }))
             );
             // without -continue the same error is traced once, so a second pass contradicts the plan
@@ -2701,6 +2795,33 @@ mod tests {
     #[test]
     fn every_recovery_failure_ends_or_stops_by_continuation() {
         for kind in RecoveryFailureKind::ALL {
+            if matches!(kind, K::NullSuccessor | K::RecoveredNull) {
+                let failure = TraceFailure::Invariant(InvariantSite::Successor(Initial));
+                let evidence = seen(
+                    PathEvidence::SearchStates,
+                    pass(NotRequired, NotRequired, FailsLikeTlc(K::NullSuccessor)),
+                );
+                for display in TraceDisplayPolicy::ALL {
+                    let plan = plan_for(CheckMode::Bfs, NONE, failure, display);
+                    let worker = if kind == K::RecoveredNull {
+                        Clean
+                    } else {
+                        FailsLikeTlc(K::NoMatchingTransition)
+                    };
+                    let out = decide_recovery(&plan, evidence)
+                        .with_worker(pass(Clean, NotRequired, worker))
+                        .unwrap()
+                        .outcome();
+                    assert_eq!(out, failed(Final, kind));
+                    assert_eq!(out.skips_postconditions(), kind == K::NullSuccessor);
+                    let cont = plan_for(CheckMode::Continue, NONE, failure, display);
+                    assert_eq!(
+                        decide_recovery_outcome(&cont, evidence),
+                        Unresolved(Why::FailsWhileContinuing(K::NullSuccessor))
+                    );
+                }
+                continue;
+            }
             let o = seen(
                 PathEvidence::TlcRecoveredStates,
                 pass(FailsLikeTlc(kind), Clean, Clean),
@@ -2728,11 +2849,7 @@ mod tests {
             K::NoMatchingTransition.tlc_effect(),
             TlcRecoveryEffect::ExitsRun
         );
-        for kind in [
-            K::NoMatchingInitialState,
-            K::EvalFault,
-            K::TooManyNextStates,
-        ] {
+        for kind in [K::NoMatchingInitialState, EVAL_FAULT, K::TooManyNextStates] {
             assert_eq!(kind.tlc_effect(), TlcRecoveryEffect::EndsTrace);
         }
         // TLC recovers the initial state only with the states before the last expanded one
@@ -2826,7 +2943,7 @@ mod tests {
         for ev in [
             NotGathered,
             Clean,
-            FailsLikeTlc(K::EvalFault),
+            FailsLikeTlc(EVAL_FAULT),
             Undetermined(Uncertainty::EncodingLimit),
         ] {
             for (phase, p) in [
@@ -2898,11 +3015,11 @@ mod tests {
         let plan = plan_for(CheckMode::Bfs, NONE, SUCC_REACHED, TraceDisplayPolicy::Full);
         let fails = seen(
             PathEvidence::SearchStates,
-            pass(Clean, Clean, FailsLikeTlc(K::EvalFault)),
+            pass(Clean, Clean, FailsLikeTlc(EVAL_FAULT)),
         );
         for (o, want) in [
             (clean_for(&plan), Succeeded),
-            (fails, failed(Final, K::EvalFault)),
+            (fails, failed(Final, EVAL_FAULT)),
         ] {
             let d = decide_recovery(&plan, o);
             assert_eq!(d.outcome(), want);

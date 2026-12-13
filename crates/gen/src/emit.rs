@@ -1032,10 +1032,12 @@ fn copies(ind: &str, t: &str, pruned: Option<&str>, forks: bool) -> String {
     });
     let tail = if forks {
         format!(
-            "{ind}    let mut fork = wide;\n{ind}    if wide && c == BUILT && invariants_hold({t}, p) != 0 {{\n{ind}        {fails}{ind}    }}\n{pruned}{ind}    if fork {{\n{ind}        sink.overflow();\n{ind}    }}\n"
+            "{ind}    let mut fork = wide && c != OVERFLOW;\n{ind}    if wide && c == BUILT && invariants_hold({t}, p) != 0 {{\n{ind}        {fails}{ind}    }}\n{pruned}{ind}    if fork {{\n{ind}        sink.overflow();\n{ind}    }}\n"
         )
     } else {
-        format!("{ind}    if wide {{\n{ind}        sink.overflow();\n{ind}    }}\n{pruned}")
+        format!(
+            "{ind}    if wide && c != OVERFLOW {{\n{ind}        sink.overflow();\n{ind}    }}\n{pruned}"
+        )
     };
     format!(
         "let c = r & {mask};\n{ind}if c != DISABLED {{\n{ind}    let wide = r >> {shift} == 0;\n{ind}    let mut j = if wide {{ 1 }} else {{ r >> {shift} }};\n{ind}    // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0\n{ind}    n = if n > 0xffff_ffffu32 - j {{ 0xffff_ffffu32 }} else {{ n + j }};\n{ind}    while j > 0 {{\n{ind}        j -= 1;\n{ind}        sink.generated();\n{ind}        if c == BUILT {{\n{ind}            sink.emit({t});\n{ind}        }} else if c == OVERFLOW {{\n{ind}            sink.overflow();\n{ind}        }}\n{ind}    }}\n{tail}{ind}}}"
@@ -3560,11 +3562,11 @@ fn trace_module(m: &Model, families: bool) -> String {
     // a pruned copy whose sequence its slot cut short too, where the walk meets it
     let overflow = if families {
         format!(
-            "let mut it = [0u64; super::FAM];\n                loop {{\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if r & {mask} == super::OVERFLOW || (r & {mask} != super::DISABLED && r >> {shift} == 0) {{\n                        let site = if r & {mask} == super::OVERFLOW {{ t[0] }} else {{ super::FORK_SITE }};\n                        let mut at = from;\n                        let mut t = *s;\n                        f(k, super::fault(s, &mut t, k, &mut at), site, &from);\n                    }} else if cuts && r & {mask} == super::CONSTRAINED && super::pruned(s, k, &from) == super::PRUNED_TRUNCATED {{\n                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &from);\n                    }}\n                    if super::cursor_done(&it) {{\n                        break;\n                    }}\n                }}"
+            "let mut it = [0u64; super::FAM];\n                loop {{\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if r & {mask} == super::OVERFLOW {{\n                        let site = t[0];\n                        let mut at = from;\n                        let mut t = *s;\n                        f(k, super::fault(s, &mut t, k, &mut at), site, &from);\n                    }} else if r & {mask} != super::DISABLED && r >> {shift} == 0 {{\n                        f(k, super::FAULT_OVERFLOW, super::FORK_SITE, &from);\n                    }} else if cuts && r & {mask} == super::CONSTRAINED && super::pruned(s, k, &from) == super::PRUNED_TRUNCATED {{\n                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &from);\n                    }}\n                    if super::cursor_done(&it) {{\n                        break;\n                    }}\n                }}"
         )
     } else {
         format!(
-            "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if r & {mask} == super::OVERFLOW || (r & {mask} != super::DISABLED && r >> {shift} == 0) {{\n                    let site = if r & {mask} == super::OVERFLOW {{ t[0] }} else {{ super::FORK_SITE }};\n                    let mut t = *s;\n                    f(k, super::fault(s, &mut t, k), site, &[]);\n                }} else if cuts && r & {mask} == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {{\n                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);\n                }}"
+            "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if r & {mask} == super::OVERFLOW {{\n                    let site = t[0];\n                    let mut t = *s;\n                    f(k, super::fault(s, &mut t, k), site, &[]);\n                }} else if r & {mask} != super::DISABLED && r >> {shift} == 0 {{\n                    f(k, super::FAULT_OVERFLOW, super::FORK_SITE, &[]);\n                }} else if cuts && r & {mask} == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {{\n                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);\n                }}"
         )
     };
     // a model that runs TLC's runtime operators builds every slot in order, as its

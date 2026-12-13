@@ -462,6 +462,8 @@ pub struct Diagnostics {
     pub coverage: bool,
     /// Where the search writes what TLC evaluates the cfg's `_POSSIBLE` predicates on
     pub possible_log: Option<PathBuf>,
+    /// A finalizer consumes the worker counterexample
+    pub counterexample: bool,
     /// Where the runner writes `dump` until the check knows whether TLC wrote it: a
     /// `_POSSIBLE` predicate replayed after the search may stop TLC before it wrote a state
     pub dump_stage: Option<PathBuf>,
@@ -1159,6 +1161,9 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
             if let Some(limit) = bfs.trace_limit {
                 cmd.arg("--trace-limit").arg(limit.to_string());
             }
+            if bfs.diagnostics.counterexample {
+                cmd.arg("--counterexample");
+            }
             if let Some(n) = bfs.max_set_size {
                 cmd.arg("--max-set-size").arg(n.to_string());
             }
@@ -1446,6 +1451,7 @@ mod tests {
                             },
                         }),
                         coverage: true,
+                        counterexample: false,
                         possible_log: None,
                         dump_stage: None,
                     },
@@ -1553,6 +1559,7 @@ mod tests {
                 Diagnostics {
                     dump: None,
                     coverage: true,
+                    counterexample: false,
                     possible_log: None,
                     dump_stage: None,
                 }
@@ -1615,6 +1622,7 @@ mod tests {
                         format: DumpFormat::States,
                     }),
                     coverage: false,
+                    counterexample: false,
                     possible_log: Some("/w/possible".into()),
                     dump_stage: Some("/w/dump".into()),
                 },

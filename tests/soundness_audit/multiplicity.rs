@@ -68,6 +68,27 @@ fn a_wide_fork_that_violates_an_invariant_fails_with_its_trace() {
             assert_eq!(code, Some(12), "{name} {backend}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{name} {backend}: {v}");
             assert_eq!(xs(&v), [0, 1], "{name} {backend}: {v}");
+            let counts = v["compiled_bfs"]
+                .as_object()
+                .or_else(|| v["stopped_bfs"].as_object())
+                .expect("search totals");
+            assert_eq!(counts["generated"], 2, "{v}");
+            assert_eq!(counts["distinct"], 2, "{v}");
+            assert_eq!(counts["queue"], 0, "{v}");
+            let (code, text) =
+                crate::support::tlc(dir.path(), backend, &["-maxSetSize", "1024", name]);
+            assert_eq!(code, Some(12), "{name} {backend}: {text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.starts_with("x = "))
+                    .collect::<Vec<_>>(),
+                ["x = 0"],
+                "{name} {backend}: {text}"
+            );
+            assert!(
+                text.contains("Too many possible next states for the last state in the trace."),
+                "{text}"
+            );
         }
     }
 }

@@ -212,6 +212,7 @@ pub struct Program {
     pub(crate) after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub(crate) max_set_size: u64,
+    pub(crate) observe_counterexample: warpspec_abi::trace_recovery::WorkerObservers,
     /// Collect per-action coverage counts (`--coverage`)
     pub(crate) coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
@@ -513,6 +514,8 @@ pub struct Options {
     pub after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub max_set_size: u64,
+    /// A finalizer consumes the worker counterexample or its register writes
+    pub counterexample: bool,
     /// Whether the check writes files and starts processes as TLC does, or refuses the spec
     /// at the first operator that would
     pub effects: EffectPolicy,
@@ -566,6 +569,7 @@ impl Default for Options {
             slots: None,
             after_assigned: AfterAssigned::default(),
             max_set_size: DEFAULT_MAX_SET_SIZE,
+            counterexample: false,
             effects: EffectPolicy::default(),
             symmetry_liveness: SymmetryLiveness::default(),
             fp: None,
@@ -3938,6 +3942,18 @@ impl<'a> Loader<'a> {
                 .iter()
                 .chain(&action_constraints)
                 .any(calls_runtime);
+        let observe_counterexample =
+            warpspec_abi::trace_recovery::WorkerObservers::from_sources(opts.counterexample, {
+                let visible = |bi: &Bi| {
+                    matches!(bi, Bi::Print | Bi::PrintT)
+                        || matches!(bi, Bi::Java(j) if !j.id().pure())
+                };
+                let hit = ops_reaching(&ops, visible);
+                init.iter()
+                    .chain([&next])
+                    .chain(&view)
+                    .any(|e| expr_reaches(e, &hit, visible))
+            });
         let live_runtime = {
             let leaf = |bi: &Bi| {
                 matches!(
@@ -4055,6 +4071,7 @@ impl<'a> Loader<'a> {
             slots,
             after_assigned: opts.after_assigned,
             max_set_size: opts.max_set_size,
+            observe_counterexample,
             coverage: opts.coverage,
             dump: opts.dump.clone(),
             continue_search: opts.continue_search,

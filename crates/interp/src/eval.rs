@@ -1056,10 +1056,14 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn record_draw(&self, op: &'static str, value: Value) -> R<Value> {
+        use warpspec_abi::effect_gate::{EffectEvent, Observation};
         if self.stage.get() == Stage::Startup {
             self.startup_draws
                 .borrow_mut()
                 .push((op, value.to_tla_string(self.budget())?));
+            self.observe(EffectEvent::Observe(Observation::Recorded))?;
+        } else {
+            self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         }
         Ok(value)
     }

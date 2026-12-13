@@ -1234,7 +1234,7 @@ fn stopped<P: Spec>(safety: crate::init_order::Safety, initial: bool, states: Ve
 
     // TLC's simulator stops on an initial state's invariant error with exit 255; marking
     // `initial` lets the CLI tell an initial-state error apart even under `--no-trace`
-    Report::new(Stopped { cause, verification_trace: None, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: if initial { RaisedOn::Initial } else { RaisedOn::Kept }, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false })
+    Report::new(Stopped { cause, verification_trace: None, recovery_regs: None, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: if initial { RaisedOn::Initial } else { RaisedOn::Kept }, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false })
 }
 
 // the tests run compiled-in generated models, which only a non-sweep build in the repository lists
@@ -1268,7 +1268,7 @@ mod tests {
 
     /// `simulate`, under `--no-deadlock` when `no_deadlock`
     fn simulate_with(model: &str, threads: usize, sim: SimArgs, no_deadlock: bool) -> std::result::Result<Value, (Cause, Option<Value>, Value)> {
-        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads, sim: &sim }).and_then(|r| r).map_err(|e| {
             let s = e.downcast::<Stopped>().expect("a stopped run");
             (s.cause, s.trace.and_then(trace::RenderOutcome::display).map(|t| t.json), s.summary.expect("a summary"))
@@ -1277,7 +1277,7 @@ mod tests {
 
     /// The error a run under `--refuse-draws` stops with, which is no [`Stopped`]
     fn refused(model: &str, sim: SimArgs) -> String {
-        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         let e = crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 2, sim: &sim }).and_then(|r| r).expect_err("a draw is refused");
         assert!(e.downcast_ref::<Stopped>().is_none(), "{e:#}");
         format!("{e:#}")
@@ -1324,7 +1324,7 @@ mod tests {
         // a behavior that passes walks alone to its end, and one past the run is refused
         let passing = simulate("trace_diehard", 1, SimArgs { replay: Some(0), ..sim });
         assert!(id == 0 || passing.is_ok_and(|v| v["simulation"]["traces_completed"] == 1));
-        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         let past = crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 1, sim: &SimArgs { replay: Some(2000), ..sim } }).and_then(|r| r);
         assert!(past.is_err_and(|e| e.to_string().contains("--replay 2000")));
     }

@@ -879,6 +879,10 @@ impl Raised {
 /// Why TLC fails (or may fail) rebuilding the counterexample trace's last step
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceRebuild {
+    /// The printer received a null successor, but the worker rebuilds the path separately
+    NullSuccessor,
+    /// The worker recovered the successor the printer missed
+    RecoveredNull,
     /// A later successor in the stop's action raises an error TLC raises too
     Raised(Raised),
     /// An action reached rebuilding the trace's last step passes TLC's `StateVec` cap
@@ -888,6 +892,19 @@ pub enum TraceRebuild {
 }
 
 impl TraceRebuild {
+    /// Whether the worker cannot build the counterexample for postconditions
+    pub fn blocks_finalizers(self) -> bool {
+        use warpspec_abi::RecoveryFailureKind as Kind;
+        match self {
+            Self::NullSuccessor => Kind::NullSuccessor,
+            Self::RecoveredNull => Kind::RecoveredNull,
+            Self::TooManyNextStates => Kind::TooManyNextStates,
+            Self::Raised(r) => Kind::EvalFault(r.kind()),
+            Self::Unknown => return true,
+        }
+        .blocks_finalizers()
+    }
+
     /// Whether warpspec cannot tell what TLC meets, so the check stops with no verdict
     pub fn unknown(self) -> bool {
         matches!(self, Self::Unknown)
@@ -1980,6 +1997,8 @@ pub struct RunnerOutcome {
     pub raw: Option<Value>,
     /// Private path for interpreter verification, never part of the public runner summary
     pub verification_trace: Option<Value>,
+    /// Private inputs for postconditions, never part of the public runner record
+    pub recovery_regs: Option<std::collections::BTreeMap<i64, i64>>,
     /// The states of a safety counterexample
     pub trace: Option<Value>,
     /// The stem, cycle and closing step of a liveness counterexample
@@ -3033,9 +3052,19 @@ pub(crate) fn parse_for_model(
         .as_mut()
         .and_then(Value::as_object_mut)
         .and_then(|o| o.remove("runner_stop"));
+    let regs = raw
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|o| o.remove("recovery_regs"));
     let parsed = match raw.as_ref() {
         Some(v) if v.is_object() && records.next().is_none() => {
-            decode_record(success, v, runner_stop.as_ref(), stderr, sites)
+            decode_record(success, v, runner_stop.as_ref(), stderr, sites).and_then(|mut record| {
+                record.recovery_regs = regs
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| protocol_error("invalid recovery registers"))?;
+                Ok(record)
+            })
         }
         None if !success => Err(Stop::new(
             StopKind::Runner,
@@ -3047,6 +3076,7 @@ pub(crate) fn parse_for_model(
         verdict: stop.into(),
         raw: None,
         verification_trace: None,
+        recovery_regs: None,
         then_deadlocked: false,
         trace: None,
         lasso_trace: None,
@@ -3203,6 +3233,7 @@ fn decode_record(
         verdict,
         raw: None,
         verification_trace: None,
+        recovery_regs: None,
         trace,
         lasso_trace: v.get("counterexample").cloned(),
         trace_text,
@@ -3242,6 +3273,17 @@ fn keep_call_stack_of(raw: Option<&Value>) -> Result<KeepCallStack, Stop> {
 /// Parses an optional `trace_rebuild` field on `raw`: absent yields `Ok(None)`, whereas a
 /// present non-string or unrecognized value is a clean runner stop
 fn trace_rebuild_of(raw: Option<&Value>) -> Result<Option<TraceRebuild>, Stop> {
+    if let Some(detail) = raw.and_then(|v| v.get("trace_rebuild_detail")) {
+        return match (
+            raw.and_then(|v| v.get("trace_rebuild"))
+                .and_then(Value::as_str),
+            detail.as_str(),
+        ) {
+            (Some("error"), Some("recovered_null")) => Ok(Some(TraceRebuild::RecoveredNull)),
+            (Some("error"), Some("null_successor")) => Ok(Some(TraceRebuild::NullSuccessor)),
+            _ => Err(Stop::new(StopKind::Runner, "invalid trace rebuild detail")),
+        };
+    }
     let Some(field) = raw.and_then(|v| v.get("trace_rebuild")) else {
         return Ok(None);
     };
@@ -3696,6 +3738,7 @@ fn stopped_at(at: StoppedAt, pruned: Option<&Value>, prints: Vec<String>) -> Run
         verdict: at.verdict,
         raw: pruned.map(|state| serde_json::json!({ "pruned_state": state })),
         verification_trace: None,
+        recovery_regs: None,
         trace: at.trace,
         lasso_trace: None,
         trace_text: at.trace_text,

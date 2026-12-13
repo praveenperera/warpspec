@@ -1043,6 +1043,7 @@ impl Invocation {
             diagnostics: runner::Diagnostics {
                 dump: self.dump.clone(),
                 coverage: self.coverage,
+                counterexample: false,
                 possible_log: None,
                 dump_stage: None,
             },

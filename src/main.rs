@@ -863,6 +863,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
     let diagnostics = runner::Diagnostics {
         dump,
         coverage: args.coverage,
+        counterexample: false,
         possible_log: None,
         dump_stage: None,
     };

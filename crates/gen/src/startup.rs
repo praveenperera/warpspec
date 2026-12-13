@@ -1203,11 +1203,17 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
     names
 }
 
-/// Whether the definition named `n` may print or read or write a file as it is computed,
-/// through every name its body uses: with draws treated separately
+/// Whether a substitution needs the startup effect guard, apart from draws
+/// and registers. Register operations are not external I/O:
+/// a numeric write before the checker exists is retried at each use
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     reaches_act(n, g, seen, |a| {
-        startup_action(a).is_some_and(|id| id.operator().effect != OverrideEffect::Random)
+        startup_action(a).is_some_and(|id| {
+            !matches!(
+                id.operator().effect,
+                OverrideEffect::Random | OverrideEffect::Registers
+            )
+        })
     })
 }
 

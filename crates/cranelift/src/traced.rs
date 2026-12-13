@@ -8,7 +8,7 @@
 
 use std::ops::ControlFlow;
 
-use warpspec_abi::{COUNT_SHIFT, FORK_SITE, OUTCOME_MASK, build_raw_count};
+use warpspec_abi::{COUNT_SHIFT, FORK_SITE, FaultKind, OUTCOME_MASK, build_raw_count};
 use warpspec_lir::ir::{
     Arg, Block, ConstVal, Expr, ExprKind, Func, Int, Local, LocalDecl, Module, Param, Pass, Place,
     Stmt, Ty,
@@ -33,12 +33,12 @@ type PrunedFn = unsafe extern "C" fn(*const u64, u32, *const u64) -> u32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FirstFailure {
     /// The build left the state encoding or raised an error: the `FAULT_*` code the model's
-    /// `fault` gives (None for a model without it), the overflow site its failed check left,
+    /// `fault` gives (encoding limit for a model without it), the overflow site its failed check left,
     /// and the cursor its slot started from (empty for a slot without one), from which the
     /// model's `pruned_var` decodes the successor a `FAULT_PRUNING` check stopped on
     Overflow {
         slot: u32,
-        fault: Option<u32>,
+        fault: FaultKind,
         site: u64,
         it: Vec<u64>,
     },
@@ -327,28 +327,30 @@ impl TracedModel {
         // search
         let judge = |k: u32, r: u32, t: &[u64], from: &[u64]| -> Option<FirstFailure> {
             if self.overflows(r) {
-                let fault = self.fault.map(|f| {
-                    let mut u = s.to_vec();
-                    let mut at = from.to_vec();
-                    match f {
-                        // SAFETY: `s` and `u` each hold one state and do not overlap
-                        Build::Plain(f) => unsafe { f(s.as_ptr(), u.as_mut_ptr(), k) },
-                        // SAFETY: as above, and `at` holds the cursor's words
-                        Build::Family { build: f, .. } => unsafe {
-                            f(s.as_ptr(), u.as_mut_ptr(), k, at.as_mut_ptr())
-                        },
-                    }
-                });
-                if skip_fault_mask != 0 && fault.is_some_and(|c| c & skip_fault_mask != 0) {
+                let check = r & OUTCOME_MASK == self.overflow;
+                let fault = self
+                    .fault
+                    .filter(|_| check)
+                    .map(|f| {
+                        let mut u = s.to_vec();
+                        let mut at = from.to_vec();
+                        match f {
+                            // SAFETY: `s` and `u` each hold one state and do not overlap
+                            Build::Plain(f) => unsafe { f(s.as_ptr(), u.as_mut_ptr(), k) },
+                            // SAFETY: as above, and `at` holds the cursor's words
+                            Build::Family { build: f, .. } => unsafe {
+                                f(s.as_ptr(), u.as_mut_ptr(), k, at.as_mut_ptr())
+                            },
+                        }
+                    })
+                    .and_then(FaultKind::from_code)
+                    .unwrap_or(FaultKind::EncodingLimit);
+                if fault.to_code() & skip_fault_mask != 0 {
                     return None;
                 }
                 // a count past `MULT_MAX` on a build no check of which failed leaves the
                 // successor, not a site, in t[0]
-                let site = if r & OUTCOME_MASK == self.overflow {
-                    t[0]
-                } else {
-                    FORK_SITE
-                };
+                let site = if check { t[0] } else { FORK_SITE };
                 return Some(FirstFailure::Overflow {
                     slot: k,
                     fault,

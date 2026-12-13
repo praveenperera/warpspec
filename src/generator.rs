@@ -1254,8 +1254,8 @@ pub struct AfterCheck {
     /// How the model the check ran holds the sets its variables store, which the evaluations
     /// read a printed state through; None where no generation settled them, as for tier 0
     pub stored_sets: Option<StoredSets>,
-    /// Final numeric TLC registers (`TLCSet`/`TLCGet`) from an exhaustive interpreter run,
-    /// as TLA+ text, for `POSTCONDITION` evaluation; None for compiled or simulated runs
+    /// Final numeric TLC registers (`TLCSet`/`TLCGet`) after search and recovery,
+    /// as TLA+ text, for `POSTCONDITION` evaluation when the engine retained them
     pub regs: Option<std::collections::BTreeMap<i64, String>>,
 }
 

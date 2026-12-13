@@ -20,6 +20,7 @@
 //! (`enabled`, `build`, `cursor_done` and `pruned` when it has them), as lir/src/traced.rs
 //! does in MSL. A pruned successor's invariants are never computed: `pruned` gives its code
 
+use warpspec_abi::trace_recovery::TraceSlots;
 use warpspec_lir::ir::{ConstVal, Func, Module};
 
 use crate::isa::{Body, Class, Cmp, Function, Inst, It, Mt, Op1, Op2, PLogic, Reg, Space, Src};
@@ -34,14 +35,14 @@ const BUILT: u64 = warpspec_abi::BUILT as u64;
 const CONSTRAINED: u64 = warpspec_abi::CONSTRAINED as u64;
 const DISABLED: u64 = warpspec_abi::DISABLED as u64;
 const OVERFLOW: u64 = warpspec_abi::OVERFLOW as u64;
-const OUTCOME_MASK: u64 = warpspec_abi::OUTCOME_MASK as u64;
-const COUNT_SHIFT: u64 = warpspec_abi::COUNT_SHIFT as u64;
+const OUTCOME_MASK: u64 = TraceSlots::PACKING.0 as u64;
+const COUNT_SHIFT: u64 = TraceSlots::PACKING.1 as u64;
 
 /// The overflow sites the count kernel names beside the generator's own, from `warpspec-abi`:
 /// no overflow, a sequence a pruned successor cut short, and a branch count past `MULT_MAX`
 pub(crate) const NO_SITE: u64 = warpspec_abi::NO_SITE;
 pub(crate) const TRUNCATED_SITE: u64 = warpspec_abi::TRUNCATED_SITE;
-pub(crate) const FORK_SITE: u64 = warpspec_abi::FORK_SITE;
+pub(crate) const FORK_SITE: u64 = TraceSlots::FORK_SITE;
 
 /// The functions that build a state's successors slot by slot
 pub(crate) struct Slots<'m> {
@@ -81,7 +82,7 @@ impl<'m> Slots<'m> {
             ));
         }
         let pruned = cx.get("pruned");
-        let slots = warpspec_abi::trace_recovery::TraceSlots::from_model(
+        let slots = TraceSlots::from_model(
             m.meta.pruned_checks,
             m.meta.pruned_lowered,
             pruned.is_some(),
@@ -91,8 +92,8 @@ impl<'m> Slots<'m> {
             build,
             cursor_done,
             pruned: match slots {
-                warpspec_abi::trace_recovery::TraceSlots::Kept => None,
-                warpspec_abi::trace_recovery::TraceSlots::WithPruned => pruned,
+                TraceSlots::Kept => None,
+                TraceSlots::WithPruned => pruned,
             },
             famw: fam.max(1),
         })

@@ -1,10 +1,10 @@
 ---- MODULE ReplayRoom ----
-\* x = 0 has 10,000,000 successors and Inv fails to evaluate on the first, x = 1: TLC
-\* replays the step, keeping every successor, which a tight memory limit has no room for
+\* Each action fits the trace limit. Inv raises on the first successor, so TLC
+\* replays the step and keeps ten million states, past a tight memory limit
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
-Next == IF x = 0 THEN x' \in 1..10000000 ELSE UNCHANGED x
+Next == \E i \in 0..9 : x = 0 /\ x' \in (i * 1000000 + 1)..((i + 1) * 1000000)
 F == [i \in {0} |-> 0]
 Inv == IF x = 1 THEN F[x] = 0 ELSE TRUE
 ====

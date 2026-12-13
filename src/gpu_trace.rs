@@ -491,7 +491,7 @@ fn cpu_fault(src: &Path, s: &[u64]) -> Option<u32> {
         .ok()?
         .first_failure(s, Some(warpspec_host::model_abi::PRUNED_TRUNCATED))
         .and_then(|f| match f {
-            warpspec_cranelift::FirstFailure::Overflow { fault, .. } => fault,
+            warpspec_cranelift::FirstFailure::Overflow { fault, .. } => Some(fault.to_code()),
             warpspec_cranelift::FirstFailure::Pruned { .. } => None,
         })
 }

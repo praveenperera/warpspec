@@ -387,7 +387,7 @@ pub struct ModelVTable {
     pub decode_overflow_var: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, var: usize, v: *const ValueVisitor, user: *mut c_void) -> u32>,
     /// Version 14, optional: the first build from `state` that fails in Next itself (skipping
     /// CONSTRAINT and ACTION_CONSTRAINT checks, which TLC does not evaluate when rebuilding a
-    /// trace's last step), returning its `FAULT_*` code (1..=3, with `FAULT_MODULE` from
+    /// trace's last step), returning its `NextFault` code (1..=3, with `FAULT_MODULE` from
     /// version 15) and writing its slot to `slot_out`, or 0 when every failing build from
     /// `state` was a pruning check
     pub overflow_next: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, slot_out: *mut u32) -> u32>,
@@ -1947,16 +1947,17 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         let mut slot = 0u32;
         // SAFETY: the ABI's overflow_next contract
         let code = unsafe { next(l.ctx, s.as_ptr(), &mut slot) };
-        if code == 0 {
-            return crate::generated::NextOverflow::None;
-        }
-        if slot as usize >= l.meta.slot_names.len() {
+        if code != 0 && slot as usize >= l.meta.slot_names.len() {
             fault(l, format_args!("overflow_next named slot {slot} of {}", l.meta.slot_names.len()));
         }
         // a table before version 15 never flags a standard module's error
         let code = if l.module_faults { code } else { code & !crate::generated::FAULT_MODULE };
-        let fault = Fault::from_code(code).unwrap_or(Fault::Overflow);
-        crate::generated::NextOverflow::Action(OverflowAction::Slot { slot, fault, site: None, stage: crate::generated::Stage::Next })
+        let (fault, site) = match warpspec_abi::fault::NextFault::decode(code) {
+            Some(warpspec_abi::fault::NextFault::Fork) => (Fault::Overflow, Some(warpspec_abi::FORK_SITE)),
+            Some(warpspec_abi::fault::NextFault::Check(cause)) => (Fault::from_code(cause.to_base_code()).expect("a defined fault"), None),
+            None => return crate::generated::NextOverflow::None,
+        };
+        crate::generated::NextOverflow::Action(OverflowAction::Slot { slot, fault, site, stage: crate::generated::Stage::Next })
     }
 
     fn overflow_action(s: &[u64; W], checks: crate::trace::PrunedChecks) -> Option<OverflowAction> {
@@ -2317,10 +2318,10 @@ mod tests {
         unsafe extern "C" fn overflow_next(_: *mut c_void, s: *const u64, slot_out: *mut u32) -> u32 {
             enter();
             match P::next_overflow_action(&Self::state(s), crate::trace::PrunedChecks::Checked) {
-                crate::generated::NextOverflow::Action(OverflowAction::Slot { slot, fault, .. }) => {
+                crate::generated::NextOverflow::Action(OverflowAction::Slot { slot, fault, site, .. }) => {
                     // SAFETY: the ABI's overflow_next contract passes a writable slot_out
                     unsafe { *slot_out = slot };
-                    fault.code()
+                    warpspec_abi::fault::NextFault::from_build(fault.code(), site).code()
                 }
                 _ => 0,
             }
@@ -2566,7 +2567,7 @@ mod tests {
             liveness_engine: Default::default(),
             symmetry_liveness: Default::default(),
             live_caps: Default::default(),
-            trace: TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE },
+            trace: TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE },
         }
     }
 

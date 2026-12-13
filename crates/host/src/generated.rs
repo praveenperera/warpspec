@@ -570,6 +570,8 @@ pub enum NextOverflow {
 pub enum TraceRebuild {
     /// TLC's printer received no matching successor of the initial state
     NullSuccessor,
+    /// The worker recovered the successor the printer missed
+    RecoveredNull,
     /// A later successor in the stop's action raises an error TLC raises too
     Raised(Raised),
     /// An action reached rebuilding the trace's last step generates more successors than
@@ -585,7 +587,7 @@ impl TraceRebuild {
     /// Its JSON name in `trace_rebuild`
     pub fn name(self) -> &'static str {
         match self {
-            Self::NullSuccessor => "error",
+            Self::NullSuccessor | Self::RecoveredNull => "error",
             Self::Raised(r) => r.name(),
             Self::TooManyNextStates => "too_many_next_states",
             Self::Unknown => "unknown",
@@ -1128,6 +1130,8 @@ pub struct Stopped {
     pub trace: Option<trace::RenderOutcome>,
     /// Private path for the CLI to compare when public trace output is suppressed
     pub(crate) verification_trace: Option<Value>,
+    /// The worker's numeric registers after a verified counterexample walk
+    pub(crate) recovery_regs: Option<std::collections::BTreeMap<i64, i64>>,
     /// How the successor that stopped an overflow failed, when no trace names it
     pub fault: Option<Failed>,
     /// What the run measured before it stopped, printed with the trace: a simulation's seed
@@ -1266,7 +1270,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
             // `traced` settles where TLC meets an invariant's failure
             let raised_on = if matches!(cause, Cause::Invariant { .. }) { RaisedOn::Unknown } else { RaisedOn::Kept };
-            Err(Report::new(Stopped { cause, verification_trace: None, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false }))
+            Err(Report::new(Stopped { cause, verification_trace: None, recovery_regs: None, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false }))
         }
         None => check_err(err),
     }
@@ -1489,7 +1493,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
             Err(Report::new(Stopped {
                 cause,
                 other: (stop.fail.err & !SPEC_ERRORS) | beside,
-                verification_trace: None,
+                verification_trace: None, recovery_regs: None,
                 trace: None,
                 fault: None,
                 summary: None,
@@ -1588,6 +1592,9 @@ pub struct TraceArgs {
     /// trace step (its `StateVec` cap)
     #[arg(long, default_value_t = TLC_MAX_SET_SIZE, value_parser = clap::value_parser!(u64).range(1..))]
     pub max_set_size: u64,
+    /// A postcondition or trace dump observes the worker counterexample
+    #[arg(long)]
+    pub counterexample: bool,
 }
 
 /// TLC's default `-maxSetSize`
@@ -1853,7 +1860,11 @@ pub(crate) fn traced<P: Spec>(
                 if let (Cause::Overflow, true, Some(last)) = (&stop.cause, replay.deadlock, p.states.last()) {
                     stop.then_deadlocked = trace::raised_before_any_successor::<P>(last, p.states.len());
                 }
-                match trace::bfs_emission::<P>(&p, inv, t, checks, &mut stop.rebuild, replay.storage, retry || t.trace_limit == 0) {
+                let emission = trace::bfs_emission::<P>(&p, inv, t, checks, &mut stop.rebuild, replay.storage, retry || t.trace_limit == 0);
+                if t.counterexample && writes_registers::<P>() && !matches!(emission, TraceEmission::StopUnresolved(_)) {
+                    stop.recovery_regs = Some(crate::rt::snapshot());
+                }
+                match emission {
                     TraceEmission::StopUnresolved(reason) if stop.rebuild != Some(TraceRebuild::Unknown)
                         || !matches!(reason, UnresolvedRecoveryReason::Uncertain(RecoveryPhase::FinalActionRebuild, Uncertainty::RaisedClass)) => {
                         return Err(crate::HostStop::unresolved_recovery(reason).into());
@@ -7137,7 +7148,7 @@ mod tests {
             // the 64-bit run keeps the even child of each pair, so it never meets the violation
             let v = cpu_bfs_of::<Collide<true>>(false, threads, &Sizing::Fixed(1 << 10), &ck, false, Props::Off).unwrap();
             assert_eq!(tree_counts(&v), (TREE_LEVELS + 1, 1 + 2 * TREE_LEVELS, TREE_LEVELS + 1), "{threads} threads");
-            let t = TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: TLC_MAX_SET_SIZE };
+            let t = TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: TLC_MAX_SET_SIZE };
             let run = cpu_bfs_of::<Wide<Collide<true>>>(false, threads, &Sizing::Fixed(1 << 10), &ck, false, Props::Off);
             let e = traced::<Wide<Collide<true>>>(run, t, trace::PrunedChecks::Checked, threads, ReplayArgs::default()).unwrap_err();
             let stop = e.downcast_ref::<Stopped>().unwrap_or_else(|| panic!("{threads} threads: expected Stopped, got {e:#}"));
@@ -7161,7 +7172,7 @@ mod tests {
     #[test]
     fn a_wide_dump_names_each_state_it_keeps_apart() {
         let dot = std::env::temp_dir().join(format!("warpspec-wide-dump-{}.dot", std::process::id()));
-        let args = GenArgs { model: None, lib: None, installed: false, inline: false, skip_liveness: true, no_deadlock: false, fp128: true, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: TraceArgs { trace: false, no_trace: true, trace_limit: 1 << 20, max_set_size: TLC_MAX_SET_SIZE } };
+        let args = GenArgs { model: None, lib: None, installed: false, inline: false, skip_liveness: true, no_deadlock: false, fp128: true, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: TraceArgs { trace: false, no_trace: true, trace_limit: 1 << 20, counterexample: false, max_set_size: TLC_MAX_SET_SIZE } };
         let diag = crate::explore::DiagArgs { dump_dot: Some(dot.clone()), ..Default::default() };
         let v = crate::explore::run::<Wide<Collide<false>>>(&args, 2, &diag, &|| bail!("no liveness pass")).unwrap();
         let n = (1u64 << (TREE_LEVELS + 1)) - 1;

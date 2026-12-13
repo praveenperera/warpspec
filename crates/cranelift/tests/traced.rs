@@ -60,7 +60,7 @@ fn compare(
                 fault,
                 site,
                 it,
-            } => (slot, fault, site, it),
+            } => (slot, Some(fault.to_code()), site, it),
             FirstFailure::Pruned { .. } => panic!("{name}: asked for no pruned code"),
         });
         assert_eq!(
@@ -139,7 +139,7 @@ fn overflow_slot_matches_rustc() {
         panic!("Div fails from x = 2");
     };
     assert_eq!(
-        (fault, site),
+        (Some(fault.to_code()), site),
         (
             Some(trace_overflow::FAULT_EVAL | trace_overflow::FAULT_MODULE),
             0
@@ -153,7 +153,7 @@ fn overflow_slot_matches_rustc() {
         panic!("DoModule slot fails from x = 3");
     };
     assert_eq!(
-        (fault, site),
+        (Some(fault.to_code()), site),
         (
             Some(warpspec_abi::FAULT_EVAL | warpspec_abi::FAULT_UNKNOWN),
             0
@@ -183,7 +183,7 @@ fn pruning_fault_matches_rustc() {
         panic!("state constraint fails from x = 0");
     };
     assert_eq!(
-        (fault, site),
+        (Some(fault.to_code()), site),
         (
             Some(pruning_fault::FAULT_ASSERT | pruning_fault::FAULT_CONSTRAINT),
             GENERATED_SITE
@@ -197,7 +197,7 @@ fn pruning_fault_matches_rustc() {
         panic!("action constraint fails from x = 1");
     };
     assert_eq!(
-        (fault, site),
+        (Some(fault.to_code()), site),
         (
             Some(
                 pruning_fault::FAULT_EVAL
@@ -224,7 +224,7 @@ fn a_value_past_its_encoding_stops_before_pruning() {
     let traced = TracedModel::compile(&m).expect("compile");
     let want = FirstFailure::Overflow {
         slot: 0,
-        fault: Some(pruned_wrap::FAULT_OVERFLOW),
+        fault: warpspec_abi::FaultKind::EncodingLimit,
         site: 2,
         it: Vec::new(),
     };
@@ -242,5 +242,21 @@ fn a_value_past_its_encoding_stops_before_pruning() {
             (0, pruned_wrap::FAULT_OVERFLOW, 2),
             (1, pruned_wrap::FAULT_OVERFLOW, 2)
         ]
+    );
+}
+
+/// The pure fault function returns zero for a successful build even if its count saturated
+#[test]
+fn a_wide_fork_has_a_nonzero_next_fault() {
+    let m = warpspec_gen::fixtures::module("fork_violation");
+    let traced = TracedModel::compile(&m).expect("compile");
+    assert_eq!(
+        traced.first_failure_skipping(&[0], None, warpspec_abi::FAULT_PRUNING),
+        Some(FirstFailure::Overflow {
+            slot: 0,
+            fault: warpspec_abi::FaultKind::EncodingLimit,
+            site: warpspec_abi::FORK_SITE,
+            it: Vec::new(),
+        })
     );
 }

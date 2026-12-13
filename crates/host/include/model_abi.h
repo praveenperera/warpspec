@@ -332,7 +332,7 @@ typedef struct {
     /* version 14, optional: the first build from state that fails in Next itself (skipping
        CONSTRAINT and ACTION_CONSTRAINT checks, which TLC does not run when rebuilding a trace's
        last step), returning its fault code (1 an encoding overflow, 2 an evaluation error, 3 a
-       false Assert) and writing its slot to *slot_out, or 0 when every failing build from state
+       false Assert, 129 a fork past WS_MULT_MAX) and writing its slot to *slot_out, or 0 when every failing build from state
        was a pruning check. When omitted and overflow_fault reports a pruning fault after a
        stop, whether Next itself fails during trace rebuild is unknown */
     uint32_t (*overflow_next)(void *ctx, const uint64_t *state, uint32_t *slot_out);

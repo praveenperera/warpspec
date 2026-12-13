@@ -484,6 +484,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     if opts.simulate.is_some() {
         opts.generator.init = crate::generator::InitStates::Emitted;
     }
+    opts.diagnostics.counterexample = postconditions;
     let hide_trace = opts.no_trace;
     // a POSTCONDITION reads the counterexample TLC passes it, which a continued search's
     // deadlock has too, so the search keeps it while the report hides it
@@ -705,7 +706,10 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         };
         let mut execution = generator.effects.lock();
         let follow = postconditions
-            && draft.rebuild.is_none()
+            && !draft
+                .rebuild
+                .as_ref()
+                .is_some_and(|r| r.kind.blocks_finalizers())
             && crate::postcondition::finalizers_follow(mode, &verdict, draft.then_deadlocked);
         if let Err(stop) = execution.finish(&verdict, follow) {
             verdict = Verdict::Stopped(stop);
@@ -737,8 +741,13 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         }
         if let Some(r) = &draft.rebuild {
             let n = format!(
-                "TLC raises an error rebuilding the counterexample's last step ({}), so it prints the states before that step and then the error, keeping the verdict, and checks no POSTCONDITION",
-                r.message.trim_end_matches('.')
+                "TLC raises an error rebuilding the counterexample's last step ({}), so it prints the states before that step and then the error, keeping the verdict{}",
+                r.message.trim_end_matches('.'),
+                if r.kind.blocks_finalizers() {
+                    "; it checks no POSTCONDITION"
+                } else {
+                    ""
+                }
             );
             note_to(&mut draft, &opts, n);
         }
@@ -750,7 +759,10 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         // a trace the check hides is dumped nowhere either, nor one TLC failed printing or a
         // refused stop, before the postconditions that write -dumpTrace's files
         let pending = match hide_trace
-            || draft.rebuild.is_some()
+            || draft
+                .rebuild
+                .as_ref()
+                .is_some_and(|r| r.kind.blocks_finalizers())
             || draft.view_error.is_some()
             || unresolved(&verdict)
         {
@@ -1404,7 +1416,11 @@ fn replay_search(
         verdict,
         needs_witness_replay,
         ctx.postconditions,
-        draft.rebuild.is_some() || stop_unknown,
+        draft
+            .rebuild
+            .as_ref()
+            .is_some_and(|r| r.kind.blocks_finalizers())
+            || stop_unknown,
         draft.then_deadlocked,
     ) {
         crate::postcondition::AfterSearch::Nothing => {
@@ -1593,8 +1609,15 @@ fn run_into(
     let raced = race.is_some();
     let ran = match prepare_with_generate(opts, generator, report, after, race, generate) {
         Ok(Prep::Ready(ready)) => Ran::Compiled(
-            run_ready(opts, report, *ready, generate, &generator.effects)
-                .unwrap_or_else(Verdict::Stopped),
+            run_ready(
+                opts,
+                report,
+                *ready,
+                generate,
+                &generator.effects,
+                after.as_mut(),
+            )
+            .unwrap_or_else(Verdict::Stopped),
         ),
         Ok(Prep::Done(v)) => Ran::Compiled(v),
         Ok(Prep::Settled(v)) => Ran::Settled(v),
@@ -1635,32 +1658,6 @@ fn run_simulate_runner(
     })
 }
 
-/// Decode the specific printer failure beside a runner's general rebuild error
-fn rebuild_report(
-    parsed: &crate::outcome::RunnerOutcome,
-) -> Result<Option<crate::report::Rebuild>, Stop> {
-    use crate::outcome::{Raised, TraceRebuild};
-    use crate::report::Rebuild;
-
-    let Some(detail) = parsed
-        .raw
-        .as_ref()
-        .and_then(|v| v.get("trace_rebuild_detail"))
-    else {
-        return Ok(parsed.trace_rebuild.map(Rebuild::of));
-    };
-    match (parsed.trace_rebuild, detail.as_str()) {
-        (Some(kind @ TraceRebuild::Raised(Raised::Error)), Some("null_successor")) => {
-            Ok(Some(Rebuild {
-                kind,
-                exception: "java.lang.NullPointerException",
-                message: r#"Cannot read field "state" because "currentStateInfo" is null"#.into(),
-            }))
-        }
-        _ => Err(Stop::new(StopKind::Runner, "invalid trace rebuild detail")),
-    }
-}
-
 /// [`run_into`] through a compiled runner, once [`prepare`] made it `ready`, which keeps the
 /// scratch space the runner reads until this function returns
 fn run_ready(
@@ -1669,6 +1666,7 @@ fn run_ready(
     mut ready: Ready,
     generate: bool,
     effects: &crate::effects::CheckEffects,
+    after: Option<&mut AfterCheck>,
 ) -> Result<Verdict, Stop> {
     let (exe, gpu, cache) = (&ready.exe, ready.gpu, &ready.cache);
     let cuda_found = ready.cuda_found.take();
@@ -1765,7 +1763,14 @@ fn run_ready(
     let settled = cuda_found.map(|f| f.settle(&parsed)).transpose()?;
     // a rerun that kept another state for a view traced another failure, if any
     if settled.as_ref().is_none_or(|s| s.traced) {
-        report.rebuild = rebuild_report(&parsed)?;
+        if let (Some(check), Some(regs)) = (after, parsed.recovery_regs) {
+            check.regs = Some(
+                regs.into_iter()
+                    .map(|(id, value)| (id, value.to_string()))
+                    .collect(),
+            );
+        }
+        report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
         report.trace = parsed.trace;
         report.lasso_trace = parsed.lasso_trace;
         report.trace_text = parsed.trace_text;

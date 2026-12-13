@@ -6,6 +6,7 @@ use crate::Blocker;
 use crate::c::Dialect;
 use crate::gpu::Kind;
 use crate::ir::{ConstVal, Module};
+use warpspec_abi::trace_recovery::TraceSlots;
 
 /// `traced_successors` around the build of one slot `k`, which `TRACED` or `TRACED_FAMILY`
 /// supply
@@ -114,13 +115,13 @@ pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocke
         // `pruned` takes a one-word cursor in a model without families
         (false, _) => 1,
     };
-    let pruned = warpspec_abi::trace_recovery::TraceSlots::from_model(
+    let pruned = TraceSlots::from_model(
         m.meta.pruned_checks,
         m.meta.pruned_lowered,
         m.func("pruned").is_some(),
     )
     .map_err(|why| unsupported(why.into()))?
-        == warpspec_abi::trace_recovery::TraceSlots::WithPruned;
+        == TraceSlots::WithPruned;
     let body = TRACED_BODY.replace("@PRUNED@", if pruned { TRACED_PRUNED } else { "" });
     let slot = if family { TRACED_FAMILY } else { TRACED };
     let (t, f, u32_, u64_, cursor) = match d {
@@ -140,9 +141,10 @@ pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocke
         ),
     };
     let fork_site = match d {
-        Dialect::Msl => format!("{:#x}ul", warpspec_abi::FORK_SITE),
-        Dialect::Cuda => format!("{:#x}ull", warpspec_abi::FORK_SITE),
+        Dialect::Msl => format!("{:#x}ul", TraceSlots::FORK_SITE),
+        Dialect::Cuda => format!("{:#x}ull", TraceSlots::FORK_SITE),
     };
+    let (mask, shift) = TraceSlots::PACKING;
     let text = TRACED_HEAD.to_string() + &slot.replace("@BODY@", &body) + TRACED_TAIL;
     Ok(text
         .replace("@CURSOR@", &cursor)
@@ -151,8 +153,8 @@ pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocke
         .replace("@T@", t)
         .replace("@U32@", u32_)
         .replace("@U64@", u64_)
-        .replace("@COUNT_SHIFT@", &warpspec_abi::COUNT_SHIFT.to_string())
-        .replace("@OUTCOME_MASK@", &warpspec_abi::OUTCOME_MASK.to_string())
+        .replace("@COUNT_SHIFT@", &shift.to_string())
+        .replace("@OUTCOME_MASK@", &mask.to_string())
         .replace("@FORK_SITE@", &fork_site))
 }
 

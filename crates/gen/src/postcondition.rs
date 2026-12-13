@@ -917,7 +917,7 @@ fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
 }
 
 /// Final numeric TLC registers from the request (`{"42": "20"}`), parsed as TLA+ values;
-/// None when the run kept no registers (compiled or simulated runs)
+/// None when the run kept no registers
 fn parse_regs(
     v: &Value,
     models: &HashSet<String>,

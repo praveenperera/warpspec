@@ -1072,11 +1072,13 @@ fn recovery_json(reason: warpspec_abi::UnresolvedRecoveryReason) -> Value {
         P::Formatting => "Formatting",
     };
     let kind = |k| match k {
+        K::RecoveredNull => "RecoveredNull",
+        K::NullSuccessor => "NullSuccessor",
         K::NoMatchingInitialState => "NoMatchingInitialState",
         K::NoMatchingTransition => "NoMatchingTransition",
         K::PrunedByConstraint => "PrunedByConstraint",
         K::PrunedSymmetryTwin => "PrunedSymmetryTwin",
-        K::EvalFault => "EvalFault",
+        K::EvalFault(_) => "EvalFault",
         K::TooManyNextStates => "TooManyNextStates",
         K::ActionSplitAmbiguous => "ActionSplitAmbiguous",
     };
@@ -1243,6 +1245,9 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                     eprintln!("no counterexample trace: {e}");
                     out["trace_unprintable"] = json!(true);
                 }
+                if let Some(regs) = &stop.recovery_regs {
+                    out["recovery_regs"] = json!(regs);
+                }
                 if let Some(path) = &stop.verification_trace {
                     out["verification_trace"] = path.clone();
                 }
@@ -1277,7 +1282,9 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 // the error TLC raises printing the trace, after the states before its last
                 if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
                     o.insert("trace_rebuild".into(), r.name().into());
-                    if r == generated::TraceRebuild::NullSuccessor {
+                    if r == generated::TraceRebuild::RecoveredNull {
+                        o.insert("trace_rebuild_detail".into(), "recovered_null".into());
+                    } else if r == generated::TraceRebuild::NullSuccessor {
                         o.insert("trace_rebuild_detail".into(), "null_successor".into());
                     }
                 }

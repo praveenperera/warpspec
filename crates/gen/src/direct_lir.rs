@@ -373,7 +373,11 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
                         })
                     })?;
                     // the wide sentinel needs no second error beside a failing representative
-                    let fork = b.let_val("fork", wide.into_val())?;
+                    let fork = b.let_val(
+                        "fork",
+                        wide.into_val()
+                            .and(outcome.clone().ne(Val::u32(abi::OVERFLOW))?)?,
+                    )?;
                     if m.wide_forks {
                         b.if_then(
                             fork.get().and(outcome.clone().eq(Val::u32(abi::BUILT))?)?,

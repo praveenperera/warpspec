@@ -131,6 +131,11 @@ impl Rebuild {
     /// The failure the runner names, described in warpspec's words until TLC's are known
     pub fn of(kind: crate::outcome::TraceRebuild) -> Self {
         let (exception, message) = match kind {
+            crate::outcome::TraceRebuild::NullSuccessor
+            | crate::outcome::TraceRebuild::RecoveredNull => (
+                "java.lang.NullPointerException",
+                r#"Cannot read field "state" because "currentStateInfo" is null"#,
+            ),
             crate::outcome::TraceRebuild::Raised(crate::outcome::Raised::Assert) => (
                 "tlc2.tool.EvalException",
                 "The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",

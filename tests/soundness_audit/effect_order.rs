@@ -59,6 +59,8 @@ const PRINT_ROOM_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOC
 fn print_room_tlc() -> Vec<String> {
     std::iter::once("<<\"check\", 0>>".to_owned())
         .chain((1..=16).flat_map(|i| [format!("<<\"emit\", {i}>>"), format!("<<\"check\", {i}>>")]))
+        // the printer and worker each finish the whole action, without Inv
+        .chain((0..2).flat_map(|_| (1..=20).map(|i| format!("<<\"emit\", {i}>>"))))
         .collect()
 }
 

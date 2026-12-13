@@ -320,3 +320,45 @@ impl FaultKind {
         self.cause().raised()
     }
 }
+
+/// First failure in Next, before constraints, on the model table's overflow_next wire
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextFault {
+    /// The action exceeded the packed multiplicity, not a value encoding
+    Fork,
+    /// A check failed while building a successor
+    Check(FaultCause),
+}
+
+impl NextFault {
+    // retain the low overflow kind for readers that do not know the site flag
+    const FORK: u32 = (1 << 7) | FAULT_OVERFLOW;
+
+    /// Preserve the fork sentinel when converting a traced build to a callback result
+    pub const fn from_build(code: u32, site: Option<u64>) -> Self {
+        match site {
+            Some(crate::FORK_SITE) => Self::Fork,
+            _ => match FaultCause::from_code(code) {
+                Some(cause) => Self::Check(cause),
+                None => Self::Check(FaultCause::EncodingLimit),
+            },
+        }
+    }
+
+    /// Encode a failure, reserving zero exclusively for no failure
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Fork => Self::FORK,
+            Self::Check(cause) => cause.to_base_code(),
+        }
+    }
+
+    /// Decode old fault codes and the tagged fork without changing the table layout
+    pub const fn decode(code: u32) -> Option<Self> {
+        match code {
+            0 => None,
+            Self::FORK => Some(Self::Fork),
+            _ => Some(Self::from_build(code, None)),
+        }
+    }
+}

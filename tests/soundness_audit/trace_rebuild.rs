@@ -147,19 +147,16 @@ Inv == x # 10
 ====
 ";
 
-/// Tier 0 found its traces without the steps TLC takes recovering them, so it printed a
-/// whole trace where TLC fails rebuilding its last step. It now refuses those, the default
-/// check handing them to the compiled tiers, and still answers a trace whose recovery stops
-/// before the error, as TLC's does
+/// TLC builds the whole matching action but no later action
 #[test]
-fn tier_0_refuses_a_trace_tlc_fails_to_rebuild() {
+fn the_matching_action_sets_the_limit_of_recovery() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     write_spec(d, "TraceMaxSetPlain", MAX_SET_PLAIN, cfg);
     write_spec(d, "TraceSameAction", SAME_ACTION, cfg);
     write_spec(d, "TraceOtherAction", OTHER_ACTION, cfg);
-    for b in BACKENDS {
+    for b in CONTINUE {
         let (code, text) = tlc(d, b, &["-maxSetSize", "4", "TraceMaxSetPlain"]);
         assert_eq!(code, Some(12), "TraceMaxSetPlain {b}: {text}");
         assert!(
@@ -171,7 +168,7 @@ fn tier_0_refuses_a_trace_tlc_fails_to_rebuild() {
         );
     }
     // both slots belong to one action, so its error ends the trace after Init
-    for b in BACKENDS {
+    for b in CONTINUE {
         let (code, text) = tlc(d, b, &["TraceSameAction"]);
         assert_eq!(code, Some(12), "TraceSameAction {b}: {text}");
         assert!(
@@ -182,21 +179,6 @@ fn tier_0_refuses_a_trace_tlc_fails_to_rebuild() {
                     "2 states generated, 2 distinct states found, 0 states left on queue."
                 ),
             "{b}: {text}"
-        );
-    }
-    let interp_cases: [(&str, &[&str]); 2] = [
-        ("TraceMaxSetPlain", &["-maxSetSize", "4"]),
-        ("TraceSameAction", &[]),
-    ];
-    for (spec, flags) in interp_cases {
-        let mut args = flags.to_vec();
-        args.push(spec);
-        let (code, text) = tlc(d, "interp", &args);
-        assert_eq!(code, Some(1), "{spec} interp: {text}");
-        assert!(
-            text.contains("where TLC recovers the counterexample's states from their fingerprints")
-                && !text.contains("State 1:"),
-            "{spec} interp: {text}"
         );
     }
     for b in [AUTO_COLD, "interp"] {
@@ -222,7 +204,7 @@ const CONTINUE: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
 fn recovery_uses_the_view_stored_before_the_register_changed() {
     let dir = tempfile::tempdir().expect("temp dir");
     for (name, x) in [("StoredInitialView", 0), ("StoredSuccessorView", 1)] {
-        write_spec(
+        let (p, c) = write_spec(
             dir.path(),
             name,
             &format!(
@@ -231,13 +213,12 @@ fn recovery_uses_the_view_stored_before_the_register_changed() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\nCHECK_DEADLOCK FALSE\n",
         );
         for b in BACKENDS.into_iter().chain(["interp"]) {
-            for args in [&[name][..], &["-continue", name]] {
-                let (code, text) = tlc(dir.path(), b, args);
-                assert_eq!(code, Some(1), "{args:?} {b}: {text}");
-                assert!(!text.contains("State 2:"), "{args:?} {b}: {text}");
-                if b == "interp" {
-                    assert!(text.contains("does not give again"), "{args:?}: {text}");
-                }
+            for flags in [vec![], vec!["--continue".into()]] {
+                let (code, v) = check(&p, &c, b, &flags);
+                assert_eq!(code, Some(1), "{flags:?} {b}: {v}");
+                assert_eq!(v["result"], "stopped", "{b}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
+                assert!(v["trace"].is_null() && v["violation"].is_null(), "{b}: {v}");
             }
         }
     }
@@ -270,8 +251,7 @@ fn recovery_recomputes_the_last_expanded_view() {
     }
 }
 
-/// TLC 2026.11.28 stops before the second inline action and exits 12. A compiled
-/// search cannot tell whether the two slots belong to one action
+/// TLC 2026.11.28 stops before the second inline action and exits 12
 #[test]
 fn a_false_invariant_stops_before_the_next_inline_action() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -284,21 +264,25 @@ fn a_false_invariant_stops_before_the_next_inline_action() {
     );
     for b in BACKENDS.into_iter().chain(["interp"]) {
         let (code, text) = tlc(dir.path(), b, &[name]);
-        if matches!(b, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{b}: {text}");
-            assert!(!text.contains("State 1:"), "{b}: {text}");
-        } else {
-            assert_eq!(code, Some(12), "{b}: {text}");
-            assert!(
-                text.contains("State 1: <Initial predicate>\nx = 0")
-                    && text.contains("State 2: <Next>\nx = 1")
-                    && text.contains(
-                        "2 states generated, 2 distinct states found, 0 states left on queue."
-                    )
-                    && !text.contains("EvalException"),
-                "{b}: {text}"
-            );
-        }
+        assert_eq!(code, Some(12), "{b}: {text}");
+        assert!(
+            text.contains("Error: Invariant Inv is violated."),
+            "{b}: {text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("x = "))
+                .collect::<Vec<_>>(),
+            ["x = 0", "x = 1"],
+            "{b}: {text}"
+        );
+        assert!(
+            text.contains("State 2: <Next>")
+                && text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ),
+            "{b}: {text}"
+        );
     }
 }
 
@@ -1100,13 +1084,22 @@ Inv == x # 1
                 "{text}"
             );
         }
-        // TLC does not check a missing successor of an initial state. The contract
-        // refuses that case instead of inventing the state after the exception
-        for flags in [vec![], vec!["--no-trace".into()]] {
-            let (code, v) = check(&p, &c, "interp", &flags);
-            assert_eq!(code, Some(1), "{name}: {v}");
-            assert_eq!(v["result"], "stopped", "{v}");
-            assert!(v["trace"].is_null(), "{v}");
+        for b in CONTINUE {
+            let (code, text) = tlc(dir.path(), b, &[name]);
+            assert_eq!(code, Some(12), "{name} {b}: {text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.starts_with("x = "))
+                    .collect::<Vec<_>>(),
+                ["x = 0"],
+                "{b}: {text}"
+            );
+            for flags in [vec![], vec!["--no-trace".into()]] {
+                let (code, v) = check(&p, &c, b, &flags);
+                assert_eq!(code, Some(12), "{name} {b}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{v}");
+                assert_eq!(v["trace"].is_null(), !flags.is_empty(), "{v}");
+            }
         }
     }
 }
@@ -1527,5 +1520,125 @@ Inv == x # 3
             "{v}"
         );
         assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
+    }
+}
+
+/// The printer sees no successor, but Worker.doPostCondition runs Init again,
+/// resets the register and reconstructs both states for the dump
+#[test]
+fn a_null_printed_successor_does_not_cancel_the_worker_counterexample() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "WorkerCounterexample";
+    write_spec(
+        dir.path(),
+        name,
+        r#"---- MODULE WorkerCounterexample ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(0, 0)
+Next == LET v == TLCGet(0) IN v = 0 /\ TLCSet(0, 1) /\ x' = v
+Inv == x # 1
+After == PrintT(<<"AFTER", TLCGet(0), TLCGet("level")>>)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION After\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in CONTINUE {
+        let dump = format!("{b}.json");
+        let (code, text) = tlc(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("x = ") || l.starts_with("<<"))
+                .collect::<Vec<_>>(),
+            ["x = 0", "<<\"AFTER\", 1, 0>>"],
+            "{b}: {text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(dump)).unwrap()).unwrap();
+        assert_eq!(
+            json["counterexample"]["state"],
+            serde_json::json!([[1,{"x":0}],[2,{"x":1}]]),
+            "{b}: {json}"
+        );
+    }
+}
+
+#[test]
+fn a_second_missing_successor_prevents_worker_finalizers() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "MissTwice";
+    write_spec(
+        dir.path(),
+        name,
+        r#"---- MODULE MissTwice ----
+EXTENDS Integers, TLC
+VARIABLE x
+ASSUME TLCSet(0, 0)
+Init == x = 0
+Next == LET v == TLCGet(0) IN v = 0 /\ TLCSet(0, 1) /\ x' = v
+Inv == x # 1
+After == PrintT(<<"AFTER", TLCGet(0), TLCGet("level")>>)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nPOSTCONDITION After\n",
+    );
+    for b in CONTINUE {
+        let dump = format!("{b}.json");
+        let (code, text) = tlc(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("x = ") || l.starts_with("<<"))
+                .collect::<Vec<_>>(),
+            ["x = 0"],
+            "{b}: {text}"
+        );
+        assert!(!dir.path().join(dump).exists(), "{b}: {text}");
+    }
+}
+
+/// Both walks reach the same module error after the violating successor
+#[test]
+fn a_repeated_worker_fault_keeps_the_violation_and_both_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "WorkerFault";
+    write_spec(
+        dir.path(),
+        name,
+        r#"---- MODULE WorkerFault ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == PrintT(<<"n", x>>) /\ \E i \in {1, 2} : x' = IF i = 2 THEN 1 \div (x - x) ELSE x + 1
+Inv == x # 1
+After == PrintT(<<"AFTER", TLCGet("level")>>)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION After\n",
+    );
+    for b in CONTINUE {
+        let dump = format!("{b}.json");
+        let (code, text) = tlc(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("<<"))
+                .collect::<Vec<_>>(),
+            [r#"<<"n", 0>>"#; 3],
+            "{b}: {text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("x = "))
+                .collect::<Vec<_>>(),
+            ["x = 0"],
+            "{b}: {text}"
+        );
+        assert!(
+            text.contains("2 states generated, 2 distinct states found, 0 states left on queue."),
+            "{b}: {text}"
+        );
+        assert!(!dir.path().join(dump).exists(), "{b}: {text}");
     }
 }

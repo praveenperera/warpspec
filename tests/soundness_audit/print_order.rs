@@ -629,7 +629,7 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
 
 /// A, the first branch of Next, leads to x = 1, which the CONSTRAINT prunes and which fails
 /// Inv. TLC (2026.11.28, `-workers 1`) stops there with exit 12 and the trace x = 0, 1,
-/// having printed "A" but not "B", whose branch comes after
+/// printing "A" in the search and both recovery walks, never the later "B"
 #[test]
 fn a_pruned_failure_stops_the_prints_of_later_actions() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -669,7 +669,15 @@ Inv == x = 0
             .map(|s| s["vars"]["x"].as_i64().expect("x"))
             .collect();
         assert_eq!(xs, vec![0, 1], "{b}: {v}");
-        assert_eq!(prints(&v), ["\"A\""], "{b}: {v}");
+        assert_eq!(prints(&v), ["\"A\""; 3], "{b}: {v}");
+        let counts = if v["compiled_bfs"].is_null() {
+            &v["stopped_bfs"]
+        } else {
+            &v["compiled_bfs"]
+        };
+        assert_eq!(counts["generated"], 2, "{b}: {v}");
+        assert_eq!(counts["distinct"], 1, "{b}: {v}");
+        assert_eq!(counts["queue"], 0, "{b}: {v}");
     }
 }
 

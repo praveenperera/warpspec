@@ -1456,9 +1456,13 @@ fn search<P: Spec>(
                                 stop.rebuild = match (stop_slot, next_failed) {
                                     (_, NextOverflow::None) => Rebuild::Clean,
                                     (_, NextOverflow::Unknown) => Rebuild::Unknown,
-                                    (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })) => {
+                                    (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, site, .. })) => {
                                         match (trace::Reach::in_model(meta, slot, k), Raised::of(Some(fault))) {
                                             (trace::Reach::Skipped, _) => Rebuild::Clean,
+                                            (reach, _) if reach.exceeds_cap(site, max_set_size) => match stop.failure {
+                                                Failure::Invariant(code) if code & warpspec_abi::INV_EVAL_ERROR != 0 => Rebuild::Unknown,
+                                                _ => Rebuild::TooManyNextStates,
+                                            },
                                             // a narrow-encoding overflow is not a TLC error, so let
                                             // auto-widen retry in a wider layout rather than refusing
                                             (_, None) => Rebuild::Encoding,
@@ -1576,7 +1580,7 @@ mod tests {
                 trace: false,
                 no_trace: true,
                 trace_limit: 1 << 20,
-                max_set_size: crate::generated::TLC_MAX_SET_SIZE,
+                counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE,
             },
         };
         let (spill, ck, auto) = (SpillArgs::default(), CheckpointArgs::default(), AutoArgs::default());

@@ -1312,6 +1312,7 @@ fn run(
         no_deadlock: opts.no_deadlock,
         slots: opts.slots,
         after_assigned: opts.generator.after_assigned,
+        counterexample: opts.diagnostics.counterexample,
         max_set_size: opts
             .generator
             .max_set_size
@@ -1811,8 +1812,9 @@ fn run(
         use crate::outcome::TraceRebuild;
         use warpspec_abi::trace_recovery::RecoveryFailureKind;
         let kind = match failure.kind() {
-            // only a constraint Assert currently supplies EvalFault evidence
-            RecoveryFailureKind::EvalFault => TraceRebuild::Raised(Raised::Assert),
+            RecoveryFailureKind::RecoveredNull => TraceRebuild::RecoveredNull,
+            RecoveryFailureKind::NullSuccessor => TraceRebuild::NullSuccessor,
+            RecoveryFailureKind::EvalFault(r) => TraceRebuild::Raised(Raised::of_kind(r)),
             RecoveryFailureKind::TooManyNextStates => TraceRebuild::TooManyNextStates,
             other => {
                 return Err(Stop::new(
@@ -1907,8 +1909,7 @@ fn run(
     }
     pending.possible_registers = r.possible;
     pending.dump = staged;
-    // Only pass final numeric registers when BFS completed cleanly with no trace recovery
-    // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
+    // a verified recovery leaves the registers the worker passes to postconditions
     let regs = (matches!(v, Verdict::Passed(_)) || recovery.is_some()).then_some(r.regs);
     *after = after_check(opts, generator, inputs, replay, r.startup_draws, regs)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too

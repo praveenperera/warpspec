@@ -20,8 +20,8 @@ fn trace(v: &Value) -> Option<Vec<Value>> {
 }
 
 /// Distinct, generated and queued states of whichever search answered: tier 0's
-/// `stopped_bfs`, a compiled search's `compiled_bfs`, or a pass's `stats`, which leaves
-/// nothing queued, exactly one of which a report carries
+/// `stopped_bfs`, a compiled search's `compiled_bfs`, or a pass's `stats`. An explicit
+/// exit can leave states queued even on a pass
 fn totals(at: &str, v: &Value) -> [u64; 3] {
     let given: Vec<(&str, &Value)> = ["stats", "stopped_bfs", "compiled_bfs"]
         .into_iter()
@@ -31,7 +31,11 @@ fn totals(at: &str, v: &Value) -> [u64; 3] {
     assert_eq!(given.len(), 1, "{at}");
     let (field, t) = given[0];
     let count = |k: &str| t[k].as_u64().expect(at);
-    let queue = if field == "stats" { 0 } else { count("queue") };
+    let queue = if field == "stats" && t["queue"].is_null() {
+        0
+    } else {
+        count("queue")
+    };
     [count("distinct"), count("generated"), queue]
 }
 
@@ -80,9 +84,6 @@ fn assert_stop_after(
 /// `--continue` keeps its visited set in the fingerprint table, so the compact and spilled
 /// runs refuse it before searching
 const CONTINUE_REFUSED: &str = "--continue keeps the visited set in the fingerprint table";
-
-/// The interpreter refuses `TLCSet("exit", TRUE)` rather than stop the search as TLC does
-const INTERP_EXIT: &str = "unsupported by the interpreter: TLCSet(\"exit\", ...)";
 
 /// A model whose `Next` writes the register `key` through the constant `C`, which the cfg
 /// substitutes with `D`, on even steps and writes `x + 10` on odd ones, then reads the
@@ -149,19 +150,15 @@ fn missed_cfg(next: &str) -> String {
     format!("INIT Init\nNEXT {next}\nINVARIANT Late\n")
 }
 
-/// Under `-continue` TLC stops at `Quit` with exit 0: 5 distinct and 2 left on the queue
-/// when `Quit` and the overflow share a parent in either order, and after `Late` failed
-/// (7 generated, 6 distinct, 2 left) when the overflow comes a level before it, or with
-/// 4 distinct and 1 left when `Quit` comes first. No run may let the overflow on `Quit`'s
-/// parent hide the stop: each stops without a verdict, naming only the invariants that
-/// failed before it, with distinct and queued counts at the stop that match TLC's
+/// TLC finishes the parent that requests exit. A compiled stop instead records
+/// only the states reached before the unsupported effect
 #[test]
 fn an_overflow_beside_a_runtime_effect_never_hides_it() {
-    for (next, distinct, queue, before) in [
-        ("WideFirst", 5, 2, json!([])),
-        ("QuitFirst", 4, 1, json!([])),
-        ("WideEarlier", 6, 2, json!(["Late"])),
-        ("QuitEarlier", 4, 1, json!([])),
+    for (next, expected, distinct, queue, before) in [
+        ("WideFirst", [5, 6, 2], 5, 2, json!([])),
+        ("QuitFirst", [5, 6, 2], 4, 1, json!([])),
+        ("WideEarlier", [6, 7, 2], 6, 2, json!(["Late"])),
+        ("QuitEarlier", [4, 5, 1], 4, 1, json!([])),
     ] {
         for (run, code, v) in check_every_run(
             MISSED,
@@ -171,11 +168,27 @@ fn an_overflow_beside_a_runtime_effect_never_hides_it() {
         ) {
             let at = format!("{next} on {run:?}: {v}");
             match run {
-                Run::Interp => assert_stop(&at, code, &v, "generation", INTERP_EXIT, false),
+                Run::Interp | Run::AutoCold | Run::AutoWarm if v["cpu_backend"] == "interp" => {
+                    assert_eq!(totals(&at, &v), expected, "{at}");
+                    if before == json!(["Late"]) {
+                        assert_eq!(code, Some(12), "{at}");
+                        assert_eq!(v["violation"]["property"], "Late", "{at}");
+                        assert_eq!(
+                            trace(&v),
+                            Some((0..5).map(|x| json!({"x": x})).collect()),
+                            "{at}"
+                        );
+                    } else {
+                        assert_eq!(code, Some(0), "{at}");
+                        assert_eq!(v["result"], "ok", "{at}");
+                        assert!(v["trace"].is_null(), "{at}");
+                    }
+                }
+                Run::Interp | Run::AutoCold => panic!("{at}"),
                 Run::JitCompact | Run::JitSpill => {
                     assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false)
                 }
-                Run::AutoCold | Run::Jit | Run::Rustc | Run::AutoWarm => {
+                Run::Jit | Run::Rustc | Run::AutoWarm => {
                     let stop = "TLCSet(\"exit\") is unsupported during search. The search stopped without a verdict.";
                     assert_stop(&at, code, &v, "runner", stop, true);
                     assert_eq!(v["invariants_before_stop"], before, "{at}");
@@ -199,8 +212,13 @@ fn the_first_of_an_overflow_and_a_runtime_effect_decides_the_check() {
         check_every_run(MISSED, &missed_cfg("WideFirst"), &[], &["--threads", "1"])
     {
         let at = format!("WideFirst on {run:?}: {v}");
-        if matches!(run, Run::Interp) {
-            assert_stop(&at, code, &v, "generation", INTERP_EXIT, false);
+        if matches!(run, Run::Interp | Run::AutoCold)
+            || (matches!(run, Run::AutoWarm) && v["cpu_backend"] == "interp")
+        {
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            assert_eq!(totals(&at, &v), [5, 6, 2], "{at}");
+            assert!(v["trace"].is_null(), "{at}");
             continue;
         }
         assert_eq!(code, Some(1), "{at}");
@@ -218,10 +236,6 @@ fn the_first_of_an_overflow_and_a_runtime_effect_decides_the_check() {
         check_every_run(MISSED, &missed_cfg("WideEarlier"), &[], &["--threads", "1"])
     {
         let at = format!("WideEarlier on {run:?}: {v}");
-        if matches!(run, Run::Interp) {
-            assert_stop(&at, code, &v, "generation", INTERP_EXIT, false);
-            continue;
-        }
         assert_eq!(code, Some(12), "{at}");
         assert_eq!(v["violation"]["property"], "Late", "{at}");
         assert_eq!(totals(&at, &v), [6, 6, 1], "{at}");
@@ -658,7 +672,8 @@ Post == PrintT(<<"POST", Pick>>)
 "#;
 
 /// TLC prints `<<"POST", p>>` as it computes the constant POSTCONDITION at startup, then
-/// each step, and stops at `Inv` (exit 12; 3 generated, 3 distinct, 0 left) with every
+/// each step in the search and both recovery walks, and stops at `Inv`
+/// (exit 12; 3 generated, 3 distinct, 0 left) with every
 /// `ALIAS` state reading the same `p`
 #[test]
 fn the_alias_replays_the_startup_draw() {
@@ -684,6 +699,10 @@ fn the_alias_replays_the_startup_draw() {
                     v["prints"],
                     json!([
                         format!("<<\"POST\", {pick}>>"),
+                        "<<\"step\", 0>>",
+                        "<<\"step\", 1>>",
+                        "<<\"step\", 0>>",
+                        "<<\"step\", 1>>",
                         "<<\"step\", 0>>",
                         "<<\"step\", 1>>"
                     ]),
@@ -792,9 +811,9 @@ Next == x < 3 /\ PrintT(<<"n", x>>) /\ Assert(x # 1, "boom") /\ x' = x + 1
 /// - Init's error exits 75 after `Inv` fails on `x = 0` (1 generated, 1 distinct, 1 left),
 ///   whatever the false invariant before it;
 /// - `Inv` fails on `x = 2`, then `x = 1` deadlocks (exit 11; 3 generated, 3 distinct, 1
-///   left) with only `x = 0` and `x = 1` expanded, so only their prints;
+///   left), with a second print at x = 0 while recovering the violation;
 /// - the Assert raised at `x = 1` before any successor, then the deadlock there (exit 11; 2
-///   generated, 2 distinct, 0 left), with no later expansion or print
+///   generated, 2 distinct, 0 left), with two traces and a worker counterexample
 #[test]
 fn a_continued_search_stops_where_tlc_does() {
     let cases = [
@@ -839,7 +858,7 @@ fn a_continued_search_stops_where_tlc_does() {
             result: "deadlock",
             totals: [3, 3, 1],
             trace: &[1],
-            prints: &["<<\"next\", 0>>", "<<\"next\", 1>>"],
+            prints: &["<<\"next\", 0>>", "<<\"next\", 0>>", "<<\"next\", 1>>"],
             before: Some(&["Inv"]),
         },
         ContinuedStop {
@@ -850,7 +869,13 @@ fn a_continued_search_stops_where_tlc_does() {
             result: "deadlock",
             totals: [2, 2, 0],
             trace: &[0, 1],
-            prints: &["<<\"n\", 0>>", "<<\"n\", 1>>"],
+            prints: &[
+                "<<\"n\", 0>>",
+                "<<\"n\", 1>>",
+                "<<\"n\", 0>>",
+                "<<\"n\", 0>>",
+                "<<\"n\", 0>>",
+            ],
             before: Some(&[]),
         },
     ];
