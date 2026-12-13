@@ -414,14 +414,14 @@ pub fn plan(
     let unregistered = names(Published::NoCrate);
     if !unregistered.is_empty() && new == NewCrates::Refuse {
         bail!(
-            "crates.io has no {} yet; trusted publishing can only add versions to crates that exist, so publish their first versions by hand with a token, in the order `cargo xtask publish-order` prints, and register this workflow as each crate's trusted publisher (docs/releasing.md)",
+            "crates.io has no {} yet; register new crates with `cargo xtask publish --allow-new` from a checkout before the workspace version bump, with dependencies pinned to published versions, then configure trusted publishing (docs/releasing.md)",
             unregistered.join(", ")
         );
     }
     let existing = names(Published::Missing);
     if runner == Runner::Local && mode == Mode::Publish && !existing.is_empty() {
         bail!(
-            "--allow-new outside CI only registers crates crates.io has never seen, but crates.io already has {}: their new versions publish only through .github/workflows/release.yml with trusted publishing, so nothing was published",
+            "--allow-new outside CI only registers crates crates.io has never seen, but crates.io already has {}: their new versions publish only through .github/workflows/release.yml with trusted publishing, so nothing was published. Register new crates before bumping the workspace version, with dependencies pinned to published versions",
             existing.join(", ")
         );
     }
@@ -599,6 +599,46 @@ mod tests {
             steps.unwrap(),
             [Step::AlreadyPublished, Step::Publish, Step::Publish]
         );
+    }
+
+    #[test]
+    fn register_a_new_dependency_before_bumping_the_workspace() {
+        let mut crates = [
+            krate("base", &[]).1,
+            krate("new", &["base"]).1,
+            krate("app", &["new"]).1,
+        ];
+        let register = plan(
+            &crates,
+            Runner::Local,
+            Mode::Publish,
+            NewCrates::Create,
+            |c| {
+                assert_eq!(c.version, "1.0.0");
+                Ok(if c.name == "new" { NoCrate } else { Present })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            register,
+            [
+                Step::AlreadyPublished,
+                Step::Publish,
+                Step::AlreadyPublished
+            ]
+        );
+
+        for c in &mut crates {
+            c.version = "1.1.0".into();
+        }
+        for mode in [Mode::DryRun, Mode::Publish] {
+            let release = plan(&crates, Runner::Ci, mode, NewCrates::Refuse, |c| {
+                assert_eq!(c.version, "1.1.0");
+                Ok(Missing)
+            })
+            .unwrap();
+            assert_eq!(release, [Step::Publish; 3]);
+        }
     }
 
     #[test]

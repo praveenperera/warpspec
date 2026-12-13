@@ -242,21 +242,14 @@ fn checksum_name(name: &str) -> bool {
     name == SUMS_FILE || name.ends_with(SIDECAR_SUFFIX)
 }
 
-impl ArchiveName {
-    fn matches_release(&self, version: &Version) -> bool {
-        // release.yml packages each target with its platform's extension
-        matches!(
-            self.as_str().strip_prefix(&format!("warpspec-v{version}-")),
-            Some(
-                "x86_64-unknown-linux-gnu.tar.gz"
-                    | "aarch64-unknown-linux-gnu.tar.gz"
-                    | "aarch64-apple-darwin.tar.gz"
-                    | "x86_64-apple-darwin.tar.gz"
-                    | "x86_64-pc-windows-msvc.zip"
-            )
-        )
-    }
-}
+// release.yml packages each target with its platform's extension
+const RELEASE_TARGETS: [&str; 5] = [
+    "x86_64-unknown-linux-gnu.tar.gz",
+    "aarch64-unknown-linux-gnu.tar.gz",
+    "aarch64-apple-darwin.tar.gz",
+    "x86_64-apple-darwin.tar.gz",
+    "x86_64-pc-windows-msvc.zip",
+];
 
 parsed_string!(
     /// A full git commit SHA: 40 lowercase hex digits
@@ -591,7 +584,7 @@ struct RawShardInventory {
     shards: Vec<ShardResult>,
 }
 
-/// The soundness-audit shards a run reported: a positive shard count and at most one result
+/// The soundness-audit shards a run reported: six shards and at most one result
 /// per index in `1..=total_shards`, none of them `passed` with a failed test
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawShardInventory", into = "RawShardInventory")]
@@ -916,6 +909,9 @@ pub enum Violation {
         found: Version,
     },
     NoArchives,
+    ArchiveNotRecorded {
+        filename: String,
+    },
     ArchiveNotForVersion {
         filename: ArchiveName,
         version: Version,
@@ -1022,6 +1018,9 @@ impl fmt::Display for Violation {
                 write!(f, "the record is for version {found}, not {expected}")
             }
             Self::NoArchives => f.write_str("the record lists no release archive"),
+            Self::ArchiveNotRecorded { filename } => {
+                write!(f, "the record does not list {filename}")
+            }
             Self::ArchiveNotForVersion { filename, version } => {
                 write!(
                     f,
@@ -1220,14 +1219,24 @@ fn check_policy(
 
     if record.archives.is_empty() {
         out.push(Violation::NoArchives);
-    }
-    for (name, _) in record.archives.iter() {
-        if !name.matches_release(&expected.version) {
-            out.push(Violation::ArchiveNotForVersion {
-                filename: name.clone(),
-                version: expected.version.clone(),
-            });
+    } else {
+        let mut required: BTreeSet<_> = RELEASE_TARGETS
+            .into_iter()
+            .map(|target| format!("warpspec-v{}-{target}", expected.version))
+            .collect();
+        for (name, _) in record.archives.iter() {
+            if !required.remove(name.as_str()) {
+                out.push(Violation::ArchiveNotForVersion {
+                    filename: name.clone(),
+                    version: expected.version.clone(),
+                });
+            }
         }
+        out.extend(
+            required
+                .into_iter()
+                .map(|filename| Violation::ArchiveNotRecorded { filename }),
+        );
     }
 
     for name in policy.required_workflows() {
@@ -1764,6 +1773,16 @@ mod tests {
     const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
     const ARCHIVE_A: &str = "warpspec-v0.5.0-x86_64-unknown-linux-gnu.tar.gz";
     const ARCHIVE_B: &str = "warpspec-v0.5.0-x86_64-pc-windows-msvc.zip";
+    const ASSETS: [(&str, &[u8]); 5] = [
+        (ARCHIVE_A, b"linux bytes"),
+        (ARCHIVE_B, b"windows bytes"),
+        (
+            "warpspec-v0.5.0-aarch64-unknown-linux-gnu.tar.gz",
+            b"linux arm",
+        ),
+        ("warpspec-v0.5.0-x86_64-apple-darwin.tar.gz", b"mac intel"),
+        ("warpspec-v0.5.0-aarch64-apple-darwin.tar.gz", b"mac arm"),
+    ];
 
     fn expected() -> Expected {
         Expected {
@@ -1834,7 +1853,7 @@ mod tests {
     }
 
     fn good() -> Value {
-        record_json(&[(ARCHIVE_A, b"linux bytes"), (ARCHIVE_B, b"windows bytes")])
+        record_json(&ASSETS)
     }
 
     fn parse(v: &Value) -> Result<ReleaseRecord, String> {
@@ -1921,26 +1940,37 @@ mod tests {
             "warpspec-v0.5.0-rc1-linux-x86_64.tar.gz",
             "warpspec-v0.5.0-rc1-x86_64-unknown-linux-gnu.tar.gz",
         ] {
+            let mut assets = ASSETS.to_vec();
+            assets.push((name, b"candidate"));
             assert_eq!(
-                violations(&record_json(&[(name, b"candidate")])),
+                violations(&record_json(&assets)),
                 [Violation::ArchiveNotForVersion {
                     filename: name.parse().unwrap(),
                     version: expected().version,
                 }]
             );
         }
-        assert_eq!(
-            violations(&record_json(&[
-                (ARCHIVE_A, b"linux"),
-                (ARCHIVE_B, b"windows")
-            ])),
-            []
-        );
+        assert_eq!(violations(&good()), []);
+    }
+
+    #[test]
+    fn a_missing_platform_fails_even_when_all_local_checksums_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let partial = &ASSETS[..4];
+        write_assets(tmp.path(), partial);
+        let v = record_json(partial);
+        let want = [Violation::ArchiveNotRecorded {
+            filename: ASSETS[4].0.into(),
+        }];
+        assert_eq!(violations(&v), want);
+        assert_eq!(disk_violations(&parse(&v).unwrap(), tmp.path()), want);
     }
 
     #[test]
     fn an_archive_of_another_version_is_rejected() {
-        let v = record_json(&[("warpspec-v0.4.0-aarch64-apple-darwin.tar.gz", b"old")]);
+        let mut assets = ASSETS.to_vec();
+        assets.push(("warpspec-v0.4.0-aarch64-apple-darwin.tar.gz", b"old"));
+        let v = record_json(&assets);
         assert_eq!(
             violations(&v),
             [Violation::ArchiveNotForVersion {
@@ -2335,10 +2365,7 @@ mod tests {
     fn generate_into(dir: &Path) -> (ReleaseRecord, PathBuf) {
         let assets = dir.join("assets");
         fs::create_dir(&assets).unwrap();
-        write_assets(
-            &assets,
-            &[(ARCHIVE_A, b"linux bytes"), (ARCHIVE_B, b"windows bytes")],
-        );
+        write_assets(&assets, &ASSETS);
         let evidence = dir.join("evidence.json");
         fs::write(&evidence, evidence_text()).unwrap();
         let out = dir.join("record.json");
@@ -2510,10 +2537,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (record, assets) = generate_into(tmp.path());
         let b_hash = format!("{:x}", Sha256::digest(b"windows bytes"));
+        let rest = fs::read_to_string(assets.join(SUMS_FILE))
+            .unwrap()
+            .lines()
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join("\n");
         let forged = "f".repeat(64);
         fs::write(
             assets.join(SUMS_FILE),
-            format!("{forged}  {ARCHIVE_A}\n{b_hash} *{ARCHIVE_B}\n{b_hash}  {ARCHIVE_B}\n{forged}  extra.tar.gz\nnot a line\n"),
+            format!("{forged}  {ARCHIVE_A}\n{b_hash} *{ARCHIVE_B}\n{b_hash}  {ARCHIVE_B}\n{forged}  extra.tar.gz\nnot a line\n{rest}\n"),
         )
         .unwrap();
         let a: ArchiveName = ARCHIVE_A.parse().unwrap();
@@ -2542,7 +2575,11 @@ mod tests {
             ]
         );
 
-        fs::write(assets.join(SUMS_FILE), format!("{b_hash}  {ARCHIVE_B}\n")).unwrap();
+        fs::write(
+            assets.join(SUMS_FILE),
+            format!("{b_hash}  {ARCHIVE_B}\n{rest}\n"),
+        )
+        .unwrap();
         assert_eq!(
             disk_violations(&record, &assets),
             [Violation::ChecksumMissing {

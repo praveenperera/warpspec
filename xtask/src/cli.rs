@@ -114,7 +114,8 @@ pub enum Cmd {
         dry_run: bool,
         /// Publish crates crates.io does not have at all, which needs an account's token. Outside
         /// GitHub Actions it publishes only those: it refuses when any crate crates.io already
-        /// has lacks this version, since only the release workflow publishes existing crates
+        /// has lacks this version. Register new crates before bumping the workspace version,
+        /// with dependencies pinned to published versions, then configure trusted publishing
         #[arg(long)]
         allow_new: bool,
     },
@@ -356,7 +357,7 @@ pub struct ReleaseRecordGenerateArgs {
     /// hardware_checks
     #[arg(long)]
     pub evidence: PathBuf,
-    /// The release archives, with SHA256SUMS.txt and each archive's .sha256 when present
+    /// All five release archives, with SHA256SUMS.txt and each archive's .sha256 when present
     #[arg(long)]
     pub archives_dir: PathBuf,
     /// Write the record to a separate file outside the archives directory
