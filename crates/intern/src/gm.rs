@@ -835,16 +835,42 @@ pub fn perm_named(a: &InternArena, pairs: &[(&str, &str)]) -> Perm {
     Perm::new(&ids).unwrap_or_else(|e| panic!("a SYMMETRY permutation: {e}"))
 }
 
+/// A sufficient proof that comparison always pairs like positions. A set or a
+/// function with moving keys can reorder its entries, so use the full check there
+fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
+    let node = a.node(x);
+    if !node.has_model {
+        return true;
+    }
+    match &node.val {
+        ArenaVal::Model(m) => {
+            let ty = a.model_type(*m);
+            perms.iter().all(|p| a.model_type(p.apply(*m)) == ty)
+        }
+        ArenaVal::Seq(xs) => xs.iter().all(|&v| aligned(a, v, perms)),
+        ArenaVal::Record(fs) => fs.iter().all(|&(_, v)| aligned(a, v, perms)),
+        ArenaVal::Func(kv) => kv
+            .iter()
+            .all(|&(k, v)| !a.node(k).has_model && aligned(a, v, perms)),
+        ArenaVal::Set(_) => false,
+        ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) => true,
+    }
+}
+
 /// Whether every pair of distinct images of this value compares in TLC, independent
 /// of the order in which TLC visits variables and group elements. The second flag
 /// distinguishes a failed permutation from a failed comparison
 pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
+    if !a.node(h(x)).has_model {
+        return (true, true);
+    }
+    let check_pairs = perms.len() <= 1 || !aligned(a, h(x), perms);
     let mut images = vec![h(x)];
     for p in perms {
         let Ok(img) = a.rt_permute_handle(h(x), p) else {
             return (false, false);
         };
-        if !images.contains(&img) {
+        if check_pairs && !images.contains(&img) {
             if images.iter().any(|&v| a.rt_cmp(img, v).is_err()) {
                 return (false, true);
             }

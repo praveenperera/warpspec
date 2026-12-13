@@ -1573,7 +1573,7 @@ fn tables_src(layout: &Layout, factors: &[Vec<Image>], flat: &[u64]) -> String {
         row(&t.look_at)
     )
     .unwrap();
-    let ext = interned || t.extended();
+    let ext = t.extended();
     if ext {
         writeln!(
             o,
@@ -1705,15 +1705,16 @@ fn tables_src(layout: &Layout, factors: &[Vec<Image>], flat: &[u64]) -> String {
         } else {
             ""
         };
-        let less = if interned {
-            "sym_less(&t, &m, w)"
-        } else {
-            "t[w] < m[w]"
+        let comparison = match (ext, interned) {
+            (false, false) => "x > m[w]",
+            (false, true) => "sym_less(m[w], x, w)",
+            (true, false) => "t[w] < m[w]",
+            (true, true) => "sym_less(t[w], m[w], w)",
         };
         o.push_str(
             &(if ext { CANON_EXT } else { CANON })
                 .replace("@DYN@", dyn_loop)
-                .replace("@LESS@", less),
+                .replace("@COMPARE@", comparison),
         );
     } else {
         debug_assert!(!ext && !interned);
@@ -1794,7 +1795,7 @@ pub fn canon(s: &State) -> State {
             }
 @DYN@            t[w] = x;
             if tie {
-                if x > m[w] {
+                if @COMPARE@ {
                     break;
                 }
                 tie = x == m[w];
@@ -1893,7 +1894,7 @@ pub fn canon(s: &State) -> State {
         let mut w = 0;
         while w < W {
             if t[w] != m[w] {
-                if @LESS@ {
+                if @COMPARE@ {
                     m = t;
                 }
                 break;
@@ -1968,19 +1969,19 @@ fn dyn_src(layout: &Layout, t: &Tables, group: &[Perm]) -> String {
     }
     o.push_str("    0\n}\n");
     // equal handles name the same value, so only packed bits can decide the final tie
-    o.push_str("fn sym_less(t: &State, m: &State, w: usize) -> bool {\n");
+    o.push_str("fn sym_less(left: u64, right: u64, w: usize) -> bool {\n");
     for (_, Pos { w, off, .. }) in handles(layout) {
         writeln!(
             o,
             "    if w == {w} {{
-        let x = (t[{w}] >> {off}) as u32;
-        let y = (m[{w}] >> {off}) as u32;
+        let x = (left >> {off}) as u32;
+        let y = (right >> {off}) as u32;
         if x != y {{ return gm::sym_less(arena(), x, y); }}
     }}"
         )
         .unwrap();
     }
-    o.push_str("    t[w] < m[w]\n}\n");
+    o.push_str("    left < right\n}\n");
     writeln!(
         o,
         "/// Where the permuted handles of word w of element k's image start"

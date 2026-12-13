@@ -80,7 +80,7 @@ fn check_matrix(
 
     // 4. Compiled exact: jit and rustc
     for backend in ["jit", "rustc"] {
-        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend, "--no-cache"], &[]);
+        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
         assert_report(&format!("{name} {backend}"), code, v, compiled_want);
     }
 
@@ -89,7 +89,7 @@ fn check_matrix(
         let (code, v) = check_with(
             &spec,
             &conf,
-            &["--cpu-backend", backend, "--compact", "1024", "--no-cache"],
+            &["--cpu-backend", backend, "--compact", "1024"],
             &[],
         );
         assert_report(&format!("{name} {backend} compact"), code, v, compact_want);
@@ -107,7 +107,6 @@ fn check_matrix(
                 arg(&spill),
                 "--spill-ram",
                 "0",
-                "--no-cache",
             ],
             &[],
         );
@@ -954,5 +953,35 @@ fn symmetry_lir_uses_values_not_handle_order() {
         }
         assert_eq!((seen.len(), generated), (4, 8));
         assert_eq!(seen[1], least);
+    }
+}
+
+/// TLC's simulator never compares the mixed function with its image during a walk
+#[test]
+fn symmetry_simulation_walks_concrete_queues() {
+    let spec = Path::new("specs/regress/SymWalk.tla");
+    let cfg = spec.with_extension("cfg");
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, v) = check_with(
+            spec,
+            &cfg,
+            &[
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--simulate",
+                "--num-traces",
+                "20",
+                "--depth",
+                "5",
+                "--seed",
+                "1",
+            ],
+            &[],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["simulation"]["traces_completed"], 20, "{backend}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 101, "{backend}: {v}");
     }
 }

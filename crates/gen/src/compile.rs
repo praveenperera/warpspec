@@ -1009,19 +1009,24 @@ fn compile_staged(
                 let mut gens = Vec::new();
                 g.sym_gens(&None, &d.body, &mut gens)
                     .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
-                let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
-                notes.push(match c.walk {
-                    sym::Walk::Whole { order } => format!(
-                        "SYMMETRY {n}: fingerprints the least of each state's {order} images"
-                    ),
-                    sym::Walk::Factored { .. } => format!(
-                        "SYMMETRY {n}: fingerprints the least of each state's {} images, found factor by factor over {} images, as its symmetry sets meet in no variable",
-                        c.walk.order(),
-                        c.walk.images()
-                    ),
-                });
-                sym_gens = gens;
-                Some(c.src)
+                // the simulation worker walks concrete states without fingerprinting them
+                if args.simulate_depth.is_some() {
+                    None
+                } else {
+                    let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
+                    notes.push(match c.walk {
+                        sym::Walk::Whole { order } => format!(
+                            "SYMMETRY {n}: fingerprints the least of each state's {order} images"
+                        ),
+                        sym::Walk::Factored { .. } => format!(
+                            "SYMMETRY {n}: fingerprints the least of each state's {} images, found factor by factor over {} images, as its symmetry sets meet in no variable",
+                            c.walk.order(),
+                            c.walk.images()
+                        ),
+                    });
+                    sym_gens = gens;
+                    Some(c.src)
+                }
             }
         }
     };

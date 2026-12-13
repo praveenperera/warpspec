@@ -409,7 +409,8 @@ const SYM_NAMES: &[&str] = &["zb", "ya", "m1", "b2", "a9", "q", "p1", "p2", "p3"
 
 fn symmetry_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["symmetry"]);
-    if rng.chance(1, 5) {
+    // preserve the original random stream for seeds that still select the hand-off model
+    if rng.clone().chance(1, 5) {
         features.extend(["interned_queue", "asymmetric_invariant"]);
         let entry = if rng.chance(1, 2) {
             "(p1 :> 0) @@ (p2 :> FALSE)"
