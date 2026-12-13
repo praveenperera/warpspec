@@ -5,7 +5,7 @@
 //! each action by name and location, and whose states-generated count shows an action reached
 //! twice; the expected lists here are what TLC printed
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -187,6 +187,8 @@ struct Host<'a> {
     held: HashSet<&'static str>,
     /// How many arguments the split evaluated
     evals: Cell<usize>,
+    prints: RefCell<Vec<V>>,
+    omit_domain: bool,
 }
 
 type R<T> = Result<T, HostError<String>>;
@@ -291,6 +293,11 @@ impl<'a> Host<'a> {
             Ast::Bool(b) => Ok(V::Bool(*b)),
             Ast::Str(s) => Ok(V::Str(s.clone())),
             Ast::Ident(n) => self.eval_name(n, &[], env),
+            Ast::Apply(n, args) if n == "PrintT" => {
+                let value = self.eval_in(&args[0], env)?;
+                self.prints.borrow_mut().push(value);
+                Ok(V::Bool(true))
+            }
             Ast::Apply(n, args) => self.eval_name(n, args, env),
             Ast::SetEnum(xs) => {
                 let mut vs = xs
@@ -426,11 +433,19 @@ fn bind_bound<'a>(env: &Env<'a>, b: &'a Bound, v: V) -> R<Env<'a>> {
     }
 }
 
+#[derive(Clone)]
+struct Domain<'a> {
+    members: Vec<V>,
+    at: usize,
+    filter: Option<(&'a Bound, &'a Ast, Env<'a>)>,
+}
+
 impl<'a> ActionHost<'a> for Host<'a> {
     type Env = Env<'a>;
     type Value = V;
     type Op = String;
     type Fault = String;
+    type Domain = Domain<'a>;
 
     fn lookup(&self, n: &'a str, env: &Env<'a>) -> Lookup<'a, Env<'a>, String> {
         match env.local(n) {
@@ -446,8 +461,25 @@ impl<'a> ActionHost<'a> for Host<'a> {
             }
             None => {}
         }
-        if n == "BOOLEAN" {
+        if matches!(
+            n,
+            "BOOLEAN"
+                | "="
+                | "#"
+                | "\\in"
+                | "\\notin"
+                | "=>"
+                | "<=>"
+                | "\\subseteq"
+                | "\\cup"
+                | "\\cap"
+                | "\\"
+                | "\\cdot"
+        ) {
             return Lookup::BuiltIn;
+        }
+        if warpspec_sema::is_java_override("Integers", n) {
+            return Lookup::Opaque(Written::Definition(n.to_string()));
         }
         let Some(Global::Def {
             kind,
@@ -488,16 +520,51 @@ impl<'a> ActionHost<'a> for Host<'a> {
         self.eval_in(arg, env)
     }
 
-    fn domains(&mut self, bounds: &'a [Bound], env: &Env<'a>) -> R<Vec<Vec<V>>> {
-        let mut out: Vec<Vec<V>> = Vec::new();
+    fn domains(&mut self, bounds: &'a [Bound], env: &Env<'a>) -> R<Vec<Domain<'a>>> {
+        let mut out: Vec<Domain<'a>> = Vec::new();
         for b in bounds {
             let d = match (b.shares_set, out.last()) {
                 (true, Some(prev)) => prev.clone(),
-                _ => self.members(&b.set, env)?,
+                _ => {
+                    let (set, filter) = match &b.set {
+                        Ast::SetFilter(bound, pred) => (
+                            &bound.set,
+                            Some((bound.as_ref(), pred.as_ref(), env.clone())),
+                        ),
+                        set => (set, None),
+                    };
+                    Domain {
+                        members: self.members(set, env)?,
+                        at: 0,
+                        filter,
+                    }
+                }
             };
             out.push(d);
         }
+        if self.omit_domain {
+            out.pop();
+        }
         Ok(out)
+    }
+
+    fn next_member(&mut self, domain: &mut Domain<'a>) -> R<Option<V>> {
+        while let Some(v) = domain.members.get(domain.at) {
+            domain.at += 1;
+            if let Some((bound, pred, env)) = &domain.filter {
+                let inner = bind_bound(env, bound, v.clone())?;
+                if self.eval_in(pred, &inner)? != V::Bool(true) {
+                    continue;
+                }
+            }
+            return Ok(Some(v.clone()));
+        }
+        Ok(None)
+    }
+
+    fn reset(&mut self, domain: &mut Domain<'a>) -> R<()> {
+        domain.at = 0;
+        Ok(())
     }
 
     fn bind(&mut self, env: &Env<'a>, bound: &'a Bound, value: V) -> R<Env<'a>> {
@@ -522,7 +589,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
 /// An action as the tests compare it: its name, the arguments a trace lists, the `\E` values
 /// it was reached under, and why it stopped where that is not a form of the language
 fn show<'a>(a: &HostAction<'a, Host<'a>>) -> String {
-    let mut s = a.name.clone();
+    let mut s = a.name.clone().unwrap_or_else(|| "<unnamed>".into());
     if let Some(args) = a.name_args().filter(|xs| !xs.is_empty()) {
         let shown: Vec<String> = args.iter().map(ToString::to_string).collect();
         s.push_str(&format!("({})", shown.join(", ")));
@@ -535,7 +602,6 @@ fn show<'a>(a: &HostAction<'a, Host<'a>>) -> String {
     }
     let stop = match &a.stop {
         Stop::Form => return s,
-        Stop::BuiltIn => "built-in".to_string(),
         Stop::Opaque => "opaque".to_string(),
         Stop::StateArgument { index } => format!("state argument {index}"),
         Stop::CallThrew(CallThrew::Argument { index, .. }) => format!("argument {index} threw"),
@@ -551,6 +617,7 @@ fn show<'a>(a: &HostAction<'a, Host<'a>>) -> String {
 struct Run {
     actions: Result<Vec<String>, SplitError<String>>,
     evals: usize,
+    prints: Vec<V>,
 }
 
 /// The split of `Next` in the module `root`, with the modules `extra`, the cfg lines `cfg` and
@@ -561,6 +628,26 @@ fn run_root(
     cfg: &str,
     held: &[&'static str],
 ) -> Run {
+    run_seed(root, extra, cfg, held, |host, next| {
+        split(
+            host,
+            Body::Plain(next),
+            &Env::top("Root"),
+            Some("Next".into()),
+        )
+    })
+}
+
+fn run_seed(
+    root: &str,
+    extra: &[(&'static str, &'static str)],
+    cfg: &str,
+    held: &[&'static str],
+    seed: impl for<'a> FnOnce(
+        &mut Host<'a>,
+        &'a Ast,
+    ) -> Result<Vec<HostAction<'a, Host<'a>>>, SplitError<String>>,
+) -> Run {
     let spec = load(root, extra, &format!("INIT Init\nNEXT Next\n{cfg}"));
     let scopes = Scopes::new(&spec.user, &spec.std, "Root");
     let procs = SpecProcessor::new(&scopes, &spec.cfg.base, &spec.cfg.scoped_values).unwrap();
@@ -570,13 +657,15 @@ fn run_root(
         procs: &procs,
         held: held.iter().copied().collect(),
         evals: Cell::new(0),
+        prints: RefCell::default(),
+        omit_domain: false,
     };
     let next = &host.def_in("Root", "Next").body;
-    let actions = split(&mut host, next, &Env::top("Root"), "Next".to_string())
-        .map(|v| v.iter().map(show).collect());
+    let actions = seed(&mut host, next).map(|v| v.iter().map(show).collect());
     Run {
         actions,
         evals: host.evals.get(),
+        prints: host.prints.into_inner(),
     }
 }
 
@@ -743,7 +832,7 @@ fn other_forms_are_one_action_under_the_current_name() {
     assert_eq!(actions("A /\\ (C \\/ D)"), strs(&["Next"]));
     assert_eq!(actions("\\A i \\in {1} : B(i)"), strs(&["Next"]));
     assert_eq!(actions("[A]_x \\/ TRUE"), strs(&["Next", "Next"]));
-    assert_eq!(actions("A \\/ BOOLEAN"), strs(&["A", "Next [built-in]"]));
+    assert_eq!(actions("A \\/ BOOLEAN"), strs(&["A", "Next"]));
     // inside a definition, the definition names the form, with the call's values
     let run = run_with(
         &with_base("Guarded(n) == IF n = 0 THEN C ELSE D"),
@@ -947,8 +1036,7 @@ fn recursion_past_the_split_depth_is_refused() {
         run.actions.unwrap_err(),
         SplitError::Refused(Refusal::TooDeep { name: "A".into() })
     );
-    // `D0 == A`, `D1 == D0`, ... down to A: the split unfolds MAX_SPLIT_DEPTH definitions
-    // and refuses one more
+    // `D0 == A`, `D1 == D0`, ... down to A: a call at the cap unfolds, the next depth is refused
     let chain = |n: u32| {
         let mut d = with_base("D0 == A");
         for i in 1..n {
@@ -956,7 +1044,7 @@ fn recursion_past_the_split_depth_is_refused() {
         }
         d
     };
-    let top = MAX_SPLIT_DEPTH - 2;
+    let top = MAX_SPLIT_DEPTH - 1;
     let run = run_with(&chain(top + 1), &format!("D{top}"), &[], "", &[]);
     assert_eq!(run.actions.unwrap(), strs(&["A"]));
     let run = run_with(&chain(top + 2), &format!("D{}", top + 1), &[], "", &[]);
@@ -1031,5 +1119,75 @@ fn override_resolution_maps_onto_lookup() {
     assert_eq!(
         Written::declared(SymKind::Variable, "X"),
         Written::NotDefinition
+    );
+}
+
+#[test]
+fn infix_and_prefix_calls_use_the_written_operator() {
+    let run = run_with(
+        &with_base("a ++ b == x' = a \\/ x' = b"),
+        "1 ++ 2",
+        &[],
+        "",
+        &[],
+    );
+    assert_eq!(run.actions.unwrap(), strs(&["++(1, 2)", "++(1, 2)"]));
+    assert_eq!(run.evals, 2);
+    let run = run_with(
+        "VARIABLE x\nInit == x = 0\nInc == x' = 1\nDec == x' = 0\nA ++ B == A \\/ B",
+        "Inc ++ Dec",
+        &[],
+        "",
+        &[],
+    );
+    assert_eq!(run.actions.unwrap(), strs(&["++ [state argument 0]"]));
+    assert_eq!(actions("x < 3"), strs(&["< [opaque]"]));
+    assert_eq!(actions("x' = 1"), strs(&["Next"]));
+    let root =
+        "---- MODULE Root ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == -x\n====\n";
+    assert_eq!(
+        run_root(root, &[], "", &[]).actions.unwrap(),
+        strs(&["-. [opaque]"])
+    );
+}
+
+#[test]
+fn specification_can_start_unnamed_or_substituted() {
+    let root = "---- MODULE Root ----\nVARIABLE x\nInit == x = 0\nInc == x' = 1\nNext == x' = 0 \\/ Inc\n====\n";
+    let run = run_seed(root, &[], "", &[], |host, next| {
+        split(host, Body::Plain(next), &Env::top("Root"), None)
+    });
+    assert_eq!(run.actions.unwrap(), strs(&["<unnamed>", "Inc"]));
+    let run = run_seed(root, &[], "", &[], |host, next| {
+        split(host, Body::Substituted(next), &Env::top("Root"), None)
+    });
+    assert_eq!(run.actions.unwrap(), strs(&["<unnamed> [substituted]"]));
+}
+
+#[test]
+fn enumeration_advances_before_the_body_and_resets_on_carry() {
+    let root = "---- MODULE Root ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nB(p) == x' = 1\nNext == \\E i \\in {j \\in 1..3 : PrintT(j)}, k \\in {10,20} : B(PrintT(i+k))\n====\n";
+    let run = run_root(root, &[], "", &[]);
+    assert_eq!(run.actions.unwrap().len(), 6);
+    assert_eq!(
+        run.prints,
+        [1, 2, 11, 3, 12, 1, 13, 2, 21, 3, 22, 1, 23].map(V::Int)
+    );
+}
+
+#[test]
+fn wrong_domain_count_is_a_refusal() {
+    let root =
+        "---- MODULE Root ----\nVARIABLE x\nInit == x = 0\nNext == \\E i \\in {1} : x' = i\n====\n";
+    let run = run_seed(root, &[], "", &[], |host, next| {
+        host.omit_domain = true;
+        split(host, Body::Plain(next), &Env::top("Root"), None)
+    });
+    assert_eq!(
+        run.actions.unwrap_err(),
+        SplitError::Refused(Refusal::DomainCount {
+            bounds: 1,
+            domains: 0
+        })
     );
 }

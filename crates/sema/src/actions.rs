@@ -21,7 +21,7 @@
 //!   action named by the operator as written. A throw does not drop what the unfolding already
 //!   added, so those actions stay and the whole call is added after them.
 //! - A body wrapped in an INSTANCE's substitutions (a `SubstInNode` with at least one
-//!   substitution) is one action, named by the definition.
+//!   substitution) is one action under the current name, possibly unnamed.
 //! - A name TLC holds a value for (a constant definition it computed at startup, a cfg `=`
 //!   value, an operator implemented in Java) is one action named by the operator as written.
 //!   If what is written is no definition at all (a variable, a declared constant, a parameter,
@@ -32,9 +32,9 @@
 //!   ("The next state relation is not a boolean expression").
 //!
 //! A throw no handler catches fails TLC at startup, which [`split`] reports as
-//! [`SplitError::Throws`]. Unfolding definitions more than [`MAX_SPLIT_DEPTH`] deep, as a
-//! recursive one does, is refused ([`Refusal::TooDeep`]): TLC overflows its stack there and
-//! keeps whatever part of the split it reached.
+//! [`SplitError::Throws`]. Warpspec refuses calls beyond its conservative recursion cap
+//! ([`MAX_SPLIT_DEPTH`], [`Refusal::TooDeep`]). TLC catches a JVM stack overflow at a
+//! machine-dependent depth and can retain a partial split.
 //!
 //! Each engine answers what the rules ask of its own representation through [`ActionHost`]:
 //! what a name stands for, SANY's level of an argument, and the values TLC computes while it
@@ -59,6 +59,8 @@ pub trait ActionHost<'a> {
     type Op: Clone;
     /// Why an evaluation failed
     type Fault;
+    /// A resettable cursor over one bound's domain
+    type Domain;
 
     /// What `name` stands for in `env`, as TLC's `Tool.lookup(opNode, con, false)` finds it
     /// after the cfg and Java overrides are installed
@@ -80,15 +82,22 @@ pub trait ActionHost<'a> {
         env: &Self::Env,
     ) -> Result<Self::Value, HostError<Self::Fault>>;
 
-    /// The members of each bound's domain, in the order TLC enumerates the set, one list per
-    /// bound in the order written, evaluated with no state (`Tool.contexts`). A set written
-    /// once for several names (`x, y \in S`) is evaluated once. A domain TLC cannot enumerate
-    /// throws
+    /// Evaluate sets without state in source order, once per shared set (`x, y \in S`),
+    /// and return an independent cursor per bound without pulling members (`Tool.contexts`)
     fn domains(
         &mut self,
         bounds: &'a [Bound],
         env: &Self::Env,
-    ) -> Result<Vec<Vec<Self::Value>>, HostError<Self::Fault>>;
+    ) -> Result<Vec<Self::Domain>, HostError<Self::Fault>>;
+
+    /// Pull the next member, including any filter effects, or None at exhaustion
+    fn next_member(
+        &mut self,
+        domain: &mut Self::Domain,
+    ) -> Result<Option<Self::Value>, HostError<Self::Fault>>;
+
+    /// Rewind the cursor without evaluating the set expression again
+    fn reset(&mut self, domain: &mut Self::Domain) -> Result<(), HostError<Self::Fault>>;
 
     /// `env` with the name or names of `bound` bound to `value`, a tuple `<<x, y>>` taking its
     /// components; a value of the wrong shape for a tuple throws, as TLC asserts it
@@ -131,8 +140,8 @@ pub enum Lookup<'a, E, O> {
     /// variable, a declared constant, or a parameter or bound name with a value, an operator
     /// parameter included. TLC never unfolds it
     Opaque(Written<O>),
-    /// A built-in operator of the language (`BuiltInOPs`), such as `BOOLEAN`, which TLC keeps
-    /// whole under the current name
+    /// An operator with a nonzero `BuiltInOPs.getOpCode`, such as `=` or `BOOLEAN`.
+    /// TLC keeps it whole under the current name, unlike a Java override such as `<`
     BuiltIn,
 }
 
@@ -237,8 +246,6 @@ pub enum Stop<F> {
     /// A form of the language TLC never splits: a conjunction, IF, CASE, `\A`, an unbounded
     /// `\E`, `=`, a prime, `[A]_v`, TRUE, and so on
     Form,
-    /// The name of a built-in operator ([`Lookup::BuiltIn`])
-    BuiltIn,
     /// A name TLC never unfolds ([`Lookup::Opaque`]): the call, named as written
     Opaque,
     /// A call whose argument `index` (the first) SANY levels above constant: the call, named as
@@ -246,8 +253,7 @@ pub enum Stop<F> {
     StateArgument { index: usize },
     /// A call whose unfolding threw: the call, named as written
     CallThrew(CallThrew<F>),
-    /// A body wrapped in an INSTANCE's substitutions ([`Body::Substituted`]), named by its
-    /// definition
+    /// A body wrapped in an INSTANCE's substitutions ([`Body::Substituted`])
     Substituted,
     /// A `\E` with an empty domain
     EmptyDomain,
@@ -308,8 +314,8 @@ pub struct Action<'a, E, V, O, F> {
     pub pred: &'a Ast,
     /// The scope it evaluates `pred` in (`Action.con`)
     pub env: E,
-    /// The definition naming it (`Action.getOpDef`)
-    pub name: O,
+    /// The definition naming it (`Action.getOpDef`), absent for an unnamed SPECIFICATION action
+    pub name: Option<O>,
     /// The steps taken to reach it, outermost first, which tell apart two actions of one name
     pub path: Vec<Step<'a, V, O>>,
     /// Why the split stopped here
@@ -352,9 +358,12 @@ pub enum SplitError<F> {
 /// Why the split cannot follow TLC
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal<F> {
-    /// Definitions unfold one into another more than [`MAX_SPLIT_DEPTH`] deep, as a recursive
-    /// one does: TLC overflows its stack and keeps whatever part of the split it reached
+    /// The call exceeds warpspec's conservative depth limit, not the JVM stack limit
     TooDeep { name: String },
+    /// The host did not provide exactly one cursor per bound
+    DomainCount { bounds: usize, domains: usize },
+    /// A previously nonempty cursor had no first member after reset
+    EmptyAfterReset { index: usize },
     /// A call with a number of arguments other than its definition's parameters
     Arity {
         name: String,
@@ -368,19 +377,19 @@ pub enum Refusal<F> {
 }
 
 /// TLC's actions for the next-state relation `next` read in `env`, in TLC's order; an action no
-/// definition inside `next` names is named `name`, the definition the cfg names as NEXT
+/// definition inside `next` names inherits `name` (Some for NEXT, None for SPECIFICATION)
 pub fn split<'a, H: ActionHost<'a>>(
     host: &mut H,
-    next: &'a Ast,
+    next: Body<'a>,
     env: &H::Env,
-    name: H::Op,
+    name: Option<H::Op>,
 ) -> Result<Vec<HostAction<'a, H>>, SplitError<H::Fault>> {
     let mut walk = Walk {
         host,
         out: Vec::new(),
         path: Vec::new(),
     };
-    match walk.actions(next, env, &name, 0) {
+    match walk.body(next, env, &name, 0) {
         Ok(()) => Ok(walk.out),
         Err(Abort::Throw(t)) => Err(SplitError::Throws(t)),
         Err(Abort::Refuse(r)) => Err(SplitError::Refused(r)),
@@ -418,8 +427,30 @@ struct Walk<'a, 'h, H: ActionHost<'a>> {
 type Done<F> = Result<(), Abort<F>>;
 
 impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
+    fn body(
+        &mut self,
+        body: Body<'a>,
+        env: &H::Env,
+        name: &Option<H::Op>,
+        depth: u32,
+    ) -> Done<H::Fault> {
+        match body {
+            Body::Plain(e) => self.actions(e, env, name, depth),
+            Body::Substituted(e) => {
+                self.push(e, env, name.clone(), Stop::Substituted);
+                Ok(())
+            }
+        }
+    }
+
     /// `Tool.getActions`
-    fn actions(&mut self, e: &'a Ast, env: &H::Env, name: &H::Op, depth: u32) -> Done<H::Fault> {
+    fn actions(
+        &mut self,
+        e: &'a Ast,
+        env: &H::Env,
+        name: &Option<H::Op>,
+        depth: u32,
+    ) -> Done<H::Fault> {
         match e {
             Ast::Label(body) => self.under(Step::Label, |w| w.actions(body, env, name, depth)),
             Ast::Let(defs, body) => {
@@ -440,8 +471,17 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
             Ast::Quant(false, bounds, body) if !bounds.iter().any(unbounded) => {
                 self.exists(e, bounds, body, env, name, depth)
             }
-            Ast::Ident(n) => self.call(e, n, &[], env, name, depth),
-            Ast::Apply(n, args) => self.call(e, n, args, env, name, depth),
+            Ast::Ident(n) => self.call(e, n, std::iter::empty(), env, name, depth),
+            Ast::Apply(n, args) => self.call(e, n, args.iter(), env, name, depth),
+            Ast::Bin(op, l, r) => self.call(
+                e,
+                op,
+                [l.as_ref(), r.as_ref()].into_iter(),
+                env,
+                name,
+                depth,
+            ),
+            Ast::Neg(arg) => self.call(e, "-.", std::iter::once(arg.as_ref()), env, name, depth),
             Ast::Num(_) | Ast::Str(_) | Ast::At | Ast::Lambda(..) => {
                 Err(Abort::Throw(Thrown::NotBoolean))
             }
@@ -460,7 +500,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         bounds: &'a [Bound],
         body: &'a Ast,
         env: &H::Env,
-        name: &H::Op,
+        name: &Option<H::Op>,
         depth: u32,
     ) -> Done<H::Fault> {
         let mark = self.out.len();
@@ -480,43 +520,56 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         bounds: &'a [Bound],
         body: &'a Ast,
         env: &H::Env,
-        name: &H::Op,
+        name: &Option<H::Op>,
         depth: u32,
     ) -> Done<H::Fault> {
-        let domains = self.host.domains(bounds, env)?;
-        assert_eq!(
-            domains.len(),
-            bounds.len(),
-            "ActionHost::domains gives one domain per bound"
-        );
-        if domains.iter().any(Vec::is_empty) {
-            self.push(e, env, name.clone(), Stop::EmptyDomain);
-            return Ok(());
+        let mut domains = self.host.domains(bounds, env)?;
+        if domains.len() != bounds.len() {
+            return Err(Abort::Refuse(Refusal::DomainCount {
+                bounds: bounds.len(),
+                domains: domains.len(),
+            }));
         }
-        // TLC's `ContextEnumerator` steps the first bound fastest, like an odometer read
-        // backwards
-        let mut at = vec![0usize; domains.len()];
+        let mut current = Vec::with_capacity(bounds.len());
+        for domain in &mut domains {
+            let Some(value) = self.host.next_member(domain)? else {
+                self.push(e, env, name.clone(), Stop::EmptyDomain);
+                return Ok(());
+            };
+            current.push(value);
+        }
         let mut index = 0;
         loop {
             let mut inner = env.clone();
-            for (i, b) in bounds.iter().enumerate() {
-                inner = self.host.bind(&inner, b, domains[i][at[i]].clone())?;
+            for (bound, value) in bounds.iter().zip(&current) {
+                inner = self.host.bind(&inner, bound, value.clone())?;
             }
-            let values = (0..domains.len())
-                .map(|i| domains[i][at[i]].clone())
-                .collect();
             let step = Step::Exists {
                 bounds,
                 index,
-                values,
+                values: current.clone(),
             };
+            // the ContextEnumerator advances before returning the binding to getActions
+            let mut more = false;
+            for (i, domain) in domains.iter_mut().enumerate() {
+                if let Some(value) = self.host.next_member(domain)? {
+                    current[i] = value;
+                    more = true;
+                    break;
+                }
+                if i + 1 < bounds.len() {
+                    self.host.reset(domain)?;
+                    current[i] = self
+                        .host
+                        .next_member(domain)?
+                        .ok_or(Abort::Refuse(Refusal::EmptyAfterReset { index: i }))?;
+                }
+            }
             self.under(step, |w| w.actions(body, &inner, name, depth))?;
-            index += 1;
-            let Some(carry) = (0..domains.len()).find(|&i| at[i] + 1 < domains[i].len()) else {
+            if !more {
                 return Ok(());
-            };
-            at[carry] += 1;
-            at[..carry].fill(0);
+            }
+            index += 1;
         }
     }
 
@@ -525,14 +578,14 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         &mut self,
         e: &'a Ast,
         n: &'a str,
-        args: &'a [Ast],
+        args: impl ExactSizeIterator<Item = &'a Ast> + Clone,
         env: &H::Env,
-        name: &H::Op,
+        name: &Option<H::Op>,
         depth: u32,
     ) -> Done<H::Fault> {
         let (written, stop) = match self.host.lookup(n, env) {
             Lookup::BuiltIn => {
-                self.push(e, env, name.clone(), Stop::BuiltIn);
+                self.push(e, env, name.clone(), Stop::Form);
                 return Ok(());
             }
             Lookup::Opaque(written) => (written, Stop::Opaque),
@@ -545,7 +598,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
                     }));
                 }
                 let state = args
-                    .iter()
+                    .clone()
                     .position(|a| self.host.level(a, env) != Level::Constant);
                 let stop = match state {
                     Some(index) => Stop::StateArgument { index },
@@ -560,7 +613,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         };
         match written {
             Written::Definition(op) => {
-                self.push(e, env, op, stop);
+                self.push(e, env, Some(op), stop);
                 Ok(())
             }
             Written::NotDefinition => Err(Abort::Throw(Thrown::NotDefinition {
@@ -574,13 +627,13 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
     fn unfold(
         &mut self,
         n: &'a str,
-        args: &'a [Ast],
+        args: impl ExactSizeIterator<Item = &'a Ast>,
         env: &H::Env,
         callee: &Callee<'a, H::Env, H::Op>,
         depth: u32,
     ) -> Result<(), Unfolding<H::Fault>> {
         let mut values = Vec::with_capacity(args.len());
-        for (index, a) in args.iter().enumerate() {
+        for (index, a) in args.enumerate() {
             match self.host.eval(a, env) {
                 Ok(v) => values.push(v),
                 Err(HostError::Refuses(f)) => return Err(Unfolding::Refused(Refusal::Host(f))),
@@ -592,7 +645,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
                 }
             }
         }
-        if depth >= MAX_SPLIT_DEPTH {
+        if depth > MAX_SPLIT_DEPTH {
             return Err(Unfolding::Refused(Refusal::TooDeep {
                 name: n.to_string(),
             }));
@@ -603,15 +656,9 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
             op: callee.def.clone(),
             args: values,
         };
-        let done = match callee.body {
-            Body::Plain(body) => {
-                self.under(step, |w| w.actions(body, &inner, &callee.def, depth + 1))
-            }
-            Body::Substituted(body) => self.under(step, |w| {
-                w.push(body, &inner, callee.def.clone(), Stop::Substituted);
-                Ok(())
-            }),
-        };
+        let done = self.under(step, |w| {
+            w.body(callee.body, &inner, &Some(callee.def.clone()), depth + 1)
+        });
         done.map_err(|a| match a {
             Abort::Throw(thrown) => Unfolding::Threw(CallThrew::Body {
                 kept: self.out.len() - mark,
@@ -633,7 +680,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         done
     }
 
-    fn push(&mut self, pred: &'a Ast, env: &H::Env, name: H::Op, stop: Stop<H::Fault>) {
+    fn push(&mut self, pred: &'a Ast, env: &H::Env, name: Option<H::Op>, stop: Stop<H::Fault>) {
         self.out.push(Action {
             pred,
             env: env.clone(),
