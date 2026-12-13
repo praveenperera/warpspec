@@ -336,6 +336,8 @@ if [[ $1 == -version ]]; then echo "test java"; exit 0; fi
 echo "${!#}" >> "$XTASK_REPO_ROOT/calls"
 if [[ ${!#} == Slow.tla ]]; then echo "Progress(1) at now: 3 states generated"; exec sleep 20; fi
 echo "Starting..."
+while [[ $1 != -teSpecOutDir && $# -gt 0 ]]; do shift; done
+echo "Trace directory: $2"
 echo "7 states generated, 4 distinct states found, 0 states left on queue."
 echo "Model checking completed. No error has been found."
 echo "warning on stderr" >&2
@@ -400,7 +402,7 @@ echo "warning on stderr" >&2
     assert_eq!(
         compose,
         format!(
-            "{header}Starting...\n7 states generated, 4 distinct states found, 0 states left on queue.\n\
+            "{header}Starting...\nTrace directory: <trace-dir>\n7 states generated, 4 distinct states found, 0 states left on queue.\n\
              Model checking completed. No error has been found.\nwarning on stderr\n"
         )
     );
@@ -425,6 +427,7 @@ echo "warning on stderr" >&2
          specifications/demo/Compose.cfg: 7 states generated, 4 distinct states found, 0 states left on queue.\n"
     );
     assert_eq!(read(&calls), "Counted.tla\n");
+    assert!(read(&logs.join("demo_compose-w1.log")).contains("Trace directory: <trace-dir>\n"));
     let compose_only = [
         "tlc",
         "examples-oracle",

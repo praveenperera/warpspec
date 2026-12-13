@@ -321,7 +321,7 @@ impl RunSummary {
             *d = distinct;
             *g = generated;
             let mut search = evidence;
-            search.temporal_violation = e.temporal_violation;
+            search.merge_liveness(e);
             *e = search;
         }
         verdict
@@ -1038,6 +1038,9 @@ fn model_env<'c>(cmd: &'c mut Command, suite_env: &[(String, String)]) -> &'c mu
     cmd.env_clear().envs(model_vars(suite_env))
 }
 
+// the two symmetry searches can print different prefixes before postconditions
+const POST_BOUNDARY: &str = r#""warpspec-postcondition-boundary""#;
+
 struct TlcOracle<'a> {
     jar: &'a Path,
     deps_jar: Option<&'a Path>,
@@ -1108,6 +1111,28 @@ impl TlcOracle<'_> {
     /// so a fix to [`parse_tlc_run`] applies to stored runs too
     fn run_with_symmetry(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<RunSummary> {
         let mut invocation = self.invocation(sm, with_symmetry)?;
+        let path = sm.model.dir.join(&sm.model.cfg);
+        let cfg = warpspec_syntax::cfg::parse_file(&path);
+        let boundary = if cfg.as_ref().is_ok_and(|cfg| {
+            cfg.symmetry.is_some() && !cfg.properties.is_empty() && !cfg.postconditions.is_empty()
+        }) {
+            let dir = tempfile::tempdir()?;
+            // TLCGet keeps the marker out of constant folding at startup
+            fs::write(
+                dir.path().join("WarpspecPrintBoundary.tla"),
+                format!(
+                    "---- MODULE WarpspecPrintBoundary ----\nEXTENDS TLC\nMark == PrintT(IF TLCGet(\"level\") = 0 THEN {POST_BOUNDARY} ELSE {POST_BOUNDARY})\n====\n"
+                ),
+            )?;
+            invocation.library.push(dir.path().to_owned());
+            invocation.tlc.extend(TlcArg::flags([
+                "-postCondition",
+                "WarpspecPrintBoundary!Mark",
+            ]));
+            Some(dir)
+        } else {
+            None
+        };
         let prints = tempfile::NamedTempFile::new()?;
         invocation
             .tlc
@@ -1129,16 +1154,18 @@ impl TlcOracle<'_> {
                         .lines()
                         .map(str::to_owned)
                         .collect();
-                    if *exit == 0 {
-                        let path = sm.model.dir.join(&sm.model.cfg);
-                        let cfg = warpspec_syntax::cfg::parse_file(&path).wrap_err_with(|| {
+                    if boundary.is_some()
+                        && (*exit == 0
+                            || evidence.temporal_violation
+                            || evidence.prints.iter().any(|line| line == POST_BOUNDARY))
+                    {
+                        evidence.split_prints(POST_BOUNDARY)?;
+                    }
+                    if *exit == 0 || evidence.temporal_violation {
+                        let cfg = cfg.wrap_err_with(|| {
                             format!("reading postconditions from {}", path.display())
                         })?;
-                        evidence.passed_posts = cfg
-                            .postconditions
-                            .iter()
-                            .map(|n| n.as_str().to_owned())
-                            .collect();
+                        evidence.record_posts(&cfg);
                     }
                 }
                 run
@@ -1448,6 +1475,57 @@ mod tests {
                 .with_full_liveness(|| panic!("safety already failed")),
             safety
         );
+    }
+
+    #[test]
+    fn symmetry_takes_postconditions_from_the_final_liveness_verdict() {
+        use serde_json::json;
+        let search = |exit, prefix: &str, post: &str| {
+            let mut run = parse_tlc_run(
+                exit,
+                &format!(
+                    "TLC2 Version 2.19\n{}4 states generated, 3 distinct states found, 0 states left on queue.\nFinished in 00s\n",
+                    if exit == 13 {
+                        "Error: Temporal property Live was violated.\nError: Postcondition Post at line 2 is false.\n"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            let RunSummary::Done { evidence, .. } = &mut run else {
+                panic!("missing search")
+            };
+            evidence.prints = vec![prefix.into(), POST_BOUNDARY.into(), post.into()];
+            evidence.split_prints(POST_BOUNDARY).unwrap();
+            evidence
+                .record_posts(&warpspec_syntax::cfg::parse("M.cfg", "POSTCONDITION Post").unwrap());
+            run
+        };
+        for (reduced, final_exit) in [(13, 0), (0, 13)] {
+            let expected = search(reduced, "orbit", "old")
+                .with_full_liveness(|| search(final_exit, "full", "final"));
+            let mut report = json!({
+                "cpu_backend":"jit", "exit_code":final_exit,
+                "result":if final_exit == 0 { "ok" } else { "violation" },
+                "stats":{"generated":4,"distinct":3}, "prints":["orbit"],
+                "postcondition":{"checked":[{"kind":"postcondition","name":"Post",
+                    "outcome":if final_exit == 0 { "true" } else { "false" }}],"printed":["final"]}
+            });
+            if final_exit == 13 {
+                report["violation"] = json!({"property":"Live"});
+            }
+            let compare = |report: &Value| {
+                Backend::Jit
+                    .compare(
+                        &expected,
+                        &parse_warpspec_run(final_exit, &report.to_string()),
+                    )
+                    .0
+            };
+            assert_eq!(compare(&report), Status::Pass, "{reduced} -> {final_exit}");
+            report["postcondition"]["printed"] = json!(["old"]);
+            assert_eq!(compare(&report), Status::Mismatch);
+        }
     }
 
     fn executable(path: &Path, script: &str) {

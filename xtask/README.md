@@ -147,7 +147,8 @@ A refusal, timeout, mismatch or missing verdict fails the run. Use `--no-fail` t
 write the same report without returning a nonzero status. If the config or printed
 output cannot be read, that model gets a harness error and the suite continues.
 For temporal checks with symmetry, the reduced search provides the counts, safety
-trace and prints. The full search provides the liveness verdict.
+trace and search prints. The full search provides the liveness verdict. If the
+verdict changes, its postcondition results and prints follow that verdict.
 
 TLC and warpspec both run with their environment cleared but for
 `PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables, `CARGO_HOME`,

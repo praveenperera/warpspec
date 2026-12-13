@@ -18,6 +18,7 @@ pub struct Evidence {
     pub(super) depth: Option<u64>,
     states: Vec<State>,
     pub(super) prints: Vec<String>,
+    post_prints: Vec<String>,
     postcondition_failure: Option<(String, String)>,
     pub(super) passed_posts: Vec<String>,
 }
@@ -71,6 +72,47 @@ impl Evidence {
         }
     }
 
+    /// TLC stops at the first postcondition that does not hold
+    pub(super) fn record_posts(&mut self, cfg: &warpspec_syntax::cfg::Config) {
+        let failed = self
+            .postcondition_failure
+            .as_ref()
+            .map(|(name, _)| name.as_str());
+        self.passed_posts = cfg
+            .postconditions
+            .iter()
+            .map(|n| n.as_str())
+            .take_while(|name| Some(*name) != failed)
+            .map(str::to_owned)
+            .collect();
+    }
+
+    /// TLC runs command-line postconditions before the ones in the config
+    pub(super) fn split_prints(&mut self, marker: &str) -> color_eyre::Result<()> {
+        let mut at = self
+            .prints
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.as_str() == marker);
+        let (Some((index, _)), None) = (at.next(), at.next()) else {
+            color_eyre::eyre::bail!("missing or ambiguous TLC postcondition boundary");
+        };
+        self.post_prints = self.prints.split_off(index + 1);
+        self.prints.pop();
+        Ok(())
+    }
+
+    /// Postconditions see the reduced counts but the final counterexample. When
+    /// liveness changes, use the postconditions from the run with that verdict
+    pub(super) fn merge_liveness(&mut self, full: &mut Self) {
+        if self.temporal_violation != full.temporal_violation {
+            self.post_prints = std::mem::take(&mut full.post_prints);
+            self.passed_posts = std::mem::take(&mut full.passed_posts);
+            self.postcondition_failure = full.postcondition_failure.take();
+        }
+        self.temporal_violation = full.temporal_violation;
+    }
+
     pub(super) fn warpspec(report: &Value, stats: &Value) -> Result<Self, String> {
         let mut evidence = Self {
             temporal_violation: !report["lasso_trace"].is_null(),
@@ -91,12 +133,13 @@ impl Evidence {
             }
         }
         let post = &report["postcondition"];
-        for lines in [&report["prints"], &post["printed"]] {
+        for (lines, dest) in [
+            (&report["prints"], &mut evidence.prints),
+            (&post["printed"], &mut evidence.post_prints),
+        ] {
             if !lines.is_null() {
                 for line in lines.as_array().ok_or("invalid print list")? {
-                    evidence
-                        .prints
-                        .push(line.as_str().ok_or("invalid print line")?.to_owned());
+                    dest.push(line.as_str().ok_or("invalid print line")?.to_owned());
                 }
             }
         }
@@ -131,11 +174,16 @@ impl Evidence {
                 self.depth, other.depth
             ));
         }
-        if self.prints != other.prints {
+        if self
+            .prints
+            .iter()
+            .chain(&self.post_prints)
+            .ne(other.prints.iter().chain(&other.post_prints))
+        {
             return Some("printed output differs in value or order".into());
         }
         if self.postcondition_failure != other.postcondition_failure
-            || (exit == 0 && self.passed_posts != other.passed_posts)
+            || ((exit == 0 || self.temporal_violation) && self.passed_posts != other.passed_posts)
         {
             return Some("postcondition results differ".into());
         }

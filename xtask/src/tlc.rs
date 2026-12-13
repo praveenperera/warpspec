@@ -678,7 +678,17 @@ fn oracle_run(
     let timeout = args.timeout;
     let served = args.cache.run(
         &invocation,
-        |cmd| live(cmd, Duration::from_secs(timeout)),
+        |cmd| {
+            let mut run = live(cmd, Duration::from_secs(timeout))?;
+            // a later cache hit will have a different scratch directory
+            if let LiveRun::Exited { stdout, stderr, .. } = &mut run {
+                for stream in [stdout, stderr] {
+                    *stream =
+                        stream.replace(traces.path().to_string_lossy().as_ref(), "<trace-dir>");
+                }
+            }
+            Ok(run)
+        },
         |out| OracleLog::classify(&universal_newlines(&out.both())) == OracleLog::Finished,
     )?;
     let text = match served.outcome {
