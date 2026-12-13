@@ -386,7 +386,7 @@ echo "warning on stderr" >&2
     let compose = read(&logs.join("demo_compose-w1.log"));
     let (prefix, rest) = compose.split_once(" -teSpecOutDir ").unwrap();
     let (scratch, suffix) = rest.split_once(" -metadir ").unwrap();
-    assert!(Path::new(scratch).is_absolute() && !Path::new(scratch).exists());
+    assert_eq!(scratch, "<trace-dir>");
     let compose = format!("{prefix} -metadir {suffix}");
     let header = format!(
         "# java -XX:+UseParallelGC -Xmx6g -Dtlc2.tool.impl.Tool.cdot=true -cp {}:{}:{} tlc2.TLC \

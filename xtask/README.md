@@ -37,11 +37,17 @@ replaced an environment variable of the old scripts still reads that variable.
 
 ## TLC oracle results
 
+Set `WARPSPEC_TLC_CACHE_DIR` to choose the shared TLC cache directory. The default
+is `~/.cache/warpspec/tlc-oracle`, or `$XDG_CACHE_HOME/warpspec/tlc-oracle` when
+`XDG_CACHE_HOME` is absolute. Differential fuzzing, trace validation, conformance
+checks and example logs reuse finished runs. A forced refresh removes the previous
+answer before TLC starts. Without a cache location, a forced run uses no store.
+
 `cargo xtask tlc examples-oracle` writes a log for each model. An existing log never
 replaces a check. Set `WARPSPEC_TLC_NO_CACHE=1` to run TLC again and refresh stored
 results. The shared cache tracks embedded configs, all files beside the spec, Java
 overrides in library directories, and the dependencies listed in JAR manifests.
-The examples command puts trace explorer files in a temporary directory. Only the exact
+The examples command puts trace explorer files in a temporary directory and records it as `<trace-dir>` in the log. Only the exact
 `TLCGet("level")` call is eligible for reuse. Other calls can read JVM properties,
 the installation path, or the clock, so TLC runs again. The cache is also off if `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, or `JDK_JAVA_OPTIONS` is nonempty.
 
@@ -129,12 +135,15 @@ refuses a run with a harness error, and only a full run can move the pin.
 `cargo xtask verify-conformance --suite <NAME>` (repeatable) checks every model of a suite
 with TLC (`-workers 1 -seed 0 -fp 0`) and with `warpspec check --cpu --tlc-ints --json`, side
 by side, and writes `summary.json`, `report.md` and `models.tsv` under `--out-dir`
-(`results/conformance`). Each model is a `pass` (the same exit code, the same distinct and
-generated states when both pass or wherever both print them on a violation, the same violated
-invariant or property, and an invariant's trace of the same length), `refused`
-(warpspec stopped at generation or on its own encoding's limit), a `mismatch`, a `timeout`
-(`--timeout`, 120 s) or a `harness_error` (TLC printed no verdict). The run exits nonzero on a
-mismatch or harness error unless `--no-fail`. TLC and warpspec both run with their environment cleared but for
+(`results/conformance`). Use `--backend auto-cold` (the default) for a check without a
+compiled cache, or `--backend jit`, `interp` or `rustc` to force an engine.
+`--backend auto-warm` builds first and requires a reported compiled cache hit.
+Reports show the request, the selected CPU engine and the cache result.
+
+A pass requires the requested execution mode and matching verdict, counts, depth,
+safety trace values, ordered prints and postcondition results where TLC reports them.
+A refusal, timeout, mismatch or missing verdict fails the run. Use `--no-fail` to
+write the same report without returning a nonzero status. TLC and warpspec both run with their environment cleared but for
 `PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables, `CARGO_HOME`,
 `RUSTUP_HOME`, `WARPSPEC_NO_GPU=1` and the suite's own, so a spec that reads its environment
 (`IOEnv`) sees the same one under both checkers in a run. TLC's finished runs are

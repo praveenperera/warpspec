@@ -220,6 +220,8 @@ impl WsMode {
 /// TLC, run from a tla2tools jar
 #[derive(Clone, Debug)]
 pub struct Tlc {
+    /// Shared across all cases of this campaign
+    pub cache: crate::tlc_cache::TlcCache,
     pub java: PathBuf,
     pub jar: PathBuf,
     pub timeout: Duration,
@@ -228,39 +230,45 @@ pub struct Tlc {
 impl Tlc {
     /// Checks `<dir>/<module>.tla` under `<dir>/<module>.cfg`
     pub fn check(&self, dir: &Path, module: &str, mode: TlcMode) -> Result<Run> {
-        let meta = dir.join(format!("tlc-states-{}", std::process::id()));
-        let mut cmd = Command::new(&self.java);
-        cmd.args(["-XX:+UseSerialGC", "-Xss4m", "-Xmx1g", "-cp"])
-            .arg(&self.jar)
-            .args([
-                "tlc2.TLC",
-                "-workers",
-                "1",
-                // warnings stay on: -nowarning also switches TLC's successor walk once
-                // every variable is assigned, away from the default warpspec matches
-                "-noGenerateSpecTE",
-            ])
-            .arg("-metadir")
-            .arg(&meta)
-            .arg("-config")
-            .arg(format!("{module}.cfg"))
-            .current_dir(dir);
+        use crate::tlc_cache::{ModelEnv, OracleInvocation, Outcome as Answer, TlcArg};
+        let mut tlc: Vec<_> = TlcArg::flags(["-workers", "1", "-noGenerateSpecTE"]).collect();
+        tlc.extend([
+            TlcArg::Metadir(format!("tlc-states-{}", std::process::id()).into()),
+            TlcArg::Config(format!("{module}.cfg").into()),
+        ]);
         match mode {
             TlcMode::Bfs => {}
-            TlcMode::Continue => {
-                cmd.args(["-continue", "-deadlock"]);
-            }
-            TlcMode::Dfid(d) => {
-                cmd.arg("-dfid").arg(d.to_string());
-            }
+            TlcMode::Continue => tlc.extend(TlcArg::flags(["-continue", "-deadlock"])),
+            TlcMode::Dfid(d) => tlc.extend(TlcArg::flags(["-dfid", &d.to_string()])),
         }
-        cmd.arg(module);
-        let waited = util::capture(&mut cmd, Some(self.timeout))?;
-        let _ = std::fs::remove_dir_all(&meta);
-        Ok(match waited {
-            Waited::TimedOut => Run::new(Outcome::Unanswered(Unanswered::Timeout), "TLC timed out"),
-            Waited::Done(c) => parse_tlc_streams(&c.stdout, &c.stderr, c.status.code(), mode),
-        })
+        let invocation = OracleInvocation {
+            java: self.java.clone(),
+            jvm: ["-XX:+UseSerialGC", "-Xss4m", "-Xmx1g"]
+                .map(String::from)
+                .into(),
+            classpath: vec![self.jar.clone()],
+            library: Vec::new(),
+            tlc,
+            spec: module.into(),
+            dir: dir.to_owned(),
+            env: ModelEnv::Inherited,
+        };
+        let parse = |out: &crate::tlc_cache::TlcOutput| {
+            parse_tlc_streams(&out.stdout, &out.stderr, Some(out.exit_code), mode)
+        };
+        Ok(
+            match crate::tlc::cached_oracle(&self.cache, &invocation, self.timeout, |out| {
+                parse(out).outcome.answered()
+            })? {
+                Answer::TimedOut { .. } => {
+                    Run::new(Outcome::Unanswered(Unanswered::Timeout), "TLC timed out")
+                }
+                Answer::Exited(out) => parse(&out),
+                Answer::Killed { stdout, stderr } => {
+                    parse_tlc_streams(&stdout, &stderr, None, mode)
+                }
+            },
+        )
     }
 }
 

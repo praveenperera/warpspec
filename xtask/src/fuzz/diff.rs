@@ -668,7 +668,12 @@ pub fn oracles(
     let timeout = Duration::from_secs(timeout);
     Ok(Oracles {
         tlc: Tlc {
-            java: java.to_path_buf(),
+            java: if java.components().count() > 1 {
+                util::absolute(java)?
+            } else {
+                java.to_owned()
+            },
+            cache: crate::tlc_cache::TlcCache::from_env()?,
             jar,
             timeout,
         },

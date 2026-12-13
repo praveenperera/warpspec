@@ -146,7 +146,17 @@ pub fn warpspec(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
         .env_remove("WARPSPEC_TIER0_RACE")
         .current_dir(repo());
-    if !cold {
+    if cold {
+        for name in [
+            "WARPSPEC_CPU_BACKEND",
+            "WARPSPEC_TIER0",
+            "WARPSPEC_TIER0_MAX_STATES",
+            "WARPSPEC_TIER0_MAX_MS",
+            "WARPSPEC_NO_GPU",
+        ] {
+            cmd.env_remove(name);
+        }
+    } else {
         // the tests check the compiled pipeline, which tier 0 would stand in for on a cold
         // check; tests of tier 0 turn it back on with `tier0` or `AUTO_COLD`
         cmd.env("WARPSPEC_TIER0", "off");

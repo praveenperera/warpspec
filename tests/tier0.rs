@@ -65,6 +65,37 @@ const PASSING: &[(&str, (u64, u64, u64))] = &[
 ];
 
 #[test]
+fn cold_auto_uses_the_default_tier_limits_and_engine() {
+    let mut cmd = warpspec(&[
+        "check",
+        &spec("Lambda"),
+        "--cpu",
+        "--cpu-backend",
+        harness::AUTO_COLD,
+        "--json",
+    ]);
+    for name in [
+        "WARPSPEC_CPU_BACKEND",
+        "WARPSPEC_TIER0",
+        "WARPSPEC_TIER0_RACE",
+        "WARPSPEC_TIER0_MAX_STATES",
+        "WARPSPEC_TIER0_MAX_MS",
+        "WARPSPEC_NO_GPU",
+    ] {
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == name && value.is_none()),
+            "{name}"
+        );
+    }
+    let out = cmd.output().unwrap();
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["cpu_backend"], "interp");
+    assert_eq!(counts(&v), (3, 3, 3));
+}
+
+#[test]
 fn a_cold_check_runs_in_process_without_the_generator() {
     let out = cold("Lambda", &[]);
     let v = json(&out);

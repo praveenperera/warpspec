@@ -47,7 +47,7 @@ fn warpspec() -> PathBuf {
 
 fn oracles(cache: &Path) -> Oracles {
     let jar = std::env::var_os("TLA2TOOLS_JAR").map(PathBuf::from);
-    diff::oracles(
+    let mut oracles = diff::oracles(
         &root(),
         Some(&warpspec()),
         jar.as_deref(),
@@ -55,7 +55,12 @@ fn oracles(cache: &Path) -> Oracles {
         cache.to_path_buf(),
         300,
     )
-    .unwrap_or_else(|e| panic!("{e}; set TLA2TOOLS_JAR to a tla2tools.jar"))
+    .unwrap_or_else(|e| panic!("{e}; set TLA2TOOLS_JAR to a tla2tools.jar"));
+    oracles.tlc.cache = xtask::tlc_cache::TlcCache::new(xtask::tlc_cache::CacheSettings::Store {
+        dir: cache.join("tlc"),
+        reads: xtask::tlc_cache::Reads::Use,
+    });
+    oracles
 }
 
 #[test]

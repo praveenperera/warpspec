@@ -27,7 +27,7 @@
 //! redirect lookup. Only literal `TLCGet("level")` reads are reusable: other arguments
 //! can expose JVM properties, the installation or the clock.
 //! The TLC options that read or write other files (`-recover`, `-loadTrace`, `-dump`, `-dumpTrace`, `-userFile`) are
-//! refused, so a served run never leaves a file unwritten. The key is computed again after
+//! refused as raw flags. A disposable print file is captured as part of the result. The key is computed again after
 //! a live run, and a run whose inputs changed meanwhile is not stored. A key that cannot
 //! be computed (an unreadable file, a missing run directory) makes the run live and
 //! unstored, with a warning. A model that draws from TLC's random seed or the clock gets
@@ -44,7 +44,7 @@
 //!
 //! The store lives in `WARPSPEC_TLC_CACHE_DIR` when that is set, else in
 //! `$XDG_CACHE_HOME/warpspec/tlc-oracle`, else `~/.cache/warpspec/tlc-oracle`. Setting
-//! `WARPSPEC_TLC_NO_CACHE=1` skips reads: every run goes to TLC and overwrites its entry.
+//! `WARPSPEC_TLC_NO_CACHE=1` removes the old entry before TLC runs. Without a store it runs live.
 //! Entries are written to a temporary file in the entry's directory and renamed into
 //! place, so concurrent writers of one key leave one whole entry.
 //!
@@ -68,7 +68,7 @@ use url::Url;
 use zip::ZipArchive;
 
 /// The entry format; a change to the key or the entry bumps it
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// The variable naming the store's directory
 pub const DIR_VAR: &str = "WARPSPEC_TLC_CACHE_DIR";
@@ -164,10 +164,11 @@ pub enum Reads {
 
 /// Where the store lives and whether it is read, from the environment
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CacheSettings {
-    /// The store's directory; entries go in a subdirectory named for the schema version
-    pub dir: PathBuf,
-    pub reads: Reads,
+pub enum CacheSettings {
+    /// Use the configured store, with or without reading its previous answers
+    Store { dir: PathBuf, reads: Reads },
+    /// Run without any store when a refresh has no cache location
+    LiveOnly,
 }
 
 impl CacheSettings {
@@ -179,27 +180,28 @@ impl CacheSettings {
     /// The settings the variables `var` returns give
     pub fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
         let set = |name: &str| var(name).filter(|v| !v.is_empty());
-        let dir = match set(DIR_VAR) {
-            Some(dir) => std::path::absolute(PathBuf::from(dir))
-                .wrap_err_with(|| format!("resolving {DIR_VAR}"))?,
-            None => {
-                let base = match set("XDG_CACHE_HOME").map(PathBuf::from) {
-                    Some(xdg) if xdg.is_absolute() => xdg,
-                    _ => PathBuf::from(
-                        set("HOME").ok_or_else(|| eyre!("HOME is not set; set {DIR_VAR}"))?,
-                    )
-                    .join(".cache"),
-                };
-                base.join("warpspec/tlc-oracle")
-            }
-        };
         let reads = match set(NO_CACHE_VAR) {
             None => Reads::Use,
             Some(v) if v == "0" => Reads::Use,
             Some(v) if v == "1" => Reads::Refresh,
             Some(other) => bail!("{NO_CACHE_VAR} must be 0 or 1, not {other:?}"),
         };
-        Ok(Self { dir, reads })
+        let dir = match set(DIR_VAR) {
+            Some(dir) => std::path::absolute(PathBuf::from(dir))
+                .wrap_err_with(|| format!("resolving {DIR_VAR}"))?,
+            None => {
+                let base = match set("XDG_CACHE_HOME").map(PathBuf::from) {
+                    Some(xdg) if xdg.is_absolute() => xdg,
+                    _ => match set("HOME") {
+                        Some(home) => PathBuf::from(home).join(".cache"),
+                        None if reads == Reads::Refresh => return Ok(Self::LiveOnly),
+                        None => bail!("HOME is not set; set {DIR_VAR}"),
+                    },
+                };
+                base.join("warpspec/tlc-oracle")
+            }
+        };
+        Ok(Self::Store { dir, reads })
     }
 }
 
@@ -216,6 +218,8 @@ pub enum ModelEnv {
 /// One TLC oracle run: everything the `java` command is built from
 #[derive(Clone, Debug)]
 pub struct OracleInvocation {
+    /// Java launcher used for both the version probe and the model
+    pub java: PathBuf,
     /// JVM options, such as `-Xmx4g` and `-D` properties
     pub jvm: Vec<String>,
     /// Directories passed as `-DTLA-Library`, searched in order after the spec's own;
@@ -245,6 +249,8 @@ pub enum TlcArg {
     Metadir(PathBuf),
     /// A disposable directory for trace explorer output, never a requested artifact
     TraceScratch(PathBuf),
+    /// A disposable file for the ordered Print and PrintT output kept with the verdict
+    PrintScratch(PathBuf),
 }
 
 impl TlcArg {
@@ -283,9 +289,12 @@ impl OracleInvocation {
         check_plain_name("root module", &self.spec)?;
         for arg in &self.tlc {
             if let TlcArg::Flag(flag) = arg
-                && REFUSED_TLC_FLAGS
+                && (REFUSED_TLC_FLAGS
                     .iter()
                     .any(|option| flag.eq_ignore_ascii_case(option))
+                    || flag
+                        .split(',')
+                        .any(|part| part.trim().to_ascii_lowercase().starts_with("file=")))
             {
                 bail!("an oracle run cannot pass TLC {flag}");
             }
@@ -293,9 +302,20 @@ impl OracleInvocation {
         for arg in &self.jvm {
             if arg.starts_with("-DTLA-Library")
                 || ["-cp", "-classpath", "--class-path"].contains(&arg.as_str())
-                || arg.starts_with("--class-path=")
+                || ["--module-path", "-p"].contains(&arg.as_str())
+                || [
+                    "--class-path=",
+                    "--module-path=",
+                    "-Duser.dir=",
+                    "@",
+                    "-XX:VMOptionsFile=",
+                    "-javaagent:",
+                    "-Xbootclasspath/a:",
+                ]
+                .iter()
+                .any(|prefix| arg.starts_with(prefix))
             {
-                bail!("an oracle run sets the classpath and library itself, not with {arg}");
+                bail!("an oracle run cannot pass JVM option {arg}");
             }
         }
         Ok(())
@@ -309,7 +329,7 @@ impl OracleInvocation {
     /// The `java` command for this run
     pub fn command(&self) -> Result<Command> {
         self.check()?;
-        let mut cmd = Command::new("java");
+        let mut cmd = Command::new(&self.java);
         if let ModelEnv::Exactly(vars) = &self.env {
             cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
         }
@@ -332,6 +352,7 @@ impl OracleInvocation {
             match arg {
                 TlcArg::Flag(flag) => cmd.arg(flag),
                 TlcArg::Config(config) => cmd.arg("-config").arg(config),
+                TlcArg::PrintScratch(path) => cmd.arg("-userFile").arg(path),
                 TlcArg::TraceScratch(path) => cmd.arg("-teSpecOutDir").arg(path),
                 TlcArg::Metadir(metadir) => cmd.arg("-metadir").arg(metadir),
             };
@@ -382,6 +403,8 @@ pub struct TlcOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// Output captured by a print scratch file, separate from TLC diagnostics
+    pub prints: Option<String>,
     /// How long the live run took
     pub elapsed_ms: u64,
 }
@@ -431,6 +454,7 @@ struct Entry {
     exit_code: i32,
     stdout: String,
     stderr: String,
+    prints: Option<String>,
     elapsed_ms: u64,
 }
 
@@ -543,14 +567,14 @@ struct ClassDir {
 
 #[derive(Debug)]
 struct Shared {
-    entries: PathBuf,
+    entries: Option<PathBuf>,
     java: JavaIdentity,
     memo: Mutex<Memo>,
 }
 
 /// `java -version`'s output by the pinned environment it ran under (`None` for the
 /// inherited one)
-type JvmProbes = HashMap<Option<Vec<(OsString, OsString)>>, Result<String, String>>;
+type JvmProbes = HashMap<(PathBuf, Option<Vec<(OsString, OsString)>>), Result<String, String>>;
 
 /// How the JVM a run starts is named in its key
 #[derive(Debug, Default)]
@@ -575,20 +599,25 @@ impl TlcCache {
         Ok(Self::new(CacheSettings::from_env()?))
     }
 
-    /// The store at `settings.dir`; the JVM's identity comes from `java -version`, once per
-    /// environment
+    /// Build the configured store, probing each Java launcher once per environment
     pub fn new(settings: CacheSettings) -> Self {
         Self::build(settings, JavaIdentity::default())
     }
 
     fn build(settings: CacheSettings, java: JavaIdentity) -> Self {
+        let (entries, reads) = match settings {
+            CacheSettings::Store { dir, reads } => {
+                (Some(dir.join(format!("v{SCHEMA_VERSION}"))), reads)
+            }
+            CacheSettings::LiveOnly => (None, Reads::Refresh),
+        };
         Self {
             shared: Arc::new(Shared {
-                entries: settings.dir.join(format!("v{SCHEMA_VERSION}")),
+                entries,
                 java,
                 memo: Mutex::default(),
             }),
-            reads: settings.reads,
+            reads,
         }
     }
 
@@ -609,6 +638,8 @@ impl TlcCache {
     fn entry_path(&self, key: &CacheKey) -> PathBuf {
         self.shared
             .entries
+            .as_ref()
+            .expect("only a configured store has cache keys")
             .join(&key.hex[..2])
             .join(format!("{}.json", key.hex))
     }
@@ -627,6 +658,16 @@ impl TlcCache {
             Keyed::Cacheable(key) => Some(key),
             Keyed::Uncacheable(_) => None,
         };
+        if self.reads == Reads::Refresh
+            && let Some(key) = key
+        {
+            let path = self.entry_path(key);
+            if let Err(e) = fs::remove_file(&path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e).wrap_err_with(|| format!("invalidating {}", path.display()));
+            }
+        }
         if self.reads == Reads::Use
             && let Some(key) = key
             && let Some(output) = self.load(key)
@@ -649,6 +690,17 @@ impl TlcCache {
                 exit_code,
                 stdout,
                 stderr,
+                prints: invocation
+                    .tlc
+                    .iter()
+                    .rev()
+                    .find_map(|arg| match arg {
+                        TlcArg::PrintScratch(path) => {
+                            Some(fs::read_to_string(invocation.resolve(path)))
+                        }
+                        _ => None,
+                    })
+                    .transpose()?,
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             }),
             LiveRun::Exited {
@@ -688,6 +740,9 @@ impl TlcCache {
     /// The key of `invocation`, or why it has none
     fn key(&self, invocation: &OracleInvocation) -> Result<Keyed> {
         invocation.check()?;
+        if self.shared.entries.is_none() {
+            return Ok(Keyed::Uncacheable("no cache directory".into()));
+        }
         for name in JVM_OPTION_VARS {
             let set = match &invocation.env {
                 ModelEnv::Inherited => std::env::var_os(name).is_some_and(|v| !v.is_empty()),
@@ -702,7 +757,12 @@ impl TlcCache {
         let inherited = invocation.env == ModelEnv::Inherited;
 
         key.field("schema", SCHEMA_VERSION.to_string().as_bytes());
-        key.field("java", self.java_identity(&invocation.env)?.as_bytes());
+        key.field("launcher", invocation.java.as_os_str().as_encoded_bytes());
+        key.field(
+            "java",
+            self.java_identity(&invocation.java, &invocation.env)?
+                .as_bytes(),
+        );
         for arg in &invocation.jvm {
             key.field("jvm", arg.as_bytes());
         }
@@ -766,6 +826,7 @@ impl TlcCache {
         for arg in &invocation.tlc {
             match arg {
                 TlcArg::Flag(flag) => key.field("tlc", flag.as_bytes()),
+                TlcArg::PrintScratch(_) => key.field("capture-prints", b""),
                 TlcArg::TraceScratch(_) => key.field("trace-scratch", b""),
                 TlcArg::Metadir(_) => key.field("metadir", b""),
                 TlcArg::Config(config) => {
@@ -870,7 +931,7 @@ impl TlcCache {
         }))
     }
 
-    fn java_identity(&self, env: &ModelEnv) -> Result<String> {
+    fn java_identity(&self, java: &Path, env: &ModelEnv) -> Result<String> {
         if let Some(name) = &self.shared.java.fixed {
             return Ok(name.clone());
         }
@@ -885,9 +946,9 @@ impl TlcCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         probed
-            .entry(pinned)
-            .or_insert_with_key(|pinned| {
-                let mut cmd = Command::new("java");
+            .entry((java.to_owned(), pinned))
+            .or_insert_with_key(|(java, pinned)| {
+                let mut cmd = Command::new(java);
                 if let Some(vars) = pinned {
                     cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
                 }
@@ -960,13 +1021,18 @@ impl TlcCache {
             ancestors: &mut Vec<PathBuf>,
             files: &mut Vec<(PathBuf, Stamp)>,
         ) -> Result<()> {
-            let real =
-                fs::canonicalize(d).wrap_err_with(|| format!("resolving {}", d.display()))?;
+            // a parallel TLC run can remove its state directory after the parent listed it
+            let (real, entries) =
+                match fs::canonicalize(d).and_then(|real| Ok((real, fs::read_dir(d)?))) {
+                    Ok(pair) => pair,
+                    Err(e) if d != root && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", d.display())),
+                };
             if ancestors.contains(&real) {
                 return Ok(());
             }
             ancestors.push(real);
-            for e in fs::read_dir(d).wrap_err_with(|| format!("reading {}", d.display()))? {
+            for e in entries {
                 let p = e?.path();
                 let meta = match fs::metadata(&p) {
                     Ok(meta) => meta,
@@ -1061,6 +1127,7 @@ impl TlcCache {
             exit_code: output.exit_code,
             stdout: output.stdout.clone(),
             stderr: output.stderr.clone(),
+            prints: output.prints.clone(),
             elapsed_ms: output.elapsed_ms,
         };
         let mut tmp = tempfile::NamedTempFile::new_in(dir)
@@ -1097,6 +1164,7 @@ fn parse_entry(bytes: &[u8], key: &CacheKey) -> Result<TlcOutput, String> {
         exit_code: entry.exit_code,
         stdout: entry.stdout,
         stderr: entry.stderr,
+        prints: entry.prints,
         elapsed_ms: entry.elapsed_ms,
     })
 }
@@ -1292,6 +1360,7 @@ mod tests {
 
         fn invocation(&self) -> OracleInvocation {
             OracleInvocation {
+                java: "java".into(),
                 jvm: vec!["-Xmx1g".into(), "-Dtlc2.tool.impl.Tool.cdot=true".into()],
                 library: vec![self.path("lib")],
                 classpath: vec![
@@ -1319,7 +1388,7 @@ mod tests {
     /// A store that names its JVM `java` and starts none
     fn with_java(dir: PathBuf, reads: Reads, java: &str) -> TlcCache {
         TlcCache::build(
-            CacheSettings { dir, reads },
+            CacheSettings::Store { dir, reads },
             JavaIdentity {
                 fixed: Some(java.to_owned()),
                 probed: Mutex::default(),
@@ -1578,17 +1647,30 @@ mod tests {
         run_counted(&cache, &inv, &calls, exited(0, "live"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        for flag in REFUSED_TLC_FLAGS
-            .into_iter()
-            .chain(["-LOADtrace", "-DumpTRACE"])
-        {
+        for flag in REFUSED_TLC_FLAGS.into_iter().chain([
+            "-LOADtrace",
+            "-DumpTRACE",
+            "file=out",
+            "num=5,file=out",
+        ]) {
             let mut inv = fx.invocation();
             inv.tlc.push(TlcArg::Flag(flag.into()));
             inv.tlc.push(TlcArg::Flag("out".into()));
             assert!(inv.command().is_err(), "{flag} was taken");
             assert!(cache.run(&inv, |_| unreachable!(), |_| true).is_err());
         }
-        for jvm in ["-DTLA-Library=/elsewhere", "-cp", "--class-path=/x"] {
+        for jvm in [
+            "-DTLA-Library=/elsewhere",
+            "-cp",
+            "--class-path=/x",
+            "-Duser.dir=/tmp",
+            "@args",
+            "-XX:VMOptionsFile=vm",
+            "-javaagent:a",
+            "-Xbootclasspath/a:b",
+            "--module-path",
+            "--module-path=x",
+        ] {
             let mut inv = fx.invocation();
             inv.jvm.push(jvm.into());
             assert!(inv.command().is_err(), "{jvm} was taken");
@@ -2162,6 +2244,88 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_reuses_only_the_same_search_mode_and_inputs() {
+        use crate::fuzz::oracle::{Outcome as Verdict, Tlc, TlcMode};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let fx = Fixture::new();
+        let java = fx.path("java");
+        fs::write(
+            &java,
+            r#"#!/bin/sh
+if [ "$1" = "-version" ]; then echo "test java"; exit 0; fi
+echo "$*" >> ../calls
+echo 'TLC2 Version 2.19'
+echo '4 states generated, 3 distinct states found, 0 states left on queue.'
+echo 'Finished in 00s'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+        let tlc = Tlc {
+            java,
+            jar: fx.path("tools/tla2tools.jar"),
+            timeout: Duration::from_secs(10),
+            cache: TlcCache::new(CacheSettings::Store {
+                dir: fx.path("store"),
+                reads: Reads::Use,
+            }),
+        };
+        let check = |mode| {
+            let run = tlc.check(&fx.path("spec"), "Spec", mode).unwrap();
+            assert_eq!(run.outcome, Verdict::Pass);
+            assert_eq!(run.stats.unwrap().generated, 4);
+        };
+        check(TlcMode::Bfs);
+        check(TlcMode::Bfs);
+        check(TlcMode::Continue);
+        check(TlcMode::Dfid(3));
+        fs::write(fx.path("spec/Spec.cfg"), "INIT Other\nNEXT Next\n").unwrap();
+        check(TlcMode::Bfs);
+        let calls = fs::read_to_string(fx.path("calls")).unwrap();
+        let live_only = JVM_OPTION_VARS
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+        assert_eq!(
+            calls.lines().count(),
+            if live_only { 5 } else { 4 },
+            "{calls}"
+        );
+        assert!(calls.contains("-continue -deadlock") && calls.contains("-dfid 3"));
+    }
+
+    #[test]
+    fn captured_prints_survive_a_cache_hit_in_another_scratch_directory() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let mut inv = fx.invocation();
+        let plain = key(&cache, &inv);
+        let capture = fx.path("prints");
+        inv.tlc.push(TlcArg::PrintScratch(capture.clone()));
+        assert_ne!(key(&cache, &inv), plain);
+        let run = cache
+            .run(
+                &inv,
+                |_| {
+                    fs::write(&capture, "first\nsecond\n")?;
+                    Ok(exited(0, "ok"))
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(run.source, Source::Live);
+        fs::remove_file(capture).unwrap();
+        inv.tlc.pop();
+        inv.tlc.push(TlcArg::PrintScratch(fx.path("other")));
+        let hit = cache.run(&inv, |_| unreachable!(), |_| true).unwrap();
+        assert_eq!(hit.source, Source::Store);
+        assert_eq!(
+            exited_output(&hit).prints.as_deref(),
+            Some("first\nsecond\n")
+        );
+    }
+
+    #[test]
     fn no_cache_runs_tlc_and_refreshes_the_entry() {
         let fx = Fixture::new();
         let get = |vars: &'static [(&'static str, &'static str)]| {
@@ -2173,27 +2337,38 @@ mod tests {
         };
         let settings =
             CacheSettings::from_vars(get(&[("HOME", "/home/u"), (NO_CACHE_VAR, "1")])).unwrap();
-        assert_eq!(settings.reads, Reads::Refresh);
         assert_eq!(
-            settings.dir,
-            PathBuf::from("/home/u/.cache/warpspec/tlc-oracle")
+            settings,
+            CacheSettings::Store {
+                dir: PathBuf::from("/home/u/.cache/warpspec/tlc-oracle"),
+                reads: Reads::Refresh
+            }
         );
         let settings =
             CacheSettings::from_vars(get(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/xdg")]))
                 .unwrap();
-        assert_eq!(settings.reads, Reads::Use);
-        assert_eq!(settings.dir, PathBuf::from("/xdg/warpspec/tlc-oracle"));
+        assert_eq!(
+            settings,
+            CacheSettings::Store {
+                dir: PathBuf::from("/xdg/warpspec/tlc-oracle"),
+                reads: Reads::Use
+            }
+        );
         let settings =
             CacheSettings::from_vars(get(&[(DIR_VAR, "/shared/tlc"), (NO_CACHE_VAR, "0")]))
                 .unwrap();
         assert_eq!(
             settings,
-            CacheSettings {
+            CacheSettings::Store {
                 dir: "/shared/tlc".into(),
                 reads: Reads::Use
             }
         );
         assert!(CacheSettings::from_vars(get(&[("HOME", "/h"), (NO_CACHE_VAR, "yes")])).is_err());
+        assert_eq!(
+            CacheSettings::from_vars(get(&[(NO_CACHE_VAR, "1")])).unwrap(),
+            CacheSettings::LiveOnly
+        );
         let non_utf8 = |name: &str| match name {
             "HOME" => Some(OsString::from("/h")),
             NO_CACHE_VAR => Some(std::os::unix::ffi::OsStringExt::from_vec(vec![0xff])),
@@ -2215,6 +2390,18 @@ mod tests {
             exited_output(&served).stdout,
             "second",
             "the refresh replaced the entry"
+        );
+        run_counted(
+            &refresh,
+            &inv,
+            &calls,
+            LiveRun::TimedOut {
+                stdout: String::new(),
+            },
+        );
+        assert_eq!(
+            run_counted(&cache, &inv, &calls, exited(0, "retry")).source,
+            Source::Live
         );
     }
 

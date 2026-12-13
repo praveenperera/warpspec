@@ -650,6 +650,7 @@ fn oracle_run(
         jvm.push("-Dtlc2.tool.impl.Tool.cdot=true".to_owned());
     }
     let invocation = OracleInvocation {
+        java: "java".into(),
         jvm,
         library: Vec::new(),
         classpath: vec![
@@ -683,13 +684,46 @@ fn oracle_run(
         Outcome::Killed { stdout, stderr } => universal_newlines(&format!("{stdout}{stderr}")),
         Outcome::TimedOut { stdout } => format!("{stdout}\nORACLE TIMEOUT after {timeout} s\n"),
     };
-    fs::write(&log, format!("# {command}\n{text}"))
-        .wrap_err_with(|| format!("could not write {}", log.display()))?;
+    let log_text = format!("# {command}\n{text}")
+        .replace(traces.path().to_string_lossy().as_ref(), "<trace-dir>");
+    fs::write(&log, log_text).wrap_err_with(|| format!("could not write {}", log.display()))?;
     Ok(format!(
         "{}: {}",
         model.cfg,
         verdict_line(&text).unwrap_or("no result")
     ))
+}
+
+/// Capture a TLC oracle run, reusing only answers the caller can parse and removing
+/// the invocation's disposable state directory after a live run
+pub fn cached_oracle(
+    cache: &TlcCache,
+    invocation: &OracleInvocation,
+    timeout: Duration,
+    accept: impl Fn(&tlc_cache::TlcOutput) -> bool,
+) -> Result<Outcome> {
+    use crate::util::{Waited, capture};
+    let served = cache.run(
+        invocation,
+        |mut cmd| {
+            let waited = capture(&mut cmd, Some(timeout));
+            if let Some(dir) = invocation.metadir() {
+                let _ = fs::remove_dir_all(invocation.dir.join(dir));
+            }
+            Ok(match waited? {
+                Waited::Done(c) => LiveRun::Exited {
+                    exit_code: c.status.code(),
+                    stdout: c.stdout,
+                    stderr: c.stderr,
+                },
+                Waited::TimedOut => LiveRun::TimedOut {
+                    stdout: String::new(),
+                },
+            })
+        },
+        accept,
+    )?;
+    Ok(served.outcome)
 }
 
 /// Python's text-mode newline translation of captured output
@@ -764,7 +798,7 @@ mod tests {
             jobs: NonZeroUsize::MIN,
             timeout: 10,
             heap: "1g".into(),
-            cache: TlcCache::new(tlc_cache::CacheSettings {
+            cache: TlcCache::new(tlc_cache::CacheSettings::Store {
                 dir: root.join("store"),
                 reads: tlc_cache::Reads::Refresh,
             }),
@@ -792,6 +826,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, "Spec.cfg: Error: Invariant Safe is violated.");
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("-teSpecOutDir <trace-dir>")
+        );
         assert!(
             fs::read_to_string(log)
                 .unwrap()

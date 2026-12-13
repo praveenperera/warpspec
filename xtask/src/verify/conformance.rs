@@ -4,6 +4,9 @@
 //! CommunityModules' tests, model-checker-hardening's reports, and TLC's value and module
 //! semantics models), emitting structured pass/refuse/mismatch JSON, Markdown, and TSV reports.
 
+mod evidence;
+use evidence::Evidence;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -22,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use super::tlc_suite::{self, Model, Run};
 use crate::fuzz::adapter::{generator_crashed, init_outside_encoding};
-use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
+use crate::tlc_cache::{ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
 use crate::util::{Waited, absolute, capture};
 
 /// Subpath of the `pstack` statechart corpus inside a `pstack` checkout
@@ -84,9 +87,94 @@ pub struct SuiteModel {
     pub aliases: Vec<String>,
 }
 
+/// CPU selection requested for a direct comparison with TLC
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Backend {
+    AutoCold,
+    AutoWarm,
+    Interp,
+    Jit,
+    Rustc,
+}
+
+impl Backend {
+    fn label(self) -> &'static str {
+        match self {
+            Self::AutoCold => "auto-cold",
+            Self::AutoWarm => "auto-warm",
+            Self::Interp => "interp",
+            Self::Jit => "jit",
+            Self::Rustc => "rustc",
+        }
+    }
+
+    fn configure(self, cmd: &mut Command) {
+        match self {
+            Self::AutoCold => {
+                cmd.arg("--no-cache");
+            }
+            Self::AutoWarm => {}
+            forced => {
+                cmd.args(["--cpu-backend", forced.label()]);
+            }
+        }
+    }
+
+    fn compare(self, tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
+        let result = classify(tlc, ws);
+        if result.0 == Status::Pass
+            && let RunSummary::Done {
+                actual_backend,
+                cache_hit,
+                ..
+            } = ws
+        {
+            let verified = match self {
+                Self::AutoCold => actual_backend.is_some() && *cache_hit != Some(true),
+                Self::AutoWarm => {
+                    matches!(actual_backend, Some(Engine::Jit | Engine::Rustc))
+                        && *cache_hit == Some(true)
+                }
+                forced => actual_backend.is_some_and(|engine| engine.label() == forced.label()),
+            };
+            if !verified {
+                return (
+                    Status::Mismatch,
+                    format!(
+                        "requested {}, got {actual_backend:?}, cache hit {cache_hit:?}",
+                        self.label()
+                    ),
+                );
+            }
+        }
+        result
+    }
+}
+
+/// CPU engine reported by warpspec, independent of the requested cache mode
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Interp,
+    Jit,
+    Rustc,
+}
+
+impl Engine {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interp => "interp",
+            Self::Jit => "jit",
+            Self::Rustc => "rustc",
+        }
+    }
+}
+
 /// Configuration for [`run`]
 #[derive(Debug)]
 pub struct ConformanceOpts {
+    pub backend: Backend,
     pub suites: Vec<SuiteTarget>,
     pub jar: PathBuf,
     pub community_modules_dir: Option<PathBuf>,
@@ -166,8 +254,9 @@ impl Totals {
         self.harness_error += other.harness_error;
     }
 
+    /// A refusal or timeout cannot stand in for a comparison
     pub fn passed(&self) -> bool {
-        self.mismatch == 0 && self.harness_error == 0
+        self.total > 0 && self.pass == self.total
     }
 }
 
@@ -176,6 +265,9 @@ impl Totals {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunSummary {
     Done {
+        actual_backend: Option<Engine>,
+        cache_hit: Option<bool>,
+        evidence: Box<Evidence>,
         exit: i32,
         distinct: Option<u64>,
         generated: Option<u64>,
@@ -201,6 +293,7 @@ pub enum RunSummary {
 /// One model's side-by-side result
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelReport {
+    pub requested_backend: Backend,
     pub name: String,
     pub spec: String,
     pub cfg: String,
@@ -287,6 +380,9 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
                         .map(|c| c[1].to_string())
                 });
             RunSummary::Done {
+                actual_backend: None,
+                cache_hit: None,
+                evidence: Box::new(Evidence::tlc(output)),
                 exit,
                 distinct,
                 generated,
@@ -309,32 +405,24 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
         .rev()
         .find_map(|l| serde_json::from_str::<Value>(l).ok());
     let Some(v) = parsed else {
-        return RunSummary::Done {
+        return RunSummary::NoVerdict {
             exit,
-            distinct: None,
-            generated: None,
-            result: "no_report".into(),
-            violation: None,
-            trace: None,
-            error: "warpspec printed no JSON report".into(),
-            unreduced_symmetry_liveness: false,
+            detail: "warpspec printed no JSON report".into(),
         };
     };
-    if let Some(reported) = v["exit_code"].as_i64()
-        && reported != i64::from(exit)
-    {
-        return RunSummary::Done {
+    let reported = v["exit_code"].as_i64();
+    if reported != Some(i64::from(exit)) {
+        return RunSummary::NoVerdict {
             exit,
-            distinct: None,
-            generated: None,
-            result: "exit_code_mismatch".into(),
-            violation: None,
-            trace: None,
-            error: format!("report names exit code {reported}, process exited {exit}"),
-            unreduced_symmetry_liveness: false,
+            detail: format!("report names exit code {reported:?}, process exited {exit}"),
         };
     }
-    let result = v["result"].as_str().unwrap_or("no_report");
+    let Some(result) = v["result"].as_str().filter(|s| !s.is_empty()) else {
+        return RunSummary::NoVerdict {
+            exit,
+            detail: "warpspec report has no result".into(),
+        };
+    };
     let kind = v["error"]["kind"].as_str();
     let error = v["error"]["message"]
         .as_str()
@@ -347,10 +435,23 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
     let unreduced_symmetry_liveness = v["symmetry_liveness"]["mode"]
         .as_str()
         .is_some_and(|m| m == "unreduced");
+    // stopped searches publish their counts separately from completed BFS statistics
+    let stats = ["stats", "stopped_bfs", "compiled_bfs"]
+        .into_iter()
+        .map(|key| &v[key])
+        .find(|v| !v.is_null())
+        .unwrap_or(&Value::Null);
+    let evidence = match Evidence::warpspec(&v, stats) {
+        Ok(evidence) => evidence,
+        Err(detail) => return RunSummary::NoVerdict { exit, detail },
+    };
     RunSummary::Done {
+        actual_backend: serde_json::from_value(v["cpu_backend"].clone()).ok(),
+        cache_hit: v["cache"]["hit"].as_bool(),
+        evidence: Box::new(evidence),
         exit,
-        distinct: v["stats"]["distinct"].as_u64(),
-        generated: v["stats"]["generated"].as_u64(),
+        distinct: stats["distinct"].as_u64(),
+        generated: stats["generated"].as_u64(),
         result: match kind {
             Some(k) => format!("{result}:{k}"),
             None => result.to_string(),
@@ -374,6 +475,7 @@ fn clip(s: &str, n: usize) -> &str {
 pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
     let (
         RunSummary::Done {
+            evidence: expected,
             exit: te,
             distinct: td,
             generated: tg,
@@ -383,6 +485,7 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
             ..
         },
         RunSummary::Done {
+            evidence: actual,
             exit: we,
             distinct: wd,
             generated: wg,
@@ -395,6 +498,10 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
     ) = (tlc, ws)
     else {
         return match (tlc, ws) {
+            (RunSummary::Done { .. }, RunSummary::NoVerdict { exit, detail }) => (
+                Status::Mismatch,
+                format!("invalid warpspec report, exit {exit}: {detail}"),
+            ),
             (RunSummary::NoVerdict { exit, detail }, _)
             | (_, RunSummary::NoVerdict { exit, detail }) => (
                 Status::HarnessError,
@@ -408,59 +515,31 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
         };
     };
 
-    if matches!(wres.as_str(), "no_report" | "exit_code_mismatch") {
-        return (
-            Status::Mismatch,
-            format!("warpspec returned {wres} (exit {we}): {werr}"),
-        );
-    }
-
     if te == we {
-        if *te == 0 {
-            if wres != "ok" {
-                return (
-                    Status::Mismatch,
-                    format!("warpspec exited 0 with non-ok result {wres:?}: {werr}"),
-                );
-            }
-            let Some(t_distinct) = td else {
+        if let Some(detail) = expected.difference(actual, *te) {
+            return (Status::Mismatch, detail);
+        }
+        if *te == 0 && wres != "ok" {
+            return (
+                Status::Mismatch,
+                format!("warpspec exited 0 with non-ok result {wres:?}: {werr}"),
+            );
+        }
+        for (what, t, w) in [("distinct", td, wd), ("generated", tg, wg)] {
+            if *te == 0 && t.is_none() {
                 return (
                     Status::HarnessError,
-                    "TLC exited 0 without distinct-state count".into(),
-                );
-            };
-            let Some(w_distinct) = wd else {
-                return (
-                    Status::Mismatch,
-                    "warpspec exited 0 without distinct-state count".into(),
-                );
-            };
-            if t_distinct != w_distinct {
-                return (
-                    Status::Mismatch,
-                    format!(
-                        "both pass, TLC finds {t_distinct} distinct states, warpspec {w_distinct}"
-                    ),
+                    format!("TLC exited 0 without {what}-state count"),
                 );
             }
-            match (tg, wg) {
-                (Some(t_gen), Some(w_gen)) if t_gen != w_gen => {
-                    return (
-                        Status::Mismatch,
-                        format!(
-                            "both pass with {t_distinct} distinct states, TLC generated {t_gen}, warpspec {w_gen}"
-                        ),
-                    );
-                }
-                (Some(_), None) => {
-                    return (
-                        Status::Mismatch,
-                        "warpspec exited 0 without generated-state count".into(),
-                    );
-                }
-                _ => {}
+            if let Some(expected) = t
+                && t != w
+            {
+                return (
+                    Status::Mismatch,
+                    format!("TLC counts {expected} {what} states, warpspec {w:?}"),
+                );
             }
-            return (Status::Pass, String::new());
         }
         if *te == 12 {
             match (tviol.as_deref(), wviol.as_deref()) {
@@ -494,27 +573,10 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
                 format!("both exit 13, TLC violates property {tprop}, warpspec {wprop}"),
             );
         }
-        // a violation's counts and trace are TLC's too, where both runs print them; a
-        // temporal trace's lasso is laid out differently, so only a safety trace is compared
-        if matches!(te, 12 | 13) {
-            for (what, t, w) in [("distinct", td, wd), ("generated", tg, wg)] {
-                if let (Some(t), Some(w)) = (t, w)
-                    && t != w
-                {
-                    return (
-                        Status::Mismatch,
-                        format!("both exit {te}, TLC counts {t} {what} states, warpspec {w}"),
-                    );
-                }
-            }
-        }
-        if *te == 12
-            && let (Some(t), Some(w)) = (ttrace, wtrace)
-            && t != w
-        {
+        if *te == 12 && ttrace.is_some() && ttrace != wtrace {
             return (
                 Status::Mismatch,
-                format!("both exit 12, TLC's trace has {t} states, warpspec's {w}"),
+                format!("both exit 12, TLC's trace has {ttrace:?} states, warpspec's {wtrace:?}"),
             );
         }
         return (Status::Pass, String::new());
@@ -664,7 +726,7 @@ pub fn run(opts: &ConformanceOpts) -> Result<ConformanceReport> {
         tla2tools_jar: jar.display().to_string(),
         threads: opts.threads,
         timeout_s: opts.timeout.as_secs(),
-        passed: overall_totals.passed(),
+        passed: suite_reports.iter().all(|suite| suite.totals.passed()),
         totals: overall_totals,
         suites: suite_reports,
     };
@@ -781,6 +843,7 @@ fn run_suite(
                 let ws = run_warpspec(
                     warpspec,
                     cache_dir,
+                    opts.backend,
                     opts.threads,
                     opts.timeout,
                     sm,
@@ -801,6 +864,7 @@ fn run_suite(
                         ..
                     }
                 ) && let RunSummary::Done {
+                    evidence: reduced,
                     distinct: t_distinct,
                     generated: t_generated,
                     ..
@@ -813,8 +877,15 @@ fn run_suite(
                             violation,
                             error,
                             trace,
+                            mut evidence,
                             ..
                         } => RunSummary::Done {
+                            actual_backend: None,
+                            cache_hit: None,
+                            evidence: {
+                                evidence.depth = reduced.depth;
+                                evidence
+                            },
                             exit,
                             distinct: *t_distinct,
                             generated: *t_generated,
@@ -830,9 +901,10 @@ fn run_suite(
                     tlc.clone()
                 };
 
-                let (status, detail) = classify(&effective_tlc, &ws);
+                let (status, detail) = opts.backend.compare(&effective_tlc, &ws);
                 println!("  [{:<14}] {:<13} {}", suite.name, status.label(), m.name);
                 Ok(ModelReport {
+                    requested_backend: opts.backend,
                     name: m.name.clone(),
                     spec: format!("{}.tla", m.spec),
                     cfg: m.cfg.clone(),
@@ -867,25 +939,44 @@ fn run_suite(
 fn run_warpspec(
     warpspec: &Path,
     cache_dir: Option<&Path>,
+    backend: Backend,
     threads: usize,
     timeout: Duration,
     sm: &SuiteModel,
     env: &[(String, String)],
 ) -> Result<RunSummary> {
     let m = &sm.model;
-    let mut cmd = Command::new(warpspec);
-    model_env(&mut cmd, env)
-        .current_dir(&m.dir)
-        .arg("check")
-        .arg(format!("{}.tla", m.spec))
-        .arg(&m.cfg)
-        .args(["--cpu", "--tlc-ints", "--json", "--threads"])
-        .arg(threads.max(1).to_string());
-    for lib in &sm.lib {
-        cmd.arg("--lib").arg(lib);
-    }
-    if let Some(c) = cache_dir {
-        cmd.arg("--cache-dir").arg(c);
+    let command = || {
+        let mut cmd = Command::new(warpspec);
+        model_env(&mut cmd, env)
+            .current_dir(&m.dir)
+            .arg("check")
+            .arg(format!("{}.tla", m.spec))
+            .arg(&m.cfg)
+            .args(["--cpu", "--tlc-ints", "--json", "--threads"])
+            .arg(threads.max(1).to_string());
+        for lib in &sm.lib {
+            cmd.arg("--lib").arg(lib);
+        }
+        if let Some(c) = cache_dir {
+            cmd.arg("--cache-dir").arg(c);
+        }
+        backend.configure(&mut cmd);
+        cmd
+    };
+    let mut cmd = command();
+    if backend == Backend::AutoWarm {
+        match capture(cmd.arg("--build-only"), Some(timeout))? {
+            Waited::TimedOut => return Ok(RunSummary::Timeout),
+            Waited::Done(c) if !c.status.success() => {
+                return Ok(RunSummary::NoVerdict {
+                    exit: c.status.code().unwrap_or(-1),
+                    detail: "cache warm-up failed".into(),
+                });
+            }
+            Waited::Done(_) => {}
+        }
+        cmd = command();
     }
     Ok(match capture(&mut cmd, Some(timeout))? {
         Waited::TimedOut => RunSummary::Timeout,
@@ -974,6 +1065,7 @@ impl TlcOracle<'_> {
         }
         let name_hash = hex(&Sha256::digest(m.name.as_bytes()));
         OracleInvocation {
+            java: "java".into(),
             jvm,
             library: sm
                 .lib
@@ -1007,35 +1099,41 @@ impl TlcOracle<'_> {
     /// The cache keeps TLC's exit code and output rather than the parsed [`RunSummary`],
     /// so a fix to [`parse_tlc_run`] applies to stored runs too
     fn run_with_symmetry(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<RunSummary> {
-        let invocation = self.invocation(sm, with_symmetry);
-        let metadir = invocation.metadir().map(Path::to_path_buf);
-        let served = self.cache.run(
-            &invocation,
-            |mut cmd| {
-                let waited = capture(&mut cmd, Some(self.timeout));
-                if let Some(metadir) = &metadir {
-                    let _ = fs::remove_dir_all(metadir);
-                }
-                Ok(match waited? {
-                    Waited::Done(c) => LiveRun::Exited {
-                        exit_code: c.status.code(),
-                        stdout: c.stdout,
-                        stderr: c.stderr,
-                    },
-                    Waited::TimedOut => LiveRun::TimedOut {
-                        stdout: String::new(),
-                    },
-                })
-            },
-            |out| {
-                matches!(
+        let mut invocation = self.invocation(sm, with_symmetry);
+        let prints = tempfile::NamedTempFile::new()?;
+        invocation
+            .tlc
+            .push(TlcArg::PrintScratch(prints.path().to_owned()));
+        let outcome = crate::tlc::cached_oracle(self.cache, &invocation, self.timeout, |out| {
+            out.prints.is_some()
+                && matches!(
                     parse_tlc_run(out.exit_code, &out.both()),
                     RunSummary::Done { .. }
                 )
-            },
-        )?;
-        Ok(match served.outcome {
-            Outcome::Exited(out) => parse_tlc_run(out.exit_code, &out.both()),
+        })?;
+        Ok(match outcome {
+            Outcome::Exited(out) => {
+                let mut run = parse_tlc_run(out.exit_code, &out.both());
+                if let RunSummary::Done { exit, evidence, .. } = &mut run {
+                    evidence.prints = out
+                        .prints
+                        .expect("print capture requested")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    if *exit == 0
+                        && let Ok(cfg) =
+                            warpspec_syntax::cfg::parse_file(&sm.model.dir.join(&sm.model.cfg))
+                    {
+                        evidence.passed_posts = cfg
+                            .postconditions
+                            .iter()
+                            .map(|n| n.as_str().to_owned())
+                            .collect();
+                    }
+                }
+                run
+            }
             Outcome::Killed { stdout, stderr } => parse_tlc_run(-1, &format!("{stdout}{stderr}")),
             Outcome::TimedOut { .. } => RunSummary::Timeout,
         })
@@ -1049,9 +1147,29 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+impl ModelReport {
+    fn selection(&self) -> (&'static str, &'static str) {
+        match self.warpspec {
+            RunSummary::Done {
+                actual_backend,
+                cache_hit,
+                ..
+            } => (
+                actual_backend.map_or("-", Engine::label),
+                match cache_hit {
+                    Some(true) => "hit",
+                    Some(false) => "miss",
+                    None => "-",
+                },
+            ),
+            _ => ("-", "-"),
+        }
+    }
+}
+
 fn write_tsv(path: &Path, report: &ConformanceReport) -> Result<()> {
     let mut out = String::from(
-        "suite\tmodel\tspec\tcfg\tstatus\ttlc_exit\ttlc_distinct\twarpspec_exit\twarpspec_result\twarpspec_distinct\tdetail\ttlc_s\twarpspec_s\n",
+        "suite\tmodel\tspec\tcfg\tstatus\ttlc_exit\ttlc_distinct\twarpspec_exit\twarpspec_result\twarpspec_distinct\tdetail\ttlc_s\twarpspec_s\trequested_backend\tactual_backend\tcache\n",
     );
     let cols = |r: &RunSummary| -> (String, String, String) {
         match r {
@@ -1073,19 +1191,21 @@ fn write_tsv(path: &Path, report: &ConformanceReport) -> Result<()> {
     };
     for s in &report.suites {
         for m in &s.models {
+            let (actual, cache) = m.selection();
             let (te, td, _) = cols(&m.tlc);
             let (we, wd, wres) = cols(&m.warpspec);
             let detail = m.detail.replace(['\t', '\n'], " ");
             let _ = writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}\t{te}\t{td}\t{we}\t{wres}\t{wd}\t{detail}\t{:.2}\t{:.2}",
+                "{}\t{}\t{}\t{}\t{}\t{te}\t{td}\t{we}\t{wres}\t{wd}\t{detail}\t{:.2}\t{:.2}\t{}\t{actual}\t{cache}",
                 s.name,
                 m.name,
                 m.spec,
                 m.cfg,
                 m.status.label(),
                 m.tlc_s,
-                m.warpspec_s
+                m.warpspec_s,
+                m.requested_backend.label()
             );
         }
     }
@@ -1183,9 +1303,9 @@ pub fn render_markdown(report: &ConformanceReport) -> String {
         );
         let _ = writeln!(
             md,
-            "| Model | Status | TLC (exit / distinct) | warpspec (exit / distinct) | Detail |"
+            "| Model | Status | TLC (exit / distinct) | warpspec (exit / distinct) | Requested | Actual | Cache | Detail |"
         );
-        let _ = writeln!(md, "| --- | --- | --- | --- | --- |");
+        let _ = writeln!(md, "| --- | --- | --- | --- | --- | --- | --- | --- |");
         let fmt_run = |r: &RunSummary| match r {
             RunSummary::Done { exit, distinct, .. } => match distinct {
                 Some(d) => format!("{exit} / {d}"),
@@ -1196,13 +1316,15 @@ pub fn render_markdown(report: &ConformanceReport) -> String {
         };
         for m in &s.models {
             let detail = m.detail.replace('|', "\\|");
+            let (actual, cache) = m.selection();
             let _ = writeln!(
                 md,
-                "| `{}` | `{}` | {} | {} | {detail} |",
+                "| `{}` | `{}` | {} | {} | {} | {actual} | {cache} | {detail} |",
                 m.name,
                 m.status.label(),
                 fmt_run(&m.tlc),
-                fmt_run(&m.warpspec)
+                fmt_run(&m.warpspec),
+                m.requested_backend.label()
             );
         }
         let _ = writeln!(md, "\n</details>\n");
@@ -1268,6 +1390,9 @@ mod tests {
         error: &str,
     ) -> RunSummary {
         RunSummary::Done {
+            actual_backend: None,
+            cache_hit: None,
+            evidence: Box::default(),
             exit,
             distinct,
             generated,
@@ -1319,7 +1444,7 @@ mod tests {
         assert_eq!(
             classify(
                 &done(0, Some(10), Some(20), "", None, ""),
-                &done(0, None, None, "no_report", None, "")
+                &parse_warpspec_run(0, "")
             )
             .0,
             Status::Mismatch
@@ -1491,11 +1616,25 @@ mod tests {
                 ),
             )
         };
-        let same = ws("[{},{},{}]", r#"{"distinct":3,"generated":3}"#);
+        let same = ws(
+            r#"[{"tla":{"x":"0"}},{"tla":{"x":"1"}},{"tla":{"x":"2"}}]"#,
+            r#"{"distinct":3,"generated":3}"#,
+        );
         assert_eq!(classify(&tlc, &same).0, Status::Pass);
-        let short = ws("[{},{}]", "null");
+        let changed = ws(
+            r#"[{"tla":{"x":"0"}},{"tla":{"x":"9"}},{"tla":{"x":"2"}}]"#,
+            r#"{"distinct":3,"generated":3}"#,
+        );
+        assert_eq!(
+            classify(&tlc, &changed),
+            (Status::Mismatch, "trace state 2 differs".into())
+        );
+        let short = ws(r#"[{"tla":{"x":"0"}},{"tla":{"x":"1"}}]"#, "null");
         assert_eq!(classify(&tlc, &short).0, Status::Mismatch);
-        let counts = ws("[{},{},{}]", r#"{"distinct":2,"generated":2}"#);
+        let counts = ws(
+            r#"[{"tla":{"x":"0"}},{"tla":{"x":"1"}},{"tla":{"x":"2"}}]"#,
+            r#"{"distinct":2,"generated":2}"#,
+        );
         assert_eq!(classify(&tlc, &counts).0, Status::Mismatch);
 
         // an initial state's violation prints that state alone, with no header
@@ -1537,6 +1676,68 @@ mod tests {
             r#"{"result":"violation","exit_code":12,"violation":{"kind":"invariant","property":"NotTwo"}}"#,
         );
         assert_eq!(classify(&tlc, &mismatch_exit).0, Status::Mismatch);
+    }
+
+    #[test]
+    fn a_full_comparison_cannot_lose_an_observation_or_become_a_refusal() {
+        use serde_json::json;
+        let mut tlc = parse_tlc_run(
+            0,
+            "TLC2 Version 2.19\n4 states generated, 3 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 3.\nFinished in 00s\n",
+        );
+        let RunSummary::Done { evidence, .. } = &mut tlc else {
+            panic!("no TLC verdict")
+        };
+        evidence.prints = vec!["first".into(), "second".into(), "done".into()];
+        evidence.passed_posts = vec!["Post".into()];
+        let report = json!({"result":"ok", "exit_code":0, "cpu_backend":"jit", "cache":{"hit":false},
+            "stats":{"generated":4,"distinct":3,"depth":3}, "prints":["first","second"],
+            "postcondition":{"checked":[{"kind":"postcondition","name":"Post","outcome":"true"}],"printed":["done"]}});
+        let compare = |request: Backend, report: &Value| {
+            request
+                .compare(&tlc, &parse_warpspec_run(0, &report.to_string()))
+                .0
+        };
+        assert_eq!(compare(Backend::Jit, &report), Status::Pass);
+        for (pointer, wrong) in [
+            ("/stats/generated", json!(5)),
+            ("/stats/distinct", json!(2)),
+            ("/stats/depth", json!(4)),
+            ("/exit_code", json!(12)),
+            ("/prints", json!(["second", "first"])),
+            ("/postcondition/checked/0/outcome", json!("false")),
+            ("/postcondition/checked", json!([])),
+            ("/cpu_backend", json!("interp")),
+        ] {
+            let mut corrupt = report.clone();
+            *corrupt.pointer_mut(pointer).unwrap() = wrong;
+            assert_eq!(
+                compare(Backend::Jit, &corrupt),
+                Status::Mismatch,
+                "{pointer}"
+            );
+        }
+        assert_eq!(
+            Backend::Jit.compare(&tlc, &parse_warpspec_run(0, "")).0,
+            Status::Mismatch
+        );
+        let refused = parse_warpspec_run(
+            1,
+            r#"{"exit_code":1,"result":"stopped","error":{"kind":"generation","message":"unsupported: RandomElement"}}"#,
+        );
+        let status = Backend::Jit.compare(&tlc, &refused).0;
+        assert_eq!(status, Status::Refused);
+        let mut totals = Totals::default();
+        totals.record(Status::Pass);
+        assert!(totals.passed());
+        totals.record(status);
+        assert!(!totals.passed());
+        assert_eq!(compare(Backend::AutoCold, &report), Status::Pass);
+        assert_eq!(compare(Backend::AutoWarm, &report), Status::Mismatch);
+        let mut warm = report.clone();
+        warm["cache"]["hit"] = json!(true);
+        assert_eq!(compare(Backend::AutoWarm, &warm), Status::Pass);
+        assert_eq!(compare(Backend::AutoCold, &warm), Status::Mismatch);
     }
 
     #[test]
@@ -1592,6 +1793,7 @@ mod tests {
                 },
                 models: vec![
                     ModelReport {
+                        requested_backend: Backend::AutoCold,
                         name: "Counter/Counter".into(),
                         spec: "Counter.tla".into(),
                         cfg: "Counter.cfg".into(),
@@ -1603,6 +1805,7 @@ mod tests {
                         warpspec_s: 0.1,
                     },
                     ModelReport {
+                        requested_backend: Backend::AutoCold,
                         name: "Refused/Refused".into(),
                         spec: "Refused.tla".into(),
                         cfg: "Refused.cfg".into(),
@@ -1614,6 +1817,7 @@ mod tests {
                         warpspec_s: 0.1,
                     },
                     ModelReport {
+                        requested_backend: Backend::AutoCold,
                         name: "Bad/Bad".into(),
                         spec: "Bad.tla".into(),
                         cfg: "Bad.cfg".into(),

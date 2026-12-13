@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use xtask::tlc_cache::{CacheSettings, DIR_VAR, TlcCache};
 use xtask::verify::trace_validate::oracle::Oracle;
 use xtask::verify::trace_validate::report::Witness;
 use xtask::verify::trace_validate::{
@@ -20,10 +21,14 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
-fn oracle() -> Oracle {
+fn oracle(work: &Path) -> Oracle {
     let explicit = std::env::var_os("TRACE_VALIDATE_TOOLS").map(PathBuf::from);
     let tools = tools_dir(&root(), explicit).expect("tools dir");
-    Oracle::in_tools(&tools, Duration::from_secs(120))
+    let settings = CacheSettings::from_vars(|name| {
+        (name == DIR_VAR).then(|| work.join("oracle-cache").into_os_string())
+    })
+    .unwrap();
+    Oracle::with_cache(&tools, Duration::from_secs(120), TlcCache::new(settings))
         .unwrap_or_else(|e| panic!("{e}; set TRACE_VALIDATE_TOOLS to the dir holding it"))
 }
 
@@ -91,7 +96,7 @@ impl Counter {
     fn check_expecting(&self, report: &Value, expect: Expect) -> Row {
         let d = self.dir.path();
         validate_report(
-            &oracle(),
+            &oracle(d),
             &d.join(format!("{}.tla", self.name)),
             &d.join(format!("{}.cfg", self.name)),
             report,
@@ -106,7 +111,7 @@ fn check_fixture(spec: &str, cfg: &str, report: &Value) -> Row {
     let work = tempfile::tempdir().expect("tempdir");
     let r = root().join("specs/regress");
     validate_report(
-        &oracle(),
+        &oracle(work.path()),
         &r.join(spec),
         &r.join(cfg),
         report,
@@ -741,7 +746,7 @@ fn keeps_apart_cases_whose_names_slug_alike() {
             report_case(&b).expect("case"),
         ],
         warpspec: None,
-        oracle: oracle(),
+        oracle: oracle(d),
         jobs: 2,
         work: d.join("work"),
         tsv: None,

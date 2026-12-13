@@ -315,7 +315,7 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
             continue;
         }
         // an initial state that violates an invariant is printed alone, with no State header
-        if line.starts_with("Error: Invariant ")
+        if (line.starts_with("Error: Invariant ") || line.starts_with("Error: Property "))
             && line.ends_with(" is violated by the initial state:")
         {
             on = true;
@@ -465,7 +465,13 @@ pub fn canon_tla(text: &str) -> String {
         text,
         i: 0,
     };
-    p.value()
+    let value = p.value();
+    // a prefix of an unsupported value is not evidence of equality
+    if p.i == text.len() {
+        value
+    } else {
+        text.trim().to_owned()
+    }
 }
 
 fn hosts(sweep_dir: &Path) -> Result<Vec<PathBuf>> {

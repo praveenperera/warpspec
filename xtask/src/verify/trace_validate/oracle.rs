@@ -35,8 +35,7 @@ use regex::Regex;
 use super::cfg::{Behavior, TlcCfg};
 use super::report::{Action, Closing, Lasso, SafetyTrace, Search, State, Step, Witness};
 use super::spec::{Clause, ClauseKind, SpecInfo};
-use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
-use crate::util::{Waited, capture};
+use crate::tlc_cache::{ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
 
 /// The wrapper module's name
@@ -66,6 +65,15 @@ impl Oracle {
     /// The oracle in `tools`: `tla2tools.jar`, plus `CommunityModules-deps.jar` and
     /// `tlapm-lib` when present
     pub fn in_tools(tools: &Path, timeout: Duration) -> Result<Self, String> {
+        Self::with_cache(
+            tools,
+            timeout,
+            TlcCache::from_env().map_err(|e| format!("{e:#}"))?,
+        )
+    }
+
+    /// Use an explicit store instead of reading the process environment
+    pub fn with_cache(tools: &Path, timeout: Duration, cache: TlcCache) -> Result<Self, String> {
         // TLC runs in each case's own directory, so a relative path would not resolve there
         let tools = std::path::absolute(tools)
             .map_err(|e| format!("resolving {}: {e}", tools.display()))?;
@@ -87,7 +95,7 @@ impl Oracle {
             modules: library.clone(),
             library,
             timeout,
-            cache: TlcCache::from_env().map_err(|e| format!("{e:#}"))?,
+            cache,
         })
     }
 
@@ -260,6 +268,7 @@ impl Oracle {
         let spec_dir = std::path::absolute(model.dir())
             .map_err(|e| format!("resolving {}: {e}", model.dir().display()))?;
         let invocation = OracleInvocation {
+            java: "java".into(),
             jvm: vec!["-XX:+UseParallelGC".to_owned(), "-Xmx1g".to_owned()],
             library: std::iter::once(spec_dir)
                 .chain(self.library.iter().cloned())
@@ -277,28 +286,16 @@ impl Oracle {
             spec: format!("{MODULE}.tla"),
             env: ModelEnv::Inherited,
         };
-        let served = self
-            .cache
-            .run(
-                &invocation,
-                |mut cmd| {
-                    Ok(match capture(&mut cmd, Some(self.timeout))? {
-                        Waited::Done(c) => LiveRun::Exited {
-                            exit_code: c.status.code(),
-                            stdout: c.stdout,
-                            stderr: c.stderr,
-                        },
-                        Waited::TimedOut => LiveRun::TimedOut {
-                            stdout: String::new(),
-                        },
-                    })
-                },
-                // TLC prints its banner before anything else, so output without it came
-                // from something other than a TLC run
-                |out| out.stdout.contains("TLC2 Version "),
-            )
-            .map_err(|e| format!("running TLC: {e:#}"))?;
-        let out = match served.outcome {
+        let outcome = crate::tlc::cached_oracle(
+            &self.cache,
+            &invocation,
+            self.timeout,
+            // TLC prints its banner before anything else, so output without it came
+            // from something other than a TLC run
+            |out| out.stdout.contains("TLC2 Version "),
+        )
+        .map_err(|e| format!("running TLC: {e:#}"))?;
+        let out = match outcome {
             Outcome::Exited(out) => out.both(),
             Outcome::Killed { stdout, stderr } => format!("{stdout}{stderr}"),
             Outcome::TimedOut { .. } => {
