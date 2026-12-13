@@ -419,6 +419,11 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
                 features,
             };
         }
+        7 => Some((
+            "rebound_bag",
+            "INSTANCE Bags\nPickBag(b) == LET v == b IN CHOOSE m \\in {v} : TRUE",
+            "BagCardinality(PickBag(SetToBag({1})) (+) SetToBag({2})) = 2",
+        )),
         _ => None,
     };
     if let Some((feature, module, predicate)) = bag_case {
@@ -987,12 +992,17 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let _ = writeln!(body, "Init == x = 0");
     // an integer that is `x + 1` when TLC leaves the failing body unforced
     let lazy_int = |rng: &mut Rng, features: &mut BTreeSet<&'static str>| -> String {
-        let (e, feature) = match rng.below(6) {
+        let (e, feature) = match rng.below(7) {
             0 => (format!("<<x + 1, {f}>>[1]"), "tuple_pick"),
             1 => (format!("[a |-> x + 1, b |-> {f}][\"a\"]"), "record_bracket"),
             2 => (format!("Pick(x + 1, {f})"), "op_arg"),
             3 => (format!("<<x, {g}>>[2][{sel}]"), "lazy_apply"),
             4 => (format!("[a |-> x + 1, b |-> {f}].a"), "record_dot"),
+            5 => (
+                r"IF x < 0 THEN (((1073741824 + x) * 1073741824) * (-8)) \div (-1) ELSE x + 1"
+                    .to_string(),
+                "guarded_div",
+            ),
             _ => (
                 format!("IF x = {} THEN {f}[TRUE] ELSE x + 1", rng.range(1, k)),
                 "forced_late",
@@ -1848,6 +1858,7 @@ mod tests {
             "bag_sum_overflow",
             "bag_total_overflow",
             "wrapped_bag_overflow",
+            "rebound_bag",
         ] {
             assert!(o.contains(f), "override never reaches {f}");
         }
@@ -1898,6 +1909,7 @@ mod tests {
                     "op_arg",
                     "lazy_apply",
                     "forced_late",
+                    "guarded_div",
                     "domain",
                     "set_choice",
                     "let_instance_import",

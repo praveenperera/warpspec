@@ -447,12 +447,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.rec.active.borrow_mut().push(key);
         let r = self.memo_ev(cx, memo, |cx| {
             self.rec_loop_in(cx, &plan, ps, scope, args)?
-                .ok_or_else(|| UNROLL.to_string())
+                .ok_or_else(|| UNROLL.into())
         });
         self.rec.active.borrow_mut().pop();
         match r {
             Ok(v) => Ok(Some(v)),
-            Err(m) if m == UNROLL => {
+            Err(m) if m.message() == UNROLL => {
                 if !self.region_dropped() {
                     self.rec.failed.borrow_mut().insert(sig);
                 }

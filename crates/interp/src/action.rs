@@ -870,6 +870,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     | Fault::Sourced(why)
                     | Fault::Undefined(why)
                     | Fault::Module(why)
+                    | Fault::Arithmetic(_, why)
                     | Fault::Overflow(why)
                     | Fault::Assert(why)
                         if partial =>

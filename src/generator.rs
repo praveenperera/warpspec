@@ -14,7 +14,7 @@ use warpspec_interp::AfterAssigned;
 use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
-use crate::outcome::{EvalError, IntError, OverflowAt, Stop, StopKind, Verdict, generator_failure};
+use crate::outcome::{EvalError, OverflowAt, Stop, StopKind, Verdict, generator_failure};
 use warpspec_trace::gen_meta::{GenFailure, GenMeta, InitCut, StoredSets};
 
 /// How the generator encodes an integer whose type and constraints leave a side open
@@ -1077,11 +1077,13 @@ fn run(
         init_cut: meta.init_cut,
     };
     if !ok {
-        let v = generator_failure(&meta, &stderr, exit_code);
-        let verdict = match flags.ints {
-            Ints::Tlc => init_overflow(v),
-            Ints::Default | Ints::Bits(_) => v,
-        };
+        if let (Ints::Tlc, Some(GenFailure::InitInteger(error))) = (flags.ints, &meta.failure) {
+            return Err(Box::new(Verdict::Error(EvalError::Int {
+                at: OverflowAt::Init,
+                error: error.clone(),
+            })));
+        }
+        let verdict = generator_failure(&meta, &stderr, exit_code);
         said.refusal = confirmed_refusal(&verdict, &meta, exit_code, cancel);
         return Err(Box::new(verdict));
     }
@@ -1327,31 +1329,6 @@ impl AfterCheck {
                 v => format!("{v:?}"),
             },
         ))
-    }
-}
-
-/// Under `--tlc-ints`, a generation stopped by TLC's integer overflow: the generator
-/// computes the initial states and the constants they need, and checks an overflow in an
-/// action as the model runs, so this is TLC's error computing the initial states
-fn init_overflow(v: Verdict) -> Verdict {
-    const AT: &str = "evaluation error: ";
-    // how gen/src/main.rs's Rejected::Init words its error
-    const INIT_FAILED: &str = "Evaluating Init failed: ";
-    let error = match &v {
-        Verdict::Stopped(s) if s.kind == StopKind::Generation => s
-            .message
-            .split_once(AT)
-            .and_then(|(_, rest)| IntError::parse(rest)),
-        // the generator's Rejected::Init, TLC's error evaluating Init
-        Verdict::Error(EvalError::Init(m)) => m.strip_prefix(INIT_FAILED).and_then(IntError::parse),
-        _ => None,
-    };
-    match error {
-        Some(error) => Verdict::Error(EvalError::Int {
-            at: OverflowAt::Init,
-            error,
-        }),
-        None => v,
     }
 }
 
@@ -1613,7 +1590,7 @@ mod tests {
 
     use super::{
         Effect, EvalError, GenFailure, GenMeta, OverflowAt, Verdict, confirmed_refusal,
-        generator_failure, hex, init_overflow, lowering_hash, matches_running_exe,
+        generator_failure, hex, lowering_hash, matches_running_exe,
     };
 
     #[test]
@@ -1643,20 +1620,12 @@ mod tests {
     fn a_refusal_excludes_tlc_integer_errors_in_init() {
         let meta = GenMeta {
             finished: true,
-            failure: Some(GenFailure::Other(
-                "evaluation error: Overflow when computing 2147483647 + 1".into(),
-            )),
+            failure: Some(GenFailure::InitInteger(warpspec_trace::gen_meta::IntError::Overflow { computing: "2147483647 + 1".into() })),
             effects: Some(Vec::new()),
             ..GenMeta::started()
         };
-        let verdict = init_overflow(generator_failure(&meta, b"", Some(1)));
-        assert!(matches!(
-            verdict,
-            Verdict::Error(EvalError::Int {
-                at: OverflowAt::Init,
-                ..
-            })
-        ));
+        let verdict = generator_failure(&meta, b"", Some(1));
+        assert!(matches!(verdict, Verdict::Error(EvalError::Init(_))));
         assert_eq!(confirmed_refusal(&verdict, &meta, Some(1), None), None);
     }
 

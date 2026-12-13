@@ -1,6 +1,7 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
 use std::rc::Rc;
+use warpspec_value::integer::{Division, power};
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
@@ -21,7 +22,7 @@ fn int(n: i64, op: impl FnOnce() -> String) -> R<Value> {
 
 /// TLC's overflow error for the operation written `op`
 fn overflow(op: String) -> Fault {
-    Fault::overflow(format!("Overflow when computing {op}"))
+    Fault::integer_overflow(&op)
 }
 
 /// The integer value of `v` for a standard-module operator, raising TLC's module `EvalException`
@@ -77,6 +78,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
         | Fault::Sourced(why)
         | Fault::Undefined(why)
         | Fault::Module(why)
+        | Fault::Arithmetic(_, why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::maybe_eval(format!(
             "listing {what}, which TLC lists only when it must: {why}"
@@ -370,42 +372,15 @@ impl<'p> Machine<'p> {
             }
             Bi::Div => {
                 let (a, b) = cast("IntValue", "Divide")?;
-                if b == 0 {
-                    return Err(Fault::module("The second argument of \\div is 0."));
-                }
-                // TLC's Integers.Divide raises its own overflow on the one quotient past 32
-                // bits, whatever the integers' width
-                if a == i64::from(i32::MIN) && b == -1 {
-                    return Err(Fault::module(
-                        "Overflow when computing -2147483648 \\div -1",
-                    ));
-                }
-                int(floor_div(a, b), || format!("{a} \\div {b}"))
+                Division::Quotient.eval(a, b).map(Value::Int)
             }
             Bi::Mod => {
                 let (a, b) = cast("IntValue", "Mod")?;
-                if b <= 0 {
-                    return Err(Fault::module(format!(
-                        "The second argument of % should be a positive number, but instead it is: {b}"
-                    )));
-                }
-                int(a.rem_euclid(b), || format!("{a}%{b}"))
+                Division::Modulo.eval(a, b).map(Value::Int)
             }
             Bi::Pow => {
                 let (a, b) = cast("IntValue", "Expt")?;
-                if b < 0 {
-                    return Err(Fault::module(format!(
-                        "Trying to raise a number to the negative power {b}"
-                    )));
-                }
-                if a == 0 && b == 0 {
-                    return Err(Fault::module("0 ^ 0 is undefined."));
-                }
-                let r = u32::try_from(b)
-                    .ok()
-                    .and_then(|b| a.checked_pow(b))
-                    .ok_or_else(|| overflow(format!("{a}^{b}")))?;
-                int(r, || format!("{a}^{b}"))
+                power(a, b).map(Value::Int)
             }
             Bi::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
             Bi::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
@@ -655,6 +630,7 @@ impl<'p> Machine<'p> {
                             Fault::Eval(m)
                             | Fault::Sourced(m)
                             | Fault::Module(m)
+                            | Fault::Arithmetic(_, m)
                             | Fault::Overflow(m)
                             | Fault::Assert(m),
                         ) => Err(Fault::eval(m)),
@@ -680,6 +656,7 @@ impl<'p> Machine<'p> {
                         Fault::Eval(m)
                         | Fault::Sourced(m)
                         | Fault::Module(m)
+                        | Fault::Arithmetic(_, m)
                         | Fault::Overflow(m)
                         | Fault::Assert(m),
                     ) => return Err(Fault::eval(m)),
@@ -1657,16 +1634,6 @@ fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Memb
             "{name} of {} {v}, which is no set",
             v.describe()
         ))),
-    }
-}
-
-/// `a \div b`, rounding toward negative infinity
-fn floor_div(a: i64, b: i64) -> i64 {
-    let q = a / b;
-    if (a % b != 0) && ((a < 0) != (b < 0)) {
-        q - 1
-    } else {
-        q
     }
 }
 

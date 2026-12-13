@@ -71,7 +71,7 @@ fn commuting(op: &Bind<'_>) -> Option<Commuting> {
 }
 
 /// TLC's error for a multiplicity of FoldBag's bag that is no positive integer
-fn not_a_count(key: &CV, count: &CV) -> String {
+fn not_a_count(key: &CV, count: &CV) -> crate::cv::Fault {
     crate::cv::module_error(format!(
         "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n{count} (in: {key}:>{count})"
     ))
@@ -128,7 +128,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let Some((lo, hi)) = self.irange(&v) else {
                         return Err(format!(
                             "BagsExt!FoldBag of a bag whose multiplicity at {key} has no known bound"
-                        ));
+                        ).into());
                     };
                     if lo <= 0 {
                         let positive = self.positive(cx, v.clone())?;
@@ -141,7 +141,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 v => {
                     return Err(format!(
                         "BagsExt!FoldBag of a bag whose multiplicity at {key} is {v:?}"
-                    ));
+                    )
+                    .into());
                 }
             };
             for j in 1..=hi {
@@ -163,7 +164,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if *taken > limit {
                     return Err(format!(
                         "BagsExt!FoldBag applying its operator more than {limit} times"
-                    ));
+                    )
+                    .into());
                 }
                 let step =
                     |cx: &mut Cx| self.call_vals(cx, op, vec![acc.clone(), V::C(key.clone())]);
@@ -172,7 +174,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     V::C(CV::Bool(true)) => step(cx)?,
                     c => match Self::under(cx, &bv(c)?, true, step) {
                         // an error on constants is TLC's only where the step is taken
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        Err(m) if m.is_tlc_error() => {
                             let out = self.not(cx, c.clone())?;
                             self.check(cx, bv(&out)?, Kind::Error(crate::cv::raise_of(&m)));
                             break;
@@ -193,7 +195,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Err(format!(
                 "BagsExt!FoldBag of a bag held as one of {} values",
                 u.list.len()
-            ));
+            )
+            .into());
         }
         let mut out: Option<V> = None;
         for (i, x) in u.list.iter().enumerate().rev() {
@@ -203,7 +206,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.fold_bag(cx, op, base.clone(), &V::C(x.clone()))
             });
             let r = match r {
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                Err(m) if m.is_tlc_error() => {
                     self.check(
                         cx,
                         format!("{c} != {i}"),
@@ -252,7 +255,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
-                    return Err(format!("BagsExt!FoldBag of the sequence {bag:?}"));
+                    return Err(format!("BagsExt!FoldBag of the sequence {bag:?}").into());
                 };
                 let len = self.seq_len(cx, t, c);
                 let mut out = Vec::new();
@@ -286,7 +289,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let V::C(key) = m else {
                         return Err(format!(
                             "BagsExt!FoldBag of a function over a runtime set of {m:?}"
-                        ));
+                        )
+                        .into());
                     };
                     out.push(Copies {
                         key: key.clone(),
@@ -311,7 +315,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         count: n,
                     })
                     .collect(),
-                None => return Err(format!("BagsExt!FoldBag of {bag:?}")),
+                None => return Err(format!("BagsExt!FoldBag of {bag:?}").into()),
             },
         }))
     }
@@ -400,7 +404,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     self.read_builtins(|b| b.max_set_size())
                 ))
             };
-            let fail = |m: String| self.with_effects(|b| b.fail(m.clone())).unwrap_or(m);
+            let fail = |m: crate::cv::Fault| self.with_effects(|b| b.fail(m.clone())).unwrap_or(m);
             match c {
                 CV::Set(_) => {}
                 CV::Sym(sym) => match &**sym {
@@ -410,12 +414,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     Sym::Product(_) | Sym::FuncSet(..) | Sym::RecSet(_) => match c.count() {
                         Some(n) if n <= u128::from(self.value_vec_bound()) => {}
                         Some(_) => return Err(fail(too_many())),
-                        None => return Err(format!("FiniteSetsExt!Quantify of the set {c}")),
+                        None => return Err(format!("FiniteSetsExt!Quantify of the set {c}").into()),
                     },
                     _ => {
                         return Err(format!(
                             "FiniteSetsExt!Quantify of the set {c}, which TLC may not list"
-                        ));
+                        )
+                        .into());
                     }
                 },
                 _ => {
@@ -431,7 +436,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 "FiniteSetsExt!Quantify of a runtime set that may hold more than {} members, \
                  which TLC lists or not depending on how it built the set",
                 self.value_vec_bound()
-            ));
+            )
+            .into());
         }
         let mut n: i64 = 0;
         let mut runtime: Vec<V> = Vec::new();
@@ -442,7 +448,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 V::C(CV::Bool(true)) => test(cx)?,
                 h => match Self::under(cx, &bv(h)?, true, test) {
                     // an error on constants is TLC's only where the set holds the member
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         let out = self.not(cx, h.clone())?;
                         self.check(cx, bv(&out)?, Kind::Error(crate::cv::raise_of(&m)));
                         continue;
@@ -457,7 +463,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     if runtime.len() as u64 >= MAX_RUNTIME_STEPS {
                         return Err(format!(
                             "FiniteSetsExt!Quantify testing more than {MAX_RUNTIME_STEPS} members at run time"
-                        ));
+                        ).into());
                     }
                     runtime.push(self.and(cx, held, r)?);
                 }
@@ -466,7 +472,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     return Err(format!(
                         "FiniteSetsExt!Quantify's test giving the non-Boolean {r:?}, whose error \
                          TLC prints with the operator"
-                    ));
+                    )
+                    .into());
                 }
             }
         }

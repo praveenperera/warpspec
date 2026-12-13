@@ -303,7 +303,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     return Err(format!(
                         "interning a constant set of {} members, over the {MAX_RANGE} the generator lists",
                         xs.len()
-                    ));
+                    ).into());
                 }
                 SeedOp::Set(list(&xs)?)
             }
@@ -538,7 +538,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::X(_) => {
                 let m = self.materialize(cx, v)?;
                 if matches!(m, V::X(_)) {
-                    return Err(format!("interning a described set {v:?}"));
+                    return Err(format!("interning a described set {v:?}").into());
                 }
                 self.lift(cx, &m)?
             }
@@ -694,7 +694,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Ty::Var { .. } | Ty::Map { .. } | Ty::Sparse { .. } => {
                 return Err(format!(
                     "decoding an interned value into a packed {t:?}, which the generator does not support yet"
-                ));
+                ).into());
             }
         })
     }
@@ -810,7 +810,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         self.check(cx, format!("{h} != {empty_h}"), Kind::Error(Raise::Core));
                     }
                     Intv::Unknown | Intv::Cond(_) => {
-                        return Err(unknown_form("when testing membership in a record set"));
+                        return Err(unknown_form("when testing membership in a record set").into());
                     }
                 },
                 _ => {}
@@ -922,7 +922,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..) | Sym::Unlisted(_) => {
                     return Err(format!(
                         "membership of an interned value in {c}, which the generator does not test lazily"
-                    ));
+                    ).into());
                 }
             },
             _ => format!("gm::Lazy::Fin({})", self.h_const(c)?),
@@ -1166,7 +1166,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             )),
             V::C(CV::Int(i)) => Ok(format!("{i}i64")),
             V::I(c) => Ok(c.clone()),
-            _ => Err(format!("a fork count that is no integer: {r:?}")),
+            _ => Err(format!("a fork count that is no integer: {r:?}").into()),
         }
     }
 
@@ -1250,12 +1250,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Fold::Filter => self.filter_held(env, &bounds[0].set, &sets[0]).2,
             _ => PredRaise::Own,
         };
-        let eagerness =
-            (fold == Fold::Fun).then(|| self.func_dom_eagerness(cx, env, bounds, &sets));
+        let eagerness = (fold == Fold::Fun)
+            .then(|| super::DomEagerness::of(&self.carry_domains(cx, env, bounds, sets)));
         let rt_before = self.rt.mark();
         let r = cx.in_pred_scope(scope, |cx| {
             match self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body, eagerness) {
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => match cx.pred_raise().message(m) {
+                Err(m) if m.is_tlc_error() => match cx.pred_raise().message(m) {
                     Some(m) => Err(m),
                     None => Err(
                         "an error in the predicate of a filter TLC keeps lazy, which TLC raises \

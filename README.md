@@ -10,6 +10,8 @@ An explicit-state model checker for TLA+ that runs on every CPU core, Apple sili
 
 `warpspec` matches TLC's distinct states, generated states, depth, traces, and exit codes. On `PaxosCommit`, with ~1.36 billion distinct states, search drops from 4 h 40 min in TLC to 74.9 s on a 24-core CPU and 3.65 s on an RTX 5090. See [docs/benchmarks.md](docs/benchmarks.md) for benchmarks and TLC parity results.
 
+Arithmetic overflow and division by zero in a successor have TLC’s module exit code (255). An untaken branch cannot raise an arithmetic error. If warpspec cannot determine when TLC evaluates a function body that can fail, it stops without a verdict.
+
 Beta. The CLI and supported TLA+ subset are still changing.
 
 ## Install

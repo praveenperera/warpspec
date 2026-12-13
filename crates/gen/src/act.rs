@@ -8,7 +8,7 @@
 //! with literal bindings: guards over the current state (which become one bit of the
 //! enabled mask), guards that read primed variables, and the primed assignments
 
-use crate::cv::{CV, EVAL_ERROR, R};
+use crate::cv::{CV, R};
 use crate::stage::Raise;
 use crate::stage::{
     AssignedSet, Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN,
@@ -315,7 +315,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let b = self.h_bool(&mut br, &h);
                 return self.guard(br, b);
             }
-            _ => return Err(format!("action guard is not a boolean: {v:?}")),
+            _ => return Err(format!("action guard is not a boolean: {v:?}").into()),
         })
     }
 
@@ -416,12 +416,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// Ends branch `br` at error `m`, raised by staging that began when the branch had the
     /// checks and errors `mark` counts, as `ev_branch` does; any other error stays fatal
-    pub(crate) fn fail_branch(&self, br: &mut Cx, mark: (usize, usize), m: String) -> R<()> {
+    pub(crate) fn fail_branch(
+        &self,
+        br: &mut Cx,
+        mark: (usize, usize),
+        m: crate::cv::Fault,
+    ) -> R<()> {
         // under --tlc-ints an error of TLC's integer arithmetic in an action (an overflow,
         // 0^0, a negative exponent) is TLC's error, never a gap in the staging
-        let overflow = self.tlc_ints
-            && !br.init
-            && crate::cv::eval_message(&m).is_some_and(crate::stage::is_int_error);
+        let overflow = self.tlc_ints && !br.init && crate::stage::is_int_error(&m);
         // an Init branch that raises ends there, as TLC finds the states before it first
         let in_init = br.when == crate::rt::When::Init;
         // a primed variable read before Next assigns it is the spec's error wherever the read
@@ -438,7 +441,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             || has_prior_cut
             || crate::stage::is_unassigned_prime(&m)
             || !(br.pre.is_empty() && br.post.is_empty());
-        if !(m.starts_with(EVAL_ERROR) && guarded) {
+        if !(m.is_tlc_error() && guarded) {
             return Err(m);
         }
         // Keep earlier stopping checks (errors, assertions, and encoding overflows) ahead of
@@ -1279,7 +1282,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 br.failed = Some(crate::stage::BranchFailure::core(msg));
                 return Ok(vec![br].into());
             }
-            return Err(msg);
+            return Err(msg.into());
         }
         let (done, then) = self.enumerate_cdot(a, b, env, br, cont)?;
         Ok(Walk::after(done, self.run_cont_all(then, cont)?))
@@ -1411,7 +1414,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 // an error can also merge into one raised before, changing its guard
                 Ok(Some(b)) => b.failed.is_some() || b.dead || b.err_at != br.err_at,
                 Ok(None) => false,
-                Err(m) => m.starts_with(EVAL_ERROR),
+                Err(m) => m.is_tlc_error(),
             };
             if (br.witness && fails)
                 || (!self.all_assigned(br)
@@ -1446,10 +1449,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return Err(format!(
                 "a conjunction forks into over {} branches",
                 self.branch_cap.get()
-            ));
+            )
+            .into());
         }
         if self.over_temps() {
-            return Err(self.over_temps_err());
+            return Err(self.over_temps_err().into());
         }
         if brs.first().is_some_and(|b| b.init) {
             return Ok(());
@@ -1462,13 +1466,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     "a conjunction forks into over {} staged statements across {} branches",
                     self.branch_stmt_cap.get(),
                     brs.len()
-                ));
+                )
+                .into());
             }
             return Err(format!(
                 "staged code passed {} temporaries across {} branches: runtime set operations unroll per element",
                 self.branch_stmt_cap.get(),
                 brs.len()
-            ));
+            ).into());
         }
         Ok(())
     }
@@ -1490,16 +1495,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if work > limit {
             if step_fallback {
                 self.over_cap.set(true);
-                return Err(format!(
-                    "a conjunction cloned over {limit} staged statements"
-                ));
+                return Err(format!("a conjunction cloned over {limit} staged statements").into());
             }
             return Err(format!(
                 "staged code passed {limit} cloned temporaries across action branches: runtime set operations unroll per element"
-            ));
+            ).into());
         }
         if self.over_temps() {
-            return Err(self.over_temps_err());
+            return Err(self.over_temps_err().into());
         }
         Ok(())
     }
@@ -1579,19 +1582,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             // a search for a witness reaches UNCHANGED v only where A has none
             // (Tool.java enabled, OPCODE_sa), so a v it cannot read there is an
             // error of that state, which TLC never raises while A has a witness
-            Err(m)
-                if b.witness
-                    && (m.ends_with("read before it is assigned")
-                        || crate::stage::is_unassigned_prime(&m)) =>
-            {
-                let m = if m.starts_with(EVAL_ERROR) {
-                    m
-                } else {
-                    format!("{EVAL_ERROR}{m}")
-                };
-                self.fail_branch(&mut b, mark, m)?;
-                vec![b]
-            }
             Err(m) => {
                 self.fail_branch(&mut b, mark, m)?;
                 vec![b]
@@ -1965,7 +1955,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     }
                     _ => {
                         if let Err(m) = self.domain_of(&mut b0, &v) {
-                            if m.starts_with(EVAL_ERROR) {
+                            if m.is_tlc_error() {
                                 self.fail_branch(&mut b0, mark, m)?;
                                 return Ok(vec![b0].into());
                             }
@@ -1990,7 +1980,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         // for its own reason
         let fam = match self.family(&br, env, bounds, site) {
             // a domain TLC fails to evaluate fails the branch below
-            Err(m) if m.starts_with(EVAL_ERROR) => None,
+            Err(m) if m.is_tlc_error() => None,
             r => r?,
         };
         let (outer, witness) = (br.family.len(), br.witness);
@@ -2590,9 +2580,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     self.fail_branch(
                         &mut b,
                         mark,
-                        format!(
-                            "{EVAL_ERROR}Attempted to apply function {f:?} to argument {kc}, which is not in the domain of the function."
-                        ),
+                        crate::cv::eval_error(format!(
+                            "Attempted to apply function {f:?} to argument {kc}, which is not in the domain of the function."
+                        )),
                     )?;
                     return Ok(vec![b].into());
                 }
@@ -2914,13 +2904,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if b0.no_family || self.unroll_sites.borrow().contains(&site) {
             return Err(format!(
                 "{v}' \\in S over a set of interned values cannot be kept as a loop here without reordering successors"
-            ));
+            ).into());
         }
         if b0.family.len() >= FAMILY_LEVELS {
             return Err(format!(
                 "{v}' \\in S over a set of interned values needs a loop level, \
                  past the {FAMILY_LEVELS} levels of an action"
-            ));
+            )
+            .into());
         }
         let (cur, level) = self.h_level(&mut b0, h, site);
         b0.family.push(level);

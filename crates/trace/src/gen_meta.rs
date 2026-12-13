@@ -9,6 +9,62 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IntError {
+    /// A result outside TLC's integers, `Overflow when computing <computing>`
+    /// (`EC.TLC_MODULE_OVERFLOW`)
+    Overflow {
+        /// The operation that exceeded the integer range
+        computing: String,
+    },
+    /// `0^0 is undefined.` (`EC.TLC_MODULE_NULL_POWER_NULL`)
+    ZeroPowZero,
+    /// A negative exponent (`EC.TLC_MODULE_ARGUMENT_ERROR`)
+    NegativeExponent(String),
+}
+
+impl IntError {
+    const OVERFLOW: &str = "Overflow when computing ";
+    const ZERO_POW: &str = "0^0 is undefined.";
+    const NEG_EXPONENT: &str =
+        "The second argument of ^ should be a natural number, but instead it is:";
+
+    /// The error TLC's message `m` reports, as the generator words it (gen/src/stage.rs's
+    /// `is_int_error`), if it is one
+    pub fn parse(m: &str) -> Option<Self> {
+        if let Some(computing) = m.strip_prefix(Self::OVERFLOW) {
+            let computing = computing.lines().next().unwrap_or_default().trim();
+            return Some(Self::Overflow {
+                computing: computing.to_string(),
+            });
+        }
+        if m.trim() == Self::ZERO_POW {
+            return Some(Self::ZeroPowZero);
+        }
+        m.strip_prefix(Self::NEG_EXPONENT)
+            .map(|e| Self::NegativeExponent(e.trim().to_string()))
+    }
+
+    /// TLC's message
+    pub fn message(&self) -> String {
+        match self {
+            Self::Overflow { computing } => format!("{}{computing}", Self::OVERFLOW),
+            Self::ZeroPowZero => Self::ZERO_POW.to_string(),
+            Self::NegativeExponent(e) => format!("{}\n{e}", Self::NEG_EXPONENT),
+        }
+    }
+
+    /// TLC's code for it under `-tool`
+    pub fn code(&self) -> u16 {
+        match self {
+            Self::Overflow { .. } => 2178,
+            Self::ZeroPowZero => 2180,
+            Self::NegativeExponent(_) => 2169,
+        }
+    }
+}
+
 /// Everything a generator run says for warpspec. The generator writes it once its arguments
 /// parse, with only `contract`, so a run that crashes leaves a record without `finished`, and
 /// again when the run ends
@@ -441,6 +497,8 @@ pub enum GenFailure {
     /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an
     /// error TLC raises too: TLC's exit 75
     Init(String),
+    /// An integer operation failed directly in Init, outside a sourced composite
+    InitInteger(IntError),
     /// An ASSUME is false, or evaluating it fails as TLC's evaluation does
     Assumption(String),
     /// The cfg's INVARIANT names a definition above state level, with primes or temporal

@@ -12,9 +12,7 @@
 //! unreachable arms of constant conditions.
 
 use super::{Cont, Cx, Env, Gen, V, Walk, has_conj};
-use crate::cv::{
-    CV, CapSide, EVAL_ERROR, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side,
-};
+use crate::cv::{CV, CapSide, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side};
 use crate::stage::{
     AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, OriginTree, SetX, SharedBuilt, SharedSet,
     ViewNorm, bind, is_const, lookup, norm, op_scope_id, sort_stops,
@@ -806,7 +804,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             if split || out.iter().any(|b| b.collapsed || b.failed.is_some()) {
                 return Err(format!(
                     "{v}' \\in S over a set of interned values cannot be kept as a loop here without reordering successors"
-                ));
+                ).into());
             }
             return Ok(out.into());
         }
@@ -1250,8 +1248,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// TLC's evaluation error `err`, raised where reachability condition `reach` holds, as a
     /// membership test that stopped there; any other error stays fatal
-    fn raise_under(&self, cx: &mut Cx, reach: &V, err: String) -> R<V> {
-        if !err.starts_with(EVAL_ERROR) {
+    fn raise_under(&self, cx: &mut Cx, reach: &V, err: crate::cv::Fault) -> R<V> {
+        if !err.is_tlc_error() {
             return Err(err);
         }
         match reach {
@@ -1372,14 +1370,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         g.ev(&mut probe, env, s)
                     });
                     if let Err(m) = ev_res
-                        && !m.starts_with(EVAL_ERROR)
-                        && m != crate::const_eval::PURE_EFFECT_REFUSAL
+                        && !m.is_tlc_error()
+                        && m.message() != crate::const_eval::PURE_EFFECT_REFUSAL
                     {
                         return Err(m);
                     }
                     return Err(format!(
                         "{n}: cannot determine TLC's enumeration order and duplicate multiplicity through this operator call"
-                    ));
+                    ).into());
                 };
                 self.nested(n, || {
                     self.rt.enter(n);
@@ -1411,7 +1409,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 if lookup(env, n).is_none() && self.is_var(n) {
                     return Err(format!(
                         "enumerating state variable {n} where TLC's normalization cannot be guaranteed (under VIEW or \\cdot)"
-                    ));
+                    ).into());
                 }
                 // TLC evaluates a definition, LET or argument once and shares the value between
                 // its uses, so one that compares, counts or fingerprints it builds the union for
@@ -1430,7 +1428,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 }
                 Err(format!(
                     "a set TLC may hold unbuilt or lazy, named by {n}, whose uses share it: TLC enumerates an unbuilt union with repeats until a use compares or counts it, and sorted, each member once, after"
-                ))
+                ).into())
             }
             // a member of a tuple or record literal TLC builds before it selects one, each
             // other member evaluated for its errors alone
@@ -1464,7 +1462,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         view_deps: &mut BTreeSet<String>,
     ) -> R<Vec<Walked<'a>>> {
         if !br.assigns.contains_key(v) {
-            return Err(format!("{v} read before it is assigned"));
+            if br.witness {
+                return Err(crate::cv::Fault::eval(format!(
+                    "{v} read before it is assigned"
+                )));
+            }
+            return Err(format!("{v} read before it is assigned").into());
         }
         if let Some(d) = br.view_assigned_deps.as_ref().and_then(|m| m.get(v)) {
             view_deps.extend(d.iter().cloned());
@@ -1502,7 +1505,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 }
                 Err(format!(
                     "enumerating partially-assigned variable {v} whose unbuilt set form or sharing cannot be proven"
-                ))
+                ).into())
             }
         }
     }
@@ -2071,7 +2074,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         for (m, g) in dom {
             let hit = match self.held_member(cx, &m, &g, other) {
                 Ok(v) => v,
-                Err(e) if sensitive && e.starts_with(EVAL_ERROR) => {
+                Err(e) if sensitive && e.is_tlc_error() => {
                     return Err(
                         "cannot prove TLC's element order and duplicate multiplicity for a built set intersected with or subtracted by a lazy filter whose predicate raises errors or runs TLC runtime operators"
                             .into(),
@@ -2336,8 +2339,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let rt_before = self.rt.mark();
         let out_v = if matches!(v, V::Sparse(..) | V::H(..)) {
             self.ev(cx, env, whole).map_err(|e| {
-                if e.starts_with(EVAL_ERROR) {
-                    MAY_RAISE.to_string()
+                if e.is_tlc_error() {
+                    crate::cv::Fault::maybe_eval(MAY_RAISE)
                 } else {
                     e
                 }
@@ -2349,8 +2352,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let env2 = self.bound_to(env, bound, &m)?;
                 let p = match self.member_bool(cx, &env2, &g, pred) {
                     Ok(Some(p)) => p,
-                    Ok(None) => return Err(MAY_RAISE.into()),
-                    Err(e) if e.starts_with(EVAL_ERROR) => return Err(MAY_RAISE.into()),
+                    Ok(None) => return Err(crate::cv::Fault::maybe_eval(MAY_RAISE)),
+                    Err(e) if e.is_tlc_error() => {
+                        return Err(crate::cv::Fault::maybe_eval(MAY_RAISE));
+                    }
                     Err(e) => return Err(e),
                 };
                 let g = self.and(cx, g, p)?;

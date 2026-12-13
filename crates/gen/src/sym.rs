@@ -31,7 +31,7 @@ pub fn generators(vals: &[CV]) -> R<Vec<Perm>> {
         .iter()
         .map(|v| match v {
             CV::Model(m) => Ok(m.clone()),
-            v => Err(format!("SYMMETRY permutes model values only, not {v}")),
+            v => Err(format!("SYMMETRY permutes model values only, not {v}").into()),
         })
         .collect::<R<_>>()?;
     Ok(names
@@ -50,7 +50,7 @@ pub fn from_fun(f: &CV) -> R<Perm> {
     let domain: BTreeSet<&CV> = g.iter().map(|(k, _)| k).collect();
     let image: BTreeSet<&CV> = g.iter().map(|(_, v)| v).collect();
     if domain != image || domain.len() != g.len() {
-        return Err(format!("SYMMETRY: {f} is not a permutation of its domain"));
+        return Err(format!("SYMMETRY: {f} is not a permutation of its domain").into());
     }
     let mut p = Perm::new();
     for (k, v) in g {
@@ -60,9 +60,9 @@ pub fn from_fun(f: &CV) -> R<Perm> {
             }
             (CV::Model(_), CV::Model(_)) => {}
             (k, v) => {
-                return Err(format!(
-                    "SYMMETRY: {k} :> {v} does not map a model value to one"
-                ));
+                return Err(
+                    format!("SYMMETRY: {k} :> {v} does not map a model value to one").into(),
+                );
             }
         }
     }
@@ -96,7 +96,7 @@ pub fn group(gens: &[Perm]) -> R<Vec<Perm>> {
                 let q = compose(g, p);
                 if !q.is_empty() && seen.insert(q.clone()) {
                     if seen.len() > MAX_GROUP {
-                        return Err(format!("SYMMETRY group has over {MAX_GROUP} elements"));
+                        return Err(format!("SYMMETRY group has over {MAX_GROUP} elements").into());
                     }
                     next.push(q);
                 }
@@ -196,7 +196,7 @@ impl<'a> SymCache<'a> {
                     crate::stage::want(u, &y);
                     format!(
                         "{path}: holds {x} but not its symmetric image {y}, so SYMMETRY does not apply"
-                    )
+                    ).into()
                 })
             })
             .collect()
@@ -286,7 +286,7 @@ impl Span {
             [p] => Ok(p),
             _ => Err(format!(
                 "{path}: SYMMETRY tests a field that crosses the word boundary of a sequence wider than a word, which is not supported"
-            )),
+            ).into()),
         }
     }
 }
@@ -483,7 +483,8 @@ impl<'a> Emit<'a, '_> {
                     if !kv.iter().any(|(k, _)| *k == k2) {
                         return Err(format!(
                             "{path}: domain holds {k} but not its symmetric image {k2}"
-                        ));
+                        )
+                        .into());
                     }
                     all &= k2 == *k;
                     all &= self.fixed(t, &format!("{path}[{k}]"))?;
@@ -543,7 +544,7 @@ impl<'a> Emit<'a, '_> {
         if !self.cache.ty_self_comparable(t) {
             return Err(format!(
                 "{path}: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
-            ));
+            ).into());
         }
         Ok(())
     }
@@ -623,7 +624,7 @@ impl<'a> Emit<'a, '_> {
                         return Err(format!(
                             "{path}[{k}]: its type differs from its symmetric image's ({ft:?} against {:?}), so SYMMETRY does not apply",
                             kv[j].1
-                        ));
+                        ).into());
                     }
                     let fw = ft.width()?;
                     let (x, y) = (sub(a, offs[i], fw), sub(b, offs[j], fw));
@@ -648,7 +649,7 @@ impl<'a> Emit<'a, '_> {
                 if *cap >= 64 && self.reads_conds(elem, path)? {
                     return Err(format!(
                         "{path}: SYMMETRY remaps the elements of a sequence of up to {cap} elements, over the 63 whose presence it can test"
-                    ));
+                    ).into());
                 }
                 let len = a.piece(0, lw, path)?;
                 for i in 0..*cap as u32 {
@@ -666,18 +667,21 @@ impl<'a> Emit<'a, '_> {
                     self.leaf(elem, &x, &y, &c, moved, &format!("{path}[{}]", i + 1))?;
                 }
             }
-            Ty::Seq { .. } => return Err(format!("{path}: a sequence without a length bound")),
+            Ty::Seq { .. } => {
+                return Err(format!("{path}: a sequence without a length bound").into());
+            }
             Ty::Map { .. } => {
                 return Err(format!(
                     "{path}: SYMMETRY over a function whose domain varies, held in another value, is not supported"
-                ));
+                ).into());
             }
             // a permuted member would move to another slot to keep the slots sorted, which
             // no per-leaf table does
             Ty::Sparse { .. } => {
                 return Err(format!(
                     "{path}: SYMMETRY permutes the members of a sparse set, which is not supported"
-                ));
+                )
+                .into());
             }
             Ty::Var { shapes, fields } => {
                 let sw = clog2(shapes.len() as u128);
@@ -712,7 +716,7 @@ impl<'a> Emit<'a, '_> {
                         if shapes.len() > 64 {
                             return Err(format!(
                                 "{path}: SYMMETRY permutes field {n} of a record with over 64 shapes, which is not supported"
-                            ));
+                            ).into());
                         }
                         let mask = has
                             .iter()
@@ -766,10 +770,9 @@ impl<'a> Emit<'a, '_> {
             }
         }
         let key = |b: u32| -> R<u32> {
-            kb.get(b as usize)
-                .copied()
-                .flatten()
-                .ok_or_else(|| format!("{path}: bit {b} of a member is not in its order key"))
+            kb.get(b as usize).copied().flatten().ok_or_else(|| {
+                format!("{path}: bit {b} of a member is not in its order key").into()
+            })
         };
         // a field the key holds in a run of bits, as the code does
         let run = |p: &Pos| -> R<u32> {
@@ -778,7 +781,7 @@ impl<'a> Emit<'a, '_> {
                 if key(p.off + k)? != d + k {
                     return Err(format!(
                         "{path}: SYMMETRY remaps a field of a member that its order key does not hold whole"
-                    ));
+                    ).into());
                 }
             }
             Ok(d)
@@ -806,7 +809,8 @@ impl<'a> Emit<'a, '_> {
         if !e.dyns.is_empty() {
             return Err(format!(
                 "{path}: SYMMETRY over a sparse set of interned values is not supported"
-            ));
+            )
+            .into());
         }
         let (shifts, looks) = (e.shifts, e.looks);
         for (a, b) in ps.iter().zip(qs) {
@@ -855,24 +859,24 @@ impl<'a> Emit<'a, '_> {
             (Lay::Leaf(_, t), Lay::Leaf(_, t2)) if encoding(t) != encoding(t2) => {
                 return Err(format!(
                     "{path}: its type differs from its symmetric image's ({t:?} against {t2:?}), so SYMMETRY does not apply"
-                ));
+                ).into());
             }
             (Lay::Sparse(t, ..), Lay::Sparse(t2, ..)) if encoding(t) != encoding(t2) => {
                 return Err(format!(
                     "{path}: its type differs from its symmetric image's ({t:?} against {t2:?}), so SYMMETRY does not apply"
-                ));
+                ).into());
             }
             (Lay::Set(u, _), Lay::Set(u2, _)) if u != u2 => {
                 return Err(format!(
                     "{path}: a set over a different universe than its symmetric image's, so SYMMETRY does not apply"
-                ));
+                ).into());
             }
             (Lay::Rec(fs), Lay::Rec(gs))
                 if fs.len() != gs.len() || fs.iter().zip(gs).any(|((n, _), (m, _))| n != m) =>
             {
                 return Err(format!(
                     "{path}: record fields differ from its symmetric image's, so SYMMETRY does not apply"
-                ));
+                ).into());
             }
             (Lay::Leaf(a, t), Lay::Leaf(b, _)) => {
                 self.leaf(t, &Span::one(*a), &Span::one(*b), &[], moved, path)?
@@ -881,7 +885,7 @@ impl<'a> Emit<'a, '_> {
                 if encoding(t) != encoding(t2) {
                     return Err(format!(
                         "{path}: its type differs from its symmetric image's ({t:?} against {t2:?}), so SYMMETRY does not apply"
-                    ));
+                    ).into());
                 }
                 let (a, b) = (Span { parts: ps.clone() }, Span { parts: qs.clone() });
                 self.leaf(t, &a, &b, &[], moved, path)?;
@@ -891,7 +895,7 @@ impl<'a> Emit<'a, '_> {
                 if (moved || !is_id(&m)) && !self.cache.univ_comparable(u) {
                     return Err(format!(
                         "{path}: SYMMETRY may compare sets with incomparable elements in TLC, which the packed canonicalizer does not reproduce"
-                    ));
+                    ).into());
                 }
                 for (i, j) in m.iter().enumerate() {
                     let a = at(&ps[i / 64], (i % 64) as u32, 1);
@@ -902,13 +906,13 @@ impl<'a> Emit<'a, '_> {
             (Lay::Map { keys: u, .. }, Lay::Map { keys: u2, .. }) if u != u2 => {
                 return Err(format!(
                     "{path}: a function over different keys than its symmetric image's, so SYMMETRY does not apply"
-                ));
+                ).into());
             }
             // values copy bit for bit, so both maps must store them the same way
             (Lay::Map { val: t, .. }, Lay::Map { val: t2, .. }) if encoding(t) != encoding(t2) => {
                 return Err(format!(
                     "{path}: its values' type differs from its symmetric image's ({t:?} against {t2:?}), so SYMMETRY does not apply"
-                ));
+                ).into());
             }
             (
                 Lay::Map {
@@ -931,7 +935,7 @@ impl<'a> Emit<'a, '_> {
                     if !self.cache.univ_comparable_dom(keys) {
                         return Err(format!(
                             "{path}: SYMMETRY may compare functions with incomparable domain keys in TLC, which the packed canonicalizer does not reproduce"
-                        ));
+                        ).into());
                     }
                     self.check_comparable_ty(val, path)?;
                 }
@@ -944,7 +948,8 @@ impl<'a> Emit<'a, '_> {
                     (false, t) => {
                         return Err(format!(
                             "{path}: SYMMETRY over function values of {t:?} is not supported"
-                        ));
+                        )
+                        .into());
                     }
                 };
                 let bit = |ps: &[Pos], i: usize| at(&ps[i / 64], (i % 64) as u32, 1);
@@ -988,7 +993,7 @@ impl<'a> Emit<'a, '_> {
                     }
                 } else {
                     let Ty::Sparse { elem, .. } = &**t else {
-                        return Err(format!("{path}: a sparse set's layout of {t:?}"));
+                        return Err(format!("{path}: a sparse set's layout of {t:?}").into());
                     };
                     self.sparse(elem, ps, qs, path)?;
                     // a permuted member's key can land anywhere among the others', so the
@@ -1014,7 +1019,7 @@ impl<'a> Emit<'a, '_> {
                     self.mv(a, b, moved || k2 != *k, &format!("{path}[{k}]"))?;
                 }
             }
-            _ => return Err(format!("{path}: layouts differ under SYMMETRY")),
+            _ => return Err(format!("{path}: layouts differ under SYMMETRY").into()),
         }
         Ok(())
     }
@@ -2157,7 +2162,8 @@ pub(crate) mod test_support {
                         return Err(format!(
                             "{s:x?} and its image {:x?} have least images {want:x?} and {other:x?}",
                             g.apply(s, &flat)
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -2166,7 +2172,8 @@ pub(crate) mod test_support {
                 if factored {
                     return Err(format!(
                         "{s:x?}: least image {want:x?}, found factor by factor {stepwise:x?}"
-                    ));
+                    )
+                    .into());
                 }
                 naive_misses += 1;
             }
@@ -2221,7 +2228,8 @@ mod tests {
         let err = canon_src(&layout(sparse(1, 10000)), &group)
             .expect_err("sparse sets of different encodings must be refused");
         assert!(
-            err.contains("f[a]: its type differs from its symmetric image's"),
+            err.message()
+                .contains("f[a]: its type differs from its symmetric image's"),
             "{err}"
         );
         // the same encoding at both keys copies slot by slot

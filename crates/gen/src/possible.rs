@@ -723,7 +723,7 @@ struct State {
     /// Its variables and any that cannot be read as the model holds them
     over: Rc<Over>,
     /// Its unreadable variables, shared when this state is the primed target of an action
-    unreadable_next: Rc<BTreeMap<String, String>>,
+    unreadable_next: Rc<BTreeMap<String, crate::cv::Fault>>,
     held: Option<Vec<Option<bool>>>,
 }
 
@@ -744,9 +744,9 @@ impl State {
         // read as the model read it, its sets held as TLC holds them; a predicate refuses
         // where it reads a variable whose places the model's reps do not follow
         let mut over = g.read_printed_state(&cvs);
-        let unreadable: BTreeMap<String, String> = std::mem::take(&mut over.unreadable)
+        let unreadable: BTreeMap<String, crate::cv::Fault> = std::mem::take(&mut over.unreadable)
             .into_iter()
-            .map(|(v, m)| (v.clone(), format!("a witness log state's {v}: {m}")))
+            .map(|(v, m)| (v.clone(), format!("a witness log state's {v}: {m}").into()))
             .collect();
         over.unreadable = unreadable.clone();
         Ok(Self {
@@ -807,7 +807,7 @@ fn holds(
     pred: &Pred,
     cur: &Rc<Over>,
     next: &BTreeMap<String, V>,
-    unreadable_next: &Rc<BTreeMap<String, String>>,
+    unreadable_next: &Rc<BTreeMap<String, crate::cv::Fault>>,
 ) -> Result<bool, Uncounted> {
     let fails = |why: &str| {
         Uncounted::Stops(Stop {
@@ -840,10 +840,10 @@ fn holds(
     }
     let v = v.map_err(|m| match crate::cv::eval_message(&m) {
         Some(m) => fails(m),
-        None => unknown(&m),
+        None => unknown(m.message()),
     })?;
     if let Some(f) = cx.failed.take() {
-        return Err(fails(&f.message));
+        return Err(fails(f.message()));
     }
     // TLC prints, and sets its registers, as it explores, which a count after the run cannot
     if g.builtins.skipped_prints() > skipped

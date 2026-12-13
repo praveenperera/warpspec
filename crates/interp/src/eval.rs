@@ -1705,6 +1705,7 @@ impl<'p> Machine<'p> {
                     | Fault::Sourced(why)
                     | Fault::Undefined(why)
                     | Fault::Module(why)
+                    | Fault::Arithmetic(_, why)
                     | Fault::Overflow(why)
                     | Fault::Assert(why),
                 ) if !reducible && set.is_set() => {
@@ -1815,6 +1816,7 @@ impl<'p> Machine<'p> {
                         | Fault::Sourced(_)
                         | Fault::Undefined(_)
                         | Fault::Module(_)
+                        | Fault::Arithmetic(_, _)
                         | Fault::Overflow(_)
                         | Fault::Assert(_),
                     ) => {
@@ -2291,6 +2293,7 @@ impl<'p> Machine<'p> {
                 | Fault::Sourced(why)
                 | Fault::Undefined(why)
                 | Fault::Module(why)
+                | Fault::Arithmetic(_, why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why)
                 | Fault::MaybeEval(why),
@@ -3182,14 +3185,16 @@ impl<'p> Machine<'p> {
             return f(env, keys);
         };
         let set = &sets[0];
-        let go =
-            |x: &Value, keys: &mut Vec<Value>, f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>| {
-                let env2 = push(env, bind_slots(b, x)?);
-                keys.push(x.clone());
-                let more = self.each_binding_keys(rest, &sets[1..], &env2, keys, f)?;
-                keys.pop();
-                Ok(more)
-            };
+        let go = |x: &Value,
+                  keys: &mut Vec<Value>,
+                  f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>|
+         -> R<bool> {
+            let env2 = push(env, bind_slots(b, x)?);
+            keys.push(x.clone());
+            let more = self.each_binding_keys(rest, &sets[1..], &env2, keys, f)?;
+            keys.pop();
+            Ok(more)
+        };
         let budget = self.budget();
         let members = Members::normalized(set, budget)?;
         for i in 0..members.len() {
@@ -3627,6 +3632,7 @@ fn lazily<T>(r: R<T>, what: &str) -> R<T> {
         | Fault::Sourced(why)
         | Fault::Undefined(why)
         | Fault::Module(why)
+        | Fault::Arithmetic(_, why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::unsupported(format!(
             "an error in {what}, which TLC evaluates only where it is used: {why}"
@@ -4342,6 +4348,7 @@ fn unbuilt_at(f: &Value, k: &Value, e: Fault) -> Fault {
         | Fault::Sourced(_)
         | Fault::Undefined(_)
         | Fault::Module(_)
+        | Fault::Arithmetic(_, _)
         | Fault::Assert(_)
             if f.unbuilt() =>
         {

@@ -23,6 +23,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
+use warpspec_value::ArithmeticFault;
+use warpspec_value::integer::{Division, floor_quotient, power};
+use warpspec_value::{Carried, DeferredFault, Fault, Obligation, ObligationSet, Site as ProofSite};
 
 mod cycle;
 pub mod dynv;
@@ -893,7 +896,7 @@ impl PredRaise {
 
     /// The message of a TLC error `m` raised in this scope, or None where it stops the run
     /// without an answer
-    fn message(self, m: String) -> Option<String> {
+    fn message(self, m: crate::cv::Fault) -> Option<crate::cv::Fault> {
         match self {
             Self::Own => Some(m),
             Self::Member => Some(as_core_error(m)),
@@ -904,7 +907,7 @@ impl PredRaise {
 
 /// The TLC error `m` as TLC's core error, as `SetPredValue.member` raises a standard module's
 /// error it meets; any other message as it is
-pub(crate) fn as_core_error(m: String) -> String {
+pub(crate) fn as_core_error(m: crate::cv::Fault) -> crate::cv::Fault {
     match crate::cv::eval_message(&m) {
         Some(why) => crate::cv::eval_error(why.to_string()),
         None => m,
@@ -1234,44 +1237,26 @@ impl std::fmt::Display for Stmt {
 /// The TLC evaluation error that ended a staged branch, keeping its message and TLC exception
 /// class together so explain and witness passes never re-parse or default the class
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BranchFailure {
-    pub message: String,
-    pub kind: crate::cv::EvalErrorKind,
-}
+pub struct BranchFailure(DeferredFault);
 
 impl BranchFailure {
     pub fn core(message: String) -> Self {
-        Self {
-            message,
-            kind: crate::cv::EvalErrorKind::Core,
-        }
+        Self(DeferredFault::Eval(message))
     }
-
-    pub fn from_eval(m: &str) -> Option<Self> {
-        Some(Self {
-            message: crate::cv::eval_message(m)?.to_string(),
-            kind: crate::cv::EvalErrorKind::of(m),
-        })
+    pub fn from_eval(m: &Fault) -> Option<Self> {
+        DeferredFault::of(m).map(Self)
     }
-
-    pub fn into_eval_error(self) -> String {
-        match self.kind {
-            crate::cv::EvalErrorKind::Module => crate::cv::module_error(self.message),
-            crate::cv::EvalErrorKind::Core | crate::cv::EvalErrorKind::Assert => {
-                crate::cv::eval_error(self.message)
-            }
-        }
+    pub fn into_eval_error(self) -> Fault {
+        self.0.into_fault()
     }
-
+    pub fn message(&self) -> &str {
+        self.0.message()
+    }
+    pub fn kind(&self) -> crate::cv::EvalErrorKind {
+        self.0.eval_error_kind()
+    }
     pub fn check_kind(&self) -> Kind {
-        match self.kind {
-            crate::cv::EvalErrorKind::Assert => Kind::Assert,
-            crate::cv::EvalErrorKind::Module => Kind::Error(Raise::Module),
-            crate::cv::EvalErrorKind::Core if is_unassigned_prime_msg(&self.message) => {
-                Kind::Error(Raise::Undefined)
-            }
-            crate::cv::EvalErrorKind::Core => Kind::Error(Raise::Core),
-        }
+        eval_error_check_kind(&self.0.to_fault())
     }
 }
 
@@ -1420,7 +1405,7 @@ pub struct Cx {
     pub over: Option<Rc<Over>>,
     /// Primed variables of a printed next state that could not be read as the model holds
     /// them, which `assigns` leaves out: reading one refuses
-    pub unreadable_next: Rc<BTreeMap<String, String>>,
+    pub unreadable_next: Rc<BTreeMap<String, crate::cv::Fault>>,
     /// in the second action of `A \\cdot B`, which may not compose again
     pub cdot_second: bool,
     /// The index in `checks` from which they are raised inside an action composition
@@ -1567,6 +1552,21 @@ pub(crate) enum DomEagerness {
     Lazy,
     /// No bound is known lazy, but at least one bound's reducibility is unknown statically
     Unknown,
+}
+impl DomEagerness {
+    fn of(sets: &Carried<Vec<V>>) -> Self {
+        if sets
+            .obligations()
+            .iter()
+            .any(|o| matches!(o, Obligation::Forced(_)))
+        {
+            Self::Lazy
+        } else if sets.as_ref().finish().is_ok() {
+            Self::Eager
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
 impl Cx {
@@ -2263,7 +2263,7 @@ pub struct Memo {
 pub(crate) struct ExceptMeta {
     pub(crate) at_lazy: Option<LazyDom>,
     pub(crate) at_origins: OriginTree,
-    pub(crate) at_materialized: bool,
+    pub(crate) at_obligations: ObligationSet,
     pub(crate) rhs_lazy: Option<Option<LazyDom>>,
     pub(crate) rhs_orig: Option<OriginTree>,
 }
@@ -2765,7 +2765,7 @@ pub enum Bind<'a> {
 
 pub struct Frame<'a> {
     name: String,
-    b: Bind<'a>,
+    b: Carried<Bind<'a>>,
     /// For a name bound to a set enumeration TLC cannot sort, its members in the order the
     /// spec wrote them, which is the order TLC holds and scans it in
     written: Option<Rc<[CV]>>,
@@ -2776,9 +2776,6 @@ pub struct Frame<'a> {
     origins: OriginTree,
     /// Known TLC set representation of a `Bind::Val` set binding, if any
     set_rep: Option<SetRep>,
-    /// Whether every function held directly or nested inside a `Bind::Val` / `Bind::At`
-    /// binding is guaranteed materialized (`FcnRcdValue` / `TupleValue` / `RecordValue`) in TLC
-    deep_materialized: bool,
 }
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
@@ -3037,7 +3034,7 @@ pub(crate) enum ExceptVal<'a> {
     LazyCons {
         env: Env<'a>,
         cons: Cons<'a>,
-        sets: Vec<V>,
+        sets: Carried<Vec<V>>,
         intv: Intv,
     },
     Branches(Vec<(V, ExceptVal<'a>)>),
@@ -3151,38 +3148,60 @@ thread_local! {
 }
 
 pub fn bind<'a>(env: &Env<'a>, name: &str, b: Bind<'a>) -> Env<'a> {
-    bind_with_meta(env, name, b, OriginTree::default(), None, None)
+    bind_with_meta(
+        env,
+        name,
+        lowered(b, None),
+        OriginTree::default(),
+        None,
+        None,
+    )
 }
 
-fn bind_with_origins<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, origins: OriginTree) -> Env<'a> {
-    bind_with_meta(env, name, b, origins, None, None)
+/// A binding with no proof must stay opaque even if lowering made its function look listed
+fn unknown_materialization() -> ObligationSet {
+    ObligationSet::one(Obligation::unproven(
+        ProofSite::new("bound value"),
+        "nested functions may still be lazy",
+    ))
 }
 
-fn bind_at_val<'a>(env: &Env<'a>, v: V, deep_materialized: bool) -> Env<'a> {
-    bind_val(env, "@", v, deep_materialized)
+fn lowered<'a>(b: Bind<'a>, owed: Option<&ObligationSet>) -> Carried<Bind<'a>> {
+    if owed.is_some_and(ObligationSet::is_empty)
+        || matches!(
+            &b,
+            Bind::Lazy(..)
+                | Bind::Op(..)
+                | Bind::Val(
+                    V::I(_) | V::B(_) | V::C(CV::Int(_) | CV::Bool(_) | CV::Str(_) | CV::Model(_))
+                )
+        )
+    {
+        return Carried::pure(b);
+    }
+    Carried::new(b, owed.cloned().unwrap_or_else(unknown_materialization))
 }
 
-fn bind_val<'a>(env: &Env<'a>, name: &str, v: V, deep_materialized: bool) -> Env<'a> {
+fn bind_at_val<'a>(env: &Env<'a>, v: V, owed: ObligationSet) -> Env<'a> {
     let id = FRAMES.with(|n| {
         n.set(n.get() + 1);
         n.get()
     });
     Some(Rc::new(Frame {
-        name: name.to_string(),
-        b: Bind::Val(v),
+        name: "@".to_string(),
+        b: Carried::new(Bind::Val(v), owed),
         written: None,
         up: env.clone(),
         id,
         origins: OriginTree::default(),
         set_rep: None,
-        deep_materialized,
     }))
 }
 
 fn bind_with_meta<'a>(
     env: &Env<'a>,
     name: &str,
-    b: Bind<'a>,
+    b: Carried<Bind<'a>>,
     origins: OriginTree,
     set_rep: Option<SetRep>,
     written: Option<Rc<[CV]>>,
@@ -3199,7 +3218,6 @@ fn bind_with_meta<'a>(
         id,
         origins,
         set_rep,
-        deep_materialized: false,
     }))
 }
 
@@ -3213,7 +3231,7 @@ pub(crate) fn frame_id(env: &Env<'_>) -> u64 {
 /// per evaluation, so two calls with the same argument read a register or draw apart; an
 /// action's is the scope it was written in, as it caches no volatile read
 fn lazy_scope(f: &Frame<'_>) -> u64 {
-    match &f.b {
+    match f.b.value() {
         Bind::Lazy(_, _, LazyFrom::Expr) => f.id,
         Bind::Lazy(_, e, _) => frame_id(e),
         _ => f.id,
@@ -3224,7 +3242,7 @@ fn lazy_scope(f: &Frame<'_>) -> u64 {
 /// adds at each call to bind a recursive LET operator to itself, so every call shares it
 pub(crate) fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
     match env {
-        Some(f) if matches!(&f.b, Bind::Op(_, _, b, _) if std::ptr::eq(*b, body)) => {
+        Some(f) if matches!(f.b.value(), Bind::Op(_, _, b, _) if std::ptr::eq(*b, body)) => {
             frame_id(&f.up)
         }
         _ => frame_id(env),
@@ -3235,16 +3253,18 @@ pub(crate) fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
 /// where the read is reached, as when a conjunct reads `v'` before a later one assigns it,
 /// in Next, ENABLED or the first action of a composition a property or invariant tests;
 /// Init reads no primes
-fn unassigned_prime(cx: &Cx, v: &str) -> String {
+fn unassigned_prime(cx: &Cx, v: &str) -> crate::cv::Fault {
     if !cx.init {
-        eval_error(format!("{UNDEFINED_IDENT}{v}{UNDEFINED_IDENT_END}"))
+        Fault::undefined_identifier(v)
+    } else if cx.witness {
+        Fault::eval(format!("{v}' read before it is assigned"))
     } else {
-        format!("{v}' read before it is assigned")
+        Fault::unsupported(format!("{v}' read before it is assigned"))
     }
 }
 
 pub fn lookup<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Bind<'a>> {
-    lookup_frame(env, name).map(|f| &f.b)
+    lookup_frame(env, name).map(|f| f.b.value())
 }
 
 /// How many frames the run has made, which orders a frame against an `ENABLED`
@@ -3265,22 +3285,29 @@ fn take_bound_const<'a>(env: Env<'a>, b: &Bound) -> Result<CV, Env<'a>> {
     let Some(f) = env else {
         return Err(None);
     };
-    if b.tuple || f.name != b.names[0] || !matches!(f.b, Bind::Val(V::C(_))) {
+    if b.tuple
+        || f.name != b.names[0]
+        || !f.b.obligations().is_empty()
+        || !matches!(f.b.value(), Bind::Val(V::C(_)))
+    {
         return Err(Some(f));
     }
     match Rc::try_unwrap(f) {
-        Ok(Frame {
-            b: Bind::Val(V::C(c)),
-            ..
-        }) => Ok(c),
-        Ok(_) => unreachable!("checked a constant above"),
+        Ok(frame) => match frame
+            .b
+            .finish()
+            .expect("checked the binding has no obligations")
+        {
+            Bind::Val(V::C(c)) => Ok(c),
+            _ => unreachable!("checked a constant above"),
+        },
         Err(f) => Err(Some(f)),
     }
 }
 
 /// What `name` is bound to in `env`, with the scope [`lazy_scope`] caches a lazy binding in
 pub(crate) fn lookup_scoped<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<(&'e Bind<'a>, u64)> {
-    lookup_frame(env, name).map(|f| (&f.b, lazy_scope(f)))
+    lookup_frame(env, name).map(|f| (f.b.value(), lazy_scope(f)))
 }
 
 fn lookup_frame<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Frame<'a>> {
@@ -3657,43 +3684,15 @@ pub fn overflow_text(x: i64, op: &str, y: i64) -> String {
     }
 }
 
-/// The message of TLC's integer overflow error, which `--explain-error` reports and the CLI
-/// recognizes
-pub const OVERFLOW_PREFIX: &str = "Overflow when computing ";
-
-/// The generator's words for a constant integer operation it cannot compute, such as a
-/// division by zero, before the operation
-pub const INT_UNDEFINED: &str = "integer overflow or division by zero in ";
-
-/// TLC's error for `0^0`
-pub const ZERO_POW: &str = "0^0 is undefined.";
-
-/// TLC's error for a negative exponent, followed by the exponent on a line of its own
-pub const NEG_EXPONENT: &str =
-    "The second argument of ^ should be a natural number, but instead it is:";
-
-/// Whether `m` is one of TLC's errors in its 32-bit integer arithmetic, which `--tlc-ints`
-/// checks as the model runs and the CLI reports with TLC's code
-/// TLC's error for a primed variable Next reads before it assigns it, around the name
-const UNDEFINED_IDENT: &str = "In evaluation, the identifier ";
-const UNDEFINED_IDENT_END: &str = " is either undefined or not an operator.";
-
-/// Whether the bare error message `m` (without the `EVAL_ERROR` prefix) is TLC's
-/// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR` error for an unassigned primed variable
-pub fn is_unassigned_prime_msg(m: &str) -> bool {
-    m.strip_prefix(UNDEFINED_IDENT)
-        .and_then(|m| m.strip_suffix(UNDEFINED_IDENT_END))
-        .is_some_and(|v| !v.is_empty() && !v.contains(char::is_whitespace))
-}
-
 /// Whether `m` is TLC's error for a primed variable Next reads before it assigns it, which
 /// the spec raises wherever the read is reached, so it fails the branch with no guard too
-pub fn is_unassigned_prime(m: &str) -> bool {
-    crate::cv::eval_message(m).is_some_and(is_unassigned_prime_msg)
+pub fn is_unassigned_prime(m: &crate::cv::Fault) -> bool {
+    matches!(m, crate::cv::Fault::Undefined(_))
 }
 
-pub fn is_int_error(m: &str) -> bool {
-    m.starts_with(OVERFLOW_PREFIX) || m == ZERO_POW || m.starts_with(NEG_EXPONENT)
+pub fn is_int_error(fault: &Fault) -> bool {
+    matches!(fault, Fault::Overflow(_))
+        || matches!(fault, Fault::Arithmetic(ArithmeticFault::InvalidPower, _))
 }
 
 /// The most values of a runtime key `[x \in S |-> e][k]` evaluates e at, each under the test
@@ -3915,7 +3914,7 @@ fn bv(v: &V) -> R<String> {
     match v {
         V::C(CV::Bool(b)) => Ok(b.to_string()),
         V::B(c) => Ok(c.clone()),
-        _ => Err(format!("expected a boolean, got {v:?}")),
+        _ => Err(format!("expected a boolean, got {v:?}").into()),
     }
 }
 
@@ -3951,11 +3950,11 @@ impl Mult {
             match v {
                 // a slot whose count is 0 builds nothing, so its guard drops it before here
                 V::C(CV::Int(n)) if *n < 1 => {
-                    return Err(format!("a branch count of {n} on a slot that builds"));
+                    return Err(format!("a branch count of {n} on a slot that builds").into());
                 }
                 V::C(CV::Int(n)) => c = c.saturating_mul(*n).min(MULT_CAP),
                 V::I(code) => rt.push(code.clone()),
-                _ => return Err(format!("expected an integer branch count, got {v:?}")),
+                _ => return Err(format!("expected an integer branch count, got {v:?}").into()),
             }
         }
         let packed = |c: i64| u32::try_from(c).ok().filter(|_| c <= MULT_MAX).unwrap_or(0);
@@ -4024,7 +4023,7 @@ impl IntArg {
     }
 
     /// The evaluation error for `what`, a value that is no integer
-    fn error(self, what: String) -> String {
+    fn error(self, what: String) -> crate::cv::Fault {
         match self {
             Self::Checked => crate::cv::module_error(what),
             Self::Cast => crate::cv::eval_error(what),
@@ -4045,7 +4044,7 @@ fn int_arg(v: &V, arg: IntArg) -> R<String> {
         // TLC stops on a constant or Boolean that is no integer where it needs one, as in
         // `TRUE + 1`
         V::C(_) | V::B(_) => Err(arg.error(format!("expected an integer, got {v:?}"))),
-        _ => Err(format!("expected an integer, got {v:?}")),
+        _ => Err(format!("expected an integer, got {v:?}").into()),
     }
 }
 
@@ -4059,18 +4058,6 @@ pub fn int_lit(i: i64) -> String {
     } else {
         format!("{i}i64")
     }
-}
-
-/// TLC's `\div`, which rounds the quotient toward minus infinity for either sign of the
-/// divisor; `None` for a zero divisor or an i64 overflow
-fn div_floor(x: i64, y: i64) -> Option<i64> {
-    let q = x.checked_div_euclid(y)?;
-    // Euclid's remainder is never negative, so past a negative divisor it rounds q up
-    Some(if y < 0 && x.rem_euclid(y) != 0 {
-        q - 1
-    } else {
-        q
-    })
 }
 
 pub fn is_const(v: &V) -> bool {
@@ -5589,7 +5576,7 @@ fn stops(a: Top, b: Top) -> bool {
     clash(a, b) == Some(Clash::Error)
 }
 /// The evaluation error TLC raises comparing `a` with `b`
-fn clash_error(a: &V, b: &V) -> String {
+fn clash_error(a: &V, b: &V) -> crate::cv::Fault {
     // TLC's AnyValue raises its own message, naming the value it was compared with
     let any = |v: &V| matches!(v, V::C(c) if c.is_any());
     if any(a) || any(b) {
@@ -5643,7 +5630,7 @@ impl TlcOrder {
 
     /// Notes string `s`, which TLC made, and so interned, `at`
     pub fn intern(&self, s: &str, at: crate::cv::MadeAt) -> R<()> {
-        self.inner.intern(s, at)
+        self.inner.intern(s, at).map_err(Into::into)
     }
 
     /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
@@ -6189,7 +6176,7 @@ fn stop_rows<'c>(
                         let part: Vec<usize> = js
                             .iter()
                             .copied()
-                            .filter(|&j| matches!(cv_tlc_eq(&all_x[i], &all_y[j], ord), Err(m) if m.starts_with(crate::cv::EVAL_ERROR)))
+                            .filter(|&j| matches!(cv_tlc_eq(&all_x[i], &all_y[j], ord), Err(m) if m.is_tlc_error()))
                             .collect();
                         if !part.is_empty() {
                             by.entry(part).or_default().push(i);
@@ -6341,7 +6328,7 @@ fn set_empty(c: &CV, ord: &TlcOrder) -> R<bool> {
             // TLC lists these to find
             Sym::Cup(_) | Sym::Diff(..) | Sym::Perms(_) | Sym::Unlisted(_) => c.elems()?.is_empty(),
         },
-        _ => return Err(format!("{c} is not a set")),
+        _ => return Err(format!("{c} is not a set").into()),
     })
 }
 
@@ -6563,42 +6550,37 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         r.map_err(crate::cv::demote_module_err)
     }
 
-    /// How eagerly TLC evaluates `[x \in S |-> e]`'s body when constructing it outside a direct
-    /// application (`!EvalControl.isKeepLazy`)
-    pub(crate) fn func_dom_eagerness(
+    /// Capture the domain proof before any lazy constructor can change scope
+    fn carry_domains(
         &self,
         cx: &Cx,
         env: &Env<'a>,
         bounds: &'a [Bound],
-        sets: &[V],
-    ) -> DomEagerness {
-        let mut all_eager = true;
-        for (b, s) in bounds.iter().zip(sets) {
+        sets: Vec<V>,
+    ) -> Carried<Vec<V>> {
+        assert_eq!(bounds.len(), sets.len());
+        let mut owed = ObligationSet::new();
+        for (b, s) in bounds.iter().zip(&sets) {
+            if b.shares_set {
+                continue;
+            }
             let syn = self.set_rep_in(cx, env, &b.set);
             if self.v_set_rep(s) == SetRep::Lazy || syn == Some(SetRep::Lazy) {
-                return DomEagerness::Lazy;
-            }
-            let known_reducible = syn.is_some_and(SetRep::reducible)
-                || matches!(
-                    s,
-                    V::X(sx)
-                        if matches!(
-                            &**sx,
-                            SetX::Tagged {
-                                rep: TaggedSet::Interval | TaggedSet::EnumOrInterval,
-                                ..
-                            }
-                        )
-                );
-            if !known_reducible {
-                all_eager = false;
+                owed = owed.with(Obligation::Forced(ProofSite::new("lazy function domain")));
+            } else if !syn.is_some_and(SetRep::reducible)
+                && !matches!(
+                    s, V::X(sx) if matches!(&**sx, SetX::Tagged {
+                        rep: TaggedSet::Interval | TaggedSet::EnumOrInterval, ..
+                    })
+                )
+            {
+                owed = owed.with(Obligation::unproven(
+                    ProofSite::new("function domain"),
+                    "TLC may defer the function body",
+                ));
             }
         }
-        if all_eager {
-            DomEagerness::Eager
-        } else {
-            DomEagerness::Unknown
-        }
+        Carried::new(sets, owed)
     }
 
     /// Evaluates a `[x \in S |-> e]` body when materializing the function:
@@ -6633,11 +6615,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                          which TLC evaluates only where it is forced"
                             .into(),
                     ),
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Err(format!(
+                    Err(m) if m.is_tlc_error() => Err(format!(
                         "an error in a function constructor whose domain may be lazy in TLC, \
                          which TLC evaluates only where it is forced: {}",
-                        crate::cv::unmarked(&m)
-                    )),
+                        m.message()
+                    )
+                    .into()),
                     Err(m) => Err(m),
                 }
             }
@@ -6868,7 +6851,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(match a {
             V::C(CV::Bool(b)) => V::C(CV::Bool(!b)),
             V::B(c) => V::B(self.t(cx, "bool", format!("!{c}"))),
-            _ => return Err(format!("~ of a non-boolean {a:?}")),
+            _ => return Err(format!("~ of a non-boolean {a:?}").into()),
         })
     }
 
@@ -7054,7 +7037,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         if let (V::C(CV::Int(x)), V::C(CV::Int(y))) = (&a, &b) {
             let (x, y) = (*x, *y);
-            let ovf = || crate::cv::module_error(format!("{INT_UNDEFINED}{x} {op} {y}"));
+            let ovf = || Fault::integer_overflow(&overflow_text(x, op, y));
             // TLC's integers are 32-bit, and leaving that range is its error; it computes
             // 0 - x for a negated x, and reports that as --x
             let fit = |r: i64| {
@@ -7063,35 +7046,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         (0, "-") if neg => format!("-{y}"),
                         _ => overflow_text(x, op, y),
                     };
-                    crate::cv::module_error(format!("{OVERFLOW_PREFIX}{text}"))
+                    crate::cv::Fault::integer_overflow(&text)
                 })
             };
             return Ok(V::C(match op {
                 "+" => CV::Int(fit(x.checked_add(y).ok_or_else(ovf)?)?),
                 "-" => CV::Int(fit(x.checked_sub(y).ok_or_else(ovf)?)?),
                 "*" => CV::Int(fit(x.checked_mul(y).ok_or_else(ovf)?)?),
-                "\\div" => CV::Int(fit(div_floor(x, y).ok_or_else(ovf)?)?),
-                "%" if y > 0 => CV::Int(x.rem_euclid(y)),
-                "%" => return Err(ovf()),
-                // TLC rejects a negative exponent before it looks at 0^0
-                "^" if y < 0 => {
-                    return Err(crate::cv::module_error(format!("{NEG_EXPONENT}\n{y}")));
-                }
-                "^" if x == 0 && y == 0 => {
-                    return Err(crate::cv::module_error(ZERO_POW.into()));
-                }
-                "^" => CV::Int(fit(match (x, u32::try_from(y)) {
-                    (0 | 1, _) => x,
-                    (-1, _) => 1 - 2 * (y % 2),
-                    // past i64 the result is past TLC's range too, which `fit` reports
-                    (_, Ok(e)) => x.checked_pow(e).unwrap_or(i64::MAX),
-                    (_, Err(_)) => i64::MAX,
-                })?),
+                "\\div" => CV::Int(Division::Quotient.eval(x, y)?),
+                "%" => CV::Int(Division::Modulo.eval(x, y)?),
+                "^" => CV::Int(power(x, y)?),
                 "<" => CV::Bool(x < y),
                 "<=" | "=<" | "\\leq" => CV::Bool(x <= y),
                 ">" => CV::Bool(x > y),
                 ">=" | "\\geq" => CV::Bool(x >= y),
-                _ => return Err(format!("unknown integer operator {op}")),
+                _ => return Err(format!("unknown integer operator {op}").into()),
             }));
         }
         let arg = IntArg::of_op(op);
@@ -7194,7 +7163,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // written as < and <= so either spelling of one comparison shares a temp
             ">" => V::B(self.t(cx, "bool", format!("{y} < {x}"))),
             ">=" | "\\geq" => V::B(self.t(cx, "bool", format!("{y} <= {x}"))),
-            _ => return Err(format!("integer operator {op} on runtime values")),
+            _ => return Err(format!("integer operator {op} on runtime values").into()),
         })
     }
 
@@ -7213,7 +7182,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // flooring is monotone in x, decreasing for a negative divisor
                 let r = match (ra, b) {
                     (Some((lo, hi)), V::C(CV::Int(d))) => {
-                        let (a, b) = (div_floor(lo, *d), div_floor(hi, *d));
+                        let (a, b) = (floor_quotient(lo, *d), floor_quotient(hi, *d));
                         a.zip(b).map(|(a, b)| (a.min(b), a.max(b)))
                     }
                     // flooring by a nonzero integer never grows the magnitude, and a zero
@@ -7377,7 +7346,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         Self::under(cx, &hit, true, |cx| self.eq_in(cx, &C(x.clone()), other));
                     let same = match same {
                         Ok(v) => v,
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        Err(m) if m.is_tlc_error() => {
                             self.check(cx, format!("{c} != {i}"), Kind::Error(Raise::Core));
                             continue;
                         }
@@ -7477,7 +7446,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             (Elems(_), _) | (_, Elems(_)) => {
                 return Err(format!(
                     "equality on a set literal whose runtime elements have no known range: {a:?} = {b:?}"
-                ));
+                ).into());
             }
             (X(p), X(q)) if let (SetX::Subset(s), SetX::Subset(t)) = (&**p, &**q) => {
                 return self.eq_in(cx, s, t);
@@ -7495,7 +7464,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             _ => {
                 let (Some(g), Some(h)) = (graph(a), graph(b)) else {
-                    return Err(format!("cannot compare {a:?} and {b:?}"));
+                    return Err(format!("cannot compare {a:?} and {b:?}").into());
                 };
                 let ka: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let kb: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
@@ -7614,7 +7583,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(match (a, b) {
             (C(x), C(y)) => match cv_tlc_eq(x, y, &self.order) {
                 Ok(e) => Tri::val(C(CV::Bool(e))),
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Tri::stop(),
+                Err(m) if m.is_tlc_error() => Tri::stop(),
                 Err(m) => return Err(m),
             },
             // integers and Booleans of one kind, which TLC compares by value
@@ -7635,7 +7604,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     match r {
                         Ok(true) => same.push(i),
                         Ok(false) => {}
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => stop.push(i),
+                        Err(m) if m.is_tlc_error() => stop.push(i),
                         Err(m) => return Err(m),
                     }
                 }
@@ -7760,7 +7729,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 let hit = self.and(cx, zero, V::B(c.clone()))?;
                                 err = self.or(cx, err, hit)?;
                             }
-                            Intv::Unknown => return Err(unknown_form("comparing with a record")),
+                            Intv::Unknown => {
+                                return Err(unknown_form("comparing with a record").into());
+                            }
                             Intv::No | Intv::Yes => {}
                         }
                     }
@@ -7814,7 +7785,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             _ => {
                 let (Some(g), Some(h)) = (graph(a), graph(b)) else {
-                    return Err(format!("cannot compare {a:?} and {b:?}"));
+                    return Err(format!("cannot compare {a:?} and {b:?}").into());
                 };
                 let ka: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let kb: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
@@ -7907,7 +7878,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         };
         match r {
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(Tri::stop()),
+            Err(m) if m.is_tlc_error() => Ok(Tri::stop()),
             r => r,
         }
     }
@@ -8007,7 +7978,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }) {
                 return Err(format!(
                     "comparing the set {c} with a set whose members TLC may fail to compare"
-                ));
+                )
+                .into());
             }
             return Ok(V::C(CV::Bool(false)));
         };
@@ -8051,7 +8023,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .collect();
             if !rec_is.is_empty() && !tup_js.is_empty() {
                 if b_empty_intv != Intv::Yes {
-                    return Err(unknown_form("when comparing sets"));
+                    return Err(unknown_form("when comparing sets").into());
                 }
                 stops.push((rec_is, tup_js));
             }
@@ -8261,7 +8233,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let g = bv(&acc)?;
                 match Self::under(cx, &g, true, next) {
                     Ok(v) => self.and(cx, acc, v),
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         self.check(cx, format!("!({g})"), Kind::Error(Raise::Core));
                         Ok(V::C(CV::Bool(false)))
                     }
@@ -8330,7 +8302,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     V::B(self.t(cx, "bool", format!("matches!({c}, {})", has.join(" | "))))
                 }
             }
-            _ => return Err(format!("field set {shape:?}")),
+            _ => return Err(format!("field set {shape:?}").into()),
         })
     }
 
@@ -8464,7 +8436,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 match self.fcn_repr(other).interval() {
                     Intv::No => vec![(V::C(CV::Bool(true)), Other::Len(0))],
                     Intv::Yes => vec![(V::C(CV::Bool(true)), Other::Len(1))],
-                    _ => return Err(unknown_form("comparing with a record")),
+                    _ => return Err(unknown_form("comparing with a record").into()),
                 }
             }
             V::C(k) => vec![(V::C(CV::Bool(true)), Other::Const(k))],
@@ -8475,7 +8447,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 let intv = repr.interval();
                 if var_left && intv == Intv::Unknown {
-                    return Err(unknown_form("comparing with a record"));
+                    return Err(unknown_form("comparing with a record").into());
                 }
                 let len = self.seq_len(cx, t, sc);
                 let mut out = Vec::new();
@@ -8628,7 +8600,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .iter()
                 .map(|have| {
                     let CV::Str(n) = have else {
-                        return Err("record shape with non-string field".to_string());
+                        return Err("record shape with non-string field".into());
                     };
                     let (_, v) = rf.iter().find(|(m, _)| m == n).ok_or("field of no shape")?;
                     Ok((n.clone(), v.clone()))
@@ -8643,7 +8615,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             let inside = match inside {
                 Ok(v) => v,
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                Err(m) if m.is_tlc_error() => {
                     stop_shapes.push(sh);
                     continue;
                 }
@@ -9003,7 +8975,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // values of different kinds or shapes: an index into every value either
                     // side may take
                     let (Some(pa), Some(pb)) = (possible(self, &a), possible(self, &b)) else {
-                        return Err(format!("cannot select between {a:?} and {b:?}"));
+                        return Err(format!("cannot select between {a:?} and {b:?}").into());
                     };
                     let CV::Set(list) = CV::set(pa.into_iter().chain(pb).collect()) else {
                         unreachable!()
@@ -9052,11 +9024,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .map(|x| (C(x.clone()), C(CV::Bool(true))))
                     .collect(),
                 Elems(xs) => xs.iter().map(|x| (x.clone(), C(CV::Bool(true)))).collect(),
-                _ => return Err(format!("cannot select between {a:?} and {b:?}")),
+                _ => return Err(format!("cannot select between {a:?} and {b:?}").into()),
             };
             for (m, g) in ms {
                 if self.over_temps() {
-                    return Err(self.over_temps_err());
+                    return Err(self.over_temps_err().into());
                 }
                 let g = self.and(cx, arm.clone(), g)?;
                 if !matches!(g, C(CV::Bool(false))) {
@@ -9064,7 +9036,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if out.len() > MAX_RANGE {
                         return Err(format!(
                             "ranging over a runtime set of over {MAX_RANGE} candidates"
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -9113,7 +9086,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         };
         match r {
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 let ok = self.not(cx, reached.clone())?;
                 self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
                 Ok(V::C(CV::Bool(false)))
@@ -9150,7 +9123,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match v {
             V::C(x) => match u.idx.get(x) {
                 Some(i) => Ok(format!("{i}u64")),
-                None => Err(format!("{x} is outside the universe {:?}", u.list)),
+                None => Err(format!("{x} is outside the universe {:?}", u.list).into()),
             },
             V::E(w, c) if w == u => Ok(c.clone()),
             V::E(w, c) => {
@@ -9202,7 +9175,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     {
                         want(u, &rep);
                     }
-                    return Err(format!("expected a value of {:?}, got {v:?}", u.list));
+                    return Err(format!("expected a value of {:?}, got {v:?}", u.list).into());
                 };
                 ps.iter().for_each(|x| want(u, x));
                 if let (V::I(c), Some(CV::Int(lo)), Some(CV::Int(hi))) = (v, ps.first(), ps.last())
@@ -9484,7 +9457,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 Ok(ws)
             }
-            _ => Err(format!("expected a set, got {v:?}")),
+            _ => Err(format!("expected a set, got {v:?}").into()),
         }
     }
 
@@ -9599,7 +9572,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             | V::Map { .. }
             | V::RtFun(..)
             | V::Var(..) => Err(eval_error(format!("emptiness of non-set {v:?}"))),
-            _ => Err(format!("emptiness of non-set {v:?}")),
+            _ => Err(format!("emptiness of non-set {v:?}").into()),
         }
     }
 
@@ -9834,7 +9807,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             | V::Map { .. }
             | V::RtFun(..)
             | V::Var(..) => Err(eval_error(format!("IsFiniteSet of non-set {v:?}"))),
-            _ => Err(format!("IsFiniteSet of non-set {v:?}")),
+            _ => Err(format!("IsFiniteSet of non-set {v:?}").into()),
         }
     }
 
@@ -9879,7 +9852,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 "TLCEval of a runtime set that may have more than {bound} members, past \
                  -maxSetSize {}, which TLC lists or not depending on how it built the set",
                 self.read_builtins(|b| b.max_set_size())
-            )),
+            )
+            .into()),
         }
     }
 
@@ -9952,7 +9926,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     "of {walked} members, past -maxSetSize {}",
                     self.read_builtins(|b| b.max_set_size())
                 ),
-            )),
+            )
+            .into()),
             SetBuild::Unknown => Ok(res),
         }
     }
@@ -9989,7 +9964,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     "{x} \\cup {y}, past -maxSetSize {}, which TLC lists or keeps described \
                      depending on how it built {y}",
                     self.read_builtins(|b| b.max_set_size())
-                ))
+                )
+                .into())
             }
             "\\cap" => match (as_iv(x), as_iv(y)) {
                 (Some((a, b)), Some((c, d))) => {
@@ -10142,7 +10118,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let m = self.materialize(cx, s)?;
                 self.card(cx, &m)
             }
-            _ => Err(format!("Cardinality of {s:?}")),
+            _ => Err(format!("Cardinality of {s:?}").into()),
         }
     }
 
@@ -10452,7 +10428,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     return Err(format!(
                         "a set literal whose runtime elements have no known range: {v:?}"
-                    ));
+                    )
+                    .into());
                 };
                 let ws = self.to_mask(cx, v, &u)?;
                 Ok(V::Set(u, ws))
@@ -11138,7 +11115,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => Err(format!(
                 "{} on non-reducible set {iter:?}",
                 if keep_in { "\\cap" } else { "\\" }
-            )),
+            )
+            .into()),
         }
     }
 
@@ -11229,10 +11207,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // operand tested first, empty reducible returning the other operand directly)
             "\\cup" if !ra.reducible() || !rb.reducible() => {
                 if !surely_set(&a) {
-                    return Err(format!("union of a non-set {a:?}"));
+                    return Err(format!("union of a non-set {a:?}").into());
                 }
                 if !surely_set(&b) {
-                    return Err(format!("union of a non-set {b:?}"));
+                    return Err(format!("union of a non-set {b:?}").into());
                 }
                 let (first, second) = if ra.reducible() {
                     if self.is_const_empty(&a) {
@@ -11257,14 +11235,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // TLC's OPCODE_cap: two lazy operands stay a lazy SetCapValue
             "\\cap" if !ra.reducible() && !rb.reducible() => {
                 if !surely_set(&a) || !surely_set(&b) {
-                    return Err(format!("intersection of a non-set {a:?} and {b:?}"));
+                    return Err(format!("intersection of a non-set {a:?} and {b:?}").into());
                 }
                 return Ok(V::X(Box::new(SetX::Cap(Box::new(a), Box::new(b)))));
             }
             // TLC's OPCODE_setdiff: a lazy left operand stays a lazy SetDiffValue
             "\\" if !ra.reducible() => {
                 if !surely_set(&a) || !surely_set(&b) {
-                    return Err(format!("difference of a non-set {a:?} and {b:?}"));
+                    return Err(format!("difference of a non-set {a:?} and {b:?}").into());
                 }
                 if let (V::C(x), V::C(y)) = (&a, &b)
                     && x.is_finite_shape() == Some(false)
@@ -11428,13 +11406,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Err(format!(
                             "a set built at run time that may hold {most} members, past \
                              -maxSetSize {max}, which TLC bounds where it lists the set"
-                        ));
+                        )
+                        .into());
                     }
                     None if build == SetBuild::Listed => {
                         return Err(format!(
                             "a set built at run time whose members the generator cannot \
                              count, which TLC lists and bounds by -maxSetSize {max}"
-                        ));
+                        )
+                        .into());
                     }
                     _ => {}
                 }
@@ -11513,7 +11493,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             V::Elems(xs) => {
                                 ms.extend(xs.iter().map(|x| (x.clone(), V::C(CV::Bool(true)))))
                             }
-                            _ => return Err(format!("\\cup of {a:?} and {b:?}")),
+                            _ => return Err(format!("\\cup of {a:?} and {b:?}").into()),
                         }
                     }
                     return Ok(V::X(Box::new(SetX::Guarded(ms))));
@@ -11651,8 +11631,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     SetBuild::Lazy => Err(format!(
                         "{op} of constant sets of mixed kinds, which TLC keeps lazy and compares \
                          only where it lists it"
-                    )),
-                    SetBuild::Unknown => Err(SetBuild::unknown(op, "of mixed kinds")),
+                    )
+                    .into()),
+                    SetBuild::Unknown => Err(SetBuild::unknown(op, "of mixed kinds").into()),
                 };
             }
             let pair_len = x.len() + y.len();
@@ -11712,7 +11693,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if matches!(a, V::Set(..)) || matches!(b, V::Set(..)) {
                     return self.set_op_as(cx, op, a, b, build);
                 }
-                return Err(format!("{op} on set literals with runtime elements"));
+                return Err(format!("{op} on set literals with runtime elements").into());
             }
             // literal sets with runtime elements: only union is closed without a universe
             if op == "\\cup" {
@@ -11735,7 +11716,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if self.interned() {
                 return self.h_set_op(cx, op, &a, &b);
             }
-            return Err(format!("{op} on set literals with runtime elements"));
+            return Err(format!("{op} on set literals with runtime elements").into());
         };
         self.set_op_in(cx, op, a, b, u, eager_cup)
     }
@@ -11918,7 +11899,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         // caller, which may test it under its own order, as a record set's
                         // fields are
                         Err(e)
-                            if e.starts_with(crate::cv::EVAL_ERROR)
+                            if e.is_tlc_error()
                                 && self.raising()
                                 && matches!(sc, CV::Set(_))
                                 && matches!(
@@ -12098,7 +12079,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             I(_) | B(_) | Rec(_) | Tup(_) | Fun(_) | Seq(..) | Map { .. } | RtFun(..) | Var(..) => {
                 Err(eval_error(format!("membership in a non-set {s:?}")))
             }
-            _ => Err(format!("membership in a non-set {s:?}")),
+            _ => Err(format!("membership in a non-set {s:?}").into()),
         }
     }
 
@@ -12282,9 +12263,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.and(cx, in_a, not_b)
                 }
                 SetX::Tagged { set, rep } => self.mem_tagged(cx, x, set, *rep),
-                _ => Err(format!(
-                    "membership of a record whose fields vary in {sx:?}"
-                )),
+                _ => Err(format!("membership of a record whose fields vary in {sx:?}").into()),
             };
         }
         match sx {
@@ -12344,7 +12323,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => {}
         }
         let Some(g) = graph(x) else {
-            return Err(format!("membership of {x:?} in a set of functions"));
+            return Err(format!("membership of {x:?} in a set of functions").into());
         };
         let dom = FcnDomain::of_repr(g.iter().map(|(k, _)| k), repr_of(x));
         let in_order = |g: &[(CV, V)]| -> Vec<V> {
@@ -12381,7 +12360,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let same = match d {
                     C(d) => match crate::cv::fn_domain_eq(&keys, d, &self.order) {
                         Ok(b) => C(CV::Bool(b)),
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => return stop(cx),
+                        Err(m) if m.is_tlc_error() => return stop(cx),
                         Err(m) => return Err(m),
                     },
                     // TLC compares the domains first, which stops as any comparison of sets may
@@ -12439,7 +12418,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             acc = self.or(cx, acc, hit)?;
                         }
                         Ok(false) => {}
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        Err(m) if m.is_tlc_error() => {
                             let at = self.eq(cx, &len, &C(CV::Int(n as i64)))?;
                             self.raise_if(cx, at, Kind::Error(Raise::Core))?;
                         }
@@ -12454,7 +12433,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // (`[i \in 1..n |-> e]`, even at n = 0!) has `toRcd() == null` and stops TLC
             FcnSet::Rcds(fs) => {
                 let Some(intv) = repr.interval().known() else {
-                    return Err(unknown_form("when testing membership in a record set"));
+                    return Err(unknown_form("when testing membership in a record set").into());
                 };
                 let len = self.seq_len(cx, t, code);
                 let some = self.arith(cx, ">", len, C(CV::Int(0)))?;
@@ -12642,7 +12621,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// a check of the state that evaluates it, so it stops that state, not the generator
     pub fn subseteq(&self, cx: &mut Cx, x: &V, y: &V) -> R<V> {
         match self.demote_module(cx, |cx| self.subseteq_raising(cx, x, y)) {
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && self.raising() => {
+            Err(m) if m.is_tlc_error() && self.raising() => {
                 self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 Ok(V::C(CV::Bool(false)))
             }
@@ -12697,7 +12676,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Err(format!(
                 "{c} \\subseteq a runtime set, which tests each member of an interval past \
                  -maxSetSize"
-            ));
+            )
+            .into());
         }
         // TLC sorts x before it tests any element, as for a constant x above
         if self.raising() && matches!(x, V::Set(..) | V::Elems(_)) {
@@ -12742,7 +12722,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // a member whose test stops TLC raised its check above wherever TLC reaches it,
             // and where it does not, a member before it is outside
             let inside = match self.holds(cx, &elem_v(e), y) {
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => V::C(CV::Bool(false)),
+                Err(m) if m.is_tlc_error() => V::C(CV::Bool(false)),
                 r => r?,
             };
             let ng = self.not(cx, g)?;
@@ -12884,7 +12864,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return Err(format!(
                     "set map with runtime images over a runtime set, the images' values unknown: {:?}",
                     picked.first().map(|(v, _)| v)
-                ));
+                ).into());
             };
             let mut u_raw = Univ::new(list);
             let mut exts: Vec<Option<(i64, i64)>> = vec![None; u_raw.len()];
@@ -13057,7 +13037,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.read_builtins(|b| b.max_set_size())
                 )
             };
-            return Err(SetBuild::unknown("UNION", &what));
+            return Err(SetBuild::unknown("UNION", &what).into());
         }
         let mut acc = CV::Set(vec![]);
         for m in members {
@@ -13068,7 +13048,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// Error raised when a lazy `SetX::Union(s)` is inspected (finiteness, membership, sizing
     /// or enumeration): TLC's `UnionValue` normalizes its outer set `s` before walking it
-    fn union_outer_fault(&self, s: &V) -> String {
+    fn union_outer_fault(&self, s: &V) -> crate::cv::Fault {
         if let V::C(CV::Set(members)) = s
             && union_outer_stops(members, &self.order) == Stops::Always
         {
@@ -13091,7 +13071,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(members))))));
                     }
                     if build == SetBuild::Unknown {
-                        return Err(SetBuild::unknown("UNION", "over members of mixed kinds"));
+                        return Err(
+                            SetBuild::unknown("UNION", "over members of mixed kinds").into()
+                        );
                     }
                 }
                 if build != SetBuild::Listed
@@ -13119,7 +13101,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(cs))))));
                     }
                     if build == SetBuild::Unknown {
-                        return Err(SetBuild::unknown("UNION", "over members of mixed kinds"));
+                        return Err(
+                            SetBuild::unknown("UNION", "over members of mixed kinds").into()
+                        );
                     }
                 }
                 let mut acc = V::C(CV::Set(vec![]));
@@ -13135,7 +13119,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Ok(V::X(Box::new(SetX::Union(V::Set(u, ws)))));
                     }
                     if build == SetBuild::Unknown {
-                        return Err(SetBuild::unknown("UNION", "over members of mixed kinds"));
+                        return Err(
+                            SetBuild::unknown("UNION", "over members of mixed kinds").into()
+                        );
                     }
                 }
                 // element e is in the union when some present member holds it
@@ -13177,7 +13163,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             return Ok(V::X(Box::new(SetX::Union(V::Set(u, ws)))));
                         }
                         SetBuild::Unknown => {
-                            return Err(SetBuild::unknown("UNION", "of mixed kinds"));
+                            return Err(SetBuild::unknown("UNION", "of mixed kinds").into());
                         }
                     }
                 }
@@ -13197,7 +13183,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             return Ok(V::X(Box::new(SetX::Union(sp))));
                         }
                         SetBuild::Unknown => {
-                            return Err(SetBuild::unknown("UNION", "of mixed kinds"));
+                            return Err(SetBuild::unknown("UNION", "of mixed kinds").into());
                         }
                     }
                 }
@@ -13211,7 +13197,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.union_of(cx, m, build)
                 }
             },
-            v => Err(format!("UNION of {v:?}")),
+            v => Err(format!("UNION of {v:?}").into()),
         }
     }
 
@@ -13232,9 +13218,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             | Sym::Interval(..),
         ) = (x, sym)
         {
-            return Err(format!(
-                "membership of a record whose fields vary in {sym:?}"
-            ));
+            return Err(format!("membership of a record whose fields vary in {sym:?}").into());
         }
         // one of several constants tested against a product: in it when the member it is lies
         // in it, and TLC's error where it is a member TLC cannot test, such as an integer
@@ -13245,7 +13229,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 match m.member(&s, &self.order) {
                     Ok(true) => inside.push(m.clone()),
                     Ok(false) => {}
-                    Err(e) if e.starts_with(crate::cv::EVAL_ERROR) => {
+                    Err(e) if e.is_tlc_error() => {
                         let hit = self.eq(cx, x, &C(m.clone()))?;
                         let ok = self.not(cx, hit)?;
                         self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
@@ -13277,7 +13261,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                     }
                     Intv::Unknown | Intv::Cond(_) => {
-                        return Err(unknown_form("when testing membership in a record set"));
+                        return Err(unknown_form("when testing membership in a record set").into());
                     }
                 }
             }
@@ -13321,7 +13305,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return Err(format!(
                     "membership of a runtime value in {}, which is too large to list",
                     CV::Sym(Box::new(sym.clone()))
-                ));
+                )
+                .into());
             }
             // TLC's Any holds every value
             Sym::Any => C(CV::Bool(true)),
@@ -13364,7 +13349,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             None if x.member(b, &self.order)? => Ok(true),
                             None => Err(format!(
                                 "{x} may be a member of a subset of {b} it is not in"
-                            )),
+                            )
+                            .into()),
                         }
                     };
                     let mut acc = C(CV::Bool(true));
@@ -14454,7 +14440,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let w = t.width()?;
         // only a sequence is held in a u128; an aggregate holding one is never packed whole
         if w > 64 && !t.is_wide() {
-            return Err(format!("a value of {w} bits does not fit a word: {t:?}"));
+            return Err(format!("a value of {w} bits does not fit a word: {t:?}").into());
         }
         Ok(match t {
             Ty::Dyn => unreachable!("read above"),
@@ -14588,7 +14574,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let w = t.width()?;
         // only a sequence is held in a u128; an aggregate holding one is never packed whole
         if w > 64 && !t.is_wide() {
-            return Err(format!("a value of {w} bits does not fit a word: {t:?}"));
+            return Err(format!("a value of {w} bits does not fit a word: {t:?}").into());
         }
         // one of several constants into an aggregate type: each member's encoding, whose
         // checks hold only when the value is that member
@@ -14682,13 +14668,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // an inferred universe Next has not widened yet holds no value, as for
                     // the aggregates above
                     V::E(u, _) if u.list.is_empty() => "0u64".into(),
-                    _ => return Err(format!("expected an integer for {t:?}, got {v:?}")),
+                    _ => return Err(format!("expected an integer for {t:?}, got {v:?}").into()),
                 }
             }
             Ty::Bool => match v {
                 V::C(CV::Bool(b)) => format!("{}u64", *b as u64),
                 V::B(c) => format!("({c} as u64)"),
-                _ => return Err(format!("expected a boolean, got {v:?}")),
+                _ => return Err(format!("expected a boolean, got {v:?}").into()),
             },
             Ty::Enum(u) => {
                 let cv_v = self.const_cv(v);
@@ -14780,7 +14766,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // zero, so equal records encode the same
             Ty::Var { shapes, fields } => {
                 let Some((shape, fs)) = rec_parts(v) else {
-                    return Err(format!("expected a record for {t:?}, got {v:?}"));
+                    return Err(format!("expected a record for {t:?}, got {v:?}").into());
                 };
                 let mut parts = Vec::new();
                 match &shape {
@@ -14840,7 +14826,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ => unreachable!(),
                 };
                 let Some(g) = graph(v) else {
-                    return Err(format!("expected an aggregate for {t:?}, got {v:?}"));
+                    return Err(format!("expected an aggregate for {t:?}, got {v:?}").into());
                 };
                 if g.len() != kv.len() || g.iter().zip(&kv).any(|((a, _), (b, _))| a != b) {
                     if let Ty::Rec(fs) = t {
@@ -14884,7 +14870,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(*shapes.idx.get(v).ok_or_else(bad)? as u128);
                 }
                 let CV::Rec(fs) = v else {
-                    return Err(bad());
+                    return Err(bad().into());
                 };
                 let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
                 let mut m = *shapes.idx.get(&names).ok_or_else(bad)? as u128;
@@ -14905,7 +14891,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ty::Int { lo, hi, .. } => {
                 let x = v.as_int()?;
                 if x < lo.unwrap() || x > hi.unwrap() {
-                    return Err(bad());
+                    return Err(bad().into());
                 }
                 (x - lo.unwrap()) as u128
             }
@@ -14928,7 +14914,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .enumerate()
                     .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
                 if g.len() > cap.unwrap() || !keyed {
-                    return Err(bad());
+                    return Err(bad().into());
                 }
                 let mut m = g.len() as u128;
                 for (i, (_, x)) in g.iter().enumerate() {
@@ -14947,7 +14933,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 let g = v.graph().ok_or_else(bad)?;
                 if g.len() != kv.len() || g.iter().zip(&kv).any(|((a, _), (b, _))| a != b) {
-                    return Err(bad());
+                    return Err(bad().into());
                 }
                 let mut off = 0;
                 let mut m = 0u128;
@@ -14970,7 +14956,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn encode_seq_words(&self, t: &Ty, v: &CV) -> R<Vec<u64>> {
         let bad = || format!("initial value {v} does not fit {t:?}");
         let Ty::Seq { elem, cap, .. } = t else {
-            return Err(bad());
+            return Err(bad().into());
         };
         let (lw, ew, _) = Self::seq_parts(t);
         let g = v.graph().ok_or_else(bad)?;
@@ -14979,7 +14965,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .enumerate()
             .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
         if g.len() > cap.unwrap() || !keyed {
-            return Err(bad());
+            return Err(bad().into());
         }
         let mut ws = vec![0u64; t.width()?.div_ceil(64) as usize];
         let mut put = |at: u32, x: u64| {
@@ -15026,7 +15012,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // place rather than copied, as for each of millions of initial states
             Lay::Rec(fs) if let CV::Rec(rs) = v => {
                 if rs.len() != fs.len() || rs.iter().zip(fs).any(|((a, _), (b, _))| a != b) {
-                    return Err(format!("{v} does not match its layout"));
+                    return Err(format!("{v} does not match its layout").into());
                 }
                 for ((_, x), (_, l)) in rs.iter().zip(fs) {
                     self.pack_const(l, x, words)?;
@@ -15042,7 +15028,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .graph()
                     .ok_or_else(|| format!("{v} is not an aggregate"))?;
                 if g.len() != kl.len() || g.iter().zip(&kl).any(|((a, _), (b, _))| a != b) {
-                    return Err(format!("{v} does not match its layout"));
+                    return Err(format!("{v} does not match its layout").into());
                 }
                 for ((_, x), (_, l)) in g.iter().zip(kl) {
                     self.pack_const(l, x, words)?;
@@ -15076,7 +15062,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .assigns
                 .get(v)
                 .cloned()
-                .ok_or_else(|| format!("{v} read before Init assigns it"));
+                .ok_or_else(|| format!("{v} read before Init assigns it").into());
         }
         if let Some(o) = &cx.over {
             if let Some(why) = o.unreadable.get(v) {
@@ -15091,9 +15077,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         // TLC evaluates a POSTCONDITION with no state, so a variable there is its error
         if cx.src.is_none() && self.read_builtins(|b| b.in_post()) {
-            return Err(eval_error(format!(
-                "In evaluation, the identifier {v} is either undefined or not an operator."
-            )));
+            return Err(Fault::undefined_identifier(v));
         }
         let src = cx
             .src
@@ -15150,7 +15134,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match ast {
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
-                    return match &f.b {
+                    return match f.b.value() {
                         Bind::Lazy(a, e, _) => self.ast_reads_var(e, a, var, depth + 1),
                         Bind::Op([], _, body, e) => self.ast_reads_var(e, body, var, depth + 1),
                         _ => false,
@@ -15289,7 +15273,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(())
             }
             Intv::Cond(c) => self.raise_if(cx, V::B(c.clone()), Kind::Error(Raise::Core)),
-            Intv::Unknown => Err(unknown_form(&format!("when testing membership in {what}"))),
+            Intv::Unknown => {
+                Err(unknown_form(&format!("when testing membership in {what}")).into())
+            }
         }
     }
 
@@ -15549,7 +15535,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// strings it made included, are the order every layout, the arena and the traces follow
     pub(crate) fn close_startup(&self) -> R<()> {
         self.order.close();
-        self.seeds.borrow_mut().reorder(&self.order)
+        self.seeds
+            .borrow_mut()
+            .reorder(&self.order)
+            .map_err(Into::into)
     }
 
     pub(crate) fn promote_unconditional_fn_norms(&self, cx: &Cx) {
@@ -16219,7 +16208,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Err(format!(
                 "{} is normalized after being applied lazily; dynamic normalization order across states or branches is not supported",
                 id.label()
-            ));
+            ).into());
         }
         self.global_fn_norms
             .borrow_mut()
@@ -16257,7 +16246,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Err(format!(
                         "{} is conditionally normalized across states or branches",
                         id.label()
-                    ));
+                    )
+                    .into());
                 }
                 continue;
             }
@@ -16452,7 +16442,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match e {
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
-                    return match &f.b {
+                    return match f.b.value() {
                         Bind::Lazy(body, e2, _) => {
                             self.view_var_usage(e2, body, next_depth, reads, opaque)
                         }
@@ -16577,7 +16567,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match e {
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
-                    if let Bind::Lazy(body, e2, _) = &f.b {
+                    if let Bind::Lazy(body, e2, _) = f.b.value() {
                         self.collect_var_reads(e2, body, next_depth, reads, opaque);
                     }
                     return;
@@ -16826,13 +16816,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let r = match (self.set_form(&env, x), var) {
                         (Some(Ast::SetFilter(..)), Some(var)) => match self.view_norm(var) {
                             ViewNorm::Always => SetRep::Enum,
-                            ViewNorm::Never => self.set_rep(&env, x)?,
-                            ViewNorm::Maybe => match self.set_rep(&env, x) {
+                            ViewNorm::Never => self.set_rep_at(None, &env, x, depth)?,
+                            ViewNorm::Maybe => match self.set_rep_at(None, &env, x, depth) {
                                 Some(SetRep::Enum) => SetRep::Enum,
                                 _ => return None,
                             },
                         },
-                        _ => self.set_rep(&env, x)?,
+                        _ => self.set_rep_at(None, &env, x, depth)?,
                     };
                     out = Some(match out {
                         Some(o) => o.join(r)?,
@@ -17103,7 +17093,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ if checks && Self::ty_may_fail_in(t, false) => {
                         return Err(format!(
                             "a value of type {t:?} may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it"
-                        ));
+                        ).into());
                     }
                     _ => {}
                 }
@@ -17120,7 +17110,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if checks && Self::ty_may_fail_in(t, false) {
                     return Err(format!(
                         "a value of type {t:?} may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it"
-                    ));
+                    ).into());
                 }
                 let w = Word::of(t);
                 let raw = self.encode(cx, t, v)?;
@@ -17154,7 +17144,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if checks && Self::ty_may_fail_in(val, false) {
                     return Err(format!(
                         "a function whose values are of type {val:?} may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it"
-                    ));
+                    ).into());
                 }
                 self.write_map(cx, lay, v, out)?
             }
@@ -17188,7 +17178,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if checks && Self::ty_may_fail_in(&sparse, false) {
                     return Err(format!(
                         "a set of {elem:?} may hold members TLC cannot fingerprint or compare, which the generator does not check where a state stores it"
-                    ));
+                    ).into());
                 }
                 // guarded members key straight into the sparse set's slots (`sp_items`),
                 // without listing them into a bitset first
@@ -17223,7 +17213,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if let (Lay::Fun(kv), V::Seq(..)) = (lay, v) {
                         widen_to_seq(kv);
                     }
-                    return Err(format!("expected an aggregate, got {v:?}"));
+                    return Err(format!("expected an aggregate, got {v:?}").into());
                 };
                 if g.len() != kl.len() || g.iter().zip(&kl).any(|((a, _), (b, _))| a != b) {
                     if let Lay::Rec(fs) = lay {
@@ -17298,7 +17288,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         scope: PredRaise,
     ) -> R<Option<V>> {
         cx.in_pred_scope(scope, |cx| match self.member_bool(cx, env, g, pred) {
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => match cx.pred_raise().message(m) {
+            Err(m) if m.is_tlc_error() => match cx.pred_raise().message(m) {
                 Some(m) => Err(m),
                 None => {
                     self.check(cx, "false".into(), Kind::Error(Raise::Core));
@@ -17324,8 +17314,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.reached_with(cx, c, want, |cx| self.ev(cx, env, x))
     }
 
-    /// Maps an `EVAL_ERROR` message to the check `Kind` TLC stops with
-    pub(crate) fn eval_error_check_kind(m: &str) -> Kind {
+    /// Maps a TLC fault to the check `Kind` TLC stops with
+    pub(crate) fn eval_error_check_kind(m: &crate::cv::Fault) -> Kind {
         eval_error_check_kind(m)
     }
 
@@ -17346,7 +17336,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ if !may_be_bool(&v) => Err(crate::cv::eval_error(format!(
                 "Attempted to evaluate a boolean operator on non-boolean value {v:?}"
             ))),
-            _ => Err(format!("expected a boolean, got {v:?}")),
+            _ => Err(format!("expected a boolean, got {v:?}").into()),
         }
     }
 
@@ -17370,13 +17360,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match Self::after_with(cx, c, want, f) {
             Ok(v) => Ok(Some(v)),
             // never reached
-            Err(m)
-                if m.starts_with(crate::cv::EVAL_ERROR)
-                    && matches!(c, V::C(CV::Bool(b)) if *b != want) =>
-            {
-                Ok(None)
-            }
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && matches!(c, V::B(_)) => {
+            Err(m) if m.is_tlc_error() && matches!(c, V::C(CV::Bool(b)) if *b != want) => Ok(None),
+            Err(m) if m.is_tlc_error() && matches!(c, V::B(_)) => {
                 let ok = if want {
                     self.not(cx, c.clone())?
                 } else {
@@ -17587,7 +17572,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             let (v, err) = self.errors_apart(cx, |cx| match body(cx, &t, &g) {
                 Ok(v) => Ok(Some(v)),
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(None),
+                Err(m) if m.is_tlc_error() => Ok(None),
                 Err(m) => Err(m),
             })?;
             // a body TLC cannot evaluate on this item is its error wherever it is present
@@ -17836,7 +17821,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 "an operator argument or LET definition that reads a TLC register or \
                  has an effect, read first under a condition and again where that condition \
                  may hold, which TLC reads as the value cached at its first read"
-                    .to_string(),
+                    .to_string()
+                    .into(),
             );
         }
         // a value computed only where its staging's conds hold is no value where they may not
@@ -18123,7 +18109,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     b.enter(crate::const_eval::FrameKind::Def, &name);
                     (name, was)
                 }) else {
-                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                 };
                 let v = self.ev(cx, &None, &d.body);
                 self.with_effects(|b| b.redraw(was));
@@ -18317,7 +18303,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             },
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
-                    match &f.b {
+                    match f.b.value() {
                         Bind::Lazy(a, e, _) => {
                             self.ast_lazy_fn_reach(e, a, depth + 1, visits, memo)
                         }
@@ -18416,7 +18402,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return self.standard_ident(n);
         }
         if let Some(f) = lookup_frame(env, n) {
-            return match f.b.clone() {
+            return match f.b.value().clone() {
                 Bind::Val(v) => {
                     cx.lazy_dom = None;
                     cx.fn_origins = f.origins.clone();
@@ -18527,9 +18513,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     Ok(v)
                 }
-                Bind::Op(..) => Err(format!("operator {n} used as a value")),
+                Bind::Op(..) => Err(format!("operator {n} used as a value").into()),
                 // only `@` binds it, which no name reads
-                Bind::At(_) => Err(format!("{n} is no name")),
+                Bind::At(_) => Err(format!("{n} is no name").into()),
             };
         }
         if self.vars.iter().any(|v| v == n) {
@@ -18541,11 +18527,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             self.state_reads.set(self.state_reads.get() + 1);
             cx.used_prime = true;
             cx.invalidate_held(n);
-            return cx
-                .assigns
-                .get(n)
-                .cloned()
-                .ok_or_else(|| format!("{n}' read under ENABLED before the action assigns it"));
+            return cx.assigns.get(n).cloned().ok_or_else(|| {
+                format!("{n}' read under ENABLED before the action assigns it").into()
+            });
         }
         if let Some(r) = self.subst.get(n)
             && r != n
@@ -18553,7 +18537,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // a replacement that refers back to the name it replaces would recurse without end
             if !self.resolving.borrow_mut().insert(n.to_string()) {
                 self.subst_cycle.set(true);
-                return Err(format!("the cfg's substitution for {n} refers back to {n}"));
+                return Err(format!("the cfg's substitution for {n} refers back to {n}").into());
             }
             let v = self.substituted_ident(cx, n, r);
             self.resolving.borrow_mut().remove(n);
@@ -18565,7 +18549,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         if let Some(d) = self.defs.get(n).copied() {
             if !d.params.is_empty() {
-                return Err(format!("operator {n} used without arguments"));
+                return Err(format!("operator {n} used without arguments").into());
             }
             // TLC computes a definition the cfg substitutes for a constant apart from the
             // others, so what the ones it reads drew is drawn again for it rather than lent
@@ -18575,7 +18559,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     b.enter(crate::const_eval::FrameKind::Def, &name);
                     name
                 }) else {
-                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                 };
                 let v = self.ev(cx, &None, &d.body);
                 if let Some(res) = self.with_effects(|b| b.leave(matches!(v, Ok(V::C(_))), &name)) {
@@ -18670,9 +18654,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         cx.lazy_dom = None;
         if self.unbound.contains(n) {
-            return Err(crate::cv::eval_error(format!(
-                "In evaluation, the identifier {n} is either undefined or not an operator."
-            )));
+            return Err(Fault::undefined_identifier(n));
         }
         self.standard_ident(n)
     }
@@ -18690,7 +18672,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .unwrap_or_else(|| self.read_builtins(|b| b.tlc_name_pure(n)))
             {
                 Some(r) => r?,
-                None => return Err(format!("unknown name {n}")),
+                None => return Err(format!("unknown name {n}").into()),
             },
         }))
     }
@@ -18711,7 +18693,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Err(format!(
                             "{n}, which the cfg replaces by {}, passed as an operator",
                             self.subst[n.as_str()]
-                        ));
+                        )
+                        .into());
                     }
                     Replaced::Not => n.as_str(),
                 };
@@ -18721,7 +18704,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .ok_or_else(|| format!("unknown operator {n}"))?;
                 Ok(Bind::Op(&d.params, Some(&d.op_arity), &d.body, None))
             }
-            _ => Err(format!("{a:?} passed as an operator")),
+            _ => Err(format!("{a:?} passed as an operator").into()),
         }
     }
 
@@ -18737,11 +18720,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         from: LazyFrom,
     ) -> R<Env<'a>> {
         if params.len() != args.len() {
-            return Err(format!(
-                "{} arguments for {} parameters",
-                args.len(),
-                params.len()
-            ));
+            return Err(format!("{} arguments for {} parameters", args.len(), params.len()).into());
         }
         let mut env = callee.clone();
         for (i, (p, a)) in params.iter().zip(args).enumerate() {
@@ -18828,7 +18807,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Ast::Ident(n) => {
                     if let Some(f) = lookup_frame(env, n) {
-                        return match &f.b {
+                        return match f.b.value() {
                             Bind::Lazy(b, e2, _) | Bind::Op(_, _, b, e2) => {
                                 walk(g, b, e2, visits, seen, rec_bodies)
                             }
@@ -18862,21 +18841,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // were already walked above), keyed on `(body_ptr, captured_env_id)` so
                     // distinct closures capturing different operators (e.g. `Run(Pure, 0)` vs
                     // `Run(Read, 0)`) are never conflated.
-                    let rec_key: Option<(usize, u64)> = match lookup_frame(env, n).map(|f| &f.b) {
-                        Some(Bind::Op(_, ar, body, captured)) => (g.is_recursive(n, body)
-                            && ar.is_none_or(|a| a.iter().all(|&k| k == 0)))
-                        .then_some((*body as *const Ast as usize, frame_id(captured))),
-                        Some(_) => None,
-                        None => {
-                            let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-                            g.defs.get(r).and_then(|d| {
-                                (!g.evaluated.contains(r)
-                                    && g.is_recursive(r, &d.body)
-                                    && d.op_arity.iter().all(|&k| k == 0))
-                                .then_some((&d.body as *const Ast as usize, 0))
-                            })
-                        }
-                    };
+                    let rec_key: Option<(usize, u64)> =
+                        match lookup_frame(env, n).map(|f| f.b.value()) {
+                            Some(Bind::Op(_, ar, body, captured)) => (g.is_recursive(n, body)
+                                && ar.is_none_or(|a| a.iter().all(|&k| k == 0)))
+                            .then_some((*body as *const Ast as usize, frame_id(captured))),
+                            Some(_) => None,
+                            None => {
+                                let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+                                g.defs.get(r).and_then(|d| {
+                                    (!g.evaluated.contains(r)
+                                        && g.is_recursive(r, &d.body)
+                                        && d.op_arity.iter().all(|&k| k == 0))
+                                    .then_some((&d.body as *const Ast as usize, 0))
+                                })
+                            }
+                        };
                     // Delegate to `user_call` so higher-order operator parameters (`Run(Read)`),
                     // LAMBDAs, local operators, and `.cfg` substitutions bind accurately.
                     match g.user_call(env, n, args) {
@@ -18890,7 +18870,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                         Ok(None) => {
                             if let Some(f) = lookup_frame(env, n) {
-                                return match &f.b {
+                                return match f.b.value() {
                                     Bind::Lazy(b, e2, _) => {
                                         walk(g, b, e2, visits, seen, rec_bodies)
                                     }
@@ -19367,7 +19347,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// The body and scope of the operator of no arguments frame `f` binds, a LET
     /// definition; None for any other binding
     fn frame_body(f: &Frame<'a>) -> Option<(&'a Ast, Env<'a>)> {
-        match &f.b {
+        match f.b.value() {
             Bind::Lazy(a, e, _) => Some((*a, e.clone())),
             Bind::Op([], _, body, e) => Some((*body, e.clone())),
             _ => None,
@@ -19426,7 +19406,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // there, and x is never reached where c is constantly the other value; either way the
         // count does not matter, as a run that reaches x stops
         match r {
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && matches!(c, V::B(_)) => {
+            Err(m) if m.is_tlc_error() && matches!(c, V::B(_)) => {
                 let ok = if want {
                     self.not(cx, c.clone())?
                 } else {
@@ -19435,10 +19415,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 Ok(V::C(CV::Int(1)))
             }
-            Err(m)
-                if m.starts_with(crate::cv::EVAL_ERROR)
-                    && matches!(c, V::C(CV::Bool(b)) if *b != want) =>
-            {
+            Err(m) if m.is_tlc_error() && matches!(c, V::C(CV::Bool(b)) if *b != want) => {
                 Ok(V::C(CV::Int(1)))
             }
             r => r,
@@ -19709,7 +19686,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if d >= MAX_H_RECURSION {
             return Err(format!(
                 "{n}: RECURSIVE over a value read from the interned arena recurses as deep as the value at run time, which does not unroll at generation time"
-            ));
+            ).into());
         }
         self.h_rec.set(d + 1);
         let r = self.nested(n, || self.call_split(cx, op, args));
@@ -19723,7 +19700,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if d >= MAX_CALL_DEPTH {
             return Err(format!(
                 "{n}: calls nest past {MAX_CALL_DEPTH}; {RUNTIME_RECURSION} that is not a tail call or an accumulation does not lower to a loop, and has too many cases to unroll at generation time (TLC checks it)"
-            ));
+            ).into());
         }
         self.depth.set(d + 1);
         let r = f();
@@ -19790,7 +19767,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut failed = None;
         for case in cases {
             if self.over_temps() {
-                return Err(self.over_temps_err());
+                return Err(self.over_temps_err().into());
             }
             let (cond, a) = cond(cx, case)?;
             // checks staged inside a case hold only on that case's path
@@ -19809,7 +19786,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // Generator limits (temporaries, candidate caps, unsupported ops) propagate.
             let v = match v {
                 Ok(v) => v,
-                Err(m) if !matches!(cond, V::C(_)) && m.starts_with(crate::cv::EVAL_ERROR) => {
+                Err(m) if !matches!(cond, V::C(_)) && m.is_tlc_error() => {
                     failed.get_or_insert(m);
                     let ok = self.not(cx, cond)?;
                     self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
@@ -19839,7 +19816,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let mut out = Vec::new();
             for (c, side) in results.into_iter().rev() {
                 if self.over_temps() {
-                    return Err(self.over_temps_err());
+                    return Err(self.over_temps_err().into());
                 }
                 if matches!(c, V::C(CV::Bool(false))) {
                     continue;
@@ -19863,7 +19840,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         if out.len() > MAX_RANGE {
                             return Err(format!(
                                 "ranging over a runtime set of over {MAX_RANGE} candidates"
-                            ));
+                            )
+                            .into());
                         }
                     }
                 }
@@ -19962,13 +19940,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         const OP: &str = "VectorClocks!CausalOrder";
         let refuse = |why: String| crate::bundled::override_refusal(OP, &why);
         let [log, clock, node, domain] = params else {
-            return Err(crate::bundled::override_error(OP));
+            return Err(crate::bundled::override_error(OP).into());
         };
         let v = self.ev(cx, env, log)?;
         let Some(log_cv) = self.const_cv(&v) else {
-            return Err(refuse(
-                "and the generator computes it only on a constant log".into(),
-            ));
+            return Err(
+                refuse("and the generator computes it only on a constant log".into()).into(),
+            );
         };
         // the Java takes the log only as a tuple
         let xs = match log_cv {
@@ -19976,7 +19954,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             l => {
                 return Err(refuse(format!(
                     "and the generator computes it only on a log TLC holds as a tuple, not {l}"
-                )));
+                ))
+                .into());
             }
         };
         let ops = [clock, node, domain].map(|p| match p {
@@ -19989,7 +19968,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => None,
         });
         let [Some(clock), Some(node), Some(domain)] = ops else {
-            return Err(refuse("and the generator applies only an operator of one parameter passed for its operator arguments".into()));
+            return Err(refuse("and the generator applies only an operator of one parameter passed for its operator arguments".into()).into());
         };
         // an operator argument's error is the Java's exception, whose text TLC wraps
         let apply = |cx: &mut Cx,
@@ -20000,11 +19979,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let v = self.ev(cx, &env, body).map_err(|e| {
                 refuse(format!(
                     "and an operator argument fails ({}), which TLC reports as the Java's exception",
-                    crate::cv::unmarked(&e)
+                    e.message()
                 ))
             })?;
-            self.const_cv(&v)
-                .ok_or_else(|| refuse("and an operator argument's value is not constant".into()))
+            self.const_cv(&v).ok_or_else(|| {
+                refuse("and an operator argument's value is not constant".into()).into()
+            })
         };
         let select = |vc: &CV, h: &CV| -> Option<i64> {
             let t = match (vc, h) {
@@ -20032,12 +20012,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if !matches!(id, CV::Str(_)) && !matches!(id, CV::Int(n) if i32::try_from(n).is_ok()) {
                 return Err(refuse(format!(
                     "and a host {id} is neither a string nor an integer"
-                )));
+                ))
+                .into());
             }
             let vc = apply(cx, &clock, x)?;
             let time = select(&vc, &id).ok_or_else(|| no_time(&vc, &id))?;
             let CV::Set(dom) = apply(cx, &domain, &vc)? else {
-                return Err(refuse("and a clock's domain is no set listed".into()));
+                return Err(refuse("and a clock's domain is no set listed".into()).into());
             };
             let host = match hosts.iter().position(|h| *h == id) {
                 Some(h) => h,
@@ -20063,7 +20044,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let Some(h) = hosts.iter().position(|h| *h == d) else {
                     return Err(refuse(format!(
                         "and a clock names {d}, which logged no line, where the Java fails"
-                    )));
+                    ))
+                    .into());
                 };
                 line.clock.push((h, t));
             }
@@ -20073,9 +20055,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .map(|h| match h {
                 CV::Str(s) => Ok(Key::Str(s.as_str())),
                 CV::Int(n) => Ok(Key::Int(*n as i32)),
-                h => Err(refuse(format!(
-                    "and a host {h} is neither a string nor an integer"
-                ))),
+                h => {
+                    Err(refuse(format!("and a host {h} is neither a string nor an integer")).into())
+                }
             })
             .collect::<R<Vec<_>>>()?;
         let fp = self.read_builtins(|b| b.fingerprint_index());
@@ -20151,6 +20133,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
+    /// Capture the proof in the caller before a helper shadows its arguments
+    fn lower_argument(&self, cx: &mut Cx, env: &Env<'a>, arg: &'a Ast) -> R<Carried<V>> {
+        let v = self.ev(cx, env, arg)?;
+        Ok(Carried::new(
+            v,
+            self.materialization(Some(cx), env, arg, 32),
+        ))
+    }
+
     fn apply_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
         if let Some(n) = n.strip_prefix(STANDARD) {
             let v = self.apply_standard(cx, env, n, args)?;
@@ -20162,9 +20153,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // TLC primes a substituted variable under an instance's ENABLED as a variable of its
         // own, which for a parameterized instance's `P!__sub_v(k)` is not modeled
         if cx.primed && is_fresh(&cx.fresh, n) && lookup(env, n).is_none() {
-            return Err(format!(
-                "{n}' under ENABLED of a parameterized instance is not supported"
-            ));
+            return Err(
+                format!("{n}' under ENABLED of a parameterized instance is not supported").into(),
+            );
         }
         if let Some(op) = self.op_named(env, n)
             && let Bind::Op(ps, ar, body, _) = &op
@@ -20228,7 +20219,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             let d = self.depth.get();
             if d >= MAX_CALL_DEPTH {
-                return Err(format!("{n}: calls nest past {MAX_CALL_DEPTH}"));
+                return Err(format!("{n}: calls nest past {MAX_CALL_DEPTH}").into());
             }
             self.depth.set(d + 1);
             // noted around the call, not in a closure, so each nested call takes no more stack
@@ -20248,7 +20239,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Stops only where TLC would perform an effect that the model cannot reproduce
     fn runtime_effect(&self, cx: &mut Cx, op: &str, skipped: String) -> R<V> {
         if self.with_effects(|b| b.trap(op)).is_none() {
-            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.into());
         }
         // a later check must not merge into one before this stop, or vice versa
         cx.no_merge = true;
@@ -20300,14 +20291,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let (body, bags) = args.split_last().expect("bag operation body");
                 let values = bags
                     .iter()
-                    .map(|bag| self.ev(cx, env, bag))
+                    .map(|bag| self.lower_argument(cx, env, bag))
                     .collect::<R<Vec<_>>>()?;
                 let mut scope = env.clone();
                 for (bag, value) in bags.iter().zip(values) {
                     let Ast::Ident(name) = bag else {
                         return Err("expected a bag parameter".into());
                     };
-                    let valid = self.is_a_bag(cx, &value)?;
+                    let valid = self.is_a_bag(cx, value.value())?;
                     self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
                     if matches!(valid, V::C(CV::Bool(false))) {
                         return Ok(V::C(if bags.len() == 1 {
@@ -20316,14 +20307,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             CV::Tup(vec![])
                         }));
                     }
-                    if bags.len() == 1 {
-                        return self.ev(cx, &bind(&scope, name, Bind::Val(value)), body);
-                    }
-                    // keep the original argument's proof when rebinding its value.
-                    // a staged map alone does not prove TLC forced its domain
-                    let materialized = self.is_deeply_materialized(Some(cx), env, bag, 32);
-                    scope = bind_val(&scope, name, value, materialized);
+                    scope = bind_with_meta(
+                        &scope,
+                        name,
+                        value.map(Bind::Val),
+                        OriginTree::default(),
+                        None,
+                        None,
+                    );
                 }
+                if bags.len() == 1 { return self.ev(cx, &scope, body); }
                 // only the sum uses a synthetic constructor. Bags.addCounts raises
                 // a module error directly, after evaluating and validating both operands
                 let outer = std::mem::replace(&mut cx.no_func_source, true);
@@ -20337,7 +20330,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ => ("an operator", &[][..]),
                 };
                 if crate::bundled::catches_argument_errors(op) {
-                    return Err(crate::bundled::override_error(op));
+                    return Err(crate::bundled::override_error(op).into());
                 }
                 if op == "VectorClocks!CausalOrder" {
                     return self.causal_order(cx, env, params).map(V::C);
@@ -20366,7 +20359,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let held: Vec<HeldFields> = params
                     .iter()
                     .map(|p| match p {
-                        Ast::Ident(n) => match lookup_frame(env, n).map(|f| &f.b) {
+                        Ast::Ident(n) => match lookup_frame(env, n).map(|f| f.b.value()) {
                             Some(Bind::Lazy(a, e, _)) => self.how_held(e, a),
                             _ => self.how_held(env, p),
                         },
@@ -20385,7 +20378,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 for a in args {
                     match self.const_cv(&a) {
                         Some(c) => vals.push(c),
-                        None => return Err(crate::bundled::override_error(op)),
+                        None => return Err(crate::bundled::override_error(op).into()),
                     }
                 }
                 return match self
@@ -20393,7 +20386,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .unwrap_or_else(|| self.read_builtins(|b| b.java_pure(op, &vals, &fcns, &held)))
                 {
                     Some(r) => r.map(V::C),
-                    None => Err(crate::bundled::override_error(op)),
+                    None => Err(crate::bundled::override_error(op).into()),
                 };
             }
             crate::bundled::MODIFIED_JAVA => {
@@ -20401,21 +20394,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     [Ast::Str(op)] => op.as_str(),
                     _ => "an operator",
                 };
-                return Err(crate::bundled::modified_java_error(op));
+                return Err(crate::bundled::modified_java_error(op).into());
             }
             crate::bundled::QUALIFIED_NATIVE => {
                 let op = match args {
                     [Ast::Str(op)] => op.as_str(),
                     _ => "an operator",
                 };
-                return Err(crate::bundled::qualified_native_error(op));
+                return Err(crate::bundled::qualified_native_error(op).into());
             }
             crate::bundled::LET_CFG_OVERRIDE => {
                 let op = match args {
                     [Ast::Str(op)] => op.as_str(),
                     _ => "an operator",
                 };
-                return Err(crate::bundled::let_cfg_override_error(op));
+                return Err(crate::bundled::let_cfg_override_error(op).into());
             }
             // TLC's output and assertion operators: values only, checks for Assert. A print
             // TLC makes once, in an ASSUME or a constant definition, is printed when the model
@@ -20450,7 +20443,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             && at == crate::cv::MadeAt::Startup
                             && self.order.rank(&s).is_none()
                         {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                         }
                         self.order.intern(&s, at)?;
                     }
@@ -20505,7 +20498,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 .map_err(|e| {
                                 format!(
                                     "ToString of a runtime value that may be {v}, which TLC fails to write: {}",
-                                    e.strip_prefix(crate::cv::EVAL_ERROR).unwrap_or(&e)
+                                    e.message()
                                 )
                             })?;
                             graph.push((v, CV::Str(s)));
@@ -20514,7 +20507,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         self.apply(cx, &V::C(table), &x)
                     }
                     _ => Err(crate::const_eval::Builtins::runtime_refusal("ToString")
-                        .unwrap_or_else(|| "unsupported operator ToString".into())),
+                        .unwrap_or_else(|| "unsupported operator ToString".into())
+                        .into()),
                 };
             }
             "PrintT" if args.len() == 1 => {
@@ -20526,18 +20520,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 if !self.read_builtins(|b| b.prints_here()) {
                     if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
-                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                     }
                     return Ok(V::C(CV::Bool(true)));
                 }
                 return match self.const_cv(&v) {
                     Some(v) => match self.with_effects(|b| b.print_t(&v)) {
                         Some(res) => Ok(V::C(res)),
-                        None => Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string()),
+                        None => Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into()),
                     },
                     None => {
                         if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                         }
                         Ok(V::C(CV::Bool(true)))
                     }
@@ -20557,18 +20551,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 let res = if !self.read_builtins(|b| b.prints_here()) {
                     if self.with_effects(|b| b.print_skipped("Print")).is_none() {
-                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                     }
                     v
                 } else {
                     match (self.const_cv(&out), self.const_cv(&v)) {
                         (Some(out), Some(vc)) => match self.with_effects(|b| b.print2(&out, &vc)) {
                             Some(res) => V::C(res),
-                            None => return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string()),
+                            None => {
+                                return Err(crate::const_eval::PURE_EFFECT_REFUSAL
+                                    .to_string()
+                                    .into());
+                            }
                         },
                         _ => {
                             if self.with_effects(|b| b.print_skipped("Print")).is_none() {
-                                return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                                return Err(crate::const_eval::PURE_EFFECT_REFUSAL
+                                    .to_string()
+                                    .into());
                             }
                             v
                         }
@@ -20610,9 +20610,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             ));
                             Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg))
                         }
-                        v => Err(format!(
-                            "SortSeq's operator gave {v:?}, not a constant Boolean"
-                        )),
+                        v => Err(
+                            format!("SortSeq's operator gave {v:?}, not a constant Boolean").into(),
+                        ),
                     }
                 })?;
                 return Ok(V::C(sorted));
@@ -20989,7 +20989,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .into_iter()
                     .map(|x| match x {
                         CV::Tup(xs) => Ok(xs),
-                        x => Err(format!("LongestCommonPrefix of a set holding {x}")),
+                        x => Err(format!("LongestCommonPrefix of a set holding {x}").into()),
                     })
                     .collect::<R<_>>()?;
                 let first = seqs.first().ok_or("LongestCommonPrefix of {}")?;
@@ -21128,7 +21128,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     Some(Err(e)) => Err(e),
                     None => Err(crate::const_eval::Builtins::runtime_refusal(n)
-                        .unwrap_or_else(|| format!("unsupported operator {n} on {a:?}"))),
+                        .unwrap_or_else(|| format!("unsupported operator {n} on {a:?}"))
+                        .into()),
                 }
             }
         };
@@ -21249,7 +21250,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         {
             return Err(format!(
                 "ranging over a union of values TLC cannot compare, which it sorts first: {s:?}"
-            ));
+            )
+            .into());
         }
         if search {
             dom = self.tlc_sorted(dom)?;
@@ -21273,7 +21275,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Err(format!(
                 "a liveness atom ranges over a runtime set of {} candidates, over the {LIVE_UNROLL} it unrolls",
                 dom.len()
-            ));
+            ).into());
         }
         Ok(dom)
     }
@@ -21334,7 +21336,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                  no loop level of its slot can walk the members: in Init or \\cdot, over a \
                  tuple or a bound of several names, after a bound over another set, past the \
                  {FAMILY_LEVELS} levels of an action, or in an \\A"
-            )),
+            )
+            .into()),
             V::Sparse(..) => {
                 Err("cannot list the members of a sparse set as constants here".into())
             }
@@ -21429,16 +21432,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .map(Vec::len)
                 .try_fold(1usize, |a, n| a.checked_mul(n));
             if total.is_none_or(|t| t > MAX_RANGE) {
-                return Err(format!(
-                    "ranging over a runtime set of over {MAX_RANGE} candidates"
-                ));
+                return Err(
+                    format!("ranging over a runtime set of over {MAX_RANGE} candidates").into(),
+                );
             }
             let mut out: Vec<(Vec<CV>, V)> = vec![(vec![], V::C(CV::Bool(true)))];
             for p in parts {
                 let mut next = Vec::new();
                 for (xs, g0) in &out {
                     if g.over_temps() {
-                        return Err(g.over_temps_err());
+                        return Err(g.over_temps_err().into());
                     }
                     for (x, gx) in &p {
                         let gg = g.and(cx, g0.clone(), gx.clone())?;
@@ -21463,7 +21466,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let Some(c) = self.const_cv(m) else {
                         return Err(format!(
                             "ranging over a set of runtime values with no listing, such as functions whose domain varies, outside \\A and \\E: {m:?}"
-                        ));
+                        ).into());
                     };
                     match out.iter_mut().find(|(x, _)| *x == c) {
                         Some((_, h)) => *h = self.or(cx, h.clone(), g.clone())?,
@@ -21526,7 +21529,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let mut out = Vec::new();
                 for (dk, hit) in doms {
                     if self.over_temps() {
-                        return Err(self.over_temps_err());
+                        return Err(self.over_temps_err().into());
                     }
                     let keys = dk.elems()?;
                     let parts = keys.iter().map(|_| dc.clone()).collect();
@@ -21537,7 +21540,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             if out.len() > MAX_RANGE {
                                 return Err(format!(
                                     "ranging over a runtime set of over {MAX_RANGE} candidates"
-                                ));
+                                )
+                                .into());
                             }
                         }
                     }
@@ -21570,12 +21574,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Err(format!(
                         "SUBSET of a runtime set of up to {} elements",
                         elems.len()
-                    ));
+                    )
+                    .into());
                 }
                 let mut out = Vec::new();
                 for m in 0u32..(1 << elems.len()) {
                     if self.over_temps() {
-                        return Err(self.over_temps_err());
+                        return Err(self.over_temps_err().into());
                     }
                     let mut g = V::C(CV::Bool(true));
                     let mut pick = Vec::new();
@@ -21740,7 +21745,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 _ => Err(
                     "a quantifier domain past an empty one, built at run time, whose \
                           members TLC may not enumerate"
-                        .to_string(),
+                        .to_string()
+                        .into(),
                 ),
             };
         };
@@ -21819,6 +21825,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let names: Vec<&String> = b.names.iter().collect();
             let groups = if b.tuple { 1 } else { names.len() };
             let mrep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
+            let member_owed = self.materialization(Some(cx), env, &b.set, 32);
             if out.is_empty() {
                 self.enumerable_past_empty(s)?;
                 continue;
@@ -21856,6 +21863,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             Some(&mut l2),
                             &held.per[i],
                             if b.tuple { None } else { mrep },
+                            &member_owed,
                         )?;
                         let g2 = self.and(cx, g.clone(), gx.clone())?;
                         next.push((e2, g2, l2, p2));
@@ -21997,6 +22005,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         mut lab: Option<&mut Vec<String>>,
         origins: &OriginTree,
         set_rep: Option<SetRep>,
+        owed: &ObligationSet,
     ) -> R<Env<'a>> {
         // a runtime member is named by its slot, as its value is not known
         let shown = |v: &V| match v {
@@ -22026,7 +22035,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     origins.at(&CV::Int(j as i64 + 1))
                 };
-                e2 = bind_with_origins(&e2, n, Bind::Val(p), p_orig);
+                e2 = bind_with_meta(
+                    &e2,
+                    n,
+                    lowered(Bind::Val(p), Some(owed)),
+                    p_orig,
+                    None,
+                    None,
+                );
             }
         } else {
             if let Some(l) = lab {
@@ -22037,7 +22053,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             } else {
                 origins.clone()
             };
-            e2 = bind_with_meta(&e2, &b.names[gi], Bind::Val(x), x_orig, set_rep, written);
+            e2 = bind_with_meta(
+                &e2,
+                &b.names[gi],
+                lowered(Bind::Val(x), Some(owed)),
+                x_orig,
+                set_rep,
+                written,
+            );
         }
         Ok(e2)
     }
@@ -22496,7 +22519,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Ok(x)
             }
-            _ => Err(format!("field {f} of {r:?}")),
+            _ => Err(format!("field {f} of {r:?}").into()),
         }
     }
 
@@ -22581,7 +22604,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // is TLC's own error is raised only there, as in `except_where`
         let raw = match r {
             Ok(raw) => raw,
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 let ok = self.not(cx, inside)?;
                 self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 return Ok(V::Seq(t.clone(), c.to_string(), repr.clone()));
@@ -22621,7 +22644,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Err(format!(
                         "a sequence literal of {} elements does not fit a word",
                         g.len()
-                    ));
+                    )
+                    .into());
                 }
                 let c = self.encode(cx, &t, v)?;
                 Ok((Rc::new(t), self.t(cx, "u64", c)))
@@ -23068,13 +23092,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .iter()
                 .map(|(k, v)| match k {
                     CV::Str(f) => Ok((f.clone(), v.clone())),
-                    _ => Err(refused()),
+                    _ => Err(refused().into()),
                 })
                 .collect::<R<_>>()
                 .map(V::Rec),
-            V::E(u, _) if u.list.iter().any(|c| matches!(c, CV::Fun(_))) => Err(refused()),
+            V::E(u, _) if u.list.iter().any(|c| matches!(c, CV::Fun(_))) => Err(refused().into()),
             V::Map { keys, .. } if keys.list.iter().any(|k| !matches!(k, CV::Str(_))) => {
-                Err(refused())
+                Err(refused().into())
             }
             _ => Ok(g.clone()),
         }
@@ -23090,10 +23114,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let edge = self.field(cx, g, "edge")?;
         let nodes = self.domain_of(cx, &node)?;
         if nodes.len() > MAX_NODES {
-            return Err(format!(
-                "AreConnectedIn over {} possible nodes",
-                nodes.len()
-            ));
+            return Err(format!("AreConnectedIn over {} possible nodes", nodes.len()).into());
         }
         let at: HashMap<&CV, usize> = nodes.iter().enumerate().map(|(i, (x, _))| (x, i)).collect();
         let k = nodes.len();
@@ -23158,7 +23179,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if k > MAX_NODES {
             return Err(format!(
                 "UndirectedGraphs!ConnectedComponents over {k} nodes, past the {MAX_NODES} it unrolls"
-            ));
+            ).into());
         }
         let edge = self.field(cx, g, "edge")?;
         // conn[i][j]: node j is reached from node i, each node from itself
@@ -23317,7 +23338,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             _ => {
                 let Some(g) = graph(b) else {
-                    return Err(format!("IsABag of {b:?}"));
+                    return Err(format!("IsABag of {b:?}").into());
                 };
                 for (_, v) in &g {
                     let ok = positive(self, cx, v)?;
@@ -23334,13 +23355,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut fields: Vec<&str> = match r {
             V::Rec(fs) => fs.iter().map(|(n, _)| n.as_str()).collect(),
             V::C(CV::Rec(fs)) => fs.iter().map(|(n, _)| n.as_str()).collect(),
-            _ => return Err(format!("DyadicRationals!Reduce of {r:?}")),
+            _ => return Err(format!("DyadicRationals!Reduce of {r:?}").into()),
         };
         fields.sort_unstable();
         if fields != ["den", "num"] {
-            return Err(format!(
-                "DyadicRationals!Reduce of a record with fields {fields:?}"
-            ));
+            return Err(
+                format!("DyadicRationals!Reduce of a record with fields {fields:?}").into(),
+            );
         }
         let n = self.field(cx, r, "num")?;
         let d = self.field(cx, r, "den")?;
@@ -23531,7 +23552,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         V::C(v) => Err(crate::cv::module_error(format!(
                             "SortSeq's operator gave {v}, which is not a Boolean"
                         ))),
-                        v => Err(format!("SortSeq's operator gave {v:?}, not a Boolean")),
+                        v => Err(format!("SortSeq's operator gave {v:?}, not a Boolean").into()),
                     }
                 })?;
                 moves[k] = run.clone();
@@ -23597,9 +23618,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // members the set holds is known only at run time
             let cands: Vec<CV> = keys.iter().map(|&k| k.clone()).collect();
             if sort_stops(&cands, &self.order) {
-                return Err(
-                    "SetToSeq of a set that may hold members TLC cannot compare".to_string()
-                );
+                return Err("SetToSeq of a set that may hold members TLC cannot compare"
+                    .to_string()
+                    .into());
             }
             let order = self.order.members(&keys).ok_or_else(|| {
                 "SetToSeq of a set holding strings or model values whose TLC order is not known"
@@ -24010,7 +24031,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(one) => Ok(Some(one)),
                     // TLC's own error on this member, such as `@ + 1` on a Boolean field, is
                     // raised where it is the one held, which may be nowhere the EXCEPT is
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         self.check(cx, "false".into(), Kind::Error(Raise::Core));
                         Ok(None)
                     }
@@ -24047,7 +24068,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         prev_ups: &'a [(Vec<PathEl>, Ast)],
         path: &'a [PathEl],
         e: &'a Ast,
-        at_materialized: bool,
+        at_obligations: ObligationSet,
     ) -> R<(V, Option<LazyDom>, OriginTree)> {
         let mut keys = Vec::with_capacity(path.len());
         for el in path {
@@ -24072,7 +24093,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let prev_except = cx.except_meta.replace(Box::new(ExceptMeta {
             at_lazy: leaf_lazy,
             at_origins: leaf_orig,
-            at_materialized,
+            at_obligations,
             rhs_lazy: None,
             rhs_orig: None,
         }));
@@ -24142,7 +24163,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         doms: &[ExceptDom],
     ) -> R<V> {
         let Some((key, rest)) = keys.split_first() else {
-            let at_mat = cx.except_meta.as_deref().is_some_and(|m| m.at_materialized);
+            let at_mat = cx
+                .except_meta
+                .as_deref()
+                .map_or_else(unknown_materialization, |m| m.at_obligations.clone());
             let env2 = bind_at_val(env, v, at_mat);
             let out = self.ev(cx, &env2, e)?;
             if let Some(meta) = cx.except_meta.as_deref_mut() {
@@ -24159,7 +24183,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.check_lazy_except_key(cx, parts, key)?;
                 IntDomain::Listed
             }
-            Some(ExceptDom::Ambiguous(msg)) => return Err(msg.clone()),
+            Some(ExceptDom::Ambiguous(msg)) => return Err(msg.clone().into()),
             Some(d) => d.as_int(),
             None => IntDomain::Unknown,
         };
@@ -24261,7 +24285,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 return Ok(v);
             }
-            return Err(format!("EXCEPT on a non-function {v:?}"));
+            return Err(format!("EXCEPT on a non-function {v:?}").into());
         };
         // TLC looks a RecordValue up by strings alone, a TupleValue or interval-domain
         // FcnRcdValue by integers alone (even when empty), and a listed-domain FcnRcdValue
@@ -24353,7 +24377,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.except_at(cx, env, old.clone(), keys, e, doms)
                 }) {
                     Ok(upd) => self.select(cx, hit, upd, old),
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         let ok = self.not(cx, hit.clone())?;
                         self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                         Ok(old)
@@ -24554,7 +24578,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // staging unrolls quantifiers and set operations, so a spec over large runtime
         // sets can grow without end; stop it with an error instead
         if self.over_temps() {
-            return Err(self.over_temps_err());
+            return Err(self.over_temps_err().into());
         }
         if !memo_node(e) || !self.closed(env, e) {
             cx.lazy_dom = None;
@@ -24693,7 +24717,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return None;
         };
         if let Some(fr) = lookup_frame(env, n) {
-            return match &fr.b {
+            return match fr.b.value() {
                 Bind::Lazy(a, e, _) => Some(CacheId::Local(*a as *const Ast as usize, frame_id(e))),
                 _ => None,
             };
@@ -24846,7 +24870,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 passing(|| self.ev(cx, env, x))
             }),
             Ast::Let(defs, body) => self.ev_let(cx, env, defs, body),
-            Ast::LetInstance(inst, _) => Err(format!("unexpanded LET INSTANCE {}", inst.module)),
+            Ast::LetInstance(inst, _) => {
+                Err(format!("unexpanded LET INSTANCE {}", inst.module).into())
+            }
             Ast::Quant(..) => self.ev_quant(cx, env, e),
             Ast::Choose(..) => self.ev_choose(cx, env, e),
             Ast::SetEnum(..) => self.ev_set_enum(cx, env, e),
@@ -24918,7 +24944,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .cloned()
                     .ok_or_else(|| unassigned_prime(cx, v))
             }
-            _ if cx.init => Err(format!("prime of {x:?} in Init")),
+            _ if cx.init => Err(format!("prime of {x:?} in Init").into()),
             // e' for an expression: e with every variable read primed
             _ => {
                 let was = cx.primed;
@@ -24977,7 +25003,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => Err(format!(
                 "temporal formula outside SPECIFICATION: {:.200}",
                 format!("{e:?}")
-            )),
+            )
+            .into()),
         }
     }
 
@@ -25095,6 +25122,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // a sparse set's slots are already in value order
                     _ => {
                         let mrep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
+                        let member_owed = self.materialization(Some(cx), env, &b.set, 32);
                         let dom = self.domain_vals_of(cx, &s, true)?;
                         let members: Vec<Option<CV>> =
                             dom.iter().map(|(x, _)| self.const_cv(x)).collect();
@@ -25113,7 +25141,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 let e2 = bind_with_meta(
                                     env,
                                     &b.names[0],
-                                    Bind::Val(x),
+                                    lowered(Bind::Val(x), Some(&member_owed)),
                                     origins,
                                     mrep,
                                     written,
@@ -25245,7 +25273,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .and_then(|v| self.expect_bool(&mut sub, v))
         {
             Ok(v) => Some(v),
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 self.check(&mut sub, "false".into(), Self::eval_error_check_kind(&m));
                 None
             }
@@ -25485,6 +25513,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut kept_elems: Vec<(Option<CV>, OriginTree)> = Vec::new();
         let mut any_kept_orig = false;
         let mrep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
+        let member_owed = self.materialization(Some(cx), env, &b.set, 32);
         // when `s_orig` is non-empty, TLC sorts a 2+-element domain before filtering and
         // each bound member carries its own origins into `pred` and the kept set
         if !s_orig.is_empty() {
@@ -25505,6 +25534,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     None,
                     &orig,
                     if b.tuple { None } else { mrep },
+                    &member_owed,
                 )?;
                 let g = self.and(cx, C(CV::Bool(true)), gx)?;
                 let Some(v) = self.filter_pred_ev(cx, &e2, &g, pred, scope)? else {
@@ -25577,6 +25607,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     None,
                     &OriginTree::default(),
                     if b.tuple { None } else { mrep },
+                    &member_owed,
                 )?;
                 let g = self.and(cx, C(CV::Bool(true)), gx)?;
                 let Some(v) = self.filter_pred_ev(cx, &e2, &g, pred, scope)? else {
@@ -25633,7 +25664,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     "a filter over {n} members, past -maxSetSize {}, keeps a number of them \
                      known only at run time, which TLC bounds where it lists it",
                     self.read_builtins(|b| b.max_set_size())
-                ));
+                )
+                .into());
             }
             picked.extend(kept.into_iter().map(|x| (x, C(CV::Bool(true)))));
             self.set_from_bits(cx, &s, picked)?
@@ -25741,6 +25773,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         } else {
             self.bound_sets(cx, env, bounds)?
         };
+        let sets = self.carry_domains(cx, env, bounds, sets);
         self.build_func_cons(cx, env, bounds, body, sets, intv, applied_at_key)
     }
 
@@ -25760,16 +25793,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// Evaluates a function constructor's domain sets once, recording whether a single-group
     /// domain yields a TLC `IntervalValue`
-    fn eval_cons_sets(&self, cx: &mut Cx, env: &Env<'a>, bounds: &'a [Bound]) -> R<(Vec<V>, Intv)> {
+    fn eval_cons_sets(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        bounds: &'a [Bound],
+    ) -> R<(Carried<Vec<V>>, Intv)> {
         let one_group = matches!(bounds, [b] if b.tuple || b.names.len() == 1);
         if let [b] = bounds
             && one_group
             && self.may_be_interval(env, &b.set, 0)
         {
             let (s, i) = self.ev_set_with_intv(cx, env, &b.set, 0)?;
-            Ok((vec![s], i))
+            Ok((self.carry_domains(cx, env, bounds, vec![s]), i))
         } else {
-            Ok((self.bound_sets(cx, env, bounds)?, Intv::No))
+            let sets = self.bound_sets(cx, env, bounds)?;
+            Ok((self.carry_domains(cx, env, bounds, sets), Intv::No))
         }
     }
 
@@ -25782,17 +25821,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         env: &Env<'a>,
         bounds: &'a [Bound],
         body: &'a Ast,
-        sets: Vec<V>,
+        sets: Carried<Vec<V>>,
         mut intv: Intv,
         applied_at_key: bool,
     ) -> R<V> {
         use V::C;
         let one_group = matches!(bounds, [b] if b.tuple || b.names.len() == 1);
-        let eagerness = self.func_dom_eagerness(cx, env, bounds, &sets);
+        let eagerness = DomEagerness::of(&sets);
+        let sets = sets.value();
         let is_lazy = eagerness == DomEagerness::Lazy;
         let part_sets = || -> Vec<V> {
             let mut out = Vec::new();
-            for (b, s) in bounds.iter().zip(&sets) {
+            for (b, s) in bounds.iter().zip(sets) {
                 if b.tuple {
                     out.push(s.clone());
                 } else {
@@ -25805,7 +25845,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let mut kv = Vec::new();
         let sorted = std::mem::replace(&mut cx.unsorted_domains, applied_at_key);
-        let combos = self.bindings_of_sets(cx, env, bounds, &sets, false);
+        let combos = self.bindings_of_sets(cx, env, bounds, sets, false);
         cx.unsorted_domains = sorted;
         let combos = combos?;
         // a set whose syntax does not say: it matters only where it is empty
@@ -25851,7 +25891,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         // a domain whose members are known only at run time, such as a sparse set's
         if let Some(v) = self.with_func_body(cx, eagerness, |cx| {
-            self.rtfun_cons(cx, bounds, &sets, &combos, body)
+            self.rtfun_cons(cx, bounds, sets, &combos, body)
         })? {
             cx.lazy_dom = is_lazy.then(|| LazyDom::Lambda {
                 parts: part_sets(),
@@ -25936,7 +25976,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             (d, _) if !surely_set(&d) => {
                 return Err(format!(
                     "a function set over a runtime domain that may not be a set: {d:?}"
-                ));
+                )
+                .into());
             }
             (d, c) => V::X(Box::new(SetX::FuncSet(d, c, repr))),
         })
@@ -26016,17 +26057,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut v = self.ev(cx, env, f)?;
         let mut lazy = cx.lazy_dom.take();
         let mut orig = std::mem::take(&mut cx.fn_origins);
-        let mut deep_mat = self.is_deeply_materialized(Some(cx), env, f, 32);
+        let mut owed = self.materialization(Some(cx), env, f, 32);
         for (i, (path, x)) in ups.iter().enumerate() {
             let (v2, l2, o2) =
-                self.except(cx, env, v, lazy, orig, f, &ups[..i], path, x, deep_mat)?;
+                self.except(cx, env, v, lazy, orig, f, &ups[..i], path, x, owed.clone())?;
             v = v2;
             lazy = l2;
             orig = o2;
-            if deep_mat {
-                let env_at = bind_at_val(env, V::C(CV::Bool(false)), true);
-                deep_mat = self.is_deeply_materialized(Some(cx), &env_at, x, 32);
-            }
+            let env_at = bind_at_val(env, V::C(CV::Bool(false)), owed.clone());
+            owed = owed.union(self.materialization(Some(cx), &env_at, x, 32));
         }
         cx.lazy_dom = lazy;
         cx.fn_origins = if holds_no_fn(&v) {
@@ -26085,7 +26124,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && self.known.borrow().is_empty()
             && !self.over_temps()
             && let Some(fr) = lookup_frame(env, n)
-            && let Bind::Val(rv @ V::C(_)) = &fr.b
+            && let Bind::Val(rv @ V::C(_)) = fr.b.value()
             && fr.origins.is_empty()
         {
             cx.lazy_dom = None;
@@ -26203,7 +26242,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let d = self.depth.get();
         if d + hops >= MAX_CALL_DEPTH {
-            return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+            return Err(format!("calls nest past {MAX_CALL_DEPTH}").into());
         }
         self.depth.set(d + hops);
         let arm = |cx: &mut Cx, x: &'a Ast| self.apply_then(cx, env, &lenv, x, args, then);
@@ -26306,7 +26345,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let d = self.depth.get();
         if d + hops >= MAX_CALL_DEPTH {
-            return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+            return Err(format!("calls nest past {MAX_CALL_DEPTH}").into());
         }
         self.depth.set(d + hops);
         let r = match lazy {
@@ -26497,7 +26536,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let Some((genv, LazyFn::Cons(cons), ghops, g_globals)) = self.lazy_fn(cx, env, g, 0)? {
             let d = self.depth.get();
             if d + ghops >= MAX_CALL_DEPTH {
-                return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+                return Err(format!("calls nest past {MAX_CALL_DEPTH}").into());
             }
             self.depth.set(d + ghops);
             let r = (|| {
@@ -26590,7 +26629,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 let d = self.depth.get();
                 if d + hops >= MAX_CALL_DEPTH {
-                    return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+                    return Err(format!("calls nest past {MAX_CALL_DEPTH}").into());
                 }
                 self.depth.set(d + hops);
                 let r = (|| {
@@ -26609,7 +26648,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 let d = self.depth.get();
                 if d + pe.hops >= MAX_CALL_DEPTH {
-                    return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+                    return Err(format!("calls nest past {MAX_CALL_DEPTH}").into());
                 }
                 self.depth.set(d + pe.hops);
                 let r = self.apply_lazy_except(cx, aenv, *pe, args, rest);
@@ -26725,7 +26764,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let d = self.depth.get();
         if d + hops >= MAX_CALL_DEPTH {
-            return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+            return Err(format!("calls nest past {MAX_CALL_DEPTH}").into());
         }
         self.depth.set(d + hops);
         let r = (|| {
@@ -26957,17 +26996,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 "applying a function at one key, whose other keys may add checks or effects"
                     .to_string()
             }
-            Err(m) if m == crate::const_eval::PURE_EFFECT_REFUSAL => {
+            Err(m) if m.message() == crate::const_eval::PURE_EFFECT_REFUSAL => {
                 if !global_ids.is_empty() {
                     self.record_global_lazy_use(global_ids)?;
                 }
                 "applying a function at one key, whose other keys may run effects".to_string()
             }
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 if !global_ids.is_empty() {
                     self.record_global_lazy_use(global_ids)?;
                 }
-                m
+                m.to_string()
             }
             Err(m) => return Err(m),
         };
@@ -26977,10 +27016,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let unstaged =
             || format!("applying a function at a key the generator cannot stage alone ({why})");
         let Some(parts) = lambda_parts(bounds, sets, &ks) else {
-            return Err(unstaged());
+            return Err(unstaged().into());
         };
         if parts.iter().any(|p| !matches!(p.set, V::C(_))) {
-            return Err(unstaged());
+            return Err(unstaged().into());
         }
         // e at each value the key may take, past the usual limit, else at each member of
         // the domain the key may equal
@@ -26993,7 +27032,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 *cx = probe;
                 Ok(v)
             }
-            None => Err(unstaged()),
+            None => Err(unstaged().into()),
         }
     }
 
@@ -27213,7 +27252,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if let Some((lenv, lazy, hops, _)) = self.lazy_fn(cx, env, ast, 0)? {
                 let d = self.depth.get();
                 if d + hops >= MAX_CALL_DEPTH {
-                    return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+                    return Err(format!("calls nest past {MAX_CALL_DEPTH}").into());
                 }
                 self.depth.set(d + hops);
                 let r = match lazy {
@@ -27418,7 +27457,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     for a in *aargs {
                         ks.push(self.ev(cx, aenv, a)?);
                     }
-                    self.apply_cons_at(cx, &env, cons, sets, ks, rest, &[])
+                    self.apply_cons_at(cx, &env, cons, sets.value().clone(), ks, rest, &[])
                 }
             },
             ExceptVal::Branches(bs) => {
@@ -27612,7 +27651,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // constructor lazily
             Ast::Ident(n) => {
                 if let Some(fr) = lookup_frame(env, n) {
-                    return match &fr.b {
+                    return match fr.b.value() {
                         Bind::Lazy(a, e, from) => {
                             if !self.ast_may_be_lazy_fn(e, a, 0) {
                                 return Ok(None);
@@ -27623,14 +27662,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 NormStatus::Ambiguous => Err(format!(
                                     "{} is conditionally normalized across branches",
                                     cid.label()
-                                )),
+                                )
+                                .into()),
                                 NormStatus::Lazy => {
                                     if matches!(from, LazyFrom::Expr)
                                         && self.lazy_fn_setup_has_effects(e, a, 0)
                                     {
                                         return Err(
                                             "cached LET function with effectful domain or projection cannot be applied lazily across uses"
-                                                .to_string(),
+                                                .to_string().into(),
                                         );
                                     }
                                     self.lazy_fn(cx, e, a, hops + 1)
@@ -27664,7 +27704,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Err(format!(
                             "{} is conditionally normalized across states or branches",
                             cid.label()
-                        ));
+                        )
+                        .into());
                     }
                     NormStatus::Lazy => {}
                 }
@@ -27933,7 +27974,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     };
                     match res {
                         Ok(pair) => Ok(Some(pair)),
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        Err(m) if m.is_tlc_error() => {
                             let ok = self.not(cx, cond.clone())?;
                             self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                             Ok(None)
@@ -28491,6 +28532,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 SetRep::Lazy => SetRep::Lazy,
                 _ => SetRep::Enum,
             },
+            Ast::Choose(b, _) if !b.tuple => self.member_rep(None, &env, &b.set, depth)?,
             Ast::If(_, x, y) => rep(x)?.join(rep(y)?)?,
             Ast::Let(defs, body) => {
                 let e2 = self.bind_let(&env, defs);
@@ -28559,145 +28601,140 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
-    /// Whether every function held directly or nested inside the value of `a` is guaranteed
-    /// to be materialized (`FcnRcdValue` / `TupleValue` / `RecordValue`) in TLC rather than an
-    /// unforced `FcnLambdaValue`
-    fn is_deeply_materialized(
+    /// The first unresolved domain makes the entire value opaque, including its projections
+    fn materialization(
         &self,
         cx: Option<&Cx>,
         env: &Env<'a>,
         a: &'a Ast,
         depth: u32,
-    ) -> bool {
+    ) -> ObligationSet {
         let Some(depth) = depth.checked_sub(1) else {
-            return false;
+            return unknown_materialization();
         };
+        let child = |x| self.materialization(cx, env, x, depth);
         match a {
-            Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Neg(_) => true,
-            Ast::Prefix("~" | "-", _) => true,
+            Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Neg(_) | Ast::Prefix("~" | "-", _) => {
+                ObligationSet::new()
+            }
             Ast::Bin(
                 "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | ">" | "<=" | ">=" | "=" | "/="
                 | "/\\" | "\\/" | "=>" | "<=>" | "\\in" | "\\notin" | "\\subseteq" | "..",
                 ..,
-            ) => true,
-            Ast::Bin(":>" | "@@" | "\\o", x, y) => {
-                self.is_deeply_materialized(cx, env, x, depth)
-                    && self.is_deeply_materialized(cx, env, y, depth)
-            }
+            ) => ObligationSet::new(),
+            Ast::Bin(":>" | "@@" | "\\o", x, y) | Ast::If(_, x, y) => [x.as_ref(), y.as_ref()]
+                .into_iter()
+                .map(child)
+                .find(|owed| !owed.is_empty())
+                .unwrap_or_default(),
             Ast::Tuple(xs) | Ast::SetEnum(xs) => xs
                 .iter()
-                .all(|x| self.is_deeply_materialized(cx, env, x, depth)),
+                .map(child)
+                .find(|owed| !owed.is_empty())
+                .unwrap_or_default(),
             Ast::Record(fs) => fs
                 .iter()
-                .all(|(_, x)| self.is_deeply_materialized(cx, env, x, depth)),
-            Ast::App(f, _) | Ast::Field(f, _) => self.is_deeply_materialized(cx, env, f, depth),
+                .map(|(_, x)| child(x))
+                .find(|owed| !owed.is_empty())
+                .unwrap_or_default(),
+            Ast::App(f, _) | Ast::Field(f, _) => child(f),
             Ast::Except(base, ups) => {
-                if !self.is_deeply_materialized(cx, env, base, depth) {
-                    return false;
+                let mut owed = child(base);
+                for (_, rhs) in ups {
+                    if !owed.is_empty() {
+                        return owed;
+                    }
+                    let scope = bind_with_meta(
+                        env,
+                        "@",
+                        Carried::new(Bind::Val(V::C(CV::Bool(false))), owed.clone()),
+                        OriginTree::default(),
+                        None,
+                        None,
+                    );
+                    owed = self.materialization(cx, &scope, rhs, depth);
                 }
-                let env_at = bind_at_val(env, V::C(CV::Bool(false)), true);
-                ups.iter()
-                    .all(|(_, rhs)| self.is_deeply_materialized(cx, &env_at, rhs, depth))
+                owed
             }
             Ast::FuncCons(bounds, body) => {
-                // Under `EvalControl.KeepLazy` (e.g. inside `F(x)[1]`), TLC keeps a
-                // `FcnLambdaValue` unforced: `FcnLambdaValue.getDomain()` returns the bound's
-                // domain directly only for a single formal group (`params.length() == 1`), and
-                // returns a lazy `SetOfTuplesValue` for multi-argument domains.
+                // under KeepLazy a multi-argument constructor keeps a lazy product domain
                 let [b] = bounds.as_slice() else {
-                    return false;
+                    return unknown_materialization();
                 };
                 if !(b.tuple || b.names.len() == 1)
                     || !self
                         .set_rep_at(cx, env, &b.set, depth)
                         .is_some_and(SetRep::reducible)
                 {
-                    return false;
+                    return unknown_materialization();
                 }
-                let mut fenv = env.clone();
-                let b_mat = self.is_deeply_materialized(cx, env, &b.set, depth);
+                let member = Carried::new(Bind::Val(V::C(CV::Bool(false))), child(&b.set));
+                let mut scope = env.clone();
                 for name in &b.names {
-                    let id = FRAMES.with(|n| {
-                        n.set(n.get() + 1);
-                        n.get()
-                    });
-                    fenv = Some(Rc::new(Frame {
-                        name: name.clone(),
-                        b: Bind::Val(V::C(CV::Bool(false))),
-                        written: None,
-                        up: fenv,
-                        id,
-                        origins: OriginTree::default(),
-                        set_rep: None,
-                        deep_materialized: b_mat,
-                    }));
+                    scope = bind_with_meta(
+                        &scope,
+                        name,
+                        member.clone(),
+                        OriginTree::default(),
+                        None,
+                        None,
+                    );
                 }
-                self.is_deeply_materialized(cx, &fenv, body, depth)
+                self.materialization(cx, &scope, body, depth)
             }
-            Ast::If(_, x, y) => {
-                self.is_deeply_materialized(cx, env, x, depth)
-                    && self.is_deeply_materialized(cx, env, y, depth)
-            }
-            Ast::Case(arms, other) => {
-                arms.iter()
-                    .all(|(_, x)| self.is_deeply_materialized(cx, env, x, depth))
-                    && other
-                        .as_deref()
-                        .is_none_or(|o| self.is_deeply_materialized(cx, env, o, depth))
-            }
+            Ast::Choose(b, _) if !b.tuple => child(&b.set),
+            Ast::Case(arms, other) => arms
+                .iter()
+                .map(|(_, x)| x)
+                .chain(other.as_deref())
+                .map(child)
+                .find(|owed| !owed.is_empty())
+                .unwrap_or_default(),
             Ast::Let(defs, body) => {
-                let e2 = self.bind_let(env, defs);
-                self.is_deeply_materialized(cx, &e2, body, depth)
+                self.materialization(cx, &self.bind_let(env, defs), body, depth)
             }
-            Ast::Apply(n, args) => {
-                self.user_call(env, n, args)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|(body, call_env)| {
-                        self.is_deeply_materialized(cx, &call_env, body, depth)
-                    })
-            }
-            Ast::At => lookup_frame(env, "@").is_some_and(|fr| match &fr.b {
-                Bind::Val(_) => fr.deep_materialized,
-                Bind::Lazy(body, e, _) => self.is_deeply_materialized(cx, e, body, depth),
-                Bind::At(ExceptVal::Val(_)) => fr.deep_materialized,
-                Bind::At(ExceptVal::LazyCons { .. } | ExceptVal::Branches(_)) | Bind::Op(..) => {
-                    false
-                }
-            }),
-            Ast::Ident(n) => {
+            Ast::Apply(n, _) if self.is_recursive_name(env, n) => unknown_materialization(),
+            Ast::Apply(n, args) => self
+                .user_call(env, n, args)
+                .ok()
+                .flatten()
+                .map_or_else(unknown_materialization, |(body, scope)| {
+                    self.materialization(cx, &scope, body, depth)
+                }),
+            Ast::At | Ast::Ident(_) => {
+                let n = if let Ast::Ident(n) = a {
+                    n.as_str()
+                } else {
+                    "@"
+                };
                 if let Some(fr) = lookup_frame(env, n) {
-                    return match &fr.b {
-                        Bind::Val(v) => {
-                            fr.deep_materialized
-                                || matches!(
-                                    v,
-                                    V::I(_)
-                                        | V::B(_)
-                                        | V::C(
-                                            CV::Int(_) | CV::Bool(_) | CV::Str(_) | CV::Model(_)
-                                        )
-                                )
-                        }
+                    return match fr.b.value() {
+                        Bind::Val(_) | Bind::At(ExceptVal::Val(_)) => fr.b.obligations().clone(),
                         Bind::Lazy(body, e, _) | Bind::Op([], _, body, e) => {
-                            self.is_deeply_materialized(cx, e, body, depth)
+                            self.materialization(cx, e, body, depth)
                         }
-                        Bind::At(_) | Bind::Op(..) => false,
+                        Bind::At(_) | Bind::Op(..) => unknown_materialization(),
                     };
                 }
                 let Some(r) = self.resolve_subst(n) else {
-                    return false;
+                    return unknown_materialization();
                 };
                 if self.vars.iter().any(|v| v == r) {
-                    return self.is_fingerprinted_state(cx);
+                    return if self.is_fingerprinted_state(cx) {
+                        ObligationSet::new()
+                    } else {
+                        unknown_materialization()
+                    };
                 }
                 if self.consts.contains_key(r) {
-                    return true;
+                    return ObligationSet::new();
                 }
                 self.nullary_body(env, n)
-                    .is_some_and(|(body, e)| self.is_deeply_materialized(cx, &e, body, depth))
+                    .map_or_else(unknown_materialization, |(body, e)| {
+                        self.materialization(cx, &e, body, depth)
+                    })
             }
-            _ => false,
+            _ => unknown_materialization(),
         }
     }
 
@@ -28718,14 +28755,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             for _ in 0..MAX_NAMES {
                 if matches!(cur, Ast::At) {
                     let fr = lookup_frame(&cur_env, "@")?;
-                    match &fr.b {
+                    match fr.b.value() {
                         Bind::Val(v) => {
                             return match v {
                                 V::Rec(..) | V::C(CV::Rec(..)) => Some(SetRep::Enum),
                                 V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => {
                                     Some(SetRep::Interval)
                                 }
-                                _ if fr.deep_materialized => Some(SetRep::EnumOrInterval),
+                                _ if fr.b.obligations().is_empty() => Some(SetRep::EnumOrInterval),
                                 _ => None,
                             };
                         }
@@ -28734,7 +28771,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             cur_env = e.clone();
                             continue;
                         }
-                        Bind::At(ExceptVal::Val(_)) if fr.deep_materialized => {
+                        Bind::At(ExceptVal::Val(_)) if fr.b.obligations().is_empty() => {
                             return Some(SetRep::EnumOrInterval);
                         }
                         _ => return None,
@@ -28744,14 +28781,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return self.fn_dom_rep_at(cx, &cur_env, cur, depth);
                 };
                 if let Some(fr) = lookup_frame(&cur_env, n) {
-                    match &fr.b {
+                    match fr.b.value() {
                         Bind::Val(v) => {
                             return match v {
                                 V::Rec(..) | V::C(CV::Rec(..)) => Some(SetRep::Enum),
                                 V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => {
                                     Some(SetRep::Interval)
                                 }
-                                _ if fr.deep_materialized => Some(SetRep::EnumOrInterval),
+                                _ if fr.b.obligations().is_empty() => Some(SetRep::EnumOrInterval),
                                 _ => None,
                             };
                         }
@@ -28792,20 +28829,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Some(match f {
             Ast::At => {
                 let fr = lookup_frame(&env, "@")?;
-                match &fr.b {
+                match fr.b.value() {
                     Bind::Val(v) => match v {
                         V::Rec(..) | V::C(CV::Rec(..)) => SetRep::Enum,
                         V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => SetRep::Interval,
-                        _ if fr.deep_materialized => SetRep::EnumOrInterval,
+                        _ if fr.b.obligations().is_empty() => SetRep::EnumOrInterval,
                         _ => return None,
                     },
                     Bind::Lazy(a, e, _) => return self.fn_dom_rep_at(cx, e, a, depth),
-                    Bind::At(ExceptVal::Val(_)) if fr.deep_materialized => SetRep::EnumOrInterval,
+                    Bind::At(ExceptVal::Val(_)) if fr.b.obligations().is_empty() => {
+                        SetRep::EnumOrInterval
+                    }
                     _ => return None,
                 }
             }
             Ast::App(base, _) | Ast::Field(base, _)
-                if self.is_deeply_materialized(cx, &env, base, depth) =>
+                if self.materialization(cx, &env, base, depth).is_empty() =>
+            {
+                SetRep::EnumOrInterval
+            }
+            Ast::Choose(b, _)
+                if !b.tuple && self.materialization(cx, &env, &b.set, depth).is_empty() =>
             {
                 SetRep::EnumOrInterval
             }
@@ -28888,7 +28932,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return None;
             };
             if let Some(fr) = lookup_frame(&env, n) {
-                if matches!(fr.b, Bind::Val(_)) {
+                if matches!(fr.b.value(), Bind::Val(_)) {
                     return fr.set_rep;
                 }
             } else {
@@ -28941,7 +28985,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => return CV::cup(a, b),
         };
         if !matches!(other, CV::Set(_) | CV::Sym(_)) {
-            return Err(format!("union of a non-set {other}"));
+            return Err(format!("union of a non-set {other}").into());
         }
         if matches!(&r, CV::Set(xs) if xs.is_empty()) {
             return Ok(other);
@@ -29177,7 +29221,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Err(format!(
                 "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
                 crate::const_eval::CDOT_PROPERTY
-            ));
+            ).into());
         }
         if cx.primed
             || cx.init
@@ -29513,7 +29557,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             UnionSide::Written(ys) => Ok(norm(V::Elems(ys.iter().cloned().map(V::C).collect()))),
             UnionSide::Syntax(s, _) => Err(format!(
                 "{s:?}, which the generator cannot build, combined with another set in a conditional's arm"
-            )),
+            ).into()),
             UnionSide::Cup(..) | UnionSide::Arms(..) | UnionSide::Diff(..) => {
                 Err(CUP_BY_ARM.into())
             }
@@ -29531,7 +29575,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<Operand<'a>> {
         let cs = bv(c)?;
         match Self::under(cx, &cs, taken, f) {
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 let ok = if taken {
                     self.not(cx, c.clone())?
                 } else {
@@ -29949,7 +29993,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let tri = match (&m, &x) {
                         (V::C(p), V::C(q)) => match cv_tlc_eq(p, q, &self.order) {
                             Ok(e) => Tri::val(V::C(CV::Bool(e))),
-                            Err(e) if e.starts_with(crate::cv::EVAL_ERROR) => Tri::stop(),
+                            Err(e) if e.is_tlc_error() => Tri::stop(),
                             Err(e) => return Err(e),
                         },
                         _ => {
@@ -30001,7 +30045,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut probe = cx.clone();
         let (built, _) = self.pure_probe(|g| match g.ev(&mut probe, env, s) {
             Ok(_) => true,
-            Err(m) if m == crate::const_eval::PURE_EFFECT_REFUSAL => true,
+            Err(m) if m.message() == crate::const_eval::PURE_EFFECT_REFUSAL => true,
             Err(_) => false,
         });
         built
@@ -30042,8 +30086,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     // TLC's error building the filter, where it fails as TLC's evaluation does
                     Err(m)
-                        if m.starts_with(crate::cv::EVAL_ERROR)
-                            || crate::bundled::is_override_error(&m) =>
+                        if m.is_tlc_error() || crate::bundled::is_override_error(m.message()) =>
                     {
                         return Err(m);
                     }
@@ -30246,7 +30289,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(Some(v)) => v,
                 Ok(None) => return Ok(None),
                 // TLC's error where the element is reached, and the test stops there
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && matches!(reach, V::B(_)) => {
+                Err(m) if m.is_tlc_error() && matches!(reach, V::B(_)) => {
                     let ok = self.not(cx, reach)?;
                     self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                     V::C(CV::Bool(false))
@@ -30296,7 +30339,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let Some(sorted) = self.order.sort(&ps) else {
             return Err(format!(
                 "{p} \\subseteq a union: the order TLC tests its elements in is not known"
-            ));
+            )
+            .into());
         };
         let acc = self.demote_module(cx, |cx| {
             let mut acc = V::C(CV::Bool(true));
@@ -30436,7 +30480,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let V::C(d) = self.ev(cx, env, d)? else {
             return Err(format!(
                 "membership in a function set over a runtime domain whose codomain {c:?} is not listed"
-            ));
+            ).into());
         };
         let g = match graph(x) {
             Some(g) => g,
@@ -30444,7 +30488,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             None => {
                 return Err(format!(
                     "membership of a runtime value {x:?} in a function set whose codomain {c:?} is not listed"
-                ));
+                ).into());
             }
         };
         let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
@@ -30975,7 +31019,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(norm(V::Fun(kv)))
                 }
             }
-            _ => Err(format!("unsupported operator {op}")),
+            _ => Err(format!("unsupported operator {op}").into()),
         }
     }
 
@@ -31082,7 +31126,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let s = format!("{a}{b}");
             if let Some(at) = self.read_builtins(|b| b.made_at()) {
                 if B::IS_PURE && at == crate::cv::MadeAt::Startup && self.order.rank(&s).is_none() {
-                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                 }
                 self.order.intern(&s, at)?;
             }
@@ -31116,7 +31160,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             cx.conds.pop();
             // a member TLC could not evaluate f on is its error, when the value is that member
             let v = match v {
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                Err(m) if m.is_tlc_error() => {
                     self.check(cx, format!("{c} != {i}"), Kind::Error(raise));
                     continue;
                 }
@@ -31152,7 +31196,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if span > MAX_LISTED_RANGE as i128 {
                 return Err(format!(
                     "unsupported: the interval {lo}..{hi} has {span} members, more than the {MAX_LISTED_RANGE} the generator lists; TLC tests membership in it without listing it"
-                ));
+                ).into());
             }
             return Ok(C(CV::set((*lo..=*hi).map(CV::Int).collect())));
         }
@@ -31195,7 +31239,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Ok(V::H(h));
         }
         if bhi.abs_diff(alo) >= MAX_POSSIBLE as u64 {
-            return Err(format!("a..b with runtime bounds spanning {alo}..{bhi}"));
+            return Err(format!("a..b with runtime bounds spanning {alo}..{bhi}").into());
         }
         let u = Rc::new(Univ::new((alo..=bhi).map(CV::Int).collect()));
         let mut bits = Vec::new();
@@ -31317,13 +31361,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 /// The variables an `ENABLED` primes as its own (`Cx::fresh`), if any
 pub type Fresh = Option<Rc<HashSet<String>>>;
 
-/// Maps an `EVAL_ERROR` message to the check `Kind` TLC stops with
-pub(crate) fn eval_error_check_kind(m: &str) -> Kind {
-    match crate::cv::EvalErrorKind::of(m) {
-        crate::cv::EvalErrorKind::Assert => Kind::Assert,
-        crate::cv::EvalErrorKind::Module => Kind::Error(Raise::Module),
-        crate::cv::EvalErrorKind::Core if is_unassigned_prime(m) => Kind::Error(Raise::Undefined),
-        crate::cv::EvalErrorKind::Core => Kind::Error(Raise::Core),
+/// Maps a TLC fault to the check `Kind` TLC stops with
+pub(crate) fn eval_error_check_kind(m: &crate::cv::Fault) -> Kind {
+    match m {
+        Fault::Assert(_) => Kind::Assert,
+        _ => Kind::Error(crate::cv::raise_of(m)),
     }
 }
 
@@ -31492,6 +31534,24 @@ impl<'s, 'a> HeldScope<'s, 'a> {
 #[cfg(test)]
 mod tests {
     use super::{Cx, Kind, Log, Raise};
+    #[test]
+    fn unassigned_reads_keep_the_witness_context() {
+        let mut cx = Cx {
+            init: true,
+            ..Cx::default()
+        };
+        assert!(super::unassigned_prime(&cx, "x").is_refusal());
+        cx.witness = true;
+        assert_eq!(
+            super::eval_error_check_kind(&super::unassigned_prime(&cx, "x")),
+            Kind::Error(Raise::Core)
+        );
+        cx.init = false;
+        assert_eq!(
+            super::eval_error_check_kind(&super::unassigned_prime(&cx, "x")),
+            Kind::Error(Raise::Undefined)
+        );
+    }
 
     fn entry(ok: &str) -> (Vec<String>, String, Kind) {
         (vec![], ok.to_string(), Kind::Error(Raise::Core))

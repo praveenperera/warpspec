@@ -46,7 +46,7 @@ pub(super) struct Region {
     /// a path of calls ran past the bound
     exhausted: bool,
     /// the bounded calls that failed to stage, by key and depth left, with their error
-    failed: HashMap<String, String>,
+    failed: HashMap<String, crate::cv::Fault>,
 }
 
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
@@ -92,7 +92,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if next > MAX_CALL_DEPTH as usize {
                 return Err(format!(
                     "calls nest past {MAX_CALL_DEPTH}; {RUNTIME_RECURSION} reaches too many calls to unroll at generation time (TLC checks it)"
-                ));
+                ).into());
             }
             bound = Some(next);
         }

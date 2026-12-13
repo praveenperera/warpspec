@@ -1410,7 +1410,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Tautology) => "Error: Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
         Verdict::Error(EvalError::Temporal { property, failure }) => format!("Error: Evaluating a constant part of the temporal property {property} failed as TLC builds its tableau: {}", failure.message()),
         Verdict::Error(EvalError::Spec(m)) => format!("Error: {m}"),
-        Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::Init(m)) => format!("Error: {}.", m.trim_end_matches('.')),
         Verdict::Error(EvalError::InitIncomplete(m) | EvalError::InitUnexpected(m)) => {
             format!("Error: {m}")
         }

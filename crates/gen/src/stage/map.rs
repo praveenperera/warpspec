@@ -9,7 +9,6 @@ use super::{
     Bind, Cx, Env, Gen, Intv, Kind, Repr, TlcOrder, Top, V, Why, bind, bv, cv_tlc_eq, empty_fcn,
     graph, map_dom, mask, overflow, possible, rec_fields, stops, top, top_cv, tops, unknown_form,
 };
-use crate::cv::EVAL_ERROR;
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
 use crate::ty::{Lay, Ty};
 use std::collections::BTreeMap;
@@ -71,7 +70,7 @@ fn union(a: Vec<CV>, b: Vec<CV>) -> Rc<Univ> {
 pub(super) fn tlc_eq(a: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
     match cv_tlc_eq(a, b, ord) {
         Ok(e) => Ok(Some(e)),
-        Err(m) if m.starts_with(EVAL_ERROR) => Ok(None),
+        Err(m) if m.is_tlc_error() => Ok(None),
         Err(m) => Err(m),
     }
 }
@@ -327,7 +326,8 @@ fn clash_pairs(
                     "comparing {} functions or sets with {} of other shapes",
                     xi.len(),
                     yi.len()
-                ));
+                )
+                .into());
             }
             for &i in xs {
                 let mut js = Vec::new();
@@ -609,11 +609,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let conds: Vec<String> = match (members(a), members(b)) {
             (Some((xs, ca)), Some((ys, cb))) => {
                 if xs.len() * ys.len() > MAX_PAIRS {
-                    return Err(format!(
-                        "comparing values of {} and {} kinds",
-                        xs.len(),
-                        ys.len()
-                    ));
+                    return Err(
+                        format!("comparing values of {} and {} kinds", xs.len(), ys.len()).into(),
+                    );
                 }
                 let mut out = Vec::new();
                 for (i, x) in xs.iter().enumerate() {
@@ -632,7 +630,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (Some((xs, c)), None) | (None, Some((xs, c))) => {
                 let other = if members(a).is_some() { b } else { a };
                 let Some(ks) = tops(other) else {
-                    return Err(format!("comparing {a:?} with {b:?}"));
+                    return Err(format!("comparing {a:?} with {b:?}").into());
                 };
                 // a member stops TLC where it stops against every kind the other may hold;
                 // against only some, which one the other holds decides, which is refused
@@ -642,7 +640,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     if n == ks.len() {
                         out.push(at(&c, i));
                     } else if n > 0 {
-                        return Err(format!("comparing {a:?} with {b:?}"));
+                        return Err(format!("comparing {a:?} with {b:?}").into());
                     }
                 }
                 out
@@ -661,10 +659,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     } else if n == 0 {
                         vec!["false".to_string()]
                     } else {
-                        return Err(format!("comparing {a:?} with {b:?}"));
+                        return Err(format!("comparing {a:?} with {b:?}").into());
                     }
                 }
-                _ => return Err(format!("comparing {a:?} with {b:?}")),
+                _ => return Err(format!("comparing {a:?} with {b:?}").into()),
             },
         };
         Ok(if conds.is_empty() || conds.iter().all(|c| c == "false") {
@@ -847,7 +845,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (V::Set(..), CV::Set(_)) => {
                 let c = V::C(b.clone());
                 let Some(w) = self.join_univ(a, &c) else {
-                    return Err(format!("comparing {a:?} with {b}"));
+                    return Err(format!("comparing {a:?} with {b}").into());
                 };
                 let x = self.to_mask(cx, a, &w)?;
                 let y = self.to_mask(cx, &c, &w)?;
@@ -855,7 +853,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             _ => {
                 let Some(ks) = tops(a) else {
-                    return Err(format!("comparing {a:?} with {b}"));
+                    return Err(format!("comparing {a:?} with {b}").into());
                 };
                 let c = top_cv(b);
                 let n = ks.iter().filter(|&&k| stops(k, c)).count();
@@ -1261,7 +1259,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Intv::Unknown => {
                     let empty = self.masks_eq(cx, &db, &const_words(&keys, []))?;
                     if !matches!(empty, V::C(CV::Bool(false))) {
-                        return Err(unknown_form("when comparing with a record"));
+                        return Err(unknown_form("when comparing with a record").into());
                     }
                     non_str
                 }
@@ -1557,7 +1555,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let pa = Self::under(cx, &cs, true, |cx| self.as_map(cx, &a, &keys))?;
         let pb = Self::under(cx, &cs, false, |cx| self.as_map(cx, &b, &keys))?;
         let (Some((da, va)), Some((db, vb))) = (pa, pb) else {
-            return Err(format!("cannot select between {a:?} and {b:?}"));
+            return Err(format!("cannot select between {a:?} and {b:?}").into());
         };
         let mut dom = Vec::new();
         for ((p, m), (q, n)) in da.iter().zip(&db) {
@@ -1723,7 +1721,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // a key read from the arena is of a kind known only at run time, and all that is
             // asked of it below is whether it is an integer
             (None, V::H(_)) => Vec::new(),
-            (None, _) => return Err(format!("an EXCEPT key {key:?} of no known kind")),
+            (None, _) => return Err(format!("an EXCEPT key {key:?} of no known kind").into()),
         };
         let mut other = V::C(CV::Bool(false));
         for (c, is) in &kinds {
@@ -1951,7 +1949,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Intv::Unknown => {
                     let empty = self.masks_eq(cx, dom, &const_words(keys, []))?;
                     if !matches!(empty, V::C(CV::Bool(false))) {
-                        return Err(unknown_form("when testing set membership against a record"));
+                        return Err(
+                            unknown_form("when testing set membership against a record").into()
+                        );
                     }
                     non_str
                 }
@@ -2051,7 +2051,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Err(format!(
                 "membership of a function whose domain varies in a listed set of {} functions on one domain",
                 rows.len()
-            ));
+            ).into());
         }
         let mut any = V::C(CV::Bool(false));
         for r in rows {
@@ -2094,7 +2094,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             None => {
                 return Err(format!(
                     "a function on {all:?}, whose values TLC tests in an order not known here"
-                ));
+                )
+                .into());
             }
         };
         for i in order {
@@ -2169,7 +2170,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             _ => Err(format!(
                 "membership of a function whose domain varies in a function set whose domain {d:?} may hold keys of another kind"
-            )),
+            ).into()),
         }
     }
 
@@ -2291,7 +2292,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 return Err(format!(
                     "membership of a runtime value in {}, which is too large to list",
                     CV::Sym(Box::new(sym.clone()))
-                ));
+                )
+                .into());
             }
             Sym::Any => V::C(CV::Bool(true)),
             // a lazy set TLC tests membership in without listing it, which its members decide
@@ -2430,7 +2432,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Intv::Unknown => {
                 let empty = self.masks_eq(cx, dom, &const_words(keys, []))?;
                 if !matches!(empty, V::C(CV::Bool(false))) {
-                    return Err(unknown_form("when testing membership in a record set"));
+                    return Err(unknown_form("when testing membership in a record set").into());
                 }
                 V::C(CV::Bool(true))
             }
@@ -2531,7 +2533,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         v: &V,
     ) -> R<(DomWords, Vec<Option<String>>)> {
         let Some((dom, vals)) = self.as_map(cx, v, keys)? else {
-            return Err(format!("expected a function, got {v:?}"));
+            return Err(format!("expected a function, got {v:?}").into());
         };
         self.check_sortable(cx, keys, &dom)?;
         let mut codes = Vec::new();
@@ -2571,7 +2573,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if n + vw * n > 128 {
             return Err(format!(
                 "a function on {n} keys of {vw}-bit values packed inside another value takes over 128 bits"
-            ));
+            ).into());
         }
         let g = v
             .graph()
@@ -2693,7 +2695,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             super::widen_leaf(path, v);
         }
         let Some((ws, vs)) = self.as_map(cx, v, keys)? else {
-            return Err(format!("expected a function, got {v:?}"));
+            return Err(format!("expected a function, got {v:?}").into());
         };
         self.check_sortable(cx, keys, &ws)?;
         let mut dom_same = true;
@@ -2769,7 +2771,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Err(format!(
                 "a set of {} runtime members, such as functions whose domain varies, over the {MAX_PAIRS} whose order the generator checks",
                 ms.len()
-            ));
+            ).into());
         }
         for (i, (a, ga)) in ms.iter().enumerate() {
             for (b, gb) in &ms[i + 1..] {
@@ -2806,7 +2808,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     _ => {
                         return Err(format!(
                             "a set of runtime members whose kinds are not known, such as {a:?}, compared as TLC sorts it"
-                        ));
+                        ).into());
                     }
                 }
             }

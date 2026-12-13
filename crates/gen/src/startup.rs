@@ -5,7 +5,7 @@ use crate::{Args, INIT_EVAL_ERROR, Rejected, config_error};
 use crate::{act, alias, bundled, cfg, const_eval, cv, fp64, level, liveness, meta, stage};
 use act::SpecTemporal;
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::{CV, EVAL_ERROR};
+use cv::CV;
 use stage::{Bind, Cx, Gen, V};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -681,13 +681,13 @@ pub(crate) fn startup_value_at(g: &Gen, body: &Ast, pre_fingerprint: bool) -> St
     let norms = g.snap_fn_norms();
     let lazy_reads = g.lazy_global_reads.get();
     let r = g.ev(&mut cx, &None, body);
-    let raised = matches!(&r, Err(m) if m.starts_with(EVAL_ERROR)) || cx.always_raises().is_some();
+    let raised = matches!(&r, Err(m) if m.is_tlc_error()) || cx.always_raises().is_some();
     if pre_fingerprint && raised && g.lazy_global_reads.get() != lazy_reads {
         g.restore_fn_norms(norms);
         return Startup::Unknown;
     }
     match r {
-        Err(m) if m.starts_with(EVAL_ERROR) => Startup::Error(format!(": {}", cv::unmarked(&m))),
+        Err(m) if m.is_tlc_error() => Startup::Error(format!(": {}", m.message())),
         // a constant's guards fold away, so an error check that is simply false, such as
         // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
         _ if cx.always_raises().is_some() => Startup::Error(String::new()),
@@ -1382,7 +1382,7 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
             }
             let why = match v {
                 // a check raised while staging is an error TLC would report if it were reached
-                Ok(_) if !cx.checks.is_empty() => "it raises runtime checks".to_string(),
+                Ok(_) if !cx.checks.is_empty() => "it raises runtime checks".into(),
                 Ok(V::C(CV::Bool(true))) => {
                     g.promote_unconditional_fn_norms(&cx);
                     continue;
@@ -1398,18 +1398,13 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
                     ))
                     .into());
                 }
-                Ok(v) => format!("it is not a constant boolean: {v:?}"),
+                Ok(v) => format!("it is not a constant boolean: {v:?}").into(),
                 Err(m) => m,
             };
             // one whose Java fails fails in TLC too, and so does one whose evaluation fails as
             // TLC's does; one calling Java the generator does not reproduce is TLC's to decide,
             // so it is refused below rather than reported as TLC's failure
-            if let Some(detail) = cv::eval_message(&why) {
-                return Err(
-                    Rejected::Assumption(format!("ASSUME at {at}: {EVAL_ERROR}{detail}")).into(),
-                );
-            }
-            if g.builtins.take_failed() {
+            if why.is_tlc_error() || g.builtins.take_failed() {
                 return Err(Rejected::Assumption(format!("ASSUME at {at}: {why}")).into());
             }
             // not TLC's error, so no `Rejected::Assumption`, which warpspec reports as TLC's
@@ -2343,7 +2338,7 @@ pub(crate) fn check_substitutes(
         // `Assert(FALSE, msg)`'s in the branch an `IF TRUE` takes, is one TLC raises
         let result = match result {
             Ok(_) if cx.always_raises().is_some() => {
-                Err(format!("{EVAL_ERROR}: evaluating {y} raises an error"))
+                Err(cv::eval_error(format!("evaluating {y} raises an error")))
             }
             r => r,
         };
@@ -2368,7 +2363,7 @@ pub(crate) fn check_substitutes(
         }
         // an evaluation the generator cannot make with no variable read, such as
         // `TLCGet("revision")`, which TLC answers, is no error of TLC's
-        if !read_state && !m.starts_with(EVAL_ERROR) {
+        if !read_state && !m.is_tlc_error() {
             bail!(
                 "the cfg substitutes {y} for the constant {x}, which TLC computes before its checker exists: {m}"
             );

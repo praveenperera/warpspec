@@ -19,6 +19,7 @@
 //!   (`BudgetedVec`, `BudgetedString`).
 
 pub mod error;
+pub mod integer;
 pub mod kind;
 pub mod list;
 pub mod memory;
@@ -26,8 +27,8 @@ pub mod obligation;
 pub mod val;
 
 pub use error::{
-    DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK, R, Refusal,
-    TlcException, eval_error, eval_message, module_error, undefined_identifier, unmarked,
+    ArithmeticFault, DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK, R,
+    Refusal, TlcException, eval_error, eval_message, module_error, undefined_identifier, unmarked,
 };
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,

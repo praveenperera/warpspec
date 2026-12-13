@@ -16,9 +16,7 @@ use super::{
     Clash, Cx, Gen, IntDomain, Kind, TlcOrder, Top, V, Why, bv, clash, clash_error, cv_tlc_eq,
     holds_map, overflow, sort_stops, top, top_cv,
 };
-use crate::cv::{
-    CV, EVAL_ERROR, R, Sym, demote_module_err, eval_error, model_type, module_error, raise_of,
-};
+use crate::cv::{CV, R, Sym, demote_module_err, eval_error, model_type, module_error, raise_of};
 use crate::stage::Raise;
 
 /// Whether `x` is an untyped model value, which TLC finds outside any set of another kind
@@ -358,7 +356,7 @@ fn any_order_in_set<'c>(
             Ok(Some(true)) => {}
             Ok(Some(false)) => out = true,
             Ok(None) => odd = true,
-            Err(e) if e.starts_with(EVAL_ERROR) => {
+            Err(e) if e.is_tlc_error() => {
                 stop.get_or_insert(e);
             }
             Err(e) => return Err(e),
@@ -407,7 +405,7 @@ fn cv_subset_in_as(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
             Ok(Some(true)) => {}
             Ok(Some(false)) => out = true,
             Ok(None) => ambig = true,
-            Err(msg) if msg.starts_with(EVAL_ERROR) => {
+            Err(msg) if msg.is_tlc_error() => {
                 first_err.get_or_insert(msg);
             }
             Err(msg) => return Err(msg),
@@ -442,7 +440,8 @@ fn listed_mem<'s>(
     if x.holds_unsized_interval() || xs.iter().any(CV::holds_unsized_interval) {
         return Err(format!(
             "membership of {x} in a set holding {lo}, which compares an interval TLC cannot size"
-        ));
+        )
+        .into());
     }
     // a set sorts by kind first, so one whose ends are scalars of one kind holds only those
     let (k, kx) = (top_cv(lo), top_cv(x));
@@ -476,7 +475,7 @@ fn listed_mem<'s>(
         };
         for r in [&lin, &bin] {
             if let Err(m) = r
-                && !m.starts_with(EVAL_ERROR)
+                && !m.is_tlc_error()
             {
                 return Err(m.clone());
             }
@@ -714,7 +713,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 };
                 for r in [&lin, &bin] {
                     if let Err(m) = r
-                        && !m.starts_with(EVAL_ERROR)
+                        && !m.is_tlc_error()
                     {
                         return Err(m.clone());
                     }
@@ -920,35 +919,36 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             _ => None,
         };
         let mut first = None;
-        let eval_one = |cx: &mut Cx, e: &CV, first: &mut Option<String>| -> R<(V, V, V)> {
-            match &prepared {
-                Some(m) => match m.test(e, &self.order) {
-                    Ok(Some(b)) => Ok((C(CV::Bool(b)), C(CV::Bool(false)), C(CV::Bool(false)))),
-                    Ok(None) => Ok((C(CV::Bool(false)), C(CV::Bool(false)), C(CV::Bool(true)))),
-                    Err(m) if m.starts_with(EVAL_ERROR) => {
-                        first.get_or_insert(m);
-                        Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false))))
-                    }
-                    Err(m) => Err(m),
-                },
-                None => {
-                    let ev = C(e.clone());
-                    let (v, err, ambig) =
-                        self.stops_apart(cx, |cx| match self.mem(cx, &ev, y) {
-                            Ok(v) => Ok(Some(v)),
-                            Err(m) if m.starts_with(EVAL_ERROR) => {
-                                first.get_or_insert(m);
-                                Ok(None)
-                            }
-                            Err(m) => Err(m),
-                        })?;
-                    match v {
-                        Some(v) => Ok((v, err, ambig)),
-                        None => Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false)))),
+        let eval_one =
+            |cx: &mut Cx, e: &CV, first: &mut Option<crate::cv::Fault>| -> R<(V, V, V)> {
+                match &prepared {
+                    Some(m) => match m.test(e, &self.order) {
+                        Ok(Some(b)) => Ok((C(CV::Bool(b)), C(CV::Bool(false)), C(CV::Bool(false)))),
+                        Ok(None) => Ok((C(CV::Bool(false)), C(CV::Bool(false)), C(CV::Bool(true)))),
+                        Err(m) if m.is_tlc_error() => {
+                            first.get_or_insert(m);
+                            Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false))))
+                        }
+                        Err(m) => Err(m),
+                    },
+                    None => {
+                        let ev = C(e.clone());
+                        let (v, err, ambig) =
+                            self.stops_apart(cx, |cx| match self.mem(cx, &ev, y) {
+                                Ok(v) => Ok(Some(v)),
+                                Err(m) if m.is_tlc_error() => {
+                                    first.get_or_insert(m);
+                                    Ok(None)
+                                }
+                                Err(m) => Err(m),
+                            })?;
+                        match v {
+                            Some(v) => Ok((v, err, ambig)),
+                            None => Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false)))),
+                        }
                     }
                 }
-            }
-        };
+            };
         let keys: Vec<&CV> = members.iter().map(|(e, _)| e).collect();
         let (raised, odd) = if let Some(order) = self.order.members(&keys) {
             let (mut reached, mut raised, mut odd) =
@@ -1054,7 +1054,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         for e in xs {
             let (v, err, ambig) = self.stops_apart(cx, |cx| match self.mem(cx, e, y) {
                 Ok(v) => Ok(Some(v)),
-                Err(m) if m.starts_with(EVAL_ERROR) => {
+                Err(m) if m.is_tlc_error() => {
                     first.get_or_insert(m);
                     Ok(None)
                 }
@@ -1258,7 +1258,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Ok(Some(true)) => inside.push(v.clone()),
                 Ok(Some(false)) => {}
                 Ok(None) => odd.push(v.clone()),
-                Err(m) if m.starts_with(EVAL_ERROR) => match raise_of(&m) {
+                Err(m) if m.is_tlc_error() => match raise_of(&m) {
                     Raise::Module => stop_module.push(v.clone()),
                     _ => stop_core.push(v.clone()),
                 },

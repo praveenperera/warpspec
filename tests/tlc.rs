@@ -3449,7 +3449,7 @@ fn view_printing_stops_at_a_state_whose_view_fails() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
         assert!(
-            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: integer overflow or division by zero in 1 \\div 0\n"),
+            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: The second argument of \\div is 0.\n"),
             "{backend:?}: {text}"
         );
         assert!(!text.contains("State 2:"), "{backend:?}: {text}");

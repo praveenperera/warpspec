@@ -183,7 +183,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// may be used
     pub(super) fn sp_members(&self, cx: &mut Cx, s: &V) -> R<Vec<(V, V)>> {
         let V::Sparse(t, n, ks) = s else {
-            return Err(format!("expected a sparse set, got {s:?}"));
+            return Err(format!("expected a sparse set, got {s:?}").into());
         };
         let mut out = Vec::new();
         for (i, k) in ks.iter().enumerate() {
@@ -440,7 +440,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// not known or cannot be keyed
     pub(super) fn sp_members_tlc(&self, cx: &mut Cx, s: &V) -> R<Vec<(V, V)>> {
         let V::Sparse(t, n, ks) = s else {
-            return Err(format!("expected a sparse set, got {s:?}"));
+            return Err(format!("expected a sparse set, got {s:?}").into());
         };
         if ks.len() <= 1 || lit(n).is_some_and(|c| c <= 1) {
             return self.sp_members(cx, s);
@@ -463,7 +463,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     if sort_stops(&cands, &self.order) {
                         return Err(
                             "ranging over a sparse set that holds members TLC cannot compare"
-                                .to_string(),
+                                .to_string()
+                                .into(),
                         );
                     }
                     if !self.in_tlc_order(cands.iter()) {
@@ -485,7 +486,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let Some(perm) = self.tlc_key_perm(t) else {
             return Err(
                 "ranging over a sparse set whose members' TLC order is not known or cannot be keyed"
-                    .to_string(),
+                    .to_string().into(),
             );
         };
         let cap = ks.len();
@@ -569,9 +570,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.sp_fits_rec(cx, t, v)?
             }
             (Ty::Fun(_), Var(..)) => {
-                return Err(format!(
-                    "a variant record tested against a sparse set of {t:?}"
-                ));
+                return Err(
+                    format!("a variant record tested against a sparse set of {t:?}").into(),
+                );
             }
             // a bitset fits when it holds nothing outside the type's universe
             (Ty::Set(tu), Set(u, ws)) => {
@@ -619,7 +620,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (_, X(_)) => {
                 return Err(format!(
                     "a lazily held set {v:?} tested against a sparse set of {t:?}"
-                ));
+                )
+                .into());
             }
             _ => C(CV::Bool(false)),
         })
@@ -661,13 +663,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             };
             for n in names {
                 let CV::Str(n) = n else {
-                    return Err(format!("a field set holding {n:?}"));
+                    return Err(format!("a field set holding {n:?}").into());
                 };
                 let (Some((_, ft)), Some((_, x))) = (
                     fields.iter().find(|(m, _)| *m == n),
                     vf.iter().find(|(m, _)| *m == n),
                 ) else {
-                    return Err(format!("field {n} of no shape"));
+                    return Err(format!("field {n} of no shape").into());
                 };
                 let fits = match &ok {
                     V::B(g) => Self::under(cx, g, true, |cx| self.sp_fits(cx, ft, x))?,
@@ -788,7 +790,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     return Err(format!(
                         "a constant set of {} members meets a sparse set, past the {MAX_ITEMS} the generator unrolls",
                         xs.len()
-                    ));
+                    ).into());
                 }
                 for x in xs {
                     out.push((self.sp_key(cx, t, &V::C(x))?, V::C(CV::Bool(true))));
@@ -814,10 +816,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::Set(..) | V::X(_) | V::E(..) => {
                 let dom = self.domain_of(cx, v)?;
                 if dom.len() > MAX_ITEMS * 64 {
-                    return Err(format!(
-                        "a set of up to {} members meets a sparse set",
-                        dom.len()
-                    ));
+                    return Err(
+                        format!("a set of up to {} members meets a sparse set", dom.len()).into(),
+                    );
                 }
                 for (x, g) in dom {
                     let k = match &g {
@@ -829,7 +830,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     out.push((k, g));
                 }
             }
-            _ => return Err(format!("expected a set, got {v:?}")),
+            _ => return Err(format!("expected a set, got {v:?}").into()),
         }
         Ok(out)
     }
@@ -899,7 +900,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let cap = ks.len();
         // slots known unused trail the used ones and have no member, so they keep nothing
         if keep.len() > cap {
-            return Err(format!("{} keep entries for {cap} slots", keep.len()));
+            return Err(format!("{} keep entries for {cap} slots", keep.len()).into());
         }
         keep.resize(cap, V::C(CV::Bool(false)));
         if keep.iter().all(|k| matches!(k, V::C(CV::Bool(false)))) {
@@ -999,7 +1000,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         .filter(|(_, g)| !matches!(g, V::C(CV::Bool(false))))
                         .map(|(x, _)| x)
                         .collect(),
-                    _ => return Err(format!("{v:?} has no member type for a sparse set")),
+                    _ => return Err(format!("{v:?} has no member type for a sparse set").into()),
                 };
                 let mut acc: Option<Ty> = None;
                 for x in xs {
@@ -1014,7 +1015,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 acc
             }
-            _ => return Err(format!("{v:?} has no member type for a sparse set")),
+            _ => return Err(format!("{v:?} has no member type for a sparse set").into()),
         })
     }
 
@@ -1651,7 +1652,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Err(format!(
                 "{v} has more than the {} members its set may hold",
                 ps.len()
-            ));
+            )
+            .into());
         }
         if n.width > 0 {
             words[n.w] |= (keys.len() as u64) << n.off;
@@ -1731,7 +1733,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut err = V::C(CV::Bool(false));
         for (k, xv, ft) in &xf {
             let Some((_, mv)) = mf.iter().find(|(j, _)| j == k) else {
-                return Err(format!("field {k} missing from a member of {t:?}"));
+                return Err(format!("field {k} missing from a member of {t:?}").into());
             };
             if clashes(ft, xv) {
                 let c = self.tlc_clash(cx, ft, xv, mv)?;
@@ -1784,7 +1786,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             _ => {
                 return Err(format!(
                     "comparing the runtime sets {x:?} and {m:?}, whose members' parts TLC may refuse to compare"
-                ));
+                ).into());
             }
         };
         let (a, b) = (self.card(cx, x)?, self.card(cx, m)?);

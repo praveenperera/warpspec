@@ -1362,12 +1362,7 @@ fn run(
         }
         let v = match r.verdict {
             warpspec_interp::Verdict::Passed => Verdict::Simulated,
-            other => verdict(
-                other,
-                &warpspec_interp::Stats::default(),
-                opts.generator.ints,
-                opts.no_trace,
-            ),
+            other => verdict(other, &warpspec_interp::Stats::default(), opts.no_trace),
         };
         *after = after_check(
             opts,
@@ -1554,19 +1549,14 @@ fn run(
         | warpspec_interp::Verdict::LivenessError { .. }
         | warpspec_interp::Verdict::SpecError { .. }
         | warpspec_interp::Verdict::Continued(_) => false,
-        // without --tlc-ints the compiled pipeline reports an overflow as another error
         // the compiled runners trace an incomplete successor only up to the state it came
         // from, where TLC and the interpreter trace the successor too
         warpspec_interp::Verdict::NextError {
             cause: warpspec_interp::NextCause::Incomplete,
             ..
         } => false,
-        warpspec_interp::Verdict::NextError { cause, .. } if cause.constraint() => {
-            cause.overflow() && opts.generator.ints != Ints::Tlc
-        }
-        warpspec_interp::Verdict::NextError { cause, .. } => {
-            !cause.module() || (cause.overflow() && opts.generator.ints != Ints::Tlc)
-        }
+        warpspec_interp::Verdict::NextError { cause, .. } if cause.constraint() => false,
+        warpspec_interp::Verdict::NextError { cause, .. } => !cause.module(),
         warpspec_interp::Verdict::InitError {
             at: warpspec_interp::InitStep::Incomplete,
             ..
@@ -1591,13 +1581,7 @@ fn run(
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
-        let exit = verdict(
-            r.verdict.clone(),
-            &r.stats,
-            opts.generator.ints,
-            opts.no_trace,
-        )
-        .exit_code(report.mode);
+        let exit = verdict(r.verdict.clone(), &r.stats, opts.no_trace).exit_code(report.mode);
         let totals = stopped(&r.verdict, &r.stats);
         // When tier 0 drew from an unseeded RandomElement, its error may depend on that draw,
         // whereas the compiled pipeline draws independently and both outcomes are valid TLC runs
@@ -1635,7 +1619,7 @@ fn run(
             ..
         }
     );
-    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
+    let v = verdict(r.verdict, &r.stats, opts.no_trace);
     // where TLC's -continue stops past Init's states, its verdict, trace and totals there
     // replace the failures the search collected, as a compiled search's do
     let (v, stop_trace) = match v {
@@ -1824,13 +1808,8 @@ fn run(
     Ok(Some(v))
 }
 
-/// The report's verdict for the interpreter's, under the check's `ints`
-fn verdict(
-    v: warpspec_interp::Verdict,
-    s: &warpspec_interp::Stats,
-    ints: Ints,
-    no_trace: bool,
-) -> Verdict {
+/// The report's verdict for the interpreter outcome
+fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, no_trace: bool) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
         V::Passed => Verdict::Passed(stats(s)),
@@ -1876,8 +1855,7 @@ fn verdict(
             replay: InvariantReplay::of_outcome(replay),
         }),
         // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
-        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error; an
-        // overflow is TLC's 255 only under --tlc-ints, as the compiled pipeline reports it
+        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error
         // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT (exit 75)
         V::NextError {
             action,
@@ -1898,7 +1876,7 @@ fn verdict(
             action,
             raised: if cause.assert() {
                 Raised::Assert
-            } else if cause.module() && (ints == Ints::Tlc || !cause.overflow()) {
+            } else if cause.module() {
                 Raised::Module
             } else {
                 Raised::Error

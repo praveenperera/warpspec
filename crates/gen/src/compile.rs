@@ -22,7 +22,7 @@ use crate::{
 use crate::{act, alias, const_eval, cv, emit, liveness, meta, rt, stage, sym, ty};
 use act::{SpecParts, SpecTemporal};
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::{CV, EVAL_ERROR};
+use cv::CV;
 use stage::{Cx, Env, Gen, Raise, V};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -160,17 +160,14 @@ fn locate_ast(
 
 /// The first error TLC raises on known initial values, before any result or error reached
 /// only because staging continued with a placeholder
-fn initial_error<'a>(cx: &'a Cx, what: &str) -> Result<Option<&'a str>> {
+fn initial_error(cx: &Cx, what: &str) -> Result<Option<cv::Fault>> {
     match alias::first_stop(&cx.checks) {
         None => Ok(None),
         Some(alias::FirstStop::Raises(stage::Kind::Assert)) => {
-            Ok(Some("the first argument of Assert evaluated to FALSE"))
+            Ok(Some(cv::Fault::assert("the first argument of Assert evaluated to FALSE")))
         }
         Some(alias::FirstStop::Raises(_)) => Ok(Some(
-            cx.failed
-                .as_ref()
-                .map(|f| f.message.as_str())
-                .unwrap_or("an evaluation error, such as a function applied outside its domain"),
+            cx.failed.clone().map(stage::BranchFailure::into_eval_error).unwrap_or_else(|| cv::Fault::eval("an evaluation error, such as a function applied outside its domain")),
         )),
         Some(alias::FirstStop::Unsure(c)) => bail!("{what} raises a check that may fail: {c}"),
         Some(alias::FirstStop::Placeholder(_)) => {
@@ -315,7 +312,10 @@ fn compile_staged(
              only tier 0 follows that"
         );
     }
-    let e = |s: String| eyre!(s);
+    let e = |fault: cv::Fault| match fault {
+        cv::Fault::Unsupported(why) => eyre!(why),
+        other => eyre!(other),
+    };
     // SANY refuses the module TLC generates for the cfg's `_POSSIBLE` names before any
     // constant definition is computed, and warpspec refuses an unknown `-postCondition`
     // operator before anything prints
@@ -563,7 +563,7 @@ fn compile_staged(
             // liveness does not skip that
             if d.params.is_empty()
                 && let Err(m) = liveness::Live::default().property(&g, n, &d.body, &None)
-                && let Some(m) = m.strip_prefix(liveness::CONFIG_ERROR)
+                && let Some(m) = m.message().strip_prefix(liveness::CONFIG_ERROR)
             {
                 return Err(config_error(m));
             }
@@ -574,9 +574,7 @@ fn compile_staged(
                 bail!("PROPERTY {n} takes parameters");
             }
             let mut scratch = liveness::Live::default();
-            scratch
-                .safety_property(&g, n, &d.body, &None)
-                .map_err(|m| eyre!("{m}"))?;
+            scratch.safety_property(&g, n, &d.body, &None).map_err(e)?;
             if !scratch.invs.is_empty() {
                 notes.push(format!(
                     "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
@@ -587,13 +585,13 @@ fn compile_staged(
         } else {
             let before = live.invs.len();
             live.property(&g, n, &d.body, &None).map_err(|m| {
-                if let Some(m) = m.strip_prefix(liveness::CONFIG_ERROR) {
+                if let Some(m) = m.message().strip_prefix(liveness::CONFIG_ERROR) {
                     return config_error(m);
                 }
-                let m = if m.starts_with("PROPERTY ") {
-                    m
+                let m = if m.message().starts_with("PROPERTY ") {
+                    m.message().to_owned()
                 } else {
-                    format!("PROPERTY {n}: {m}")
+                    format!("PROPERTY {n}: {}", m.message())
                 };
                 hinted(
                     GenHint::SkipLiveness,
@@ -724,7 +722,7 @@ fn compile_staged(
                     }
                     Err(m)
                         if matches!(&s, CV::Sym(x) if matches!(**x, cv::Sym::Cup(_) | cv::Sym::Diff(..) | cv::Sym::Any))
-                            || m.contains("has no encoding of its own") =>
+                            || m.message().contains("has no encoding of its own") =>
                     {
                         notes.push(format!("{v}: the invariant's set has no encoding ({m})"));
                         continue;
@@ -762,11 +760,11 @@ fn compile_staged(
                     // with no state to take a type from, TLC stops on Init's first error
                     if let Some(why) = brs
                         .iter()
-                        .map(|b| b.failed.as_ref().map(|f| f.message.as_str()))
+                        .map(|b| b.failed.as_ref())
                         .collect::<Option<Vec<_>>>()
                         .and_then(|f| f.first().copied())
                     {
-                        return Err(init_eval_error(why));
+                        return Err(init_failed("", why.clone().into_eval_error()));
                     }
                     for b in &brs {
                         for (n, x) in &b.assigns {
@@ -1177,7 +1175,7 @@ fn compile_staged(
             };
             if emitted == 0 {
                 flush_init_prints(&g.builtins, start.iter().map(|(_, x)| x));
-                return Err(init_eval_error(why));
+                return Err(init_failed("", why));
             }
             // TLC checks each initial state as Init finds it, so the run checks the states
             // before this branch and then stops on its error, as TLC's -continue does after
@@ -1394,7 +1392,7 @@ fn compile_staged(
                         _ if raised => Ok(Some(true)),
                         Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok((!x).then_some(false)),
                         Ok(V::C(_)) if cx.checks.is_empty() => Ok(Some(true)),
-                        Err(m) if m.starts_with(EVAL_ERROR) => Ok(Some(true)),
+                        Err(m) if m.is_tlc_error() => Ok(Some(true)),
                         Ok(v) => bail!(
                             "{what} on an initial state the CONSTRAINT prunes, which TLC checks, is not a constant boolean: {v:?}"
                         ),
@@ -1476,7 +1474,7 @@ fn compile_staged(
                 let value = g.ev(&mut cx, &None, body);
                 let ev = match value {
                     _ if let Some(why) = initial_error(&cx, "VIEW on an initial state")? => {
-                        Err(cv::eval_error(why.to_string()))
+                        Err(why)
                     }
                     _ if vc.ok.is_false() => Err(cv::eval_error("it fails on every state".into())),
                     Ok(ref v) if g.const_cv(v).is_some() && !cx.checks.is_empty() => {
@@ -1520,10 +1518,10 @@ fn compile_staged(
                         }
                     }
                     // TLC stops here, once the initial states before this one are checked
-                    Err(m) if m.starts_with(cv::EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         notes.push(format!(
                             "VIEW {n}: evaluating it on an initial state fails ({}), so the run stops there, as TLC does",
-                            cv::unmarked(&m)
+                            m.message()
                         ));
                         // TLC's -dfid evaluates the VIEW only once all of Init is computed
                         if later_init_acts(&init_brs[i + 1..], &started) {
@@ -1634,7 +1632,7 @@ fn compile_staged(
                 pg.ev(&mut cx, env, body)
             });
             used_rt
-                || (matches!(res, Err(ref m) if m == const_eval::PURE_EFFECT_REFUSAL)
+                || (matches!(res, Err(ref m) if m.message() == const_eval::PURE_EFFECT_REFUSAL)
                     && g.reaches_rt_ops(body, env))
         })
         .collect();
@@ -1984,7 +1982,7 @@ fn compile_staged(
         } else if let Some(f) = &b.failed {
             // TLC raises the error before the successor exists, so the slot writes nothing and
             // no ACTION_CONSTRAINT applies
-            failing.push(format!("{label} ({})", f.message));
+            failing.push(format!("{label} ({})", f.message()));
             writes.clear();
         } else if !missing.is_empty() {
             // TLC reports a successor that leaves a variable unspecified as an error, so the
@@ -2071,7 +2069,7 @@ fn compile_staged(
                     }
                     // the step's values are known here, so an error TLC raises on them can be
                     // found while staging; it stops the run where the ones before it hold
-                    Err(m) if m.starts_with(EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         g.check(&mut b, "false".into(), stage::Kind::Error(cv::raise_of(&m)));
                         break;
                     }
@@ -2321,7 +2319,7 @@ fn compile_staged(
             // as TLC's does, after the invariants before it pass; keep earlier checks (such as
             // an encoding overflow or cut-short sequence in a guard) ahead of the error so an
             // unreachable error arm cannot shadow them
-            Err(m) if m.starts_with(cv::EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 cx.checks
                     .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 stage::Cond::Const(true)
@@ -2473,7 +2471,7 @@ fn compile_staged(
     let (live, live_notes) = live.lower(&g, canon.is_some()).map_err(|m| {
         hinted(
             GenHint::SkipLiveness,
-            format!("{m} (--skip-liveness checks safety only)"),
+            format!("{} (--skip-liveness checks safety only)", m.message()),
         )
     })?;
     // TLC checks them over the views' graph, with the first state found for each view standing
@@ -2766,7 +2764,7 @@ fn stage_constraint<'a>(
     g: &Gen<'a>,
     b: &mut Cx,
     residual: &[(&'a Ast, Env<'a>)],
-) -> Result<Option<SlotConstraint>, String> {
+) -> cv::R<Option<SlotConstraint>> {
     if residual.is_empty() {
         return Ok(None);
     }
@@ -2797,7 +2795,7 @@ fn stage_constraint<'a>(
             }
             // the successor's values are known here, so an error TLC raises on them can be
             // found while staging; it still stops the run only where the conjuncts before it hold
-            Err(m) if m.starts_with(EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 g.check(
                     &mut cx,
                     "false".into(),
@@ -2834,7 +2832,10 @@ fn stage_rt_constraint<
     g: &Gen<'a, B, C>,
     residual: &[(&'a Ast, Env<'a>)],
 ) -> Result<(Cx, Vec<String>)> {
-    let e = |m: String| eyre!(m);
+    let e = |fault: cv::Fault| match fault {
+        cv::Fault::Unsupported(why) => eyre!(why),
+        other => eyre!(other),
+    };
     let mut cx = Cx::on("t");
     cx.when = rt::When::Successor;
     let mut parts = Vec::new();
@@ -2849,7 +2850,7 @@ fn stage_rt_constraint<
             Ok(v) => v.unwrap_or(V::C(CV::Bool(false))),
             // an error wherever TLC evaluates the conjunct, which the conjuncts before it
             // never prune away, stops the run there
-            Err(m) if m.starts_with(EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 g.check(
                     &mut cx,
                     "false".into(),
@@ -3009,7 +3010,7 @@ fn stage_pruned<'a>(
             // invariant on them can be found while staging; the invariants before it are
             // checked first, earlier overflows/cuts in this invariant still win, and TLC
             // evaluates none after it
-            Err(m) if m.starts_with(EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 cx.checks
                     .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
                 let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
@@ -3172,7 +3173,14 @@ pub(crate) fn generate(args: &Args) -> Result<(Model, Report)> {
     // a narrower room keeps the spec checkable, and a value past it stops the check as the
     // encoding's overflow, as it would without the flag
     let full = match generate_leaves(args) {
-        Err(e) if !format!("{e:#}").contains(EVAL_ERROR) => e,
+        Err(e)
+            if e.downcast_ref::<Rejected>().is_none()
+                && !e
+                    .downcast_ref::<cv::Fault>()
+                    .is_some_and(cv::Fault::is_tlc_error) =>
+        {
+            e
+        }
         out => return out,
     };
     let with = |int_bits| Args {

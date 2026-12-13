@@ -303,7 +303,7 @@ fn an_error_computing_an_initial_state_exits_75() {
         ),
         (
             "ErrorsInitDiv.cfg",
-            "Error: Evaluating Init failed: integer overflow or division by zero in 1 \\div 0.",
+            "Error: Evaluating Init failed: The second argument of \\div is 0.",
         ),
     ] {
         let (out, v) = check(cfg);
@@ -547,7 +547,7 @@ Next ==
 fn div_and_mod_neg_one_reachable_semantics_match_tlc() {
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // Normal `\div (-1)` negates values cleanly on JIT, rustc, and tier 0
+    // normal `\div (-1)` negates values cleanly on JIT, rustc, and tier 0
     let ok_spec = dir.path().join("DivNegOneOk.tla");
     let ok_cfg = dir.path().join("DivNegOneOk.cfg");
     std::fs::write(
@@ -588,7 +588,7 @@ Inv == y = 0 \/ y = -x
         assert_eq!(v["stats"]["generated"], 14, "{backend}: {v}");
     }
 
-    // Reachable `x % (-1)` still fails with TLC's module error (exit 255), not a trap
+    // reachable `x % (-1)` still fails with TLC's module error (exit 255), not a trap
     let mod_err_spec = dir.path().join("ModNegOneErr.tla");
     let mod_err_cfg = dir.path().join("ModNegOneErr.cfg");
     std::fs::write(

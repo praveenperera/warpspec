@@ -472,7 +472,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     Key::Counter(c) => Err(format!(
                         "TLCGet(\"{c}\") where TLC evaluates it for each state is not supported: \
                          the count depends on the order TLC explores states in"
-                    )),
+                    )
+                    .into()),
                     Key::Reg(i) => self.reg_get(cx, i),
                     Key::Const(c) => self.const_get(cx, c),
                 })
@@ -486,7 +487,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     Ok(v) => {
                         return Some(Err(format!(
                             "TLCSet of a register known only at run time ({v:?}) is not supported"
-                        )));
+                        )
+                        .into()));
                     }
                     Err(m) => return Some(Err(m)),
                 };
@@ -544,7 +546,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 v => {
                     return Err(format!(
                         "TLCGet of a register known only at run time ({v:?}) is not supported"
-                    ));
+                    )
+                    .into());
                 }
             },
         })
@@ -625,7 +628,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if let Some(v) = self.rt.opaque.borrow().get(&i) {
             return Err(format!(
                 "TLCGet({i}) where TLC evaluates it for a state reads {v}, which an ASSUME set; only integer registers are supported as states are explored"
-            ));
+            ).into());
         }
         if !cx.when.runs() {
             return match self.rt.regs.borrow().get(&i) {
@@ -673,9 +676,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         self.rt.writes.set(true);
         if !cx.when.runs() {
             let V::C(CV::Int(v)) = x else {
-                return Err(format!(
-                    "TLCSet({i}, {x:?}): only integer registers are supported"
-                ));
+                return Err(
+                    format!("TLCSet({i}, {x:?}): only integer registers are supported").into(),
+                );
             };
             if self.fires_now(cx)? {
                 self.rt.regs.borrow_mut().insert(i, v);
@@ -691,9 +694,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             V::C(CV::Int(v)) => format!("{v}i64"),
             V::I(c) => c.clone(),
             _ => {
-                return Err(format!(
-                    "TLCSet({i}, {x:?}): only integer registers are supported"
-                ));
+                return Err(
+                    format!("TLCSet({i}, {x:?}): only integer registers are supported").into(),
+                );
             }
         };
         if let Some(on) = self.effect_guard(cx)? {
@@ -738,7 +741,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             for v in vals {
                 match v {
                     V::C(c) => parts.push(tlc_text(c)),
-                    _ => return Err(format!("{op} of a value known only at run time in Init")),
+                    _ => {
+                        return Err(
+                            format!("{op} of a value known only at run time in Init").into()
+                        );
+                    }
                 }
             }
             if self.fires_now(cx)? {
@@ -787,7 +794,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 _ => {
                     return Err(format!(
                         "Print, PrintT or TLCSet in Init under a condition known only at run time ({c})"
-                    ));
+                    ).into());
                 }
             }
         }
@@ -927,7 +934,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     return Err(format!(
                         "printing a value of {} possible values, past the {MAX_LISTED} a print lists",
                         u.list.len()
-                    ));
+                    ).into());
                 }
                 if !o.muted {
                     for (j, x) in u.list.iter().enumerate() {
@@ -956,7 +963,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             V::Fun(kv) => self.print_fun(cx, o, on, kv)?,
             V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
-                    return Err(format!("printing a sequence of type {t:?}"));
+                    return Err(format!("printing a sequence of type {t:?}").into());
                 };
                 let len = self.seq_len(cx, t, c);
                 let V::I(len) = len else { unreachable!() };
@@ -1054,7 +1061,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if n > MAX_LISTED {
             return Err(format!(
                 "printing a set of up to {n} members, past the {MAX_LISTED} a print lists"
-            ));
+            )
+            .into());
         }
         if o.muted {
             return Ok(());

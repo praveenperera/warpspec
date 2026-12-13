@@ -1889,11 +1889,11 @@ fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
             rows,
         },
     ];
-    // Verify none of the cases trap in the PTX simulator and every result matches the interpreter.
+    // the simulator and interpreter must agree even on unused branches
     let (ran, _, _) = run_cases(&cases, "guarded_i64_min_div_rem");
     assert_eq!(ran, 29);
 
-    // Explicitly verify the critical (i64::MIN, -1) inputs return Ok([0]) rather than trapping.
+    // the machine minimum divided by -1 would trap without the guard
     let mut src = String::from(case::PRELUDE);
     for c in &cases {
         src.push('\n');

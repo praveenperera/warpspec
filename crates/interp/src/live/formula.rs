@@ -331,6 +331,7 @@ fn const_quant_instances<'p>(
                 | Fault::Sourced(_)
                 | Fault::Undefined(_)
                 | Fault::Module(_)
+                | Fault::Arithmetic(_, _)
                 | Fault::Overflow(_),
             ) => return Ok(None),
             Err(u) => return Err(fault_to_stop(u)),
@@ -349,6 +350,7 @@ fn const_quant_instances<'p>(
             | Fault::Sourced(_)
             | Fault::Undefined(_)
             | Fault::Module(_)
+            | Fault::Arithmetic(_, _)
             | Fault::Overflow(_),
         ) => Ok(None),
         Err(u) => Err(fault_to_stop(u)),
@@ -1129,6 +1131,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
                 | Fault::Sourced(_)
                 | Fault::Undefined(_)
                 | Fault::Module(_)
+                | Fault::Arithmetic(_, _)
                 | Fault::Overflow(_)
                 | Fault::Assert(_),
             ) => Ok(None),
