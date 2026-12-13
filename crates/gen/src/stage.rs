@@ -2766,6 +2766,15 @@ pub struct Frame<'a> {
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
 
+/// A constant quantifier member with the representation TLC preserves when binding it
+#[derive(Clone)]
+pub(crate) struct ActionMember {
+    value: V,
+    written: Option<Rc<[CV]>>,
+    origins: OriginTree,
+    rep: Option<SetRep>,
+}
+
 /// What `bindings_in` learned evaluating one bound's set beside its value
 #[derive(Default)]
 struct BoundMeta {
@@ -18715,13 +18724,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(env)
     }
 
-    /// Whether `e` reaches no variable through any argument, LET definition or name the cfg
-    /// replaces, so TLC can evaluate it with no state, as it evaluates an argument or a
-    /// domain where it splits Next (`Tool.getActionsAppl`), and a throw keeps the action whole
-    pub fn reads_no_variable(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        crate::level::Levels(self).bound(e, env) == crate::level::Level::Constant
-    }
-
     /// Whether `e` is at most a state predicate as SANY levels it with the arguments `env`
     /// binds in place of their parameters: it reads no primed variable and has no UNCHANGED
     /// outside an ENABLED, so every branch TLC forks it into yields the same successor
@@ -21600,6 +21602,60 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         bounds: &'a [Bound],
     ) -> R<Vec<(Env<'a>, V, Vec<String>)>> {
         self.bindings_in(cx, env, bounds, true)
+    }
+
+    /// Enumerate a startup domain in the same order as a search quantifier
+    pub(crate) fn action_domain(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        b: &'a Bound,
+    ) -> R<Vec<ActionMember>> {
+        let (s, written) = self.eval_set_with_written(cx, env, &b.set)?;
+        let origins = std::mem::take(&mut cx.fn_origins);
+        if cx.always_raises().is_some() {
+            return Err(eval_error("error evaluating a quantifier domain".into()));
+        }
+        let dom = self.domain_vals_of(cx, &s, true)?;
+        let members: Vec<_> = dom.iter().map(|(x, _)| self.const_cv(x)).collect();
+        if members.iter().any(Option::is_none)
+            || dom.iter().any(|(_, g)| !matches!(g, V::C(CV::Bool(true))))
+        {
+            return Err("nonconstant action domain".into());
+        }
+        let held = self.member_fn_origins(cx, env, &b.set, &origins, &members);
+        self.record_fn_norm(cx, &held.sorted)?;
+        self.record_fn_norm(cx, &held.maybe)?;
+        let rep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
+        Ok(dom
+            .into_iter()
+            .zip(held.per)
+            .map(|((value, _), origins)| ActionMember {
+                written: written_order(&written, b, &value),
+                value,
+                origins,
+                rep,
+            })
+            .collect())
+    }
+
+    pub(crate) fn bind_action_member(
+        &self,
+        env: &Env<'a>,
+        b: &'a Bound,
+        member: ActionMember,
+    ) -> R<Env<'a>> {
+        Self::bind_member_with_origins(
+            env,
+            b,
+            0,
+            0,
+            member.value,
+            member.written,
+            None,
+            &member.origins,
+            member.rep,
+        )
     }
 
     fn bindings_in(
