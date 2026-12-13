@@ -535,6 +535,11 @@ impl StateBuf {
         self.store.chunks_exact(self.words)
     }
 
+    /// Words per state in this buffer
+    pub fn state_words(&self) -> usize {
+        self.words
+    }
+
     /// The emitted states' words, back to back
     pub fn words(&self) -> &[u64] {
         &self.store
@@ -1230,19 +1235,18 @@ mod tests {
     /// As for [`generated`]
     unsafe fn emit(sink: *mut Sink, word: u64) {
         unsafe {
-            let s = &mut *sink;
-            if s.generated != s.fast_gen.wrapping_add(1) {
-                (s.sync_emit)(sink);
+            if (*sink).generated != (*sink).fast_gen.wrapping_add(1) {
+                ((*sink).sync_emit)(sink);
             } else {
-                s.fast_gen = s.generated;
+                (*sink).fast_gen = (*sink).generated;
             }
-            if s.len == s.cap {
-                (s.grow)(sink);
+            if (*sink).len == (*sink).cap {
+                ((*sink).grow)(sink);
             }
-            let s = &mut *sink;
-            *s.states.add(s.len as usize) = word;
-            s.len += 1;
-            (s.grow)(sink);
+            let len = (*sink).len as usize;
+            *(*sink).states.add(len) = word;
+            (*sink).len += 1;
+            ((*sink).grow)(sink);
         }
     }
 
