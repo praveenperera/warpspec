@@ -15,3 +15,9 @@ Rust output. It does not recover code from source text.
 Run `cargo test --locked -p warpspec-lir` for builder, interpreter, optimizer,
 wire and emitter checks. The differential tests compare typed programs with
 independent native Rust functions and host builds of both GPU dialects.
+
+Cranelift and direct PTX compile recursive and large shared helpers as private
+functions. Small helpers and mutable references stay inline. A recursive cycle
+that requires inline calls throughout is rejected. PTX uses per-thread local
+memory for large arrays. Metal and CUDA C++ compare nested arrays and tuples
+in field order and preserve the evaluation order of operands.

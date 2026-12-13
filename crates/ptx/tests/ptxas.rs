@@ -163,3 +163,38 @@ fn width_fixtures_emit_without_an_assembler() {
         assert!(!emit_simulation(&m, target).unwrap().is_empty());
     }
 }
+
+#[path = "../fixtures/calls/outlined.rs"]
+mod outlined;
+#[path = "../fixtures/calls/spill.rs"]
+mod spill;
+
+#[test]
+fn kernels_with_recursive_calls_and_large_locals_assemble() {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedArg as A, StagedVal as V},
+        ir::{Int, Pass, Ty},
+    };
+    let Some(ptxas) = ptxas() else { return };
+    let dir = scratch("ptxas-calls");
+    let mut model = wide_model(1);
+    let mut m = ModuleBuilder::new();
+    outlined::build(&mut m).unwrap();
+    spill::build(&mut m).unwrap();
+    let u = Ty::Int(Int::U64);
+    m.func("fingerprint", u.clone(), false, |f| {
+        let s = f.param("s", Ty::Array(Box::new(u), 1), Pass::Ref)?;
+        let mut b = f.body();
+        let h = V::u64(0xcbf2_9ce4_8422_2325)
+            .bit_xor(s.get().index(V::u64(0))?)?
+            .wrapping_mul(V::u64(0x0100_0000_01b3))?;
+        let x = b.call("spill", vec![A::value(h)])?;
+        b.ret(b.call("outlined", vec![A::value(x)])?.bit_or(V::u64(1))?)
+    })
+    .unwrap();
+    model.funcs.retain(|f| f.name != "fingerprint");
+    model.funcs.extend(m.finish().unwrap().funcs);
+    assemble(&ptxas, &dir, "calls", &model)
+        .expect("assemble recursive device calls and local stores");
+    std::fs::remove_dir_all(dir).unwrap();
+}

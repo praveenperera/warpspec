@@ -411,6 +411,39 @@ impl Values {
                 Val::host(*op, args)
             }
             RuntimeOp::Lazy(k) => Ok(Val::u32(*k)),
+            RuntimeOp::EnumIndex { table, handle } => {
+                arena::enum_index(b, *table, self.operand(handle, super::U32)?)
+            }
+            RuntimeOp::SetWord {
+                table,
+                members,
+                word,
+            } => {
+                let slice = self.operand(members, ArenaFn::Members.sig().1)?.field(0)?;
+                let bits = b.let_val("bits", Val::u64(0))?;
+                let all = b.let_val("all", Val::bool(true))?;
+                b.for_range_val("member", Val::u64(0), slice.clone().field(1)?, |b, i| {
+                    let x =
+                        b.let_val("handle", Val::arena(ArenaFn::At, vec![slice.field(0)?, i])?)?;
+                    let at = arena::enum_index(b, *table, x.get())?;
+                    b.if_else(
+                        at.clone().eq(Val::u64(u64::MAX))?,
+                        |b| b.assign_local(&all, Val::bool(false)),
+                        |b| {
+                            b.if_then(
+                                at.clone()
+                                    .shift_right(Val::u32(6))?
+                                    .eq(Val::u64(*word as u64))?,
+                                |b| {
+                                    let bit = Val::u64(1).shift_left(at.bit_and(Val::u64(63))?)?;
+                                    b.assign_local(&bits, bits.get().bit_or(bit)?)
+                                },
+                            )
+                        },
+                    )
+                })?;
+                Ok(Val::tuple(vec![bits.get(), all.get()]))
+            }
             RuntimeOp::Lookup { table, code, last } => {
                 let mut i = self.operand(code, super::U64)?;
                 if let Some(last) = last {

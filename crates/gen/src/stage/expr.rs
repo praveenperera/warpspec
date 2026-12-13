@@ -93,6 +93,15 @@ pub enum RuntimeOp {
     NextSubset(StageExpr, StageExpr),
     Gcd(StageExpr, StageExpr),
     Members(StageExpr),
+    EnumIndex {
+        table: usize,
+        handle: StageExpr,
+    },
+    SetWord {
+        table: usize,
+        members: StageExpr,
+        word: usize,
+    },
     MemberCount(StageExpr),
     MemberAt(StageExpr, StageExpr),
     Wide {
@@ -159,6 +168,8 @@ impl RuntimeOp {
                 add(y.deps());
             }
             Self::Members(x)
+            | Self::EnumIndex { handle: x, .. }
+            | Self::SetWord { members: x, .. }
             | Self::MemberCount(x)
             | Self::JavaNot(x)
             | Self::Lookup { code: x, .. } => add(x.deps()),
@@ -345,6 +356,16 @@ impl RuntimeOp {
                 "{{ let (mut a, mut b) = (({ni}).abs(), ({di}).abs()); while b != 0 {{ let t = a % b; a = b; b = t; }} a }}"
             ),
             Self::Members(h) => format!("gm::members(arena(), {h})"),
+            Self::EnumIndex { table, handle } => format!(
+                "UH{table}.iter().position(|&x| x == {handle}).map_or(u64::MAX, |i| i as u64)"
+            ),
+            Self::SetWord {
+                table,
+                members,
+                word,
+            } => format!(
+                "{{ let mut w = 0u64; let mut all = true; for &x in {members}.0 {{ match UH{table}.iter().position(|&y| y == x) {{ None => all = false, Some(i) if i / 64 == {word} => w |= 1u64 << (i % 64), _ => () }} }} (w, all) }}"
+            ),
             Self::MemberCount(ms) => format!("{ms}.0.len() as u64"),
             Self::MemberAt(ms, at) => format!("{ms}.0.get({at} as usize).copied().unwrap_or(0)"),
             Self::JavaNot(ns) => format!(
@@ -547,6 +568,8 @@ impl RuntimeOp {
                 rename(y);
             }
             Self::Members(x)
+            | Self::EnumIndex { handle: x, .. }
+            | Self::SetWord { members: x, .. }
             | Self::MemberCount(x)
             | Self::JavaNot(x)
             | Self::Lookup { code: x, .. } => rename(x),

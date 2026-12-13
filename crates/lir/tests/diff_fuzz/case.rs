@@ -140,6 +140,8 @@ use warpspec_lir::{
 
 #[derive(Clone, Debug)]
 pub enum Program {
+    Functions(fn(&mut ModuleBuilder) -> R<()>),
+    Recursive { scale: u64, mutual: bool },
     Chain(Vec<Step>),
     Fold(Vec<Step>, Vec<Step>),
     Widen(Step),
@@ -371,6 +373,14 @@ pub fn builder(cases: &[Case]) -> ModuleBuilder {
         .unwrap();
     }
     for c in cases {
+        if let Program::Functions(build) = c.program {
+            build(&mut m).unwrap();
+            continue;
+        }
+        if let Program::Recursive { scale, mutual } = c.program {
+            recursive(&mut m, &c.name, scale, mutual).unwrap();
+            continue;
+        }
         let ty = match c.ret {
             Ret::Int(i) => Ty::Int(i),
             Ret::Bool => Ty::Bool,
@@ -434,6 +444,7 @@ pub fn builder(cases: &[Case]) -> ModuleBuilder {
                     acc.get().bit_xor(cells.get().index(V::u64(0))?)?
                 }
                 Program::Custom(build) => build(&mut block, &args)?,
+                Program::Functions(_) | Program::Recursive { .. } => unreachable!(),
             };
             block.ret(result)
         })
@@ -444,4 +455,136 @@ pub fn builder(cases: &[Case]) -> ModuleBuilder {
 
 pub fn module(cases: &[Case]) -> Module {
     builder(cases).finish().unwrap()
+}
+
+fn recursive(m: &mut ModuleBuilder, name: &str, scale: u64, mutual: bool) -> R<()> {
+    use warpspec_lir::build::StagedArg as A;
+    let word = Ty::Int(Int::U64);
+    let count = Ty::Int(Int::U32);
+    let array = Ty::Array(Box::new(word.clone()), 3);
+    let pair = Ty::Tuple(vec![word.clone(), Ty::Bool]);
+    let step = format!("{name}_step");
+    let mix = format!("{name}_mix");
+    let wide = format!("{name}_wide");
+    let left = format!("{name}_left");
+    let right = format!("{name}_right");
+    m.func(&step, word.clone(), false, |f| {
+        let x = f.param("x", word.clone(), Pass::Value)?;
+        f.body().ret(x.get().wrapping_mul(V::u64(scale))?)
+    })?;
+    m.func(&mix, word.clone(), false, |f| {
+        let x = f.param("x", word.clone(), Pass::Value)?;
+        let mut b = f.body();
+        let fold = |k| x.get().bit_xor(x.get().shift_right(V::u32(k))?);
+        for k in [23, 17, 11, 7, 5] {
+            b.assign_local(&x, b.call(&step, vec![A::value(fold(k)?)])?)?;
+        }
+        b.ret(fold(3)?)
+    })?;
+    m.func(&wide, Ty::Int(Int::U128), false, |f| {
+        let x = f.param("x", Ty::Int(Int::U128), Pass::Value)?;
+        let a = f.param("a", array.clone(), Pass::Ref)?;
+        let n = f.param("n", count.clone(), Pass::Value)?;
+        let mut b = f.body();
+        b.if_then(n.get().eq(V::u32(0))?, |b| b.ret(x.get()))?;
+        let y = x
+            .get()
+            .shift_right(V::u32(7))?
+            .bit_xor(a.get().index(V::u64(0))?.cast(Int::U128)?)?;
+        b.ret(b.call(
+            &wide,
+            vec![
+                A::value(y),
+                A::local_ref(&a),
+                A::value(n.get().wrapping_sub(V::u32(1))?),
+            ],
+        )?)
+    })?;
+    m.declare_func(
+        &right,
+        vec![
+            (Pass::Value, array.clone()),
+            (Pass::Value, count.clone()),
+            (Pass::Value, Ty::Bool),
+        ],
+        pair.clone(),
+        false,
+    )?;
+    for side in [&left, &right] {
+        m.func(side, pair.clone(), false, |f| {
+            let a = f.param("a", array.clone(), Pass::Value)?;
+            let n = f.param("n", count.clone(), Pass::Value)?;
+            let add = f.param("add", Ty::Bool, Pass::Value)?;
+            let mut b = f.body();
+            let at = |i| a.get().index(V::u64(i));
+            let args = |i, j, k, n| -> R<_> {
+                Ok(vec![
+                    A::value(V::array(word.clone(), vec![at(i)?, at(j)?, at(k)?])?),
+                    A::value(n),
+                    A::value(add.get().logical_not()?),
+                ])
+            };
+            if side == &right {
+                return b.ret(b.call(&left, args(2, 0, 1, n.get())?)?);
+            }
+            b.if_then(n.get().eq(V::u32(0))?, |b| {
+                b.ret(V::tuple(vec![at(0)?.bit_xor(at(2)?)?, add.get()]))
+            })?;
+            b.assign(
+                a.place().index(V::u64(0))?,
+                b.call(&mix, vec![A::value(at(0)?)])?,
+            )?;
+            let next = if mutual { &right } else { &left };
+            let r = b.let_val(
+                "r",
+                b.call(next, args(1, 2, 0, n.get().wrapping_sub(V::u32(1))?)?)?,
+            )?;
+            b.ret(V::tuple(vec![
+                r.get().field(0)?.wrapping_add(at(0)?)?,
+                r.get().field(1)?.logical_not()?,
+            ]))
+        })?;
+    }
+    m.func(name, word.clone(), false, |f| {
+        let x = f.param("x", word.clone(), Pass::Value)?;
+        let y = f.param("y", word.clone(), Pass::Value)?;
+        let mut b = f.body();
+        let z = b.call(&mix, vec![A::value(x.get().bit_xor(y.get())?)])?;
+        let a = b.let_val("a", V::array(word, vec![x.get(), y.get(), z])?)?;
+        let r = b.let_val(
+            "r",
+            b.call(
+                &right,
+                vec![
+                    A::value(a.get()),
+                    A::value(x.get().rem_trunc(V::u64(4))?.cast(Int::U32)?),
+                    A::value(y.get().gt(x.get())?),
+                ],
+            )?,
+        )?;
+        let bits = y
+            .get()
+            .cast(Int::U128)?
+            .shift_left(V::u32(64))?
+            .bit_or(x.get().cast(Int::U128)?)?;
+        let w = b.let_val(
+            "w",
+            b.call(
+                &wide,
+                vec![
+                    A::value(bits),
+                    A::local_ref(&a),
+                    A::value(y.get().rem_trunc(V::u64(3))?.cast(Int::U32)?),
+                ],
+            )?,
+        )?;
+        b.ret(
+            r.get()
+                .field(0)?
+                .bit_xor(a.get().index(V::u64(0))?)?
+                .bit_xor(r.get().field(1)?.cast(Int::U64)?)?
+                .bit_xor(w.get().cast(Int::U64)?)?
+                .bit_xor(w.get().shift_right(V::u32(64))?.cast(Int::U64)?)?,
+        )
+    })
 }

@@ -4,7 +4,8 @@
 //! A file holds the search's [`ModelImage`] and, for a model whose PROPERTIES need the
 //! liveness pass, its [`LiveImage`]: each the relocatable machine code, the constants it reads
 //! and the list of runtime functions its import table names (see `image.rs`). There is no
-//! debug or unwind information. The file is stamped with the CPU target it was compiled for
+//! separate relocation list. Private calls are PC-relative and linked in the image before
+//! serialization. Files omit debug and unwind information and record the CPU target
 //! ([`crate::target_id`]: the triple, the ISA's features and Cranelift's settings) and with
 //! the key its writer filed it under, which must cover everything else that decides what the
 //! code means (the format, the model ABI, the build and the model), and checksummed, so a file
@@ -29,8 +30,8 @@ use crate::{LiveImage, ModelImage};
 /// imports and sink, takes a new one. 7: the sink records each successor event in Next's order
 /// (`fast_gen`, `sync_emit`, `on_overflow`); 8: an image's fault codes may carry
 /// `FAULT_MODULE` and its meta `init_constraint_error`; 4 to 6 named other sink layouts, so an
-/// image written with any of them is rebuilt
-pub const FORMAT: u32 = 8;
+/// image written with any of them is rebuilt. 9 adds private calls within an image
+pub const FORMAT: u32 = 9;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

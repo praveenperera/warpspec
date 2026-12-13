@@ -12,8 +12,8 @@
 //! writes the liveness pass's kernels ([`live`]), which check the cfg's temporal PROPERTIES
 //! on the state graph they record
 //!
-//! The PTX is generated as an instruction list ([`isa`]) and printed, every model function
-//! inlined into its caller ([`lower`]). Integers keep Rust's release semantics, and what a
+//! The PTX is generated as an instruction list ([`isa`]) and printed, with large or recursive
+//! value helpers emitted as device functions ([`lower`]). Integers keep Rust's release semantics, and what a
 //! release build panics on traps; a 128-bit integer is a pair of 64-bit registers ([`wide`]).
 //! What the translation does not cover fails with a [`Blocker`] before anything runs
 

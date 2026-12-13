@@ -4,7 +4,7 @@
 //! An image is the functions' code, then the aggregate constants they read, then an import
 //! table of one address per function or object outside the image the code calls (the
 //! checker's runtime, the model's interned-value arena and its functions, and the 128-bit
-//! division helper). The code reaches the constants and the table only
+//! division helper). The code reaches private functions, constants and the table
 //! PC-relatively (`lea` on x86_64, `adrp` + `add` on aarch64), so every relocation is resolved
 //! when the image is built, and loading it only copies the bytes into executable memory and
 //! writes the import table. That makes an image something to keep on disk
@@ -34,6 +34,7 @@ use crate::{Arena, Error, Hosts, lower};
 
 /// The namespace of the symbols an image's code names: its constants and its import table
 const NS_DATA: u32 = 1;
+const NS_INTERNAL: u32 = 2;
 /// The data index that names the import table rather than a constant
 const IMPORT_TABLE: u32 = u32::MAX;
 
@@ -121,9 +122,30 @@ impl Import {
 pub(crate) struct Syms {
     isa: Arc<dyn TargetIsa>,
     imports: Vec<Import>,
+    internal: Vec<String>,
 }
 
 impl Syms {
+    /// Register a body before lowering it so recursive calls reuse its index
+    pub(crate) fn internal(
+        &mut self,
+        func: &mut Function,
+        name: &str,
+    ) -> Result<ExternalName, String> {
+        let i = self
+            .internal
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| {
+                self.internal.push(name.to_owned());
+                self.internal.len() - 1
+            });
+        let index = u32::try_from(i).map_err(|_| "too many private functions")?;
+        Ok(ExternalName::user(func.declare_imported_user_function(
+            UserExternalName::new(NS_INTERNAL, index),
+        )))
+    }
+
     pub(crate) fn isa(&self) -> &dyn TargetIsa {
         &*self.isa
     }
@@ -183,9 +205,14 @@ struct Fixup {
     /// Bytes into the function
     offset: u32,
     kind: Reloc,
-    /// The data index (`IMPORT_TABLE` for the table)
-    data: u32,
+    target: Target,
     addend: i64,
+}
+
+enum Target {
+    Constant(u32),
+    Imports,
+    Internal(u32),
 }
 
 /// A function an image exports
@@ -210,7 +237,7 @@ impl<'a> Export<'a> {
 }
 
 impl Image {
-    /// Compiles the functions `exports` of `m` (each with every call inlined), as functions
+    /// Compiles the functions `exports` of `m` and their private callees, as functions
     /// whose by-value parameters are scalars, references are pointers and the sink is a
     /// [`crate::Sink`] pointer last, after an ignored context pointer for an [`Export::abi`];
     /// `runtime` says whether the code may call the checker's runtime, which it must then be
@@ -232,20 +259,37 @@ impl Image {
         let mut syms = Syms {
             isa: isa.clone(),
             imports: Vec::new(),
+            internal: Vec::new(),
         };
 
         let mut ctx = Context::new();
         let mut fctx = FunctionBuilderContext::new();
         let mut funcs: Vec<(&str, Vec<u8>, u32, Vec<Fixup>)> = Vec::new();
-        for (k, &Export { name, ctx: lead }) in exports.iter().enumerate() {
+        // lowering a body queues only the private callees it actually calls
+        while funcs.len() < exports.len() + syms.internal.len() {
+            let k = funcs.len();
+            let (name, entry) = match exports.get(k) {
+                Some(export) => (export.name, lower::Entry::Export { ctx: export.ctx }),
+                None => (
+                    syms.internal[k - exports.len()].as_str(),
+                    lower::Entry::Internal,
+                ),
+            };
             let f = m
                 .func(name)
                 .ok_or_else(|| Error::new(name, "the model has no such function"))?;
-            let sig = crate::signature(f, call_conv, lead).map_err(|e| Error::new(name, e))?;
-            ctx.func = Function::with_name_signature(UserFuncName::user(0, k as u32), sig);
+            let name = f.name.as_str();
+            let sig = match entry {
+                lower::Entry::Export { ctx } => {
+                    crate::signature(f, call_conv, ctx).map_err(|e| Error::new(name, e))?
+                }
+                lower::Entry::Internal => lower::internal_signature(f, &syms),
+            };
+            let index = u32::try_from(k).map_err(|_| Error::new(name, "too many functions"))?;
+            ctx.func = Function::with_name_signature(UserFuncName::user(0, index), sig);
             {
                 let b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
-                lower::translate(&cx, &mut syms, b, f, lead).map_err(|e| Error::new(name, e))?;
+                lower::translate(&cx, &mut syms, b, f, entry).map_err(|e| Error::new(name, e))?;
             }
             let code = ctx
                 .compile(&*isa, &mut ControlPlane::default())
@@ -258,13 +302,20 @@ impl Image {
             let relocs = code.buffer.relocs().to_vec();
             let mut fixups = Vec::new();
             for r in &relocs {
-                let data = match &r.target {
+                let target = match &r.target {
                     RelocTarget::ExternalName(ExternalName::User(u)) => {
                         let n = &ctx.func.params.user_named_funcs()[*u];
-                        if n.namespace != NS_DATA {
-                            return Err(Error::new(name, format!("a relocation against {n:?}")));
+                        match (n.namespace, n.index) {
+                            (NS_DATA, IMPORT_TABLE) => Target::Imports,
+                            (NS_DATA, i) => Target::Constant(i),
+                            (NS_INTERNAL, i) => Target::Internal(i),
+                            _ => {
+                                return Err(Error::new(
+                                    name,
+                                    format!("a relocation against {n:?}"),
+                                ));
+                            }
                         }
-                        n.index
                     }
                     t => {
                         return Err(Error::new(
@@ -278,7 +329,7 @@ impl Image {
                 fixups.push(Fixup {
                     offset: r.offset,
                     kind: r.kind,
-                    data,
+                    target,
                     addend: r.addend,
                 });
             }
@@ -310,9 +361,14 @@ impl Image {
 
         for ((name, _, _, fixups), &start) in funcs.iter().zip(&placed) {
             for x in fixups {
-                let target = match x.data {
-                    IMPORT_TABLE => imports_at,
-                    k => *const_at
+                let target = match x.target {
+                    Target::Imports => imports_at,
+                    Target::Internal(i) => {
+                        *placed.get(exports.len() + i as usize).ok_or_else(|| {
+                            Error::new(*name, format!("no private function of index {i}"))
+                        })?
+                    }
+                    Target::Constant(k) => *const_at
                         .get(k as usize)
                         .ok_or_else(|| Error::new(*name, format!("no constant of index {k}")))?,
                 };
@@ -326,6 +382,7 @@ impl Image {
             funcs: funcs
                 .iter()
                 .zip(&placed)
+                .take(exports.len())
                 .map(|((n, ..), &at)| (n.to_string(), at as u32))
                 .collect(),
             imports: syms.imports,
@@ -485,7 +542,14 @@ fn apply(bytes: &mut [u8], at: usize, kind: Reloc, what: i64) -> Result<(), Stri
     };
     let at = at as i64;
     match kind {
-        Reloc::X86PCRel4 => {
+        Reloc::Arm64Call => {
+            let delta = what - at;
+            if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
+                return Err("a misaligned or distant Arm64 call".into());
+            }
+            patch32(&|i| (i & 0xfc00_0000) | ((delta >> 2) as u32 & 0x03ff_ffff))
+        }
+        Reloc::X86PCRel4 | Reloc::X86CallPCRel4 => {
             let pcrel = i32::try_from(what - at).map_err(|_| "a PC-relative reference too far")?;
             patch32(&|_| pcrel as u32)
         }

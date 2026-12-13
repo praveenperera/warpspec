@@ -252,3 +252,20 @@ fn mix(b: &mut BlockBuilder<'_, '_>, a: Val, i: Val) -> R<Val> {
         .bit_xor(z.shift_right(Val::u32(31))?)?
         .bit_or(Val::u64(1 << 63))
 }
+
+/// Return the first matching code or the sentinel used by the encoding check
+pub(super) fn enum_index(b: &mut BlockBuilder<'_, '_>, table: usize, handle: Val) -> R<Val> {
+    let universe = b.const_val(&format!("UH{table}"))?;
+    let (_, len) = universe
+        .ty()
+        .array()
+        .ok_or_else(|| unsupported("enum universe"))?;
+    let at = b.let_val("at", Val::u64(u64::MAX))?;
+    b.for_range_val("code", Val::u64(0), Val::u64(len), |b, i| {
+        b.if_then(universe.index(i.clone())?.eq(handle)?, |b| {
+            b.assign_local(&at, i)?;
+            b.break_loop()
+        })
+    })?;
+    Ok(at.get())
+}

@@ -120,3 +120,62 @@ fn a_file_compiled_for_another_cpu_target_is_refused() {
     assert!(err.contains("not this host's"), "{err}");
     assert_eq!(decode(&bytes, b"key").expect("intact"), a);
 }
+
+#[test]
+fn private_recursion_keeps_the_arena_and_sink_after_loading() {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedArg as A, StagedVal as V},
+        ir::{ArenaFn, Int, Pass, Ty},
+    };
+    let mut m = ModuleBuilder::new();
+    m.set_init(1, vec![0], 1).set_intern(Default::default());
+    let word = Ty::Int(Int::U64);
+    let count = Ty::Int(Int::U32);
+    m.func("visit", count.clone(), true, |f| {
+        let n = f.param("n", word.clone(), Pass::Value)?;
+        let mut b = f.body();
+        b.if_then(n.get().eq(V::u64(0))?, |b| b.ret(V::u32(0)))?;
+        let even = n.get().rem_trunc(V::u64(2))?.eq(V::u64(0))?;
+        let handle = b.let_val("handle", V::arena(ArenaFn::Boolean, vec![even])?)?;
+        let bit = b.let_val("bit", V::arena(ArenaFn::GetBool, vec![handle.get()])?)?;
+        b.sink_generated()?;
+        let w = n
+            .get()
+            .wrapping_mul(V::u64(2))?
+            .wrapping_add(bit.get().field(0)?.cast(Int::U64)?)?;
+        b.sink_emit(V::array(word.clone(), vec![w])?)?;
+        b.ret(
+            V::u32(1)
+                .wrapping_add(b.call("visit", vec![A::value(n.get().wrapping_sub(V::u64(1))?)])?)?,
+        )
+    })
+    .unwrap();
+    for (name, ret) in [
+        ("successors", count.clone()),
+        ("invariants_hold", count),
+        ("fingerprint", word.clone()),
+    ] {
+        m.func(name, ret, name == "successors", |f| {
+            let s = f.param("s", Ty::Array(Box::new(word.clone()), 1), Pass::Ref)?;
+            let mut b = f.body();
+            let x = s.get().index(V::u64(0))?;
+            b.ret(match name {
+                "successors" => b.call("visit", vec![A::value(x)])?,
+                "fingerprint" => x,
+                _ => V::u32(0),
+            })
+        })
+        .unwrap();
+    }
+    let m = m.finish().unwrap();
+    let a = Artifact {
+        model: ModelImage::compile(&m, false).expect("compile"),
+        live: None,
+    };
+    let bytes = a.encode(b"calls").unwrap();
+    let loaded = decode(&bytes, b"calls").unwrap().model.load(None).unwrap();
+    let mut out = StateBuf::new(1);
+    assert_eq!(loaded.successors(&[3], &mut out), 3);
+    assert_eq!(out.generated_count(), 3);
+    assert_eq!(out.words(), &[6, 5, 2]);
+}

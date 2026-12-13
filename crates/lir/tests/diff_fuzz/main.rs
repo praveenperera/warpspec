@@ -16,6 +16,7 @@ mod backends;
 mod case;
 mod curated;
 mod random;
+mod sequencing;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -538,4 +539,16 @@ fn interpreter_rejects_writes_through_shared_references() {
         assert!(e.to_string().contains("shared reference"), "{name}: {e}");
         assert_eq!(args, [Value::Int(U32, 5)]);
     }
+}
+#[test]
+fn shared_and_recursive_helpers_have_private_bodies() {
+    use warpspec_lir::analysis::{CallMode, call_modes};
+
+    let cases = random::cases(DEFAULT_SEED, 1, "probe", 1);
+    let m = case::module(&cases);
+    let modes = call_modes(&m);
+    assert_eq!(modes["probe0_step"], CallMode::Inline);
+    assert_eq!(modes["probe0_mix"], CallMode::Outlined);
+    assert_eq!(modes["probe0_wide"], CallMode::Outlined);
+    assert_eq!(modes["probe0_left"], CallMode::Outlined);
 }

@@ -9,6 +9,8 @@ Metal and CUDA. A backend never needs to parse generated Rust.
   that decode a discarded successor from its parent, slot and family cursor.
 - `direct_lir::lower_skipping_pruned_checks` is for probes only. Verdict backends
   reject a module that omits required checks.
+- Packed sequence updates map interned enum and set members back to their first
+  matching universe index. An unknown member triggers the encoding limit check.
 - Runtime calls require a CPU host. An interpreter sink can implement `runtime` to
   supply the calls. Without that hook, the interpreter returns an error on the first call.
 

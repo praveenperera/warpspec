@@ -1222,8 +1222,8 @@ fn run_cases(cases: &[case::Case], tag: &str) -> (usize, usize, usize) {
         funcs.push(f);
     }
     // the division helpers, before the cases that call them
-    let mut all = wide::helper_funcs(&data.helpers);
-    let helpers = all.len();
+    let mut all = data.functions(&cx).expect("private helpers");
+    let helpers = data.helpers.len();
     all.extend(funcs);
     let target = Target::new(89).expect("sm_89");
     let p = Ptx {
@@ -1757,4 +1757,81 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     let cst2 = mc.mem.words(cm_stats2, 5);
     assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
     assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
+}
+
+#[path = "../fixtures/calls/outlined.rs"]
+mod outlined;
+#[path = "../fixtures/calls/spill.rs"]
+mod spill;
+
+#[test]
+fn recursive_calls_and_large_constant_index_locals_match_the_interpreter() {
+    let cases = [
+        ("outlined", case::Program::Functions(outlined::build)),
+        ("spill", case::Program::Functions(spill::build)),
+    ]
+    .map(|(name, program)| case::Case {
+        name: name.into(),
+        src: name.into(),
+        program,
+        params: vec![Int::U64],
+        ret: case::Ret::Int(Int::U64),
+        rows: vec![vec![0x1234], vec![0xfeed_1234], vec![i128::from(u64::MAX)]],
+    });
+    let (rows, _, _) = run_cases(&cases, "calls");
+    assert_eq!(rows, 6);
+}
+
+#[test]
+fn recursive_calls_must_fit_the_device_abi() {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedArg as A, StagedVal as V},
+        ir::{Pass, Ty},
+    };
+    let u = Ty::Int(Int::U64);
+    for (pass, ty, init) in [
+        (Pass::RefMut, u.clone(), V::u64(1)),
+        (
+            Pass::Ref,
+            Ty::Array(Box::new(Ty::Int(Int::U8)), 65537),
+            V::fill(V::u8(0), 65537),
+        ),
+    ] {
+        let mut m = ModuleBuilder::new();
+        m.func("down", u.clone(), false, |f| {
+            let a = f.param("a", ty, pass)?;
+            let n = f.param("n", u.clone(), Pass::Value)?;
+            let mut b = f.body();
+            b.if_then(n.get().eq(V::u64(0))?, |b| b.ret(V::u64(0)))?;
+            b.ret(b.call(
+                "down",
+                vec![A::local_ref(&a), A::value(n.get().wrapping_sub(V::u64(1))?)],
+            )?)
+        })
+        .unwrap();
+        m.func("probe", u.clone(), false, |f| {
+            let n = f.param("n", u.clone(), Pass::Value)?;
+            let mut b = f.body();
+            let a = b.let_val("a", init)?;
+            b.ret(b.call("down", vec![A::local_ref(&a), A::value(n.get())])?)
+        })
+        .unwrap();
+        let m = m.finish().unwrap();
+        let cx = ModuleCx::new(&m).unwrap();
+        let mut b = Body::default();
+        let arg = Val::S(b.imm(Class::B64, 2));
+        let error = translate(
+            &cx,
+            &mut DataSet::default(),
+            &mut b,
+            cx.func("probe").unwrap(),
+            vec![arg],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "probe: down: a recursive call of down requires an inline-only signature"
+        );
+    }
 }

@@ -131,13 +131,21 @@ fn probes_match_rustc_bit_for_bit() {
 #[test]
 fn errors_name_the_item_and_the_reason() {
     let mut b = ModuleBuilder::new();
-    b.declare_func("down", vec![(Pass::Value, U)], U, false)
+    b.declare_func("down", vec![(Pass::RefMut, U)], U, false)
         .unwrap();
     for name in ["down", "p_rec"] {
         b.func(name, U, false, |f| {
-            let x = f.param("x", U, Pass::Value)?;
+            let x = f.param(
+                "x",
+                U,
+                if name == "down" {
+                    Pass::RefMut
+                } else {
+                    Pass::Value
+                },
+            )?;
             let mut b = f.body();
-            b.ret(b.call("down", vec![A::value(x.get())])?)
+            b.ret(b.call("down", vec![A::local_ref(&x)])?)
         })
         .unwrap();
     }
@@ -145,7 +153,10 @@ fn errors_name_the_item_and_the_reason() {
     let e = compile_functions(&m, &["p_rec"])
         .err()
         .expect("recursion fails");
-    assert_eq!(e.to_string(), "p_rec: down: a recursive call of down");
+    assert_eq!(
+        e.to_string(),
+        "p_rec: down: a recursive reference call of down"
+    );
 
     let e = compile_functions(&m, &["p_missing"])
         .err()

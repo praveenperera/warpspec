@@ -1255,3 +1255,45 @@ Con == Len(q) < 2"#,
         assert_eq!((generated, seen.len()), (42, 10));
     }
 }
+
+#[test]
+fn packed_updates_from_interned_members() {
+    let spec =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress/Unlift.tla");
+    let (model, _) = stage_model([
+        "gen".into(),
+        spec.clone(),
+        spec.with_extension("cfg"),
+        "out.rs".into(),
+    ])
+    .unwrap();
+    let raw = lower(&model).unwrap();
+    let optimized = warpspec_lir::opt::optimize(&raw);
+    compare_backends("Unlift", &raw, &optimized);
+    let run = |m: &Module| {
+        let it = Interp::new(m).unwrap();
+        let mut host = CorpusHost {
+            events: Events::default(),
+            rt: TestRuntime::default(),
+            arena: Some(warpspec_cranelift::Arena::new(m.intern.as_ref().unwrap())),
+        };
+        let mut s = state(&m.meta.init);
+        let mut trace = vec![s.clone()];
+        for code in [0, 0, 2] {
+            let inv = it
+                .call("invariants_hold", &mut [s.clone()], Some(&mut host))
+                .unwrap();
+            assert_eq!(inv.bits(), Some(code));
+            if code != 0 {
+                break;
+            }
+            it.call("successors", &mut [s], Some(&mut host)).unwrap();
+            assert_eq!(host.events.states.len(), 1);
+            s = host.events.states.pop().unwrap();
+            trace.push(s.clone());
+        }
+        assert_eq!((host.events.generated, host.events.overflow), (2, 0));
+        trace
+    };
+    assert_eq!(run(&raw), run(&optimized));
+}

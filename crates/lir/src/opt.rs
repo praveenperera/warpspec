@@ -43,7 +43,7 @@ pub fn optimize(m: &Module) -> Module {
 }
 
 /// [`optimize`] over the functions `roots` call, directly or through others, alone: a backend
-/// that compiles only `roots` (every call inlined) gets the same code, without optimizing the
+/// that compiles only `roots` and their callees gets the same code, without optimizing the
 /// rest of a large model, such as the whole safety search for a liveness atom. A module
 /// [`optimize_lowered`] already optimized is only pruned to them
 pub fn optimize_reachable(m: &Module, roots: &[&str]) -> Module {
@@ -692,7 +692,7 @@ fn on_stmts(b: &Block, f: impl FnMut(&Stmt)) {
     visit_block(b, &mut Fns(f, |_: &Expr| {}));
 }
 
-fn on_exprs(b: &Block, f: impl FnMut(&Expr)) {
+pub(crate) fn on_exprs(b: &Block, f: impl FnMut(&Expr)) {
     visit_block(b, &mut Fns(|_: &Stmt| {}, f));
 }
 
