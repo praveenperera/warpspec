@@ -673,7 +673,6 @@ fn oracle_run(
         dir: spec_dir(&spec).to_path_buf(),
         spec: spec_file_name(&spec).to_string_lossy().into_owned(),
         env: ModelEnv::Inherited,
-        outputs: Vec::new(),
     };
     let command = tlc_cache::command_line(&invocation.command()?);
     let timeout = args.timeout;

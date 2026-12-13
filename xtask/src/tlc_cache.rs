@@ -9,10 +9,10 @@
 //! - the bytes of every classpath jar, and for a classpath directory its `.class` files,
 //!   its `META-INF` and `tla2sany` resources, and its top-level `.tla` modules,
 //! - for each `-DTLA-Library` directory, in order, its top-level `.tla` modules,
-//! - the config's file name and bytes, and the root module's name,
+//! - the config's file name and the bytes of every file TLC could load by that name (in
+//!   the run's directory and in each library directory), and the root module's name,
 //! - every file in the directory TLC runs in (the spec's own modules, configs and data),
-//!   except the run's declared outputs and the `<Spec>_TTrace_<n>.tla`/`.bin` files TLC
-//!   writes there after a violation,
+//!   except the `<Spec>_TTrace_<n>.tla`/`.bin` files TLC writes there after a violation,
 //! - the environment the JVM gets: every variable when it is pinned
 //!   ([`ModelEnv::Exactly`]), else the variables that change JVM options or the locale.
 //!
@@ -21,13 +21,21 @@
 //! the paths of the run that produced it. A run is never cached when a module, its config
 //! or a file beside it names an operator that runs a command, reads a file or writes one
 //! (`IOExec` and its variants, every `*Serialize` and `*Deserialize`, the CSV readers and
-//! writers), or `IOEnv` with an inherited environment: a served run would skip the effect,
-//! and what it reads is outside the key. The CommunityModules that define those operators
-//! (`IOUtils`, `Json`, `CSV`, `CBOR`, `SVG`) do not count when their text is the one this
-//! checkout carries. The key is computed again after a live run, and a run whose inputs
-//! changed meanwhile is not stored. A key that cannot be computed (an unreadable file)
-//! makes the run live and unstored, with a warning. A model that draws from TLC's random
-//! seed or the clock gets the draw its stored run made, which a live run could have made.
+//! writers, TLC's built-in trace modules), or `IOEnv` with an inherited environment: a
+//! served run would skip the effect, and what it reads is outside the key. The
+//! CommunityModules that define those operators (`IOUtils`, `Json`, `CSV`, `CBOR`, `SVG`)
+//! do not count when their text is the one this checkout carries. Nor is a run cached when
+//! TLC cannot find its config in the places the key reads. The TLC options that read or
+//! write other files (`-recover`, `-loadTrace`, `-dump`, `-dumpTrace`, `-userFile`) are
+//! refused, so a served run never leaves a file unwritten. The key is computed again after
+//! a live run, and a run whose inputs changed meanwhile is not stored. A key that cannot
+//! be computed (an unreadable file, a missing run directory) makes the run live and
+//! unstored, with a warning. A model that draws from TLC's random seed or the clock gets
+//! the draw its stored run made, which a live run could have made.
+//!
+//! Jars and classpath directories are read once per process while their size, inode and
+//! times stay the same; one rewritten in place to the same size within a clock tick of the
+//! last read is not seen until the next process.
 //!
 //! Only runs that ended with one of TLC's own verdict exit codes are stored: a timeout, a
 //! JVM crash or kill, `ERROR_SYSTEM` (153, out of memory and the like) and TLC's catch-all
@@ -42,11 +50,11 @@
 //!
 //! Timed runs (`tlc run`, `tlc bench`, `tlc profile`) never use this store
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,11 +84,13 @@ const VERDICT_EXIT_CODES: [i32; 12] = [0, 10, 11, 12, 13, 14, 75, 76, 77, 150, 1
 /// locale variables (`LANG`, `LC_*`) are keyed too
 const JVM_OPTION_VARS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
-/// Operators that run a command, read a file or write one, whatever the environment:
-/// `IOExec`, `IOEnvExec` and their `Template` forms, every `*Serialize` and `*Deserialize`
-/// (`IOUtils`, `Json`, `CBOR`, `SVG`), and the CSV readers and writers. A served run would
-/// skip the command or the write, and what they read is outside the key
-const OUTSIDE_EFFECTS: [&str; 7] = [
+/// Operators and modules that run a command, read a file or write one, whatever the
+/// environment: `IOExec`, `IOEnvExec` and their `Template` forms, every `*Serialize` and
+/// `*Deserialize` (`IOUtils`, `Json`, `CBOR`, `SVG`), the CSV readers and writers, and the
+/// trace modules in `tla2tools.jar` that read or write a trace file (`_TLCTracePlain` is
+/// named by `_TLCTrace`). A served run would skip the command or the write, and what they
+/// read is outside the key
+const OUTSIDE_EFFECTS: [&str; 14] = [
     "IOExec",
     "IOEnvExec",
     "Serialize",
@@ -88,6 +98,24 @@ const OUTSIDE_EFFECTS: [&str; 7] = [
     "CSVRead",
     "CSVRecords",
     "CSVWrite",
+    "_TLCTrace",
+    "_TLCActionTrace",
+    "_TLCTESpec",
+    "_JsonTrace",
+    "_CBORTrace",
+    "_DotTrace",
+    "_TLAPlusCounterExample",
+];
+
+/// TLC options that read or write a file the key does not hold, which an oracle run refuses
+const REFUSED_TLC_FLAGS: [&str; 7] = [
+    "-config",
+    "-metadir",
+    "-recover",
+    "-loadTrace",
+    "-dump",
+    "-dumpTrace",
+    "-userFile",
 ];
 
 /// The CommunityModules that define or wrap [`OUTSIDE_EFFECTS`] and `IOEnv`, with the text
@@ -162,9 +190,10 @@ impl CacheSettings {
                 base.join("warpspec/tlc-oracle")
             }
         };
-        let reads = match set(NO_CACHE_VAR).as_deref().and_then(OsStr::to_str) {
-            None | Some("0") => Reads::Use,
-            Some("1") => Reads::Refresh,
+        let reads = match set(NO_CACHE_VAR) {
+            None => Reads::Use,
+            Some(v) if v == "0" => Reads::Use,
+            Some(v) if v == "1" => Reads::Refresh,
             Some(other) => bail!("{NO_CACHE_VAR} must be 0 or 1, not {other:?}"),
         };
         Ok(Self { dir, reads })
@@ -186,9 +215,11 @@ pub enum ModelEnv {
 pub struct OracleInvocation {
     /// JVM options, such as `-Xmx4g` and `-D` properties
     pub jvm: Vec<String>,
-    /// Directories passed as `-DTLA-Library`, searched in order after the spec's own
+    /// Directories passed as `-DTLA-Library`, searched in order after the spec's own;
+    /// a relative one is relative to [`Self::dir`], as for the JVM
     pub library: Vec<PathBuf>,
-    /// Classpath entries in order: `tla2tools.jar` first, then other jars and directories
+    /// Classpath entries in order: `tla2tools.jar` first, then other jars and directories;
+    /// a relative one is relative to [`Self::dir`], as for the JVM
     pub classpath: Vec<PathBuf>,
     /// TLC's options in order; exactly one is [`TlcArg::Config`]
     pub tlc: Vec<TlcArg>,
@@ -197,9 +228,6 @@ pub struct OracleInvocation {
     /// The root module's plain file name in `dir`, as TLC is given it
     pub spec: String,
     pub env: ModelEnv,
-    /// Plain file names in `dir` that TLC writes and a served run restores; the key leaves
-    /// them out
-    pub outputs: Vec<String>,
 }
 
 /// One TLC option of an [`OracleInvocation`]
@@ -207,8 +235,8 @@ pub struct OracleInvocation {
 pub enum TlcArg {
     /// An option or its value, as given; the key holds it as written
     Flag(String),
-    /// `-config` and the model config, absolute or relative to the run's directory; the key
-    /// holds the config's file name and bytes
+    /// `-config` and the model config, absolute or relative to the run's directory, with
+    /// or without `.cfg` as TLC takes it; the key holds the config's file name and bytes
     Config(PathBuf),
     /// `-metadir` and TLC's state directory, whose path the key leaves out
     Metadir(PathBuf),
@@ -242,15 +270,33 @@ impl OracleInvocation {
         })
     }
 
-    /// Refuses a run TLC would read differently from its key: no single config, or a root
-    /// module or output that is not a plain file name in the run's directory
+    /// Refuses a run TLC would read differently from its key: no single config, a root
+    /// module that is not a plain file name in the run's directory, a TLC option that
+    /// reads or writes other files, or a JVM option that sets the classpath or library
     fn check(&self) -> Result<()> {
         self.config()?;
         check_plain_name("root module", &self.spec)?;
-        for name in &self.outputs {
-            check_plain_name("TLC output", name)?;
+        for arg in &self.tlc {
+            if let TlcArg::Flag(flag) = arg
+                && REFUSED_TLC_FLAGS.contains(&flag.as_str())
+            {
+                bail!("an oracle run cannot pass TLC {flag}");
+            }
+        }
+        for arg in &self.jvm {
+            if arg.starts_with("-DTLA-Library")
+                || ["-cp", "-classpath", "--class-path"].contains(&arg.as_str())
+                || arg.starts_with("--class-path=")
+            {
+                bail!("an oracle run sets the classpath and library itself, not with {arg}");
+            }
         }
         Ok(())
+    }
+
+    /// `path` as the JVM, running in [`Self::dir`], resolves it
+    fn resolve(&self, path: &Path) -> PathBuf {
+        self.dir.join(path)
     }
 
     /// The `java` command for this run
@@ -330,8 +376,6 @@ pub struct TlcOutput {
     pub stderr: String,
     /// How long the live run took
     pub elapsed_ms: u64,
-    /// The [`OracleInvocation::outputs`] TLC wrote, by name
-    pub created_files: BTreeMap<String, Vec<u8>>,
 }
 
 impl TlcOutput {
@@ -380,12 +424,11 @@ struct Entry {
     stdout: String,
     stderr: String,
     elapsed_ms: u64,
-    /// File name to its bytes as lowercase hex
-    created_files: BTreeMap<String, String>,
 }
 
 /// A file's identity, so a digest computed earlier in this process is reused only for the
-/// same file unchanged
+/// same file unchanged; the change time moves on every write, unlike the modification time
+/// a copy can set back
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
@@ -393,6 +436,8 @@ struct Stamp {
     len: u64,
     mtime: i64,
     mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
 impl Stamp {
@@ -403,6 +448,8 @@ impl Stamp {
             len: meta.len(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         }
     }
 }
@@ -518,20 +565,6 @@ impl TlcCache {
             // an entry another caller stored under a looser rule is no answer for this one
             && accept(&output)
         {
-            // leave the directory as the live run left it, with no output it did not write
-            for name in &invocation.outputs {
-                let path = invocation.dir.join(name);
-                match output.created_files.get(name) {
-                    Some(bytes) => fs::write(&path, bytes)
-                        .wrap_err_with(|| format!("restoring {}", path.display()))?,
-                    None => match fs::remove_file(&path) {
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                            return Err(e).wrap_err_with(|| format!("removing {}", path.display()));
-                        }
-                        _ => {}
-                    },
-                }
-            }
             return Ok(Served {
                 outcome: Outcome::Exited(output),
                 source: Source::Store,
@@ -544,25 +577,12 @@ impl TlcCache {
                 exit_code: Some(exit_code),
                 stdout,
                 stderr,
-            } => {
-                let mut created_files = BTreeMap::new();
-                for name in &invocation.outputs {
-                    match fs::read(invocation.dir.join(name)) {
-                        Ok(bytes) => {
-                            created_files.insert(name.clone(), bytes);
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e).wrap_err_with(|| format!("reading {name}")),
-                    }
-                }
-                Outcome::Exited(TlcOutput {
-                    exit_code,
-                    stdout,
-                    stderr,
-                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    created_files,
-                })
-            }
+            } => Outcome::Exited(TlcOutput {
+                exit_code,
+                stdout,
+                stderr,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }),
             LiveRun::Exited {
                 exit_code: None,
                 stdout,
@@ -613,8 +633,9 @@ impl TlcCache {
         let Some(tlc_jar) = invocation.classpath.first() else {
             bail!("an oracle run's classpath is empty");
         };
-        let tlc_jar_sha256 = hex(&self.jar_digest(tlc_jar)?);
+        let tlc_jar_sha256 = hex(&self.jar_digest(&invocation.resolve(tlc_jar))?);
         for entry in &invocation.classpath {
+            let entry = &invocation.resolve(entry);
             match fs::metadata(entry) {
                 Ok(meta) if meta.is_dir() => {
                     let dir = self.class_dir(entry, inherited)?;
@@ -628,8 +649,18 @@ impl TlcCache {
             }
         }
 
-        for dir in &invocation.library {
+        let library: Vec<PathBuf> = invocation
+            .library
+            .iter()
+            .map(|d| invocation.resolve(d))
+            .collect();
+        for dir in &library {
             key.field("library", b"");
+            if !dir.exists() {
+                // TLC skips a missing library directory, so only its absence is part of the run
+                key.field("missing", b"");
+                continue;
+            }
             for (name, bytes) in top_level(dir, |n| has_ext(n, "tla"))? {
                 note_outside(&mut reads_outside, &dir.join(&name), &bytes, inherited);
                 key.file(&name, &bytes);
@@ -641,23 +672,51 @@ impl TlcCache {
                 TlcArg::Flag(flag) => key.field("tlc", flag.as_bytes()),
                 TlcArg::Metadir(_) => key.field("metadir", b""),
                 TlcArg::Config(config) => {
+                    // TLC drops a `.cfg` it is given and adds one back
+                    let mut name = config.as_os_str().to_owned();
+                    if !name.as_encoded_bytes().ends_with(b".cfg") {
+                        name.push(".cfg");
+                    }
+                    let name = PathBuf::from(name);
                     key.field(
                         "config",
-                        config.file_name().unwrap_or_default().as_encoded_bytes(),
+                        name.file_name().unwrap_or_default().as_encoded_bytes(),
                     );
-                    let path = invocation.dir.join(config);
-                    match fs::read(&path) {
-                        Ok(bytes) => {
-                            // a config can bind a constant to `IOEnv` or a reader
-                            note_outside(&mut reads_outside, &path, &bytes, inherited);
-                            key.field("config-bytes", &bytes);
+                    // TLC looks a relative config up beside the spec, then in the library,
+                    // so every file it could load by that name is keyed
+                    let candidates = std::iter::once(invocation.resolve(&name)).chain(
+                        library
+                            .iter()
+                            .filter(|_| name.is_relative())
+                            .map(|d| d.join(&name)),
+                    );
+                    let mut found = false;
+                    for path in candidates {
+                        match fs::read(&path) {
+                            Ok(bytes) => {
+                                // a config can bind a constant to `IOEnv` or a reader
+                                note_outside(&mut reads_outside, &path, &bytes, inherited);
+                                key.field("config-bytes", &bytes);
+                                found = true;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                key.field("config-missing", b"")
+                            }
+                            Err(e) => {
+                                return Err(e)
+                                    .wrap_err_with(|| format!("reading {}", path.display()));
+                            }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            key.field("config-missing", b"")
-                        }
-                        Err(e) => {
-                            return Err(e).wrap_err_with(|| format!("reading {}", path.display()));
-                        }
+                    }
+                    if !found {
+                        // TLC could still find it on the classpath, which the key does not
+                        // search for configs
+                        reads_outside.get_or_insert_with(|| {
+                            format!(
+                                "config {} is in neither the run's directory nor its library",
+                                name.display()
+                            )
+                        });
                     }
                 }
             }
@@ -669,10 +728,7 @@ impl TlcCache {
             .spec
             .strip_suffix(".tla")
             .unwrap_or(&invocation.spec);
-        let keep = |name: &OsStr| {
-            !is_tlc_trace_file(name, stem) && !invocation.outputs.iter().any(|o| name == o.as_str())
-        };
-        for (name, bytes) in top_level(&invocation.dir, keep)? {
+        for (name, bytes) in top_level(&invocation.dir, |name| !is_tlc_trace_file(name, stem))? {
             // every file here, not only modules, as a config or data file can name a reader
             note_outside(
                 &mut reads_outside,
@@ -786,29 +842,42 @@ impl TlcCache {
                 || (rel.parent() == Some(Path::new(""))
                     && rel.extension().is_some_and(|x| x == "tla"))
         };
-        let mut files = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        let mut dirs = vec![dir.to_path_buf()];
-        while let Some(d) = dirs.pop() {
-            // java follows symlinks; a directory reached twice is walked once, so a loop ends
-            if !visited.insert(
-                fs::canonicalize(&d).wrap_err_with(|| format!("resolving {}", d.display()))?,
-            ) {
-                continue;
+        // java follows symlinks, so a directory two links reach is loaded under both
+        // paths; only a directory inside itself is cut, which ends a loop
+        fn walk(
+            d: &Path,
+            root: &Path,
+            loaded: &dyn Fn(&Path) -> bool,
+            ancestors: &mut Vec<PathBuf>,
+            files: &mut Vec<(PathBuf, Stamp)>,
+        ) -> Result<()> {
+            let real =
+                fs::canonicalize(d).wrap_err_with(|| format!("resolving {}", d.display()))?;
+            if ancestors.contains(&real) {
+                return Ok(());
             }
-            for e in fs::read_dir(&d).wrap_err_with(|| format!("reading {}", d.display()))? {
+            ancestors.push(real);
+            for e in fs::read_dir(d).wrap_err_with(|| format!("reading {}", d.display()))? {
                 let p = e?.path();
-                if p.is_dir() {
-                    dirs.push(p);
-                } else if let Ok(rel) = p.strip_prefix(dir)
+                let meta = match fs::metadata(&p) {
+                    Ok(meta) => meta,
+                    // a dangling link is nothing java can load
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", p.display())),
+                };
+                if meta.is_dir() {
+                    walk(&p, root, loaded, ancestors, files)?;
+                } else if let Ok(rel) = p.strip_prefix(root)
                     && loaded(rel)
                 {
-                    let meta =
-                        fs::metadata(&p).wrap_err_with(|| format!("reading {}", p.display()))?;
                     files.push((rel.to_path_buf(), Stamp::of(&meta)));
                 }
             }
+            ancestors.pop();
+            Ok(())
         }
+        let mut files = Vec::new();
+        walk(dir, dir, &loaded, &mut Vec::new(), &mut files)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         // the walk is cheap; reading every class again for each model is not
@@ -884,15 +953,13 @@ impl TlcCache {
             stdout: output.stdout.clone(),
             stderr: output.stderr.clone(),
             elapsed_ms: output.elapsed_ms,
-            created_files: output
-                .created_files
-                .iter()
-                .map(|(name, bytes)| (name.clone(), hex(bytes)))
-                .collect(),
         };
         let mut tmp = tempfile::NamedTempFile::new_in(dir)
             .wrap_err_with(|| format!("creating a temporary file in {}", dir.display()))?;
-        serde_json::to_writer(&mut tmp, &entry)?;
+        let mut writer = io::BufWriter::new(&mut tmp);
+        serde_json::to_writer(&mut writer, &entry)?;
+        writer.flush()?;
+        drop(writer);
         tmp.as_file_mut().sync_all()?;
         tmp.persist(&path)
             .map_err(|e| e.error)
@@ -917,18 +984,11 @@ fn parse_entry(bytes: &[u8], key: &CacheKey) -> Result<TlcOutput, String> {
     if !is_verdict_exit_code(entry.exit_code) {
         return Err(format!("exit code {} is no TLC verdict", entry.exit_code));
     }
-    let mut created_files = BTreeMap::new();
-    for (name, text) in entry.created_files {
-        check_plain_name("TLC output", &name).map_err(|e| e.to_string())?;
-        let bytes = unhex(&text).ok_or_else(|| format!("created file {name} is not hex"))?;
-        created_files.insert(name, bytes);
-    }
     Ok(TlcOutput {
         exit_code: entry.exit_code,
         stdout: entry.stdout,
         stderr: entry.stderr,
         elapsed_ms: entry.elapsed_ms,
-        created_files,
     })
 }
 
@@ -951,13 +1011,9 @@ impl KeyHasher {
 }
 
 /// The regular files directly in `dir` whose names `keep` takes, sorted by name, with
-/// their bytes; a missing directory has none
+/// their bytes
 fn top_level(dir: &Path, keep: impl Fn(&OsStr) -> bool) -> Result<Vec<(OsString, Vec<u8>)>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", dir.display())),
-    };
+    let entries = fs::read_dir(dir).wrap_err_with(|| format!("reading {}", dir.display()))?;
     let mut files = Vec::new();
     for e in entries {
         let e = e?;
@@ -1054,16 +1110,6 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
 impl fmt::Display for CacheKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.hex)
@@ -1136,7 +1182,6 @@ mod tests {
                 dir: self.path("spec"),
                 spec: "Spec.tla".into(),
                 env: ModelEnv::Exactly(vec![("PATH".into(), "/usr/bin".into())]),
-                outputs: Vec::new(),
             }
         }
 
@@ -1201,8 +1246,7 @@ mod tests {
     fn a_stored_run_is_served_without_running_tlc_again() {
         let fx = Fixture::new();
         let cache = fx.cache(Reads::Use);
-        let mut inv = fx.invocation();
-        inv.outputs = vec!["dump.out".into()];
+        let inv = fx.invocation();
         let calls = AtomicUsize::new(0);
 
         let first = cache
@@ -1211,7 +1255,6 @@ mod tests {
                 |cmd| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(cmd.get_current_dir(), Some(fx.path("spec").as_path()));
-                    fs::write(fx.path("spec/dump.out"), [0u8, 1, 2, 255]).unwrap();
                     Ok(exited(12, "Error: Invariant Inv is violated.\n"))
                 },
                 |_| true,
@@ -1220,7 +1263,6 @@ mod tests {
         assert_eq!(first.source, Source::Live);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        fs::remove_file(fx.path("spec/dump.out")).unwrap();
         let second = run_counted(&cache, &inv, &calls, exited(0, "wrong"));
         assert_eq!(second.source, Source::Store);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "a hit must not run TLC");
@@ -1229,11 +1271,6 @@ mod tests {
         assert_eq!(b.stdout, "Error: Invariant Inv is violated.\n");
         assert_eq!(b.stderr, "a warning\n");
         assert_eq!(a, b);
-        assert_eq!(b.created_files["dump.out"], vec![0u8, 1, 2, 255]);
-        assert_eq!(
-            fs::read(fx.path("spec/dump.out")).unwrap(),
-            vec![0u8, 1, 2, 255]
-        );
     }
 
     #[test]
@@ -1336,6 +1373,101 @@ mod tests {
             base,
             "TLC's own trace files are not inputs"
         );
+
+        // paths the JVM resolves against the run's directory are read there too
+        let mut inv = fx.invocation();
+        inv.classpath = vec!["../tools/tla2tools.jar".into(), "../tools/deps.jar".into()];
+        inv.library = vec!["../lib".into()];
+        assert_eq!(
+            key(&cache, &inv),
+            base,
+            "relative paths name the same files"
+        );
+        fs::write(
+            fx.path("lib/Lib.tla"),
+            b"---- MODULE Lib ----\nZ == 3\n====\n",
+        )
+        .unwrap();
+        assert_ne!(
+            key(&cache, &inv),
+            base,
+            "a relative library directory is read"
+        );
+    }
+
+    #[test]
+    fn the_config_is_found_where_tlc_looks_for_it() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let base = key(&cache, &fx.invocation());
+
+        // TLC adds `.cfg` to a config named without it
+        let mut inv = fx.invocation();
+        inv.tlc[4] = TlcArg::Config("Spec".into());
+        assert_eq!(key(&cache, &inv), base);
+        inv.tlc[4] = TlcArg::Config(fx.path("spec/Spec.cfg"));
+        let absolute = key(&cache, &inv);
+        inv.tlc[4] = TlcArg::Config(fx.path("spec/Spec"));
+        assert_eq!(
+            key(&cache, &inv),
+            absolute,
+            "an absolute config without .cfg"
+        );
+        fs::write(
+            fx.path("spec/Spec.cfg"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        assert_ne!(
+            key(&cache, &inv),
+            absolute,
+            "the config it adds .cfg to is read"
+        );
+
+        // a config TLC finds in a library directory is keyed by its bytes
+        fs::write(fx.path("lib/Shared.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        let mut inv = fx.invocation();
+        inv.tlc[4] = TlcArg::Config("Shared.cfg".into());
+        let shared = key(&cache, &inv);
+        fs::write(
+            fx.path("lib/Shared.cfg"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        assert_ne!(key(&cache, &inv), shared, "an edited library config");
+
+        // one TLC would have to find elsewhere is not cached
+        inv.tlc[4] = TlcArg::Config("Nowhere.cfg".into());
+        assert!(matches!(
+            cache.key(&inv).unwrap(),
+            Keyed::Uncacheable(why) if why.contains("Nowhere.cfg")
+        ));
+    }
+
+    #[test]
+    fn a_missing_run_directory_or_a_file_option_runs_tlc_without_the_store() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let mut inv = fx.invocation();
+        inv.dir = fx.path("gone");
+        assert!(cache.key(&inv).is_err(), "a missing run directory");
+        let calls = AtomicUsize::new(0);
+        run_counted(&cache, &inv, &calls, exited(0, "live"));
+        run_counted(&cache, &inv, &calls, exited(0, "live"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        for flag in REFUSED_TLC_FLAGS {
+            let mut inv = fx.invocation();
+            inv.tlc.push(TlcArg::Flag(flag.into()));
+            inv.tlc.push(TlcArg::Flag("out".into()));
+            assert!(inv.command().is_err(), "{flag} was taken");
+            assert!(cache.run(&inv, |_| unreachable!(), |_| true).is_err());
+        }
+        for jvm in ["-DTLA-Library=/elsewhere", "-cp", "--class-path=/x"] {
+            let mut inv = fx.invocation();
+            inv.jvm.push(jvm.into());
+            assert!(inv.command().is_err(), "{jvm} was taken");
+        }
     }
 
     #[test]
@@ -1382,6 +1514,34 @@ mod tests {
         );
         std::os::unix::fs::symlink(&suite, suite.join("nested/loop")).unwrap();
         assert_eq!(fresh(), with_resource, "a symlink loop ends");
+        std::os::unix::fs::symlink(suite.join("gone"), suite.join("Dangling.class")).unwrap();
+        assert_eq!(fresh(), with_resource, "a dangling link loads nothing");
+
+        // java loads a directory two links reach under both paths
+        let shared = fx.path("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("A.class"), b"a").unwrap();
+        std::os::unix::fs::symlink(&shared, suite.join("one")).unwrap();
+        let one_link = fresh();
+        assert_ne!(one_link, with_resource);
+        std::os::unix::fs::symlink(&shared, suite.join("two")).unwrap();
+        let two_links = fresh();
+        assert_ne!(
+            two_links, one_link,
+            "the second link's classes were skipped"
+        );
+        assert_eq!(fresh(), two_links, "the walk is deterministic");
+        let walked = fx.cache(Reads::Use).class_dir(&suite, false).unwrap();
+        assert!(
+            walked
+                .files
+                .iter()
+                .any(|(rel, _)| rel == Path::new("one/A.class"))
+                && walked
+                    .files
+                    .iter()
+                    .any(|(rel, _)| rel == Path::new("two/A.class"))
+        );
 
         // whether the root modules read the environment depends on the run's environment
         fs::write(suite.join("Shared.tla"), b"H == IOEnv.HOME\n").unwrap();
@@ -1487,6 +1647,10 @@ mod tests {
                 "CSVWriteRecord([a |-> 1], \",\", TRUE, \"x.csv\")",
                 "CSVWrite",
             ),
+            ("INSTANCE _TLCTrace", "_TLCTrace"),
+            ("INSTANCE _TLCTracePlain", "_TLCTrace"),
+            ("INSTANCE _JsonTrace", "_JsonTrace"),
+            ("INSTANCE _TLAPlusCounterExample", "_TLAPlusCounterExample"),
         ] {
             let module = format!("---- MODULE Helper ----\nH == {call}\n====\n");
             fs::write(fx.path("spec/Helper.tla"), module).unwrap();
@@ -1607,24 +1771,7 @@ mod tests {
     }
 
     #[test]
-    fn a_served_run_leaves_only_the_outputs_it_wrote() {
-        let fx = Fixture::new();
-        let cache = fx.cache(Reads::Use);
-        let mut inv = fx.invocation();
-        inv.outputs = vec!["dump.out".into()];
-        let calls = AtomicUsize::new(0);
-        run_counted(&cache, &inv, &calls, exited(0, "wrote nothing"));
-        fs::write(fx.path("spec/dump.out"), b"stale").unwrap();
-        let served = run_counted(&cache, &inv, &calls, exited(0, "live"));
-        assert_eq!(served.source, Source::Store);
-        assert!(
-            !fx.path("spec/dump.out").exists(),
-            "a stale output survived a hit"
-        );
-    }
-
-    #[test]
-    fn only_tlcs_own_trace_files_and_declared_outputs_leave_the_key() {
+    fn only_tlcs_own_trace_files_leave_the_key() {
         let fx = Fixture::new();
         let cache = fx.cache(Reads::Use);
         let base = key(&cache, &fx.invocation());
@@ -1649,16 +1796,6 @@ mod tests {
         let trace_root = key(&cache, &inv);
         fs::write(fx.path("spec/Spec_TTrace_1700000000.tla"), b"edited").unwrap();
         assert_ne!(key(&cache, &inv), trace_root);
-
-        let mut inv = fx.invocation();
-        inv.outputs = vec!["dump.out".into()];
-        let before = key(&cache, &inv);
-        fs::write(fx.path("spec/dump.out"), b"written by TLC").unwrap();
-        assert_eq!(
-            key(&cache, &inv),
-            before,
-            "a declared output is not an input"
-        );
 
         let mut inv = fx.invocation();
         inv.spec = "sub/Spec.tla".into();
@@ -1736,6 +1873,12 @@ mod tests {
             }
         );
         assert!(CacheSettings::from_vars(get(&[("HOME", "/h"), (NO_CACHE_VAR, "yes")])).is_err());
+        let non_utf8 = |name: &str| match name {
+            "HOME" => Some(OsString::from("/h")),
+            NO_CACHE_VAR => Some(std::os::unix::ffi::OsStringExt::from_vec(vec![0xff])),
+            _ => None,
+        };
+        assert!(CacheSettings::from_vars(non_utf8).is_err());
 
         let cache = fx.cache(Reads::Use);
         let inv = fx.invocation();
@@ -1766,7 +1909,7 @@ mod tests {
             serde_json::json!({
                 "schema_version": schema, "key": key, "tlc_jar_sha256": jar,
                 "exit_code": exit, "stdout": "Model checking completed. No error has been found.\n",
-                "stderr": "", "elapsed_ms": 5, "created_files": {}
+                "stderr": "", "elapsed_ms": 5
             })
             .to_string()
         };
@@ -1792,11 +1935,8 @@ mod tests {
                 "a system error",
             ),
             (
-                good.replace(
-                    "\"created_files\":{}",
-                    "\"created_files\":{\"../x\":\"00\"}",
-                ),
-                "an escaping file name",
+                good.replace("\"elapsed_ms\":5", "\"elapsed_ms\":5,\"extra\":1"),
+                "an unknown field",
             ),
         ];
         for (text, what) in cases {
@@ -1864,15 +2004,27 @@ mod tests {
             .collect();
         let reader = cache.with_reads(Reads::Use);
         std::thread::scope(|s| {
-            // readers racing the writers only ever see a whole entry or none
+            // readers racing the writers only ever see a whole entry or none; a miss runs
+            // a live run that exits with no verdict, so it is never stored
             for _ in 0..4 {
-                let (reader, inv, outputs) = (&reader, &inv, &outputs);
+                let (reader, inv, outputs, k) = (&reader, &inv, &outputs, &k);
                 s.spawn(move || {
                     for _ in 0..32 {
                         let served = reader
-                            .run(inv, |_| Ok(exited(12, &outputs[0])), |_| false)
+                            .run(inv, |_| Ok(exited(153, "miss")), |_| true)
                             .unwrap();
-                        assert!(outputs.contains(&exited_output(&served).stdout));
+                        let stdout = &exited_output(&served).stdout;
+                        match served.source {
+                            Source::Store => assert!(outputs.contains(stdout)),
+                            Source::Live => assert_eq!(stdout, "miss"),
+                        }
+                        match fs::read(reader.entry_path(k)) {
+                            Ok(bytes) => {
+                                let entry = parse_entry(&bytes, k).expect("a partial entry");
+                                assert!(outputs.contains(&entry.stdout));
+                            }
+                            Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+                        }
                     }
                 });
             }
@@ -1912,11 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_round_trips() {
-        let bytes = [0u8, 15, 16, 255];
-        assert_eq!(hex(&bytes), "000f10ff");
-        assert_eq!(unhex("000f10ff").unwrap(), bytes);
-        assert!(unhex("0").is_none());
-        assert!(unhex("zz").is_none());
+    fn hex_is_lowercase_and_padded() {
+        assert_eq!(hex(&[0u8, 15, 16, 255]), "000f10ff");
     }
 }

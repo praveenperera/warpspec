@@ -276,7 +276,6 @@ impl Oracle {
             dir: dir.to_path_buf(),
             spec: format!("{MODULE}.tla"),
             env: ModelEnv::Inherited,
-            outputs: Vec::new(),
         };
         let served = self
             .cache
@@ -294,7 +293,9 @@ impl Oracle {
                         },
                     })
                 },
-                |_| true,
+                // TLC prints its banner before anything else, so output without it came
+                // from something other than a TLC run
+                |out| out.stdout.contains("TLC2 Version "),
             )
             .map_err(|e| format!("running TLC: {e:#}"))?;
         let out = match served.outcome {

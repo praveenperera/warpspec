@@ -1003,7 +1003,6 @@ impl TlcOracle<'_> {
             dir: m.dir.clone(),
             spec: m.spec.clone(),
             env: ModelEnv::Exactly(model_vars(self.env)),
-            outputs: Vec::new(),
         }
     }
 
