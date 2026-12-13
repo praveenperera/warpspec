@@ -656,7 +656,37 @@ pub const fn plan_trace_recovery(context: &RecoveryContext) -> RecoveryPlan {
     }
 }
 
+/// How Worker.doPostCondition reconstructs the counterexample after printing it,
+/// even when the configuration names no postcondition
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CounterexampleRecovery {
+    /// The worker recovers the prefix by fingerprint and rebuilds the final successor
+    KeptSuccessor,
+    /// A pruned successor or deadlock has no further trace record. The worker
+    /// matches the last expanded state by equality, or regenerates it from Init
+    HeldParent,
+}
+
 impl RecoveryPlan {
+    /// The separate walk made by Worker.doNextSetErr. Continued violations go
+    /// directly to printTrace, while deadlocks still go through doNextSetErr
+    pub const fn counterexample(&self, pruned: bool) -> Option<CounterexampleRecovery> {
+        use CounterexampleRecovery::{HeldParent, KeptSuccessor};
+        match (self.context.mode, self.context.failure) {
+            (
+                CheckMode::Bfs,
+                TraceFailure::Invariant(InvariantSite::Successor(_))
+                | TraceFailure::ActionProperty(_),
+            ) => Some(if pruned { HeldParent } else { KeptSuccessor }),
+            (
+                CheckMode::Bfs | CheckMode::Continue,
+                TraceFailure::Deadlock(_)
+                | TraceFailure::EvalError(EvalErrorSite::Expansion(_, DeadlockAfterError::Reported)),
+            ) => Some(HeldParent),
+            _ => None,
+        }
+    }
+
     /// The context the plan was made for
     pub const fn context(&self) -> RecoveryContext {
         self.context
@@ -716,6 +746,11 @@ impl RecoveryPlan {
         self.requirements.takes(RecoveryPhase::PrefixRecovery)
             || self.requirements.takes(RecoveryPhase::LastStateRecovery)
             || self.requirements.takes(RecoveryPhase::FinalActionRebuild)
+    }
+
+    /// Whether printing or building the worker counterexample can run visible effects
+    pub const fn evaluates_effects(&self) -> bool {
+        self.tlc_evaluates() || self.counterexample(false).is_some()
     }
 
     /// Whether an engine must give evidence of what TLC meets in `phase`, in each pass, before
@@ -1270,7 +1305,7 @@ pub const fn decide_recovery_outcome(
     {
         return Unresolved(Why::EffectsUnordered);
     }
-    if plan.tlc_evaluates() && matches!(observation.effects, EffectEvidence::NotReplayed) {
+    if plan.evaluates_effects() && matches!(observation.effects, EffectEvidence::NotReplayed) {
         return Unresolved(Why::EffectsNotReplayed);
     }
     if first.other.is_some() && !matches!(observation.path, PathEvidence::TlcRecoveredStates) {

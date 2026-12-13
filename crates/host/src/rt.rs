@@ -146,10 +146,14 @@ pub fn set_thread_level(level: Option<u64>) {
 
 /// Run a diagnostic expansion at its original depth without changing the search level
 pub(crate) fn at_level<T>(level: u64, f: impl FnOnce() -> T) -> T {
-    let previous = THREAD_LEVEL.replace(Some(level as i64));
-    let result = f();
-    THREAD_LEVEL.set(previous);
-    result
+    struct Restore(Option<i64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_LEVEL.set(self.0);
+        }
+    }
+    let _restore = Restore(THREAD_LEVEL.replace(Some(level as i64)));
+    f()
 }
 
 /// Mutes effects while the drivers explore states again, as to rebuild a trace, so nothing

@@ -152,10 +152,6 @@ impl Rebuild {
                 "tlc2.tool.EvalException",
                 "Whether TLC fails rebuilding the trace's last step is not known.",
             ),
-            crate::outcome::TraceRebuild::RecoverUnknown => (
-                "tlc2.tool.EvalException",
-                "Whether TLC recovers the trace's earlier states by fingerprint is not known.",
-            ),
         };
         Self {
             kind,

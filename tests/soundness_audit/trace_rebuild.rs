@@ -583,11 +583,45 @@ Inv == x # 2
 "#,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
+    let stopped = [0, 1, 0, 1, 0, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(register, x)| format!("<<\"next\", {x}, {register}>>"))
+        .collect::<Vec<_>>();
     let expected = [0, 1, 0, 1, 2, 3]
         .into_iter()
         .enumerate()
         .map(|(register, x)| format!("<<\"next\", {x}, {register}>>"))
         .collect::<Vec<_>>();
+    if let Some(text) = java_tlc(dir.path(), name, false, 12) {
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("<<\"next\""))
+                .collect::<Vec<_>>(),
+            stopped,
+            "{text}"
+        );
+    }
+    for backend in CONTINUE {
+        for display in [&[][..], &["--no-trace"], &["--trace-limit", "1"]] {
+            let mut flags = vec!["--threads".into(), "1".into()];
+            flags.extend(display.iter().map(|s| s.to_string()));
+            let (code, v) = check(&p, &c, backend, &flags);
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped", "{backend}: {v}");
+                assert!(
+                    v.to_string().contains("trace recovery effects"),
+                    "{backend}: {v}"
+                );
+            } else {
+                assert_eq!(code, Some(12), "{backend}: {v}");
+                assert_eq!(v["prints"], serde_json::json!(stopped), "{v}");
+                assert_eq!(v["stopped_bfs"]["generated"], 3, "{v}");
+                assert_eq!(v["stopped_bfs"]["distinct"], 3, "{v}");
+            }
+        }
+    }
     if let Some(text) = java_tlc(dir.path(), name, true, 0) {
         assert_eq!(
             text.lines()

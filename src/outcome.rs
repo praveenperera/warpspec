@@ -895,14 +895,12 @@ pub enum TraceRebuild {
     TooManyNextStates,
     /// Whether TLC can rebuild the trace's last step cleanly is not known
     Unknown,
-    /// Whether TLC recovers an earlier state of the trace by its fingerprint is not known
-    RecoverUnknown,
 }
 
 impl TraceRebuild {
     /// Whether warpspec cannot tell what TLC meets, so the check stops with no verdict
     pub fn unknown(self) -> bool {
-        matches!(self, Self::Unknown | Self::RecoverUnknown)
+        matches!(self, Self::Unknown)
     }
 }
 
@@ -912,7 +910,6 @@ impl TraceRebuild {
         match name {
             "too_many_next_states" => Some(Self::TooManyNextStates),
             "unknown" => Some(Self::Unknown),
-            "recover_unknown" => Some(Self::RecoverUnknown),
             other => Raised::parse(other).map(Self::Raised),
         }
     }
@@ -1723,6 +1720,8 @@ pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> 
 pub struct RunnerOutcome {
     pub verdict: Verdict,
     pub raw: Option<Value>,
+    /// Private path for interpreter verification, never part of the public runner summary
+    pub verification_trace: Option<Value>,
     /// The states of a safety counterexample
     pub trace: Option<Value>,
     /// The stem, cycle and closing step of a liveness counterexample
@@ -2494,6 +2493,10 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         .rev()
         .find(|l| l.trim_start().starts_with('{'))
         .and_then(|l| serde_json::from_str::<Value>(l).ok());
+    let verification_trace = raw
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|o| o.remove("verification_trace"));
     // Always extract internal `runner_stop` before evaluating success or status so it can
     // never leak into public JSON or be bypassed by a contradictory exit 0 / status payload.
     let runner_stop = raw
@@ -2524,6 +2527,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             )
             .into(),
             raw,
+            verification_trace: None,
             trace: None,
             lasso_trace: None,
             trace_text: None,
@@ -2552,6 +2556,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         return RunnerOutcome {
             verdict,
             raw,
+            verification_trace: None,
             trace: None,
             lasso_trace: None,
             trace_text: None,
@@ -2697,6 +2702,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         return RunnerOutcome {
             verdict,
             raw,
+            verification_trace: None,
             trace,
             lasso_trace,
             trace_text,
@@ -2745,6 +2751,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     RunnerOutcome {
         verdict,
         raw,
+        verification_trace,
         trace,
         lasso_trace: None,
         trace_text,
@@ -3007,6 +3014,7 @@ fn continued(
     let bad = |m: String, prints: Vec<String>| RunnerOutcome {
         verdict: Stop::new(StopKind::Runner, m).into(),
         raw: raw.clone(),
+        verification_trace: None,
         trace: None,
         lasso_trace: None,
         trace_text: None,
@@ -3063,6 +3071,7 @@ fn continued(
             after: AfterContinue::Held,
         },
         raw,
+        verification_trace: None,
         trace,
         lasso_trace: None,
         trace_text: None,

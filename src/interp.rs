@@ -1366,11 +1366,23 @@ fn run(
         None,
     ));
     let recovery = r.trace.as_ref().and_then(|t| t.recovery);
-    if recovery.is_some_and(|d| d.outcome().skips_postconditions()) {
-        // the interpreter currently reproduces only an Assert in the final action
-        report.rebuild = Some(crate::report::Rebuild::of(
-            crate::outcome::TraceRebuild::Raised(Raised::Assert),
-        ));
+    if let Some(warpspec_abi::trace_recovery::TraceRecoveryOutcome::FailedLikeTlc(failure)) =
+        recovery.map(|d| d.outcome())
+    {
+        use crate::outcome::TraceRebuild;
+        use warpspec_abi::trace_recovery::RecoveryFailureKind;
+        let kind = match failure.kind() {
+            // only a constraint Assert currently supplies EvalFault evidence
+            RecoveryFailureKind::EvalFault => TraceRebuild::Raised(Raised::Assert),
+            RecoveryFailureKind::TooManyNextStates => TraceRebuild::TooManyNextStates,
+            other => {
+                return Err(Stop::new(
+                    StopKind::Runner,
+                    format!("unsupported trace recovery failure {other:?}"),
+                ));
+            }
+        };
+        report.rebuild = Some(crate::report::Rebuild::of(kind));
     }
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states

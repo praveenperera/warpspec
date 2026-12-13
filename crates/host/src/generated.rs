@@ -577,10 +577,6 @@ pub enum TraceRebuild {
     /// `overflow_next` after a pruning fault, or pruned successors across multiple actions
     /// could pass TLC's trace-rebuild cap)
     Unknown,
-    /// Whether TLC recovers an earlier state of the trace by its fingerprint is unknown: under
-    /// VIEW or SYMMETRY it fingerprints a pruned initial state or successor the search never
-    /// did, or Next generates more successors there than TLC's `StateVec` cap
-    RecoverUnknown,
 }
 
 impl TraceRebuild {
@@ -590,7 +586,6 @@ impl TraceRebuild {
             Self::Raised(r) => r.name(),
             Self::TooManyNextStates => "too_many_next_states",
             Self::Unknown => "unknown",
-            Self::RecoverUnknown => "recover_unknown",
         }
     }
 }
@@ -1771,7 +1766,7 @@ pub(crate) fn traced<P: Spec>(
     };
     {
         use warpspec_abi::trace_recovery::TraceEmission;
-        let budget = trace::recovery_limit::<P>();
+        let budget = trace::recovery_limit::<P>(t.trace_limit);
         let limit = if t.no_trace { budget } else { t.trace_limit };
         let found = if let Some(path) = settled_path {
             path
@@ -1812,8 +1807,13 @@ pub(crate) fn traced<P: Spec>(
                     trace::SearchRecovery::Bfs(stop.rebuild, replay.storage),
                 );
                 match decision.emission_for(decision.plan().context().display, retry || t.trace_limit == 0) {
-                    TraceEmission::StopUnresolved(_) if stop.rebuild != Some(TraceRebuild::Unknown) => {
-                        stop.rebuild = Some(TraceRebuild::RecoverUnknown)
+                    TraceEmission::StopUnresolved(reason) if stop.rebuild != Some(TraceRebuild::Unknown) => {
+                        let message = match reason {
+                            warpspec_abi::trace_recovery::UnresolvedRecoveryReason::EffectsNotReplayed =>
+                                "the compiled search cannot replay TLC’s trace recovery effects".to_string(),
+                            _ => format!("cannot verify TLC’s trace recovery ({reason:?})"),
+                        };
+                        return Err(crate::HostStop::trace_recovery(message).into());
                     }
                     TraceEmission::StopUnresolved(_) if t.no_trace || retry || t.trace_limit == 0 => {
                         // the CLI compares the path even when the user hides the trace
@@ -1828,10 +1828,7 @@ pub(crate) fn traced<P: Spec>(
                 }
             }
             Err(e) => {
-                stop.rebuild = Some(TraceRebuild::RecoverUnknown);
-                if !t.no_trace {
-                    eprintln!("no counterexample trace: {e}");
-                }
+                return Err(trace::unsupported(e).into());
             }
         }
     }

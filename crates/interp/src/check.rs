@@ -5850,17 +5850,26 @@ impl<'m, 'p> Search<'m, 'p> {
         let next_level = m.next_level.get();
         let writes = m.reg_writes.get();
         let prints = m.prints.borrow().len();
-        let pass = || {
-            let result = self.recover(path, &plan, partial);
+        let pass = |counterexample| {
+            let result = self.recover(path, &plan, partial, counterexample);
             m.level.set(level);
             m.next_level.set(next_level);
             result
         };
-        let first = pass()?;
+        let first = pass(None)?;
         let second = match plan.passes() {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
-            RecoveryPasses::Twice(_) => pass()?,
+            RecoveryPasses::Twice(_) => pass(None)?,
         };
+        if let Some(walk) = plan.counterexample(path.last().is_some_and(|step| step.2)) {
+            let evidence = pass(Some(walk))?;
+            if [evidence.prefix, evidence.last_state, evidence.final_step]
+                .iter()
+                .any(|step| !matches!(step, StepEvidence::Clean | StepEvidence::NotRequired))
+            {
+                return Err(recovery("a different counterexample for the postcondition"));
+            }
+        }
         let effects = if writes == m.reg_writes.get() && prints == m.prints.borrow().len() {
             tr::EffectEvidence::NoEffects
         } else {
@@ -5897,10 +5906,11 @@ impl<'m, 'p> Search<'m, 'p> {
         path: &[Step],
         plan: &tr::RecoveryPlan,
         partial: Option<(&[Option<Value>], &Label)>,
+        counterexample: Option<tr::CounterexampleRecovery>,
     ) -> R<PassEvidence> {
         let (m, prog) = (self.m, self.prog);
         let mut evidence = PassEvidence::NOT_REQUIRED;
-        if !plan.tlc_evaluates() {
+        if !plan.tlc_evaluates() && counterexample.is_none() {
             return Ok(evidence);
         }
         let first = path.first().ok_or_else(|| recovery("an empty path"))?;
@@ -5926,7 +5936,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             key
         };
-        if plan.performs(RecoveryPhase::PrefixRecovery) {
+        if plan.performs(RecoveryPhase::PrefixRecovery) || counterexample.is_some() {
             m.set_rng_state(self.init_rng);
             let want = stored(first);
             let want_state = &first.0;
@@ -5984,7 +5994,9 @@ impl<'m, 'p> Search<'m, 'p> {
             let next = path.get(j + 1);
             let depth = j as u64 + 1;
             // Tool.getState(t, s) compares the held final successor by equality
-            let held = j + 2 > expanded;
+            let held = j + 2 > expanded
+                || (j + 2 == expanded
+                    && counterexample == Some(tr::CounterexampleRecovery::HeldParent));
             // either side may still hold lazy sets, especially under VIEW or after pruning
             let listed = |state: &List<Value>| {
                 Value::tuple(Items::small_shared(state.clone()))

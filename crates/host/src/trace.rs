@@ -490,10 +490,10 @@ fn final_action<P: Spec>(p: &Path<P::St>, cap: u64, overflow: Option<OverflowAct
 }
 
 /// Budget for hidden evidence, allowing for the frontier, parent links and fingerprint table
-pub(crate) fn recovery_limit<P: Spec>() -> u64 {
+pub(crate) fn recovery_limit<P: Spec>(display: u64) -> u64 {
     let budget = crate::memory::available().map_or(256 << 20, |n| (n / 8).min(256 << 20));
     let per_state = 2 * std::mem::size_of::<P::St>() as u64 + 128;
-    budget / per_state
+    display.max(budget / per_state)
 }
 
 /// A model unable to reconstruct or decode the trace can still run on the interpreter
@@ -576,7 +576,7 @@ pub(crate) fn decide<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: Trace
         };
     }
     // a deterministic model with no runtime effects repeats exactly the same walk
-    let effects = if plan.tlc_evaluates() && meta.runtime.is_some_and(|r| r.one_worker || r.prints) {
+    let effects = if plan.evaluates_effects() && meta.runtime.is_some_and(|r| r.one_worker || r.prints) {
         tr::EffectEvidence::NotReplayed
     } else {
         tr::EffectEvidence::NoEffects
@@ -3070,6 +3070,8 @@ pub(crate) mod tests {
 
     #[test]
     fn trace_limit() {
+        // hiding the trace must not lower the default search capacity
+        assert_eq!(recovery_limit::<trace_deadlock::Params>(1 << 26), 1 << 26);
         type P = trace_deadlock::Params;
         // the deadlock is at depth 2, and its trace needs no state past it
         let kept = |limit| {

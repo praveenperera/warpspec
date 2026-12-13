@@ -492,7 +492,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
         }
         let targets: Vec<_> = found.failures.iter().map(|(&f, s)| failure_target(f, s.origin)).collect();
         let decisions = crate::generated::exploring_again::<P, _>(threads, |n| -> Result<_> {
-            let budget = trace::recovery_limit::<P>();
+            let budget = trace::recovery_limit::<P>(t.trace_limit);
             let limit = if t.no_trace { budget } else { t.trace_limit };
             let paths = trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, n, limit);
             let limited = |e: &color_eyre::Report| {
@@ -543,7 +543,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     if !spilled
         && end == InitEnd::Done
         && kinds.iter().any(|k| k.failures.iter().any(|&(f, _)| fatal(f)))
-        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, trace::recovery_limit::<P>()))
+        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, trace::recovery_limit::<P>(t.trace_limit)))
         && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
     {
         for (k, v) in kinds.iter().zip(violations.iter_mut()) {

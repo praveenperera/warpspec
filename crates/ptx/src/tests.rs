@@ -1843,3 +1843,23 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
     assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
 }
+
+#[test]
+fn trace_kernels_refuse_a_missing_pruned_callback() {
+    use warpspec_lir::{Dialect, lower_module};
+
+    let mut model = warpspec_lir::rust::lower_checking_pruned(include_str!(
+        "../../../model/gen/trace_pruned.rs"
+    ))
+    .unwrap();
+    model.funcs.retain(|f| f.name != "pruned");
+    let expected = "missing pruned successor callback";
+    for dialect in [Dialect::Cuda, Dialect::Msl] {
+        let err = lower_module(model.clone(), "trace_pruned", dialect)
+            .err()
+            .unwrap();
+        assert!(err.reason.contains(expected), "{err}");
+    }
+    let err = crate::emit(&model, Target::new(89).unwrap()).unwrap_err();
+    assert!(err.reason.contains(expected), "{err}");
+}

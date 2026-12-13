@@ -1156,10 +1156,6 @@ fn unknown_stop(draft: &Draft, verdict: &Verdict) -> Option<(bool, String)> {
     let unknown_rebuild = unknown.is_some();
     let why = match (&draft.stopped_bfs, unknown) {
         (Some(StopTotals::Unknown(why)), _) => Some(why.clone()),
-        (_, Some(crate::outcome::TraceRebuild::RecoverUnknown)) => Some(
-            "whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints initial states or successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"
-                .to_string(),
-        ),
         (_, Some(_)) => Some(
             "whether TLC fails rebuilding the counterexample's last step is not known".to_string(),
         ),
@@ -1672,11 +1668,7 @@ fn run_ready(
     report.prints.extend(parsed.prints);
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
-    report.verification_trace = report
-        .runner
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|runner| runner.remove("verification_trace"));
+    report.verification_trace = parsed.verification_trace;
     // the report says how the pass checked the PROPERTIES only once it ran, not when the
     // runner refused the run or stopped before it
     let pass_ran = report
