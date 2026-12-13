@@ -3367,7 +3367,7 @@ impl<'a> Gen<'a> {
                         ));
                         Ok(())
                     }
-                    _ => {
+                    SpecBox::Assumption => {
                         parts.temporal.push(SpecTemporal::Unsupported(
                             a,
                             "[] of something other than [Next]_vars".into(),

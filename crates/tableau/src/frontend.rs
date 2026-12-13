@@ -396,6 +396,8 @@ fn reads_state_in<'p, H: PropertyHost<'p>>(
 pub struct Translator<'h, 'p, H: PropertyHost<'p>> {
     host: &'h H,
     atoms: &'h mut HostAtoms<'p, H>,
+    /// State atoms owned by the other source (specification or properties), excluded from diagnostic numbering
+    state_label_offset: usize,
     /// TLC's level of each node below temporal level met so far ([`Self::tlc_level`]), by
     /// node and scope, each holding its scope so no other takes its identity
     tlc_levels: HashMap<(usize, usize), (Level, H::Env)>,
@@ -411,6 +413,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         Self {
             host,
             atoms,
+            state_label_offset: 0,
             tlc_levels: HashMap::new(),
             active_calls: Vec::new(),
             active_level_calls: Vec::new(),
@@ -576,7 +579,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             }
         }
         self.host.check_state_leaf(name, e, env)?;
-        let n = self.atoms.state.len();
+        let n = self.atoms.state.len() - self.state_label_offset;
         let k = self.atoms.state_atom(
             AtomKind::Pred(e),
             env,
@@ -794,7 +797,12 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         fair: &mut Vec<Fair>,
         assume: &mut Vec<Tf>,
     ) -> Result<(), H::Error> {
-        self.fair_in(e, env, fair, assume, 0)
+        // number specification leaves independently of earlier property atoms
+        let property_states = self.atoms.state.len() - self.state_label_offset;
+        self.state_label_offset = property_states;
+        let result = self.fair_in(e, env, fair, assume, 0);
+        self.state_label_offset = self.atoms.state.len() - property_states;
+        result
     }
 
     fn fair_in(

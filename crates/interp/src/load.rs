@@ -4161,11 +4161,9 @@ impl<'a> Loader<'a> {
                 items.push(SpecItem::Conjunct(a));
                 Ok(())
             }
-            Ast::Temporal(..) if liveness::fairness(a).is_some() => {
-                fair.push(a);
-                Ok(())
-            }
-            Ast::Temporal("<>" | "~>", _) => {
+            Ast::Temporal(op, _)
+                if liveness::fairness(a).is_some() || matches!(*op, "<>" | "~>") =>
+            {
                 fair.push(a);
                 Ok(())
             }
