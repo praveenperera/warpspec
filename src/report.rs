@@ -882,7 +882,7 @@ impl Report {
                         "The search skipped the successors it could not build, so these totals cover only the states it reached."
                     );
                 }
-                print_totals_queued(stats, if in_init { stats.distinct } else { 0 });
+                print_totals(stats);
             }
             Verdict::Violated { .. }
             | Verdict::Deadlock
@@ -1001,16 +1001,11 @@ fn print_stats(s: &Stats) {
     }
 }
 
-/// TLC's closing totals for a search that ran to the end
+/// TLC's closing totals, including states left to expand
 fn print_totals(s: &Stats) {
-    print_totals_queued(s, s.search.queue);
-}
-
-/// TLC's closing totals with `queue` states left to expand
-fn print_totals_queued(s: &Stats, queue: u64) {
     println!(
-        "{} states generated, {} distinct states found, {queue} states left on queue.",
-        s.generated, s.distinct
+        "{} states generated, {} distinct states found, {} states left on queue.",
+        s.generated, s.distinct, s.search.queue
     );
     println!(
         "The depth of the complete state graph search is {}.",

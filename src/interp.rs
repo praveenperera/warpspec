@@ -2196,11 +2196,7 @@ fn verdict(
                 })
                 .collect();
             match crate::outcome::Violations::new(found_list) {
-                Some(found) => Verdict::Violations {
-                    found,
-                    stats: stats(s),
-                    after: crate::outcome::AfterContinue::Held,
-                },
+                Some(found) => Verdict::continued(found, stats(s)),
                 None => Verdict::Passed(stats(s)),
             }
         }

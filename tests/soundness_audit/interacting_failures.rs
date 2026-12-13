@@ -845,7 +845,7 @@ fn a_continued_search_stops_where_tlc_does() {
             cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n",
             exit: 75,
             result: "error",
-            totals: [1, 1, 0],
+            totals: [1, 1, 1],
             trace: &[],
             prints: &[],
             before: None,

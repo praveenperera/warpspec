@@ -187,7 +187,7 @@ pub enum Verdict {
         constant: bool,
         stats: Option<Box<Stats>>,
     },
-    /// `--continue` searched every reachable state and found these failures, then checked
+    /// `--continue` found these failures before the search ended, then checked
     /// the POSTCONDITIONs and `_POSSIBLE` predicates as `after` says
     Violations {
         found: Violations,
@@ -1639,6 +1639,18 @@ impl std::fmt::Display for Stop {
 }
 
 impl Verdict {
+    /// Retain the unexpanded initial states when a continued search stops in Init
+    pub fn continued(found: Violations, mut stats: Stats) -> Self {
+        if found.init_stop().is_some() {
+            stats.search.queue = stats.distinct;
+        }
+        Self::Violations {
+            found,
+            stats,
+            after: AfterContinue::Held,
+        }
+    }
+
     /// The invariant whose evaluation stopped TLC and the replay that determines its
     /// exit. A continued search can report a different failure first in its JSON
     pub fn stopping_replay(&self) -> Option<(&str, &InvariantReplay)> {
@@ -3179,11 +3191,7 @@ fn decode_record(
                 Settled::Stopped(at) => return Ok(stopped_at(*at, None, Vec::new())),
             };
             trace = found.primary().trace.clone();
-            Verdict::Violations {
-                found,
-                stats,
-                after: AfterContinue::Held,
-            }
+            Verdict::continued(found, stats)
         }
         RunnerEnding::Property { kind, property } => Verdict::PropertyViolated {
             kind,
