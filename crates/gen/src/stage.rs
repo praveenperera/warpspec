@@ -2051,25 +2051,11 @@ pub fn overflow(why: Why, op: &str, detail: impl Into<String>) -> Kind {
     }))
 }
 
-/// The name TLC gives an action: the cfg's NEXT, or the last operator Next reaches through
-/// disjunctions, existentials over constant domains, LETs and calls with constant arguments,
-/// as TLC splits Next (Tool.getActions); a conjunction, IF, CASE, `\A` or `\E` over a domain
-/// known only at run time ends the split, as does a call with a state-dependent argument
-/// after naming the action for its operator, so operators entered past it leave the name
+/// The TLC action owning all slots staged from one predicate
 #[derive(Clone, Debug, Default)]
 pub struct Act {
+    pub id: u32,
     pub name: Option<String>,
-    pub fixed: bool,
-}
-
-impl Act {
-    /// Entering the body of operator call `n`, named with its arguments; an argument
-    /// only known at run time, in a family slot, is `_`
-    pub fn enter(&mut self, n: &str) {
-        if !self.fixed {
-            self.name = Some(n.to_string());
-        }
-    }
 }
 
 impl Cx {
@@ -3520,11 +3506,6 @@ pub struct GenCore<'a> {
     /// What the model's TLC runtime operators need: the registers while generating, and
     /// which operators the model calls as it runs (`crate::rt`)
     pub rt: crate::rt::Runtime,
-    /// Each action name a branch is named for, its arguments dropped, in the order the
-    /// enumeration meets them, wrappers that only call other actions among them
-    pub actions: RefCell<Vec<String>>,
-    /// The actions among `actions` with a branch a guard proves false, which builds no slot
-    pub dead_actions: RefCell<BTreeSet<String>>,
     /// Whether a primeless fork folded into one slot (`Cx::mult`) writes a register in its
     /// branches: TLC builds and checks the successor of each branch before it evaluates the
     /// next, where the slot runs every branch's write before its one successor is checked
@@ -18678,7 +18659,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// The operator an argument names, for an operator parameter
-    fn op_arg(&self, env: &Env<'a>, a: &'a Ast) -> R<Bind<'a>> {
+    pub(crate) fn op_arg(&self, env: &Env<'a>, a: &'a Ast) -> R<Bind<'a>> {
         match a {
             Ast::Lambda(ps, body) => Ok(Bind::Op(ps, None, body, env.clone())),
             Ast::Ident(n) | Ast::Apply(n, _) => {
@@ -18732,13 +18713,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             env = bind(&env, p, b);
         }
         Ok(env)
-    }
-
-    /// Whether SANY levels `e` constant with the arguments `env` binds in place of their
-    /// parameters, as TLC asks of each argument of a call it may split Next into
-    /// (`Tool.getActionsAppl`), whatever value `e` folds to or the cfg replaces a name in it with
-    pub fn is_constant_level(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        crate::level::DeclaredLevels(self).sany(e, env) == crate::level::Level::Constant
     }
 
     /// Whether `e` reaches no variable through any argument, LET definition or name the cfg

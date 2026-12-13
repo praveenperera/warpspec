@@ -2141,7 +2141,6 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
 
     let mut local_epoch = 0u64;
     let mut buf = vec![None; prog.vars.len()];
-    let start_name: Rc<str> = Rc::from("Next");
 
     loop {
         let job = {
@@ -2167,7 +2166,6 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                     plan.as_ref(),
                     &atoms,
                     base_ranked,
-                    &start_name,
                     &mut buf,
                     ej,
                 ),
@@ -2505,7 +2503,6 @@ fn run_expand_job<'p>(
     plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
-    start_name: &Rc<str>,
     buf: &mut Vec<Option<Value>>,
     job: &ExpandJob,
 ) {
@@ -2547,7 +2544,6 @@ fn run_expand_job<'p>(
                 plan.filter(|_| job.eval_ebits),
                 atoms,
                 base_ranked,
-                start_name,
                 buf,
                 &job.parents_buf[job.parent_ranges[idx].clone()],
                 job.depth,
@@ -2586,7 +2582,6 @@ fn expand_one_parent<'p>(
     plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
-    start_name: &Rc<str>,
     buf: &mut Vec<Option<Value>>,
     parent_wire: &[u8],
     depth: u64,
@@ -2792,7 +2787,7 @@ fn expand_one_parent<'p>(
             Ok(!stop_now)
         };
         let mut sink = Sink::new(&mut emit);
-        enumerate_named(m, &prog.next, &None, &s, buf, start_name, &mut sink)
+        enumerate_named(m, &s, buf, &mut sink)
     };
     buf.iter_mut().for_each(|x| *x = None);
 

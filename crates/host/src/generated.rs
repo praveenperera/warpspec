@@ -739,6 +739,8 @@ pub struct SpecMeta {
     pub var_names: &'static [&'static str],
     /// The TLC action of each slot
     pub slot_names: &'static [&'static str],
+    /// Ordered TLC action index per slot, empty when the model predates action metadata
+    pub tlc_action_ids: &'static [u32],
     /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
     /// failure code each
     pub init_pruned: &'static [u32],
@@ -759,6 +761,30 @@ pub struct SpecMeta {
     /// `--dump-dot` and `--coverage` reads: every generated model, and a model library of ABI
     /// version 3 on
     pub labels_each_copy: bool,
+}
+/// A slot group used for trace reconstruction. Older libraries only supply names
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionKey {
+    Index(u32),
+    Legacy(&'static str),
+}
+
+impl SpecMeta {
+    pub(crate) fn action_key(&self, slot: u32) -> ActionKey {
+        let i = slot as usize;
+        match self.tlc_action_ids.get(i) {
+            Some(id) => ActionKey::Index(*id),
+            None => ActionKey::Legacy(self.slot_names[i]),
+        }
+    }
+
+    pub(crate) fn single_action(&self) -> bool {
+        if self.tlc_action_ids.is_empty() {
+            self.slot_names.len() <= 1
+        } else {
+            self.tlc_action_ids.first() == self.tlc_action_ids.last()
+        }
+    }
 }
 
 /// How a model places Init's states in Init's order and numbers the effects its start does
@@ -2041,6 +2067,15 @@ macro_rules! models {
                         dense_key_bits: $crate::dense_key_bits_of!($name),
                         var_names: $name::VAR_NAMES,
                         slot_names: $name::SLOT_NAMES,
+                        tlc_action_ids: {
+                            #[allow(dead_code)]
+                            const TLC_ACTION_IDS: &[u32] = &[];
+                            {
+                                #[allow(unused_imports)]
+                                use $name::*;
+                                TLC_ACTION_IDS
+                            }
+                        },
                         init_pruned: $name::INIT_PRUNED,
                         init_replay: $crate::generated::InitReplay::Indexed($name::INIT_AT),
                         pruned_checks: $name::HAS_PRUNED_CHECKS,
@@ -6584,6 +6619,7 @@ mod tests {
                     dense_key_bits: 0,
                     var_names: &["x", "y"],
                     slot_names: &[],
+                tlc_action_ids: &[],
                     init_pruned: &[],
                     init_replay: InitReplay::Indexed(&[]),
                     pruned_checks: false,
@@ -6910,6 +6946,7 @@ mod tests {
                 inv_one_code: true,
                 var_names: &["a", "b"],
                 slot_names: &["Step"],
+                tlc_action_ids: &[],
                 init_pruned: &[],
                 init_replay: InitReplay::Indexed(&[]),
                 pruned_checks: false,

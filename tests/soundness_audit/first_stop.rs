@@ -1028,19 +1028,20 @@ C == IF x = 1 THEN Assert(FALSE, \"constraint fails\") ELSE TRUE
             "order check {b}: {v}"
         );
 
-        // TLC's answer holds for any seed, as the first successor fails; under -seed warpspec
-        // refuses the step's two slots, which it cannot tell from two of TLC's actions
-        let (code, text) =
-            crate::support::tlc(d, b, &["-simulate", "num=1", "-seed", "1", "ReviewOrder"]);
-        assert_eq!(code, Some(1), "order tlc seeded {b}: {text}");
-        let (code, text) = crate::support::tlc(d, b, &["-simulate", "num=1", "ReviewOrder"]);
-        assert_eq!(code, Some(13), "order tlc {b}: {text}");
-        assert!(
-            text.contains("Action property Prop is violated.")
-                && text.contains("x = 1")
-                && text.contains("The number of states generated: 2"),
-            "order tlc {b}: {text}"
-        );
+        // both slots belong to one action, so TLC checks them before any successor draw
+        for args in [
+            vec!["-simulate", "num=1", "-seed", "1", "ReviewOrder"],
+            vec!["-simulate", "num=1", "ReviewOrder"],
+        ] {
+            let (code, text) = crate::support::tlc(d, b, &args);
+            assert_eq!(code, Some(13), "order tlc {b}: {text}");
+            assert!(
+                text.contains("Action property Prop is violated.")
+                    && text.contains("x = 1")
+                    && text.contains("The number of states generated: 2"),
+                "order tlc {b}: {text}"
+            );
+        }
 
         // SimAssert: constraint Assert with no successor invariants/properties -> exit 255, 2 gen
         let out = run(&[
@@ -1079,17 +1080,17 @@ C == IF x = 1 THEN Assert(FALSE, \"constraint fails\") ELSE TRUE
             "SimAssert.cfg",
             "ReviewOrder",
         ];
-        let (code, text) = crate::support::tlc(d, b, &seeded);
-        assert_eq!(code, Some(1), "assert tlc seeded {b}: {text}");
         let unseeded = [&seeded[..2], &seeded[4..]].concat();
-        let (code, text) = crate::support::tlc(d, b, &unseeded);
-        assert_eq!(code, Some(255), "assert tlc {b}: {text}");
-        assert!(
-            text.contains("TLC threw an unexpected exception.")
-                && text.contains("The number of states generated: 2")
-                && !text.contains("State 2:"),
-            "assert tlc {b}: {text}"
-        );
+        for args in [seeded.as_slice(), unseeded.as_slice()] {
+            let (code, text) = crate::support::tlc(d, b, args);
+            assert_eq!(code, Some(255), "assert tlc {b}: {text}");
+            assert!(
+                text.contains("TLC threw an unexpected exception.")
+                    && text.contains("The number of states generated: 2")
+                    && !text.contains("State 2:"),
+                "assert tlc {b}: {text}"
+            );
+        }
     }
 }
 

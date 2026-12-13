@@ -464,7 +464,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
     type Domain = Domain<'a>;
     const MAX_SPLIT_WORK: usize = 16_384;
 
-    fn lookup(&self, n: &'a str, env: &Env<'a>) -> Lookup<'a, Env<'a>, String> {
+    fn lookup(&self, _: &'a Ast, n: &'a str, env: &Env<'a>) -> Lookup<'a, Env<'a>, String> {
         match env.local(n) {
             Some(Local::Value(_)) => return Lookup::Opaque(Written::NotDefinition),
             Some(Local::Let(d, denv)) => {

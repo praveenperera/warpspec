@@ -439,6 +439,7 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
 #[test]
 fn trace_kernels_cover_pruning_faults() {
     let m = model("pruning_fault");
+    assert_eq!(m.meta.tlc_action_ids, [0, 0, 1, 1]);
     let it = Interp::new(&m).expect("an interpreter");
     let p = ptx(&m);
     let fault_code = |s: &[u64], slot: u32| -> u32 {

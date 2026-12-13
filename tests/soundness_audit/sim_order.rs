@@ -143,9 +143,7 @@ Second == x # 1
         let (code, text) = tlc(
             d,
             b,
-            // warpspec's own walk: TLC's answer holds for any seed, as x = 1 comes first, but
-            // under -seed the step's two slots are refused as two of TLC's actions may be
-            &["-simulate", "num=2", "-depth", "4", "SimRank"],
+            &["-simulate", "num=2", "-depth", "4", "-seed", "1", "SimRank"],
         );
         assert_eq!(code, Some(12), "SimRank {b}: {text}");
         assert!(

@@ -101,6 +101,7 @@ pub(crate) fn cursor_words(m: &Module) -> usize {
 }
 
 pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocker> {
+    m.check_action_slots().map_err(unsupported)?;
     for name in ["enabled", "build"] {
         if m.func(name).is_none() {
             return Err(unsupported(format!("the model has no {name}")));

@@ -2686,6 +2686,7 @@ mod tests {
                 dense_key_bits: 0,
                 var_names: &["x"],
                 slot_names: &["Step"],
+                tlc_action_ids: &[],
                 // pruned initial state at place 0 fails InvB (code 2)
                 init_pruned: &[2],
                 // init()[0] at place 1, init()[1] at place 2 (same orbit as 0), init()[2] at place 3,
@@ -3325,6 +3326,7 @@ mod tests {
                     dense_key_bits: 0,
                     var_names: &["x"],
                     slot_names: &[],
+                tlc_action_ids: &[],
                     init_pruned: &[],
                     init_replay: InitReplay::Indexed(&[]),
                     pruned_checks: false,

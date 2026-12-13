@@ -33,6 +33,7 @@ pub const VAR_NAMES: &[&str] = &["x"];
 /// The TLC action each slot belongs to: the call with its constant arguments where TLC
 /// splits Next into one (`Send(p1,0)`), which a counterexample prints as its operator
 pub const SLOT_NAMES: &[&str] = &["Next", "Next", "Next", "Next"];
+pub const TLC_ACTION_IDS: &[u32] = &[0, 0, 1, 1];
 
 pub type State = [u64; W];
 

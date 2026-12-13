@@ -5,7 +5,6 @@
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
 use std::time::Instant;
 
 use serde_json::{Map, Value as Json, json};
@@ -166,7 +165,7 @@ fn run_inner<'a>(
             "assumption failed: {message}"
         ))));
     }
-    let known_actions = next_action_names(prog);
+    let known_actions = next_action_names(m);
     let steps = parse_and_resolve(&opts.log_text, &prog.vars, &known_actions)?;
     let observations = steps.len() as u64;
 
@@ -388,7 +387,6 @@ fn run_inner<'a>(
         ));
     }
 
-    let next_name: Rc<str> = Rc::from("Next");
     let mut matched: u64 = 1;
     let mut prev_line: u64 = first.line;
 
@@ -638,9 +636,7 @@ fn run_inner<'a>(
                         Ok(true)
                     };
                     let mut sink = Sink::new(&mut emit);
-                    enumerate_named(
-                        m, &prog.next, &None, &src.state, &mut buf, &next_name, &mut sink,
-                    )
+                    enumerate_named(m, &src.state, &mut buf, &mut sink)
                 };
                 if let Err(e) = res {
                     return Err(match e.fault {

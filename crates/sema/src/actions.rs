@@ -68,7 +68,12 @@ pub trait ActionHost<'a> {
 
     /// What `name` stands for in `env`, as TLC's `Tool.lookup(opNode, con, false)` finds it
     /// after the cfg and Java overrides are installed
-    fn lookup(&self, name: &'a str, env: &Self::Env) -> Lookup<'a, Self::Env, Self::Op>;
+    fn lookup(
+        &self,
+        site: &'a Ast,
+        name: &'a str,
+        env: &Self::Env,
+    ) -> Lookup<'a, Self::Env, Self::Op>;
 
     /// SANY's level of the argument `arg` read in `env` (`ExprOrOpArgNode.getLevel`, the
     /// [`crate::level::LevelSemantics::SanyLexical`] walk): a parameter or a bound name is
@@ -588,7 +593,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         name: &Option<H::Op>,
         depth: u32,
     ) -> Done<H::Fault> {
-        let (written, stop) = match self.host.lookup(n, env) {
+        let (written, stop) = match self.host.lookup(e, n, env) {
             Lookup::BuiltIn => {
                 return self.push(e, env, name.clone(), Stop::Form);
             }

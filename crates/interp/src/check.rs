@@ -1189,6 +1189,7 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop>
         };
         return Ok(Some(message));
     }
+    m.next_actions().map_err(stop)?;
     Ok(None)
 }
 
@@ -1354,9 +1355,10 @@ fn run_with<'a, F: FnMut(Progress)>(
         Some(p) if !perms.is_empty() => (None, Some(p)),
         p => (p.map(|p| Recorder::new(p, prog.view.is_some())), None),
     };
+    m.next_actions().map_err(stop)?;
     let cov = prog
         .coverage
-        .then(|| crate::diag::CoverageTracker::new(&crate::diag::next_action_names(prog)));
+        .then(|| crate::diag::CoverageTracker::new(&crate::diag::next_action_names(m)));
     let dump = prog
         .dump
         .as_ref()
@@ -2987,7 +2989,6 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         self.within_limits()?;
 
-        let start: Rc<str> = Rc::from("Next");
         let mut buf = vec![None; self.prog.vars.len()];
         let mut depth = 0;
         let mut par_eligible = self.checks == Checks::All
@@ -3094,7 +3095,6 @@ impl<'m, 'p> Search<'m, 'p> {
         level_len: usize,
         i: u32,
         depth: u64,
-        start: &Rc<str>,
         buf: &mut Vec<Option<Value>>,
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<(Verdict, Option<Trace>)>> {
@@ -3151,7 +3151,7 @@ impl<'m, 'p> Search<'m, 'p> {
             };
             let mut sink = Sink::new(&mut emit);
             m.enter_stage(crate::eval::Stage::Ordered);
-            let result = enumerate_named(m, &prog.next, &None, &s, buf, start, &mut sink);
+            let result = enumerate_named(m, &s, buf, &mut sink);
             m.enter_stage(crate::eval::Stage::Search);
             result
         };
@@ -5337,8 +5337,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(true)
             };
             let mut sink = Sink::new(&mut emit);
-            let start: Rc<str> = Rc::from("Next");
-            enumerate_named(m, &prog.next, &None, s, buf, &start, &mut sink)
+            enumerate_named(m, s, buf, &mut sink)
         };
         m.set_rng_state(saved_outer_rng);
         buf.iter_mut().for_each(|x| *x = None);
@@ -5833,7 +5832,6 @@ impl<'m, 'p> Search<'m, 'p> {
                 return Err(recovery("an initial state Init does not give again"));
             }
         }
-        let start: Rc<str> = Rc::from("Next");
         let cap = prog.max_set_size;
         for (j, pair) in path.windows(2).enumerate() {
             let ((from, ..), (to, label, ..)) = (&pair[0], &pair[1]);
@@ -5925,7 +5923,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     Ok(true)
                 };
                 let mut sink = Sink::new(&mut emit);
-                enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
+                enumerate_named(m, from, &mut buf, &mut sink)
             };
             buf.iter_mut().for_each(|x| *x = None);
             match res {
@@ -6031,7 +6029,6 @@ impl<'m, 'p> Search<'m, 'p> {
         let want = &self.seen.keys[to as usize];
         let cap = prog.max_set_size;
         let mut buf = vec![None; prog.vars.len()];
-        let start: Rc<str> = Rc::from("Next");
         // the match and the action it is in, once found
         let mut matched: Option<(u64, Label, List<Value>)> = None;
         let mut action: Option<(u64, u64)> = None;
@@ -6079,7 +6076,7 @@ impl<'m, 'p> Search<'m, 'p> {
             if prog.uses_random_search {
                 m.seed_state_rng(from);
             }
-            enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
+            enumerate_named(m, from, &mut buf, &mut sink)
         };
         let split = matched.as_ref().map(|(s, ..)| *s);
         match res {
@@ -6126,7 +6123,6 @@ impl<'m, 'p> Search<'m, 'p> {
         let (m, prog) = (self.m, self.prog);
         let cap = prog.max_set_size;
         let mut buf = vec![None; prog.vars.len()];
-        let start: Rc<str> = Rc::from("Next");
         let mut out: ViewSuccs = Vec::new();
         let mut run: Option<(u64, u64)> = None;
         let mut over = false;
@@ -6165,7 +6161,7 @@ impl<'m, 'p> Search<'m, 'p> {
             if prog.uses_random_search {
                 m.seed_state_rng(from);
             }
-            enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
+            enumerate_named(m, from, &mut buf, &mut sink)
         };
         (res.is_ok() && !over).then_some(out)
     }

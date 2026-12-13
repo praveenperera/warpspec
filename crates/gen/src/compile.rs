@@ -1654,9 +1654,26 @@ fn compile_staged(
     // Next: one slot per branch
     let mut cx = Cx::on("s");
     cx.when = rt::When::Next;
-    // TLC names Next's actions after the cfg's NEXT until it splits Next at another operator
-    if let (None, Some(n)) = (&cfg.spec, &cfg.next) {
-        cx.act.enter(g.resolved(n));
+    let plan = if no_next || stateless {
+        Vec::new()
+    } else {
+        act::split::plan(
+            &g,
+            next_ast,
+            &next_env,
+            cfg.next.as_deref(),
+            &startup,
+            &modules,
+        )
+        .map_err(e)?
+    };
+    let mut actions = Vec::new();
+    for a in &plan {
+        let name = a.act.name.as_deref().unwrap_or("Next");
+        let base = name.split_once('(').map_or(name, |(n, _)| n);
+        if !actions.iter().any(|n| n == base) {
+            actions.push(base.to_string());
+        }
     }
     // how each variable's set is held comes from the values the staged Init and Next store
     // in it: Next is staged again, from the same runtime state, while a read it staged
@@ -1667,12 +1684,9 @@ fn compile_staged(
     let mut brs;
     let mut restaged = 0;
     loop {
-        g.actions.borrow_mut().clear();
-        g.dead_actions.borrow_mut().clear();
         g.view_flat_deps.borrow_mut().clear();
         g.view_flat_flow.borrow_mut().clear();
         g.branch_work.set(0);
-        g.note_action(&cx);
         brs = if no_next {
             // TLC's TLC_STATES_AND_NO_NEXT_ACTION, raised on the first state it would explore
             let mut b = cx.clone();
@@ -1683,7 +1697,19 @@ fn compile_staged(
             vec![b]
         } else {
             // a lazy \cap or \ a successor holds is evaluated after its constraints, below
-            g.enumerate(next_ast, &next_env, cx.clone()).map_err(e)?
+            let mut branches = Vec::new();
+            let mut after_live = false;
+            for action in &plan {
+                let mut start = cx.clone();
+                start.act = action.act.clone();
+                start.after_live = after_live;
+                start.label.extend(start.act.name.clone());
+                let staged = g.enumerate(action.pred, &action.env, start).map_err(e)?;
+                after_live |= staged.iter().any(|b| !b.dead && b.failed.is_none());
+                branches.extend(staged);
+            }
+            g.within_cap(&branches).map_err(e)?;
+            branches
         };
         if !g.settle_var_set_reps(g.branch_set_reps(&brs)) {
             break;
@@ -1778,8 +1804,6 @@ fn compile_staged(
             }
         }
     }
-    let actions = g.actions.take();
-    let dead_actions = g.dead_actions.take();
     let mut slots = Vec::new();
     let mut incomplete = Vec::new();
     let mut failing = Vec::new();
@@ -2658,21 +2682,7 @@ fn compile_staged(
         notes,
         types: type_lines,
         io: io.done(),
-        // TLC lists an action that names a successor, or one a guard proves false; an operator
-        // that only wraps others, Next among them, names neither
-        actions: actions
-            .into_iter()
-            .filter(|a| {
-                dead_actions.contains(a)
-                    || model.slots.iter().any(|s| {
-                        s.cx.act
-                            .name
-                            .as_deref()
-                            .map(|n| n.split_once('(').map_or(n, |(b, _)| b))
-                            == Some(a.as_str())
-                    })
-            })
-            .collect(),
+        actions,
     };
     Ok((model, report))
 }

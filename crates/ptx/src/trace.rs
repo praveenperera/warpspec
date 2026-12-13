@@ -58,6 +58,7 @@ pub(crate) struct Slots<'m> {
 
 impl<'m> Slots<'m> {
     pub fn of(m: &Module, cx: &ModuleCx<'m>) -> R<Self> {
+        m.check_action_slots()?;
         let fam = m
             .consts
             .iter()
