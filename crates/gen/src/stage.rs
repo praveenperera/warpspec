@@ -34,6 +34,7 @@ use member::{Members, Search};
 pub(crate) use nested::NestedReps;
 use nested::join_nested;
 pub(crate) use stored::Over;
+mod quant;
 pub(crate) mod rec;
 mod set_build;
 mod words;
@@ -3568,6 +3569,8 @@ pub struct Gen<
     /// Effectful or pure read-only capability for TLC/CommunityModules Java operators.
     /// In [`PureGen`], `B = PureBuiltins<'_>`, making `&mut Builtins` statically unreachable.
     pub builtins: B,
+    /// A probe cannot commit a lazy use or normalization of a global function
+    skipped_fn_record: Cell<bool>,
     pub(crate) _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -3581,6 +3584,7 @@ impl<'a> Gen<'a> {
         Self {
             core,
             builtins,
+            skipped_fn_record: Cell::new(false),
             _marker: std::marker::PhantomData,
         }
     }
@@ -3615,9 +3619,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let pure_g = Gen {
                 core,
                 builtins: crate::const_eval::PureBuiltins::new(b),
+                skipped_fn_record: Cell::new(false),
                 _marker: std::marker::PhantomData,
             };
-            core.rt.probe(|| f(&pure_g))
+            let result = core.rt.probe(|| f(&pure_g));
+            if core.rt.probing() && pure_g.skipped_fn_record.get() {
+                self.skipped_fn_record.set(true);
+            }
+            result
         });
         core.memo.borrow_mut().retain(|k, _| defs.contains(k));
         out
@@ -16240,11 +16249,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.record_fn_norm(cx, &y_orig.flatten_conditional())
     }
 
+    /// A staged search cannot reuse a probe that skipped a global function record
+    fn skip_fn_record(&self) -> bool {
+        if self.rt.probing() {
+            self.skipped_fn_record.set(true);
+            return true;
+        }
+        false
+    }
+
     /// Records that a global cached constant definition `id` is normalized somewhere in the
     /// run, refusing if it was already applied through an unnormalized lazy path whose
     /// behavior can differ; a no-op for a local binding or while probing
     fn record_global_fn_norm(&self, id: &CacheId) -> R<()> {
-        if !id.is_global() || self.rt.probing() {
+        if !id.is_global() || self.skip_fn_record() {
             return Ok(());
         }
         if matches!(
@@ -16283,7 +16301,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Records that global cached constant definitions `ids` were used via an unnormalized
     /// `FcnLambdaValue` path where lazy and materialized semantics can differ
     fn record_global_lazy_use(&self, ids: &[CacheId]) -> R<()> {
-        if self.rt.probing() {
+        if ids.iter().any(CacheId::is_global) && self.skip_fn_record() {
             return Ok(());
         }
         for id in ids {
@@ -16331,8 +16349,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Some(LazyDom::Lambda { .. })
             );
             if materialized {
-                self.const_fn_startup.borrow_mut().insert(id.clone(), true);
-                if !self.rt.probing() {
+                if self.skip_fn_record() {
+                    // a later non-probe must still commit the normalization
+                    self.const_fn_startup.borrow_mut().remove(id);
+                } else {
+                    self.const_fn_startup.borrow_mut().insert(id.clone(), true);
                     self.global_fn_norms
                         .borrow_mut()
                         .insert(id.clone(), GlobalNorm::Always);
@@ -16396,7 +16417,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     && self.read_builtins(|b| b.uncached()) == uncached_before
                     && !matches!(probe.lazy_dom, Some(LazyDom::Lambda { .. })) =>
             {
-                if !self.rt.probing() {
+                if !self.skip_fn_record() {
                     if let Some(ld) = &probe.lazy_dom {
                         self.memo_lazy
                             .borrow_mut()
@@ -16416,9 +16437,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             _ => false,
         };
-        self.const_fn_startup
-            .borrow_mut()
-            .insert(id.clone(), materialized);
+        if materialized && self.rt.probing() {
+            self.const_fn_startup.borrow_mut().remove(id);
+        } else {
+            self.const_fn_startup
+                .borrow_mut()
+                .insert(id.clone(), materialized);
+        }
         materialized
     }
 
@@ -18703,7 +18728,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. }))
                 {
                     // TLC's processConstantDefns materializes reducible-domain constants at startup
-                    if !self.rt.probing() {
+                    if !self.skip_fn_record() {
                         self.global_fn_norms
                             .borrow_mut()
                             .insert(cid.clone(), GlobalNorm::Always);
@@ -19082,6 +19107,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::Quant(all, bounds, body)
                 if self.interned()
                     && let Some(n) = self.h_mult(cx, env, *all, bounds, body)? =>
+            {
+                n
+            }
+            Ast::Quant(all, bounds, body)
+                if let Some(n) =
+                    self.quant_sets(cx, env, expr::QuantUse::Branches(*all), bounds, body)? =>
             {
                 n
             }
@@ -25083,6 +25114,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         {
             return Ok(v);
         }
+        if let Some(v) =
+            self.quant_sets(cx, env, expr::QuantUse::Predicate(*forall), bounds, body)?
+        {
+            return Ok(v);
+        }
         // \E: some member satisfies the body; \A: no member fails it. Members whose
         // body is a constant reduce to their membership tests, which `any` and `none`
         // combine a bitset word at a time. `open` tracks whether no earlier element
@@ -25258,19 +25294,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let it = format!("qi{id}");
         let end = format!("qe{id}");
         self.ibounds.borrow_mut().insert(it.clone(), (alo, bhi));
-        let mut sub = cx.clone();
-        sub.stmts = Stmts::default();
-        sub.checks = Vec::new();
-        sub.narrowing = Vec::new();
-        sub.check_ix = HashMap::new();
-        sub.check_floor = 0;
-        sub.err_at = Vec::new();
-        sub.logs = Vec::new();
-        sub.conds = Vec::new();
-        sub.guard_tmps = HashMap::new();
-        sub.raised = 0;
-        sub.unlogged = 0;
-        sub.used_prime = false;
+        let mut sub = cx.quant_body();
         let env2 = bind(env, &b.names[0], Bind::Val(V::I(it.clone())));
         let rv = match self
             .ev(&mut sub, &env2, body)

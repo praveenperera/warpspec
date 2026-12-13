@@ -12,7 +12,9 @@
 //! keeps opaque blocks for Rust only. Runtime operations own their operands and derive
 //! both their dependencies and their Rust spelling from those operands.
 
+use super::Stmt;
 use super::temp::{self, Temp};
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
@@ -45,6 +47,81 @@ pub enum ExprKind {
     Raw(Box<str>),
     /// Scalar instructions with their original staging spelling for byte-stable emission
     Scalar(Box<str>, Box<[super::scalar::Op]>),
+    /// A short-circuit search with the first bound varying fastest
+    Loop {
+        search: Box<QuantLoop>,
+        bytes: usize,
+    },
+}
+
+/// One bounded cursor, active only at members of its set
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Cursor {
+    pub index: Temp,
+    pub end: StageExpr,
+    pub present: StageExpr,
+}
+
+/// A value search stops on a decision, an action counts every successful branch
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum QuantUse {
+    Predicate(bool),
+    Branches(bool),
+}
+
+/// A search whose first failed check returns its own result code
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QuantLoop {
+    pub(crate) mode: QuantUse,
+    pub(crate) open: StageExpr,
+    pub(crate) cursors: Vec<Cursor>,
+    pub(crate) statements: Vec<Stmt>,
+    pub(crate) checks: Vec<StageExpr>,
+    pub(crate) answer: StageExpr,
+}
+
+impl fmt::Display for QuantLoop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (QuantUse::Predicate(all) | QuantUse::Branches(all)) = self.mode;
+        let init = u64::from(all);
+        write!(f, "{{ let mut qr: u64 = {init}u64; if {} {{ ", self.open)?;
+        for Cursor {
+            index,
+            end,
+            present,
+        } in self.cursors.iter().rev()
+        {
+            write!(
+                f,
+                "let mut {index}: u64 = 0u64; while {index} < {end} {{ if {present} {{ "
+            )?;
+        }
+        for stmt in &self.statements {
+            write!(f, "{stmt} ")?;
+        }
+        // the first failed check leaves the inner loop and stops all outer cursors
+        for (i, ok) in self.checks.iter().enumerate() {
+            write!(f, "if !({ok}) {{ qr = {}u64; break; }} ", i + 2)?;
+        }
+        if self.mode == QuantUse::Branches(false) {
+            write!(f, "if {} {{ qr = qr.wrapping_add(1u64); }}", self.answer)?;
+        } else {
+            write!(
+                f,
+                "if ({}) != {all} {{ qr = {}u64; }}",
+                self.answer,
+                u64::from(!all)
+            )?;
+        }
+        for Cursor { index, .. } in &self.cursors {
+            f.write_str(" } ")?;
+            if self.mode != QuantUse::Branches(false) {
+                write!(f, "if qr != {init}u64 {{ break; }} ")?;
+            }
+            write!(f, "{index} = {index}.wrapping_add(1u64); }}")?;
+        }
+        f.write_str(" } qr }")
+    }
 }
 
 /// A collection of interned handles, in evaluation order
@@ -728,6 +805,37 @@ impl StageExpr {
         }))
     }
 
+    pub(super) fn quant(search: QuantLoop) -> Self {
+        let mut deps = Vec::new();
+        // local definitions never escape the search or alias a surrounding temp
+        let mut seen: HashSet<_> = search.statements.iter().map(Stmt::name).collect();
+        seen.extend(search.cursors.iter().map(|c| c.index));
+        let parts = search
+            .cursors
+            .iter()
+            .rev()
+            .flat_map(|c| [&c.end, &c.present]);
+        for part in std::iter::once(&search.open)
+            .chain(parts)
+            .chain(search.statements.iter().map(Stmt::expr))
+            .chain(&search.checks)
+            .chain([&search.answer])
+        {
+            for &t in part.deps() {
+                if seen.insert(t) {
+                    deps.push(t);
+                }
+            }
+        }
+        Self(Rc::new(Node {
+            kind: ExprKind::Loop {
+                bytes: search.to_string().len(),
+                search: Box::new(search),
+            },
+            deps: deps.into_boxed_slice(),
+        }))
+    }
+
     /// What the expression is
     pub fn kind(&self) -> &ExprKind {
         &self.0.kind
@@ -764,11 +872,34 @@ impl StageExpr {
                     kind: ExprKind::Scalar(code.into(), ops),
                 }))
             }
+            ExprKind::Loop { search: q, .. } => Self::quant(QuantLoop {
+                mode: q.mode,
+                open: q.open.rename(rename),
+                cursors: q
+                    .cursors
+                    .iter()
+                    .map(|c| Cursor {
+                        index: c.index,
+                        end: c.end.rename(rename),
+                        present: c.present.rename(rename),
+                    })
+                    .collect(),
+                statements: q
+                    .statements
+                    .iter()
+                    .map(|s| Stmt {
+                        expr: s.expr.rename(rename),
+                        ..s.clone()
+                    })
+                    .collect(),
+                checks: q.checks.iter().map(|ok| ok.rename(rename)).collect(),
+                answer: q.answer.rename(rename),
+            }),
             ExprKind::Raw(code) => Self::raw(temp::rename(code, rename)),
         }
     }
 
-    /// The rendered code's length in bytes, without rendering it
+    /// The rendered code's length in bytes
     pub fn len(&self) -> usize {
         match self.kind() {
             ExprKind::Read { .. } => self.to_string().len(),
@@ -776,6 +907,7 @@ impl StageExpr {
             ExprKind::Scalar(code, _) | ExprKind::Runtime(_, code) | ExprKind::Raw(code) => {
                 code.len()
             }
+            ExprKind::Loop { bytes, .. } => *bytes,
         }
     }
 
@@ -821,6 +953,7 @@ impl fmt::Display for StageExpr {
             ExprKind::Scalar(code, _) | ExprKind::Runtime(_, code) | ExprKind::Raw(code) => {
                 f.write_str(code)
             }
+            ExprKind::Loop { search, .. } => write!(f, "{search}"),
         }
     }
 }

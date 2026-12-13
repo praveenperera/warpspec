@@ -70,6 +70,9 @@ impl Values {
             }
             let ty = annotation(st.ty())?;
             let v = match st.expr().kind() {
+                ExprKind::Loop { search, .. } => {
+                    vars.quantifier(b, search, state.clone(), next.clone())?
+                }
                 ExprKind::Runtime(op, _) => vars.runtime(b, op, state.clone(), next.clone())?,
                 ExprKind::Temp(t) => vars.get(*t)?,
                 ExprKind::Scalar(_, ops) => vars.eval(ops, ty.clone(), Some(b))?,

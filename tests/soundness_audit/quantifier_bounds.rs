@@ -229,3 +229,158 @@ fn unchanged_vars_keep_exact_init_bounds_while_primed_vars_widen() {
         );
     }
 }
+
+/// TLC advances x before y, including when the two names share a domain
+#[test]
+fn runtime_set_order_and_short_circuit() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n";
+    let trace = [serde_json::json!({"s": [1,65,99]})];
+    for (width, init, inv, want) in [
+        (
+            200,
+            "{1,65,99}",
+            r"\A x, y \in s : IF x = 65 THEN FALSE ELSE 1 \div (65 - y) = 0",
+            Tlc::Violated("Inv", &trace),
+        ),
+        (
+            200,
+            "{1,65,99}",
+            r"\A x, y \in s : IF y = 65 THEN FALSE ELSE 1 \div (65 - x) = 0",
+            Tlc::Evaluation,
+        ),
+        (10000, "{1,65,99}", r"\A x \in s : x", Tlc::Evaluation),
+        (
+            10000,
+            "{1,65,99}",
+            r"\E x, y \in s : IF x = 65 THEN TRUE ELSE 1 \div (65 - y) = 1",
+            Tlc::Passed((1, 2, 1)),
+        ),
+        (
+            10000,
+            "{1,65,99}",
+            r"\E x, y \in s : IF y = 65 THEN TRUE ELSE 1 \div (65 - x) = 1",
+            Tlc::Evaluation,
+        ),
+        (200, "{}", r"\A x \in s : 1", Tlc::Passed((1, 2, 1))),
+        (
+            100,
+            "{1,65,99}",
+            r#"\A x \in s : IF x = 65 THEN Assert(FALSE,"stop") ELSE x < 65"#,
+            Tlc::Evaluation,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE s\nInit == s = {init}\nNext == UNCHANGED s\nTypeOK == s \\subseteq 1..{width}\nInv == {inv}\n====\n"
+        );
+        assert_set_search(&tla, cfg, &want);
+    }
+}
+
+fn assert_set_search(tla: &str, cfg: &str, want: &Tlc) {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, config) = write_spec(dir.path(), "M", tla, cfg);
+    let interp = check(&spec, &config, "interp", &[]);
+    let compiled = crate::support::BACKENDS
+        .into_iter()
+        .flat_map(|backend| crate::support::check_modes(tla, cfg, &[], backend));
+    for (at, (code, v)) in std::iter::once(("interp".to_string(), interp)).chain(compiled) {
+        assert_report(&format!("{at} {tla}"), code, v, want);
+    }
+}
+
+#[test]
+fn next_stops_on_an_invalid_application_before_a_witness() {
+    assert_set_search(
+        r"---- MODULE M ----
+EXTENDS Integers
+VARIABLE s
+Init == s = {1,65,129}
+Next == /\ UNCHANGED s
+        /\ (\E x, y \in s : IF y = 65 THEN TRUE ELSE <<1>>[x] = 0) = TRUE
+TypeOK == s \subseteq 1..200
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        &Tlc::Successor(
+            75,
+            "next_evaluation",
+            &[serde_json::json!({"s":[1,65,129]})],
+        ),
+    );
+}
+
+/// The action counts all 64 sparse witnesses before assignment, including duplicate successors
+#[test]
+fn large_set_searches_match_tlc() {
+    for (name, tla, cfg, counts) in [
+        (
+            "QuantPacked",
+            include_str!("../specs/QuantPacked.tla"),
+            include_str!("../specs/QuantPacked.cfg"),
+            (2, 3, 2),
+        ),
+        (
+            "QuantMaps",
+            include_str!("../specs/QuantMaps.tla"),
+            include_str!("../specs/QuantMaps.cfg"),
+            (1, 2, 1),
+        ),
+        (
+            "QuantShapes",
+            include_str!("../specs/QuantShapes.tla"),
+            include_str!("../specs/QuantShapes.cfg"),
+            (1, 2, 1),
+        ),
+        (
+            "QuantSparse",
+            include_str!("../specs/QuantSparse.tla"),
+            include_str!("../specs/QuantSparse.cfg"),
+            (1, 65, 1),
+        ),
+    ] {
+        assert_set_search(&tla.replacen(name, "M", 1), cfg, &Tlc::Passed(counts));
+    }
+}
+
+/// TLC applies F lazily on the first step and rejects the same key after fingerprinting
+/// the successor (exit 75). A compiled loop must preserve the generator's refusal
+#[test]
+fn a_quantifier_cannot_hide_a_lazy_use_before_a_store() {
+    assert_set_search(
+        r"---- MODULE M ----
+EXTENDS Integers
+VARIABLES s, f
+F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Init == s = {1, 2} /\ f = <<>>
+Next == /\ (\A x \in s : F[<<{}, 1, x>>] = 0) = TRUE
+        /\ f' = <<F>> /\ UNCHANGED s
+TypeOK == s \subseteq 1..10
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        &Tlc::Refused,
+    );
+}
+
+#[test]
+fn a_function_added_to_a_packed_set_breaks_the_invariant() {
+    assert_set_search(
+        r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE s
+Init == s = {[x \in 0..1 |-> x]}
+Next == s' = s \cup {[x \in 0..1 |-> 3-x]}
+TypeOK == s \subseteq [0..1 -> 0..3]
+Inv == \A f \in s : f[0] < f[1]
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n",
+        &Tlc::Violated(
+            "Inv",
+            &[
+                serde_json::json!({"s":[{"0":0,"1":1}]}),
+                serde_json::json!({"s":[{"0":0,"1":1},{"0":3,"1":2}]}),
+            ],
+        ),
+    );
+}

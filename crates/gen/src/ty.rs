@@ -39,6 +39,12 @@ thread_local! {
 /// The most tuples of different lengths typed as an enum rather than packed sequences
 const MAX_SEQ_ENUM: usize = 64;
 
+#[derive(Clone, Copy)]
+enum MemberUse {
+    SparseKey,
+    Quantifier,
+}
+
 /// Whether a shape of a `Ty::Var` is a model value the record may be instead, rather than a
 /// set of field names
 pub fn is_atom_shape(shape: &CV) -> bool {
@@ -1552,6 +1558,15 @@ impl Ty {
     /// integers, Booleans and enums, records with one field set, and tuples of one length,
     /// each built from those
     pub fn elem_of(list: &[CV]) -> R<Ty> {
+        Self::member_type(list, MemberUse::SparseKey)
+    }
+
+    /// The type for decoding packed set members by position, including fixed-domain functions
+    pub(crate) fn quant_member_type(list: &[CV]) -> R<Ty> {
+        Self::member_type(list, MemberUse::Quantifier)
+    }
+
+    fn member_type(list: &[CV], usage: MemberUse) -> R<Ty> {
         let Some(first) = list.first() else {
             return Err("an empty universe".into());
         };
@@ -1561,7 +1576,7 @@ impl Ty {
             let CV::Set(vals) = CV::listed(vals) else {
                 unreachable!()
             };
-            Ty::elem_of(&vals)
+            Self::member_type(&vals, usage)
         };
         let t = match first {
             CV::Int(_) if list.iter().all(|x| matches!(x, CV::Int(_))) => {
@@ -1582,14 +1597,14 @@ impl Ty {
                     }
                 }
                 if groups.len() == 1 {
-                    Ty::rec_of(list)?
+                    Self::rec_of(list, usage)?
                 } else {
                     let mut acc: Option<Ty> = None;
                     for (_, xs) in groups {
                         let CV::Set(xs) = CV::listed(xs) else {
                             unreachable!()
                         };
-                        let t = Ty::rec_of(&xs)?;
+                        let t = Self::rec_of(&xs, usage)?;
                         acc = Some(match acc {
                             None => t,
                             Some(a) => a.union(&t).ok_or("records whose fields' types differ")?,
@@ -1597,6 +1612,20 @@ impl Ty {
                     }
                     acc.unwrap()
                 }
+            }
+            // the cursor follows the universe in TLC order, independent of the function code
+            CV::Fun(first) if matches!(usage, MemberUse::Quantifier) && !first.is_empty() => {
+                let mut out = Vec::new();
+                for (i, (key, _)) in first.iter().enumerate() {
+                    let t = column(&|x| match x {
+                        CV::Fun(kv) if kv.len() == first.len() && kv[i].0 == *key => {
+                            Some(kv[i].1.clone())
+                        }
+                        _ => None,
+                    })?;
+                    out.push((key.clone(), t));
+                }
+                Ty::Fun(out)
             }
             CV::Tup(t0) if !t0.is_empty() => {
                 let mut out = Vec::new();
@@ -1632,7 +1661,7 @@ impl Ty {
     }
 
     /// The record type holding every record of `list`, which share one field set
-    fn rec_of(list: &[CV]) -> R<Ty> {
+    fn rec_of(list: &[CV], usage: MemberUse) -> R<Ty> {
         let Some(CV::Rec(f0)) = list.first() else {
             unreachable!()
         };
@@ -1642,7 +1671,7 @@ impl Ty {
             let CV::Set(vals) = CV::listed(vals) else {
                 unreachable!()
             };
-            Ty::elem_of(&vals)
+            Self::member_type(&vals, usage)
         };
         let mut out = Vec::new();
         for (n, _) in f0 {

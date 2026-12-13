@@ -73,6 +73,8 @@ See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, pl
 
 ## Limits
 
+The compiler can loop over packed and sparse sets for bounded quantifiers such as `\A x, y \in s : x + y <= limit`. Packed sets can contain functions with a shared domain, including functions inside records and tuples, if each member fits in one word. This keeps the generated code small even when the search visits many pairs. If the code size limit forces a set into CPU storage, `--gpu-report` gives the `--max-code-mb` value that keeps it packed.
+
 Every variable needs a finite type, either from a `TypeOK`-style invariant or inferred from `Init` and `Next`. Anything outside the supported subset stops with an error instead of returning a wrong result. Checkpointing, coverage, and TLC runtime operators run on the CPU.
 
 ## Docs

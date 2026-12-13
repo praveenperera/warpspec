@@ -1835,3 +1835,35 @@ fn recursive_calls_must_fit_the_device_abi() {
         );
     }
 }
+
+/// Generate the searches under a small staging budget and run both kernel paths against TLC
+#[test]
+fn set_quantifiers_match_tlc_on_interp_and_ptx() {
+    use warpspec_lir::{Dialect, lower_module};
+    for (name, distinct, generated) in [
+        ("QuantPacked", 2, 3),
+        ("QuantSparse", 1, 65),
+        ("QuantShapes", 1, 2),
+        ("QuantMaps", 1, 2),
+    ] {
+        let m = warpspec_gen::fixtures::module(name);
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let low = lower_module(m.clone(), name, dialect).unwrap();
+            assert!(!low.code.is_empty());
+        }
+        let it = Interp::new(&m).unwrap();
+        let levels = interp_search(&m, &it, 16, false);
+        let optimized = warpspec_lir::opt::optimize(&m);
+        let opt = Interp::new(&optimized).unwrap();
+        assert_eq!(interp_search(&optimized, &opt, 16, false), levels, "{name}");
+        let got = ptx_search(&m, &ptx(&m), 16, 0, u64::MAX);
+        assert_eq!(got, levels, "{name}");
+        let (stats, rest) = got.last().unwrap().as_ref().unwrap();
+        assert_eq!(
+            (stats[0] + 1, stats[2], stats[3]),
+            (generated, distinct, 0),
+            "{name}"
+        );
+        assert!(rest.is_empty());
+    }
+}

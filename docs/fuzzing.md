@@ -134,7 +134,7 @@ cargo xtask fuzz diff --seed 7 --only 123 --keep-work --out /tmp/diff-7-123
 cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 
 # 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity,
-# runtime-set-tuple, lazy-function, infinite-compare, subseq, temporal, tlcget-key,
+# runtime-set-tuple, set-quantifier, lazy-function, infinite-compare, subseq, temporal, tlcget-key,
 # runtime-class-set)
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
@@ -167,6 +167,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `hostile-text` | variables, operators, parameters and record fields named after Rust, CUDA and MSL keywords or generated helpers (`fn`, `self`, `match`, `kernel`, `sp_build_9_9`), and strings and comments holding quotes, backslashes, comment and raw-string syntax, `\t` and `\n` escapes and non-ASCII text, all of which reach generated code through `gen/src/text.rs` |
 | `multiplicity` | primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate one successor many times, most past 16 copies, beside nested and multi-path `EXCEPT`s, self-loops and duplicated primed branches |
 | `runtime-set-tuple` | tuples of runtime sets of booleans or integers lengthened by `Append` and `\o`, shortened by `Tail` and updated by `EXCEPT`, so `Init`'s tuple fixes no length, checked against `Seq(SUBSET S)` and length, cardinality and image invariants |
+| `set-quantifier` | packed and sparse sets whose first witness or counterexample can precede or follow an evaluation error |
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants |
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |

@@ -2602,7 +2602,11 @@ fn compile_staged(
         .vars
         .iter()
         .filter(|(_, l)| l.holds_dyn())
-        .map(|(n, _)| (n.clone(), args.dyn_vars.get(n).cloned().unwrap_or_default()))
+        .map(|(n, _)| crate::model::InternedVar {
+            name: n.clone(),
+            reason: args.dyn_vars.get(n).cloned().unwrap_or_default(),
+            packed_mb: None,
+        })
         .collect();
     let model = Model {
         names: name_order,
@@ -3303,6 +3307,14 @@ fn intern_until_generated(
         }
         let err = match res {
             Ok(mut out) if !grew => {
+                // attach the cause to this build before it can become the saved fallback
+                if let Some(first) = oversize.as_ref() {
+                    for var in &mut out.0.interned {
+                        if first.vars.contains(&var.name) {
+                            var.packed_mb = Some(megabytes(first.bytes));
+                        }
+                    }
+                }
                 if let Some(why) = &loops_why {
                     out.1.notes.push(loops_note(why));
                 }

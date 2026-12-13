@@ -25,6 +25,9 @@ fn stage(name: &str) -> crate::Model {
             "variant_msgs" | "view_eval_error" | "view_record" => {
                 ("specs/regress", stem.as_str(), stem.as_str())
             }
+            "QuantPacked" | "QuantSparse" | "QuantShapes" | "QuantMaps" => {
+                ("tests/specs", name, name)
+            }
             "view_init_grow" => ("tests/specs", stem.as_str(), stem.as_str()),
             "sum_count" => (
                 "crates/ptx/fixtures/count_only",
@@ -39,6 +42,9 @@ fn stage(name: &str) -> crate::Model {
             dir.join(format!("{cfg}.cfg")),
             "out.rs".into(),
         ]);
+        if name.starts_with("Quant") {
+            args.extend(["--max-temps".into(), "10000".into()]);
+        }
         if name == "abi_faults" {
             args.extend(["--int-bits".into(), "4".into()]);
         }

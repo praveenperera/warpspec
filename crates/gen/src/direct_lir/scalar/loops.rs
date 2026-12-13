@@ -165,3 +165,69 @@ impl Search<'_> {
         Ok(())
     }
 }
+
+use crate::stage::expr::{Cursor, QuantLoop, QuantUse};
+
+impl Values {
+    pub(super) fn quantifier(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        q: &QuantLoop,
+        s: Val,
+        t: Option<Val>,
+    ) -> R<Val> {
+        let (QuantUse::Predicate(all) | QuantUse::Branches(all)) = q.mode;
+        b.expr_block(U64, |b, exit| {
+            let result = b.let_val("result", Val::u64(u64::from(all)))?;
+            b.if_then(self.operand(&q.open, Ty::Bool)?, |b| {
+                QuantSearch {
+                    q,
+                    s,
+                    t,
+                    exit,
+                    result: &result,
+                }
+                .walk(b, self.clone(), &q.cursors)
+            })?;
+            b.exit_val(exit, result.get())
+        })
+    }
+}
+
+struct QuantSearch<'a> {
+    q: &'a QuantLoop,
+    s: Val,
+    t: Option<Val>,
+    exit: LabelHandle,
+    result: &'a StagedLocal,
+}
+
+impl QuantSearch<'_> {
+    fn walk(&self, b: &mut BlockBuilder<'_, '_>, mut vars: Values, cursors: &[Cursor]) -> R<()> {
+        // TLC varies the first bound fastest; a decision or fault leaves every cursor
+        if let Some((c, rest)) = cursors.split_last() {
+            return b.for_range_val("cursor", Val::u64(0), vars.operand(&c.end, U64)?, |b, i| {
+                vars.temps.insert(c.index, i);
+                b.if_then(vars.operand(&c.present, Ty::Bool)?, |b| {
+                    self.walk(b, vars, rest)
+                })
+            });
+        }
+        let vars = vars.extend(b, self.s.clone(), self.t.clone(), &self.q.statements)?;
+        for (i, ok) in self.q.checks.iter().enumerate() {
+            b.if_then(vars.operand(ok, Ty::Bool)?.logical_not()?, |b| {
+                b.exit_val(self.exit, Val::u64(i as u64 + 2))
+            })?;
+        }
+        let answer = vars.operand(&self.q.answer, Ty::Bool)?;
+        match self.q.mode {
+            QuantUse::Branches(false) => b.if_then(answer, |b| {
+                b.assign_local(self.result, self.result.get().wrapping_add(Val::u64(1))?)
+            }),
+            QuantUse::Predicate(all) | QuantUse::Branches(all) => b
+                .if_then(answer.ne(Val::bool(all))?, |b| {
+                    b.exit_val(self.exit, Val::u64(u64::from(!all)))
+                }),
+        }
+    }
+}
