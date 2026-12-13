@@ -827,10 +827,19 @@ impl RecoveryPlan {
 
     /// Whether warpspec models what TLC prints and does when its recovery fails this way: not
     /// for a liveness behavior, whose recovery `LiveWorker` reports its own way, not for a
-    /// failure in a two-pass recovery
-    pub const fn models_failure(&self) -> bool {
+    /// failure in a two-pass recovery. A printer exception during a successor check
+    /// error interrupts Worker before doNextFailed. The replay's exit and counts
+    /// cannot stand in for the printer exception's own exit and counts
+    pub const fn models_failure(&self, kind: RecoveryFailureKind) -> bool {
         !matches!(self.requirements.shape, TraceShape::Behavior)
             && !matches!(self.requirements.passes, RecoveryPasses::Twice(_))
+            && !matches!(
+                (self.context.failure, kind.tlc_effect()),
+                (
+                    TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(_)),
+                    TlcRecoveryEffect::EndsTrace
+                )
+            )
     }
 }
 
@@ -1345,7 +1354,7 @@ const fn read_pass(
                     return Err(Why::FailsWhileContinuing(kind));
                 }
                 let failure = RecoveryFailure { phase, kind };
-                if !plan.models_failure() {
+                if !plan.models_failure(kind) {
                     return Err(Why::UnmodeledFailure(failure));
                 }
                 match kind.tlc_effect() {
@@ -2629,6 +2638,31 @@ mod tests {
                     decide_recovery_outcome(&plan, seen(at, PassEvidence::NOT_REQUIRED)),
                     Succeeded,
                     "{mode:?} {failure:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_printer_exception_preempts_successor_error_replay() {
+        for display in TraceDisplayPolicy::ALL {
+            let plan = plan_for(
+                CheckMode::Bfs,
+                NONE,
+                TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(Initial)),
+                display,
+            );
+            for kind in [K::TooManyNextStates, EVAL_FAULT, K::NullSuccessor] {
+                let evidence = seen(
+                    PathEvidence::SearchStates,
+                    pass(NotRequired, NotRequired, FailsLikeTlc(kind)),
+                );
+                assert_eq!(
+                    decide_recovery_outcome(&plan, evidence),
+                    Unresolved(Why::UnmodeledFailure(RecoveryFailure {
+                        phase: Final,
+                        kind
+                    }))
                 );
             }
         }

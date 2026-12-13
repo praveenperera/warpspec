@@ -300,9 +300,9 @@ fn module(name: &str, next: &str, inv: &str) -> String {
 /// successors of one action, for a false invariant (75) or one that fails to evaluate (75),
 /// and a division by zero later in the action, for a false invariant (255) or one that fails
 /// to evaluate (255). The search once reported the false invariant and went on (exit 0, 9
-/// distinct), printed the two-state trace, or kept the successor queued. The compiled tiers
-/// cannot tell how TLC splits Next into actions, nor tier 0 where an action passes
-/// `-maxSetSize`, so each refuses
+/// distinct), printed the two-state trace, or kept the successor queued. These printer exceptions
+/// interrupt the usual failure handling, so
+/// no engine may use the verdict and counts of a completed replay
 #[test]
 fn continue_stops_where_tlc_fails_printing_a_trace() {
     let dir = tempfile::tempdir().expect("temp dir");
