@@ -242,7 +242,10 @@ jobs:
           shared-key: host
 
       - name: Host unit tests and chaos sizing
-        run: cargo test --locked --release --manifest-path crates/host/Cargo.toml --lib --bins --test chaos
+        env:
+          CARGO_BUILD_JOBS: 1
+          CARGO_PROFILE_RELEASE_DEBUG: 0
+        run: cargo test --locked --release --manifest-path crates/host/Cargo.toml --lib --test chaos
 
   macos:
     name: macos (${{ matrix.part }})

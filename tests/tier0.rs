@@ -2101,10 +2101,10 @@ fn passes_or_stops_under_a_memory_limit(name: &str) {
             }
         }
         // with no room for the value, it stops short of the limit (the unoptimized binary's
-        // own mappings and debug code take ~150+ MiB, so a tighter limit stops its loader
+        // own mappings and debug code take ~195+ MiB, so a tighter limit stops its loader
         // before `main`)
         {
-            let mib = 200;
+            let mib = 256;
             let (at, code, v) = check(backend, mib);
             assert_eq!(code, Some(1), "{at}: {v}");
             assert_eq!(v["result"], "stopped", "{at}: {v}");
