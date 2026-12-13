@@ -3337,9 +3337,9 @@ fn interrupted<'a>(
         return None;
     }
 
-    let refuse = |kind: StopKind, why: &str| {
+    let refuse = |why: &str| {
         Verdict::Stopped(Stop::new(
-            kind,
+            StopKind::Unsettled,
             format!("{why} The search stopped without a verdict."),
         ))
     };
@@ -3361,7 +3361,6 @@ fn interrupted<'a>(
         return Some(Interrupted {
             at: StoppedAt {
                 verdict: refuse(
-                    StopKind::Runner,
                     "The search could not establish the order of failures at a possible runtime effect.",
                 ),
                 trace: None,
@@ -3373,18 +3372,15 @@ fn interrupted<'a>(
     };
     let mut verdict = match &stop {
         Verdict::EncodingLimit(OverflowSite::Invariant(name)) if let Some(s) = invariant(name) => {
-            refuse(
-                StopKind::Runner,
-                &format!(
-                    "Invariant {} reached an unsupported runtime effect.",
-                    s.detail
-                ),
-            )
+            refuse(&format!(
+                "Invariant {} reached an unsupported runtime effect.",
+                s.detail
+            ))
         }
         Verdict::EncodingLimit(OverflowSite::Next { site: Some(id), .. })
             if let Some(s) = action(*id) =>
         {
-            refuse(StopKind::Runner, &format!("{}.", s.detail))
+            refuse(&format!("{}.", s.detail))
         }
         // where a real error or ordinary overflow was first, keep its classification
         // and let the caller widen or explain that failure as usual
@@ -3463,17 +3459,14 @@ fn interrupted<'a>(
                 pruned = None;
                 raised = None;
                 // the interpreter rebuilds the trace through TLC's own actions
-                verdict = refuse(
-                    StopKind::Unsettled,
-                    &format!(
-                        "The ordered search could not verify the requested trace for the earlier {}.",
-                        if matches!(verdict, Verdict::Deadlock) {
-                            "deadlock"
-                        } else {
-                            "error"
-                        }
-                    ),
-                );
+                verdict = refuse(&format!(
+                    "The ordered search could not verify the requested trace for the earlier {}.",
+                    if matches!(verdict, Verdict::Deadlock) {
+                        "deadlock"
+                    } else {
+                        "error"
+                    }
+                ));
             }
         }
     }

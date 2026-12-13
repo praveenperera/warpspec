@@ -819,7 +819,7 @@ Each case gets a row in `results/gen/trace-validate.tsv`: the cfg, what the coun
 
 ### Continuing past violations
 
-If a continued search encounters an unsupported runtime effect, the order of evaluation determines which failure to report. For example, a call to `TLCSet("exit", TRUE)` at `x = 2` rules out a violation first seen at `x = 4`. An evaluation error at `x = 1` still takes precedence over the call. An earlier encoding overflow remains eligible for the usual widening checks. If the effect itself comes first or the order is unknown, the CLI skips postconditions and exits 1 without a verdict.
+If a continued search encounters an unsupported runtime effect, the order of evaluation determines which failure to report. For example, a call to `TLCSet("exit", TRUE)` at `x = 2` rules out a violation first seen at `x = 4`. An evaluation error at `x = 1` still takes precedence over the call. An earlier encoding overflow remains eligible for the usual widening checks. If the effect comes first or the order is unknown, automatic selection can retry with the interpreter when it can do so without repeating external effects. Otherwise the CLI skips postconditions and exits 1 without a verdict.
 
 The CLI discards full search totals and failure counts because even a count for an earlier failure can include later states. A shortest trace for a group of failures can lead to a different failure from the one that stopped the search. If an evaluation error came before the unsupported operation, a requested trace must match the error and the path established by ordered replay. If warpspec cannot verify that match, it stops without a verdict. It never reports a trace for a later failure.
 
