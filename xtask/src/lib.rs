@@ -2,6 +2,7 @@
 //! the library half exists so the integration tests can drive the same code the binary runs
 
 mod audit;
+mod audit_shards;
 pub mod bench;
 pub mod build;
 pub mod cli;

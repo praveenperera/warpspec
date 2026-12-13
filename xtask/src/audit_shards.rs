@@ -1,0 +1,413 @@
+//! Run the CI soundness partition with one queue shared by all worker slots
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
+use std::sync::{LazyLock, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use clap::Args;
+use color_eyre::eyre::{Report, Result, ensure, eyre};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::util::{self, Waited};
+use crate::verify::release_record::{AUDIT_SHARDS, ShardInventory, ShardResult, ShardStatus};
+
+/// Selection and resource limits for the soundness audit
+#[derive(Debug, Args)]
+pub struct Options {
+    /// One or more CI shards, e.g. 1/18 2/18
+    #[arg(value_name = "K/18", required_unless_present = "all")]
+    shards: Vec<Shard>,
+    /// Run all 18 shards
+    #[arg(long, conflicts_with = "shards")]
+    all: bool,
+    /// Use an existing soundness_audit test executable instead of building it
+    #[arg(long)]
+    bin: Option<PathBuf>,
+    /// Concurrent test processes (default: available CPUs)
+    #[arg(long)]
+    workers: Option<NonZeroUsize>,
+    /// Time limit for each test
+    #[arg(long, default_value = "300")]
+    test_timeout_secs: NonZeroU64,
+    /// Write release evidence and per-shard diagnostics here
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Shard(u32);
+
+impl FromStr for Shard {
+    type Err = Report;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let (k, n) = raw
+            .split_once('/')
+            .ok_or_else(|| eyre!("expected K/{AUDIT_SHARDS}"))?;
+        let k = k.parse()?;
+        ensure!(
+            n.parse::<u32>()? == AUDIT_SHARDS && (1..=AUDIT_SHARDS).contains(&k),
+            "invalid shard {raw}"
+        );
+        Ok(Self(k))
+    }
+}
+
+fn build(root: &Path) -> Result<PathBuf> {
+    #[derive(Deserialize)]
+    #[serde(tag = "reason")]
+    enum Message {
+        #[serde(rename = "compiler-artifact")]
+        Artifact {
+            target: Target,
+            executable: Option<PathBuf>,
+        },
+        #[serde(other)]
+        Other,
+    }
+    #[derive(Deserialize)]
+    struct Target {
+        name: String,
+        kind: Vec<String>,
+    }
+
+    let output = util::capture_now(util::cargo().current_dir(root).args([
+        "test",
+        "--locked",
+        "-p",
+        "warpspec",
+        "--test",
+        "soundness_audit",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]))?;
+    eprint!("{}", output.stderr);
+    ensure!(
+        output.status.success(),
+        "audit build failed: {}",
+        output.status
+    );
+    let mut bin = None;
+    for line in output.stdout.lines() {
+        if let Message::Artifact {
+            target,
+            executable: Some(path),
+        } = serde_json::from_str(line)?
+            && target.name == "soundness_audit"
+            && target.kind == ["test"]
+        {
+            ensure!(bin.replace(path).is_none(), "multiple audit executables");
+        }
+    }
+    bin.ok_or_else(|| eyre!("cargo did not report the soundness_audit executable"))
+}
+
+fn listed(output: &str) -> Result<Vec<&str>> {
+    let mut names: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .collect();
+    names.sort_unstable();
+    ensure!(
+        !names.is_empty() && names.iter().all(|n| !n.is_empty()),
+        "missing audit test names"
+    );
+    ensure!(
+        !names.windows(2).any(|w| w[0] == w[1]),
+        "duplicate audit test name"
+    );
+    Ok(names)
+}
+
+// scripts/ci_tests.py takes names[k-1::18] for each one-based shard k
+fn partition<'a>(names: &'a [&'a str]) -> impl Iterator<Item = (Shard, &'a str)> {
+    (1..=AUDIT_SHARDS)
+        .map(Shard)
+        .cycle()
+        .zip(names.iter().copied())
+}
+
+#[derive(Serialize)]
+
+struct Failure {
+    test: String,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    #[serde(serialize_with = "serialize_tail")]
+    output_tail: String,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    shard: String,
+    total: u64,
+    passed: u64,
+    failed: u64,
+    timed_out: u64,
+    duration_s: f64,
+    failures: Vec<Failure>,
+}
+
+fn serialize_tail<S: serde::Serializer>(output: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    let start = output.ceil_char_boundary(output.len().saturating_sub(8192));
+    serializer.serialize_str(&output[start..])
+}
+
+impl Summary {
+    fn new(Shard(k): Shard) -> Self {
+        Self {
+            shard: format!("{k}/{AUDIT_SHARDS}"),
+            total: 0,
+            passed: 0,
+            failed: 0,
+            timed_out: 0,
+            duration_s: 0.,
+            failures: vec![],
+        }
+    }
+
+    fn evidence(&self, Shard(index): Shard) -> ShardResult {
+        let status = if self.timed_out > 0 {
+            ShardStatus::TimedOut
+        } else if self.total == 0 || self.passed != self.total || self.failed != 0 {
+            ShardStatus::Failed
+        } else {
+            ShardStatus::Passed
+        };
+        ShardResult {
+            index,
+            passed: self.passed,
+            failed: self.failed,
+            status,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ReportFile {
+    soundness_audit: ShardInventory,
+    shards: Vec<Summary>,
+}
+
+fn ran_one(stdout: &str, filtered: usize) -> bool {
+    static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; (\d+) filtered out\b"
+    ).unwrap()
+    });
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("test result:"))
+        .count()
+        == 1
+        && SUMMARY
+            .captures(stdout)
+            .is_some_and(|c| c[1].parse() == Ok(filtered))
+}
+
+struct Suite<'a> {
+    root: &'a Path,
+    bin: &'a Path,
+    filtered: usize,
+    timeout: Duration,
+}
+
+impl Suite<'_> {
+    fn execute(&self, home: &Path, test: &str) -> Result<Option<Failure>> {
+        let mut cmd = Command::new(self.bin);
+        cmd.current_dir(self.root)
+            .args(["--exact", test, "--nocapture"])
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .env("HOME", home)
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("WARPSPEC_TEST_CACHE_DIR", home.join("models"));
+        // rustup proxies still need the installed compiler under an isolated HOME
+        if env::var_os("RUSTUP_HOME").is_none() {
+            cmd.env("RUSTUP_HOME", util::home()?.join(".rustup"));
+        }
+        let (waited, stdout, stderr) = util::capture_parts(&mut cmd, Some(self.timeout))?;
+        let (exit_code, timed_out) = match waited {
+            Waited::Done(status) if status.success() && ran_one(&stdout, self.filtered) => {
+                return Ok(None);
+            }
+            Waited::Done(status) => (status.code(), false),
+            Waited::TimedOut => (None, true),
+        };
+        let output = format!("{stdout}\n{stderr}");
+        Ok(Some(Failure {
+            test: test.into(),
+            exit_code,
+            timed_out,
+            output_tail: output,
+        }))
+    }
+}
+
+pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
+    let mut summaries = BTreeMap::new();
+    let selected = if opts.all {
+        (1..=AUDIT_SHARDS).map(Shard).collect()
+    } else {
+        opts.shards
+    };
+    for shard in selected {
+        ensure!(
+            summaries.insert(shard, Summary::new(shard)).is_none(),
+            "duplicate shard {}/{AUDIT_SHARDS}",
+            shard.0
+        );
+    }
+    let timeout = Duration::from_secs(opts.test_timeout_secs.get());
+    ensure!(
+        Instant::now().checked_add(timeout).is_some(),
+        "timeout too large"
+    );
+    let bin = match opts.bin {
+        Some(path) => util::absolute(&path)?,
+        None => build(root)?,
+    };
+    let list = util::capture_now(
+        Command::new(&bin)
+            .current_dir(root)
+            .args(["--list", "--format", "terse"]),
+    )?;
+    ensure!(
+        list.status.success(),
+        "listing failed: {}: {}",
+        list.status,
+        list.stderr
+    );
+    let names = listed(&list.stdout)?;
+    let suite = Suite {
+        root,
+        bin: &bin,
+        filtered: names.len() - 1,
+        timeout,
+    };
+    let mut jobs = Vec::new();
+    for (shard, test) in partition(&names) {
+        if let Some(summary) = summaries.get_mut(&shard) {
+            summary.total += 1;
+            jobs.push((shard, test));
+        }
+    }
+    let total = jobs.len();
+    let workers = opts
+        .workers
+        .unwrap_or_else(|| thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
+        .get()
+        .min(total);
+    eprintln!(
+        "{total} tests across {} shards, {workers} workers",
+        summaries.len()
+    );
+    let homes = (0..workers)
+        .map(|_| tempfile::tempdir())
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let queue = Mutex::new(jobs.into_iter());
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        for home in &homes {
+            let (tx, queue, suite) = (tx.clone(), &queue, &suite);
+            scope.spawn(move || {
+                loop {
+                    let job = queue.lock().unwrap().next();
+                    let Some((shard, test)) = job else { break };
+                    let start = Instant::now();
+                    let result = suite.execute(home.path(), test);
+                    tx.send((shard, test, start.elapsed(), result)).unwrap();
+                }
+            });
+        }
+        drop(tx);
+        for (i, (shard, test, elapsed, result)) in rx.into_iter().enumerate() {
+            let summary = summaries.get_mut(&shard).unwrap();
+            summary.duration_s += elapsed.as_secs_f64();
+            let failure = result.unwrap_or_else(|err| {
+                Some(Failure {
+                    test: test.into(),
+                    exit_code: None,
+                    timed_out: false,
+                    output_tail: format!("{err:?}"),
+                })
+            });
+            let label = if let Some(failure) = failure {
+                summary.failed += 1;
+                summary.timed_out += u64::from(failure.timed_out);
+                let label = if failure.timed_out { "TIMEOUT" } else { "FAIL" };
+                summary.failures.push(failure);
+                label
+            } else {
+                summary.passed += 1;
+                "ok"
+            };
+            eprintln!(
+                "[{}/{total}] {} {label} {test} ({elapsed:.2?})",
+                i + 1,
+                summary.shard
+            );
+        }
+    });
+
+    let results: Vec<_> = summaries
+        .iter()
+        .map(|(&shard, s)| s.evidence(shard))
+        .collect();
+    let passed = results.iter().all(|s| s.status == ShardStatus::Passed);
+    for s in summaries.values() {
+        eprintln!(
+            "{}: {}/{} passed, {} failed ({} timed out), {:.2}s",
+            s.shard, s.passed, s.total, s.failed, s.timed_out, s.duration_s
+        );
+        for f in &s.failures {
+            eprintln!(
+                "{} {}: exit {:?}, timed out: {}\n{}",
+                s.shard, f.test, f.exit_code, f.timed_out, f.output_tail
+            );
+        }
+    }
+    if let Some(path) = opts.json_out {
+        let report = ReportFile {
+            soundness_audit: ShardInventory::audit(results).map_err(Report::msg)?,
+            shards: summaries.into_values().collect(),
+        };
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
+    Ok(passed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_ci_sorted_strided_slices() {
+        let input = (0..41)
+            .rev()
+            .map(|i| format!("case::{i:02}: test\n"))
+            .collect::<String>()
+            + "other: benchmark\n";
+        let names = listed(&input).unwrap();
+        for k in 1..=18 {
+            let actual: Vec<_> = partition(&names)
+                .filter_map(|(shard, name)| (shard == Shard(k)).then_some(name))
+                .collect();
+            let expected: Vec<_> = (k - 1..41)
+                .step_by(18)
+                .map(|i| format!("case::{i:02}"))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+}

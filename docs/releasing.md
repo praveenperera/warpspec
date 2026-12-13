@@ -9,6 +9,17 @@ Complete the TLC comparisons and hardware checks. Put the results in `evidence.j
 as described in [Release records](../xtask/README.md#release-records). Record each
 of the 18 audit shards once, including its passed and failed test counts.
 
+For a local or cloud run, use the [audit runner](../xtask/README.md#run-soundness-audit-shards):
+
+```bash
+cargo xtask audit-shards 1/18 2/18 --workers 4 --json-out local.json
+cargo xtask audit-shards --all --workers 60 --json-out audit.json
+```
+
+Copy the complete run's `soundness_audit` object into the evidence file. For
+separate machines, combine their `soundness_audit.shards` arrays, keeping
+`total_shards` at 18. The local results do not replace the required workflow runs.
+
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
 

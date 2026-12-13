@@ -104,6 +104,8 @@ pub enum Cmd {
         #[arg(long)]
         keep: bool,
     },
+    /// Run soundness audit shards with one shared pool of workers
+    AuditShards(crate::audit_shards::Options),
     /// Print affected soundness audit modules, one per line
     SelectAudit {
         /// Compare HEAD with this commit or ref
@@ -877,6 +879,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::ScanFeatures(_) | Cmd::Fuzz(_) => unreachable!("handled before the root is needed"),
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,
+        Cmd::AuditShards(opts) => return Ok(code(crate::audit_shards::run(&root, opts)?)),
         Cmd::SelectAudit { base } => crate::audit::run(&root, &base)?,
         Cmd::PublishOrder => publish::print_order(&root)?,
         Cmd::Publish { dry_run, allow_new } => {

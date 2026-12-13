@@ -99,3 +99,105 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     .unwrap();
     assert_eq!(verify().status.code(), Some(1));
 }
+
+#[test]
+fn audit_pool_shares_work_but_not_caches_and_rejects_incomplete_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use xtask::verify::release_record::{ShardInventory, ShardStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("audit");
+    let report = dir.path().join("summary.json");
+    // case01 blocks until another slot takes case19 from that same shard
+    fs::write(&bin, r#"#!/bin/sh
+set -eu
+if [ "$1" = --list ]; then
+    i=20
+    while [ "$i" -gt 0 ]; do
+        printf 'case%02d: test\n' "$i"
+        i=$((i-1))
+    done
+    exit 0
+fi
+[ "$1" = --exact ] && [ "$3" = --nocapture ] || exit 42
+echo "$HOME $XDG_CACHE_HOME $WARPSPEC_TEST_CACHE_DIR" > "$LOG/$2"
+case "$2" in
+    case01) while [ ! -f "$LOG/case19" ]; do sleep 0.02; done ;;
+    case02) touch "$HOME/warm" ;;
+    case19) test -f "$HOME/warm" ;;
+    case03) echo 'test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 19 filtered out'; exit 0 ;;
+    case04) echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'; exit 0 ;;
+    case05) echo panic >&2; exit 101 ;;
+    case06) echo waiting >&2
+            (trap 'touch "$LOG/stopped"; exit 0' TERM; while :; do sleep 0.05; done) &
+            wait ;;
+esac
+echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out'
+"#).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .env("LOG", dir.path())
+            .arg("audit-shards")
+            .args(args)
+            .arg("--bin")
+            .arg(&bin)
+            .arg("--json-out")
+            .arg(&report)
+            .args(["--workers", "2", "--test-timeout-secs", "1"])
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["0/18"][..],
+        &["1/17"],
+        &["1/18", "1/18"],
+        &["--all", "1/18"],
+        &[],
+    ] {
+        assert!(!run(args).status.success());
+        assert!(!report.exists());
+    }
+    let out = run(&["1/18", "2/18"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&report).unwrap()).unwrap();
+    let json = read();
+    let inventory: ShardInventory =
+        serde_json::from_value(json["soundness_audit"].clone()).unwrap();
+    assert_eq!(inventory.shard(1).unwrap().status, ShardStatus::Passed);
+    assert_eq!(inventory.shard(2).unwrap().passed, 2);
+    assert!(inventory.shard(3).is_none());
+    assert_eq!(json["shards"][0]["total"], 2);
+    assert!(!dir.path().join("case03").exists());
+    let paths = |name| fs::read_to_string(dir.path().join(name)).unwrap();
+    let first = paths("case01");
+    let second = paths("case02");
+    assert_eq!(second, paths("case19"));
+    for (a, b) in first.split_whitespace().zip(second.split_whitespace()) {
+        assert_ne!(a, b);
+        assert!(!Path::new(a).exists() && !Path::new(b).exists());
+    }
+
+    fs::remove_file(dir.path().join("case19")).unwrap();
+    let out = run(&["--all"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(dir.path().join("stopped").exists());
+    let json = read();
+    let shards = json["shards"].as_array().unwrap();
+    assert_eq!(shards.len(), 18);
+    for s in &shards[2..6] {
+        assert_eq!(s["failed"], 1);
+        assert_eq!(s["passed"], 0);
+    }
+    assert_eq!(shards[4]["failures"][0]["exit_code"], 101);
+    assert_eq!(shards[5]["timed_out"], 1);
+    assert_eq!(shards[5]["failures"][0]["test"], "case06");
+    assert!(
+        shards[5]["failures"][0]["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("waiting")
+    );
+    assert_eq!(shards[17]["passed"], 1);
+}

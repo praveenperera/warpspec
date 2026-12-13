@@ -312,6 +312,27 @@ it fails naming those crates before publishing anything, since new versions of e
 go up only from the release workflow. In CI, a crate crates.io has never seen fails the run
 unless `--allow-new` is given.
 
+## Run soundness audit shards
+
+```bash
+cargo xtask audit-shards 1/18 2/18 --workers 4
+cargo xtask audit-shards --all --test-timeout-secs 300 --json-out audit.json
+```
+
+The runner builds the test executable once. To reuse a build from the same
+checkout, pass `--bin <path>` with the matching warpspec binary still in place.
+Shard K takes every 18th sorted test name starting at K, as in CI. Workers take
+the next test from any selected shard. Each worker reuses its own temporary
+home and cache until the run ends. The default worker count is the number of
+available CPUs. Use fewer workers on shared hosts or when memory is limited.
+
+Each test has 300 seconds by default. A timeout stops its process group.
+An empty shard, ignored test, incorrect test count, timeout or test failure
+makes the command fail. The JSON contains `soundness_audit` for the release
+record and `shards` for diagnostics. Each shard reports the sum of test times
+in `duration_s`. The failed count includes timeouts. Each failure includes
+the last 8 KiB of output. The terminal shows the full failure output.
+
 ## Release records
 
 A release record is one JSON file that ties a release candidate's version and full commit SHA

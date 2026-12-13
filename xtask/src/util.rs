@@ -137,6 +137,22 @@ fn spawn(cmd: &mut Command) -> Result<Child> {
 /// Runs `cmd` with stdout and stderr captured apart, killing it (and, with a limit, every
 /// process it started) after `limit`
 pub fn capture(cmd: &mut Command, limit: Option<Duration>) -> Result<Waited<Captured>> {
+    let (waited, stdout, stderr) = capture_parts(cmd, limit)?;
+    Ok(match waited {
+        Waited::Done(status) => Waited::Done(Captured {
+            status,
+            stdout,
+            stderr,
+        }),
+        Waited::TimedOut => Waited::TimedOut,
+    })
+}
+
+/// Retains both output streams even when the process group times out
+pub(crate) fn capture_parts(
+    cmd: &mut Command,
+    limit: Option<Duration>,
+) -> Result<(Waited<ExitStatus>, String, String)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -156,16 +172,7 @@ pub fn capture(cmd: &mut Command, limit: Option<Duration>) -> Result<Waited<Capt
         finished,
         1 + out.iter().chain(&err).count(),
     )?;
-    let stdout = join_reader(out)?;
-    let stderr = join_reader(err)?;
-    Ok(match waited {
-        Waited::Done(status) => Waited::Done(Captured {
-            status,
-            stdout,
-            stderr,
-        }),
-        Waited::TimedOut => Waited::TimedOut,
-    })
+    Ok((waited, join_reader(out)?, join_reader(err)?))
 }
 
 /// Runs `cmd` with stderr into the same pipe as stdout (a shell's `2>&1`), so the two

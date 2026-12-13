@@ -37,7 +37,7 @@ pub const SUMS_FILE: &str = "SHA256SUMS.txt";
 pub const SIDECAR_SUFFIX: &str = ".sha256";
 
 // scripts/ci_tests.py partitions the release audit into exactly 18 jobs
-const AUDIT_SHARDS: u32 = 18;
+pub(crate) const AUDIT_SHARDS: u32 = 18;
 
 // serde's derived structs also accept positional arrays; require a map before
 // forwarding to the derived reader, preserving duplicate keys for it to reject
@@ -594,6 +594,14 @@ pub struct ShardInventory {
 }
 
 impl ShardInventory {
+    pub(crate) fn audit(shards: Vec<ShardResult>) -> Result<Self, String> {
+        RawShardInventory {
+            total_shards: AUDIT_SHARDS,
+            shards,
+        }
+        .try_into()
+    }
+
     /// How many shards the suite was split into
     pub fn total_shards(&self) -> NonZeroU32 {
         self.total_shards
