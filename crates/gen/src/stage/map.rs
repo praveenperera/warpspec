@@ -2638,11 +2638,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         let mut ws = Vec::new();
         for p in dom {
-            let c = self.t(
-                cx,
-                "u64",
-                format!("({src}[{}] >> {}) & {:#x}", p.w, p.off, mask(p.width)),
-            );
+            let c = self.read_leaf(cx, src, p);
             self.reads.borrow_mut().insert(c.clone(), (src, p.id));
             ws.push((c, mask(p.width)));
         }
@@ -2652,11 +2648,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 vs.push(self.decode(cx, val, "0u64")?);
                 continue;
             }
-            let raw = self.t(
-                cx,
-                "u64",
-                format!("({src}[{}] >> {}) & {:#x}", p.w, p.off, mask(p.width)),
-            );
+            let raw = self.read_leaf(cx, src, p);
             let v = self.decode(cx, val, &raw)?;
             if let V::I(c) | V::B(c) | V::E(_, c) | V::Seq(_, c, _) = &v {
                 self.reads.borrow_mut().insert(c.clone(), (src, p.id));

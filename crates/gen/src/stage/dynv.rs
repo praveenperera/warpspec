@@ -379,7 +379,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub fn h_try(&self, cx: &mut Cx, ty: &str, f: &str, args: &str) -> String {
         cx.arena_calls += 1;
         let call = format!("gm::{f}(arena(), {args})");
-        let call = match self.conds_guard(cx) {
+        let guard = self.conds_guard(cx);
+        let call = match &guard {
             None => call,
             // a skipped arm's value is never read, so any value of its type stands in
             Some(g) => {
@@ -392,7 +393,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 format!("if {g} {{ {call} }} else {{ ({unread}, true) }}")
             }
         };
-        self.t(cx, &format!("({ty}, bool)"), call)
+        let expr = match warpspec_lir::ir::ArenaFn::from_name(f) {
+            Some(op) if op.fallible() => StageExpr::runtime(
+                expr::RuntimeOp::Call {
+                    op,
+                    args: args.split(", ").map(str::to_owned).collect(),
+                    guard,
+                },
+                call,
+            ),
+            _ => StageExpr::raw(call),
+        };
+        self.bind_expr(cx, &format!("({ty}, bool)"), expr)
     }
 
     /// `f`, lifting a function's value, staged where its key is in the domain, `held`: its
@@ -1115,19 +1127,40 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         let has_post_check = !matches!(fold, Fold::All | Fold::Any | Fold::Sum | Fold::Prod(_));
         let flags = (0..oks.len()).map(|k| format!("ok{k}")).collect::<Vec<_>>();
-        let t = self.fresh(
-            cx,
-            &format!("({ty}, bool, bool, {})", vec!["bool"; oks.len()].join(", ")),
-            format!(
-                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm, okr, {}) }}",
-                flags
-                    .iter()
-                    .map(|f| format!("let mut {f} = true;"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                flags.join(", ")
-            ),
+        let annotation = format!("({ty}, bool, bool, {})", vec!["bool"; oks.len()].join(", "));
+        let code = format!(
+            "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm, okr, {}) }}",
+            flags
+                .iter()
+                .map(|f| format!("let mut {f} = true;"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            flags.join(", ")
         );
+        let t = if matches!(fold, Fold::All | Fold::Any) && !matches!(r, V::H(_)) {
+            let checks = sub
+                .checks
+                .iter()
+                .map(|(c, k)| {
+                    (
+                        c.clone(),
+                        oks.iter().position(|(kind, _)| kind == k).unwrap(),
+                    )
+                })
+                .collect();
+            let op = expr::RuntimeOp::Quantify {
+                all: fold == Fold::All,
+                domain: s.into(),
+                elem: Temp(n),
+                body: sub.stmts.into_vec(),
+                checks,
+                flags: oks.len(),
+                predicate: bv(&r)?,
+            };
+            self.fresh_expr(cx, &annotation, StageExpr::runtime(op, code))
+        } else {
+            self.fresh(cx, &annotation, code)
+        };
         // check in TLC's exact evaluation order:
         // 1. opening the domain set/sequence (`okm`, before the loop)
         // 2. the body's own checks (`ok0..`, raised during iteration before any post-loop sentinel)

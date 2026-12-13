@@ -33,11 +33,80 @@ struct Node {
 pub enum ExprKind {
     /// A temp's value
     Temp(Temp),
+    /// A packed leaf of the current state
+    Read {
+        source: StateSource,
+        word: usize,
+        off: u32,
+        width: u32,
+    },
+    /// A runtime operation and its spelling for the Rust backend
+    Runtime(Box<RuntimeOp>, Box<str>),
     /// Code staged as text, whose temps are its tokens
     Raw(Box<str>),
 }
 
+/// Runtime operations recorded before their operands are rendered
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RuntimeOp {
+    BitMember {
+        index: String,
+        words: Vec<(String, u64)>,
+    },
+    SparseBuild {
+        cap: usize,
+        keys: Vec<String>,
+        guards: Vec<String>,
+    },
+    SparseKeep {
+        keys: Vec<String>,
+        guards: Vec<String>,
+    },
+    Call {
+        op: warpspec_lir::ir::ArenaFn,
+        args: Vec<String>,
+        guard: Option<String>,
+    },
+    Quantify {
+        all: bool,
+        domain: String,
+        elem: Temp,
+        body: Vec<super::Stmt>,
+        checks: Vec<(super::Cond, usize)>,
+        flags: usize,
+        predicate: String,
+    },
+}
+
+/// State read by a staged leaf
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateSource {
+    Current,
+    Next,
+}
+
 impl StageExpr {
+    pub(super) fn runtime(op: RuntimeOp, code: String) -> Self {
+        let raw = Self::raw(code);
+        let ExprKind::Raw(code) = raw.kind() else {
+            unreachable!()
+        };
+        Self(Rc::new(Node {
+            kind: ExprKind::Runtime(Box::new(op), code.clone()),
+            deps: raw.0.deps.clone(),
+        }))
+    }
+    pub(super) fn read(source: StateSource, p: &crate::ty::Pos) -> Self {
+        Self(Rc::new(Node {
+            kind: ExprKind::Read {
+                source,
+                word: p.w,
+                off: p.off,
+                width: p.width,
+            },
+            deps: Box::new([]),
+        }))
+    }
     /// Code staged as text; a lone temp token becomes that temp
     pub fn raw(code: impl Into<String>) -> Self {
         let code: String = code.into();
@@ -80,16 +149,20 @@ impl StageExpr {
             return self.clone();
         }
         match self.kind() {
+            ExprKind::Read { .. } => self.clone(),
             ExprKind::Temp(t) => Self::temp(rename(*t).unwrap_or(*t)),
-            ExprKind::Raw(code) => Self::raw(temp::rename(code, rename)),
+            ExprKind::Runtime(_, code) | ExprKind::Raw(code) => {
+                Self::raw(temp::rename(code, rename))
+            }
         }
     }
 
     /// The rendered code's length in bytes, without rendering it
     pub fn len(&self) -> usize {
         match self.kind() {
+            ExprKind::Read { .. } => self.to_string().len(),
             ExprKind::Temp(t) => temp_len(*t),
-            ExprKind::Raw(code) => code.len(),
+            ExprKind::Runtime(_, code) | ExprKind::Raw(code) => code.len(),
         }
     }
 
@@ -109,8 +182,20 @@ fn temp_len(t: Temp) -> usize {
 impl fmt::Display for StageExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind() {
+            ExprKind::Read {
+                source,
+                word,
+                off,
+                width,
+            } => {
+                let src = match source {
+                    StateSource::Current => "s",
+                    StateSource::Next => "t",
+                };
+                write!(f, "({src}[{word}] >> {off}) & {:#x}", super::mask(*width))
+            }
             ExprKind::Temp(t) => write!(f, "{t}"),
-            ExprKind::Raw(code) => f.write_str(code),
+            ExprKind::Runtime(_, code) | ExprKind::Raw(code) => f.write_str(code),
         }
     }
 }
