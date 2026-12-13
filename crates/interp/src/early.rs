@@ -139,7 +139,6 @@ pub(crate) fn pure(bi: Bi) -> bool {
         | Bi::PrintT
         | Bi::TlcGet
         | Bi::TlcSet
-        | Bi::TlcGetAndSet
         | Bi::DotDiGraph
         | Bi::JavaTime
         | Bi::RandomElement

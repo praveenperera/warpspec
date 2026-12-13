@@ -321,13 +321,7 @@ impl<'p> Machine<'p> {
         }
         if matches!(
             bi,
-            Bi::TlcGet
-                | Bi::TlcSet
-                | Bi::TlcGetAndSet
-                | Bi::RandomElement
-                | Bi::Print
-                | Bi::PrintT
-                | Bi::JavaTime
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
         ) {
             match self.effects.get() {
                 Effects::Run => {}
@@ -914,37 +908,12 @@ impl<'p> Machine<'p> {
             | Bi::SelectLastInSubSeq
             | Bi::RemoveFirstMatch
             | Bi::FoldBag => self.java_method(bi, args, env, cx),
-            Bi::TlcGetAndSet => self.tlc_get_and_set(args, env, cx),
             Bi::DotDiGraph => self.dot_di_graph(args, env, cx),
         }
     }
 
-    /// `TLCExt!TLCGetAndSet(key, Op(_, _), val, defaultVal)`: matches TLC's definition order —
-    /// `TLCGetOrDefault(key, defaultVal)` eagerly evaluates `key` and `defaultVal` before
-    /// reading the register, then `val` is evaluated, `Op(oldVal, val)` is stored, and `oldVal`
-    /// is returned.
-    fn tlc_get_and_set(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let key = self.eval(&args[0], env, cx)?;
-        let op = self.closure_of(&args[1], env)?;
-        let default_val = self.eval(&args[3], env, cx)?;
-        let k = match key {
-            Value::Int(k) if k >= 0 => Register::Index(k),
-            v => {
-                return Err(Fault::eval(format!(
-                    "The first argument of TLCGetAndSet should be a nonnegative integer, but instead it is:\n{v}"
-                )));
-            }
-        };
-        let old = self.regs.borrow().get(&k).cloned().unwrap_or(default_val);
-        let val = self.eval(&args[2], env, cx)?;
-        let new = self.apply_closure(&op, vec![old.clone(), val], cx)?;
-        self.regs.borrow_mut().insert(k, new);
-        self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
-        Ok(old)
-    }
-
-    /// `GraphViz!DotDiGraph(G, VL(_), EL(_))` as TLC's Java override computes it:
     /// `"digraph MyGraph {"`, then each node `n \in G.node` as `{fp64(n)}[label={VL(n)}];`,
+    /// Builds the graph text in the order used by GraphViz
     /// then each edge `<<u, v>> \in G.edge` as `{fp64(u)}->{fp64(v)}[label={EL(e)}];`, then `"}"`.
     fn dot_di_graph(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let g = self.eval(&args[0], env, cx)?;
@@ -1566,11 +1535,7 @@ fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
 /// The slot of the operator argument of the Java override `bi`
 fn java_op_slot(bi: Bi) -> usize {
     match bi {
-        Bi::Quantify
-        | Bi::SelectInSeq
-        | Bi::SelectLastInSeq
-        | Bi::RemoveFirstMatch
-        | Bi::TlcGetAndSet => 1,
+        Bi::Quantify | Bi::SelectInSeq | Bi::SelectLastInSeq | Bi::RemoveFirstMatch => 1,
         Bi::SelectInSubSeq | Bi::SelectLastInSubSeq => 3,
         _ => 0,
     }
@@ -1594,7 +1559,6 @@ fn java_name(bi: Bi) -> &'static str {
         Bi::SelectLastInSubSeq => "SelectLastInSubSeq",
         Bi::RemoveFirstMatch => "RemoveFirstMatch",
         Bi::FoldBag => "FoldBag",
-        Bi::TlcGetAndSet => "TLCGetAndSet",
         Bi::DotDiGraph => "DotDiGraph",
         _ => "an operator",
     }
@@ -1624,7 +1588,6 @@ fn java_signature(bi: Bi) -> String {
         Bi::SelectLastInSubSeq => ("SequencesExt", "SelectLastInSubSeq", &[V, V, V, OP]),
         Bi::RemoveFirstMatch => ("SequencesExt", "removeFirstMatch", &[V, OP]),
         Bi::FoldBag => ("BagsExt", "foldBag", &[OP, V, V]),
-        Bi::TlcGetAndSet => ("TLCExt", "tlcGetAndSet", &[V, OP, V, V]),
         _ => return format!("{bi:?}"),
     };
     format!(

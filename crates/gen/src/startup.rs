@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_sema::STANDARD_OPS;
+use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
@@ -1147,10 +1148,10 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
 }
 
 /// Whether the definition named `n` may print or read or write a file as it is computed,
-/// through every name its body uses: one of `ACTS` but the draws
+/// through every name its body uses: a startup action other than a draw
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     reaches_act(n, g, seen, |a| {
-        ACTS.contains(&a).then(|| !a.contains("Random"))
+        startup_action(a).map(|id| id.operator().effect != OverrideEffect::Random)
     })
 }
 
@@ -1159,8 +1160,8 @@ fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
 /// that only reads files the spec never changes gives the same value and leaves no mark each
 /// time TLC computes it, so the generator's one computation stands for all of them
 fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[Module]) -> bool {
-    let shows = |a: &str| ACTS.contains(&a).then(|| !READS.contains(&a));
-    let reads = |a: &str| ACTS.contains(&a).then(|| READS.contains(&a));
+    let shows = |a: &str| startup_action(a).map(|id| !file_read(id));
+    let reads = |a: &str| startup_action(a).map(file_read);
     reaches_act(n, g, &mut HashMap::new(), shows)
         || (reaches_act(n, g, &mut HashMap::new(), reads)
             && *writes.get_or_insert_with(|| changes_files(g, modules)))
@@ -1168,7 +1169,7 @@ fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[M
 
 /// Whether TLC may write a file or start a process as it checks the spec: whether a
 /// definition without parameters of `modules`, which TLC computes at startup, an ASSUME, or a
-/// name the cfg gives TLC to evaluate reaches one of `CHANGES_FILES`, under any qualifier
+/// name the cfg gives TLC to evaluate reaches a writer or process, under any qualifier
 fn changes_files(g: &Gen, modules: &[Module]) -> bool {
     let mut roots: BTreeSet<&str> = g.cfg_named.iter().map(String::as_str).collect();
     for m in modules {
@@ -1185,8 +1186,11 @@ fn changes_files(g: &Gen, modules: &[Module]) -> bool {
     let mut seen = HashMap::new();
     roots.iter().any(|n| {
         reaches_act(n, g, &mut seen, |a| {
-            CHANGES_FILES
-                .contains(&a.rsplit('!').next().unwrap_or(a))
+            startup_action(a.rsplit('!').next().unwrap_or(a))
+                .is_some_and(|id| {
+                    id.operator().effect.requires_permission()
+                        && !matches!(id, Id::Print | Id::PrintT)
+                })
                 .then_some(true)
         })
     })
@@ -1356,57 +1360,24 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
     Ok(())
 }
 
-/// The operators of `ACTS` that only read a file, giving the same value each time while the
-/// file is unchanged
-const READS: &[&str] = &[
-    "JsonDeserialize",
-    "ndJsonDeserialize",
-    "Deserialize",
-    "CSVRead",
-    "CSVRecords",
-    "CBORDeserialize",
-];
+/// Startup evaluation can observe I/O and random draws
+fn startup_action(name: &str) -> Option<Id> {
+    Id::ALL.iter().copied().find(|id| {
+        let op = id.operator();
+        op.name == name
+            && matches!(
+                op.effect,
+                OverrideEffect::Read
+                    | OverrideEffect::Write
+                    | OverrideEffect::Process
+                    | OverrideEffect::Random
+            )
+    })
+}
 
-/// The operators of TLC's Java that write a file or start a process, which may write one
-const CHANGES_FILES: &[&str] = &[
-    "JsonSerialize",
-    "ndJsonSerialize",
-    "CSVWrite",
-    "CSVWriteRecord",
-    "IOSerialize",
-    "Serialize",
-    "CBORSerialize",
-    "SVGSerialize",
-    "IOExec",
-    "IOEnvExec",
-    "IOExecTemplate",
-    "IOEnvExecTemplate",
-];
-
-/// The operators that print, draw, or read or write a file through TLC's Java
-const ACTS: &[&str] = &[
-    "Print",
-    "PrintT",
-    "RandomElement",
-    "JavaTime",
-    "JsonSerialize",
-    "ndJsonSerialize",
-    "CSVWrite",
-    "IOSerialize",
-    "Serialize",
-    "JsonDeserialize",
-    "ndJsonDeserialize",
-    "Deserialize",
-    "CSVWriteRecord",
-    "CSVRead",
-    "CSVRecords",
-    "CBORSerialize",
-    "CBORDeserialize",
-    "SVGSerialize",
-    "RandomSubset",
-    "RandomSetOfSubsets",
-    "TestRandomSetOfSubsets",
-];
+fn file_read(id: Id) -> bool {
+    id.operator().effect == OverrideEffect::Read && !matches!(id, Id::JavaTime | Id::IoEnv)
+}
 
 /// The body of definition `r` when TLC computes it once at startup as a constant: it has no
 /// parameters and its level is constant. TLC decides that by a bound on the level that counts
@@ -1422,10 +1393,10 @@ pub(crate) fn startup_constant<'a>(
         .then_some(&d.body)
 }
 
-/// Whether the definition named `n` reaches an operator in ACTS, through every name its body
+/// Whether the definition named `n` reaches a startup action, through every name its body
 /// and its calls' arguments use, whether or not the callee reads them
 pub(crate) fn reach_effects(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
-    reaches_act(n, g, seen, |m| ACTS.contains(&m).then_some(true))
+    reaches_act(n, g, seen, |m| startup_action(m).map(|_| true))
 }
 
 /// Which definitions TLC computes at each use rather than once at startup: those whose level
@@ -1728,8 +1699,9 @@ fn java_defs(modules: &[Module], uses: &Uses) -> HashSet<String> {
                     .map_or((m.name.as_str(), d.name.as_str()), |(om, on)| {
                         (om.as_str(), on.as_str())
                     });
-                (uses.java_modules.contains(om) && crate::bundled::java_computed(om, on))
-                    .then(|| d.name.clone())
+                (uses.java_modules.contains(om)
+                    && warpspec_sema::overrides::installed(om, on, d.params.len()))
+                .then(|| d.name.clone())
             })
         })
         .collect()
@@ -1789,14 +1761,14 @@ pub(crate) fn new_gen<'a>(
             .iter()
             .rev()
             .find_map(|m| {
-                m.defs.iter().find(|d| d.name == op).map(|_| {
+                m.defs.iter().find(|d| d.name == op).map(|d| {
                     let (om, on) = m
                         .origins
                         .get(op)
                         .map_or((m.name.as_str(), op), |(om, on)| (om.as_str(), on.as_str()));
                     (warpspec_sema::shadow::STANDARD.contains(&om)
                         || uses.java_modules.contains(om))
-                        && warpspec_sema::is_java_override(om, on)
+                        && warpspec_sema::overrides::installed(om, on, d.params.len())
                 })
             })
             .unwrap_or(false)
@@ -2038,14 +2010,14 @@ pub(crate) fn new_option_gen<'a>(
             .iter()
             .rev()
             .find_map(|m| {
-                m.defs.iter().find(|d| d.name == op).map(|_| {
+                m.defs.iter().find(|d| d.name == op).map(|d| {
                     let (om, on) = m
                         .origins
                         .get(op)
                         .map_or((m.name.as_str(), op), |(om, on)| (om.as_str(), on.as_str()));
                     (warpspec_sema::shadow::STANDARD.contains(&om)
                         || opt.uses.java_modules.contains(om))
-                        && warpspec_sema::is_java_override(om, on)
+                        && warpspec_sema::overrides::installed(om, on, d.params.len())
                 })
             })
             .unwrap_or(false)

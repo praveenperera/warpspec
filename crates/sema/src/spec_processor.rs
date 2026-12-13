@@ -127,7 +127,23 @@ impl<'a> SpecProcessor<'a> {
             // In TLC's `SpecProcessor.processSpec`, module-scoped constant values (`modConstants`,
             // `X = [M]v`) run before `processModuleOverrides`, so a Java module method overwrites
             // `opDef.getBody()` on any Java-overridden operator.
-            if crate::shadow::is_java_override(body.at.origin_module(), &body.name) {
+            if scopes
+                .arity(Some(&sv.module), &sv.name)
+                .is_some_and(|arity| {
+                    use crate::overrides::{
+                        ConfigBinding, OverrideClasses, OverrideResolution, resolve_override,
+                    };
+                    !matches!(
+                        resolve_override(
+                            &body,
+                            arity,
+                            ConfigBinding::ScopedValue,
+                            OverrideClasses::BuiltIn
+                        ),
+                        OverrideResolution::ReplacedByCfg
+                    )
+                })
+            {
                 continue;
             }
             let entry = OverrideEntry {

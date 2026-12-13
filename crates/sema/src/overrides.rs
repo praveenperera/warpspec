@@ -358,6 +358,27 @@ catalog! {
 }
 
 impl JavaOverride {
+    /// Whether the Java callback can request evaluation of the TLA+ body
+    pub const fn has_fallback(self) -> bool {
+        matches!(self, Self::ReplaceFirstSubSeq | Self::ReplaceAllSubSeqs)
+    }
+
+    /// Direct helper behind a bundled bitwise infix definition
+    pub const fn wrapper_helper(self) -> Option<Self> {
+        match self {
+            Self::BitAnd => Some(Self::And),
+            Self::BitOr => Some(Self::Or),
+            Self::BitXor => Some(Self::Xor),
+            _ => None,
+        }
+    }
+
+    /// Looks up the qualified name carried by a lowered Java call
+    pub fn qualified(name: &str) -> Option<Self> {
+        let (module, name) = name.split_once('!')?;
+        Self::lookup(module, name)
+    }
+
     /// Whether TLC replaces the definition itself, rather than a helper it calls
     pub const fn direct(self) -> bool {
         !matches!(self.operator().binding, Binding::Wrapper)
@@ -477,18 +498,34 @@ pub fn resolve_override(
     config: ConfigBinding,
     classes: OverrideClasses,
 ) -> OverrideResolution {
-    use OverrideResolution::{Native, Refused, ReplacedByCfg, SourceDefinition};
+    use OverrideResolution::Refused;
     match classes {
         OverrideClasses::Local => return Refused(OverrideRefusal::LocalClass),
         OverrideClasses::CustomIndex => return Refused(OverrideRefusal::CustomIndex),
         OverrideClasses::BuiltIn => {}
     }
+    resolve_declaration(
+        declaration.at.origin_module(),
+        &declaration.name,
+        arity,
+        config,
+    )
+}
+
+/// Resolves an original declaration after the loader has checked the Java class policy
+pub fn resolve_declaration(
+    module: &str,
+    name: &str,
+    arity: usize,
+    config: ConfigBinding,
+) -> OverrideResolution {
+    use OverrideResolution::{Native, Refused, ReplacedByCfg, SourceDefinition};
     let source = match config {
         ConfigBinding::Direct => return ReplacedByCfg,
         ConfigBinding::None => SourceDefinition,
         ConfigBinding::ScopedValue => ReplacedByCfg,
     };
-    let Some(id) = JavaOverride::lookup(declaration.at.origin_module(), &declaration.name) else {
+    let Some(id) = JavaOverride::lookup(module, name) else {
         return source;
     };
     let op = id.operator();
@@ -502,4 +539,73 @@ pub fn resolve_override(
         OverrideSupport::Refused(reason) => Refused(OverrideRefusal::Unsupported(reason)),
         OverrideSupport::Available | OverrideSupport::Conditional(_) => Native(id),
     }
+}
+
+/// Whether TLC installs Java on this declaration, including unsupported methods
+pub fn installed(module: &str, name: &str, arity: usize) -> bool {
+    matches!(
+        resolve_declaration(module, name, arity, ConfigBinding::None),
+        OverrideResolution::Native(_) | OverrideResolution::Refused(_)
+    )
+}
+
+/// Java string callbacks for SequencesExt, with arguments in TLA+ order
+///
+/// An empty pattern inserts before each UTF-16 unit. Decline an insertion
+/// that would separate a surrogate pair, which Rust strings cannot represent
+pub fn replace_string(id: JavaOverride, r: &str, s: &str, t: &str) -> Option<String> {
+    match id {
+        JavaOverride::ReplaceFirstSubSeq => Some(t.replacen(s, r, 1)),
+        JavaOverride::ReplaceAllSubSeqs if !s.is_empty() => Some(t.replace(s, r)),
+        JavaOverride::ReplaceAllSubSeqs if t.is_empty() => Some(r.to_owned()),
+        JavaOverride::ReplaceAllSubSeqs => {
+            let mut out = String::new();
+            for c in t.chars() {
+                if !r.is_empty() && c.len_utf16() > 1 {
+                    return None;
+                }
+                out.push_str(r);
+                out.push(c);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Internal application of a string callback with the original body as its last argument
+pub const STRING_CALLBACK: &str = "!java-string-callback";
+
+/// Preserves the source body for the cases where Java returns null
+pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
+    use std::rc::Rc;
+    use warpspec_syntax::lower::Ast;
+    for def in &mut module.defs {
+        if let OverrideResolution::Native(id) = resolve_declaration(
+            &module.name,
+            &def.name,
+            def.params.len(),
+            ConfigBinding::None,
+        ) && id.has_fallback()
+        {
+            let d = &**def;
+            let mut args = vec![Ast::Str(d.name.clone())];
+            args.extend(d.params.iter().cloned().map(Ast::Ident));
+            args.push(d.body.clone());
+            *def = Rc::new(warpspec_syntax::lower::Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body: Ast::Apply(STRING_CALLBACK.into(), args),
+                in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
+            });
+        }
+    }
+}
+
+/// Whether a Java binding prevents config changes to helpers from reaching its body
+pub fn bypasses_body(module: &str, name: &str, arity: usize) -> bool {
+    installed(module, name, arity)
+        && !JavaOverride::lookup(module, name).is_some_and(JavaOverride::has_fallback)
 }

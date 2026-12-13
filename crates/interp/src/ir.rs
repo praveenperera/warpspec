@@ -90,7 +90,6 @@ pub enum Bi {
     SelectLastInSubSeq,
     RemoveFirstMatch,
     FoldBag,
-    TlcGetAndSet,
     DotDiGraph,
     /// An operator TLC computes in Java, as the Java does
     Java(crate::java::Java),

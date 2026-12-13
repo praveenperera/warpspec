@@ -20280,6 +20280,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 return self.ev(cx, &scope, body);
             }
+            warpspec_sema::overrides::STRING_CALLBACK => {
+                use warpspec_sema::overrides::{JavaOverride, replace_string};
+                let [Ast::Str(name), r, s, t, body] = args else {
+                    unreachable!()
+                };
+                let id = JavaOverride::lookup("SequencesExt", name).expect("lowered callback");
+                let mut values = Vec::new();
+                for param in [r, s, t] {
+                    let value = self.ev(cx, env, param)?;
+                    values.push(
+                        self.const_cv(&value)
+                            .ok_or_else(|| crate::bundled::override_error(name))?,
+                    );
+                }
+                if let [CV::Str(r), CV::Str(s), CV::Str(t)] = values.as_slice() {
+                    let result = replace_string(id, r, s, t)
+                        .ok_or_else(|| crate::bundled::override_error(name))?;
+                    return Ok(V::C(CV::Str(result)));
+                }
+                return self.ev(cx, env, body);
+            }
             crate::bundled::JAVA_OVERRIDE => {
                 let (op, params) = match args {
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),

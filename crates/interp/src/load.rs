@@ -229,13 +229,7 @@ fn calls_runtime(e: &Expr) -> bool {
     if matches!(
         e,
         Expr::Builtin(
-            Bi::TlcGet
-                | Bi::TlcSet
-                | Bi::TlcGetAndSet
-                | Bi::RandomElement
-                | Bi::Print
-                | Bi::PrintT
-                | Bi::JavaTime,
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
             _
         )
     ) || matches!(e, Expr::Builtin(Bi::Java(j), _) if j.reach() != Reach::Pure)
@@ -791,7 +785,9 @@ fn load_inner(
         return Err(unsupported(msg));
     }
     let custom_overrides = opts.jvm.custom_override_classes();
-    if !custom_overrides.is_empty() {
+    if warpspec_sema::overrides::OverrideClasses::detect(&opts.jvm, None)
+        == warpspec_sema::overrides::OverrideClasses::CustomIndex
+    {
         return Err(unsupported(format!(
             "custom Java module override property -D{}={} is set, which the interpreter does not execute",
             warpspec_sema::OVERRIDES_PROPERTY,
@@ -851,7 +847,10 @@ fn load_inner(
         if let Some(n) = numeral {
             return Err(too_big(&n));
         }
-        let lowered = lowered.map_err(|e| e.to_string());
+        let mut lowered = lowered.map_err(|e| e.to_string());
+        if let Ok(m) = &mut lowered {
+            warpspec_sema::overrides::lower_callbacks(m);
+        }
         if let Ok(m) = &lowered {
             let mut inner: Vec<&Module> = m.inner.iter().collect();
             while let Some(x) = inner.pop() {
@@ -2010,7 +2009,11 @@ impl<'a> Loader<'a> {
                         let id = self.index[t] as usize;
                         let (om, on) = &self.origins[id];
                         !((STANDARD.contains(&om.as_str()) || self.standard.library.contains(om))
-                            && warpspec_sema::is_java_override(om, on))
+                            && warpspec_sema::overrides::installed(
+                                om,
+                                on,
+                                self.defs[id].params.len(),
+                            ))
                             && self.above_constant(&self.defs[id].body)
                     }) {
                         return Err(unsupported(format!(
@@ -2024,10 +2027,15 @@ impl<'a> Loader<'a> {
                     }
                     let v = self.cfg_value(value)?;
                     for t in targets {
-                        let (om, on) = &self.origins[self.index[&t] as usize];
+                        let id = self.index[&t] as usize;
+                        let (om, on) = &self.origins[id];
                         if !((STANDARD.contains(&om.as_str())
                             || self.standard.library.contains(om))
-                            && warpspec_sema::is_java_override(om, on))
+                            && warpspec_sema::overrides::installed(
+                                om,
+                                on,
+                                self.defs[id].params.len(),
+                            ))
                         {
                             self.consts.insert(t, v.clone());
                         }
@@ -2305,11 +2313,7 @@ impl<'a> Loader<'a> {
                 bi,
                 Bi::RandomElement
                     | Bi::Java(
-                        Java::RandomSubset
-                            | Java::RandomSetOfSubsets
-                            | Java::TestRandomSetOfSubsets
-                            | Java::RandomSubsetSet
-                            | Java::RandomSetOfSubsetsSet
+                        Java::RandomSubset | Java::RandomSetOfSubsets | Java::RandomSubsetSet
                     )
             )
         });
@@ -2679,7 +2683,11 @@ impl<'a> Loader<'a> {
                 .filter(|&id| {
                     let (om, on) = &self.origins[id];
                     (STANDARD.contains(&om.as_str()) || self.standard.library.contains(om))
-                        && warpspec_sema::is_java_override(om, on)
+                        && warpspec_sema::overrides::bypasses_body(
+                            om,
+                            on,
+                            self.defs[id].params.len(),
+                        )
                 })
                 .collect();
             let mut visited: HashSet<usize> = work.iter().copied().collect();
@@ -2694,7 +2702,11 @@ impl<'a> Loader<'a> {
                             let (tom, ton) = &self.origins[tid];
                             if !((STANDARD.contains(&tom.as_str())
                                 || self.standard.library.contains(tom))
-                                && warpspec_sema::is_java_override(tom, ton))
+                                && warpspec_sema::overrides::bypasses_body(
+                                    tom,
+                                    ton,
+                                    self.defs[tid].params.len(),
+                                ))
                             {
                                 helper_ids.push(tid);
                             }
@@ -2989,7 +3001,11 @@ impl<'a> Loader<'a> {
                             && !copy_ids.contains(&(id as OpId))
                             && (STANDARD.contains(&om.as_str())
                                 || self.standard.library.contains(om))
-                            && warpspec_sema::is_java_override(om, on)));
+                            && warpspec_sema::overrides::bypasses_body(
+                                om,
+                                on,
+                                self.defs[id].params.len(),
+                            )));
                 let globals = if use_java_g { &java_g } else { &g };
                 let body =
                     match crate::compile::java_def_body(globals.library, om, on, params, true) {
@@ -3576,7 +3592,7 @@ impl<'a> Loader<'a> {
                             }
                         }
                         Expr::Builtin(bi, _) => match bi {
-                            Bi::TlcGet | Bi::TlcSet | Bi::TlcGetAndSet => {
+                            Bi::TlcGet | Bi::TlcSet => {
                                 *ctx = true;
                                 *state_level = true;
                             }
@@ -3585,7 +3601,7 @@ impl<'a> Loader<'a> {
                             | Bi::RandomElement
                             | Bi::JavaTime
                             | Bi::DotDiGraph => *ctx = true,
-                            Bi::Java(Java::TlcTrace) => {
+                            Bi::Java(Java::Trace) => {
                                 *ctx = true;
                                 *state_level = true;
                             }
@@ -3680,7 +3696,7 @@ impl<'a> Loader<'a> {
         // order, than the root module's order tier 0 follows
         let writes = ops_reaching(
             &ops,
-            |bi| matches!(bi, Bi::Java(j) if j.reach() == Reach::Writes),
+            |bi| matches!(bi, Bi::Java(j) if j.reach() == Reach::Write),
         );
         if let Some(root) = self.modules.last() {
             for step in &startup.steps {
@@ -3845,7 +3861,6 @@ impl<'a> Loader<'a> {
                     bi,
                     Bi::TlcGet
                         | Bi::TlcSet
-                        | Bi::TlcGetAndSet
                         | Bi::RandomElement
                         | Bi::Print
                         | Bi::PrintT
@@ -3866,7 +3881,7 @@ impl<'a> Loader<'a> {
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let uses_trace = {
-            let leaf = |bi: &Bi| matches!(bi, Bi::Java(Java::TlcTrace));
+            let leaf = |bi: &Bi| matches!(bi, Bi::Java(Java::Trace));
             let hit = ops_reaching(&ops, leaf);
             init.iter()
                 .chain([&next])
@@ -3895,13 +3910,7 @@ impl<'a> Loader<'a> {
             let leaf = |bi: &Bi| {
                 matches!(
                     bi,
-                    Bi::Java(
-                        Java::RandomSubset
-                            | Java::RandomSetOfSubsets
-                            | Java::TestRandomSetOfSubsets
-                            | Java::RandomSubsetSet
-                            | Java::RandomSetOfSubsetsSet
-                    )
+                    Bi::Java(Java::RandomSubset | Java::RandomSetOfSubsets | Java::RandomSubsetSet)
                 )
             };
             let hit = ops_reaching(&ops, leaf);
@@ -5125,7 +5134,7 @@ fn has_effects(e: &Expr) -> bool {
 /// Whether `bi` is an operator with an effect [`op_effects`] looks for
 fn is_effect_bi(bi: &Bi) -> bool {
     match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet => true,
+        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
         Bi::Java(j) => j.reach() != Reach::Pure,
         _ => false,
     }
@@ -5151,7 +5160,7 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
         _ => None,
     };
     let changes = ops_reaching(ops, |bi| {
-        matches!(reach(bi), Some(Reach::Writes | Reach::Runs))
+        matches!(reach(bi), Some(Reach::Write | Reach::Process))
     });
     let changes_files = ops
         .iter()
@@ -5159,16 +5168,16 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
         .any(|(op, &c)| c && op.params.is_empty())
         || assumes.iter().any(|(_, e)| {
             expr_reaches(e, &changes, |bi| {
-                matches!(reach(bi), Some(Reach::Writes | Reach::Runs))
+                matches!(reach(bi), Some(Reach::Write | Reach::Process))
             })
         });
     let mut shows = ops_reaching(ops, |bi| match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet => true,
+        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
         // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
         // draw for an extending module is unobservable unless it also makes strings whose
         // interning order would shift; under -seed an extra draw would shift later draws
         Bi::RandomElement => seeded,
-        Bi::Java(j) => !matches!(j.reach(), Reach::Pure | Reach::Reads),
+        Bi::Java(j) => !matches!(j.reach(), Reach::Pure | Reach::Read),
         _ => false,
     });
     if !seeded {
@@ -5181,14 +5190,14 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
     if !changes_files {
         return shows;
     }
-    let reads = ops_reaching(ops, |bi| matches!(reach(bi), Some(Reach::Reads)));
+    let reads = ops_reaching(ops, |bi| matches!(reach(bi), Some(Reach::Read)));
     shows.iter().zip(&reads).map(|(&s, &r)| s || r).collect()
 }
 
 /// Whether `e` is an operator with an effect [`has_effects`] looks for
 fn is_effect(e: &Expr) -> bool {
     match e {
-        Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet, _) => true,
+        Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _) => true,
         Expr::Builtin(Bi::Java(op), _) => op.reach() != Reach::Pure,
         _ => false,
     }
@@ -5386,9 +5395,8 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
             bi,
             Bi::TlcGet
                 | Bi::TlcSet
-                | Bi::TlcGetAndSet
                 | Bi::Java(
-                    Java::TlcTrace | Java::CounterExample | Java::TlcCache | Java::PickSuccessor,
+                    Java::Trace | Java::CounterExample | Java::TlcCache | Java::PickSuccessor,
                 )
         )
     })
@@ -5407,7 +5415,6 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
             Expr::Builtin(bi, _) => match bi {
                 Bi::TlcGet
                 | Bi::TlcSet
-                | Bi::TlcGetAndSet
                 | Bi::DotDiGraph
                 | Bi::RandomElement
                 | Bi::Print
@@ -5458,7 +5465,6 @@ fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
         Expr::Builtin(bi, _) => match bi {
             Bi::TlcGet
             | Bi::TlcSet
-            | Bi::TlcGetAndSet
             | Bi::DotDiGraph
             | Bi::RandomElement
             | Bi::Print

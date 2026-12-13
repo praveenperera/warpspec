@@ -8,8 +8,7 @@ use warpspec_sema::overrides::{
     OverrideSupport, Unsupported, resolve_override,
 };
 use warpspec_sema::{
-    DeclId, JAVA_OVERRIDES, JAVA_STANDARD, JvmProfile, JvmProperties, Node, OverrideEntry,
-    OverrideKind,
+    DeclId, JAVA_STANDARD, JvmProfile, JvmProperties, Node, OverrideEntry, OverrideKind,
 };
 use warpspec_syntax::lower::{parse_module, spelling};
 use warpspec_syntax::standard_source;
@@ -44,23 +43,13 @@ fn unique_canonical_keys_round_trip_and_cover_shared_tables() {
         };
         assert_eq!(resolve(op.module, op.name, op.arity), expected, "{id:?}");
     }
-    for &(module, names) in JAVA_OVERRIDES {
-        for &name in names {
-            assert!(keys.contains(&(module, name)), "{module}!{name}");
-        }
-    }
     for &id in Java::ALL {
         let op = id.operator();
-        // the name-only table includes a register wrapper and omits two evaluation callbacks
-        match id {
-            Java::TlcGetAndSet => assert!(!id.direct()),
-            Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs => assert!(id.direct()),
-            _ => assert_eq!(
-                warpspec_sema::is_java_override(op.module, op.name),
-                id.direct(),
-                "{id:?}"
-            ),
-        }
+        assert_eq!(
+            warpspec_sema::is_java_override(op.module, op.name),
+            id.direct(),
+            "{id:?}"
+        );
     }
     for &module in JAVA_STANDARD {
         assert!(
