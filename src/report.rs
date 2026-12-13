@@ -359,11 +359,41 @@ impl Draft {
     /// Leaves a check that ended stopped with no part of an answer, once nothing after the
     /// search can change that: no trace, totals but a compiled stop's partial ones, simulation,
     /// interpreter verdict or print the search made. The finalizers' report stays only where
-    /// it says why they stopped the check. A search that ran out of room (`kind` capacity)
+    /// it says why they stopped the check. An encoding limit keeps its path and prints. A full table
     /// keeps what it printed on the way, as it printed it before it stopped
-    pub fn close_stop(&mut self, kind: crate::outcome::StopKind) {
+    pub fn close_stop(&mut self, verdict: &mut Verdict) {
+        let reported = verdict.reported();
+        match reported.as_ref() {
+            Verdict::Stopped(stop) => {
+                self.clear_trace();
+                if stop.kind != crate::outcome::StopKind::Capacity {
+                    self.prints.truncate(self.startup_prints);
+                }
+            }
+            Verdict::EncodingLimit(_) => {
+                // the path to the limit and its prints still describe the run
+                self.verification_trace = None;
+                self.lasso_trace = None;
+            }
+            Verdict::Passed(_)
+            | Verdict::Simulated
+            | Verdict::Built
+            | Verdict::Paused { .. }
+            | Verdict::Violated { .. }
+            | Verdict::Violations { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::PostconditionFailed { .. }
+            | Verdict::Error(_) => return,
+        }
+        // a continued search whose primary failure stopped the check has no final list or totals
+        if let std::borrow::Cow::Owned(stop) = reported {
+            *verdict = stop;
+        }
+        // only the typed fields below can describe a partial search
+        self.runner = None;
         self.init_replay = 0;
-        self.clear_trace();
         self.trace_bare_end = false;
         self.rebuild = None;
         self.view_error = None;
@@ -381,9 +411,6 @@ impl Draft {
         self.simulation = None;
         if self.tier0.as_ref().is_some_and(|t| t.outcome.answered()) {
             self.tier0 = None;
-        }
-        if kind != crate::outcome::StopKind::Capacity {
-            self.prints.truncate(self.startup_prints);
         }
         if !self
             .postcondition
@@ -1597,6 +1624,49 @@ mod tests {
         CheckStage, ContinuedRaise, EvalError, InitReported, IntError, InvariantReplay,
         KeepCallStack, OverflowAt, PrunedCause, Raised, TemporalFailure, Verdict,
     };
+
+    #[test]
+    fn a_late_stop_discards_the_runner_even_when_capacity_keeps_prints() {
+        use crate::outcome::{Stop, StopKind};
+
+        for kind in [
+            StopKind::Generation,
+            StopKind::Unsettled,
+            StopKind::Capacity,
+        ] {
+            let mut draft = Draft::new(None);
+            draft.runner = Some(serde_json::json!({
+                "violations": [{"name":"Late"}], "distinct": 600, "trace": [{"state":1}],
+                "checkpoint": {"dir":"pending"}, "simulation": {"states_generated":1}
+            }));
+            draft.set_startup_prints(vec!["startup".into()]);
+            draft.prints.push("search".into());
+            draft.close_stop(&mut Verdict::Stopped(Stop::new(kind, "stopped")));
+            assert_eq!(draft.runner, None);
+            if kind == StopKind::Capacity {
+                assert_eq!(draft.prints, ["startup", "search"]);
+            } else {
+                assert_eq!(draft.prints, ["startup"]);
+            }
+        }
+    }
+
+    #[test]
+    fn encoding_limit_keeps_the_path_and_prints_without_the_runner() {
+        use crate::outcome::OverflowSite;
+
+        let mut draft = Draft::new(None);
+        let path = serde_json::json!([{"state":1}]);
+        draft.trace = Some(path.clone());
+        draft.runner = Some(serde_json::json!({"trace":path, "violation":{"name":"Late"}}));
+        draft.prints.push("search".into());
+        draft.close_stop(&mut Verdict::EncodingLimit(OverflowSite::Invariant(
+            "Inv".into(),
+        )));
+        assert_eq!(draft.runner, None);
+        assert_eq!(draft.trace, Some(path));
+        assert_eq!(draft.prints, ["search"]);
+    }
 
     /// Limits every object schema that lists `properties` to those keys, matching `tests/schema.rs`
     fn close_schema(schema: &mut Value) {

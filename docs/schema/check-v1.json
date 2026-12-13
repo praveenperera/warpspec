@@ -124,7 +124,7 @@
     },
     "runner": {
       "type": ["object", "null"],
-      "description": "The runner's own JSON summary, for debugging; its shape is not part of this contract"
+      "description": "The runner summary for debugging. A stopped check sets this field to null. The summary format can change."
     },
     "alias": {
       "type": "object",

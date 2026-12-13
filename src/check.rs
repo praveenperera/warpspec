@@ -781,9 +781,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         if !unresolved(&verdict) {
             trace_output.apply(&pending, opts.simulate.is_some(), &mut draft, &mut verdict);
         }
-        if let Verdict::Stopped(stop) = &verdict {
-            draft.close_stop(stop.kind);
-        }
+        draft.close_stop(&mut verdict);
         drop(possible);
         draft.auto_widen = Some((log, widen::Room::of(&opts.generator)));
         draft.timings.total_s = start.elapsed().as_secs_f64();

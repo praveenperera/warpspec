@@ -3038,28 +3038,39 @@ pub(crate) fn parse_for_model(
         )),
         _ => Err(protocol_error("expected one summary")),
     };
-    let mut out = parsed.unwrap_or_else(|stop| RunnerOutcome {
-        verdict: stop.into(),
-        raw: None,
-        verification_trace: None,
-        then_deadlocked: false,
-        trace: None,
-        lasso_trace: None,
-        trace_text: None,
-        log: EyreReport::parse(stderr).before,
-        simulation: None,
-        stopped_dfid: None,
-        stopped_bfs: None,
-        prints: Vec::new(),
-        trace_rebuild: None,
-        level_overflow: false,
-    });
-    if !matches!(out.stopped_bfs, Some(StopTotals::Interrupted(_))) {
-        out.raw = raw.filter(|v| !v.as_object().is_some_and(serde_json::Map::is_empty));
-        out.verification_trace = verification_trace;
-    }
+    let summary = raw.filter(|v| !v.as_object().is_some_and(serde_json::Map::is_empty));
+    let mut out = match parsed {
+        Ok(DecodedRecord::Interrupted(out)) => out,
+        Ok(DecodedRecord::Whole(mut out)) => {
+            out.raw = summary;
+            out.verification_trace = verification_trace;
+            out
+        }
+        Err(stop) => RunnerOutcome {
+            verdict: stop.into(),
+            raw: summary,
+            verification_trace: None,
+            then_deadlocked: false,
+            trace: None,
+            lasso_trace: None,
+            trace_text: None,
+            log: EyreReport::parse(stderr).before,
+            simulation: None,
+            stopped_dfid: None,
+            stopped_bfs: None,
+            prints: Vec::new(),
+            trace_rebuild: None,
+            level_overflow: false,
+        },
+    };
     out.prints = runner_prints(stdout);
     out
+}
+
+/// Only a whole search owns the runner summary and its private verification trace
+enum DecodedRecord {
+    Whole(RunnerOutcome),
+    Interrupted(RunnerOutcome),
 }
 
 fn decode_record(
@@ -3068,7 +3079,7 @@ fn decode_record(
     stop: Option<&Value>,
     stderr: &str,
     sites: &[Site],
-) -> Result<RunnerOutcome, Stop> {
+) -> Result<DecodedRecord, Stop> {
     let bad = || protocol_error("malformed runner counts or trace");
     if v.get("init_generated").is_some_and(|n| !n.is_u64()) {
         return Err(bad());
@@ -3130,16 +3141,15 @@ fn decode_record(
         RunnerEnding::Paused(stats, checkpoint) => Verdict::Paused { stats, checkpoint },
         RunnerEnding::Continued(stats, failures) => {
             let list = v["violations"].as_array().ok_or_else(bad)?;
-            if let Some(Interrupted { at, pruned }) = interrupted(v, list, &failures, &stats, sites)
-            {
-                return Ok(stopped_at(at, pruned, Vec::new()));
+            if let Some(prefix) = interrupted(v, list, &failures, &stats, sites) {
+                return Ok(stopped_at(prefix.at, prefix.pruned));
             }
             let found = match Violations::new(failures)
                 .ok_or_else(bad)?
                 .settle(Counter::Compiled)
             {
                 Settled::Ran(found) => found,
-                Settled::Stopped(at) => return Ok(stopped_at(*at, None, Vec::new())),
+                Settled::Stopped(at) => return Ok(stopped_at(*at, None)),
             };
             trace = found.primary().trace.clone();
             Verdict::Violations {
@@ -3192,7 +3202,7 @@ fn decode_record(
     let then_deadlocked = (matches!(&verdict, Verdict::Error(e) if e.raised_before_deadlock())
         || matches!(&verdict, Verdict::EncodingLimit(OverflowSite::Next { .. })))
         && v.get("then_deadlocked") == Some(&Value::Bool(true));
-    Ok(RunnerOutcome {
+    Ok(DecodedRecord::Whole(RunnerOutcome {
         verdict,
         raw: None,
         verification_trace: None,
@@ -3207,7 +3217,7 @@ fn decode_record(
         trace_rebuild,
         then_deadlocked,
         level_overflow,
-    })
+    }))
 }
 
 /// Whether TLC's liveness step on the stopped state left its replay to run, as the runner's
@@ -3677,9 +3687,9 @@ fn deadlock_text(text: &str) -> Option<String> {
 }
 
 /// The outcome of a continued search that TLC's `-continue` stops at `at`: its verdict,
-/// trace and totals, never the whole search's, with the prints the search made
-fn stopped_at(at: StoppedAt, pruned: Option<&Value>, prints: Vec<String>) -> RunnerOutcome {
-    RunnerOutcome {
+/// trace and totals, never the whole search's
+fn stopped_at(at: StoppedAt, pruned: Option<&Value>) -> DecodedRecord {
+    DecodedRecord::Interrupted(RunnerOutcome {
         verdict: at.verdict,
         raw: pruned.map(|state| serde_json::json!({ "pruned_state": state })),
         verification_trace: None,
@@ -3690,11 +3700,11 @@ fn stopped_at(at: StoppedAt, pruned: Option<&Value>, prints: Vec<String>) -> Run
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: at.stop.map(StopTotals::Interrupted),
-        prints,
+        prints: Vec::new(),
         trace_rebuild: None,
         then_deadlocked: false,
         level_overflow: false,
-    }
+    })
 }
 
 /// All failures must parse, with either a single placed stop or no placement at all
@@ -4869,6 +4879,34 @@ mod tests {
             "{search:?}"
         );
         assert_eq!(search.exit_code(Mode::Exhaustive), 255);
+    }
+
+    #[test]
+    fn unplaced_effect_discards_the_whole_search_even_without_totals() {
+        let summary = serde_json::json!({
+            "init":1,"init_generated":1,"distinct":600,"generated_all":601,"depth":600,"seconds":0.01,
+            "verification_trace":[{"state":1}],
+            "status":"violations","violations":[
+                {"kind":"encoding_overflow","name":"Quit","states":1,"depth":511},
+                {"kind":"invariant","name":"Late","states":1,"depth":551}
+            ]
+        });
+        let site = Site {
+            id: 1,
+            kind: SiteKind::InvariantEffect,
+            at: "Quit".into(),
+            detail: "Quit".into(),
+        };
+        let out = parse_for_model(false, &summary.to_string(), "", &[site]);
+        assert!(matches!(
+            out.verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::Unsettled,
+                ..
+            })
+        ));
+        assert!(out.stopped_bfs.is_none());
+        assert!(out.raw.is_none() && out.verification_trace.is_none());
     }
 
     #[test]
