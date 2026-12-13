@@ -125,7 +125,7 @@ impl Machine<'_> {
                 "worker" => Ok(Value::Int(self.prog.workers.into())),
                 "seed" => self
                     .prog
-                    .seed
+                    .simulation_seed
                     .map(|s| long(s as i64))
                     .ok_or_else(|| unknown("seed", "-seed N")),
                 "sched" => Ok(Value::Str(i.atom("random"))),

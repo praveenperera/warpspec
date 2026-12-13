@@ -981,7 +981,16 @@ pub(super) fn check(
         fair,
     };
     let inits = p.inits(&clock.m.memory)?;
-    let scc = search(&p, &rules, &inits, g.view, false, None, &mut clock)?;
+    // LiveCheck checks the first component completed along a simulated walk
+    let scc = search(
+        &p,
+        &rules,
+        &inits,
+        g.view || m.prog.simulate_mode,
+        false,
+        None,
+        &mut clock,
+    )?;
     if !scc.found_any {
         return Ok(None);
     }

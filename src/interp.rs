@@ -959,9 +959,7 @@ fn run(
             }
         },
         fp: opts.generator.fp.map(crate::generator::FpIndex::get),
-        seed: opts
-            .seed
-            .or_else(|| opts.simulate.as_ref().map(|s| s.seed.bits())),
+        seed: opts.seed,
         workers: opts.generator.workers.get(),
         coverage: allow_modes && opts.diagnostics.coverage,
         dump: dump_opt,
@@ -977,6 +975,7 @@ fn run(
             traces: sim_plan.traces,
             depth: sim_plan.depth,
             seed: sim_plan.rng_seed(),
+            startup_seed: sim_plan.seed.bits(),
             replay: opts.replay,
             refuse_draws: matches!(sim_plan.seed, crate::runner::SimSeed::Tlc(_)),
             file: sim_plan.file.clone(),
@@ -1055,6 +1054,7 @@ fn run(
         report.simulation = Some(crate::report::Simulation {
             plan: sim_plan.clone(),
             run: Some(crate::outcome::SimRun {
+                temporal_checks: r.stats.temporal_checks as u64,
                 traces_completed: r.stats.traces_completed,
                 states_generated: r.stats.states_generated,
                 max_depth_reached: r.stats.max_depth_reached,

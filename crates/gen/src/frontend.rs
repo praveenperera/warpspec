@@ -604,7 +604,7 @@ fn load(
     for e in m.extends.clone() {
         load(sources, &e, out, uses, skipped)?;
     }
-    for inst in m.instances.clone() {
+    for (instance_index, inst) in m.instances.clone().into_iter().enumerate() {
         let mut inst = inst;
         let mut group = Vec::new();
         // an INSTANCE the model never uses may fail to lower or expand; skip it then, as SANY
@@ -852,6 +852,7 @@ fn load(
                 }
                 m.wrapped_by.extend(wrapped);
                 m.internal_refs.extend(x.internal_refs);
+                m.record_instance_order(instance_index, &group, &x.defs, &prefix);
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }

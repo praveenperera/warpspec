@@ -876,7 +876,7 @@ impl<'p> Machine<'p> {
         memory: MemoryLimit,
         stack: usize,
     ) -> Self {
-        let run_seed = prog.seed.unwrap_or_else(|| {
+        let run_seed = prog.simulation_seed.or(prog.seed).unwrap_or_else(|| {
             use std::hash::{BuildHasher, Hasher};
             std::collections::hash_map::RandomState::new()
                 .build_hasher()

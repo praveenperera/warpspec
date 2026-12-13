@@ -141,7 +141,8 @@ pub fn simulate(
         .name("warpspec-interp-sim".into())
         .stack_size(stack)
         .spawn(move || {
-            let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
+            let mut prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
+            prog.simulation_seed = Some(sim.startup_seed);
             simulate::run(&prog, &sim, limits, stack)
         });
     match worker {

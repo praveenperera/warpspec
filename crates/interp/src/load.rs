@@ -70,7 +70,8 @@ pub(crate) struct SpecLoc {
 #[derive(Clone, Debug)]
 pub(crate) struct InitSource {
     pub text: String,
-    pub stack: String,
+    pub stack: Vec<String>,
+    pub literal: bool,
 }
 
 /// One action/predicate/variable entry inside `TLCGet("spec")`.
@@ -111,7 +112,7 @@ pub struct Program {
     /// TLC reports once it has checked `spec_checks`
     pub(crate) init: Option<Expr>,
     pub(crate) init_sources: Vec<InitSource>,
-    pub(crate) product_source: Option<String>,
+    pub(crate) fingerprint_source: Option<String>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
@@ -164,6 +165,8 @@ pub struct Program {
     pub(crate) fp: Option<u8>,
     /// TLC's `-seed` ([`Options::seed`])
     pub(crate) seed: Option<u64>,
+    /// The simulator also knows the seed when the user supplied none
+    pub(crate) simulation_seed: Option<u64>,
     /// TLC's `-workers` ([`Options::workers`])
     pub(crate) workers: u32,
     /// The model values the cfg defines, which CBOR's decoder reads back
@@ -1156,7 +1159,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
     let mut copied: Vec<Range<usize>> = Vec::new();
     // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
     let mut imported: Vec<String> = Vec::new();
-    for inst in m.instances.clone() {
+    for (instance_index, inst) in m.instances.clone().into_iter().enumerate() {
         let key = if inst.name.is_empty() {
             inst.module.clone()
         } else {
@@ -1252,6 +1255,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                 }
                 m.wrapped_by.extend(wrapped);
                 m.internal_refs.extend(x.internal_refs);
+                m.record_instance_order(instance_index, &group, &x.defs, &prefix);
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -2389,7 +2393,14 @@ impl<'a> Loader<'a> {
                 });
                 at += 1;
             }
-            for (id, d) in self.defs.iter().enumerate() {
+            for d in m.startup_defs() {
+                let Some(&id) = self.index.get(&d.name) else {
+                    continue;
+                };
+                let id = id as usize;
+                if !Rc::ptr_eq(d, &self.defs[id]) {
+                    continue;
+                }
                 // a theorem's or assumption's statement is no operator definition, which alone
                 // TLC computes
                 if self.homes[id] != Some(mi) || !d.params.is_empty() || self.is_statement(m, d) {
@@ -3293,15 +3304,13 @@ impl<'a> Loader<'a> {
         // print or set a register computing Init is left to the compiled tier. With no Init
         // TLC passes where the cfg lists no INVARIANT or PROPERTY and otherwise reads each by
         // its level, which the interpreter leaves to the compiled tier
-        let product_source = spec_init_names.as_deref().and_then(|names| {
+        let fingerprint_source = spec_init_names.as_deref().and_then(|names| {
             let [name] = names else { return None };
             let (_, def) = self.def_named(name)?;
             let Ast::Bin("=", _, rhs) = &def.body else {
                 return None;
             };
-            matches!(**rhs, Ast::Product(_))
-                .then(|| self.locate(rhs))
-                .flatten()
+            self.locate(rhs)
         });
         let cfg_has_init = cfg.specification.is_some() || cfg.init.is_some();
         let (init, next) = if self.var_names.is_empty() {
@@ -3945,6 +3954,7 @@ impl<'a> Loader<'a> {
             effects: opts.effects,
             fp: opts.fp,
             seed: opts.seed,
+            simulation_seed: None,
             workers: opts.workers,
             model_values,
             model_order,
@@ -3962,7 +3972,7 @@ impl<'a> Loader<'a> {
             ops,
             init,
             init_sources,
-            product_source,
+            fingerprint_source,
             next,
             invariants,
             spec_checks,
@@ -4006,19 +4016,30 @@ impl<'a> Loader<'a> {
             Ast::Ident(n) => &self.def_named(n)?.1.body,
             _ => a,
         };
-        let (module, r) = self
-            .defs
-            .iter()
-            .zip(&self.origins)
-            .find_map(|(d, (m, n))| {
-                let path = lower::ast_path(&d.body, target)?;
-                Some((m, lower::expr_range(self.parsed.get(m)?, n, &path)?))
-            })?;
-        let stack = format!(
-            "Line {}, column {} to line {}, column {} in {module}",
-            r.begin_line, r.begin_col, r.end_line, r.end_col
-        );
-        Some(InitSource { text, stack })
+        let position = |target: &Ast| {
+            let (module, r) = self
+                .defs
+                .iter()
+                .zip(&self.origins)
+                .find_map(|(d, (m, n))| {
+                    let path = lower::ast_path(&d.body, target)?;
+                    Some((m, lower::expr_range(self.parsed.get(m)?, n, &path)?))
+                })?;
+            let stack = format!(
+                "Line {}, column {} to line {}, column {} in {module}",
+                r.begin_line, r.begin_col, r.end_line, r.end_col
+            );
+            Some(stack)
+        };
+        let mut stack = vec![position(target)?];
+        if let Ast::And(xs) = target {
+            stack.extend(xs.iter().filter_map(position));
+        }
+        Some(InitSource {
+            text,
+            stack,
+            literal: matches!(a, Ast::Num(_) | Ast::Str(_)),
+        })
     }
 
     /// Source location metadata for operator definition `name` in `TLCGet("spec")`.
@@ -5970,6 +5991,7 @@ mod tests {
                 traces: 1,
                 depth: 2,
                 seed: 1,
+                startup_seed: 1,
                 replay: None,
                 refuse_draws: false,
                 file: None,

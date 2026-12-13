@@ -839,7 +839,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     && let Some(source) = sources.get(i)
                 {
                     let assigned = !self.next.is_empty() && self.next.iter().all(Option::is_some);
-                    let message = if assigned {
+                    let nested = assigned || !source.literal;
+                    let message = if nested {
                         format!(
                             "In computing initial states, TLC expected a boolean expression,\nbut instead found {value}.\n{}",
                             source.text
@@ -850,17 +851,13 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                             source.text
                         )
                     };
-                    let stack = if assigned {
-                        &sources[i.saturating_sub(1)]
-                    } else {
-                        source
-                    };
                     self.m
                         .init_diagnostic
                         .replace(Some(crate::check::InitDiagnostic::Predicate {
                             message: message.clone(),
-                            stack: stack.stack.clone(),
-                            assigned,
+                            stack: Vec::new(),
+                            nested,
+                            prints: Vec::new(),
                         }));
                     return Err(Fault::eval(message));
                 }
@@ -1025,7 +1022,28 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     fn go(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        // only initial predicates entered before allAssigned are on CallStackTool’s stack
+        let building = self.init
+            && !self.m.prog.init_sources.is_empty()
+            && self.next.iter().any(Option::is_none);
         let r = self.step(e, env, k, act);
+        if building
+            && r.is_err()
+            && let Some(crate::check::InitDiagnostic::Predicate { stack, .. }) =
+                self.m.init_diagnostic.borrow_mut().as_mut()
+            && let Some(root) = self.m.prog.init.as_ref()
+        {
+            let sources = &self.m.prog.init_sources;
+            let parts = match root {
+                Expr::And(xs) if sources.len() > 1 => xs.as_slice(),
+                _ => std::slice::from_ref(root),
+            };
+            if let Some(i) = parts.iter().position(|p| std::ptr::eq(p, e))
+                && let Some(source) = sources.get(i)
+            {
+                stack.splice(0..0, source.stack.iter().cloned());
+            }
+        }
         if r.is_err() && self.failed_in.is_none() {
             self.failed_in = Some(act.name.clone());
             self.failed_split = Some(act.split);

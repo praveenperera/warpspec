@@ -261,8 +261,9 @@ pub enum InitDiagnostic {
     /// A non-boolean conjunct, before or after all variables were assigned
     Predicate {
         message: String,
-        stack: String,
-        assigned: bool,
+        stack: Vec<String>,
+        nested: bool,
+        prints: Vec<Vec<String>>,
     },
     /// An initial value failed to fingerprint after Init produced the state
     Fingerprint { state: String, source: String },
@@ -2905,7 +2906,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 .as_mut()
                 .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
             m.stage.set(crate::eval::Stage::Init);
+            let before = m.prints.borrow().len();
             let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+            // ModelChecker repeats Init with CallStackTool, including its PrintT output
+            if let Some(InitDiagnostic::Predicate { prints, .. }) =
+                m.init_diagnostic.borrow_mut().as_mut()
+            {
+                *prints = m.prints.borrow_mut().split_off(before);
+            }
             m.stage.set(crate::eval::Stage::Search);
             out
         };
@@ -4605,28 +4613,31 @@ impl<'m, 'p> Search<'m, 'p> {
                     Err(f)
                         if self.prog.view.is_none()
                             && self.prog.symmetry.is_none()
-                            && self.prog.product_source.is_some()
+                            && self.prog.fingerprint_source.is_some()
                             && t.len() == 1
-                            && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_)))
+                            && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_) | value::Lazy::FunSet(..) | value::Lazy::RecSet(_) | value::Lazy::Subset(_)))
                             && matches!(f, Fault::Eval(_)) =>
                     {
                         let Value::Lazy(l) = &t[0] else {
                             unreachable!()
                         };
-                        let value::Lazy::Product(sets) = &**l else {
-                            unreachable!()
+                        let shown = match &**l {
+                            value::Lazy::Product(sets) => format!(
+                                "({})",
+                                sets.iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(r" \X ")
+                            ),
+                            value::Lazy::FunSet(d, c) => format!("[{d} -> {c}]"),
+                            _ => t[0].to_string(),
                         };
-                        let product = sets
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" \\X ");
-                        let state = format!("{} = ({product})", self.prog.vars[0]);
+                        let state = format!("{} = {shown}", self.prog.vars[0]);
                         self.m
                             .init_diagnostic
                             .replace(Some(InitDiagnostic::Fingerprint {
                                 state,
-                                source: self.prog.product_source.clone().unwrap(),
+                                source: self.prog.fingerprint_source.clone().unwrap(),
                             }));
                         return Err(f);
                     }

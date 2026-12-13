@@ -285,6 +285,9 @@ pub struct Module {
     pub variables: Vec<String>,
     /// The definitions, in order; a recursive function definition is two (see [`lower`])
     pub defs: Vec<Rc<Def>>,
+    /// Source positions of appended INSTANCE copies, indexed by definition
+    pub instance_order: Vec<Option<(usize, usize)>>,
+
     /// The ASSUMEs, in order
     pub assumes: Vec<Assume>,
     /// Where the right-hand side of each operator definition written in this module is, by
@@ -620,5 +623,91 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
             let g = f(g);
             Ast::App(b(g), all(args, f))
         }
+    }
+}
+
+impl Module {
+    /// Record the declaration position before appending an expansion. Scope resolution
+    /// still uses the contiguous copy ranges, but TLC evaluates copies in source order
+    pub fn record_instance_order(
+        &mut self,
+        instance: usize,
+        group: &[Module],
+        copies: &[Rc<Def>],
+        prefix: &str,
+    ) {
+        if self.instance_order.is_empty() {
+            let positions: HashMap<_, _> = self
+                .decls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| match d {
+                    Decl::Sym { name, .. } => Some((name.as_str(), i)),
+                    _ => None,
+                })
+                .collect();
+            self.instance_order = self
+                .defs
+                .iter()
+                .map(|d| {
+                    Some((
+                        positions
+                            .get(d.name.as_str())
+                            .copied()
+                            .unwrap_or(usize::MAX),
+                        0,
+                    ))
+                })
+                .collect();
+        }
+        let at = self
+            .decls
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| matches!(d, Decl::Instance { .. }))
+            .nth(instance)
+            .map_or(usize::MAX, |(i, _)| i);
+        // LOCAL operators remain callable from the copied bodies, but SANY does not
+        // export them or the synthetic WITH bindings as definitions of the caller
+        let exported: HashMap<_, _> = group
+            .iter()
+            .flat_map(|m| {
+                let local: std::collections::HashSet<_> = m
+                    .decls
+                    .iter()
+                    .filter_map(|d| match d {
+                        Decl::Sym {
+                            name, local: true, ..
+                        } => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                m.startup_defs()
+                    .into_iter()
+                    .filter(move |d| !local.contains(d.name.as_str()))
+            })
+            .enumerate()
+            .map(|(i, d)| (d.name.as_str(), i))
+            .collect();
+        self.instance_order.extend(copies.iter().map(|d| {
+            let name = d.name.strip_prefix(prefix)?;
+            exported.get(name).map(|&i| (at, i))
+        }));
+    }
+
+    /// Operator definitions in TLC's startup evaluation order
+    pub fn startup_defs(&self) -> Vec<&Rc<Def>> {
+        let mut defs: Vec<_> = self.defs.iter().enumerate().collect();
+        if !self.instance_order.is_empty() {
+            defs.retain(|(i, _)| !matches!(self.instance_order.get(*i), Some(None)));
+            defs.sort_by_key(|(i, _)| {
+                self.instance_order
+                    .get(*i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or((usize::MAX, 0))
+            });
+        }
+        defs.into_iter().map(|(_, d)| d).collect()
     }
 }

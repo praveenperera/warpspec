@@ -2010,6 +2010,12 @@ impl Builtins {
             return Ok(v);
         }
         let v = match (self.config.seed, s) {
+            (_, CV::Set(xs))
+                if xs.iter().any(|x| matches!(x, CV::Int(_)))
+                    && xs.iter().any(|x| matches!(x, CV::Bool(_))) =>
+            {
+                return self.lost_draw("RandomElement");
+            }
             (Seed::Random, _) => self.draw(s)?,
             (_, CV::Set(xs))
                 if !xs.is_empty() && xs.iter().all(|x| matches!(x, CV::Int(_) | CV::Bool(_))) =>

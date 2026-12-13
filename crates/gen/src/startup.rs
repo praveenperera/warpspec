@@ -1061,7 +1061,7 @@ fn startup_plan<'g>(
             subs.iter()
                 .map(|&(_, by, _)| StartupStep::Substitute { by }),
         );
-        for d in &m.defs {
+        for d in m.startup_defs() {
             // a definition a later module overrides is not the one TLC computes under its name,
             // and a theorem's or assumption's statement is no operator definition, which alone
             // TLC computes

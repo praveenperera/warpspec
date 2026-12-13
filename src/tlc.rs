@@ -1789,6 +1789,18 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         true => stats.or(draft.stopped_dfid.as_ref()),
         false => stats,
     };
+    if let Some(run) = draft.simulation.as_ref().and_then(|sim| sim.run.as_ref())
+        && run.temporal_checks > 0
+    {
+        out.push(Msg::new(
+            2212,
+            Class::Info,
+            format!(
+                "Implied-temporal checking--satisfiability problem has {} branches.",
+                run.temporal_checks
+            ),
+        ));
+    }
     if searched && dfid {
         // TLC's depth-first search announces Init only once it is done
         if let (false, Some(s)) = (live.init, counted) {
@@ -1930,15 +1942,23 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                     out.push(Msg::new(2102, Class::Error, format!("{reason}.\nWhile working on the initial state:\n{state}\n")));
                     out.push(Msg::new(2147, Class::Error, format!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) {source}\n\nReason:\n{reason}.")));
                 }
-                InitDiagnostic::Predicate { message, stack, assigned } => {
+                InitDiagnostic::Predicate { message, stack, nested, prints } => {
+                    let emit = |out: &mut Lines| {
+                        for args in prints {
+                            out.push(Line::Output(args.iter().map(|v|warpspec_host::rt::ppr(v)).collect::<Vec<_>>().join("  ")));
+                        }
+                    };
+                    emit(out);
                     let mut msg = Msg::new(CODE_GENERAL, Class::Error, "");
-                    if *assigned {
+                    if *nested {
                         msg.nested.push(Msg::new(2247, Class::Info, message));
                     } else {
                         msg.text.clone_from(message);
                     }
                     out.push(msg);
-                    out.push(Msg::new(2103, Class::Error, format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n0. {stack}\n\n")));
+                    emit(out);
+                    let stack = stack.iter().enumerate().map(|(i,s)|format!("{i}. {s}")).collect::<Vec<_>>().join("\n");
+                    out.push(Msg::new(2103, Class::Error, format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{stack}\n\n")));
                 }
             }
         }
@@ -1986,19 +2006,18 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     {
         // TLC's simulator closes with its totals whether or not a behavior failed, under
         // -tool after repeating its progress report, as the toolbox reads them from that
+        let progress = || {
+            sim_progress_tool(
+                run.states_generated,
+                run.traces_completed.saturating_add(u64::from(matches!(
+                    verdict,
+                    Verdict::LivenessViolated { .. }
+                ))),
+                &now,
+            )
+        };
         if inv.tool {
-            out.push(Msg::new(
-                2209,
-                Class::Info,
-                sim_progress_tool(
-                    run.states_generated,
-                    run.traces_completed.saturating_add(u64::from(matches!(
-                        verdict,
-                        Verdict::LivenessViolated { .. }
-                    ))),
-                    &now,
-                ),
-            ));
+            out.push(Msg::new(2209, Class::Info, progress()));
         }
         out.push(Msg::new(
             2210,
@@ -2008,6 +2027,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 run.states_generated, sim.plan.seed, sim.plan.aril
             ),
         ));
+        if inv.tool && run.temporal_checks > 0 {
+            out.push(Msg::new(2209, Class::Info, progress()));
+        }
     } else if let Some(s) = counted
         && dfid
     {

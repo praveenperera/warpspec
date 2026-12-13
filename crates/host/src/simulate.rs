@@ -1002,6 +1002,7 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
             "init": P::init().len(), "seconds": secs,
             "simulation": {
                 "seed": plan.seed, "traces": plan.traces, "depth": plan.depth,
+                "temporal_checks": if props { live.checks.len() } else { 0 },
                 "traces_completed": t.completed, "states_generated": generated,
                 "max_depth_reached": t.max_depth,
                 "mean_depth": if t.completed == 0 { 0.0 } else { t.steps as f64 / t.completed as f64 },

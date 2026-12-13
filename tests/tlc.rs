@@ -7788,3 +7788,194 @@ fn startup_simulated_liveness_checks_each_completed_behavior() {
         );
     }
 }
+
+#[test]
+fn startup_instance_copies_draw_at_their_declaration() {
+    for (defs, tuple, expected) in [
+        (
+            "I == INSTANCE Lib WITH K <- 1000\nB == RandomElement(1..1000)",
+            "<<I!L, B>>",
+            "<<731, 411>>",
+        ),
+        (
+            "B == RandomElement(1..1000)\nINSTANCE Lib WITH K <- 1000\nC == RandomElement(1..1000)",
+            "<<B, L, C>>",
+            "<<731, 411, 208>>",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Lib.tla"), "---- MODULE Lib ----\nEXTENDS Naturals, TLC\nCONSTANT K\nL == RandomElement(1..K)\nLOCAL Hidden == RandomElement(1..1000)\n====\n").unwrap();
+        std::fs::write(dir.path().join("M.tla"),format!("---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{defs}\nInit == x = {tuple}\nNext == x' = x\nInv == x # {expected}\n====\n")).unwrap();
+        std::fs::write(
+            dir.path().join("M.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        let args = ["-seed", "1", "-workers", "1", "M"];
+        let verify = |out: Output| {
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{text}");
+            assert!(text.contains(&format!("x = {expected}")), "{text}");
+        };
+        if let Some(cp) = tlc_with_community_modules() {
+            verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args));
+        }
+        for backend in ["interp", "auto", "jit", "rustc"] {
+            verify(tlc_on(backend, dir.path(), &args));
+        }
+    }
+}
+
+#[test]
+fn startup_mixed_set_is_not_a_seeded_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("M.tla"),"---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nB == RandomElement({1, TRUE})\nInit == x = B\nNext == x' = x\n====\n").unwrap();
+    std::fs::write(dir.path().join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    let args = ["-seed", "1", "M"];
+    if let Some(cp) = tlc_with_community_modules() {
+        let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
+        assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+        assert!(stdout(&out).contains("Attempted to compare boolean TRUE with non-boolean: 1"));
+    }
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        let out = tlc_on(backend, dir.path(), &args);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {}", stdout(&out));
+    }
+}
+
+#[test]
+fn startup_simulation_reports_the_first_completed_component() {
+    for (step, property, last) in [
+        ("x' = x + 1", "[]<>(x < 3)", 5),
+        ("x < 2 /\\ x' = x + 1", "<>(x = 5)", 2),
+    ] {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == {step}\nP == {property}\n====\n"
+        );
+        startup_case(
+            &module,
+            "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            &[
+                "-tool",
+                "-simulate",
+                "num=2",
+                "-depth",
+                "5",
+                "-seed",
+                "1",
+                "M",
+            ],
+            13,
+            |text| {
+                assert!(text.contains("STARTMSG 2212:0"), "{text}");
+                assert_eq!(text.matches("STARTMSG 2209:0").count(), 2, "{text}");
+                assert!(
+                    text.contains(&format!("The number of states generated: {}", last + 1)),
+                    "{text}"
+                );
+                for i in 0..=last {
+                    assert!(text.contains(&format!("\nx = {i}\n")), "{text}");
+                }
+                assert!(
+                    text.contains(&format!("STARTMSG 2218:4 @!@!@\n{}: Stuttering", last + 2)),
+                    "{text}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn startup_specification_reports_the_active_init_stack() {
+    for (prefix, stack) in [
+        (
+            "(1 + 1) /\\ Init",
+            "0. Line 7, column 10 to line 7, column 14 in M",
+        ),
+        (
+            "I2 /\\ (1 + 1) /\\ Init",
+            "0. Line 6, column 7 to line 6, column 11 in M\n1. Line 7, column 16 to line 7, column 20 in M",
+        ),
+        (
+            "Init /\\ I2 /\\ (1 + 1)",
+            "0. Line 4, column 9 to line 4, column 22 in M\n1. Line 4, column 9 to line 4, column 13 in M\n2. Line 4, column 18 to line 4, column 22 in M",
+        ),
+    ] {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x, y\nInit == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nI2 == x = 0\nSpec == {prefix} /\\ [][Next]_<<x, y>>\n====\n"
+        );
+        startup_case(
+            &module,
+            "SPECIFICATION Spec\n",
+            &["-tool", "M"],
+            75,
+            |text| {
+                assert!(
+                    text.contains("STARTMSG 2247:0") && text.contains("but instead found 2."),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(stack)
+                        && text.contains("0 states generated, 0 distinct states found"),
+                    "{text}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn startup_function_set_fingerprint_reports_both_frames() {
+    startup_case(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = [1..4 -> 1..2]\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        &["-tool", "-maxSetSize", "11", "M"],
+        75,
+        |text| {
+            for frame in [
+                "STARTMSG 2102:1",
+                "x = [1..4 -> 1..2]",
+                "STARTMSG 2147:1",
+                "0) line 4, col 13 to line 4, col 26 of module M",
+                "1 states generated, 0 distinct states found",
+            ] {
+                assert!(text.contains(frame), "{text}");
+            }
+        },
+    );
+}
+
+#[test]
+fn startup_init_replay_prints_before_the_stack() {
+    startup_case(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == PrintT(\"hello\") /\\ x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_x /\\ (1 + 1)\n====\n",
+        "SPECIFICATION Spec\n",
+        &["-tool", "M"],
+        75,
+        |text| {
+            assert_eq!(text.matches("\"hello\"").count(), 2, "{text}");
+            assert!(
+                text.contains("\"hello\"\n@!@!@STARTMSG 1000:1")
+                    && text.contains("\"hello\"\n@!@!@STARTMSG 2103:1"),
+                "{text}"
+            );
+            assert!(
+                text.contains("2. Line 4, column 28 to line 4, column 32 in M"),
+                "{text}"
+            );
+        },
+    );
+}
+
+#[test]
+fn startup_picked_simulation_seed_does_not_forbid_randomization() {
+    startup_case(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC, Randomization, FiniteSets\nVARIABLE x\nB == RandomElement({\"a\", \"b\"})\nC == RandomSubset(1, 1..3)\nASSUME Cardinality(C) = 1\nInit == x = B\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        &["-simulate", "num=1", "-depth", "2", "M"],
+        0,
+        |text| {
+            assert!(text.contains("The number of states generated: 3"), "{text}");
+        },
+    );
+}
