@@ -875,7 +875,7 @@ P == x' = 0
     }
 }
 
-/// `warpspec check --simulate --seed 1` preserves explicit seed provenance and refuses fixed-seed
+/// `warpspec check --simulate --seed 1` preserves explicit seed provenance and reproduces fixed-seed
 /// `RandomElement` draws identically to `warpspec tlc -simulate -seed 1` (TLC 2026.11.28:
 /// `SeedVerdict` with `-seed 1` draws 731 and exits 12)
 #[test]
@@ -896,15 +896,9 @@ fn check_simulate_preserves_explicit_seed_provenance() {
             spec,
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("RandomElement under -seed 1"),
-            "{b}: {v}"
-        );
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(v["trace"][0]["tla"]["x"], "731", "{b}: {v}");
         // without --seed, warpspec picks a random seed and is not refused
         let out = run(&[
             "check",

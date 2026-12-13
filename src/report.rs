@@ -215,6 +215,8 @@ pub struct Draft {
     /// TLC's totals where a failure stopped a breadth-first search: tier 0's at the failure,
     /// a compiled search's, or why warpspec cannot give them
     pub stopped_bfs: Option<crate::outcome::StopTotals>,
+    /// TLC's initial-state error detail from replay
+    pub init_diagnostic: Option<warpspec_interp::InitDiagnostic>,
     /// Generated initial states reported by the runner's summary, when present
     pub init_generated: Option<u64>,
     /// What `--coverage` and `--dump-dot` reported
@@ -289,6 +291,7 @@ impl Draft {
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
+            init_diagnostic: None,
             init_generated: None,
             diagnostics: Diagnostics::default(),
             alias: None,
@@ -322,6 +325,7 @@ impl Draft {
         self.rebuild = None;
         self.view_error = None;
         self.stopped_bfs = None;
+        self.init_diagnostic = None;
         self.alias = None;
         self.postcondition = None;
         self.trace_dumps.clear();
@@ -1044,6 +1048,12 @@ pub(crate) fn coverage_names(
     draft: &Draft,
     c: &crate::outcome::Coverage,
 ) -> Vec<(String, Option<String>)> {
+    let (info, init) = action_locations(draft);
+    coverage_locations(c, info, init)
+}
+
+/// The actions named by coverage and simulated counterexamples
+pub(crate) fn action_locations(draft: &Draft) -> (crate::trace_dump::SpecInfo, Option<String>) {
     let info = draft
         .spec
         .as_deref()
@@ -1058,6 +1068,14 @@ pub(crate) fn coverage_names(
         (None, Some(spec)) => info.initial_predicate(spec.as_str()).map(str::to_string),
         (None, None) => None,
     });
+    (info, init)
+}
+
+fn coverage_locations(
+    c: &crate::outcome::Coverage,
+    info: crate::trace_dump::SpecInfo,
+    init: Option<String>,
+) -> Vec<(String, Option<String>)> {
     c.actions
         .iter()
         .enumerate()

@@ -825,7 +825,47 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     ) -> R<bool> {
         let b = {
             let cx = self.cx();
-            self.m.bool(e, env, &cx)?
+            let value = self.m.eval(e, env, &cx)?;
+            if self.init
+                && !matches!(value, Value::Bool(_))
+                && let Some(root) = self.m.prog.init.as_ref()
+            {
+                let sources = &self.m.prog.init_sources;
+                let parts = match root {
+                    Expr::And(xs) if sources.len() > 1 => xs.as_slice(),
+                    _ => std::slice::from_ref(root),
+                };
+                if let Some(i) = parts.iter().position(|p| std::ptr::eq(p, e))
+                    && let Some(source) = sources.get(i)
+                {
+                    let assigned = !self.next.is_empty() && self.next.iter().all(Option::is_some);
+                    let message = if assigned {
+                        format!(
+                            "In computing initial states, TLC expected a boolean expression,\nbut instead found {value}.\n{}",
+                            source.text
+                        )
+                    } else {
+                        format!(
+                            "The init state relation is not a boolean expression.\n{}",
+                            source.text
+                        )
+                    };
+                    let stack = if assigned {
+                        &sources[i.saturating_sub(1)]
+                    } else {
+                        source
+                    };
+                    self.m
+                        .init_diagnostic
+                        .replace(Some(crate::check::InitDiagnostic::Predicate {
+                            message: message.clone(),
+                            stack: stack.stack.clone(),
+                            assigned,
+                        }));
+                    return Err(Fault::eval(message));
+                }
+            }
+            value.as_bool()?
         };
         if b { self.proceed(k, act) } else { Ok(true) }
     }

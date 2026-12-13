@@ -938,6 +938,7 @@ pub(crate) fn run_startup<'a>(
     }
     run(&root);
     g.startup_pending.borrow_mut().clear();
+    g.builtins.check_draw_order().map_err(|m| eyre!(m))?;
     Ok(per_use)
 }
 

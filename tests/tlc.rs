@@ -6038,10 +6038,10 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
             "crates/interp/tests/specs/StringProductBound",
             [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
         ),
-        // TLC raises 75 with 1 generated; the fingerprint error is not modeled, so stop
+        // TLC fingerprints the product only after it has counted the initial state
         (
             "crates/interp/tests/specs/StateProductBound",
-            [("auto", 1), ("interp", 1), ("jit", 1), ("rustc", 1)],
+            [("auto", 75), ("interp", 75), ("jit", 75), ("rustc", 75)],
         ),
         (
             "crates/interp/tests/specs/RangeBound",
@@ -6068,6 +6068,30 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
                 Some(code),
                 "{spec_path} ({backend}): {text}"
             );
+            if spec_path.ends_with("/StateProductBound") {
+                let f = frames(&text);
+                let reason = "Attempted to construct a set with too many elements (>11).";
+                assert!(
+                    f.contains(&(
+                        2102,
+                        1,
+                        format!(
+                            "{reason}\nWhile working on the initial state:\nx = (1..4 \\X 1..4)\n"
+                        )
+                    )),
+                    "{f:?}"
+                );
+                assert!(f.contains(&(2147, 1, format!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) line 4, col 13 to line 4, col 28 of module StateProductBound\n\nReason:\n{reason}"))), "{f:?}");
+                assert!(
+                    f.contains(&(
+                        2199,
+                        0,
+                        "1 states generated, 0 distinct states found, 0 states left on queue."
+                            .into()
+                    )),
+                    "{f:?}"
+                );
+            }
             if code == 0 {
                 let f = frames(&text);
                 assert!(
@@ -6198,19 +6222,16 @@ fn one_worker(backend: &str, spec: &str, args: &[&str]) -> (Option<i32>, String)
     (out.status.code(), stdout(&out))
 }
 
-/// Under -seed N TLC draws from its own Java sequence for N, which warpspec's draws do not
-/// reproduce, so a draw is refused there; without -seed TLC's draw is random, and warpspec's
-/// is one it could make (TLC 2026.11.28: SeedVerdict draws 731 under -seed 1 and exits 12)
+/// TLC draws 731 from 0..1000 under -seed 1 before it evaluates Init
 #[test]
-fn a_draw_under_a_given_seed_is_refused() {
-    for backend in BACKENDS {
+fn startup_draw_under_a_given_seed_matches_java() {
+    for backend in ["auto", "interp", "jit", "rustc"] {
         let (code, text) = one_worker(backend, "SeedVerdict", &["-seed", "1", "-fp", "0"]);
-        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
-            text.contains("RandomElement under -seed 1: TLC draws from its own random sequence for that seed, which warpspec's draws do not reproduce"),
+            text.contains("Invariant Inv is violated by the initial state:\nx = 731"),
             "{backend}: {text}"
         );
-        assert!(!text.contains("Invariant Inv"), "{backend}: {text}");
         let (code, text) = one_worker(backend, "SeedVerdict", &[]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
@@ -7524,4 +7545,246 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
             .is_some_and(|m| m.contains("_POSSIBLE")),
         "{conform_v}"
     );
+}
+
+/// Check the same observable result against the local oracle when available
+fn startup_case(module: &str, cfg: &str, args: &[&str], code: i32, check: impl Fn(&str)) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("M.tla"), module).unwrap();
+    std::fs::write(dir.path().join("M.cfg"), cfg).unwrap();
+    let verify = |out: Output| {
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        check(&text);
+    };
+    if let Some(cp) = tlc_with_community_modules() {
+        verify(tlc_from(&cp, dir.path(), &dir.path().join("meta"), args));
+    }
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        verify(tlc_on(
+            backend,
+            dir.path(),
+            &[&["-workers", "1"], args].concat(),
+        ));
+    }
+}
+
+#[test]
+fn startup_draws_survive_deadlock_alias_view_and_postcondition() {
+    let module = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Randomization
+VARIABLE x
+C == RandomElement(1..1000000)
+D == RandomSetOfSubsets(2, 2, 1..5)
+ASSUME PrintT(<<C, D>>)
+Init == x = C
+Next == x = C /\ x' = x + 1
+A == [seen |-> <<C, D>>, state |-> x]
+V == <<C, D, x>>
+Seen == x = C + 1
+Post == PrintT(<<C, D, TLCGet("generated")>>)
+====
+"#;
+    for (projection, args, code) in [
+        ("ALIAS A", &["M"][..], 11),
+        ("VIEW V", &["-view", "M"][..], 11),
+        ("CHECK_DEADLOCK FALSE", &["M"][..], 0),
+        ("CHECK_DEADLOCK FALSE\n_POSSIBLE Seen", &["M"][..], 0),
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\n{projection}\nPOSTCONDITION Post\n");
+        startup_case(module, &cfg, args, code, |text| {
+            let first = text.lines().find(|l| l.starts_with("<<")).unwrap();
+            let prefix = first.strip_suffix(">>").unwrap();
+            let x = prefix[2..]
+                .split_once(',')
+                .unwrap()
+                .0
+                .parse::<u64>()
+                .unwrap();
+            assert!(text.contains(&format!("{prefix}, 2>>")), "{text}");
+            assert!(
+                text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ),
+                "{text}"
+            );
+            if code == 11 {
+                assert!(text.contains("Deadlock reached."), "{text}");
+                for state in [x, x + 1] {
+                    let shown = if projection == "VIEW V" {
+                        format!("{prefix}, {state}>>")
+                    } else {
+                        format!("/\\ seen = {first}\n/\\ state = {state}")
+                    };
+                    assert!(text.contains(&shown), "{text}");
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn startup_draws_ignore_the_walk_aril() {
+    let module = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+A == RandomElement(1..100)
+B == RandomElement({3,2,1})
+ASSUME PrintT(<<A,B,RandomElement(1..100)>>)
+Init == x = A
+Next == x' = x
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\n";
+    for args in [
+        &["-seed", "1", "M"][..],
+        &[
+            "-simulate",
+            "num=1",
+            "-depth",
+            "3",
+            "-seed",
+            "1",
+            "-aril",
+            "9",
+            "M",
+        ],
+    ] {
+        startup_case(module, cfg, args, 0, |text| {
+            assert_eq!(
+                text.lines().filter(|l| *l == "<<74, 2, 21>>").count(),
+                1,
+                "{text}"
+            );
+            assert!(
+                text.contains(if args[0] == "-simulate" {
+                    "The number of states generated: 4\nSimulation using seed 1 and aril 9"
+                } else {
+                    "2 states generated, 1 distinct states found, 0 states left on queue."
+                }),
+                "{text}"
+            );
+        });
+    }
+}
+
+#[test]
+fn startup_unused_unsupported_draw_does_not_shift_the_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Discard == RandomElement({"a", "b"})
+Choice == RandomElement(0..1000)
+ASSUME PrintT(Choice)
+Init == x = Choice
+Next == x' = x
+Inv == x = 410
+====
+"#;
+    std::fs::write(dir.path().join("M.tla"), module).unwrap();
+    std::fs::write(
+        dir.path().join("M.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let args = ["-seed", "1", "M"];
+    if let Some(cp) = tlc_with_community_modules() {
+        let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
+        assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+        assert!(stdout(&out).contains("\n410\n"));
+    }
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        let out = tlc_on(backend, dir.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("RandomElement") && !text.contains("\n731\n"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn startup_specification_distinguishes_values_from_initial_predicates() {
+    for (part, code, frame) in [
+        ("1", 75, "but instead found 1.\n1"),
+        (
+            "1 + 1",
+            75,
+            "but instead found 2.\nline 7, col 31 to line 7, col 35 of module M",
+        ),
+        (
+            "C",
+            151,
+            "The operator C, which equals 1,\ncannot be used as a spec",
+        ),
+        ("Missing", 150, "Parsing or semantic analysis failed."),
+    ] {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nC == 1\nSpec == Init /\\ [][Next]_x /\\ {part}\n====\n"
+        );
+        startup_case(
+            &module,
+            "SPECIFICATION Spec\n",
+            &["-tool", "M"],
+            code,
+            |text| {
+                assert!(text.contains(frame), "{text}");
+                match code {
+                    75 => {
+                        assert!(
+                            text.contains("STARTMSG 1000:1 @!@!@\n@!@!@STARTMSG 2247:0"),
+                            "{text}"
+                        );
+                        assert!(
+                            text.contains("STARTMSG 2103:1")
+                                && text.contains("0. Line 4, column 9 to line 4, column 13 in M"),
+                            "{text}"
+                        );
+                        assert!(text.contains("0 states generated, 0 distinct states found, 0 states left on queue."), "{text}");
+                    }
+                    151 => assert!(text.contains("STARTMSG 2236:1"), "{text}"),
+                    _ => assert!(text.contains("STARTMSG 3002:1"), "{text}"),
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn startup_simulated_liveness_checks_each_completed_behavior() {
+    let module = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nP == <>(x = 1)\nQ == <>(x = 0)\n====\n";
+    for (property, code, generated) in [("P", 13, 4), ("Q", 0, 7)] {
+        startup_case(
+            module,
+            &format!("INIT Init\nNEXT Next\nPROPERTY {property}\n"),
+            &[
+                "-tool",
+                "-simulate",
+                "num=2",
+                "-depth",
+                "3",
+                "-seed",
+                "1",
+                "M",
+            ],
+            code,
+            |text| {
+                assert!(text.contains(&format!("The number of states generated: {generated}\nSimulation using seed 1 and aril 0")), "{text}");
+                if code == 13 {
+                    for frame in [
+                        "STARTMSG 2116:1",
+                        "STARTMSG 2264:1",
+                        "STARTMSG 2217:4 @!@!@\n1: <Init line 4, col 9 to line 4, col 13 of module M>\nx = 0",
+                        "STARTMSG 2218:4 @!@!@\n2: Stuttering",
+                    ] {
+                        assert!(text.contains(frame), "{text}");
+                    }
+                } else {
+                    assert!(!text.contains("STARTMSG 2116:1"), "{text}");
+                }
+            },
+        );
+    }
 }

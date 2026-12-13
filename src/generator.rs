@@ -1210,6 +1210,8 @@ pub struct AfterCheck {
     /// processes the POSTCONDITIONs' replay of the ASSUMEs reads instead of running again,
     /// parsed once as the check reads it
     pub assumed_io: Option<serde_json::Value>,
+    /// A completed interpreter startup, including an empty sequence if it drew nothing
+    pub startup_draws: Option<Vec<(&'static str, String)>>,
     /// How the model the check ran holds the sets its variables store, which the evaluations
     /// read a printed state through; None where no generation settled them, as for tier 0
     pub stored_sets: Option<StoredSets>,
@@ -1237,6 +1239,16 @@ impl From<String> for EvalFailure {
 }
 
 impl AfterCheck {
+    /// Supply every after-check evaluation with the same startup observations
+    pub fn startup_request(&self, request: &mut serde_json::Value) {
+        if let Some(record) = &self.assumed_io {
+            request["assumed_io"] = record.clone();
+        }
+        if let Some(draws) = &self.startup_draws {
+            request["startup_draws"] = serde_json::json!(draws);
+        }
+    }
+
     /// Evaluates `what` over the request in `input`, writing the result into `out`, or says
     /// why it could not
     pub fn eval(&self, what: After, input: &Path, out: &Path) -> Result<(), EvalFailure> {

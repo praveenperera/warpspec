@@ -255,6 +255,19 @@ pub enum InitStep {
     State(InitTotals),
 }
 
+/// TLC's second pass over a failed initial predicate
+#[derive(Clone, Debug, PartialEq)]
+pub enum InitDiagnostic {
+    /// A non-boolean conjunct, before or after all variables were assigned
+    Predicate {
+        message: String,
+        stack: String,
+        assigned: bool,
+    },
+    /// An initial value failed to fingerprint after Init produced the state
+    Fingerprint { state: String, source: String },
+}
+
 /// The totals TLC closes with after an error checking an initial state. TLC prints the
 /// error, computes the initial states again with the tool that places errors, counting them
 /// from 0, and stops that second pass where the error is raised again. An error a composite
@@ -498,6 +511,10 @@ pub struct Report {
     /// Whether this check made an unseeded `RandomElement` draw at startup, so a handoff's
     /// outcome may legitimately differ from the compiled pipeline's independent draw
     pub drew_random: bool,
+    /// Additional messages from TLC's replay of an initial-state error
+    pub init_diagnostic: Option<InitDiagnostic>,
+    /// Startup draw results in evaluation order for after-check replay
+    pub startup_draws: Vec<(&'static str, String)>,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set
@@ -934,6 +951,8 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         changed_world: m.changed_world.get(),
         under_symmetry,
         drew_random: m.drew.get(),
+        init_diagnostic: m.init_diagnostic.take(),
+        startup_draws: m.startup_draws.take(),
         coverage,
         dump,
         possible: prog.possible.then(|| possible_registers(&m)),
@@ -1055,8 +1074,12 @@ pub(crate) fn run_startup<'a>(
             SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => n,
-                Ok(_)
-                | Err(
+                Ok(v) => {
+                    return Err(Stop::Config(format!(
+                        "The operator {n}, which equals {v}, cannot be used as a spec"
+                    )));
+                }
+                Err(
                     Fault::Eval(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
@@ -1246,8 +1269,12 @@ fn run_with<'a>(
             SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => n,
-                Ok(_)
-                | Err(
+                Ok(v) => {
+                    return Err(Stop::Config(format!(
+                        "The operator {n}, which equals {v}, cannot be used as a spec"
+                    )));
+                }
+                Err(
                     Fault::Eval(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
@@ -4575,6 +4602,34 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 match self.derived_key(State::Built(&t), 1) {
                     Ok(d) => Some(d),
+                    Err(f)
+                        if self.prog.view.is_none()
+                            && self.prog.symmetry.is_none()
+                            && self.prog.product_source.is_some()
+                            && t.len() == 1
+                            && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_)))
+                            && matches!(f, Fault::Eval(_)) =>
+                    {
+                        let Value::Lazy(l) = &t[0] else {
+                            unreachable!()
+                        };
+                        let value::Lazy::Product(sets) = &**l else {
+                            unreachable!()
+                        };
+                        let product = sets
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" \\X ");
+                        let state = format!("{} = ({product})", self.prog.vars[0]);
+                        self.m
+                            .init_diagnostic
+                            .replace(Some(InitDiagnostic::Fingerprint {
+                                state,
+                                source: self.prog.product_source.clone().unwrap(),
+                            }));
+                        return Err(f);
+                    }
                     Err(f)
                         if Raised::of(&f).is_some()
                             && t.iter().any(value::holds_unlisted_union) =>

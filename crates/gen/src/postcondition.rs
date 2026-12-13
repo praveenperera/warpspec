@@ -126,11 +126,25 @@ pub(crate) fn replay_startup<'a>(
         Value::Null => None,
         v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
     };
+    if let Some(draws) = req.get("startup_draws") {
+        let models = alias::model_values(g);
+        let draws: Vec<(String, String)> = serde_json::from_value(draws.clone())?;
+        let values = draws
+            .into_iter()
+            .map(|(op, text)| {
+                alias::parse_value_with_bound(&text, &models, g.builtins.value_vec_bound())
+                    .map(|v| (op, v))
+                    .map_err(|m| eyre!(m))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        g.builtins.replay_draws(values);
+    }
     let performed = g.builtins.replaying(seen);
     let printed = g.builtins.take_io();
     let assumed = crate::check_assumes(g, modules, option_scopes, opt_gens);
     g.builtins.replace_io(printed);
     g.builtins.replayed(performed);
+    g.builtins.finish_draws().map_err(|m| eyre!(m))?;
     // a read or process the record lacks is one TLC did once, before its search, which no
     // evaluation now reproduces
     if let Some(m) = g.builtins.take_missed() {

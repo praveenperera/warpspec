@@ -880,20 +880,56 @@ impl<'p> Machine<'p> {
             // TLC draws anew each time it evaluates the call: once for what it computes at
             // startup, which any draw stands for as TLC seeds at random, and for each state
             // during the search, whose draws would make other states than TLC's
-            Bi::RandomElement
-                if self.stage.get() == crate::eval::Stage::Startup && self.prog.seed.is_none() =>
-            {
+            Bi::RandomElement if self.stage.get() == crate::eval::Stage::Startup => {
                 let s = ev(0)?;
-                if !s.is_set() {
-                    return Err(Fault::unsupported(format!(
-                        "RandomElement of the non-set {s}"
-                    )));
+                let mut stream = self.enumerable.get();
+                let value = match &s {
+                    Value::Lazy(l)
+                        if let Lazy::Interval(lo, hi) = **l
+                            && hi >= lo =>
+                    {
+                        let n =
+                            i32::try_from(i128::from(hi) - i128::from(lo) + 1).map_err(|_| {
+                                Fault::unsupported("RandomElement of an oversized interval")
+                            })?;
+                        Value::Int(lo + stream.index(n as usize) as i64)
+                    }
+                    Value::Set(_)
+                        if self.prog.seed.is_some()
+                            && !s
+                                .members(self.budget())?
+                                .iter()
+                                .all(|x| matches!(x, Value::Int(_) | Value::Bool(_))) =>
+                    {
+                        return Err(Fault::unsupported(
+                            "seeded RandomElement requires TLC's enumeration order",
+                        ));
+                    }
+                    Value::Set(_) => {
+                        let xs = s.members(self.budget())?;
+                        if xs.is_empty() {
+                            return Err(Fault::unsupported("RandomElement of the empty set"));
+                        }
+                        xs[stream.index(xs.len())].clone()
+                    }
+                    _ if self.prog.seed.is_none() && s.is_set() => {
+                        let xs = s.members_for_enum(self.budget())?;
+                        if xs.is_empty() {
+                            return Err(Fault::unsupported("RandomElement of the empty set"));
+                        }
+                        xs[stream.index(xs.len())].clone()
+                    }
+                    _ => {
+                        return Err(Fault::unsupported(format!(
+                            "RandomElement of {s}, whose draw order is unknown"
+                        )));
+                    }
+                };
+                self.enumerable.set(stream);
+                if self.prog.seed.is_none() {
+                    self.drew.set(true);
                 }
-                let xs = s.members_for_enum(self.budget())?;
-                if xs.is_empty() {
-                    return Err(Fault::unsupported("RandomElement of the empty set"));
-                }
-                Ok(xs[self.draw_below(xs.len() as u64) as usize].clone())
+                self.record_draw("RandomElement", value)
             }
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"

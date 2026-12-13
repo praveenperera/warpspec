@@ -66,6 +66,13 @@ pub(crate) struct SpecLoc {
     pub(crate) end_col: u32,
 }
 
+/// What TLC prints for an Init conjunct and its call stack
+#[derive(Clone, Debug)]
+pub(crate) struct InitSource {
+    pub text: String,
+    pub stack: String,
+}
+
 /// One action/predicate/variable entry inside `TLCGet("spec")`.
 #[derive(Clone, Debug)]
 pub(crate) struct SpecEntry {
@@ -103,6 +110,8 @@ pub struct Program {
     /// The initial predicate, none where the SPECIFICATION conjoins no state predicate, which
     /// TLC reports once it has checked `spec_checks`
     pub(crate) init: Option<Expr>,
+    pub(crate) init_sources: Vec<InitSource>,
+    pub(crate) product_source: Option<String>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
@@ -321,6 +330,7 @@ pub(crate) enum SpecConstant {
 /// the conjunct in the initial predicate; a conjunct of constant TRUEs alone is dropped
 #[derive(Default)]
 struct SpecConjunct {
+    source: Option<InitSource>,
     checks: Vec<SpecConstant>,
     state: bool,
 }
@@ -3161,6 +3171,7 @@ impl<'a> Loader<'a> {
             }
         };
         let mut spec_checks = Vec::new();
+        let mut init_sources = Vec::new();
         let mut fairness = Vec::new();
         let mut spec_init_names: Option<Vec<String>> = None;
         let mut spec_next_name: Option<String> = None;
@@ -3180,12 +3191,14 @@ impl<'a> Loader<'a> {
                 let (items, next, fair, spec_err) = self.spec_parts(&d.body)?;
                 fairness = fair.into_iter().map(top).collect();
                 let mut inits = Vec::new();
+                let mut sources = Vec::new();
                 for item in items {
                     match item {
                         SpecItem::Conjunct(a) => {
                             let c = self.spec_conjunct(a, &ops)?;
                             spec_checks.extend(c.checks);
                             if c.state {
+                                sources.push(c.source.or_else(|| self.init_source(a)));
                                 inits.push(a);
                             }
                         }
@@ -3196,6 +3209,10 @@ impl<'a> Loader<'a> {
                         }
                     }
                 }
+                init_sources = sources
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
                 spec_init_names = inits
                     .iter()
                     .map(|a| match a {
@@ -3276,6 +3293,16 @@ impl<'a> Loader<'a> {
         // print or set a register computing Init is left to the compiled tier. With no Init
         // TLC passes where the cfg lists no INVARIANT or PROPERTY and otherwise reads each by
         // its level, which the interpreter leaves to the compiled tier
+        let product_source = spec_init_names.as_deref().and_then(|names| {
+            let [name] = names else { return None };
+            let (_, def) = self.def_named(name)?;
+            let Ast::Bin("=", _, rhs) = &def.body else {
+                return None;
+            };
+            matches!(**rhs, Ast::Product(_))
+                .then(|| self.locate(rhs))
+                .flatten()
+        });
         let cfg_has_init = cfg.specification.is_some() || cfg.init.is_some();
         let (init, next) = if self.var_names.is_empty() {
             if cfg_has_init
@@ -3934,6 +3961,8 @@ impl<'a> Loader<'a> {
             fresh: fresh_names,
             ops,
             init,
+            init_sources,
+            product_source,
             next,
             invariants,
             spec_checks,
@@ -3966,6 +3995,30 @@ impl<'a> Loader<'a> {
             jvm: opts.jvm.clone(),
             notes,
         })
+    }
+
+    fn init_source(&self, a: &Ast) -> Option<InitSource> {
+        let text = match a {
+            Ast::Num(n) => n.to_string(),
+            _ => self.locate(a)?,
+        };
+        let target = match a {
+            Ast::Ident(n) => &self.def_named(n)?.1.body,
+            _ => a,
+        };
+        let (module, r) = self
+            .defs
+            .iter()
+            .zip(&self.origins)
+            .find_map(|(d, (m, n))| {
+                let path = lower::ast_path(&d.body, target)?;
+                Some((m, lower::expr_range(self.parsed.get(m)?, n, &path)?))
+            })?;
+        let stack = format!(
+            "Line {}, column {} to line {}, column {} in {module}",
+            r.begin_line, r.begin_col, r.end_line, r.end_col
+        );
+        Some(InitSource { text, stack })
     }
 
     /// Source location metadata for operator definition `name` in `TLCGet("spec")`.
@@ -4494,6 +4547,7 @@ impl<'a> Loader<'a> {
                 ));
             }
             out.state = true;
+            out.source = self.init_source(a);
             Ok(())
         };
         match a {
@@ -4578,7 +4632,11 @@ impl<'a> Loader<'a> {
                     out.checks.push(SpecConstant::False(n.to_string()));
                     Ok(())
                 }
-                _ => refuse(),
+                v => {
+                    out.checks
+                        .push(SpecConstant::Equals(n.to_string(), v.clone()));
+                    Ok(())
+                }
             };
         }
         let ident = Ast::Ident(n.to_string());

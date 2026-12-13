@@ -65,7 +65,10 @@ const CFG_NOT_DEFINED: (&str, &str) = (
 /// section takes (`EC.TLC_CONFIG_ID_HAS_VALUE`), or that is a constant
 /// (`EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT`)
 fn cfg_error_code(message: &str) -> u16 {
-    if message.starts_with("TLC requires ") && message.contains(" not to take any argument") {
+    if message.starts_with("The operator ") && message.ends_with(", cannot be used as a spec") {
+        2236
+    } else if message.starts_with("TLC requires ") && message.contains(" not to take any argument")
+    {
         2228
     } else if message.starts_with("The ") && message.ends_with(" cannot be a constant.") {
         2233
@@ -1890,7 +1893,11 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             let (code, mut text) = match undefined {
                 Some(head) => (CODE_CFG_NOT_DEFINED, format!("{head}{}", CFG_NOT_DEFINED.1)),
                 None if s.kind == StopKind::Config => {
-                    (cfg_error_code(&s.message), s.message.clone())
+                    let code = cfg_error_code(&s.message);
+                    let text = if code == 2236 {
+                        s.message.replace(", cannot be used as a spec", ",\ncannot be used as a spec")
+                    } else { s.message.clone() };
+                    (code, text)
                 }
                 None => (CODE_GENERAL, s.message.clone()),
             };
@@ -1916,10 +1923,30 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             Class::Info,
             report::describe(verdict),
         )),
+        Verdict::Error(EvalError::Init(reason)) if draft.init_diagnostic.is_some() => {
+            use warpspec_interp::InitDiagnostic;
+            match draft.init_diagnostic.as_ref().unwrap() {
+                InitDiagnostic::Fingerprint { state, source } => {
+                    out.push(Msg::new(2102, Class::Error, format!("{reason}.\nWhile working on the initial state:\n{state}\n")));
+                    out.push(Msg::new(2147, Class::Error, format!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) {source}\n\nReason:\n{reason}.")));
+                }
+                InitDiagnostic::Predicate { message, stack, assigned } => {
+                    let mut msg = Msg::new(CODE_GENERAL, Class::Error, "");
+                    if *assigned {
+                        msg.nested.push(Msg::new(2247, Class::Info, message));
+                    } else {
+                        msg.text.clone_from(message);
+                    }
+                    out.push(msg);
+                    out.push(Msg::new(2103, Class::Error, format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n0. {stack}\n\n")));
+                }
+            }
+        }
         v => failure(
             out,
             v,
             Trace {
+                locations: (draft.mode == Mode::Simulate && matches!(v, Verdict::LivenessViolated { .. })).then(|| report::action_locations(draft)),
                 text: draft.trace_text.as_deref(),
                 json: draft.trace.as_ref(),
                 bare_end: draft.trace_bare_end,
@@ -1963,7 +1990,14 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             out.push(Msg::new(
                 2209,
                 Class::Info,
-                sim_progress_tool(run.states_generated, run.traces_completed, &now),
+                sim_progress_tool(
+                    run.states_generated,
+                    run.traces_completed.saturating_add(u64::from(matches!(
+                        verdict,
+                        Verdict::LivenessViolated { .. }
+                    ))),
+                    &now,
+                ),
             ));
         }
         out.push(Msg::new(
@@ -2261,6 +2295,7 @@ fn found_failure(
         &f.failure.verdict(),
         // -view never applies: -continue is refused under a VIEW
         Trace {
+            locations: None,
             text: f.trace_text.as_deref(),
             json: f.trace.as_ref(),
             bare_end: false,
@@ -2283,6 +2318,7 @@ fn found_failure(
 
 /// A failure's counterexample as TLC prints it
 struct Trace<'a> {
+    locations: Option<(crate::trace_dump::SpecInfo, Option<String>)>,
     /// The runner's TLC-format trace, when there is one
     text: Option<&'a str>,
     /// The JSON trace, whose steps record a parameterized action's call
@@ -2310,6 +2346,7 @@ fn failure(
     let dfid = mode == Mode::Dfid;
     let unexpected_next = matches!(mode, Mode::Dfid | Mode::Simulate);
     let Trace {
+        locations,
         text: trace_text,
         json: trace,
         bare_end,
@@ -2737,6 +2774,22 @@ fn failure(
     if rebuild.is_some() {
         steps.truncate(steps.len().saturating_sub(1));
     }
+    let located = |label: String| {
+        let Some((info, init)) = &locations else {
+            return label;
+        };
+        let name = match label.as_str() {
+            "<Initial predicate>" => init.as_deref(),
+            _ => label.strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+        };
+        if let Some(name) = name
+            && let Some((_, loc)) = info.definition(name)
+        {
+            format!("<{name} {} of module {}>", loc.range, loc.module)
+        } else {
+            label
+        }
+    };
     for step in steps {
         out.push(match step {
             // TLC's depth-first search prints a deadlocked behavior's states without actions
@@ -2766,14 +2819,21 @@ fn failure(
                 Msg::new(
                     2217,
                     Class::State,
-                    format!("{n}: {label}\n{vars}{}", if newline { "\n" } else { "" }),
+                    format!(
+                        "{n}: {}\n{vars}{}",
+                        located(label),
+                        if newline { "\n" } else { "" }
+                    ),
                 )
             }
             Step::Stuttering { n } => Msg::new(2218, Class::State, format!("{n}: Stuttering")),
-            Step::BackTo { n, label } => Msg {
-                plain: Some(format!("Back to state {n}: {label}\n")),
-                ..Msg::new(2122, Class::State, format!("{n}: Back to state: {label}\n"))
-            },
+            Step::BackTo { n, label } => {
+                let label = located(label);
+                Msg {
+                    plain: Some(format!("Back to state {n}: {label}\n")),
+                    ..Msg::new(2122, Class::State, format!("{n}: Back to state: {label}\n"))
+                }
+            }
         });
     }
     let thrown = view_error

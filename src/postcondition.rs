@@ -434,10 +434,8 @@ pub fn replay_witnesses(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<bool, Stop> {
-    let mut req = request(possible_log, draft, verdict);
-    if let Some(r) = &check.assumed_io {
-        req["assumed_io"] = r.clone();
-    }
+    let mut req = request(possible_log, draft, verdict, check.flags.workers.get() == 1);
+    check.startup_request(&mut req);
     // the witness log's states are read as the model read them
     if let Some(s) = &check.stored_sets {
         req["stored_sets"] = serde_json::json!(s);
@@ -499,10 +497,8 @@ pub fn apply_finalizers(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
-    let mut req = request(possible_log, draft, verdict);
-    if let Some(r) = &check.assumed_io {
-        req["assumed_io"] = r.clone();
-    }
+    let mut req = request(possible_log, draft, verdict, check.flags.workers.get() == 1);
+    check.startup_request(&mut req);
     // the witness log's states are read as the model read them
     if let Some(s) = &check.stored_sets {
         req["stored_sets"] = serde_json::json!(s);
@@ -689,7 +685,17 @@ fn stop_before(why: String, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdic
 /// What the generator reads: `{"counters", "stats", "stats_unknown", "missing",
 /// "counterexample", "possible_log"}`, to which `apply` adds the generation's I/O record as
 /// `assumed_io`
-fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verdict) -> Value {
+fn request(
+    possible_log: Option<&std::path::Path>,
+    draft: &Draft,
+    verdict: &Verdict,
+    one_worker: bool,
+) -> Value {
+    let stopped = draft
+        .stopped_bfs
+        .as_ref()
+        .and_then(crate::outcome::StopTotals::exact)
+        .filter(|_| one_worker && draft.backend == Some("cpu"));
     let mut unknown = json!({});
     let (counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
@@ -714,6 +720,21 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
         }
         (Mode::Exhaustive, Verdict::LivenessViolated { stats: Some(s), .. }) => {
             let (counters, stats) = bfs_counts(s);
+            (counters, stats, None)
+        }
+        (
+            Mode::Exhaustive,
+            Verdict::Deadlock | Verdict::Violated { .. } | Verdict::PropertyViolated { .. },
+        ) if stopped.is_some() => {
+            let t = stopped.unwrap();
+            let duration = draft.timings.search_s as i64;
+            let counters = json!({"distinct":t.distinct, "generated":t.generated, "diameter":t.depth, "queue":t.queue, "duration":duration});
+            let stats = t.init.map_or(Value::Null, |init| {
+                let mut stats = counters.clone();
+                stats["initial"] = json!(init.generated);
+                stats["worker"] = json!(0);
+                stats
+            });
             (counters, stats, None)
         }
         _ => (

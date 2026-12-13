@@ -25,6 +25,7 @@ use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
+use crate::live::{self, Plan, PlanError, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::value::Value;
@@ -66,6 +67,8 @@ pub struct SimReport {
     pub notes: Vec<String>,
     pub changed_world: bool,
     pub drew_random: bool,
+    /// Startup draw results in evaluation order for after-check replay
+    pub startup_draws: Vec<(&'static str, String)>,
 }
 
 /// SplitMix64 output mixer, identical to `crates/host/src/simulate.rs`.
@@ -152,12 +155,19 @@ fn run_inner<'a>(
             notes: prog.notes.clone(),
             changed_world: m.changed_world.get(),
             drew_random: m.drew.get(),
+            startup_draws: m.startup_draws.take(),
         });
     }
     let props = crate::live::resolve_props(m)?;
-    if !props.temporal.is_empty() {
+    let mut temporal = Plan::new(m, &props.temporal).map_err(|e| match e {
+        PlanError::Fault(f) => Stop::Unsupported(f.to_string()),
+        PlanError::Temporal { property, .. } => Stop::Unsupported(format!(
+            "building the temporal simulation check for {property}"
+        )),
+    })?;
+    if temporal.is_some() && (prog.view.is_some() || prog.symmetry.is_some() || prog.uses_trace) {
         return Err(Stop::Unsupported(
-            "tier-0 --simulate does not check temporal liveness PROPERTIES; pass --skip-liveness to check safety and action properties".into(),
+            "simulated liveness with VIEW, SYMMETRY or Trace".into(),
         ));
     }
     let Some(init_expr) = &prog.init else {
@@ -215,6 +225,7 @@ fn run_inner<'a>(
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
                     drew_random: m.drew.get(),
+                    startup_draws: m.startup_draws.take(),
                 })
             }
         };
@@ -315,6 +326,7 @@ fn run_inner<'a>(
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
                     drew_random: m.drew.get(),
+                    startup_draws: m.startup_draws.take(),
                 });
             }
         };
@@ -512,6 +524,7 @@ fn run_inner<'a>(
                             notes: prog.notes.clone(),
                             changed_world: m.changed_world.get(),
                             drew_random: m.drew.get(),
+        startup_draws: m.startup_draws.take(),
                         })
                     }
                 };
@@ -545,6 +558,7 @@ fn run_inner<'a>(
                     notes: prog.notes.clone(),
                     changed_world: m.changed_world.get(),
                     drew_random: m.drew.get(),
+                    startup_draws: m.startup_draws.take(),
                 });
             }
 
@@ -570,6 +584,7 @@ fn run_inner<'a>(
                         notes: prog.notes.clone(),
                         changed_world: m.changed_world.get(),
                         drew_random: m.drew.get(),
+                        startup_draws: m.startup_draws.take(),
                     });
                 }
                 break;
@@ -584,6 +599,39 @@ fn run_inner<'a>(
             })
             .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
             steps_taken += 1;
+        }
+
+        if let Some(plan) = temporal.take() {
+            let mut graph = Recorder::new(plan, false);
+            if graph.use_tlc_schedule() || graph.has_safety_temporal() {
+                return Err(Stop::Unsupported(
+                    "simulated liveness with effects or safety-temporal checks".into(),
+                ));
+            }
+            if let Some((property, lasso)) = check_behavior(m, &mut graph, &path)
+                .map_err(|f| Stop::Unsupported(f.to_string()))?
+            {
+                let seconds = start.elapsed().as_secs_f64();
+                return Ok(SimReport {
+                    verdict: Verdict::LivenessViolated { property, lasso },
+                    stats: SimStats {
+                        traces_completed,
+                        states_generated,
+                        max_depth_reached: max_depth_reached.max(steps_taken),
+                        mean_depth: mean(total_depth, traces_completed),
+                        failing_trace: Some(trace_id),
+                        seconds,
+                        states_per_s: rate(states_generated, seconds),
+                    },
+                    trace: None,
+                    prints: m.prints.take(),
+                    notes: prog.notes.clone(),
+                    changed_world: m.changed_world.get(),
+                    drew_random: m.drew.get(),
+                    startup_draws: m.startup_draws.take(),
+                });
+            }
+            temporal = Some(graph.plan);
         }
 
         if let Some(prefix) = &sim.file {
@@ -628,7 +676,46 @@ fn run_inner<'a>(
         notes: prog.notes.clone(),
         changed_world: m.changed_world.get(),
         drew_random: m.drew.get(),
+        startup_draws: m.startup_draws.take(),
     })
+}
+
+/// LiveCheck.checkTrace merges repeated states of this walk, not states from other walks
+fn check_behavior<'p>(
+    m: &Machine<'p>,
+    graph: &mut Recorder<'p>,
+    path: &[(Vec<Value>, Option<Label>)],
+) -> R<Option<(String, crate::check::Lasso)>> {
+    let mut ids = std::collections::HashMap::new();
+    let mut edges: Vec<Vec<(u32, Label)>> = Vec::new();
+    let mut prev: Option<u32> = None;
+    for (state, label) in path {
+        let id = match ids.get(state) {
+            Some(&id) => id,
+            None => {
+                let id = u32::try_from(ids.len())
+                    .map_err(|_| Fault::unsupported("too many states in a simulation trace"))?;
+                ids.insert(state, id);
+                graph.admit_state(m, id, &state.as_slice().into(), id == 0)?;
+                graph.eval_tableau_state(m, id)?;
+                edges.push(Vec::new());
+                id
+            }
+        };
+        if let Some(from) = prev {
+            edges[from as usize].push((id, label.clone().expect("a simulated step has an action")));
+        }
+        prev = Some(id);
+    }
+    for (from, outgoing) in (0u32..).zip(edges) {
+        for (to, label) in outgoing {
+            graph.edge(m, from, to, label, || unreachable!("no VIEW"))?;
+        }
+        // expanded adds TLC's stuttering edge even at the last state
+        graph.expanded(m, from)?;
+        graph.eval_source_state(m, from)?;
+    }
+    live::check(m, graph, None)
 }
 
 enum SimBreach {

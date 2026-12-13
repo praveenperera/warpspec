@@ -771,6 +771,9 @@ pub(crate) struct Machine<'p> {
     rng: Cell<u64>,
     /// Whether this check drew from an unseeded RNG or unspecified `-fp` polynomial
     pub(crate) drew: Cell<bool>,
+    pub(crate) enumerable: Cell<warpspec_sema::jvm::EnumerableRandom>,
+    pub(crate) init_diagnostic: RefCell<Option<crate::check::InitDiagnostic>>,
+    pub(crate) startup_draws: RefCell<Vec<(&'static str, String)>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
@@ -911,6 +914,9 @@ impl<'p> Machine<'p> {
             run_seed,
             rng: Cell::new(run_seed),
             drew: Cell::new(false),
+            enumerable: Cell::new(warpspec_sema::jvm::EnumerableRandom::new(run_seed)),
+            init_diagnostic: RefCell::default(),
+            startup_draws: RefCell::default(),
             lazy_depth: Cell::new(0),
             cyclic_frames: RefCell::new(Vec::new()),
             lazy_funs: RefCell::new(BudgetedVec::new()),
@@ -952,6 +958,15 @@ impl<'p> Machine<'p> {
 
     pub(crate) fn set_rng_state(&self, state: u64) {
         self.rng.set(state);
+    }
+
+    pub(crate) fn record_draw(&self, op: &'static str, value: Value) -> R<Value> {
+        if self.stage.get() == Stage::Startup {
+            self.startup_draws
+                .borrow_mut()
+                .push((op, value.to_tla_string(self.budget())?));
+        }
+        Ok(value)
     }
 
     /// Next raw 64-bit pseudo-random word from `rng`, recording `drew` when unseeded

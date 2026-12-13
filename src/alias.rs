@@ -463,9 +463,7 @@ fn evaluate(
     let out = scratch.path().join("aliased.json");
     let mut body = json!({ "states": req.states, "steps": req.steps, "view": view });
     // the generator replays the ASSUMEs as the model's generation saw them run
-    if let Some(r) = &check.assumed_io {
-        body["assumed_io"] = r.clone();
-    }
+    check.startup_request(&mut body);
     // and reads the states' variables as the model read them
     if let Some(s) = &check.stored_sets {
         body["stored_sets"] = json!(s);

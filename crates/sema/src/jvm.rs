@@ -180,3 +180,33 @@ impl JvmProperties {
             .collect()
     }
 }
+
+/// Java's Random stream used by TLC's RandomEnumerableValues, independent of walk choices
+#[derive(Clone, Copy, Debug)]
+pub struct EnumerableRandom(u64);
+
+impl EnumerableRandom {
+    const MULTIPLIER: u64 = 0x5deece66d;
+
+    /// Start at the original seed, before the simulator advances its separate aril
+    pub fn new(seed: u64) -> Self {
+        Self(seed ^ Self::MULTIPLIER)
+    }
+
+    fn next(&mut self, bits: u32) -> u64 {
+        self.0 = self.0.wrapping_mul(Self::MULTIPLIER).wrapping_add(11) & ((1 << 48) - 1);
+        self.0 >> (48 - bits)
+    }
+
+    /// Index selected by IntervalValue and SetEnumValue via floor(nextDouble() * size)
+    pub fn index(&mut self, size: usize) -> usize {
+        let mantissa = (self.next(26) << 27) + self.next(27);
+        ((mantissa as f64 / (1u64 << 53) as f64) * size as f64) as usize
+    }
+}
+
+impl Default for EnumerableRandom {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}

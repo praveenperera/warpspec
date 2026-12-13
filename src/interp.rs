@@ -369,7 +369,7 @@ fn after_check(
     inputs: &Inputs,
     trace: bool,
     verdict: &Verdict,
-    changed_world: bool,
+    startup: (bool, Vec<(&'static str, String)>),
     regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
     // `-view` prints the trace as the cfg's VIEW of it, which the generator evaluates
@@ -385,6 +385,7 @@ fn after_check(
     }
     // the generator would read the files anew, past what tier 0's writes and processes
     // changed, where TLC evaluates over what its startup read, which tier 0 keeps no record of
+    let (changed_world, draws) = startup;
     if changed_world {
         return Err(Stop::new(
             StopKind::Generation,
@@ -404,6 +405,7 @@ fn after_check(
         bundled,
         cache,
         assumed_io: None,
+        startup_draws: Some(draws),
         stored_sets: None,
         regs,
     }))
@@ -620,6 +622,42 @@ pub(crate) fn fallback(
     after: &mut Option<AfterCheck>,
     v: Verdict,
 ) -> Verdict {
+    // TLC reruns Init to locate a fault. The compiled model has no call stack, and a
+    // product it cannot list may stop layout inference before a runner even exists
+    if report.mode == Mode::Exhaustive
+        && opts.backend != BackendChoice::Gpu
+        && (matches!(&v, Verdict::Error(EvalError::Init(_)))
+            || (opts.generator.max_set_size.is_some()
+                && matches!(&v, Verdict::Stopped(s) if s.kind == StopKind::Generation)))
+        && !report
+            .generator_effects
+            .as_ref()
+            .is_some_and(|e| e.changed_world())
+        && let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
+    {
+        let mut probe = Draft::new(Some(&opts.spec));
+        let limits = warpspec_interp::Limits {
+            max_distinct: Some(1),
+            max_elapsed: Some(Duration::from_millis(MAX_MS)),
+            memory: memory_limit(),
+            cancel: None,
+        };
+        if let Ok(Some(found @ Verdict::Error(EvalError::Init(_)))) = run(
+            opts,
+            generator,
+            &mut probe,
+            &mut None,
+            &inputs,
+            Use::SpeculativeCold,
+            limits,
+            false,
+        ) && probe.init_diagnostic.is_some()
+        {
+            adopt(report, probe);
+            *after = None;
+            return found;
+        }
+    }
     let Some((why, recheck)) = handed_on(&v, report.mode) else {
         return v;
     };
@@ -860,6 +898,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.lasso_trace = tried.lasso_trace;
     report.trace_text = tried.trace_text;
     report.stopped_bfs = tried.stopped_bfs;
+    report.init_diagnostic = tried.init_diagnostic;
     report.timings.run_s = tried.timings.run_s;
     report.timings.search_s = tried.timings.search_s;
     report.diagnostics = tried.diagnostics;
@@ -920,7 +959,9 @@ fn run(
             }
         },
         fp: opts.generator.fp.map(crate::generator::FpIndex::get),
-        seed: opts.seed,
+        seed: opts
+            .seed
+            .or_else(|| opts.simulate.as_ref().map(|s| s.seed.bits())),
         workers: opts.generator.workers.get(),
         coverage: allow_modes && opts.diagnostics.coverage,
         dump: dump_opt,
@@ -1029,6 +1070,12 @@ fn run(
             report.trace = t.json.get("trace").cloned();
             report.trace_text = Some(t.text);
         }
+        if let warpspec_interp::Verdict::LivenessViolated { lasso, .. } = &r.verdict
+            && !opts.no_trace
+        {
+            report.lasso_trace = Some(lasso.json.clone());
+            report.trace_text = Some(lasso.text.clone());
+        }
         let v = match r.verdict {
             warpspec_interp::Verdict::Passed => Verdict::Simulated,
             other => verdict(
@@ -1042,9 +1089,9 @@ fn run(
             opts,
             generator,
             inputs,
-            report.trace.is_some(),
+            report.trace.is_some() || report.lasso_trace.is_some(),
             &v,
-            r.changed_world,
+            (r.changed_world, r.startup_draws),
             None,
         )?;
         return Ok(Some(v));
@@ -1197,7 +1244,10 @@ fn run(
         | warpspec_interp::Verdict::ActionPropertyError { .. }
         | warpspec_interp::Verdict::TemporalError { .. } => true,
     };
-    if matches!(how, Use::SpeculativeCold | Use::SpeculativeRace) && handed {
+    if matches!(how, Use::SpeculativeCold | Use::SpeculativeRace)
+        && handed
+        && r.init_diagnostic.is_none()
+    {
         declined(
             report,
             Outcome::Declined,
@@ -1295,6 +1345,7 @@ fn run(
         crate::check::note_to(report, opts, format!("TLC's error: {message}"));
     }
     report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
+    report.init_diagnostic = r.init_diagnostic;
     if let Some(cov) = r.coverage {
         report.diagnostics.coverage = Some(crate::outcome::Coverage {
             actions: cov
@@ -1348,7 +1399,7 @@ fn run(
         inputs,
         report.trace.is_some() || report.lasso_trace.is_some(),
         &v,
-        r.changed_world,
+        (r.changed_world, r.startup_draws),
         regs,
     )?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too

@@ -129,8 +129,7 @@ pub enum Seed {
     /// warpspec picked it, for a simulation whose command line gave none, as TLC picks its
     /// own: it is reported, and a draw is one TLC's random seed could give
     Picked(u64),
-    /// The command line gave TLC's seed: it is reported, but TLC's draws are its own Java
-    /// sequence for it, which warpspec's do not reproduce, so a draw is refused
+    /// TLC uses the given seed for its enumerable values, independently of simulation choices
     Given(u64),
 }
 
@@ -813,6 +812,28 @@ impl EffectBuiltins {
         self.0.borrow_mut().record_print(line);
     }
 
+    pub(crate) fn replay_draws(&self, draws: Vec<(String, CV)>) {
+        self.0.borrow_mut().enumerable = DrawStream::Replay(draws.into());
+    }
+
+    pub(crate) fn check_draw_order(&self) -> R<()> {
+        match &self.0.borrow().enumerable {
+            DrawStream::Lost(reason) => Err(reason.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn finish_draws(&self) -> R<()> {
+        let mut b = self.0.borrow_mut();
+        if let DrawStream::Replay(draws) = &b.enumerable {
+            if !draws.is_empty() {
+                return Err("startup replay did not consume every random draw".into());
+            }
+            b.enumerable = DrawStream::Lost("a fresh random draw after startup replay".into());
+        }
+        Ok(())
+    }
+
     pub fn replaying(&self, seen: Option<Record>) -> (Option<Record>, Effects) {
         self.0.borrow_mut().replaying(seen)
     }
@@ -908,6 +929,28 @@ pub fn failed_io() -> Option<Io> {
     FAILED_IO.with(|f| f.borrow_mut().take())
 }
 
+enum DrawStream {
+    Ready(warpspec_sema::jvm::EnumerableRandom),
+    Lost(String),
+    Replay(std::collections::VecDeque<(String, CV)>),
+}
+
+impl Default for DrawStream {
+    fn default() -> Self {
+        Self::Ready(Default::default())
+    }
+}
+
+impl DrawStream {
+    fn index(&mut self, size: usize) -> R<usize> {
+        match self {
+            Self::Ready(rng) => Ok(rng.index(size)),
+            Self::Lost(reason) => Err(reason.clone()),
+            Self::Replay(_) => Err("cannot draw from a replay stream".into()),
+        }
+    }
+}
+
 /// The generation-time state of the Java-implemented operators.
 ///
 /// All effectful state is stored without interior mutability so mutating operations (`Print`,
@@ -922,6 +965,7 @@ pub struct Builtins {
     effects: Effects,
     /// SplitMix64 state
     rng: u64,
+    enumerable: DrawStream,
     frames: Vec<Frame>,
     /// TLC's registers as `TLCSet` left them in the ASSUMEs, by index or `"s:"` name
     registers: BTreeMap<CV, CV>,
@@ -1032,6 +1076,9 @@ impl Builtins {
         let effects = config.effects;
         Self {
             rng: config.seed.stream(),
+            enumerable: DrawStream::Ready(warpspec_sema::jvm::EnumerableRandom::new(
+                config.seed.stream(),
+            )),
             config,
             replay,
             effects,
@@ -1937,6 +1984,21 @@ impl Builtins {
         })
     }
 
+    fn replay_draw(&mut self, op: &'static str) -> R<Option<CV>> {
+        let draws = match &mut self.enumerable {
+            DrawStream::Replay(draws) => draws,
+            DrawStream::Ready(_) => return Ok(None),
+            DrawStream::Lost(reason) => return Err(reason.clone()),
+        };
+        match draws.pop_front() {
+            Some((name, v)) if op == name => {
+                self.mark_drawn(op);
+                Ok(Some(v))
+            }
+            _ => Err(self.miss(format!("a different startup draw for {op}"))),
+        }
+    }
+
     fn random_element(&mut self, s: &CV) -> R<CV> {
         if !self.in_frame() {
             return Err(per_state(
@@ -1944,8 +2006,25 @@ impl Builtins {
                 "a new value each time TLC evaluates it, for each state",
             ));
         }
-        self.seeded("RandomElement")?;
-        let v = self.draw(s)?;
+        if let Some(v) = self.replay_draw("RandomElement")? {
+            return Ok(v);
+        }
+        let v = match (self.config.seed, s) {
+            (Seed::Random, _) => self.draw(s)?,
+            (_, CV::Set(xs))
+                if !xs.is_empty() && xs.iter().all(|x| matches!(x, CV::Int(_) | CV::Bool(_))) =>
+            {
+                xs[self.enumerable.index(xs.len())?].clone()
+            }
+            (_, CV::Sym(sym))
+                if let Sym::Interval(lo, hi) = **sym
+                    && let Ok(size @ 1..) = i32::try_from(i128::from(hi) - i128::from(lo) + 1) =>
+            {
+                CV::Int(lo + self.enumerable.index(size as usize)? as i64)
+            }
+            (Seed::Picked(_), _) => self.draw(s)?,
+            (Seed::Given(_), _) => return self.lost_draw("RandomElement"),
+        };
         if matches!(self.config.seed, Seed::Random) {
             self.effect(Effect::Reads("a random seed (RandomElement)".into()));
         }
@@ -3764,6 +3843,9 @@ impl Builtins {
     /// of them when `k` is larger; samples lazily over intervals, products, function sets,
     /// record sets and power sets without enumerating them.
     fn random_subset(&mut self, k: &CV, s: &CV) -> R<CV> {
+        if let Some(v) = self.replay_draw("RandomSubset")? {
+            return Ok(v);
+        }
         let CV::Int(k) = k else {
             return Err(eval_error(format!(
                 "RandomSubset of {k}, which is no integer"
@@ -3875,6 +3957,9 @@ impl Builtins {
     /// RandomSetOfSubsets(k, n, S): `k` subsets of `S`, each holding each member of `S` with
     /// probability `n / Cardinality(S)`, as a set, so duplicates count once
     fn random_set_of_subsets(&mut self, op: &'static str, k: &CV, n: &CV, s: &CV) -> R<CV> {
+        if let Some(v) = self.replay_draw(op)? {
+            return Ok(v);
+        }
         let (CV::Int(k), CV::Int(n)) = (k, n) else {
             return Err(eval_error(format!(
                 "{op} of {k} and {n}, which are not integers"
@@ -3935,7 +4020,9 @@ impl Builtins {
                 "a new value each time TLC evaluates it, for each state",
             ));
         }
-        self.seeded(op)?;
+        if matches!(self.config.seed, Seed::Given(_)) {
+            return self.lost_draw(op);
+        }
         if matches!(self.config.seed, Seed::Random) {
             self.effect(Effect::Reads(format!("a random seed ({op})")));
         }
@@ -3943,16 +4030,14 @@ impl Builtins {
         Ok(())
     }
 
-    /// Refuses a draw under a seed the command line gave, whose values TLC draws from its own
-    /// Java sequence, which warpspec's draws do not reproduce
-    fn seeded(&self, op: &str) -> R<()> {
-        match self.config.seed {
-            Seed::Given(s) => Err(format!(
-                "{op} under -seed {}: TLC draws from its own random sequence for that seed, which warpspec's draws do not reproduce; without -seed TLC draws at random too",
-                s as i64
-            )),
-            Seed::Random | Seed::Picked(_) => Ok(()),
-        }
+    /// Even a definition TLC never reads again advances the shared startup stream
+    fn lost_draw<T>(&mut self, op: &str) -> R<T> {
+        let reason = format!(
+            "{op} under -seed {}: cannot reproduce TLC's draw order for this set",
+            self.config.seed.stream() as i64
+        );
+        self.enumerable = DrawStream::Lost(reason.clone());
+        Err(reason)
     }
 
     /// TLCGetOrDefault(k, d): register `k` as the ASSUMEs left it, or `d` when it was never
@@ -5952,7 +6037,7 @@ mod tests {
         assert_eq!(draw(Seed::Picked(7)), draw(Seed::Picked(7)));
         assert_ne!(draw(Seed::Picked(7)), draw(Seed::Picked(8)));
 
-        // TLC's draws under a seed the command line gave are its own, so they are refused
+        // java.util.Random(7).nextDouble() selects the second member
         let mut b = Builtins::new(
             Config {
                 seed: Seed::Given(7),
@@ -5961,15 +6046,15 @@ mod tests {
             TlcOrder::default(),
         );
         b.enter(FrameKind::Assume, "ASSUME");
-        let err = b
+        let value = b
             .tlc(
                 "RandomElement",
                 &[CV::set(vec![CV::Int(1), CV::Int(2)])],
                 &[],
             )
             .unwrap()
-            .unwrap_err();
-        assert!(err.contains("RandomElement under -seed 7"), "{err}");
+            .unwrap();
+        assert_eq!(value, CV::Int(2));
 
         let mut b = Builtins::default();
         let err = b
