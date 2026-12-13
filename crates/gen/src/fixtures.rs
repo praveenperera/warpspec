@@ -1,10 +1,15 @@
 //! Shared backend test inputs, staged from their TLA+ specifications
 use crate::{catalog::GEN_MODELS, direct_lir};
-use std::path::Path;
+use std::env;
 use warpspec_lir::{Blocker, Dialect, Lowered, ir::Module};
 
 fn stage(name: &str) -> crate::Model {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // the test checkout supplies the specs, not the installed generator package
+    let cwd = env::current_dir().expect("read the backend test directory");
+    let root = cwd
+        .ancestors()
+        .find(|dir| dir.join("crates/gen/src/fixtures.rs").is_file())
+        .expect("run backend fixtures inside a WarpSpec checkout");
     let mut args = vec!["gen".into()];
     let staged;
     if let Some(g) = GEN_MODELS.iter().find(|g| g.name == name) {
