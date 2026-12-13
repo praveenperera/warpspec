@@ -10,7 +10,12 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 /// Variables the commands read, cleared so the caller's environment can't leak into a test
-const ENV_INPUTS: [&str; 14] = [
+const ENV_INPUTS: [&str; 19] = [
+    "WARPSPEC_TLC_CACHE_DIR",
+    "WARPSPEC_TLC_NO_CACHE",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
     "TLC_HEAP",
     "TLC_JAVA_OPTS",
     "TLC_METADIR",
@@ -77,6 +82,7 @@ impl Sandbox {
             .current_dir(self.root())
             .env("XTASK_REPO_ROOT", self.root())
             .env("HOME", self.home())
+            .env("WARPSPEC_TLC_CACHE_DIR", self.dir.path().join("cache"))
             .env("PATH", format!("{}:{path}", self.bin().display()));
         cmd
     }
@@ -326,6 +332,8 @@ fn examples_oracle_runs_uncounted_models_caches_and_retries_timeouts() {
     sb.fake(
         "java",
         r#"#!/usr/bin/env bash
+if [[ $1 == -version ]]; then echo "test java"; exit 0; fi
+echo "${!#}" >> "$XTASK_REPO_ROOT/calls"
 if [[ ${!#} == Slow.tla ]]; then echo "Progress(1) at now: 3 states generated"; exec sleep 20; fi
 echo "Starting..."
 echo "7 states generated, 4 distinct states found, 0 states left on queue."
@@ -347,7 +355,18 @@ echo "warning on stderr" >&2
     {"path": "specifications/demo/sub/Slow.cfg", "mode": "exhaustive search"}]}
 ]}"#,
     );
-    for spec in ["Counted.tla", "Compose.tla", "sub/Slow.tla"] {
+    let jar = sb.write("tools/tla2tools.jar", "");
+    zip::ZipWriter::new(fs::File::create(jar).unwrap())
+        .finish()
+        .unwrap();
+    for spec in [
+        "Counted.tla",
+        "Compose.tla",
+        "sub/Slow.tla",
+        "Counted.cfg",
+        "Compose.cfg",
+        "sub/Slow.cfg",
+    ] {
         sb.write(&format!("{ex}/demo/{spec}"), "");
     }
 
@@ -365,6 +384,10 @@ echo "warning on stderr" >&2
     let root = sb.root();
     let tools = root.join("tools");
     let compose = read(&logs.join("demo_compose-w1.log"));
+    let (prefix, rest) = compose.split_once(" -teSpecOutDir ").unwrap();
+    let (scratch, suffix) = rest.split_once(" -metadir ").unwrap();
+    assert!(Path::new(scratch).is_absolute() && !Path::new(scratch).exists());
+    let compose = format!("{prefix} -metadir {suffix}");
     let header = format!(
         "# java -XX:+UseParallelGC -Xmx6g -Dtlc2.tool.impl.Tool.cdot=true -cp {}:{}:{} tlc2.TLC \
          -workers 1 -config {} -cleanup -metadir /var/tmp/tlc-oracle/demo_compose Compose.tla\n",
@@ -388,7 +411,9 @@ echo "warning on stderr" >&2
     );
     assert!(slow.ends_with("Progress(1) at now: 3 states generated\n\nORACLE TIMEOUT after 1 s\n"));
 
-    // a finished log is cached, a timed-out one runs again; an explicit list overrides
+    // prove a hit by counting Java launches, not by trusting the old log
+    let calls = root.join("calls");
+    fs::write(&calls, "").unwrap();
     let out = run(sb.xtask(&["tlc", "examples-oracle", "--timeout", "1"]).env(
         "ORACLE_CFGS",
         "specifications/demo/Compose.cfg,specifications/demo/Counted.cfg",
@@ -397,7 +422,38 @@ echo "warning on stderr" >&2
     assert_eq!(
         stdout(&out),
         "specifications/demo/Counted.cfg: 7 states generated, 4 distinct states found, 0 states left on queue.\n\
-         specifications/demo/Compose.cfg: cached\n"
+         specifications/demo/Compose.cfg: 7 states generated, 4 distinct states found, 0 states left on queue.\n"
+    );
+    assert_eq!(read(&calls), "Counted.tla\n");
+    let compose_only = [
+        "tlc",
+        "examples-oracle",
+        "--cfgs",
+        "specifications/demo/Compose.cfg",
+    ];
+    assert_success(&run(sb
+        .xtask(&compose_only)
+        .env("WARPSPEC_TLC_NO_CACHE", "1")));
+    assert_eq!(read(&calls), "Counted.tla\nCompose.tla\n");
+    sb.write(&format!("{ex}/demo/Compose.cfg"), "INIT NewInit\n");
+    assert_success(&run(&mut sb.xtask(&compose_only)));
+    assert_eq!(read(&calls), "Counted.tla\nCompose.tla\nCompose.tla\n");
+    let retry = run(&mut sb.xtask(&[
+        "tlc",
+        "examples-oracle",
+        "--timeout",
+        "1",
+        "--cfgs",
+        "specifications/demo/sub/Slow.cfg",
+    ]));
+    assert_success(&retry);
+    assert_eq!(
+        stdout(&retry),
+        "specifications/demo/sub/Slow.cfg: ORACLE TIMEOUT after 1 s\n"
+    );
+    assert_eq!(
+        read(&calls),
+        "Counted.tla\nCompose.tla\nCompose.tla\nSlow.tla\n"
     );
 }
 

@@ -41,9 +41,9 @@ replaced an environment variable of the old scripts still reads that variable.
 replaces a check. Set `WARPSPEC_TLC_NO_CACHE=1` to run TLC again and refresh stored
 results. The shared cache tracks embedded configs, all files beside the spec, Java
 overrides in library directories, and the dependencies listed in JAR manifests.
-The examples command puts trace explorer files in a temporary directory. Models that
-name `TLCGet` can read the installation path, so they reuse results only with the same
-TLC installation. The cache is off if `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, or `JDK_JAVA_OPTIONS` is nonempty.
+The examples command puts trace explorer files in a temporary directory. Only the exact
+`TLCGet("level")` call is eligible for reuse. Other calls can read JVM properties,
+the installation path, or the clock, so TLC runs again. The cache is also off if `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, or `JDK_JAVA_OPTIONS` is nonempty.
 
 ## Validating counterexamples against TLC
 

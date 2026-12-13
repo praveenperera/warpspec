@@ -14,8 +14,7 @@
 //! - the environment the JVM gets: every variable when it is pinned
 //!   ([`ModelEnv::Exactly`]), else the variables that change JVM options or the locale.
 //!
-//! Models that name `TLCGet` also key the canonical TLC jar path, since they can read
-//! the installation directory. Otherwise only contents matter, so the same model in another
+//! Only contents matter for ordinary models, so the same model in another
 //! checkout or on another machine hits the same entry; a served run's output still names
 //! the paths of the run that produced it. A run is never cached when a module, its config
 //! or a file beside it names an operator that runs a command, reads a file or writes one
@@ -25,7 +24,8 @@
 //! CommunityModules that define those operators (`IOUtils`, `Json`, `CSV`, `CBOR`, `SVG`)
 //! do not count when their text is the one this checkout carries. Nor is a run cached when
 //! TLC cannot find its config in the places the key reads or JVM environment options can
-//! redirect lookup.
+//! redirect lookup. Only literal `TLCGet("level")` reads are reusable: other arguments
+//! can expose JVM properties, the installation or the clock.
 //! The TLC options that read or write other files (`-recover`, `-loadTrace`, `-dump`, `-dumpTrace`, `-userFile`) are
 //! refused, so a served run never leaves a file unwritten. The key is computed again after
 //! a live run, and a run whose inputs changed meanwhile is not stored. A key that cannot
@@ -68,7 +68,7 @@ use url::Url;
 use zip::ZipArchive;
 
 /// The entry format; a change to the key or the entry bumps it
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The variable naming the store's directory
 pub const DIR_VAR: &str = "WARPSPEC_TLC_CACHE_DIR";
@@ -719,9 +719,8 @@ impl TlcCache {
         }
         let tlc_jar = pending
             .last()
-            .cloned()
             .ok_or_else(|| eyre!("an oracle run's classpath is empty"))?;
-        let tlc_jar_sha256 = hex(&self.jar(&tlc_jar)?.digest);
+        let tlc_jar_sha256 = hex(&self.jar(tlc_jar)?.digest);
         // java searches a jar's manifest dependencies before the next classpath entry
         let mut visited = HashMap::new();
         while let Some(entry) = pending.pop() {
@@ -863,7 +862,6 @@ impl TlcCache {
 
         match scope {
             Scope::Live(why) => return Ok(Keyed::Uncacheable(why)),
-            Scope::Installation => key.field("install", tlc_jar.as_os_str().as_encoded_bytes()),
             Scope::Portable => {}
         }
         Ok(Keyed::Cacheable(CacheKey {
@@ -1146,8 +1144,17 @@ fn top_level(dir: &Path) -> Result<Vec<(OsString, Vec<u8>)>> {
 }
 
 /// The operator a text names whose effect the key cannot hold: one of [`OUTSIDE_EFFECTS`]
-/// always, and `IOEnv` when the JVM inherits this process's environment
+/// always, non-level TLCGet calls, and `IOEnv` with an inherited environment
 fn outside_reader(text: &[u8], inherited: bool) -> Option<&'static str> {
+    // only the exact level read used by trace wrappers is known not to observe JVM
+    // properties. A computed argument, alias or second call must still force a live run
+    if text
+        .windows(b"TLCGet".len())
+        .enumerate()
+        .any(|(i, name)| name == b"TLCGet" && !text[i..].starts_with(br#"TLCGet("level")"#))
+    {
+        return Some("TLCGet");
+    }
     let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
     OUTSIDE_EFFECTS
         .into_iter()
@@ -1159,13 +1166,12 @@ fn outside_reader(text: &[u8], inherited: bool) -> Option<&'static str> {
 #[derive(Clone, Debug)]
 enum Scope {
     Portable,
-    Installation,
     Live(String),
 }
 
 impl Scope {
     fn include(&mut self, other: Self) {
-        if !matches!(self, Self::Live(_)) && !matches!(other, Self::Portable) {
+        if matches!(self, Self::Portable) {
             *self = other;
         }
     }
@@ -1176,8 +1182,6 @@ impl Scope {
         }
         if let Some(op) = outside_reader(text, inherited) {
             *self = Self::Live(format!("{} calls {op}", module.display()));
-        } else if text.windows(b"TLCGet".len()).any(|w| w == b"TLCGet") {
-            *self = Self::Installation;
         }
     }
 }
@@ -1820,7 +1824,18 @@ mod tests {
             run_counted(&cache, &fx.invocation(), &calls, exited(0, "live"));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_ne!(key(&cache, &a.invocation()), key(&cache, &b.invocation()));
+        for text in [
+            r#"Path == TLCGet("config").install"#,
+            r#"Path == TLCGet("-Duser.dir")"#,
+            r#"Read(k) == TLCGet(k)"#,
+            r#"Both == <<TLCGet("level"), TLCGet("duration")>>"#,
+        ] {
+            fs::write(a.path("spec/Helper.tla"), text).unwrap();
+            assert!(
+                matches!(cache.key(&a.invocation()).unwrap(), Keyed::Uncacheable(why) if why.contains("TLCGet")),
+                "{text}"
+            );
+        }
         fs::write(
             a.path("spec/Helper.tla"),
             r#"Level == _TV_TLC!TLCGet("level")"#,
