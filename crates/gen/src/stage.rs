@@ -26891,7 +26891,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let Ast::Let(defs, body) = f {
             return self.picked_domain(cx, &self.bind_let(env, defs), body, intv_depth);
         }
-        match self.lazy_fn(cx, env, f, 0)? {
+        // if lazy selection is uncertain, evaluate the value and let its actual domain
+        // representation decide whether normalization matters
+        match self.lazy_fn(cx, env, f, 0).ok().flatten() {
             Some((scope, LazyFn::Cons(cons), _, _)) if self.recursive_entry(&scope, cons.body) => {
                 let (v, intv, origins) = self.eval_picked_cons_domain(cx, env, f, intv_depth)?;
                 cx.fn_origins = origins;
