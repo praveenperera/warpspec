@@ -42,7 +42,7 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     ] {
         fs::write(dir.join(format!("dist/warpspec-v1.2.3-{suffix}")), suffix).unwrap();
     }
-    let evidence = release::evidence(&sha, shards.clone());
+    let evidence = release::evidence(&sha, shards.clone(), b"x86_64-unknown-linux-gnu.tar.gz");
     fs::write(dir.join("evidence.json"), evidence.to_string()).unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -142,7 +142,7 @@ print(json.dumps([campaign(base / "summary.json"), tests(base / "audit.log", 17)
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let fixture = release::evidence(&"a".repeat(40), vec![]);
+    let fixture = release::evidence(&"a".repeat(40), vec![], b"archive");
     assert_eq!(
         result[0]["per_check"]["jit"],
         fixture["summaries"]["fuzz_diff"][0]["per_check"]["jit"]

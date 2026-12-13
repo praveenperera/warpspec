@@ -468,7 +468,7 @@ jobs:
         id: verify
         run: |
           record="$RUNNER_TEMP/release-record.json"
-          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$CANDIDATE^")
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$CANDIDATE^")
           # use the tag's reference data with the current verifier on a manual retry
           for file in results/tlc-suite/baseline.tsv results/examples-models.tsv \
             results/examples-oracle.tsv results/release-inventory.json scripts/fetch_test_corpus.sh

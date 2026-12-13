@@ -222,6 +222,10 @@ jobs:
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           echo "WARPSPEC_TEST_CACHE_DIR=$RUNNER_TEMP/cli-test-cache" >> "$GITHUB_ENV"
           cargo test --locked -p warpspec --test soundness_audit --no-run
+      - name: Check the Linux release inventory
+        run: |
+          python3 scripts/release_evidence.py . --inventory > "$RUNNER_TEMP/inventory.json"
+          diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
         timeout-minutes: 3
         run: python3 scripts/ci_tests.py fast-audit

@@ -6,9 +6,7 @@ A version tag runs `.github/workflows/release.yml`. It builds the release archiv
 
 Run CI, Soundness audit and FuzzTLA stock matrix on the exact release commit.
 Follow [Release records](../xtask/README.md#release-records) to collect the suite
-outputs and separate direct PTX, NVRTC and Metal measurements. Run the collector
-on the candidate checkout to compare both CPU modes with the previous release
-and write `evidence.json`. Schema 2 requires the complete suite inventories.
+outputs and separate direct PTX, NVRTC and Metal measurements. Compare both CPU modes with the previous stable release. Schema 2 requires the complete suite inventories.
 
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
@@ -16,10 +14,18 @@ draft. From a clean checkout with the tag fetched, use an empty directory for th
 ```bash
 tag=v0.5.0
 sha=$(git rev-parse "refs/tags/$tag^{commit}")
-previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$sha^")
+previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$sha^")
 previous_sha=$(git rev-parse "$previous^{commit}")
 mkdir dist
 gh release download "$tag" -p 'warpspec-*' -D dist
+```
+
+Smoke-test one downloaded archive on a machine without Cargo. Record its
+SHA-256 and queue job ID in `$inputs/cargo_less_smoke.json`. Assemble the
+evidence on the clean candidate checkout with the other queued results.
+
+```bash
+python3 scripts/release_evidence.py "$inputs" > evidence.json
 cargo xtask verify release-record generate --version "${tag#v}" --commit "$sha" \
   --previous-commit "$previous_sha" --evidence evidence.json --archives-dir dist --out release-record.json
 cargo xtask verify release-record verify release-record.json --version "${tag#v}" \

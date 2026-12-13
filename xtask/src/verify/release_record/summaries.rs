@@ -435,6 +435,14 @@ impl Corpus {
                     } else {
                         matched += 1;
                     }
+                } else if matches!(pair.candidate, Outcome::Answer(_))
+                    && oracles
+                        .get(name.as_str())
+                        .is_some_and(|totals| !pair.candidate.matches_success(totals))
+                {
+                    invalid(format!(
+                        "{backend} gave a new answer inconsistent with TLC for {name}"
+                    ));
                 }
             }
             if matched < 25 {

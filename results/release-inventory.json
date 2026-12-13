@@ -20,8 +20,8 @@
     "tlc_value_order::symmetry_keeps_the_orbit_member_tlc_generates_first",
     "tlc_value_order::trace_values_print_in_tlc_order"
   ],
-  "audits": [
-    [
+  "audits": {
+    "macos": [
       {
         "passed": 58,
         "tests_sha256": "2e401f21a3620727366406d62ec849bcc722ce20784be568efb635e512941bd0"
@@ -95,79 +95,79 @@
         "tests_sha256": "226454d5bdf3cdba0a72c0861c39f39e3560311d0e6e322edeccf65b5e8ccbb4"
       }
     ],
-    [
+    "linux": [
       {
         "passed": 58,
-        "tests_sha256": "068e84e20b25909108453e75b4928d282019d5ea3d73e9039e73976695b1f6e1"
-      },
-      {
-        "passed": 58,
-        "tests_sha256": "ddf51674e8f061788f013a513d64de12b46fe6090c9ea69badce5901e9ad6707"
+        "tests_sha256": "0607bcdd46e77e8c0f3822850269f202db1207ddf410ca32ea2ba3624c82f2f9"
       },
       {
         "passed": 58,
-        "tests_sha256": "c26fbbc0660fcc146927fff3f32b14e334e6593a7370737eefea98727b32199c"
+        "tests_sha256": "c7d1506995d71c136098bad332bc84d6f87050df0d7c3eee2b7b10167d9be2dc"
       },
       {
         "passed": 58,
-        "tests_sha256": "babef67a8bd65fe4cbb6ad91aa090d10b7fa99b5021b20c54acca8d8934e6643"
+        "tests_sha256": "91fd8e625acffb1b50d5d06bcb3f4977a5e5be76da2b57e2edc6655ab50708ef"
       },
       {
         "passed": 58,
-        "tests_sha256": "c0cf1fca36f85c0de5ab0306d4211943cc7c7246c53cbae215f1f6b73c6e856d"
+        "tests_sha256": "d6a3f357a62b0fa785746e841c28e8db97f2cc33656c426b333c3df740ebdd1a"
       },
       {
         "passed": 58,
-        "tests_sha256": "f8b9c696472fd155aa7d713f84818a0b83e4d519400ec3b3c12a010242959975"
+        "tests_sha256": "98d598a0d18cbbefc425d89b01b88c5b351b12f9dea9a06fd3513c5d8d56cf1a"
       },
       {
         "passed": 58,
-        "tests_sha256": "5903a9a71f3ad594820771df94d206a31f87bc039002d6d17eaeb615b2da97de"
+        "tests_sha256": "f5b0ae44136314cb29e392c70a5cdcbad1ec9c521b65d637033cce1c7ef6a36d"
       },
       {
         "passed": 58,
-        "tests_sha256": "628e6d9c5c4be552ec869854b1c5d5996b3a013308431ba1511e57a7554a92fb"
+        "tests_sha256": "c3cb55acfefdf6e79b31a86d410d82ff55022f9429b9e33c8472bf992e2100be"
       },
       {
         "passed": 58,
-        "tests_sha256": "b99985711bb6a83a263a7cb1a7f861f732cb00e86e9dd45a8310edb501b8bf04"
+        "tests_sha256": "864b51eb77f41ef18b1d9e1cbec96292eaf0d9494af9f64f15bd59bb59c63732"
+      },
+      {
+        "passed": 58,
+        "tests_sha256": "9135dbcd1c32f6a8f70f846685c8caa7b531536dde7de300cce2170604c0860b"
+      },
+      {
+        "passed": 58,
+        "tests_sha256": "650b6c8d6f157721117a52980ae498225d52f0caa524ef306b09733ba7a58915"
       },
       {
         "passed": 57,
-        "tests_sha256": "d148787fe1f712214ed31aa6456493a23ed8bc743521fc4abc08cb0a18353ba1"
+        "tests_sha256": "a6e0fd694c9633abd3f8786a0e9c481a4ee40a3fe13c7f8d06a877583f02b6b3"
       },
       {
         "passed": 57,
-        "tests_sha256": "a9ab9344ca708f270d09a4241b13645aaef4b4fb08f71e2c271ecb42c8e01fd2"
+        "tests_sha256": "b6bc6001bc5a558abcd6ee7eeaa6e32729e67361efb505677022e58e6260484f"
       },
       {
         "passed": 57,
-        "tests_sha256": "3be64f9581f3c30956e0a976e8814dc2add0137f87bad84128067b746ffc976a"
+        "tests_sha256": "5dfeaabf263e1489a744009e1bc88f74566af08b5bf31f5569ffe70a3256b65c"
       },
       {
         "passed": 57,
-        "tests_sha256": "3c0faba935ccd3bf4a8af8605010ae123ec8bbf266e9f648132df7e45b9e1700"
+        "tests_sha256": "76bced4a8f15abf567651505fe63de4532dd8cd92afae4b82917e25482a5ad08"
       },
       {
         "passed": 57,
-        "tests_sha256": "0fb18abf8bb624d282690fb1818b12608ef16e08f7d6e06a80c25b687a78d944"
+        "tests_sha256": "0f61a516d0768fbcd5d3f826d4d1c257a0b56acb4948edb97b8095c15d9b615f"
       },
       {
         "passed": 57,
-        "tests_sha256": "893653cc18a910c6a0ac8540bd08ac3c7ab307e9779d6c086d6bbd0b63222cca"
+        "tests_sha256": "99f5c4dc11ffb0843e94a8da9d6512606b418ad95fff8a30c986f1b25f842afe"
       },
       {
         "passed": 57,
-        "tests_sha256": "767273a3f2ffdc11c84c0d92d8ca42921125c7eeb448dca2800e2b123dcc2e15"
+        "tests_sha256": "566c2d28ac710890c1fa3ff64192dffe2ff30795b6ae3dcd8353f32bf23b0249"
       },
       {
         "passed": 57,
-        "tests_sha256": "89769c21a6a05607eab6b4bc7a34569cdb1c790f45749936cd0805576c0d5bf8"
-      },
-      {
-        "passed": 57,
-        "tests_sha256": "fb9bc9fe4af687ea54398a33f9b4426976a18a7222cf70c9c2f559dcca87a64b"
+        "tests_sha256": "0b60e8c4e7660bca3f042f6738c0d41e097d9c913884cc8b728944fc84679eea"
       }
     ]
-  ]
+  }
 }

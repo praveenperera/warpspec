@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use xtask::fuzz::{
     diff::coverage::{Tally, Terminal, Threshold},
@@ -13,14 +14,14 @@ fn inventory() -> Value {
 }
 
 pub fn shards(sha: &str) -> Vec<Value> {
-    inventory()["audits"][0]
+    inventory()["audits"]["macos"]
         .as_array()
         .unwrap()
         .iter()
         .enumerate()
         .map(|(i, row)| {
             json!({
-                "index":i+1,"passed":row["passed"],"tests_sha256":row["tests_sha256"],
+                "platform":"macos","index":i+1,"passed":row["passed"],"tests_sha256":row["tests_sha256"],
                 "failed":0,"status":"passed","commit_sha":sha
             })
         })
@@ -28,8 +29,8 @@ pub fn shards(sha: &str) -> Vec<Value> {
 }
 
 /// Build complete producer results for the CLI and policy tests
-pub fn evidence(sha: &str, shards: Vec<Value>) -> Value {
-    let run = |check: &str| json!({"check":check,"commit_sha":sha,"status":"passed"});
+pub fn evidence(sha: &str, shards: Vec<Value>, archive: &[u8]) -> Value {
+    let run = |check: &str| json!({"job_id":format!("job-{check}"),"check":check,"commit_sha":sha,"status":"passed"});
     let gpu = |check: &str| json!({"run":run(check),"table_full_error":"ERR_TABLE_FULL","elapsed_ms":14999});
     let workflows: Vec<_> = ["CI","Soundness audit","FuzzTLA stock matrix"].iter().enumerate()
         .map(|(i,name)| json!({"name":name,"run_id":i+11,"attempt":if i==1 {2}else{1},"head_sha":sha,"conclusion":"success"})).collect();
@@ -133,5 +134,5 @@ pub fn evidence(sha: &str, shards: Vec<Value>) -> Value {
     json!({"tlc_version":"2.20","workflows":workflows,"soundness_audit":{"total_shards":18,"shards":shards},
         "summaries":{"candidate":sha,"matrix_run_id":13,"matrix_attempt":1,"tlc_suite":{"commit_sha":sha,"revision":baseline.tlaplus,"models":models},"fuzz_diff":campaigns,"fuzztla":matrix,"cross_product":cells,
         "corpus":{"examples":"286420be198d38e1b61c5d55b6d7a912b6386642","previous":PREVIOUS,"default":corpus,"jit":corpus}},
-        "hardware_checks":{"direct_ptx":gpu("direct_ptx"),"nvrtc":gpu("nvrtc"),"metal_macos":gpu("metal_macos"),"cargo_less_smoke":run("cargo_less_smoke"),"perf_rss":run("perf_rss")}})
+        "hardware_checks":{"direct_ptx":gpu("direct_ptx"),"nvrtc":gpu("nvrtc"),"metal_macos":gpu("metal_macos"),"cargo_less_smoke":{"run":run("cargo_less_smoke"),"archive_sha256":format!("{:x}", Sha256::digest(archive))},"perf_rss":{"run":run("perf_rss"),"previous":PREVIOUS}}})
 }

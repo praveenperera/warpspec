@@ -317,7 +317,7 @@ unless `--allow-new` is given.
 Use a clean checkout of the candidate with full history and release tags.
 Run `scripts/fetch_test_corpus.sh` to fetch the pinned Examples checkout and its
 submodules. Install Java, `tla2tools.jar`, `CommunityModules-deps.jar` and the GitHub CLI. Use a new input directory for each commit. Run long jobs and
-all GPU checks through the homebased queue.
+all GPU checks through the hardware queue.
 
 Collect these inputs in `$inputs` on the candidate commit.
 
@@ -328,11 +328,15 @@ Collect these inputs in `$inputs` on the candidate commit.
 - Run the stock matrix with the pinned FuzzTLA revision, 1,600 entries, eight
   shards and seed 1. The collector downloads the report for the recorded run and
   checks its SHA and attempt. Collect it before GitHub expires the artifact.
-- Save each queued check as `<check>.json`. For `cargo_less_smoke` and `perf_rss`,
-  supply the run object with `check`, `commit_sha` and `status` (`passed` or `failed`).
-  For `direct_ptx`, `nvrtc` and `metal_macos`, supply `run` with those same fields,
-  `table_full_error` and positive integer `elapsed_ms`. Every check must pass on
-  the candidate. Each GPU must return `ERR_TABLE_FULL` in less than 15,000 ms.
+- Save each queued check as `<check>.json`. Each file contains a `run` object
+  with `check`, a distinct nonempty queue `job_id`, the full candidate `commit_sha`
+  and `status` (`passed` or `failed`). Every check must pass. Include these fields
+  alongside `run` in the corresponding file.
+  - For `direct_ptx`, `nvrtc` and `metal_macos`, require `table_full_error` equal
+    to `ERR_TABLE_FULL` and an integer `elapsed_ms` from 1 through 14,999.
+  - For `perf_rss`, set `previous` to the full SHA of the previous stable release.
+  - For `cargo_less_smoke`, test the binary from a draft release archive on a
+    host without Cargo. Set `archive_sha256` to the SHA-256 of that archive.
 - Run each command below from the candidate checkout. The collector builds and
   passes the candidate binary explicitly to each fuzz and TLC run. It writes
   `commit_sha` into each result and refuses to overwrite an existing result.
@@ -353,7 +357,8 @@ for k in {1..18}
 do
   python3 scripts/release_evidence.py "$inputs" --run "audit-$k"
 done
-previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^)
+# Download the draft archives to dist and collect the smoke result before assembly.
+previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' HEAD^)
 previous_sha=$(git rev-parse "$previous^{commit}")
 python3 scripts/release_evidence.py "$inputs" > evidence.json
 cargo xtask verify release-record generate --version 0.5.0 --commit "$(git rev-parse HEAD)" \
@@ -363,17 +368,22 @@ cargo xtask verify release-record verify release-record.json --version 0.5.0 \
 ```
 
 The collector checks the exact test list of each audit shard. It builds the previous
-release and candidate from Git archives and runs every exhaustive Examples model
+stable release and candidate from Git archives and runs every exhaustive Examples model
 with the default cold backend and with JIT. Allow 120 seconds per invocation.
 The record uses schema 2. It contains `version` without a leading v, `commit_sha`,
 `created_at_utc`, `schema_version`, `tlc_version`, `workflows`, `hardware_checks`,
 `soundness_audit`, `summaries` and `archives`. The audit has `total_shards` and
-`shards` with `index` (1 through 18), `commit_sha`, `tests_sha256`, `passed`, `failed`
+`shards` with `index` (1 through 18), `platform` (`macos` or `linux`), `commit_sha`, `tests_sha256`, `passed`, `failed`
 and `status`. Every shard must pass with zero failures. The verifier checks counts
 and SHA-256 digests of sorted test names (one per line with a final newline) for a
-single platform. When the test list changes, regenerate the reference with
-`python3 scripts/release_evidence.py . --inventory > results/release-inventory.json`
-and review it with the test changes.
+single platform. When the test list changes, refresh the reference on each
+affected platform. This command retains the other platform's audit results.
+Linux CI compares the reference with the native test lists.
+
+```bash
+python3 scripts/release_evidence.py . --inventory > inventory.tmp &&
+  mv inventory.tmp results/release-inventory.json
+```
 
 The verifier checks `summaries.candidate` against the release SHA. It applies these
 rules to the other summary fields.
@@ -384,7 +394,7 @@ rules to the other summary fields.
 | `fuzz_diff` | One `summary.json` per family, including random. Retain `template`, `specs`, `passed`, `failures`, `comparisons` and `per_check`. Each check has `mode`, `mandatory`, `threshold`, `outcomes`, `actual_backend`, `matched_backend` and `cache`. Require 100 specs per family, 1,000 comparisons overall, and 25 matches and 25% coverage per runnable check or its stricter threshold. Require 25 backend matches each for BFS (rustc), JIT, forced interpreter and cold auto when selected by the template. Cold auto cannot reuse a cached runner. Only template-defined skips are allowed. |
 | `fuzztla` | Complete stock `AggregateSummary` including every shard. The sibling fields `matrix_run_id` and `matrix_attempt` identify the recorded GitHub run. Require at least two comparisons per shard, 100 overall and 25% coverage of attempted TLC-valid entries. Reject faults, unchecked entries, TLC-valid mismatches and soundness disagreements on rejected inputs. |
 | `cross_product` | The full sorted `tests` list includes all 12 combinations of packed, sparse, interned and nullable values with cold auto, JIT and rustc. |
-| `corpus` | Pinned `examples` and `previous` SHAs, plus `default` and `jit` maps keyed by configuration. Each has `baseline` and `candidate` outcomes of `timeout`, `stopped` or an `answer` object. Compare `verdict`, `exit_code`, `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals) and `trace_sha256` over the violation, trace, lasso and error. Require at least 25 matching answers per backend and no lost or changed answer. A correction is accepted if the candidate alone matches a complete success in `results/examples-oracle.tsv`. Diagnostic wording is excluded from the digest. |
+| `corpus` | Pinned `examples` and `previous` SHAs, plus `default` and `jit` maps keyed by configuration. Each has `baseline` and `candidate` outcomes of `timeout`, `stopped` or an `answer` object. Compare `verdict`, `exit_code`, `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals) and `trace_sha256` over the violation, trace, lasso and error. Require at least 25 matching answers per backend and no lost or changed answer. A correction is accepted if the candidate alone matches a complete success in `results/examples-oracle.tsv`. A new answer after a timeout or stop must match the recorded TLC success when available. Diagnostic wording is excluded from the digest. |
 
 Every fuzz tally includes `attempted`, `compared`, `matched`, `mismatched`, `refused`,
 `unsupported`, `timed_out`, `no_reference` and `skipped`. The verifier recomputes

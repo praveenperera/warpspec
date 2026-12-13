@@ -41,7 +41,20 @@ const AUDIT_SHARDS: u32 = 18;
 #[derive(Deserialize)]
 struct TestInventory {
     cross_product: Vec<String>,
-    audits: Vec<[AuditTests; AUDIT_SHARDS as usize]>,
+    audits: PlatformAudits,
+}
+
+#[derive(Deserialize)]
+struct PlatformAudits {
+    macos: [AuditTests; AUDIT_SHARDS as usize],
+    linux: [AuditTests; AUDIT_SHARDS as usize],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Platform {
+    Macos,
+    Linux,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +98,8 @@ json_objects!(
     RawShardInventory,
     HardwareCheck,
     GpuCheck,
+    SmokeCheck,
+    PerfCheck,
     HardwareChecks,
     ReleaseEvidence,
     ReleaseRecord
@@ -582,6 +597,7 @@ impl fmt::Display for ShardStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ShardResult {
+    platform: Platform,
     pub commit_sha: CommitSha,
     pub tests_sha256: Sha256Digest,
     pub index: u32,
@@ -761,6 +777,7 @@ enum Status {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 struct HardwareCheck {
+    job_id: Label,
     check: HardwareCheckName,
     commit_sha: CommitSha,
     status: Status,
@@ -776,12 +793,26 @@ struct GpuCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
+struct SmokeCheck {
+    run: HardwareCheck,
+    archive_sha256: Sha256Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct PerfCheck {
+    run: HardwareCheck,
+    previous: CommitSha,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct HardwareChecks {
     direct_ptx: GpuCheck,
     nvrtc: GpuCheck,
     metal_macos: GpuCheck,
-    cargo_less_smoke: HardwareCheck,
-    perf_rss: HardwareCheck,
+    cargo_less_smoke: SmokeCheck,
+    perf_rss: PerfCheck,
 }
 
 /// Everything a record holds besides what `generate` derives itself: the version, commit,
@@ -1237,7 +1268,7 @@ fn check_policy(
     let inventory: TestInventory =
         serde_json::from_str(include_str!("../../../results/release-inventory.json"))?;
     let audit = &record.soundness_audit;
-    let mut platforms: Vec<_> = inventory.audits.iter().collect();
+    let mut platform = None;
     for index in 1..=audit.total_shards().get() {
         match audit.shard(index) {
             None => out.push(Violation::ShardMissing {
@@ -1250,14 +1281,16 @@ fn check_policy(
                 failed: s.failed,
             }),
             Some(s) => {
-                let matches = |platform: &&[AuditTests; AUDIT_SHARDS as usize]| {
-                    let tests = &platform[index as usize - 1];
-                    tests.passed == s.passed && tests.tests_sha256 == s.tests_sha256
-                };
-                if s.commit_sha != record.summaries.candidate || !platforms.iter().any(matches) {
+                let tests = &match s.platform {
+                    Platform::Macos => &inventory.audits.macos,
+                    Platform::Linux => &inventory.audits.linux,
+                }[index as usize - 1];
+                if s.commit_sha != record.summaries.candidate
+                    || *platform.get_or_insert(s.platform) != s.platform
+                    || tests.passed != s.passed
+                    || tests.tests_sha256 != s.tests_sha256
+                {
                     out.push(Violation::ShardUnderCovered { index });
-                } else {
-                    platforms.retain(matches);
                 }
             }
         }
@@ -1277,12 +1310,26 @@ fn check_policy(
             out.push(Violation::HardwareFailed { check });
         }
     }
+    if !record.archives.is_empty()
+        && !record
+            .archives
+            .iter()
+            .any(|(_, facts)| facts.sha256 == h.cargo_less_smoke.archive_sha256)
+    {
+        out.push(Violation::HardwareFailed {
+            check: CargoLessSmoke,
+        });
+    }
+    if h.perf_rss.previous != expected.previous {
+        out.push(Violation::HardwareFailed { check: PerfRss });
+    }
+    let mut jobs = BTreeSet::new();
     for (check, run) in [
         (DirectPtx, &h.direct_ptx.run),
         (Nvrtc, &h.nvrtc.run),
         (MetalMacos, &h.metal_macos.run),
-        (CargoLessSmoke, &h.cargo_less_smoke),
-        (PerfRss, &h.perf_rss),
+        (CargoLessSmoke, &h.cargo_less_smoke.run),
+        (PerfRss, &h.perf_rss.run),
     ] {
         if run.commit_sha != expected.commit {
             out.push(Violation::HardwareStale {
@@ -1291,7 +1338,7 @@ fn check_policy(
                 expected: expected.commit.clone(),
             });
         }
-        if run.check != check || run.status != Status::Passed {
+        if run.check != check || run.status != Status::Passed || !jobs.insert(&run.job_id) {
             out.push(Violation::HardwareFailed { check });
         }
     }
@@ -1771,7 +1818,7 @@ mod tests {
     }
 
     fn evidence() -> Value {
-        fixture::evidence(COMMIT, fixture::shards(COMMIT))
+        fixture::evidence(COMMIT, fixture::shards(COMMIT), ASSETS[0].1)
     }
 
     /// A good record's JSON, with archives hashed from the given bytes
@@ -1928,6 +1975,23 @@ mod tests {
     }
 
     #[test]
+    fn audit_requires_one_complete_platform() {
+        let mut v = good();
+        let reference: Value =
+            serde_json::from_str(include_str!("../../../results/release-inventory.json")).unwrap();
+        let shards = v["soundness_audit"]["shards"].as_array_mut().unwrap();
+        for (i, shard) in shards.iter_mut().enumerate() {
+            let linux = &reference["audits"]["linux"][i];
+            shard["platform"] = json!("linux");
+            shard["tests_sha256"] = linux["tests_sha256"].clone();
+            shard["passed"] = linux["passed"].clone();
+        }
+        assert_eq!(violations(&v), []);
+        v["soundness_audit"]["shards"][1] = good()["soundness_audit"]["shards"][1].clone();
+        assert_eq!(violations(&v), [Violation::ShardUnderCovered { index: 2 }]);
+    }
+
+    #[test]
     fn missing_skipped_and_failed_shards_are_rejected() {
         let mut v = good();
         let shards = v["soundness_audit"]["shards"].as_array_mut().unwrap();
@@ -1974,7 +2038,7 @@ mod tests {
 
     #[test]
     fn duplicate_out_of_range_and_contradictory_shards_do_not_parse() {
-        let shard = |index: u32| json!({"commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": index, "passed": 1, "failed": 0, "status": "passed"});
+        let shard = |index: u32| json!({"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": index, "passed": 1, "failed": 0, "status": "passed"});
         let cases = [
             (
                 json!([shard(1), shard(1), shard(2)]),
@@ -1989,11 +2053,11 @@ mod tests {
                 "shard 19 is outside 1..=18",
             ),
             (
-                json!([{"commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
+                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
                 "marked passed with 3 failed",
             ),
             (
-                json!([{"commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
+                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
                 "unknown variant `flaky`",
             ),
         ];
@@ -2118,6 +2182,13 @@ mod tests {
     #[test]
     fn incomplete_or_contradictory_summaries_fail() {
         for (path, bad) in [
+            (
+                "/hardware_checks/cargo_less_smoke/archive_sha256",
+                json!("a".repeat(64)),
+            ),
+            ("/hardware_checks/perf_rss/previous", json!(OTHER)),
+            ("/hardware_checks/nvrtc/run/job_id", json!("job-direct_ptx")),
+            ("/soundness_audit/shards/0/platform", json!("linux")),
             ("/summaries/candidate", json!(OTHER)),
             ("/summaries/tlc_suite/revision", json!(OTHER)),
             ("/summaries/corpus/examples", json!(OTHER)),
@@ -2247,6 +2318,22 @@ mod tests {
             violations(&v).as_slice(),
             [Violation::InvalidSummary { .. }]
         ));
+    }
+
+    #[test]
+    fn new_answers_must_match_the_known_tlc_success() {
+        for baseline in ["timeout", "stopped"] {
+            let mut v = good();
+            let cfg = "specifications/transaction_commit/PaxosCommit.cfg";
+            v["summaries"]["corpus"]["default"][cfg]["baseline"] = json!(baseline);
+            assert!(matches!(
+                violations(&v).as_slice(),
+                [Violation::InvalidSummary { .. }]
+            ));
+            v["summaries"]["corpus"]["default"][cfg]["candidate"]["answer"]["totals"]["counts"] =
+                json!({"distinct":1321761,"generated":16959159,"depth":28});
+            assert_eq!(violations(&v), []);
+        }
     }
 
     #[test]

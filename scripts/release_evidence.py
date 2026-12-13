@@ -53,14 +53,17 @@ def test_inventory(names):
     return dict(passed=len(names), tests_sha256=hashlib.sha256(data).hexdigest())
 
 
+def platform_name():
+    return {"linux": "linux", "darwin": "macos"}[sys.platform]
+
+
 def inventory():
-    # libtest includes two memory-limit tests only on Linux
-    linux = {"first_failure::a_safety_model_keeps_no_initial_orbit",
-             "invariant_replay::a_replay_past_the_memory_limit_stops_with_a_report"}
-    names = set(listed("soundness_audit"))
-    return dict(cross_product=listed("cross_product"),
-                audits=[[test_inventory(part) for part in shards(sorted(platform), 18)]
-                        for platform in (names - linux, names | linux)])
+    # refresh only the local platform from libtest, retaining the other host's list
+    result = read(ROOT / "results/release-inventory.json")
+    result["cross_product"] = listed("cross_product")
+    result["audits"][platform_name()] = [
+        test_inventory(part) for part in shards(listed("soundness_audit"), 18)]
+    return result
 
 
 def capture(directory, suite):
@@ -98,7 +101,7 @@ def capture(directory, suite):
             if suite == "cross-product":
                 result = dict(tests=actual)
             else:
-                result = dict(index=k, **test_inventory(actual), failed=0, status="passed")
+                result = dict(index=k, platform=platform_name(), **test_inventory(actual), failed=0, status="passed")
         else:
             target = ROOT / "target/release-evidence"
             subprocess.run(["cargo", "build", "--locked", "--release", "-p", "warpspec",
@@ -195,7 +198,7 @@ def corpus(commit, work):
     if any(not line.startswith(" ") for line in subprocess.check_output(
             ["git", "-C", examples, "submodule", "status", "--recursive"], text=True).splitlines()):
         raise ValueError("Examples submodules do not match the checkout")
-    tag = git(ROOT, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", commit + "^")
+    tag = git(ROOT, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "--exclude", "*-*", commit + "^")
     result = dict(examples=revision(examples), previous=git(ROOT, "rev-parse", tag + "^{commit}"))
     previous = build(result["previous"], work / "previous")
     candidate = build(commit, work / "candidate")
