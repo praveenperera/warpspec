@@ -2,7 +2,7 @@
 use crate::stage::{
     Stmt,
     expr::{ExprKind, StageExpr},
-    scalar::{self, Op},
+    scalar::{Op, Root},
     temp::Temp,
 };
 use std::collections::HashMap;
@@ -77,14 +77,20 @@ impl Values {
             .cloned()
             .ok_or_else(|| unsupported("unbound temp"))
     }
-    pub fn cond(&self, s: &str) -> R<Val> {
+    pub fn check(&self, c: &crate::stage::Cond) -> R<Val> {
+        match c {
+            crate::stage::Cond::Const(x) => Ok(Val::bool(*x)),
+            crate::stage::Cond::Rt(root) => self.cond(root),
+        }
+    }
+    pub fn cond(&self, s: &Root) -> R<Val> {
         self.value(s, Ty::Bool)
     }
-    pub fn word(&self, s: &str) -> R<Val> {
+    pub fn word(&self, s: &Root) -> R<Val> {
         self.value(s, Ty::Int(Int::U64))
     }
-    fn value(&self, s: &str, ty: Ty) -> R<Val> {
-        self.eval(&scalar::parse(s).ok_or_else(|| unsupported(s))?, ty)
+    fn value(&self, s: &Root, ty: Ty) -> R<Val> {
+        self.eval(s.ops().ok_or_else(|| unsupported(s))?, ty)
     }
     fn operand(&self, e: &StageExpr, ty: Ty) -> R<Val> {
         match e.kind() {
@@ -410,17 +416,17 @@ impl Values {
 }
 
 impl Values {
-    pub fn count(&self, b: &mut BlockBuilder<'_, '_>, mult: crate::stage::Mult) -> R<Val> {
+    pub fn count(&self, b: &mut BlockBuilder<'_, '_>, mult: &crate::stage::Mult) -> R<Val> {
         use crate::stage::Mult;
         match mult {
-            Mult::Const(n) => Ok(Val::u32(n)),
+            Mult::Const(n) => Ok(Val::u32(*n)),
             Mult::Runtime(c, factors) => {
                 // two capped factors fit in a u64; zero is the packed overflow sentinel
                 let cap = Val::u64(warpspec_abi::MULT_CAP_I64 as u64);
                 let clamp = |x| Val::intrinsic(Intrinsic::Min, vec![x, cap.clone()]);
-                let product = b.let_val("product", Val::u64(c))?;
+                let product = b.let_val("product", Val::u64(*c))?;
                 for factor in factors {
-                    let x = self.value(&factor, Ty::Int(Int::I64))?.cast(Int::U64)?;
+                    let x = self.value(factor, Ty::Int(Int::I64))?.cast(Int::U64)?;
                     b.assign_local(&product, clamp(product.get().wrapping_mul(clamp(x)?)?)?)?;
                 }
                 Val::select(

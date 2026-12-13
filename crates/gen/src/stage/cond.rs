@@ -12,7 +12,7 @@ pub enum Cond {
     /// Decided while staging: the check always holds or always fails
     Const(bool),
     /// Rust code of type `bool` the model evaluates, never `true` or `false` itself
-    Rt(String),
+    Rt(super::Root),
 }
 
 impl Cond {
@@ -41,7 +41,7 @@ impl From<String> for Cond {
         match code.as_str() {
             "true" => Cond::Const(true),
             "false" => Cond::Const(false),
-            _ => Cond::Rt(code),
+            _ => Cond::Rt(code.into()),
         }
     }
 }

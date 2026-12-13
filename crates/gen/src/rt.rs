@@ -840,8 +840,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return Ok(None);
         }
         let mut parts = Vec::new();
-        for c in cx.conds.iter().chain(&cx.pre).chain(&cx.post) {
-            match c.as_str() {
+        for c in cx
+            .conds
+            .iter()
+            .map(String::as_str)
+            .chain(cx.pre.iter().chain(&cx.post).map(|c| c.as_str()))
+        {
+            match c {
                 "true" => {}
                 "false" => return Ok(None),
                 _ => parts.push(format!("({c})")),

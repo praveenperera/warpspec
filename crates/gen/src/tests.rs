@@ -2577,7 +2577,11 @@ fn variant_records_refuse_what_tlc_stops_on() {
                 );
                 let inv = &model.invariants.each[1];
                 assert_eq!(inv.name, "Inv", "{case}");
-                assert_eq!(inv.errors, ["(false)"], "{case}");
+                assert_eq!(
+                    inv.errors.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    ["(false)"],
+                    "{case}"
+                );
             }
         }
     }

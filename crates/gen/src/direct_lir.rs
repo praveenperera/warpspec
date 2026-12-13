@@ -6,7 +6,7 @@ mod scalar;
 use crate::{
     Args, InitStop, Model, Slot,
     emit::{self, FaultStage},
-    stage::{self, Kind, Mult, Raise},
+    stage,
 };
 use clap::Parser;
 use scalar::Values;
@@ -31,6 +31,7 @@ impl fmt::Display for DirectLowerUnsupported {
 impl std::error::Error for DirectLowerUnsupported {}
 
 /// Stage without effects using the CLI representation and code-size retries
+#[doc(hidden)]
 pub fn stage_model(
     args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
 ) -> color_eyre::Result<(Model, crate::Report)> {
@@ -38,6 +39,7 @@ pub fn stage_model(
 }
 
 /// Stage with the specified variables stored as arena handles for representation parity tests
+#[doc(hidden)]
 pub fn stage_with_handles(
     args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
     handles: &[&str],
@@ -52,6 +54,7 @@ pub fn stage_with_handles(
 }
 
 /// Render the reference model from exactly the same staging decisions
+#[doc(hidden)]
 pub fn reference_source(model: &Model, report: &crate::Report) -> String {
     emit::file(model, report)
 }
@@ -153,10 +156,10 @@ fn build(m: &Model) -> R<Module> {
         let mut b = f.body();
         let mask = b.let_val("mask", Val::fill(Val::u64(0), masks))?;
         for (i, sl) in m.slots.iter().enumerate() {
-            let roots: Vec<_> = sl.cx.pre.iter().map(String::as_str).collect();
+            let roots: Vec<_> = sl.cx.pre.iter().map(stage::Root::as_str).collect();
             b.block(|b| {
                 let v = Values::bind(b, s.get(), &emit::needed(&sl.cx.stmts, &roots))?;
-                let on = Val::all(roots.iter().map(|x| v.cond(x)).collect::<R<_>>()?)?;
+                let on = Val::all(sl.cx.pre.iter().map(|x| v.cond(x)).collect::<R<_>>()?)?;
                 let w = mask.place().index(Val::u64(i as u64 / 64))?;
                 let bit = on.cast(Int::U64)?.shift_left(Val::u64(i as u64 % 64))?;
                 b.assign(w.clone(), w.get().bit_or(bit)?)
@@ -170,7 +173,7 @@ fn build(m: &Model) -> R<Module> {
             let mut b = f.body();
             let stmts = emit::needed(&view.stmts, &[view.ok.code()]);
             let vars = Values::bind(&mut b, s.get(), &stmts)?;
-            b.ret(vars.cond(view.ok.code())?)
+            b.ret(vars.check(&view.ok)?)
         })?;
     }
     for mode in [Mode::Build, Mode::Fault] {
@@ -212,7 +215,7 @@ fn build(m: &Model) -> R<Module> {
                 .iter()
                 .flat_map(|i| {
                     std::iter::once(i.holds.code())
-                        .chain(i.errors.iter().chain(&i.overflows).map(String::as_str))
+                        .chain(i.errors.iter().chain(&i.overflows).map(stage::Root::as_str))
                 })
                 .collect();
             let v = Values::bind(&mut b, s.get(), &emit::needed(&m.invariants.stmts, &roots))?;
@@ -228,7 +231,7 @@ fn build(m: &Model) -> R<Module> {
                             b.guard(v.cond(c)?, |b| b.ret(Val::u32(code | flag)))?;
                         }
                     }
-                    b.guard(v.cond(i.holds.code())?, |b| b.ret(Val::u32(code)))
+                    b.guard(v.check(&i.holds)?, |b| b.ret(Val::u32(code)))
                 };
                 if let Some(k) = &k {
                     b.if_then(k.get().eq(Val::u32(code))?, check)?
@@ -311,27 +314,6 @@ enum Mode {
     Fault,
 }
 
-fn fault(kind: Kind, stage: FaultStage) -> u32 {
-    let flag = match stage {
-        FaultStage::Next => 0,
-        FaultStage::Constraint => abi::FAULT_CONSTRAINT,
-        FaultStage::ActionConstraint => abi::FAULT_ACTION_CONSTRAINT,
-    };
-    flag | match kind.stopping() {
-        Kind::Assert => abi::FAULT_ASSERT,
-        Kind::Error(r) => {
-            abi::FAULT_EVAL
-                | match r {
-                    Raise::Core => 0,
-                    Raise::Module => abi::FAULT_MODULE,
-                    Raise::Undefined => abi::FAULT_UNDEFINED,
-                    Raise::Unknown => abi::FAULT_UNKNOWN,
-                }
-        }
-        _ => abi::FAULT_OVERFLOW,
-    }
-}
-
 fn slot(
     b: &mut BlockBuilder<'_, '_>,
     m: &Model,
@@ -341,8 +323,8 @@ fn slot(
     mode: Mode,
 ) -> R<()> {
     let plan = emit::slot_checks(m, sl);
-    let mult = Mult::of(&sl.cx.mult).map_err(BuildError::InvalidMeta)?;
-    let v = Values::bind(b, s, &plan.statements(m, sl, &mult))?;
+    let mult = &sl.copies;
+    let v = Values::bind(b, s, &plan.statements(m, sl, mult))?;
     let disabled = if mode == Mode::Fault {
         0
     } else {
@@ -362,10 +344,12 @@ fn slot(
             .shift_left(Val::u32(abi::COUNT_SHIFT))?
             .bit_or(Val::u32(outcome.to_bits()))
     };
-    let stop = |b: &mut BlockBuilder<'_, '_>, cond: &str, kind, site, stage| {
-        b.guard(v.cond(cond)?, |b| {
+    let stop = |b: &mut BlockBuilder<'_, '_>, cond: &stage::Cond, kind, site, stage| {
+        b.guard(v.check(cond)?, |b| {
             if mode == Mode::Fault {
-                return b.ret(Val::u32(fault(kind, stage)));
+                return b.ret(Val::u32(
+                    abi::FaultKind::new(emit::fault_cause(kind), stage).to_code(),
+                ));
             }
             b.assign(t.place().index(Val::u64(0))?, Val::u64(site))?;
             b.ret(packed(abi::BuildOutcome::Overflow)?)
@@ -373,18 +357,12 @@ fn slot(
     };
     if sl.cx.probe {
         for (i, (c, k)) in sl.cx.checks.iter().enumerate() {
-            stop(
-                b,
-                c.code(),
-                *k,
-                emit::check_site(sl, i, *k),
-                FaultStage::Next,
-            )?;
+            stop(b, c, *k, emit::check_site(sl, i, *k), FaultStage::Next)?;
         }
         return b.ret(Val::u32(disabled));
     }
-    let prune = |b: &mut BlockBuilder<'_, '_>, c: &str| {
-        b.guard(v.cond(c)?, |b| {
+    let prune = |b: &mut BlockBuilder<'_, '_>, c: &stage::Cond| {
+        b.guard(v.check(c)?, |b| {
             b.ret(if mode == Mode::Fault {
                 Val::u32(0)
             } else {
@@ -392,7 +370,7 @@ fn slot(
             })
         })
     };
-    let group = |b: &mut BlockBuilder<'_, '_>, stops: Vec<emit::Stop>, prunes: Vec<String>| {
+    let group = |b: &mut BlockBuilder<'_, '_>, stops: Vec<emit::Stop>, prunes: Vec<stage::Cond>| {
         for (c, k, site, stage) in stops {
             stop(b, &c, k, site, stage)?;
         }
@@ -407,13 +385,13 @@ fn slot(
         for (cond, k) in &c.checks {
             stop(
                 b,
-                cond.code(),
+                cond,
                 *k,
                 stage::generated_site_of(k.stopping()),
                 FaultStage::Constraint,
             )?;
         }
-        prune(b, c.holds.code())?;
+        prune(b, &c.holds)?;
     }
     group(b, plan.stops_action, plan.action_cons)?;
     group(b, plan.stops_fp, plan.fp_cons)?;
@@ -436,7 +414,7 @@ fn write(
     b: &mut BlockBuilder<'_, '_>,
     t: &StagedLocal,
     v: &Values,
-    writes: &[(usize, u32, u32, String)],
+    writes: &[(usize, u32, u32, stage::Root)],
 ) -> R<()> {
     let (_, words) = t
         .ty()

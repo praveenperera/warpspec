@@ -431,11 +431,15 @@ enum Split {
 
 /// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
 /// error its failure raises
-pub type StepAtom = (Vec<crate::stage::Stmt>, String, Vec<(String, Kind)>);
+pub type StepAtom = (
+    Vec<crate::stage::Stmt>,
+    crate::stage::Root,
+    Vec<(String, Kind)>,
+);
 
 /// A state atom over `LiveCode::state_stmts`: its value, and the checks that must hold for it
 /// to be defined, each with the kind of failure it stands for, in the order it evaluates them
-pub type StateAtom = (String, Vec<(String, Kind)>);
+pub type StateAtom = (crate::stage::Root, Vec<(String, Kind)>);
 
 /// The lowered liveness section of a model
 #[derive(Default)]
@@ -729,10 +733,10 @@ fn action<'a>(
             b.dead = true;
         } else {
             if let Some(c) = &changed {
-                b.post.push(stage_bool(c)?);
+                b.post.push(stage_bool(c)?.into());
             }
             if form == Form::Angle {
-                b.post.push(stage_bool(&moved)?);
+                b.post.push(stage_bool(&moved)?.into());
             }
         }
         prepared.push(b);
@@ -757,7 +761,7 @@ fn action<'a>(
         merge(out, seen, &b.stmts);
         let mut gd = V::C(CV::Bool(true));
         for c in b.pre.iter().chain(&b.post) {
-            gd = g.and(out, gd, V::B(c.clone()))?;
+            gd = g.and(out, gd, V::B(c.to_string()))?;
         }
         // each check is `!(guard) || (ok)`, so it is wrapped whole before the checks are
         // joined with `&&`, or a later check's guard would bind to an earlier one's `ok`
@@ -1952,7 +1956,8 @@ impl<'a> Live<'a> {
                 }
                 _ => unreachable!("a step atom among the state atoms"),
             };
-            state.push(lowered.map_err(|m| format!("{}: {m}", at.label))?);
+            let (h, oks) = lowered.map_err(|m| format!("{}: {m}", at.label))?;
+            state.push((crate::stage::Root::from(h), oks));
         }
         let state_stmts = cx.stmts.into_vec();
 
@@ -1979,7 +1984,7 @@ impl<'a> Live<'a> {
             let mut seen = Default::default();
             let (h, oks) = action(g, at, v, base, form, &mut acc_cx, &mut seen)
                 .map_err(|m| format!("{}: {m}", at.label))?;
-            step.push((acc_cx.stmts.into_vec(), h, oks));
+            step.push((acc_cx.stmts.into_vec(), h.into(), oks));
         }
 
         let temporal: Vec<(String, Tf)> = self
@@ -2175,7 +2180,7 @@ fn compound(atoms: &[StateAtom], c: &Compound) -> StateAtom {
             .map(|(ok, k)| (format!("(!{reached} || {ok})"), *k)),
     );
     let op = if c.and { "&&" } else { "||" };
-    (format!("({lv} {op} {rv})"), oks)
+    (format!("({lv} {op} {rv})").into(), oks)
 }
 
 /// TLC's error where evaluating a constant part of the tableau surely raises one, a check

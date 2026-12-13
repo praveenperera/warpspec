@@ -114,7 +114,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let mut mine = Vec::new();
             let mut guard = V::C(CV::Bool(true));
             for c in b.pre.iter().chain(&b.post) {
-                guard = self.and(&mut inner, guard, V::B(c.clone()))?;
+                guard = self.and(&mut inner, guard, V::B(c.to_string()))?;
             }
             let gd = bv(&guard)?;
             for (ok, np, nq, nf, _, k, _) in &b.err_at {
@@ -123,7 +123,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 let mut pg = V::C(CV::Bool(true));
                 for c in b.pre[..*np].iter().chain(&b.post[..*nq]) {
-                    pg = self.and(&mut inner, pg, V::B(c.clone()))?;
+                    pg = self.and(&mut inner, pg, V::B(c.to_string()))?;
                 }
                 mine.push((
                     format!("{} && {open_code} && {} && !({ok})", at(*nf), bv(&pg)?),
