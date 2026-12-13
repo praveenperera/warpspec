@@ -23937,17 +23937,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // the length field stays, and each slot the sequence holds takes its sorted element
         let mut acc = w.and(c, &w.mask(lw));
         for (k, ((_, inside), x)) in items.iter().zip(&cur).enumerate() {
-            let raw = w.up(&format!("({})", self.encode(cx, elem, x)?));
-            let placed = w.shl(&raw, lw + ew * k as u32);
-            let slot = match inside {
-                V::C(CV::Bool(true)) => placed,
+            let raw = self.encode(cx, elem, x)?;
+            let element = match inside {
+                V::C(CV::Bool(true)) => w.up(&format!("({raw})")),
                 V::C(CV::Bool(false)) => continue,
-                _ => format!(
-                    "(if {} {{ {placed} }} else {{ {} }})",
-                    bv(inside)?,
-                    w.zero()
-                ),
+                _ => w.guarded_element(&bv(inside)?, &raw),
             };
+            let slot = w.shl(&element, lw + ew * k as u32);
             acc = self.t(cx, &w.ty(), w.or(&acc, &slot));
         }
         Ok(V::Seq(t.clone(), acc, Repr::Tuple))
