@@ -6,18 +6,24 @@
 //!
 //! - this store's schema version and the `java -version` text,
 //! - every JVM option and TLC option, in order (only the `-metadir` path is left out),
-//! - the bytes of every classpath jar, and for a classpath directory its `.class` files and
-//!   its top-level `.tla` modules,
+//! - the bytes of every classpath jar, and for a classpath directory its `.class` files,
+//!   its `META-INF` and `tla2sany` resources, and its top-level `.tla` modules,
 //! - for each `-DTLA-Library` directory, in order, its top-level `.tla` modules,
 //! - the config's file name and bytes, and the root module's name,
 //! - every file in the directory TLC runs in (the spec's own modules, configs and data),
-//!   except the timestamped `_TTrace_` files TLC writes there itself,
+//!   except the run's declared outputs and the `<Spec>_TTrace_<n>.tla`/`.bin` files TLC
+//!   writes there after a violation,
 //! - the environment the JVM gets: every variable when it is pinned
-//!   ([`ModelEnv::Exactly`]), else the variables that change JVM options.
+//!   ([`ModelEnv::Exactly`]), else the variables that change JVM options or the locale.
 //!
 //! Paths themselves are not hashed, only what is in them, so the same model in another
-//! checkout or on another machine hits the same entry. A run whose modules call `IOExec`,
-//! or `IOEnv` with an inherited environment, reads the outside world and is never cached.
+//! checkout or on another machine hits the same entry. A run whose modules call an operator
+//! that runs a command or reads a file (`IOExec` and its variants, the `Deserialize`
+//! family, `CSVRead`, `CSVRecords`), or `IOEnv` with an inherited environment, reads what
+//! the key cannot hold and is never cached; the modules that only define those operators
+//! (`IOUtils`, `Json`, `CSV`, `CBOR`) do not count. The key is computed again after a live
+//! run, and a run whose inputs changed meanwhile is not stored. A key that cannot be
+//! computed (an unreadable file) makes the run live and unstored, with a warning.
 //!
 //! Only runs that ended with one of TLC's own verdict exit codes are stored: a timeout, a
 //! JVM crash or kill, `ERROR_SYSTEM` (153, out of memory and the like) and TLC's catch-all
@@ -62,8 +68,24 @@ pub const NO_CACHE_VAR: &str = "WARPSPEC_TLC_NO_CACHE";
 /// memory and other failures of the machine rather than the model
 const VERDICT_EXIT_CODES: [i32; 12] = [0, 10, 11, 12, 13, 14, 75, 76, 77, 150, 151, 152];
 
-/// The variables that add JVM options, so they change any run that inherits them
+/// The variables that add JVM options, so they change any run that inherits them; the
+/// locale variables (`LANG`, `LC_*`) are keyed too
 const JVM_OPTION_VARS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
+
+/// Operators whose value comes from a command or a file, whatever the environment:
+/// `IOExec`, `IOEnvExec` and their `Template` forms, every `*Deserialize`, and the CSV
+/// readers
+const OUTSIDE_READERS: [&str; 5] = [
+    "IOExec",
+    "IOEnvExec",
+    "Deserialize",
+    "CSVRead",
+    "CSVRecords",
+];
+
+/// The CommunityModules that define [`OUTSIDE_READERS`] and `IOEnv`; a module calling one
+/// names it, so their own text is hashed but not scanned
+const READER_DEFINITIONS: [&str; 4] = ["IOUtils.tla", "Json.tla", "CSV.tla", "CBOR.tla"];
 
 /// Whether an exit code is one of TLC's verdicts
 pub fn is_verdict_exit_code(code: i32) -> bool {
@@ -122,7 +144,8 @@ impl CacheSettings {
 /// The environment the JVM runs in
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelEnv {
-    /// This process's environment, of which the key holds only [`JVM_OPTION_VARS`]
+    /// This process's environment, of which the key holds only [`JVM_OPTION_VARS`] and the
+    /// locale
     Inherited,
     /// Exactly these variables, a later one of a name winning; the key holds them all
     Exactly(Vec<(OsString, OsString)>),
@@ -145,10 +168,11 @@ pub struct OracleInvocation {
     pub config: PathBuf,
     /// The directory TLC runs in, which holds the root module
     pub dir: PathBuf,
-    /// The root module as TLC is given it, relative to `dir`
+    /// The root module's plain file name in `dir`, as TLC is given it
     pub spec: String,
     pub env: ModelEnv,
-    /// Plain file names in `dir` that TLC writes and a served run restores
+    /// Plain file names in `dir` that TLC writes and a served run restores; the key leaves
+    /// them out
     pub outputs: Vec<String>,
 }
 
@@ -307,8 +331,9 @@ impl Stamp {
 struct Memo {
     /// Jar digests, by path and identity
     jars: HashMap<PathBuf, (Stamp, [u8; 32])>,
-    /// Classpath directory digests; their classes do not change during a run
-    class_dirs: HashMap<PathBuf, ClassDir>,
+    /// Classpath directory digests, by path and whether the environment is inherited;
+    /// their classes do not change during a run
+    class_dirs: HashMap<(PathBuf, bool), ClassDir>,
 }
 
 /// What a classpath directory adds to a key
@@ -389,10 +414,11 @@ impl TlcCache {
         live: impl FnOnce(Command) -> Result<LiveRun>,
         accept: impl Fn(&TlcOutput) -> bool,
     ) -> Result<Served> {
+        check_plain_name("root module", &invocation.spec)?;
         for name in &invocation.outputs {
-            check_output_name(name)?;
+            check_plain_name("TLC output", name)?;
         }
-        let keyed = self.key(invocation)?;
+        let keyed = self.key_or_warn(invocation);
         let key = match &keyed {
             Keyed::Cacheable(key) => Some(key),
             Keyed::Uncacheable(_) => None,
@@ -447,9 +473,15 @@ impl TlcCache {
         if let (Some(key), Outcome::Exited(output)) = (key, &outcome)
             && is_verdict_exit_code(output.exit_code)
             && accept(output)
-            && let Err(e) = self.store(key, output)
         {
-            eprintln!("warning: could not store a TLC run in the oracle cache: {e:?}");
+            // an input edited while TLC ran would file this result under the old content
+            if self.key_or_warn(invocation) != keyed {
+                eprintln!(
+                    "warning: not storing a TLC run in the oracle cache: its inputs changed while it ran"
+                );
+            } else if let Err(e) = self.store(key, output) {
+                eprintln!("warning: could not store a TLC run in the oracle cache: {e:?}");
+            }
         }
         Ok(Served {
             outcome,
@@ -457,8 +489,17 @@ impl TlcCache {
         })
     }
 
+    /// [`Self::key`], with a key that cannot be computed making the run uncacheable
+    fn key_or_warn(&self, invocation: &OracleInvocation) -> Keyed {
+        self.key(invocation).unwrap_or_else(|e| {
+            eprintln!("warning: running TLC without the oracle cache: {e:#}");
+            Keyed::Uncacheable(format!("{e:#}"))
+        })
+    }
+
     /// The key of `invocation`, or why it has none
     pub fn key(&self, invocation: &OracleInvocation) -> Result<Keyed> {
+        check_plain_name("root module", &invocation.spec)?;
         let mut key = KeyHasher::default();
         let mut reads_outside: Option<String> = None;
         let inherited = invocation.env == ModelEnv::Inherited;
@@ -516,7 +557,14 @@ impl TlcCache {
         key.field("spec", invocation.spec.as_bytes());
 
         key.field("dir", b"");
-        for (name, bytes) in top_level(&invocation.dir, |n| !is_tlc_trace_file(n))? {
+        let stem = invocation
+            .spec
+            .strip_suffix(".tla")
+            .unwrap_or(&invocation.spec);
+        let keep = |name: &OsStr| {
+            !is_tlc_trace_file(name, stem) && !invocation.outputs.iter().any(|o| name == o.as_str())
+        };
+        for (name, bytes) in top_level(&invocation.dir, keep)? {
             if has_ext(&name, "tla") {
                 note_outside(
                     &mut reads_outside,
@@ -544,6 +592,14 @@ impl TlcCache {
                         Some(v) => key.field("value", v.as_encoded_bytes()),
                         None => key.field("unset", b""),
                     }
+                }
+                let mut locale: Vec<(OsString, OsString)> = std::env::vars_os()
+                    .filter(|(k, _)| k == "LANG" || k.as_encoded_bytes().starts_with(b"LC_"))
+                    .collect();
+                locale.sort();
+                for (k, v) in locale {
+                    key.field("locale", k.as_encoded_bytes());
+                    key.field("value", v.as_encoded_bytes());
                 }
             }
         }
@@ -597,44 +653,56 @@ impl TlcCache {
     }
 
     fn class_dir(&self, dir: &Path, inherited: bool) -> Result<ClassDir> {
-        if let Some(seen) = self.memo().class_dirs.get(dir) {
+        let memo_key = (dir.to_path_buf(), inherited);
+        if let Some(seen) = self.memo().class_dirs.get(&memo_key) {
             return Ok(seen.clone());
         }
-        let mut key = KeyHasher::default();
-        let mut classes = Vec::new();
+        // what java loads from a directory: classes, service and module resources, and
+        // modules at its root
+        let loaded = |rel: &Path| {
+            rel.extension().is_some_and(|x| x == "class")
+                || rel.starts_with("META-INF")
+                || rel.starts_with("tla2sany")
+                || (rel.parent() == Some(Path::new(""))
+                    && rel.extension().is_some_and(|x| x == "tla"))
+        };
+        let mut files = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         let mut dirs = vec![dir.to_path_buf()];
         while let Some(d) = dirs.pop() {
+            // java follows symlinks; a directory reached twice is walked once, so a loop ends
+            if !visited.insert(
+                fs::canonicalize(&d).wrap_err_with(|| format!("resolving {}", d.display()))?,
+            ) {
+                continue;
+            }
             for e in fs::read_dir(&d).wrap_err_with(|| format!("reading {}", d.display()))? {
                 let p = e?.path();
                 if p.is_dir() {
                     dirs.push(p);
-                } else if p.extension().is_some_and(|x| x == "class") {
-                    classes.push(p);
+                } else if let Ok(rel) = p.strip_prefix(dir)
+                    && loaded(rel)
+                {
+                    files.push(rel.to_path_buf());
                 }
             }
         }
-        classes.sort();
-        for class in classes {
-            let bytes =
-                fs::read(&class).wrap_err_with(|| format!("reading {}", class.display()))?;
-            key.file(
-                class.strip_prefix(dir).unwrap_or(&class).as_os_str(),
-                &bytes,
-            );
-        }
+        files.sort();
+        let mut key = KeyHasher::default();
         let mut reads_outside = None;
-        // TLC also loads modules from the classpath, so its top-level modules count
-        for (name, bytes) in top_level(dir, |n| has_ext(n, "tla"))? {
-            note_outside(&mut reads_outside, &dir.join(&name), &bytes, inherited);
-            key.file(&name, &bytes);
+        for rel in files {
+            let path = dir.join(&rel);
+            let bytes = fs::read(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+            if rel.extension().is_some_and(|x| x == "tla") {
+                note_outside(&mut reads_outside, &path, &bytes, inherited);
+            }
+            key.file(rel.as_os_str(), &bytes);
         }
         let seen = ClassDir {
             digest: key.0.finalize().into(),
             reads_outside,
         };
-        self.memo()
-            .class_dirs
-            .insert(dir.to_path_buf(), seen.clone());
+        self.memo().class_dirs.insert(memo_key, seen.clone());
         Ok(seen)
     }
 
@@ -720,7 +788,7 @@ fn parse_entry(bytes: &[u8], key: &CacheKey) -> Result<TlcOutput, String> {
     }
     let mut created_files = BTreeMap::new();
     for (name, text) in entry.created_files {
-        check_output_name(&name).map_err(|e| e.to_string())?;
+        check_plain_name("TLC output", &name).map_err(|e| e.to_string())?;
         let bytes = unhex(&text).ok_or_else(|| format!("created file {name} is not hex"))?;
         created_files.insert(name, bytes);
     }
@@ -783,43 +851,57 @@ fn has_ext(name: &OsStr, ext: &str) -> bool {
     Path::new(name).extension().is_some_and(|x| x == ext)
 }
 
-/// TLC's timestamped trace specs (`Spec_TTrace_1700000000.tla` and `.bin`), which it writes
-/// beside the spec after a violation and no run reads
-fn is_tlc_trace_file(name: &OsStr) -> bool {
-    name.to_string_lossy().contains("_TTrace_")
+/// The trace spec TLC writes beside root module `stem` after a violation,
+/// `<stem>_TTrace_<seconds>.tla` and its `.bin`, which no run reads
+fn is_tlc_trace_file(name: &OsStr, stem: &str) -> bool {
+    let name = name.to_string_lossy();
+    let Some(rest) = name
+        .strip_prefix(stem)
+        .and_then(|r| r.strip_prefix("_TTrace_"))
+    else {
+        return false;
+    };
+    let Some(digits) = rest
+        .strip_suffix(".tla")
+        .or_else(|| rest.strip_suffix(".bin"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The `IOUtils` operator a module's text names that reads the outside world: `IOExec`
-/// always, and `IOEnv` when the JVM inherits this process's environment
+/// The operator a module's text names whose value the key cannot hold: one of
+/// [`OUTSIDE_READERS`] always, and `IOEnv` when the JVM inherits this process's environment
 fn outside_reader(text: &[u8], inherited: bool) -> Option<&'static str> {
     let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
-    if has(b"IOExec") {
-        Some("IOExec")
-    } else if inherited && has(b"IOEnv") {
-        Some("IOEnv")
-    } else {
-        None
-    }
+    OUTSIDE_READERS
+        .into_iter()
+        .find(|op| has(op.as_bytes()))
+        .or_else(|| (inherited && has(b"IOEnv")).then_some("IOEnv"))
 }
 
-/// Records in `why` the first module that reads the outside world
+/// Records in `why` the first module that reads what the key cannot hold
 fn note_outside(why: &mut Option<String>, module: &Path, text: &[u8], inherited: bool) {
+    let defines = module
+        .file_name()
+        .is_some_and(|n| READER_DEFINITIONS.iter().any(|d| n == *d));
     if why.is_none()
+        && !defines
         && let Some(op) = outside_reader(text, inherited)
     {
         *why = Some(format!("{} calls {op}", module.display()));
     }
 }
 
-/// Refuses an output name that is not a plain file name
-fn check_output_name(name: &str) -> Result<()> {
+/// Refuses a name that is not a plain file name
+fn check_plain_name(what: &str, name: &str) -> Result<()> {
     let plain = !name.is_empty()
         && name != "."
         && name != ".."
         && !name.contains('/')
         && !name.contains('\0');
     if !plain {
-        bail!("TLC output {name:?} is not a plain file name");
+        bail!("{what} {name:?} is not a plain file name");
     }
     Ok(())
 }
@@ -1123,6 +1205,18 @@ mod tests {
         fs::write(suite.join("Shared.tla"), b"---- MODULE Shared ----\n====\n").unwrap();
         let with_module = fresh();
         assert_ne!(with_module, edited_class, "a module at the classpath root");
+        fs::create_dir_all(suite.join("META-INF/services")).unwrap();
+        fs::write(
+            suite.join("META-INF/services/tlc2.overrides.ITLCOverrides"),
+            b"Op",
+        )
+        .unwrap();
+        let with_service = fresh();
+        assert_ne!(with_service, with_module, "a service registration");
+        fs::create_dir_all(suite.join("tla2sany/StandardModules")).unwrap();
+        fs::write(suite.join("tla2sany/StandardModules/Std.tla"), b"std").unwrap();
+        let with_resource = fresh();
+        assert_ne!(with_resource, with_service, "a standard module resource");
         fs::create_dir_all(suite.join("nested")).unwrap();
         fs::write(
             suite.join("nested/Other.tla"),
@@ -1131,9 +1225,22 @@ mod tests {
         .unwrap();
         assert_eq!(
             fresh(),
-            with_module,
+            with_resource,
             "TLC loads no nested module from the classpath"
         );
+        std::os::unix::fs::symlink(&suite, suite.join("nested/loop")).unwrap();
+        assert_eq!(fresh(), with_resource, "a symlink loop ends");
+
+        // whether the root modules read the environment depends on the run's environment
+        fs::write(suite.join("Shared.tla"), b"H == IOEnv.HOME\n").unwrap();
+        let cache = fx.cache(Reads::Use);
+        assert!(matches!(cache.key(&inv).unwrap(), Keyed::Cacheable(_)));
+        let mut inherited = inv.clone();
+        inherited.env = ModelEnv::Inherited;
+        assert!(matches!(
+            cache.key(&inherited).unwrap(),
+            Keyed::Uncacheable(_)
+        ));
     }
 
     #[test]
@@ -1185,6 +1292,137 @@ mod tests {
             cache.key(&fx.invocation()).unwrap(),
             Keyed::Uncacheable(why) if why.contains("IOExec")
         ));
+    }
+
+    #[test]
+    fn commands_and_file_readers_are_never_stored_but_their_definitions_are_fine() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        // the CommunityModules that define the readers sit in a library directory
+        for (name, text) in [
+            (
+                "IOUtils.tla",
+                "IOExec(c) == 1\nIOEnvExec(e, c) == 1\nIOEnv == 1\nIODeserialize(f, c) == 1\n",
+            ),
+            (
+                "Json.tla",
+                "JsonDeserialize(f) == 1\nndJsonDeserialize(f) == 1\n",
+            ),
+            ("CSV.tla", "CSVRead(c, d, f) == 1\nCSVRecords(f) == 1\n"),
+            ("CBOR.tla", "CBORDeserialize(f) == 1\n"),
+        ] {
+            fs::write(fx.path("lib").join(name), text).unwrap();
+        }
+        let mut inv = fx.invocation();
+        assert!(matches!(cache.key(&inv).unwrap(), Keyed::Cacheable(_)));
+        inv.env = ModelEnv::Inherited;
+        assert!(matches!(cache.key(&inv).unwrap(), Keyed::Cacheable(_)));
+
+        for (call, op) in [
+            ("IOExec(<<\"date\">>)", "IOExec"),
+            (
+                "IOEnvExec([A |-> \"1\"], <<\"cat\", \"/data/x\">>)",
+                "IOEnvExec",
+            ),
+            ("IOExecTemplate(<<\"%1$s\">>, <<\"x\">>)", "IOExec"),
+            ("JsonDeserialize(\"/data/x.json\")", "Deserialize"),
+            ("ndJsonDeserialize(\"traces/t1.ndjson\")", "Deserialize"),
+            ("CBORDeserialize(\"x.cbor\")", "Deserialize"),
+            (
+                "Deserialize(\"x.bin\", [format |-> \"TXT\"])",
+                "Deserialize",
+            ),
+            ("CSVRead(<<\"a\">>, \",\", \"x.csv\")", "CSVRead"),
+            ("CSVRecords(\"x.csv\")", "CSVRecords"),
+        ] {
+            let module = format!("---- MODULE Helper ----\nH == {call}\n====\n");
+            fs::write(fx.path("spec/Helper.tla"), module).unwrap();
+            // pinned or inherited, a command or a file is outside the key
+            assert!(
+                matches!(cache.key(&fx.invocation()).unwrap(), Keyed::Uncacheable(why) if why.contains(op)),
+                "{call} was cacheable"
+            );
+        }
+    }
+
+    #[test]
+    fn only_tlcs_own_trace_files_and_declared_outputs_leave_the_key() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let base = key(&cache, &fx.invocation());
+        for ignored in ["Spec_TTrace_1700000000.tla", "Spec_TTrace_1700000000.bin"] {
+            fs::write(fx.path("spec").join(ignored), b"trace").unwrap();
+            assert_eq!(key(&cache, &fx.invocation()), base, "{ignored}");
+        }
+        for kept in [
+            "Helper_TTrace_Lib.tla",
+            "Spec_TTrace_Lib.tla",
+            "Other_TTrace_17.tla",
+        ] {
+            fs::write(fx.path("spec").join(kept), b"---- MODULE x ----\n====\n").unwrap();
+            let with = key(&cache, &fx.invocation());
+            assert_ne!(with, base, "{kept} is a module a spec can read");
+            fs::remove_file(fx.path("spec").join(kept)).unwrap();
+        }
+
+        // a root module named like a trace spec is still in the key
+        let mut inv = fx.invocation();
+        inv.spec = "Spec_TTrace_1700000000.tla".into();
+        let trace_root = key(&cache, &inv);
+        fs::write(fx.path("spec/Spec_TTrace_1700000000.tla"), b"edited").unwrap();
+        assert_ne!(key(&cache, &inv), trace_root);
+
+        let mut inv = fx.invocation();
+        inv.outputs = vec!["dump.out".into()];
+        let before = key(&cache, &inv);
+        fs::write(fx.path("spec/dump.out"), b"written by TLC").unwrap();
+        assert_eq!(
+            key(&cache, &inv),
+            before,
+            "a declared output is not an input"
+        );
+
+        let mut inv = fx.invocation();
+        inv.spec = "sub/Spec.tla".into();
+        assert!(
+            cache.key(&inv).is_err(),
+            "a root module path would leave its bytes out"
+        );
+    }
+
+    #[test]
+    fn a_run_whose_inputs_change_while_it_runs_is_not_stored() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let inv = fx.invocation();
+        let before = key(&cache, &inv);
+        cache
+            .run(
+                &inv,
+                |_| {
+                    fs::write(fx.path("spec/Helper.tla"), b"edited mid-run").unwrap();
+                    Ok(exited(0, "done"))
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(!cache.entry_path(&before).exists());
+        assert!(!cache.entry_path(&key(&cache, &inv)).exists());
+    }
+
+    #[test]
+    fn an_unreadable_input_runs_tlc_without_the_store() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let mut inv = fx.invocation();
+        inv.classpath = vec![fx.path("tools/missing.jar")];
+        assert!(cache.key(&inv).is_err());
+        let calls = AtomicUsize::new(0);
+        let served = run_counted(&cache, &inv, &calls, exited(0, "live"));
+        assert_eq!(served.source, Source::Live);
+        assert_eq!(exited_output(&served).stdout, "live");
+        run_counted(&cache, &inv, &calls, exited(0, "live"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -1346,7 +1584,20 @@ mod tests {
         let outputs: Vec<String> = (0..16)
             .map(|i| format!("{i}:{}\n", "x".repeat(64 * 1024)))
             .collect();
+        let reader = cache.with_reads(Reads::Use);
         std::thread::scope(|s| {
+            // readers racing the writers only ever see a whole entry or none
+            for _ in 0..4 {
+                let (reader, inv, outputs) = (&reader, &inv, &outputs);
+                s.spawn(move || {
+                    for _ in 0..32 {
+                        let served = reader
+                            .run(inv, |_| Ok(exited(12, &outputs[0])), |_| false)
+                            .unwrap();
+                        assert!(outputs.contains(&exited_output(&served).stdout));
+                    }
+                });
+            }
             for out in &outputs {
                 let (cache, inv) = (cache.clone(), inv.clone());
                 s.spawn(move || {
