@@ -1,6 +1,6 @@
 [package]
 name = "warpspec-sema"
-description = "Shared TLA+ semantic resolution, TLC config override precedence, UniqueString interning, and module shadowing checks"
+description = "Shared TLA+ semantic resolution, TLC config override precedence, UniqueString interning, module shadowing checks, and the split of Next into actions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

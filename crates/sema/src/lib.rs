@@ -10,7 +10,10 @@
 //! - [`level`]: the level of an expression under SANY's rules or TLC's bound
 //!   (`LevelSemantics`), one walk every engine shares.
 //! - [`spec_processor`]: TLC `.cfg` override and Java-method precedence (`SpecProcessor`).
+//! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
+//!   TLC's order, with their names and what kept each whole.
 
+pub mod actions;
 pub mod cfg;
 pub mod jvm;
 pub mod level;
@@ -19,6 +22,10 @@ pub mod scopes;
 pub mod shadow;
 pub mod spec_processor;
 
+pub use actions::{
+    Action, ActionHost, Body, CallThrew, Callee, HostAction, HostError, Lookup, Overridden,
+    Refusal, SplitError, Step, Stop, Thrown, Written,
+};
 pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
 pub use jvm::{
     CDOT_PROPERTY, JvmProfile, JvmProperties, JvmPropertyError, OVERRIDES_PROPERTY,

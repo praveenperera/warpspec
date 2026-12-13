@@ -1,0 +1,1035 @@
+//! The split of Next into TLC's actions (`warpspec_sema::actions`), over specs SANY accepts,
+//! resolved through the shared `Scopes` and `SpecProcessor`
+//!
+//! Cases marked "TLC:" were run through `tla2tools.jar` with `-coverage 1`, whose report lists
+//! each action by name and location, and whose states-generated count shows an action reached
+//! twice; the expected lists here are what TLC printed
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use warpspec_sema::actions::{
+    ActionHost, Body, CallThrew, Callee, HostAction, HostError, Lookup, Overridden, Refusal,
+    SplitError, Step, Stop, Thrown, Written, split,
+};
+use warpspec_sema::cfg::{Value as CfgValue, from_config};
+use warpspec_sema::scopes::{Node, Scopes, SymKind};
+use warpspec_sema::shadow::is_standard_module;
+use warpspec_sema::spec_processor::{OverrideEntry, OverrideKind, ResolvedOverride, SpecProcessor};
+use warpspec_sema::{Level, MAX_SPLIT_DEPTH};
+use warpspec_syntax::lower::{self, Ast, Bound, Def, Module};
+use warpspec_syntax::{Library, cfg as syntax_cfg, check_file};
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// The modules of a spec SANY accepts, lowered, with its cfg
+struct Spec {
+    user: HashMap<String, Result<Module, String>>,
+    std: HashMap<String, (Module, bool)>,
+    cfg: warpspec_sema::cfg::Cfg,
+}
+
+fn load(root: &str, extra: &[(&'static str, &'static str)], cfg: &str) -> Spec {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-sema-actions-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Root.tla");
+    std::fs::write(&path, root).unwrap();
+    let lib = extra
+        .iter()
+        .fold(Library::default(), |l, &(n, s)| l.with_module(n, s));
+    let checked = check_file(&path, &lib);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(checked.accepted(), "{:?}", checked.errors());
+    let user = checked
+        .sources()
+        .iter()
+        .filter(|f| !is_standard_module(&f.name))
+        .map(|f| {
+            let m = lower::lower(&f.module).map_err(|e| e.to_string());
+            (f.name.to_string(), m)
+        })
+        .collect();
+    let parsed = syntax_cfg::parse("Root.cfg", cfg).unwrap();
+    Spec {
+        user,
+        std: HashMap::new(),
+        cfg: from_config(parsed).unwrap(),
+    }
+}
+
+/// A value of the test evaluator
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum V {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Tuple(Vec<V>),
+    Set(Vec<V>),
+    /// An operator passed as an argument
+    Op(String),
+}
+
+impl fmt::Display for V {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let list = |f: &mut fmt::Formatter<'_>, xs: &[V]| {
+            let shown: Vec<String> = xs.iter().map(ToString::to_string).collect();
+            write!(f, "{}", shown.join(", "))
+        };
+        match self {
+            V::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
+            V::Int(i) => write!(f, "{i}"),
+            V::Str(s) => write!(f, "{s:?}"),
+            V::Tuple(xs) => {
+                write!(f, "<<")?;
+                list(f, xs)?;
+                write!(f, ">>")
+            }
+            V::Set(xs) => {
+                write!(f, "{{")?;
+                list(f, xs)?;
+                write!(f, "}}")
+            }
+            V::Op(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+/// A scope of the test evaluator: a module's names, under the names the split bound
+#[derive(Clone)]
+struct Env<'a> {
+    module: &'a str,
+    frames: Option<Rc<Frame<'a>>>,
+}
+
+struct Frame<'a> {
+    bind: Binding<'a>,
+    up: Option<Rc<Frame<'a>>>,
+}
+
+enum Binding<'a> {
+    Value(&'a str, V),
+    Lets(&'a [Rc<Def>]),
+}
+
+enum Local<'a> {
+    Value(V),
+    Let(&'a Def, Env<'a>),
+}
+
+impl<'a> Env<'a> {
+    fn top(module: &'a str) -> Self {
+        Env {
+            module,
+            frames: None,
+        }
+    }
+
+    fn with(&self, bind: Binding<'a>) -> Self {
+        Env {
+            module: self.module,
+            frames: Some(Rc::new(Frame {
+                bind,
+                up: self.frames.clone(),
+            })),
+        }
+    }
+
+    fn local(&self, n: &str) -> Option<Local<'a>> {
+        let mut f = self.frames.clone();
+        while let Some(fr) = f {
+            match &fr.bind {
+                Binding::Value(m, v) if *m == n => return Some(Local::Value(v.clone())),
+                Binding::Lets(defs) => {
+                    if let Some(d) = defs.iter().find(|d| d.name == n) {
+                        let env = Env {
+                            module: self.module,
+                            frames: Some(fr.clone()),
+                        };
+                        return Some(Local::Let(d, env));
+                    }
+                }
+                Binding::Value(..) => {}
+            }
+            f = fr.up.clone();
+        }
+        None
+    }
+}
+
+/// What a module-level name is to the test evaluator
+enum Global<'a> {
+    Variable,
+    Constant(Option<V>),
+    /// A declaration with a definition to unfold: its own, or for a declared constant the one
+    /// a cfg `<-` puts in its place
+    Def {
+        kind: SymKind,
+        def: &'a Def,
+        module: &'a str,
+        substituted: bool,
+        over: Overridden<'a>,
+    },
+}
+
+/// An engine over the lowered syntax tree, as small as the tests need
+struct Host<'a> {
+    spec: &'a Spec,
+    scopes: &'a Scopes<'a>,
+    procs: &'a SpecProcessor<'a>,
+    /// The constant definitions TLC computes at startup, which the split never unfolds
+    held: HashSet<&'static str>,
+    /// How many arguments the split evaluated
+    evals: Cell<usize>,
+}
+
+type R<T> = Result<T, HostError<String>>;
+
+fn throws<T>(why: impl Into<String>) -> R<T> {
+    Err(HostError::Throws(why.into()))
+}
+
+/// A name the scopes hand back by value, kept for as long as the syntax tree it names
+fn keep(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+impl<'a> Host<'a> {
+    fn module(&self, m: &str) -> &'a Module {
+        let spec: &'a Spec = self.spec;
+        spec.user[m].as_ref().unwrap()
+    }
+
+    fn def_in(&self, m: &str, n: &str) -> &'a Def {
+        self.module(m)
+            .defs
+            .iter()
+            .find(|d| d.name == n)
+            .unwrap_or_else(|| panic!("{m} defines {n}"))
+    }
+
+    fn root(&self) -> &'static str {
+        keep(self.scopes.root_name())
+    }
+
+    fn global(&self, m: &'a str, n: &'a str) -> Option<Global<'a>> {
+        let resolved: &'static ResolvedOverride =
+            Box::leak(Box::new(self.procs.resolve_in_name(m, n)));
+        let over = Overridden::of(resolved);
+        if n.contains('!') {
+            let (op, sym) = self.scopes.resolve_qualified(m, n)?;
+            let inst = n.split('!').next().unwrap();
+            let target = &self
+                .module(m)
+                .instances
+                .iter()
+                .find(|i| i.name == inst)
+                .unwrap()
+                .module;
+            // SANY substitutes every constant and variable the instantiated module declares
+            let params = self
+                .scopes
+                .scope(target)
+                .is_some_and(|s| s.values().any(|s| s.kind != SymKind::Definition));
+            let origin = keep(sym.node.origin_module());
+            return Some(Global::Def {
+                kind: sym.kind,
+                def: self.def_in(origin, &op),
+                module: origin,
+                substituted: params || matches!(sym.body, Node::Copied { .. }),
+                over,
+            });
+        }
+        let sym = self.scopes.resolve_symbol(m, n)?;
+        Some(match (sym.kind, over) {
+            (SymKind::Variable, _) => Global::Variable,
+            (SymKind::Constant, Overridden::Replaced(y)) => Global::Def {
+                kind: sym.kind,
+                def: self.def_in(self.root(), y),
+                module: self.root(),
+                substituted: false,
+                over,
+            },
+            (SymKind::Constant, _) => Global::Constant(self.constant(n)),
+            (SymKind::Definition, _) => {
+                let origin = keep(sym.node.origin_module());
+                Global::Def {
+                    kind: sym.kind,
+                    def: self.def_in(origin, n),
+                    module: origin,
+                    // a bare INSTANCE that substitutes wraps the body it copies
+                    substituted: matches!(sym.body, Node::Copied { .. }),
+                    over,
+                }
+            }
+        })
+    }
+
+    fn constant(&self, n: &str) -> Option<V> {
+        let (_, v) = self.spec.cfg.base.constants.iter().find(|(k, _)| k == n)?;
+        Some(match v {
+            CfgValue::Int(i) => V::Int(i64::from(*i)),
+            CfgValue::Bool(b) => V::Bool(*b),
+            CfgValue::Str(s) => V::Str(s.clone()),
+            other => panic!("cfg value {other:?}"),
+        })
+    }
+
+    fn eval_in(&self, a: &'a Ast, env: &Env<'a>) -> R<V> {
+        let int = |v: V| match v {
+            V::Int(i) => Ok(i),
+            v => throws(format!("{v} is not a number")),
+        };
+        match a {
+            Ast::Num(i) => Ok(V::Int(*i)),
+            Ast::Bool(b) => Ok(V::Bool(*b)),
+            Ast::Str(s) => Ok(V::Str(s.clone())),
+            Ast::Ident(n) => self.eval_name(n, &[], env),
+            Ast::Apply(n, args) => self.eval_name(n, args, env),
+            Ast::SetEnum(xs) => {
+                let mut vs = xs
+                    .iter()
+                    .map(|x| self.eval_in(x, env))
+                    .collect::<R<Vec<_>>>()?;
+                vs.sort();
+                vs.dedup();
+                Ok(V::Set(vs))
+            }
+            Ast::Tuple(xs) => Ok(V::Tuple(
+                xs.iter().map(|x| self.eval_in(x, env)).collect::<R<_>>()?,
+            )),
+            Ast::Bin(op, l, r) => {
+                let (l, r) = (self.eval_in(l, env)?, self.eval_in(r, env)?);
+                match *op {
+                    "=" => Ok(V::Bool(l == r)),
+                    "+" => Ok(V::Int(int(l)? + int(r)?)),
+                    ".." => Ok(V::Set((int(l)?..=int(r)?).map(V::Int).collect())),
+                    "\\div" => match int(r)? {
+                        0 => throws("The second argument of \\div is 0"),
+                        d => Ok(V::Int(int(l)?.div_euclid(d))),
+                    },
+                    _ => Err(HostError::Refuses(format!("operator {op}"))),
+                }
+            }
+            Ast::Choose(b, body) => {
+                for m in self.members(&b.set, env)? {
+                    let inner = bind_bound(env, b, m.clone())?;
+                    if self.eval_in(body, &inner)? == V::Bool(true) {
+                        return Ok(m);
+                    }
+                }
+                throws("no element of the CHOOSE domain satisfies its predicate")
+            }
+            Ast::Prime(_) => throws("a primed variable read with no state"),
+            other => Err(HostError::Refuses(format!("{other:?}"))),
+        }
+    }
+
+    /// The value of `n` applied to `args`; an operator named without its arguments is an
+    /// operator value, as an argument naming one is
+    fn eval_name(&self, n: &'a str, args: &'a [Ast], env: &Env<'a>) -> R<V> {
+        let call = |def: &'a Def, denv: Env<'a>| -> R<V> {
+            if def.params.len() != args.len() {
+                return Ok(V::Op(n.to_string()));
+            }
+            let mut inner = denv;
+            for (p, a) in def.params.iter().zip(args) {
+                inner = inner.with(Binding::Value(p, self.eval_in(a, env)?));
+            }
+            self.eval_in(&def.body, &inner)
+        };
+        match env.local(n) {
+            Some(Local::Value(v)) => return Ok(v),
+            Some(Local::Let(d, denv)) => return call(d, denv),
+            None => {}
+        }
+        match self.global(env.module, n) {
+            Some(Global::Variable) => throws(format!("the variable {n} read with no state")),
+            Some(Global::Constant(Some(v))) => Ok(v),
+            Some(Global::Constant(None)) => throws(format!("the constant {n} has no value")),
+            Some(Global::Def {
+                def, module, over, ..
+            }) => match over {
+                Overridden::Replaced(y) => call(self.def_in(self.root(), y), Env::top(self.root())),
+                _ => call(def, Env::top(module)),
+            },
+            None => throws(format!("unknown name {n}")),
+        }
+    }
+
+    fn members(&self, set: &'a Ast, env: &Env<'a>) -> R<Vec<V>> {
+        match self.eval_in(set, env)? {
+            V::Set(vs) => Ok(vs),
+            v => throws(format!("{v} is not an enumerable set")),
+        }
+    }
+
+    /// SANY's level, as small as the tests need: a variable is a state, a prime an action, a
+    /// bound name a constant, and a name the level of what it stands for
+    fn level_in(&self, a: &'a Ast, env: &Env<'a>, depth: u32) -> Level {
+        if depth > 32 {
+            return Level::Constant;
+        }
+        let most = |xs: Vec<Level>| xs.into_iter().max().unwrap_or(Level::Constant);
+        match a {
+            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) => Level::Action,
+            Ast::Temporal("ENABLED", _) => Level::State,
+            Ast::Temporal("<<>>_", _) => Level::Action,
+            Ast::Temporal(..) => Level::Temporal,
+            Ast::Ident(n) | Ast::Apply(n, _) => {
+                let args: &'a [Ast] = match a {
+                    Ast::Apply(_, args) => args,
+                    _ => &[],
+                };
+                let of_args = most(args.iter().map(|x| self.level_in(x, env, depth)).collect());
+                let of_name = match env.local(n) {
+                    Some(Local::Value(_)) => Level::Constant,
+                    Some(Local::Let(d, denv)) => self.level_in(&d.body, &denv, depth + 1),
+                    None => match self.global(env.module, n) {
+                        Some(Global::Variable) => Level::State,
+                        Some(Global::Def { def, module, .. }) => {
+                            self.level_in(&def.body, &Env::top(module), depth + 1)
+                        }
+                        _ => Level::Constant,
+                    },
+                };
+                of_name.max(of_args)
+            }
+            Ast::Let(defs, body) => self.level_in(body, &env.with(Binding::Lets(defs)), depth),
+            _ => most(
+                lower::children(a)
+                    .into_iter()
+                    .map(|x| self.level_in(x, env, depth))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+fn bind_bound<'a>(env: &Env<'a>, b: &'a Bound, v: V) -> R<Env<'a>> {
+    if !b.tuple {
+        return Ok(env.with(Binding::Value(&b.names[0], v)));
+    }
+    match v {
+        V::Tuple(xs) if xs.len() == b.names.len() => Ok(b
+            .names
+            .iter()
+            .zip(xs)
+            .fold(env.clone(), |e, (n, x)| e.with(Binding::Value(n, x)))),
+        v => throws(format!("{v} is no tuple of {} components", b.names.len())),
+    }
+}
+
+impl<'a> ActionHost<'a> for Host<'a> {
+    type Env = Env<'a>;
+    type Value = V;
+    type Op = String;
+    type Fault = String;
+
+    fn lookup(&self, n: &'a str, env: &Env<'a>) -> Lookup<'a, Env<'a>, String> {
+        match env.local(n) {
+            Some(Local::Value(_)) => return Lookup::Opaque(Written::NotDefinition),
+            Some(Local::Let(d, denv)) => {
+                return Lookup::Def(Callee {
+                    written: Written::Definition(n.to_string()),
+                    def: n.to_string(),
+                    params: &d.params,
+                    body: Body::Plain(&d.body),
+                    env: denv,
+                });
+            }
+            None => {}
+        }
+        if n == "BOOLEAN" {
+            return Lookup::BuiltIn;
+        }
+        let Some(Global::Def {
+            kind,
+            def,
+            module,
+            substituted,
+            over,
+        }) = self.global(env.module, n)
+        else {
+            return Lookup::Opaque(Written::NotDefinition);
+        };
+        let written = Written::declared(kind, n.to_string());
+        let callee = |name: &str, def: &'a Def, module: &'a str, substituted: bool| Callee {
+            written: written.clone(),
+            def: name.to_string(),
+            params: &def.params,
+            body: if substituted {
+                Body::Substituted(&def.body)
+            } else {
+                Body::Plain(&def.body)
+            },
+            env: Env::top(module),
+        };
+        match over {
+            Overridden::Opaque => Lookup::Opaque(written),
+            Overridden::Replaced(y) => Lookup::Def(callee(y, def, module, false)),
+            Overridden::AsWritten if self.held.contains(n) => Lookup::Opaque(written),
+            Overridden::AsWritten => Lookup::Def(callee(n, def, module, substituted)),
+        }
+    }
+
+    fn level(&self, arg: &'a Ast, env: &Env<'a>) -> Level {
+        self.level_in(arg, env, 0)
+    }
+
+    fn eval(&mut self, arg: &'a Ast, env: &Env<'a>) -> R<V> {
+        self.evals.set(self.evals.get() + 1);
+        self.eval_in(arg, env)
+    }
+
+    fn domains(&mut self, bounds: &'a [Bound], env: &Env<'a>) -> R<Vec<Vec<V>>> {
+        let mut out: Vec<Vec<V>> = Vec::new();
+        for b in bounds {
+            let d = match (b.shares_set, out.last()) {
+                (true, Some(prev)) => prev.clone(),
+                _ => self.members(&b.set, env)?,
+            };
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    fn bind(&mut self, env: &Env<'a>, bound: &'a Bound, value: V) -> R<Env<'a>> {
+        bind_bound(env, bound, value)
+    }
+
+    fn bind_let(&self, env: &Env<'a>, defs: &'a [Rc<Def>]) -> Env<'a> {
+        env.with(Binding::Lets(defs))
+    }
+
+    fn bind_args(&self, callee: &Callee<'a, Env<'a>, String>, args: &[V]) -> Env<'a> {
+        callee
+            .params
+            .iter()
+            .zip(args)
+            .fold(callee.env.clone(), |e, (p, v)| {
+                e.with(Binding::Value(p, v.clone()))
+            })
+    }
+}
+
+/// An action as the tests compare it: its name, the arguments a trace lists, the `\E` values
+/// it was reached under, and why it stopped where that is not a form of the language
+fn show<'a>(a: &HostAction<'a, Host<'a>>) -> String {
+    let mut s = a.name.clone();
+    if let Some(args) = a.name_args().filter(|xs| !xs.is_empty()) {
+        let shown: Vec<String> = args.iter().map(ToString::to_string).collect();
+        s.push_str(&format!("({})", shown.join(", ")));
+    }
+    for step in &a.path {
+        if let Step::Exists { values, .. } = step {
+            let shown: Vec<String> = values.iter().map(ToString::to_string).collect();
+            s.push_str(&format!(" @{}", shown.join(",")));
+        }
+    }
+    let stop = match &a.stop {
+        Stop::Form => return s,
+        Stop::BuiltIn => "built-in".to_string(),
+        Stop::Opaque => "opaque".to_string(),
+        Stop::StateArgument { index } => format!("state argument {index}"),
+        Stop::CallThrew(CallThrew::Argument { index, .. }) => format!("argument {index} threw"),
+        Stop::CallThrew(CallThrew::Body { kept, .. }) => format!("body threw, {kept} kept"),
+        Stop::Substituted => "substituted".to_string(),
+        Stop::EmptyDomain => "empty domain".to_string(),
+        Stop::ExistsThrew(_) => "exists threw".to_string(),
+    };
+    format!("{s} [{stop}]")
+}
+
+/// What a split gave, and how many arguments it evaluated
+struct Run {
+    actions: Result<Vec<String>, SplitError<String>>,
+    evals: usize,
+}
+
+/// The split of `Next` in the module `root`, with the modules `extra`, the cfg lines `cfg` and
+/// the constant definitions TLC computes at startup `held`
+fn run_root(
+    root: &str,
+    extra: &[(&'static str, &'static str)],
+    cfg: &str,
+    held: &[&'static str],
+) -> Run {
+    let spec = load(root, extra, &format!("INIT Init\nNEXT Next\n{cfg}"));
+    let scopes = Scopes::new(&spec.user, &spec.std, "Root");
+    let procs = SpecProcessor::new(&scopes, &spec.cfg.base, &spec.cfg.scoped_values).unwrap();
+    let mut host = Host {
+        spec: &spec,
+        scopes: &scopes,
+        procs: &procs,
+        held: held.iter().copied().collect(),
+        evals: Cell::new(0),
+    };
+    let next = &host.def_in("Root", "Next").body;
+    let actions = split(&mut host, next, &Env::top("Root"), "Next".to_string())
+        .map(|v| v.iter().map(show).collect());
+    Run {
+        actions,
+        evals: host.evals.get(),
+    }
+}
+
+/// [`run_root`] of a module extending Naturals with the declarations `decls` and `next` as Next
+fn run_with(
+    decls: &str,
+    next: &str,
+    extra: &[(&'static str, &'static str)],
+    cfg: &str,
+    held: &[&'static str],
+) -> Run {
+    let root = format!("---- MODULE Root ----\nEXTENDS Naturals\n{decls}\nNext == {next}\n====\n");
+    run_root(&root, extra, cfg, held)
+}
+
+const BASE: &str = "VARIABLE x, y
+Init == x = 0 /\\ y = FALSE
+A == x < 2 /\\ x' = x + 1 /\\ y' = y
+B(n) == x' = n /\\ y' = y
+C == x' = 0 /\\ y' = y
+D == x' = 1 /\\ y' = y
+Step(i, j, k) == x' = i + j + k /\\ y' = y
+K(n) == FALSE
+Bad(n) == x' = 0 /\\ y' = y";
+
+fn with_base(more: &str) -> String {
+    format!("{BASE}\n{more}")
+}
+
+fn actions(next: &str) -> Vec<String> {
+    run_with(BASE, next, &[], "", &[]).actions.unwrap()
+}
+
+fn fails(next: &str) -> SplitError<String> {
+    run_with(BASE, next, &[], "", &[]).actions.unwrap_err()
+}
+
+fn strs(xs: &[&str]) -> Vec<String> {
+    xs.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn disjunctions_split_left_to_right_at_any_nesting() {
+    assert_eq!(
+        actions("A \\/ (C \\/ (D \\/ B(4)))"),
+        strs(&["A", "C", "D", "B(4)"])
+    );
+    assert_eq!(
+        actions("\\/ A\n        \\/ \\/ C\n           \\/ D\n        \\/ B(4)"),
+        strs(&["A", "C", "D", "B(4)"])
+    );
+    // a disjunction in a definition splits under the names of what it calls
+    let run = run_with(&with_base("Sub == C \\/ D"), "A \\/ Sub", &[], "", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["A", "C", "D"]));
+}
+
+#[test]
+fn labels_and_lets_pass_through() {
+    // TLC: `L:: LET y == 7 IN (B(y) \/ B(8))` as a disjunct is two actions named B
+    assert_eq!(
+        actions("A \\/ L:: LET z == 7 IN (B(z) \\/ B(8))"),
+        strs(&["A", "B(7)", "B(8)"])
+    );
+    // a LET definition is a definition: it names a form its body holds, and passes the split
+    // on to a disjunction
+    assert_eq!(
+        actions("LET Set5 == x' = 5 /\\ y' = y IN Set5 \\/ A"),
+        strs(&["Set5", "A"])
+    );
+    assert_eq!(
+        actions("LET Both == C \\/ D IN Both \\/ A"),
+        strs(&["C", "D", "A"])
+    );
+    // a LET operator's parameters take the call's values
+    assert_eq!(
+        actions("LET Pick(n) == B(n + 1) \\/ B(n + 2) IN Pick(10)"),
+        strs(&["B(11)", "B(12)"])
+    );
+}
+
+#[test]
+fn exists_over_constant_domains_splits_first_bound_fastest() {
+    // TLC: PrintT in the argument printed <<1, 3, 5>>, <<1, 3, 6>>, <<2, 3, 5>>, ... once
+    // each at startup: the first bound name varies fastest, and a nested `\E` splits inside
+    // each binding of the outer one
+    let run = run_with(
+        BASE,
+        "\\E i \\in {1, 2}, j \\in {3, 4} : \\E k \\in {5, 6} : Step(i, j, k)",
+        &[],
+        "",
+        &[],
+    );
+    assert_eq!(
+        run.actions.unwrap(),
+        strs(&[
+            "Step(1, 3, 5) @1,3 @5",
+            "Step(1, 3, 6) @1,3 @6",
+            "Step(2, 3, 5) @2,3 @5",
+            "Step(2, 3, 6) @2,3 @6",
+            "Step(1, 4, 5) @1,4 @5",
+            "Step(1, 4, 6) @1,4 @6",
+            "Step(2, 4, 5) @2,4 @5",
+            "Step(2, 4, 6) @2,4 @6",
+        ])
+    );
+    // each argument evaluated once per action, its value bound for the action's lifetime
+    assert_eq!(run.evals, 8 * 3);
+    // `a, b \in S` reads S once for both names
+    assert_eq!(
+        actions("\\E a, b \\in {1, 2} : B(a + b)"),
+        strs(&["B(2) @1,1", "B(3) @2,1", "B(3) @1,2", "B(4) @2,2"])
+    );
+    // a tuple binding takes the components
+    assert_eq!(
+        actions("\\E <<a, b>> \\in {<<1, 2>>, <<3, 4>>} : B(a + b)"),
+        strs(&["B(3) @<<1, 2>>", "B(7) @<<3, 4>>"])
+    );
+    // with no definition inside, each binding is an action of the enclosing name
+    assert_eq!(
+        actions("\\E i \\in 1..2 : x' = i /\\ y' = y"),
+        strs(&["Next @1", "Next @2"])
+    );
+}
+
+#[test]
+fn exists_that_cannot_split_is_one_action() {
+    // TLC: `\E i \in {} : Step(i)` and `\E i \in {x} : Step(i)` are each one action named Next
+    assert_eq!(
+        actions("A \\/ \\E i \\in {} : B(i)"),
+        strs(&["A", "Next [empty domain]"])
+    );
+    assert_eq!(
+        actions("\\E i \\in {x} : B(i)"),
+        strs(&["Next [exists threw]"])
+    );
+    // an empty domain among several leaves no binding at all
+    assert_eq!(
+        actions("\\E i \\in {1}, j \\in {} : B(i)"),
+        strs(&["Next [empty domain]"])
+    );
+    // TLC: `\E b \in {FALSE} : (A \/ b)` drops the A it split off and is one action, as the
+    // bound name stood as an action and its cast threw
+    assert_eq!(
+        actions("A \\/ \\E b \\in {FALSE} : (A \\/ b)"),
+        strs(&["A", "Next [exists threw]"])
+    );
+    // a value of the wrong shape for a tuple binding throws, which the `\E` catches
+    assert_eq!(
+        actions("\\E <<a, b>> \\in {1} : B(a)"),
+        strs(&["Next [exists threw]"])
+    );
+    // an unbounded `\E` is a form TLC never splits
+    assert_eq!(actions("\\E i : B(i)"), strs(&["Next"]));
+}
+
+#[test]
+fn other_forms_are_one_action_under_the_current_name() {
+    // TLC: `IF x = 0 THEN B(9) ELSE B(10)` is one action named Next
+    assert_eq!(actions("IF x = 0 THEN B(9) ELSE B(10)"), strs(&["Next"]));
+    assert_eq!(
+        actions("CASE x = 0 -> B(9) [] OTHER -> B(10)"),
+        strs(&["Next"])
+    );
+    assert_eq!(actions("A /\\ (C \\/ D)"), strs(&["Next"]));
+    assert_eq!(actions("\\A i \\in {1} : B(i)"), strs(&["Next"]));
+    assert_eq!(actions("[A]_x \\/ TRUE"), strs(&["Next", "Next"]));
+    assert_eq!(actions("A \\/ BOOLEAN"), strs(&["A", "Next [built-in]"]));
+    // inside a definition, the definition names the form, with the call's values
+    let run = run_with(
+        &with_base("Guarded(n) == IF n = 0 THEN C ELSE D"),
+        "Guarded(0) \\/ Guarded(1)",
+        &[],
+        "",
+        &[],
+    );
+    assert_eq!(run.actions.unwrap(), strs(&["Guarded(0)", "Guarded(1)"]));
+}
+
+#[test]
+fn calls_unfold_only_with_constant_arguments() {
+    // TLC: `A(x)` is one action named A at the call
+    assert_eq!(
+        actions("B(5) \\/ B(x) \\/ B(x' + 1)"),
+        strs(&["B(5)", "B [state argument 0]", "B [state argument 0]"])
+    );
+    // TLC: `Bad(1 \div 0)` is one action named Bad at the call
+    assert_eq!(
+        actions("Bad(1 \\div 0) \\/ Bad(CHOOSE v \\in {} : TRUE)"),
+        strs(&["Bad [argument 0 threw]", "Bad [argument 0 threw]"])
+    );
+    // a LET definition of state level is a state argument, a constant one is not
+    assert_eq!(
+        actions("LET s == x\n            c == 3\n        IN B(s) \\/ B(c)"),
+        strs(&["B [state argument 0]", "B(3)"])
+    );
+    // a bound name is constant whatever its value
+    assert_eq!(
+        actions("\\E i \\in {1} : LET j == i + 1 IN B(j)"),
+        strs(&["B(2) @1"])
+    );
+}
+
+#[test]
+fn a_call_whose_split_throws_keeps_what_it_split_off() {
+    // TLC: `Do2(F(_)) == A \/ F(x)` called as `Do2(K)` lists A, then the whole call named Do2,
+    // whose successors are A's again: 7 states generated where A has 2
+    let run = run_with(
+        &with_base("Do2(F(_)) == A \\/ F(x)"),
+        "Do2(K)",
+        &[],
+        "",
+        &[],
+    );
+    assert_eq!(
+        run.actions.unwrap(),
+        strs(&["A", "Do2 [body threw, 1 kept]"])
+    );
+    // TLC: `LET z == 3 IN z` splits to the whole call of z, then fails evaluating it
+    assert_eq!(
+        actions("A \\/ (LET z == 3 IN z)"),
+        strs(&["A", "z [body threw, 0 kept]"])
+    );
+    // the innermost call around the throw catches it, and the split goes on past it
+    let run = run_with(
+        &with_base("Do2(F(_)) == A \\/ F(x)\nOuter == C \\/ Do2(K) \\/ D"),
+        "Outer",
+        &[],
+        "",
+        &[],
+    );
+    assert_eq!(
+        run.actions.unwrap(),
+        strs(&["C", "A", "Do2 [body threw, 1 kept]", "D"])
+    );
+}
+
+#[test]
+fn an_operator_argument_is_never_unfolded() {
+    // TLC: `Do3(F(_)) == F(1) \/ F(2)` called as `Do3(K)` is one action named Do3: the
+    // parameter holds an operator value, not a definition, so its call throws; with an
+    // operator of action level as the argument the call stays whole at once
+    let run = run_with(
+        &with_base("Do3(F(_)) == F(1) \\/ F(2)"),
+        "Do3(K) \\/ Do3(B)",
+        &[],
+        "",
+        &[],
+    );
+    assert_eq!(
+        run.actions.unwrap(),
+        strs(&["Do3 [body threw, 0 kept]", "Do3 [state argument 0]"])
+    );
+}
+
+#[test]
+fn cfg_replacement_names_the_replacing_definition() {
+    // TLC: with `A <- B`, `A(5)` is an action named B and `A(x)` one named A
+    let decls = with_base("E(n) == x' = n + 100 /\\ y' = y");
+    let run = run_with(&decls, "E(5) \\/ E(x)", &[], "CONSTANT E <- B\n", &[]);
+    assert_eq!(
+        run.actions.unwrap(),
+        strs(&["B(5)", "E [state argument 0]"])
+    );
+    // TLC: a declared operator constant replaced by a definition unfolds the same way, but
+    // kept whole it is no definition to name the action by: a ClassCastException
+    let decls = format!("CONSTANT Op(_)\n{BASE}");
+    let run = run_with(&decls, "Op(5)", &[], "CONSTANT Op <- B\n", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["B(5)"]));
+    let run = run_with(&decls, "B(1) \\/ Op(x)", &[], "CONSTANT Op <- B\n", &[]);
+    assert_eq!(
+        run.actions.unwrap_err(),
+        SplitError::Throws(Thrown::NotDefinition { name: "Op".into() })
+    );
+    // a cfg value on a definition is held whole, named by the definition
+    let decls = with_base("Never == x' = 9 /\\ y' = y");
+    let run = run_with(&decls, "A \\/ Never", &[], "CONSTANT Never = FALSE\n", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["A", "Never [opaque]"]));
+}
+
+#[test]
+fn a_constant_definition_tlc_computes_at_startup_is_held_whole() {
+    // TLC: `Skip == FALSE` is one action named Skip at the call, not split into its body
+    let run = run_with(
+        &with_base("Skip == FALSE"),
+        "A \\/ Skip",
+        &[],
+        "",
+        &["Skip"],
+    );
+    assert_eq!(run.actions.unwrap(), strs(&["A", "Skip [opaque]"]));
+}
+
+const P: &str = "---- MODULE P ----
+CONSTANT N
+VARIABLE x
+MA == x' = 1
+MB == x' = 2
+MNext == MA \\/ MB
+====
+";
+
+const PURE: &str = "---- MODULE Pure ----
+PA == FALSE
+PB(n) == n = 100
+PNext(n) == PA \\/ PB(n)
+LNext(n) == PA \\/ PB(n)
+====
+";
+
+#[test]
+fn instances_with_substitutions_are_never_split() {
+    // TLC: `INSTANCE P` of a module with a constant and a variable makes MNext one action
+    let decls = "CONSTANT N\nVARIABLE x\nINSTANCE P\nInit == x = 0";
+    let run = run_with(decls, "MNext", &[("P", P)], "CONSTANT N = 1\n", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["MNext [substituted]"]));
+    // TLC: so does `J == INSTANCE P` for `J!MNext`
+    let decls = "CONSTANT N\nVARIABLE x\nJ == INSTANCE P\nInit == x = 0";
+    let run = run_with(decls, "J!MNext", &[("P", P)], "CONSTANT N = 1\n", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["J!MNext [substituted]"]));
+}
+
+#[test]
+fn instances_without_parameters_split_like_definitions() {
+    // TLC: `I == INSTANCE Pure` and `LOCAL INSTANCE Pure` unfold `I!PNext(1)` and `LNext(7)`
+    // into PA, which TLC computed at startup, and PB
+    let decls = "VARIABLE x\nI == INSTANCE Pure\nLOCAL INSTANCE Pure\nInit == x = 0";
+    let run = run_with(
+        decls,
+        "I!PNext(1) \\/ LNext(7)",
+        &[("Pure", PURE)],
+        "",
+        &["PA"],
+    );
+    assert_eq!(
+        run.actions.unwrap(),
+        strs(&["PA [opaque]", "PB(1)", "PA [opaque]", "PB(7)"])
+    );
+}
+
+#[test]
+fn extended_and_local_definitions_split_as_written() {
+    let base =
+        "---- MODULE Base ----\nVARIABLE x\nBA == x' = 1\nBB == x' = 2\nBNext == BA \\/ BB\n====\n";
+    let root = "---- MODULE Root ----\nEXTENDS Base\nInit == x = 0\nLOCAL Hidden == BNext \\/ BA\nNext == Hidden\n====\n";
+    let run = run_root(root, &[("Base", base)], "", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["BA", "BB", "BA"]));
+}
+
+#[test]
+fn throws_no_handler_catches_fail_like_tlc() {
+    // TLC: a variable as a disjunct of Next is a ClassCastException at startup
+    assert_eq!(
+        fails("A \\/ y"),
+        SplitError::Throws(Thrown::NotDefinition { name: "y".into() })
+    );
+    // TLC: "The next state relation is not a boolean expression"
+    assert_eq!(fails("B(1) \\/ 3"), SplitError::Throws(Thrown::NotBoolean));
+    assert_eq!(fails("\"s\""), SplitError::Throws(Thrown::NotBoolean));
+}
+
+#[test]
+fn recursion_past_the_split_depth_is_refused() {
+    // TLC: overflows its stack, and keeps thousands of copies of A
+    let decls = with_base("RECURSIVE Rec(_)\nRec(n) == A \\/ Rec(n + 1)");
+    // the refusal names the first call past the bound, here the A in the deepest Rec
+    let run = run_with(&decls, "Rec(1)", &[], "", &[]);
+    assert_eq!(
+        run.actions.unwrap_err(),
+        SplitError::Refused(Refusal::TooDeep { name: "A".into() })
+    );
+    // `D0 == A`, `D1 == D0`, ... down to A: the split unfolds MAX_SPLIT_DEPTH definitions
+    // and refuses one more
+    let chain = |n: u32| {
+        let mut d = with_base("D0 == A");
+        for i in 1..n {
+            d.push_str(&format!("\nD{i} == D{}", i - 1));
+        }
+        d
+    };
+    let top = MAX_SPLIT_DEPTH - 2;
+    let run = run_with(&chain(top + 1), &format!("D{top}"), &[], "", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["A"]));
+    let run = run_with(&chain(top + 2), &format!("D{}", top + 1), &[], "", &[]);
+    assert_eq!(
+        run.actions.unwrap_err(),
+        SplitError::Refused(Refusal::TooDeep { name: "A".into() })
+    );
+}
+
+#[test]
+fn a_host_refusal_passes_every_handler() {
+    // the test evaluator does not compute `\X`, which is no throw TLC would catch
+    for next in [
+        "Bad({1} \\X {2})",
+        "\\E i \\in {1} : Bad({1} \\X {2})",
+        "\\E i \\in {1} \\X {2} : A",
+    ] {
+        let err = fails(next);
+        assert!(
+            matches!(&err, SplitError::Refused(Refusal::Host(why)) if why.contains("Product")),
+            "{next}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unexpanded_let_instance_is_refused() {
+    let run = run_with(
+        BASE,
+        "LET J == INSTANCE Pure IN J!PNext(1)",
+        &[("Pure", PURE)],
+        "",
+        &[],
+    );
+    assert_eq!(
+        run.actions.unwrap_err(),
+        SplitError::Refused(Refusal::UnexpandedInstance)
+    );
+}
+
+#[test]
+fn override_resolution_maps_onto_lookup() {
+    let entry = |kind| {
+        ResolvedOverride::Cfg(OverrideEntry {
+            module: None,
+            name: "X".into(),
+            kind,
+            order: 0,
+        })
+    };
+    let replaced = entry(OverrideKind::Replace("Y".into()));
+    assert_eq!(Overridden::of(&replaced), Overridden::Replaced("Y"));
+    let valued = entry(OverrideKind::Value(CfgValue::Int(1)));
+    assert_eq!(Overridden::of(&valued), Overridden::Opaque);
+    let java = ResolvedOverride::JavaStandard {
+        module: "Sequences".into(),
+        name: "Len".into(),
+    };
+    assert_eq!(Overridden::of(&java), Overridden::Opaque);
+    assert_eq!(
+        Overridden::of(&ResolvedOverride::SpecBody),
+        Overridden::AsWritten
+    );
+    assert_eq!(
+        Written::declared(SymKind::Definition, "X"),
+        Written::Definition("X")
+    );
+    assert_eq!(
+        Written::declared(SymKind::Constant, "X"),
+        Written::NotDefinition
+    );
+    assert_eq!(
+        Written::declared(SymKind::Variable, "X"),
+        Written::NotDefinition
+    );
+}
