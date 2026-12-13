@@ -98,7 +98,7 @@ enum Binding {
 /// Canonical operator metadata, indexed by a closed JavaOverride identity
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Operator {
-    /// Module that defines the operator
+    /// Module that supplies the binding, including methods for inherited declarations
     pub module: &'static str,
     /// SANY operator name
     pub name: &'static str,
@@ -462,6 +462,9 @@ pub enum OverrideResolution {
 }
 
 /// Resolves a declaration using TLC's SpecProcessor order
+///
+/// Supply the winning config entry before any name-only Java filtering. For example,
+/// a scoped value for `factorial[n]` survives because the Java method is unary
 ///
 /// Class discovery is a run-wide precondition, not a per-call fallback. Direct config
 /// entries win over Java; Java overwrites scoped values on the body. A TLAPlusOperator
