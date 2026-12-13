@@ -11,13 +11,14 @@
 //! | `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, trace length, invariant |
 //! | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts and every violated invariant with its shortest trace |
 //! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict; on a pass the distinct and generated states |
-//! | `jit` | warpspec `bfs` | `--cpu-backend jit`: Cranelift, driving the host's search | verdict, counts, trace length, invariant |
+//! | `jit`, `interp`, `cold-auto` | TLC | compiled, interpreted or cold default search | verdict, counts, trace length, invariant |
+//! | `continue-deadlock`, `continue-tlc` | TLC `-continue` | native or TLC-compatible continuation | violations, counts, exit policy |
+//! | `simulate`, `generate` | TLC's seeded walk | the same walk | verdict, generated count and ordered trace |
 //!
 //! Specs come from the typed random generator ([`super::spec`]) or, under `--template`, from
 //! one of the adversarial families in [`super::templates`], which minimize as text.
 //!
-//! Every run but `jit`'s is on the rustc runner, and a report that names another backend is a
-//! fault, so no backend is ever its own reference. A run with no answer (an encoding stop, a
+//! A report naming a different backend from the one requested is a fault. A run with no answer (an encoding stop, a
 //! refusal, a timeout, a spec TLC rejects, a model the zero-rustc backend cannot lower) leaves
 //! its check uncompared. A warpspec fault is always a mismatch,
 //! and so is a stop on an initial value outside the encoding warpspec inferred where TLC gave
@@ -47,7 +48,7 @@ use serde_json::json;
 
 use super::adapter::WarpspecBin;
 use super::minimize::{self, Shrink, TextCase};
-use super::oracle::{CpuBackend, Outcome, Run, Tlc, TlcMode, Unanswered, Warpspec, WsMode};
+use super::oracle::{CpuBackend, Outcome, Run, Tlc, TlcMode, Unanswered, Walk, Warpspec, WsMode};
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
 use crate::util;
@@ -64,6 +65,12 @@ pub enum Check {
     Continue,
     Dfid,
     Jit,
+    Interp,
+    ColdAuto,
+    ContinueDeadlock,
+    ContinueTlc,
+    Simulate,
+    Generate,
 }
 
 impl Check {
@@ -76,6 +83,12 @@ impl Check {
             Check::Continue,
             Check::Dfid,
             Check::Jit,
+            Check::Interp,
+            Check::ColdAuto,
+            Check::ContinueDeadlock,
+            Check::ContinueTlc,
+            Check::Simulate,
+            Check::Generate,
         ]
     }
 
@@ -88,17 +101,32 @@ impl Check {
             Check::Continue => "continue",
             Check::Dfid => "dfid",
             Check::Jit => "jit",
+            Check::Interp => "interp",
+            Check::ColdAuto => "cold-auto",
+            Check::ContinueDeadlock => "continue-deadlock",
+            Check::ContinueTlc => "continue-tlc",
+            Check::Simulate => "simulate",
+            Check::Generate => "generate",
         }
     }
 
     /// What the check's warpspec run asks for, and what it compares against
     pub fn mode(self) -> ModeSpec {
         let (reference, search, storage) = match self {
-            Check::Bfs => (Reference::TlcBfs, Search::Bfs, Storage::Exact),
-            Check::Threads | Check::Jit => (Reference::WarpspecBfs, Search::Bfs, Storage::Exact),
+            Check::Bfs | Check::Interp | Check::ColdAuto | Check::Jit => {
+                (Reference::TlcBfs, Search::Bfs, Storage::Exact)
+            }
+            Check::Threads => (Reference::WarpspecBfs, Search::Bfs, Storage::Exact),
             Check::Compact => (Reference::WarpspecBfs, Search::Bfs, Storage::Compact),
             Check::Spill => (Reference::WarpspecBfs, Search::Bfs, Storage::Spill),
             Check::Continue => (Reference::TlcContinue, Search::Continue, Storage::Exact),
+            Check::ContinueTlc | Check::ContinueDeadlock => (
+                Reference::TlcContinueDeadlock,
+                Search::ContinueDeadlock,
+                Storage::Exact,
+            ),
+            Check::Simulate => (Reference::TlcSimulate, Search::Simulate, Storage::None),
+            Check::Generate => (Reference::TlcGenerate, Search::Generate, Storage::None),
             Check::Dfid => (Reference::TlcDfid, Search::Dfid, Storage::Exact),
         };
         let ws = ws_mode(self, 0);
@@ -108,8 +136,9 @@ impl Check {
             storage,
             requested_backend: ws.backend(),
             threads: match ws {
-                WsMode::Threads(n) => n,
-                _ => 1,
+                WsMode::Threads(n) => Some(n),
+                WsMode::Backend(CpuBackend::Auto) => None,
+                _ => Some(1),
             },
         }
     }
@@ -122,6 +151,9 @@ pub enum Reference {
     TlcBfs,
     TlcContinue,
     TlcDfid,
+    TlcContinueDeadlock,
+    TlcSimulate,
+    TlcGenerate,
     /// warpspec's own `bfs` run on the rustc runner
     WarpspecBfs,
 }
@@ -133,12 +165,16 @@ pub enum Search {
     Bfs,
     Continue,
     Dfid,
+    ContinueDeadlock,
+    Simulate,
+    Generate,
 }
 
 /// Where a check's warpspec run keeps its visited set
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Storage {
+    None,
     Exact,
     Compact,
     Spill,
@@ -151,7 +187,7 @@ pub struct ModeSpec {
     pub search: Search,
     pub storage: Storage,
     pub requested_backend: CpuBackend,
-    pub threads: u32,
+    pub threads: Option<u32>,
 }
 
 /// What differed
@@ -166,6 +202,8 @@ pub enum Field {
     Depth,
     Trace,
     Violations,
+    Effects,
+    StateOrder,
     Fault,
     /// warpspec stopped on an initial value outside the encoding it inferred, where TLC gave
     /// a verdict
@@ -261,10 +299,10 @@ impl CheckResult {
             CheckResult::Unanswered { why, .. } => match why {
                 Unanswered::Timeout => Terminal::TimedOut,
                 Unanswered::Tlc => Terminal::NoReference,
-                Unanswered::Encoding
-                | Unanswered::InitEncoding
-                | Unanswered::Refused
-                | Unanswered::Backend => Terminal::Refused,
+                Unanswered::Encoding | Unanswered::InitEncoding | Unanswered::Refused => {
+                    Terminal::Refused
+                }
+                Unanswered::Backend => Terminal::Unsupported,
             },
             CheckResult::Skipped { .. } => Terminal::Skipped,
         }
@@ -317,31 +355,8 @@ pub struct Session<'a> {
     dir: PathBuf,
     module: String,
     dfid: u32,
-    tlc: BTreeMap<TlcModeKey, Run>,
-    ws: BTreeMap<WsModeKey, Run>,
-}
-
-type TlcModeKey = (u8, u32);
-type WsModeKey = (u8, u32);
-
-fn tlc_key(m: TlcMode) -> TlcModeKey {
-    match m {
-        TlcMode::Bfs => (0, 0),
-        TlcMode::Continue => (1, 0),
-        TlcMode::Dfid(d) => (2, d),
-    }
-}
-
-fn ws_key(m: WsMode) -> WsModeKey {
-    match m {
-        WsMode::Bfs => (0, 0),
-        WsMode::Threads(n) => (1, n),
-        WsMode::Compact => (2, 0),
-        WsMode::Continue => (3, 0),
-        WsMode::Dfid(d) => (4, d),
-        WsMode::Backend(b) => (5, b as u32),
-        WsMode::Spill => (6, 0),
-    }
+    tlc: BTreeMap<TlcMode, Run>,
+    ws: BTreeMap<WsMode, Run>,
 }
 
 impl<'a> Session<'a> {
@@ -362,68 +377,97 @@ impl<'a> Session<'a> {
         Self::new(oracles, dir, MODULE, dfid)
     }
 
+    // writes at startup or in ASSUME must not become inputs to the other engine
+    fn isolated(&self, check: impl FnOnce(&Path) -> Result<Run>) -> Result<Run> {
+        // the source path is part of the compiled cache key, so reuse the path only
+        let work = self.dir.join("oracle-run");
+        fs::create_dir(&work)?;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if matches!(
+                entry.path().extension().and_then(|v| v.to_str()),
+                Some("cfg" | "tla")
+            ) {
+                fs::copy(entry.path(), work.join(entry.file_name()))?;
+            }
+        }
+        let mut run = check(&work)?;
+        for name in ["effects.csv", "effects.json", "effects.cbor", "effects.txt"] {
+            let path = work.join(name);
+            if path.try_exists()? {
+                run.effects.insert(name.into(), fs::read(path)?);
+            }
+        }
+        fs::remove_dir_all(work)?;
+        Ok(run)
+    }
+
     /// TLC's run in `mode`, made once
     pub fn tlc(&mut self, mode: TlcMode) -> Result<Run> {
-        if let Some(r) = self.tlc.get(&tlc_key(mode)) {
+        if let Some(r) = self.tlc.get(&mode) {
             return Ok(r.clone());
         }
-        let r = self.oracles.tlc.check(&self.dir, &self.module, mode)?;
-        self.tlc.insert(tlc_key(mode), r.clone());
+        let r = self.isolated(|dir| self.oracles.tlc.check(dir, &self.module, mode))?;
+        self.tlc.insert(mode, r.clone());
         Ok(r)
     }
 
     /// warpspec's run in `mode`, made once
     pub fn ws(&mut self, mode: WsMode) -> Result<Run> {
-        if let Some(r) = self.ws.get(&ws_key(mode)) {
+        if let Some(r) = self.ws.get(&mode) {
             return Ok(r.clone());
         }
-        let r = self.oracles.warpspec.check(&self.dir, &self.module, mode)?;
-        self.ws.insert(ws_key(mode), r.clone());
+        let r = self.isolated(|dir| self.oracles.warpspec.check(dir, &self.module, mode))?;
+        self.ws.insert(mode, r.clone());
         Ok(r)
     }
 
     /// warpspec's run in `mode` if a check already made it, without making it
     pub fn made(&self, mode: WsMode) -> Option<&Run> {
-        self.ws.get(&ws_key(mode))
+        self.ws.get(&mode)
     }
 
     /// Every run made so far, labeled, for the reproducer
     pub fn runs(&self) -> serde_json::Value {
         let mut out = serde_json::Map::new();
         for (k, r) in &self.tlc {
-            out.insert(format!("tlc/{}", mode_name(k.0, k.1, true)), json!(r));
+            out.insert(format!("tlc/{}", k.label()), json!(r));
         }
         for (k, r) in &self.ws {
-            out.insert(format!("warpspec/{}", mode_name(k.0, k.1, false)), json!(r));
+            out.insert(format!("warpspec/{}", k.label()), json!(r));
         }
         out.into()
     }
 
     /// Runs one check
     pub fn check(&mut self, check: Check) -> Result<CheckResult> {
-        let ws_bfs = self.ws(WsMode::Bfs)?;
-        // a spec warpspec declines is declined in every mode
-        if ws_bfs.outcome == Outcome::Unanswered(Unanswered::Refused) {
-            return Ok(unanswered(Unanswered::Refused, &ws_bfs));
-        }
         let rules = Rules::for_check(check);
-        let (reference, ws) = match check {
-            Check::Bfs => (self.tlc(TlcMode::Bfs)?, ws_bfs),
-            Check::Threads => (ws_bfs, self.ws(WsMode::Threads(4))?),
-            Check::Compact => (ws_bfs, self.ws(WsMode::Compact)?),
-            Check::Spill => (ws_bfs, self.ws(WsMode::Spill)?),
-            Check::Continue => (self.tlc(TlcMode::Continue)?, self.ws(WsMode::Continue)?),
-            Check::Dfid => {
-                let d = self.dfid;
-                (self.tlc(TlcMode::Dfid(d))?, self.ws(WsMode::Dfid(d))?)
-            }
-            Check::Jit => (ws_bfs, self.ws(WsMode::Backend(CpuBackend::Jit))?),
+        let mut reference = match check.mode().reference {
+            Reference::TlcBfs => self.tlc(TlcMode::Bfs)?,
+            Reference::WarpspecBfs => self.ws(WsMode::Bfs)?,
+            Reference::TlcContinue => self.tlc(TlcMode::Continue)?,
+            Reference::TlcContinueDeadlock => self.tlc(TlcMode::ContinueDeadlock)?,
+            Reference::TlcDfid => self.tlc(TlcMode::Dfid(self.dfid))?,
+            Reference::TlcSimulate => self.tlc(TlcMode::Walk(Walk::Simulate))?,
+            Reference::TlcGenerate => self.tlc(TlcMode::Walk(Walk::Generate))?,
         };
+        // check --continue ranks an invariant above a deadlock, while tlc -continue
+        // exits on the deadlock. Both must still report the complete violation map
+        if check == Check::ContinueDeadlock
+            && reference.outcome == Outcome::Deadlock
+            && let Some(name) = reference
+                .violations
+                .as_ref()
+                .and_then(|v| v.keys().find(|n| *n != "deadlock"))
+        {
+            reference.outcome = Outcome::Invariant(name.clone());
+        }
+        let ws = self.ws(ws_mode(check, self.dfid))?;
         let mut result = compare(check, &rules, &reference, &ws);
         // TLC and warpspec may meet different invariants violated at the same depth first;
         // the name stands if TLC's -continue finds that one violated at that depth too
         if let CheckResult::Mismatch { mismatches } = &mut result
-            && check == Check::Bfs
+            && check.mode().reference == Reference::TlcBfs
             && mismatches.iter().any(|m| m.field == Field::Invariant)
         {
             let cont = self.tlc(TlcMode::Continue)?;
@@ -453,24 +497,6 @@ impl Drop for Session<'_> {
     }
 }
 
-fn mode_name(kind: u8, n: u32, tlc: bool) -> String {
-    match (tlc, kind) {
-        (true, 0) | (false, 0) => "bfs".into(),
-        (true, 1) => "continue".into(),
-        (true, _) => format!("dfid-{n}"),
-        (false, 1) => format!("threads-{n}"),
-        (false, 2) => "compact".into(),
-        (false, 3) => "continue".into(),
-        (false, 4) => format!("dfid-{n}"),
-        (false, 6) => "spill".into(),
-        (false, _) => match n {
-            0 => "backend-rustc".into(),
-            1 => "backend-jit".into(),
-            _ => "backend-c".into(),
-        },
-    }
-}
-
 /// What a check compares
 struct Rules {
     pass_depth: bool,
@@ -494,7 +520,7 @@ impl Rules {
                 invariant: false,
                 violations: false,
             },
-            Check::Continue => Self {
+            Check::Continue | Check::ContinueDeadlock | Check::ContinueTlc => Self {
                 pass_depth: true,
                 trace: false,
                 invariant: false,
@@ -510,12 +536,14 @@ impl Rules {
                 violations: false,
             },
             // the zero-rustc backend drives the same host search as the rustc runner
-            Check::Jit => Self {
-                pass_depth: true,
-                trace: true,
-                invariant: true,
-                violations: false,
-            },
+            Check::Jit | Check::Interp | Check::ColdAuto | Check::Simulate | Check::Generate => {
+                Self {
+                    pass_depth: true,
+                    trace: true,
+                    invariant: true,
+                    violations: false,
+                }
+            }
         }
     }
 }
@@ -563,7 +591,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             )],
         };
     }
-    if check == Check::Bfs
+    if check.mode().reference != Reference::WarpspecBfs
         && ws.outcome == Outcome::Unanswered(Unanswered::InitEncoding)
         && reference.outcome.answered()
     {
@@ -597,7 +625,29 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     let stopped = |r: &Run| matches!(r.outcome, Outcome::EvalError(_) | Outcome::Assumption);
     let full_search = (rules.violations && !stopped(reference) && !stopped(ws))
         || (same && reference.outcome == Outcome::Pass);
-    if full_search {
+    if reference.effects != ws.effects {
+        out.push(mismatch(
+            Field::Effects,
+            format!("{:?}", reference.effects),
+            format!("{:?}", ws.effects),
+        ));
+    }
+    if matches!(check, Check::Simulate | Check::Generate) {
+        if reference.generated != ws.generated {
+            out.push(mismatch(
+                Field::Generated,
+                opt(reference.generated),
+                opt(ws.generated),
+            ));
+        }
+        if reference.states != ws.states {
+            out.push(mismatch(
+                Field::StateOrder,
+                format!("{:?}", reference.states),
+                format!("{:?}", ws.states),
+            ));
+        }
+    } else if full_search {
         let (r, w) = (reference.stats, ws.stats);
         let pick = |f: fn(&super::oracle::Stats) -> Option<u64>| {
             (r.as_ref().and_then(f), w.as_ref().and_then(f))
@@ -684,7 +734,7 @@ pub struct DiffArgs {
     /// Check only these spec indexes (repeatable), to reproduce
     #[arg(long)]
     pub only: Vec<u64>,
-    /// The checks to run (default: every one)
+    /// The checks to run (default: the template’s checks)
     #[arg(long, value_delimiter = ',')]
     pub checks: Vec<Check>,
     /// Specs checked at once
@@ -726,9 +776,9 @@ pub struct DiffArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
     pub min_compared: u64,
     /// The smallest share, in percent, of the specs a mandatory check ran on that it must
-    /// compare
-    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
-    pub min_coverage: u8,
+    /// compare (default 25 for mixed failures, 50 otherwise)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub min_coverage: Option<u8>,
     /// Checks whose coverage is reported but not enforced. Every other selected check the
     /// template does not skip is mandatory
     #[arg(long, value_delimiter = ',')]
@@ -739,7 +789,10 @@ impl DiffArgs {
     fn threshold(&self) -> Threshold {
         Threshold {
             min_compared: self.min_compared,
-            min_coverage_pct: self.min_coverage,
+            min_coverage_pct: self.min_coverage.unwrap_or(match self.template {
+                Template::MixedFailures => 25,
+                _ => 50,
+            }),
         }
     }
 }
@@ -860,11 +913,11 @@ pub enum RunFacts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheState {
-    /// The run built the model and created its directory
+    /// The report says the runner was not cached
     Built,
-    /// The run reported a search on a model directory it did not create
+    /// The report says the runner was cached
     Reused,
-    /// The run reported no search: a timeout, a stop, or a fault before the search
+    /// The report omitted cache information
     Unreported,
 }
 
@@ -874,11 +927,7 @@ impl RunFacts {
             None => RunFacts::NotRun,
             Some(r) => RunFacts::Ran {
                 backend: r.backend.clone(),
-                cache: match (&r.model_dir, &r.backend) {
-                    (Some(_), _) => CacheState::Built,
-                    (None, Some(_)) => CacheState::Reused,
-                    (None, None) => CacheState::Unreported,
-                },
+                cache: r.cache,
             },
         }
     }
@@ -934,19 +983,11 @@ pub struct SpecResult {
 }
 
 impl SpecResult {
-    /// The spec's class: `mismatch` when any check mismatched; `bfs`'s reason when it had no
-    /// answer, since every other check builds on it; `agree` only when every check that ran
-    /// matched; `partial` when some matched and others compared nothing; else why none
-    /// compared
+    /// A mismatch takes precedence, followed by complete or partial agreement
     pub fn class(&self) -> String {
         let results = || self.checks.values().map(|c| &c.result);
         if results().any(|r| r.terminal() == Terminal::Mismatched) {
             return "mismatch".into();
-        }
-        if let Some(bfs @ CheckResult::Unanswered { .. }) =
-            self.checks.get(&Check::Bfs).map(|c| &c.result)
-        {
-            return bfs.label();
         }
         let ran: Vec<&CheckResult> = results()
             .filter(|r| r.terminal() != Terminal::Skipped)
@@ -1048,6 +1089,9 @@ impl Accounting {
                     failures.push(format!("{} (mandatory): {why}", c.label()));
                 }
             }
+        }
+        if comparisons.compared() == 0 && failures.is_empty() {
+            failures.push("no comparisons across the selected checks".into());
         }
         Self {
             threshold,
@@ -1350,6 +1394,12 @@ fn ws_mode(check: Check, dfid: u32) -> WsMode {
         Check::Continue => WsMode::Continue,
         Check::Dfid => WsMode::Dfid(dfid),
         Check::Jit => WsMode::Backend(CpuBackend::Jit),
+        Check::Interp => WsMode::Backend(CpuBackend::Interp),
+        Check::ColdAuto => WsMode::Backend(CpuBackend::Auto),
+        Check::ContinueDeadlock => WsMode::ContinueDeadlock,
+        Check::ContinueTlc => WsMode::ContinueTlc,
+        Check::Simulate => WsMode::Walk(Walk::Simulate),
+        Check::Generate => WsMode::Walk(Walk::Generate),
     }
 }
 
@@ -1411,7 +1461,7 @@ fn shrink_case(
 pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
     let started = Instant::now();
     let checks = if a.checks.is_empty() {
-        Check::all()
+        a.template.default_checks()
     } else {
         a.checks.clone()
     };
@@ -1453,6 +1503,12 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         cache,
         a.timeout,
     )?;
+    if matches!(a.template, Template::CommunityIo | Template::StatementCache) {
+        let deps = oracles.tlc.jar.with_file_name("CommunityModules-deps.jar");
+        if !deps.is_file() {
+            bail!("{} requires {}", a.template.label(), deps.display());
+        }
+    }
     let indexes: Vec<u64> = if a.only.is_empty() {
         (a.first..a.first + a.count).collect()
     } else {
@@ -1542,7 +1598,7 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
     util::write_lines(&out.join("specs.tsv"), &tsv)?;
     let c = &accounting.comparisons;
     util::say(&format!(
-        "fuzz diff: {} specs in {:.0} s: {} attempted comparisons, {} compared ({} matched, {} mismatched), {} refused, {} timed out, {} with no reference, {} skipped; specs {}",
+        "fuzz diff: {} specs in {:.0} s: {} attempted comparisons, {} compared ({} matched, {} mismatched), {} refused, {} unsupported, {} timed out, {} with no reference, {} skipped; specs {}",
         results.len(),
         started.elapsed().as_secs_f64(),
         c.attempted(),
@@ -1550,6 +1606,7 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         c.matched(),
         c.mismatched(),
         c.refused(),
+        c.count(Terminal::Unsupported),
         c.timed_out(),
         c.no_reference(),
         c.skipped(),
@@ -1755,8 +1812,7 @@ mod tests {
             finite_trace,
             violations: None,
             detail: String::new(),
-            backend: None,
-            model_dir: None,
+            ..Run::new(Outcome::Pass, "")
         }
     }
 
@@ -1833,7 +1889,7 @@ mod tests {
 
     #[test]
     fn a_reference_fault_is_a_mismatch_in_every_check() {
-        // a jit-only campaign compares against the rustc run and nothing else
+        // storage checks use the rustc run as their reference
         let fault = Run {
             detail: "the runner crashed".into(),
             ..run(Outcome::Fault, None, None)
@@ -2078,7 +2134,7 @@ mod tests {
             (Unanswered::Refused, Terminal::Refused),
             (Unanswered::Encoding, Terminal::Refused),
             (Unanswered::InitEncoding, Terminal::Refused),
-            (Unanswered::Backend, Terminal::Refused),
+            (Unanswered::Backend, Terminal::Unsupported),
         ];
         for (why, t) in cases {
             let r = unanswered(why);
@@ -2219,6 +2275,7 @@ mod tests {
             CheckResult::Agree,
             CheckResult::Mismatch { mismatches: vec![] },
             unanswered(Unanswered::Refused),
+            unanswered(Unanswered::Backend),
             unanswered(Unanswered::Timeout),
             unanswered(Unanswered::Tlc),
             unanswered(Unanswered::Encoding),
@@ -2250,7 +2307,11 @@ mod tests {
             assert_eq!(t.compared(), t.matched() + t.mismatched());
             assert_eq!(
                 t.attempted(),
-                t.compared() + t.refused() + t.timed_out() + t.no_reference()
+                t.compared()
+                    + t.count(Terminal::Unsupported)
+                    + t.refused()
+                    + t.timed_out()
+                    + t.no_reference()
             );
             assert_eq!(t.attempted() + t.skipped(), results.len() as u64);
             summed.merge(t);
@@ -2283,10 +2344,12 @@ mod tests {
     fn run_facts_separate_backend_and_cache_state() {
         let built = Run {
             backend: Some("rustc".into()),
+            cache: CacheState::Built,
             model_dir: Some(PathBuf::from("/c/models/k")),
             ..run(Outcome::Pass, Some((1, 1, 1)), None)
         };
         let reused = Run {
+            cache: CacheState::Reused,
             model_dir: None,
             ..built.clone()
         };
@@ -2350,7 +2413,7 @@ mod tests {
             minimize_timeout: 30,
             keep_work: false,
             min_compared: 1,
-            min_coverage: 50,
+            min_coverage: None,
             optional_checks: vec![],
         };
         let err = diff(Path::new("."), &args)

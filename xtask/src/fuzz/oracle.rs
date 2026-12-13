@@ -139,6 +139,10 @@ pub struct Run {
     /// ([`Warpspec::check`] clears it for one that was there before)
     #[serde(skip)]
     pub model_dir: Option<PathBuf>,
+    pub cache: super::diff::CacheState,
+    pub generated: Option<u64>,
+    pub states: Vec<String>,
+    pub effects: BTreeMap<String, Vec<u8>>,
 }
 
 impl Run {
@@ -152,29 +156,57 @@ impl Run {
             detail: detail.into(),
             backend: None,
             model_dir: None,
+            cache: super::diff::CacheState::Unreported,
+            generated: None,
+            states: Vec::new(),
+            effects: BTreeMap::new(),
         }
     }
 }
 
+/// The two seeded walks use TLC's random stream through the compatibility CLI
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum Walk {
+    Simulate,
+    Generate,
+}
+
+impl Walk {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Simulate => "-simulate",
+            Self::Generate => "-generate",
+        }
+    }
+
+    fn configure(self, cmd: &mut Command) {
+        cmd.args([self.flag(), "num=1", "-seed", "7", "-depth", "6"]);
+    }
+}
+
 /// How TLC searches
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum TlcMode {
     /// Breadth first on one worker, so a counterexample is a shortest one
     Bfs,
     /// `-continue -deadlock`: past every invariant violation, without deadlock checking
     Continue,
+    ContinueDeadlock,
+    Walk(Walk),
     /// `-dfid N`
     Dfid(u32),
 }
 
 /// What compiles the model a warpspec check runs (`--cpu-backend`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CpuBackend {
     /// The rustc runner: every reference run, so no zero-rustc backend checks itself
     Rustc,
     /// Cranelift in-process, driving the host's search through the model ABI
     Jit,
+    Interp,
+    Auto,
 }
 
 impl CpuBackend {
@@ -183,12 +215,14 @@ impl CpuBackend {
         match self {
             CpuBackend::Rustc => "rustc",
             CpuBackend::Jit => "jit",
+            CpuBackend::Interp => "interp",
+            CpuBackend::Auto => "auto",
         }
     }
 }
 
 /// How warpspec searches
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum WsMode {
     /// The CPU's breadth-first search on one thread
     Bfs,
@@ -201,17 +235,59 @@ pub enum WsMode {
     Spill,
     /// `--continue --no-deadlock`, to compare with TLC's `-continue -deadlock`
     Continue,
+    ContinueDeadlock,
+    ContinueTlc,
+    Walk(Walk),
     /// `--dfid N`
     Dfid(u32),
     /// The breadth-first search on one thread under a zero-rustc backend
     Backend(CpuBackend),
 }
 
+impl TlcMode {
+    /// Stable name for the reproducer
+    pub fn label(self) -> String {
+        match self {
+            Self::Bfs => "bfs".into(),
+            Self::Continue => "continue".into(),
+            Self::ContinueDeadlock => "continue-deadlock".into(),
+            Self::Dfid(n) => format!("dfid-{n}"),
+            Self::Walk(w) => w.flag()[1..].into(),
+        }
+    }
+}
+
 impl WsMode {
+    // the compatibility CLI uses TLC's last error for -continue and its stream for -seed
+    fn compatibility(self) -> Option<TlcMode> {
+        match self {
+            Self::Walk(w) => Some(TlcMode::Walk(w)),
+            Self::ContinueTlc => Some(TlcMode::ContinueDeadlock),
+            _ => None,
+        }
+    }
+
+    /// Stable name for the reproducer
+    pub fn label(self) -> String {
+        match self {
+            Self::Bfs => "bfs".into(),
+            Self::Continue => "continue".into(),
+            Self::ContinueDeadlock => "continue-deadlock".into(),
+            Self::Dfid(n) => format!("dfid-{n}"),
+            Self::Walk(w) => w.flag()[1..].into(),
+            Self::ContinueTlc => "continue-tlc".into(),
+            Self::Threads(n) => format!("threads-{n}"),
+            Self::Compact => "compact".into(),
+            Self::Spill => "spill".into(),
+            Self::Backend(b) => format!("backend-{}", b.name()),
+        }
+    }
+
     /// The backend the mode runs on: rustc unless the mode names another
     pub fn backend(self) -> CpuBackend {
         match self {
             WsMode::Backend(b) => b,
+            WsMode::Walk(_) | WsMode::ContinueTlc => CpuBackend::Auto,
             _ => CpuBackend::Rustc,
         }
     }
@@ -231,7 +307,10 @@ impl Tlc {
         let meta = dir.join(format!("tlc-states-{}", std::process::id()));
         let mut cmd = Command::new(&self.java);
         cmd.args(["-XX:+UseSerialGC", "-Xss4m", "-Xmx1g", "-cp"])
-            .arg(&self.jar)
+            .arg(std::env::join_paths([
+                self.jar.clone(),
+                self.jar.with_file_name("CommunityModules-deps.jar"),
+            ])?)
             .args([
                 "tlc2.TLC",
                 "-workers",
@@ -247,6 +326,10 @@ impl Tlc {
             .current_dir(dir);
         match mode {
             TlcMode::Bfs => {}
+            TlcMode::ContinueDeadlock => {
+                cmd.arg("-continue");
+            }
+            TlcMode::Walk(walk) => walk.configure(&mut cmd),
             TlcMode::Continue => {
                 cmd.args(["-continue", "-deadlock"]);
             }
@@ -419,7 +502,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         (TlcMode::Dfid(_), Some(0)) if errors.is_empty() && !first_error.is_empty() => {
             Outcome::EvalError(None)
         }
-        (TlcMode::Continue, Some(0 | 12)) => match errors.first() {
+        (TlcMode::Continue | TlcMode::ContinueDeadlock, Some(0 | 12)) => match errors.first() {
             Some((name, _, _)) => Outcome::Invariant(name.clone()),
             None => Outcome::Pass,
         },
@@ -452,7 +535,29 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         _ => Outcome::Unanswered(Unanswered::Tlc),
     };
     let mut run = Run::new(outcome, first_error);
-    if run.outcome == Outcome::Pass && stats.is_none() {
+    if matches!(mode, TlcMode::Walk(_)) {
+        run.generated = out.lines().find_map(|line| {
+            line.strip_prefix("The number of states generated: ")?
+                .trim()
+                .parse()
+                .ok()
+        });
+        let mut state = None;
+        for line in stdout.lines() {
+            if STATE.is_match(line) {
+                state = Some(String::new());
+            } else if let Some(value) = &mut state {
+                if line.is_empty() {
+                    run.states.push(std::mem::take(value));
+                    state = None;
+                } else {
+                    value.push_str(line.trim());
+                    value.push('\n');
+                }
+            }
+        }
+    }
+    if run.outcome == Outcome::Pass && stats.is_none() && run.generated.is_none() {
         run.outcome = Outcome::Unanswered(Unanswered::Tlc);
         run.detail = "TLC printed no statistics".into();
     }
@@ -462,7 +567,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         run.finite_trace =
             *finite || matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock);
     }
-    if mode == TlcMode::Continue {
+    if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
         let mut map = BTreeMap::new();
         for (name, n, _) in errors {
             let e = map.entry(name).or_insert(n);
@@ -488,10 +593,35 @@ pub struct Warpspec {
 impl Warpspec {
     pub fn command(&self, dir: &Path, module: &str, mode: WsMode) -> Command {
         let mut cmd = Command::new(self.bin.path());
+        cmd.current_dir(dir)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env_remove("WARPSPEC_TEST_CACHE_DIR")
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CPU_BACKEND");
+        if let Some(compat) = mode.compatibility() {
+            cmd.arg("tlc")
+                .args(["-workers", "1", "-config"])
+                .arg(format!("{module}.cfg"))
+                .env("WARPSPEC_CACHE_DIR", &self.cache_dir);
+            match compat {
+                TlcMode::Walk(walk) => walk.configure(&mut cmd),
+                _ => {
+                    cmd.arg("-continue");
+                }
+            }
+            cmd.arg(module);
+            return cmd;
+        }
         cmd.arg("check")
             .arg(format!("{module}.tla"))
             .arg(format!("{module}.cfg"))
-            .args(["--cpu", "--json", "--threads"])
+            .arg("--json");
+        if mode == WsMode::Backend(CpuBackend::Auto) {
+            cmd.env("WARPSPEC_CACHE_DIR", dir.join("cold-cache"));
+            return cmd;
+        }
+        cmd.args(["--cpu", "--threads"])
             .arg(match mode {
                 WsMode::Threads(n) => n.to_string(),
                 _ => "1".into(),
@@ -499,10 +629,7 @@ impl Warpspec {
             .arg("--cpu-backend")
             .arg(mode.backend().name())
             .arg("--cache-dir")
-            .arg(&self.cache_dir)
-            .current_dir(dir)
-            .env_remove("WARPSPEC_CACHE_DIR")
-            .env_remove("WARPSPEC_CPU_BACKEND");
+            .arg(&self.cache_dir);
         match mode {
             WsMode::Bfs | WsMode::Threads(_) | WsMode::Backend(_) => {}
             WsMode::Compact => {
@@ -513,6 +640,10 @@ impl Warpspec {
                     .arg(dir.join(SPILL_DIR))
                     .args(["--spill-ram", "0"]);
             }
+            WsMode::ContinueDeadlock => {
+                cmd.arg("--continue");
+            }
+            WsMode::ContinueTlc | WsMode::Walk(_) => unreachable!(),
             WsMode::Continue => {
                 cmd.args(["--continue", "--no-deadlock"]);
             }
@@ -530,24 +661,30 @@ impl Warpspec {
         let mut cmd = self.command(dir, module, mode);
         // a model directory is this run's only if it was not there before: the cache may
         // hold the caller's models, or one another backend built
-        let models = self.cache_dir.join("models");
-        let before = model_dirs(&models);
+        let models = self.cache_dir.join("v1/models");
+        let before = model_dirs(&models)?;
         Ok(match util::capture(&mut cmd, Some(self.timeout))? {
             Waited::TimedOut => Run::new(
                 Outcome::Unanswered(Unanswered::Timeout),
                 "warpspec timed out",
             ),
             Waited::Done(c) => {
+                if let Some(compat) = mode.compatibility() {
+                    return Ok(parse_compatibility(
+                        &c.stdout,
+                        &c.stderr,
+                        c.status.code(),
+                        compat,
+                    ));
+                }
                 let mut run = parse_warpspec(&c.stdout, c.status.code(), mode.backend());
                 if run.outcome == Outcome::Fault && run.detail.is_empty() {
                     run.detail = one_line(&util::tail_lines(&c.stderr, 5));
                 }
-                if run
-                    .model_dir
-                    .as_ref()
-                    .and_then(|d| d.file_name())
-                    .is_some_and(|n| before.contains(n))
-                {
+                if !run.model_dir.as_ref().is_some_and(|d| {
+                    d.parent() == Some(&models)
+                        && d.file_name().is_some_and(|n| !before.contains(n))
+                }) {
                     run.model_dir = None;
                 }
                 run
@@ -556,11 +693,45 @@ impl Warpspec {
     }
 }
 
-/// The model directories in a cache's `models/`, by name
-fn model_dirs(models: &Path) -> std::collections::HashSet<std::ffi::OsString> {
-    std::fs::read_dir(models)
-        .map(|it| it.filter_map(|e| e.ok().map(|e| e.file_name())).collect())
-        .unwrap_or_default()
+fn unsupported(message: &str) -> bool {
+    [
+        "RandomElement needs a new value",
+        "unsupported:",
+        "--cpu-backend ",
+        "--continue checks safety only;",
+        "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
+fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
+    let mut run = parse_tlc_streams(stdout, stderr, code, mode);
+    if matches!(run.outcome, Outcome::Unanswered(_)) {
+        let message = run.detail.strip_prefix("Error: ").unwrap_or(&run.detail);
+        run.outcome = match code {
+            Some(1)
+                if sound_runner_refusal(message)
+                    || message.starts_with(
+                        "warpspec does not reproduce the draws of TLC's simulator for -seed:",
+                    ) =>
+            {
+                Outcome::Unanswered(Unanswered::Refused)
+            }
+            Some(1 | 2) if unsupported(message) => Outcome::Unanswered(Unanswered::Backend),
+            _ => Outcome::Fault,
+        };
+    }
+    run
+}
+
+/// The model directories in a cache's `v1/models/`, by name
+fn model_dirs(models: &Path) -> Result<std::collections::HashSet<std::ffi::OsString>> {
+    match std::fs::read_dir(models) {
+        Ok(entries) => entries.map(|entry| Ok(entry?.file_name())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -616,6 +787,7 @@ struct Found {
 
 #[derive(Deserialize)]
 struct ReportCache {
+    hit: Option<bool>,
     dir: Option<PathBuf>,
 }
 
@@ -657,7 +829,7 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
         },
         "stopped" if error.kind == "encoding_overflow" => Outcome::Unanswered(Unanswered::Encoding),
         // the zero-rustc backend names itself in a refusal of a model it cannot lower
-        "stopped" if error.kind == "usage" && message.starts_with("--cpu-backend") => {
+        "stopped" if error.kind == "usage" && unsupported(&message) => {
             Outcome::Unanswered(Unanswered::Backend)
         }
         "stopped" => match error.kind.as_str() {
@@ -665,6 +837,7 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
             "generation" if init_outside_encoding(&message) => {
                 Outcome::Unanswered(Unanswered::InitEncoding)
             }
+            "generation" if unsupported(&message) => Outcome::Unanswered(Unanswered::Backend),
             "generation" | "capacity" => Outcome::Unanswered(Unanswered::Refused),
             "runner" if sound_runner_refusal(&message) => Outcome::Unanswered(Unanswered::Refused),
             _ => Outcome::Fault,
@@ -676,7 +849,10 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
     let unbuilt_error = report.result == "error" && report.cpu_backend.is_none();
     if report.result != "stopped"
         && !unbuilt_error
-        && report.cpu_backend.as_deref() != Some(backend.name())
+        && !match backend {
+            CpuBackend::Auto => matches!(report.cpu_backend.as_deref(), Some("interp" | "jit")),
+            _ => report.cpu_backend.as_deref() == Some(backend.name()),
+        }
     {
         return Run::new(
             Outcome::Fault,
@@ -707,7 +883,15 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
         });
     run.finite_trace = matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock)
         || (matches!(run.outcome, Outcome::Temporal(_)) && finite_violation);
-    run.model_dir = report.cache.and_then(|c| c.dir);
+    if let Some(cache) = report.cache {
+        use super::diff::CacheState;
+        run.cache = match cache.hit {
+            Some(true) => CacheState::Reused,
+            Some(false) => CacheState::Built,
+            None => CacheState::Unreported,
+        };
+        run.model_dir = cache.dir;
+    }
     if let Some(found) = report.violations {
         let mut map = BTreeMap::new();
         for f in found {
@@ -732,14 +916,14 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
 mod tests {
     use super::*;
 
-    /// A warpspec that reports `<cache>/models/k` as its model, creating it as a run would
+    /// A warpspec that reports `<cache>/v1/models/k` as its model, creating it as a run would
     fn fake_warpspec(dir: &Path) -> Warpspec {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("warpspec");
         let cache = dir.join("cache");
         let script = format!(
             "#!/bin/sh\nmkdir -p '{m}'\nprintf '%s' '{{\"result\":\"ok\",\"exit_code\":0,\"stats\":{{\"distinct\":1,\"generated\":1,\"depth\":1}},\"cpu_backend\":\"rustc\",\"cache\":{{\"dir\":\"{m}\",\"hit\":false}}}}'\n",
-            m = cache.join("models/k").display()
+            m = cache.join("v1/models/k").display()
         );
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -754,7 +938,7 @@ mod tests {
     fn a_run_owns_only_a_model_it_created() {
         let dir = tempfile::tempdir().unwrap();
         let ws = fake_warpspec(dir.path());
-        let model = ws.cache_dir.join("models/k");
+        let model = ws.cache_dir.join("v1/models/k");
         let created = ws.check(dir.path(), "M", WsMode::Bfs).unwrap();
         assert_eq!(created.outcome, Outcome::Pass, "{created:?}");
         assert_eq!(created.model_dir.as_deref(), Some(model.as_path()));
@@ -763,6 +947,43 @@ mod tests {
         let again = ws.check(dir.path(), "M", WsMode::Bfs).unwrap();
         assert_eq!(again.outcome, Outcome::Pass);
         assert_eq!(again.model_dir, None);
+        use super::super::diff::CacheState;
+        assert_eq!(again.cache, CacheState::Built);
+        let hit = r#"{"result":"ok","exit_code":0,"cpu_backend":"rustc","cache":{"hit":true,"inputs_hit":false}}"#;
+        assert_eq!(
+            parse_warpspec(hit, Some(0), CpuBackend::Rustc).cache,
+            CacheState::Reused
+        );
+        assert_eq!(
+            parse_warpspec(
+                &hit.replace("\"hit\":true,", ""),
+                Some(0),
+                CpuBackend::Rustc
+            )
+            .cache,
+            CacheState::Unreported
+        );
+    }
+
+    #[test]
+    fn seeded_stops_are_not_answers_or_crashes() {
+        let mode = TlcMode::Walk(Walk::Generate);
+        for (message, expected) in [
+            (
+                "Error: warpspec does not reproduce the draws of TLC's simulator for -seed: ambiguous",
+                Outcome::Unanswered(Unanswered::Refused),
+            ),
+            (
+                "Error: RandomElement needs a new value each time",
+                Outcome::Unanswered(Unanswered::Backend),
+            ),
+            ("Error: runner crashed", Outcome::Fault),
+        ] {
+            assert_eq!(
+                parse_compatibility(message, "", Some(1), mode).outcome,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1073,7 +1294,7 @@ mod tests {
         let refused = r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"unsupported: RandomElement"}}"#;
         assert_eq!(
             parse_warpspec(refused, Some(1), rustc).outcome,
-            Outcome::Unanswered(Unanswered::Refused)
+            Outcome::Unanswered(Unanswered::Backend)
         );
         let panicked = r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"thread 'main' panicked at gen/src/ty.rs"}}"#;
         assert_eq!(

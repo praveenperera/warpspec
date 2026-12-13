@@ -82,7 +82,7 @@ fn every_mode_agrees_with_tlc_on_the_feature_spec() {
     );
     assert_eq!(session.ws(WsMode::Bfs).unwrap().stats, tlc.stats);
     // the JIT checks the states the constraints prune, as TLC does, so every check agrees
-    for check in Check::all() {
+    for check in Template::Random.default_checks() {
         assert_eq!(
             session.check(check).unwrap(),
             CheckResult::Agree,
@@ -328,7 +328,7 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
     for t in Template::ADVERSARIAL {
         // Temporal phase/classification and folding parity fixes land separately; keep
         // `temporal` out of the strict agreement assertion until those fixes are merged.
-        if t == Template::Temporal {
+        if matches!(t, Template::Temporal | Template::SimulationOrder) {
             continue;
         }
         let mut agreed = 0;
@@ -370,6 +370,31 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
         }
         assert_eq!(agreed, 2, "{}: too few specs TLC answers", t.label());
     }
+}
+
+#[test]
+fn seeded_walks_compare_the_ordered_counterexample() {
+    let scratch = tempfile::tempdir().unwrap();
+    let oracles = oracles(&scratch.path().join("cache"));
+    let (case, _) = (0..100)
+        .map(|seed| Case::generate(Template::SimulationOrder, seed))
+        .find(|(_, features)| features.contains(&"ordered_trace"))
+        .unwrap();
+    case.write(scratch.path()).unwrap();
+    let mut session = Session::for_spec(&oracles, scratch.path(), 3);
+    for check in Template::SimulationOrder.default_checks() {
+        assert_eq!(
+            session.check(check).unwrap(),
+            CheckResult::Agree,
+            "{check:?}"
+        );
+    }
+    let run = session
+        .tlc(TlcMode::Walk(xtask::fuzz::oracle::Walk::Simulate))
+        .unwrap();
+    assert_eq!(run.outcome, Outcome::Invariant("First".into()));
+    assert_eq!(run.states.len(), 3);
+    assert_eq!(run.generated, Some(3));
 }
 
 #[test]

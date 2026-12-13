@@ -8,11 +8,8 @@
 #   3. xtask's TLC-backed fuzz_diff tests
 #   4. cargo xtask fuzz diff: generated specs (records, variant records, sequences, functions
 #      and EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative values,
-#      CONSTRAINT and ACTION_CONSTRAINT) plus every adversarial template family (override,
-#      symmetry, hostile-text, multiplicity, runtime-set-tuple, lazy-function,
-#      infinite-compare, subseq, temporal, tlcget-key, runtime-class-set), each checked by
-#      TLC and by warpspec's CPU search modes and Cranelift JIT backend against its rustc
-#      runner. Every mismatch is minimized into a reproducer (module, cfg and repro.json)
+#      CONSTRAINT and ACTION_CONSTRAINT) plus every adversarial template family.
+#      Every mismatch is minimized into a reproducer (module, cfg and repro.json)
 #
 # The summary, the per-spec table and every reproducer are uploaded as an artifact, and the
 # job fails when any mismatch was found. See docs/fuzzing.md.
@@ -54,6 +51,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  WARPSPEC_NO_GPU: "1"
+  COMMUNITY_URL: https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps-202612012002.jar
+  COMMUNITY_SHA256: 8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
@@ -110,6 +110,12 @@ jobs:
           cargo build --locked --release -p warpspec
           echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
 
+      - name: Install CommunityModules for file effects
+        run: |
+          jar="$(dirname "$TLA2TOOLS_JAR")/CommunityModules-deps.jar"
+          curl -fsSL --retry 3 -o "$jar" "$COMMUNITY_URL"
+          echo "$COMMUNITY_SHA256  $jar" | sha256sum -c -
+
       # the java on PATH is the runner's default; point the tests at Temurin 21 too
       - name: TLC-backed fuzz tests
         id: fuzz-tests
@@ -162,6 +168,11 @@ jobs:
           - temporal
           - tlcget-key
           - runtime-class-set
+          - continued-deadlock
+          - community-io
+          - statement-cache
+          - mixed-failures
+          - simulation-order
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -200,6 +211,13 @@ jobs:
         run: |
           cargo build --locked --release -p warpspec
           echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
+
+      - name: Install CommunityModules for file effects
+        if: matrix.template == 'community-io' || matrix.template == 'statement-cache'
+        run: |
+          jar="$(dirname "$TLA2TOOLS_JAR")/CommunityModules-deps.jar"
+          curl -fsSL --retry 3 -o "$jar" "$COMMUNITY_URL"
+          echo "$COMMUNITY_SHA256  $jar" | sha256sum -c -
 
       - name: Differential campaign (${{ matrix.template }})
         env:

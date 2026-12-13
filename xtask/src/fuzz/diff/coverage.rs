@@ -22,6 +22,8 @@ pub enum Terminal {
     /// warpspec gave no answer it stands behind: a refusal, an encoding stop, a model the
     /// asked-for backend cannot lower
     Refused,
+    /// The requested backend or mode cannot run this model
+    Unsupported,
     /// A side ran past its time limit
     TimedOut,
     /// The reference gave no verdict to compare with (TLC rejected the spec or crashed)
@@ -36,6 +38,7 @@ impl Terminal {
             Terminal::Matched => "matched",
             Terminal::Mismatched => "mismatched",
             Terminal::Refused => "refused",
+            Terminal::Unsupported => "unsupported",
             Terminal::TimedOut => "timed_out",
             Terminal::NoReference => "no_reference",
             Terminal::Skipped => "skipped",
@@ -57,6 +60,7 @@ pub struct Tally {
     matched: u64,
     mismatched: u64,
     refused: u64,
+    unsupported: u64,
     timed_out: u64,
     no_reference: u64,
     skipped: u64,
@@ -69,6 +73,7 @@ impl Tally {
             Terminal::Matched => &mut self.matched,
             Terminal::Mismatched => &mut self.mismatched,
             Terminal::Refused => &mut self.refused,
+            Terminal::Unsupported => &mut self.unsupported,
             Terminal::TimedOut => &mut self.timed_out,
             Terminal::NoReference => &mut self.no_reference,
             Terminal::Skipped => &mut self.skipped,
@@ -81,6 +86,7 @@ impl Tally {
         self.matched = self.matched.saturating_add(other.matched);
         self.mismatched = self.mismatched.saturating_add(other.mismatched);
         self.refused = self.refused.saturating_add(other.refused);
+        self.unsupported = self.unsupported.saturating_add(other.unsupported);
         self.timed_out = self.timed_out.saturating_add(other.timed_out);
         self.no_reference = self.no_reference.saturating_add(other.no_reference);
         self.skipped = self.skipped.saturating_add(other.skipped);
@@ -91,6 +97,7 @@ impl Tally {
             Terminal::Matched => self.matched,
             Terminal::Mismatched => self.mismatched,
             Terminal::Refused => self.refused,
+            Terminal::Unsupported => self.unsupported,
             Terminal::TimedOut => self.timed_out,
             Terminal::NoReference => self.no_reference,
             Terminal::Skipped => self.skipped,
@@ -130,6 +137,7 @@ impl Tally {
     pub fn attempted(&self) -> u64 {
         self.compared()
             .saturating_add(self.refused)
+            .saturating_add(self.unsupported)
             .saturating_add(self.timed_out)
             .saturating_add(self.no_reference)
     }
@@ -159,6 +167,7 @@ struct TallyOut {
     matched: u64,
     mismatched: u64,
     refused: u64,
+    unsupported: u64,
     timed_out: u64,
     no_reference: u64,
     skipped: u64,
@@ -176,6 +185,8 @@ struct TallyIn {
     #[serde(default)]
     refused: u64,
     #[serde(default)]
+    unsupported: u64,
+    #[serde(default)]
     timed_out: u64,
     #[serde(default)]
     no_reference: u64,
@@ -191,6 +202,7 @@ impl Serialize for Tally {
             matched: self.matched,
             mismatched: self.mismatched,
             refused: self.refused,
+            unsupported: self.unsupported,
             timed_out: self.timed_out,
             no_reference: self.no_reference,
             skipped: self.skipped,
@@ -206,6 +218,7 @@ impl<'de> Deserialize<'de> for Tally {
             matched: j.matched,
             mismatched: j.mismatched,
             refused: j.refused,
+            unsupported: j.unsupported,
             timed_out: j.timed_out,
             no_reference: j.no_reference,
             skipped: j.skipped,
@@ -309,13 +322,14 @@ impl Threshold {
 mod tests {
     use super::*;
 
-    const ALL: [Terminal; 6] = [
+    const ALL: [Terminal; 7] = [
         Terminal::Matched,
         Terminal::Mismatched,
         Terminal::Refused,
         Terminal::TimedOut,
         Terminal::NoReference,
         Terminal::Skipped,
+        Terminal::Unsupported,
     ];
 
     #[test]
@@ -329,14 +343,14 @@ mod tests {
         assert_eq!(t.mismatched(), 2);
         assert_eq!(t.compared(), 3);
         assert_eq!(t.compared(), t.matched() + t.mismatched());
-        assert_eq!(t.attempted(), 1 + 2 + 3 + 4 + 5);
+        assert_eq!(t.attempted(), 1 + 2 + 3 + 4 + 5 + 7);
         assert_eq!(t.skipped(), 6);
         let summed: u64 = ALL.iter().map(|&x| t.count(x)).sum();
         assert_eq!(summed, t.attempted() + t.skipped());
 
         let v = serde_json::to_value(t).unwrap();
         assert_eq!(v["compared"], 3);
-        assert_eq!(v["attempted"], 15);
+        assert_eq!(v["attempted"], 22);
         assert_eq!(v["timed_out"], 4);
         let back: Tally = serde_json::from_value(v).unwrap();
         assert_eq!(back, t);

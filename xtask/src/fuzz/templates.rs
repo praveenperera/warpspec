@@ -65,6 +65,11 @@ pub enum Template {
     Temporal,
     TlcgetKey,
     RuntimeClassSet,
+    ContinuedDeadlock,
+    CommunityIo,
+    StatementCache,
+    MixedFailures,
+    SimulationOrder,
 }
 
 /// Why a template skips a check before running it
@@ -76,7 +81,7 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 11] = [
+    pub const ADVERSARIAL: [Template; 16] = [
         Template::Override,
         Template::Symmetry,
         Template::HostileText,
@@ -88,11 +93,21 @@ impl Template {
         Template::Temporal,
         Template::TlcgetKey,
         Template::RuntimeClassSet,
+        Template::ContinuedDeadlock,
+        Template::CommunityIo,
+        Template::StatementCache,
+        Template::MixedFailures,
+        Template::SimulationOrder,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Template::Random => "random",
+            Template::ContinuedDeadlock => "continued-deadlock",
+            Template::CommunityIo => "community-io",
+            Template::StatementCache => "statement-cache",
+            Template::MixedFailures => "mixed-failures",
+            Template::SimulationOrder => "simulation-order",
             Template::Override => "override",
             Template::Symmetry => "symmetry",
             Template::HostileText => "hostile-text",
@@ -125,6 +140,11 @@ impl Template {
             | Template::Subseq
             | Template::Temporal
             | Template::TlcgetKey
+            | Template::ContinuedDeadlock
+            | Template::CommunityIo
+            | Template::StatementCache
+            | Template::MixedFailures
+            | Template::SimulationOrder
             | Template::RuntimeClassSet => &[],
         }
     }
@@ -142,18 +162,37 @@ impl Template {
                     why: "unsupported_liveness_mode",
                     detail: "TLC's -dfid does not support checking liveness properties (tlaplus#548), and warpspec --dfid requires --skip-liveness",
                 }),
-                Check::Continue => Some(SkipReason {
-                    why: "unsupported_liveness_mode",
-                    detail: "warpspec --continue requires --skip-liveness for temporal properties, and TLC's -continue throws on safety-temporal properties",
-                }),
+                Check::Continue | Check::ContinueDeadlock | Check::ContinueTlc => {
+                    Some(SkipReason {
+                        why: "unsupported_liveness_mode",
+                        detail: "warpspec --continue requires --skip-liveness for temporal properties, and TLC's -continue throws on safety-temporal properties",
+                    })
+                }
                 Check::Compact | Check::Spill => Some(SkipReason {
                     why: "unsupported_liveness_mode",
                     detail: "warpspec's liveness pass requires its full state graph and refuses --compact/--spill without --skip-liveness",
                 }),
-                Check::Bfs | Check::Threads | Check::Jit => None,
+                _ => None,
             }
         } else {
             None
+        }
+    }
+
+    /// The modes relevant to each family when no checks are named
+    pub fn default_checks(self) -> Vec<Check> {
+        use Check::*;
+        match self {
+            Self::SimulationOrder => vec![Simulate, Generate],
+            Self::ContinuedDeadlock => {
+                vec![Bfs, Jit, Interp, ColdAuto, ContinueDeadlock, ContinueTlc]
+            }
+            Self::MixedFailures => vec![Bfs, Jit, Interp, ColdAuto, ContinueTlc],
+            Self::CommunityIo | Self::StatementCache => vec![Bfs, Jit, Interp, ColdAuto],
+            _ => Check::all()
+                .into_iter()
+                .filter(|c| !matches!(c, Simulate | Generate | ContinueDeadlock | ContinueTlc))
+                .collect(),
         }
     }
 
@@ -162,6 +201,11 @@ impl Template {
         let mut rng = Rng::new(seed);
         Some(match self {
             Template::Random => return None,
+            Template::ContinuedDeadlock => continued_deadlock(&mut rng),
+            Template::CommunityIo => community_io(&mut rng),
+            Template::StatementCache => statement_cache(&mut rng),
+            Template::MixedFailures => mixed_failures(&mut rng),
+            Template::SimulationOrder => simulation_order(&mut rng),
             Template::Override => override_spec(&mut rng),
             Template::Symmetry => symmetry_spec(&mut rng),
             Template::HostileText => hostile_spec(&mut rng),
@@ -228,6 +272,179 @@ fn cfg(constants: &[String], invariants: &[String], extra: &str, deadlock: bool)
         if deadlock { "TRUE" } else { "FALSE" }
     );
     o
+}
+
+fn small_case(
+    modules: &str,
+    body: String,
+    extra: &str,
+    deadlock: bool,
+    feature: &'static str,
+) -> TextSpec {
+    TextSpec {
+        module: format!(
+            "---- MODULE {MODULE} ----\nEXTENDS Integers, TLC{modules}\nVARIABLE x\n{body}\n====\n"
+        ),
+        cfg: cfg(&[], &[], extra, deadlock),
+        features: BTreeSet::from([feature]),
+    }
+}
+
+fn continued_deadlock(rng: &mut Rng) -> TextSpec {
+    let end = rng.range(2, 12);
+    let bad = rng.range(1, end);
+    small_case(
+        "",
+        format!(
+            "Init == x = 0\nNext == x < {end} /\\ x' = x + 1\nInv == x # {bad}\nBound == x \\in 0..{end}"
+        ),
+        "INVARIANT Bound\nINVARIANT Inv\n",
+        true,
+        "continued_deadlock",
+    )
+}
+
+fn community_io(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(1, 999);
+    let (module, effect, feature) = match rng.below(6) {
+        0 => (
+            "Json",
+            format!(
+                r#"JsonSerialize("effects.json", <<{n}>>) /\ JsonDeserialize("effects.json") = <<{n}>>"#
+            ),
+            "json",
+        ),
+        1 => (
+            "CSV",
+            format!(r#"CSVWrite("%s", <<{n}>>, "effects.csv")"#),
+            "csv",
+        ),
+        2 => (
+            "CSV",
+            format!(r#"CSVWriteRecord([a |-> {n}], ",", TRUE, "effects.csv")"#),
+            "csv_record",
+        ),
+        3 => (
+            "CBOR",
+            format!(
+                r#"CBORSerialize("effects.cbor", {n}) /\ CBORDeserialize("effects.cbor") = {n}"#
+            ),
+            "cbor",
+        ),
+        4 => (
+            "IOUtils",
+            format!(r#"IOExec(<<"printf", "{n}">>).stdout = "{n}""#),
+            "io_exec",
+        ),
+        _ => (
+            "IOUtils",
+            format!(
+                r#"Serialize("{n}", "effects.txt", [format |-> "TXT", charset |-> "UTF-8", openOptions |-> <<"WRITE", "CREATE">>]).exitValue = 0"#
+            ),
+            "io_utils",
+        ),
+    };
+    small_case(
+        &format!(", {module}"),
+        format!("ASSUME {effect}\nInit == x = 0\nNext == UNCHANGED x"),
+        "",
+        false,
+        feature,
+    )
+}
+
+fn statement_cache(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(1, 999);
+    let (statement, feature) = if rng.below(2) == 0 {
+        ("ASSUME W /\\ W", "memoized_write")
+    } else {
+        (
+            r#"ASSUME CSVWrite("%s", <<"assume">>, "effects.csv") /\ W"#,
+            "startup_order",
+        )
+    };
+    small_case(
+        ", CSV",
+        format!(
+            r#"W == CSVWrite("%s", <<{n}>>, "effects.csv")
+{statement}
+Init == W /\ x = 0
+Next == W /\ UNCHANGED x"#
+        ),
+        "",
+        false,
+        feature,
+    )
+}
+
+fn mixed_failures(rng: &mut Rng) -> TextSpec {
+    let end = rng.range(2, 10);
+    let bad = rng.range(1, end);
+    let (later, extra, feature) = match rng.below(4) {
+        0 => (
+            r#"x < 1 \/ 1 \div (x - x) = 0"#,
+            "INVARIANT Later\n",
+            "evaluation",
+        ),
+        1 => (
+            r#"x < 1 \/ x + 2147483647 > 0"#,
+            "INVARIANT Later\n",
+            "overflow",
+        ),
+        2 => ("[][x' < 2]_x", "PROPERTY Later\n", "action_property"),
+        _ => (
+            "TLCGet(\"distinct\") = 0",
+            "_POSSIBLE Seen\nPOSTCONDITION Later\n",
+            "postcondition",
+        ),
+    };
+    small_case(
+        "",
+        format!(
+            "Init == x = 0\nNext == x < {end} /\\ x' = x + 1\nBound == x \\in 0..{end}\nInv == x # {bad}\nSeen == x = {end}\nLater == {later}"
+        ),
+        &format!("INVARIANT Bound\nINVARIANT Inv\n{extra}"),
+        true,
+        feature,
+    )
+}
+
+fn simulation_order(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(1, 99);
+    let m = n + 1;
+    let (next, extra, feature) = match rng.below(7) {
+        0 => (
+            format!("x' \\in {n}..{m}"),
+            "INVARIANT First\nINVARIANT Second\n",
+            "successor_order",
+        ),
+        1 => (
+            format!("x' = RandomElement({{{n}, {m}}})"),
+            "INVARIANT Second\n",
+            "random_element",
+        ),
+        2 => (
+            format!("x = 0 /\\ x' = {n}"),
+            "PROPERTY Live\n",
+            "live_deadlock",
+        ),
+        3 => (format!("x = 0 /\\ x' = {n}"), "", "walk_deadlock"),
+        4 => (format!("x' = (x + 1) % {m}"), "", "bounded_walk"),
+        _ => (
+            format!("x' = IF x = 0 THEN {n} ELSE {m}"),
+            "INVARIANT First\n",
+            "ordered_trace",
+        ),
+    };
+    small_case(
+        "",
+        format!(
+            "Init == x = 0\nNext == {next}\nFirst == x # {m}\nSecond == x # {n}\nLive == <> (x = {m})"
+        ),
+        extra,
+        true,
+        feature,
+    )
 }
 
 /// The key class of an `override` case's function
@@ -1587,7 +1804,8 @@ mod tests {
                     let (key, rest) = line.split_once(' ').expect("a cfg line has a value");
                     let used: Vec<&str> = match key {
                         "INVARIANT" | "CONSTRAINT" | "ACTION_CONSTRAINT" | "SYMMETRY" | "VIEW"
-                        | "INIT" | "NEXT" | "SPECIFICATION" | "PROPERTY" => {
+                        | "POSTCONDITION" | "_POSSIBLE" | "INIT" | "NEXT" | "SPECIFICATION"
+                        | "PROPERTY" => {
                             vec![rest]
                         }
                         // `name = name` pairs: each model value is a declared constant, and a
@@ -1664,6 +1882,30 @@ mod tests {
             assert!(m.contains(f), "multiplicity never reaches {f}");
         }
         let cases = [
+            (Template::ContinuedDeadlock, &["continued_deadlock"][..]),
+            (
+                Template::CommunityIo,
+                &["csv", "csv_record", "json", "cbor", "io_exec", "io_utils"][..],
+            ),
+            (
+                Template::StatementCache,
+                &["startup_order", "memoized_write"][..],
+            ),
+            (
+                Template::MixedFailures,
+                &["evaluation", "overflow", "action_property", "postcondition"][..],
+            ),
+            (
+                Template::SimulationOrder,
+                &[
+                    "random_element",
+                    "successor_order",
+                    "live_deadlock",
+                    "walk_deadlock",
+                    "bounded_walk",
+                    "ordered_trace",
+                ][..],
+            ),
             (
                 Template::RuntimeSetTuple,
                 &[

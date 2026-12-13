@@ -125,7 +125,8 @@ It classifies the pair as `fuzz report` would and writes `recheck.tsv`, with TLC
 |---|---|
 | `matched` | Both sides answered and everything compared matched |
 | `mismatched` | Both sides answered and something differed, or warpspec faulted. A candidate bug |
-| `refused` | warpspec gave no answer it stands behind: a refusal, an encoding stop, or a model the asked-for backend cannot lower |
+| `refused` | warpspec gave no answer it stands behind: a safe stop, such as a successor outside the encoding or an uncertain replay |
+| `unsupported` | The requested backend or mode explicitly cannot run the model |
 | `timed_out` | A side ran past its time limit |
 | `no_reference` | The reference gave no verdict: TLC rejected the spec or crashed |
 | `skipped` | Not run by design: the template skips the check, or warpspec never saw the entry |
@@ -158,12 +159,10 @@ TLA2TOOLS_JAR=~/tools/tla2tools.jar cargo xtask fuzz diff --count 500 --seed 7 -
 # one spec of that campaign again, with its working directory kept
 cargo xtask fuzz diff --seed 7 --only 123 --keep-work --out /tmp/diff-7-123
 
-# only the zero-rustc CPU backend against the rustc runner
+# compare Cranelift directly with TLC
 cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 
-# 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity,
-# runtime-set-tuple, lazy-function, infinite-compare, subseq, temporal, tlcget-key,
-# runtime-class-set)
+# 100 specs from one adversarial family
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
@@ -200,6 +199,13 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
 | `tlcget-key` | `TLCGet` of an argument that is no string or nonnegative integer, a constant (`TRUE`, `<<1>>`, `-1`, `{}`) or a value drawn from the state (`x = 1`, `{x}`, `[a \|-> x]`), read in an invariant on a kept or a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on with its core error |
 | `runtime-class-set` | a filter over a state variable's set of pairs (`{p \in s : P}`), joined by `\cup`, `\cap` and `\` with built sets and products, under an `IF` that a cfg constant or the state decides, and assigned back to the variable. TLC builds the filter where the variable holds a built set and keeps it lazy where it holds an unbuilt one (an initial `{<<0, 0>>} \cup ({1} \X (0..1))` or a product), and merges a union or keeps its repeats the same way, so the predicate is pure, fails or prints, and the new set is enumerated, mapped or counted in the same step or left out of a `VIEW` |
+| `continued-deadlock` | A bounded counter violates an invariant before or at a deadlock. Both continuation checks must find both failures |
+| `mixed-failures` | A failing invariant and a deadlock compete with division by zero, integer overflow, an action property, or `_POSSIBLE` and `POSTCONDITION` |
+| `community-io` | `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, `CBORSerialize`, IOUtils text output and `IOExec` |
+| `statement-cache` | A definition writes a CSV row at startup. Repeated reads in `ASSUME`, `Init` and `Next` test memoization and write order |
+| `simulation-order` | Ordered successors, seeded `RandomElement`, bounded walks, finite traces and a deadlock with a liveness property |
+
+Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `statement-cache`. Each run starts with a separate copy of the spec and cfg. The comparison includes the names and bytes of the files the templates write.
 
 `--template random`, the default, is the typed generator above. Each template's spec `i` comes from the seed and `i` alone, like the random generator's.
 
@@ -213,36 +219,44 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | verdict, counts, trace length, invariant |
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
 | `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states |
-| `jit` | warpspec `bfs` | `--cpu-backend jit`: the model compiled by Cranelift, driving the host's search | verdict, counts, trace length, invariant |
+| `jit`, `interp` | TLC | `--cpu-backend jit` or `--cpu-backend interp` | same as `bfs` |
+| `cold-auto` | TLC | default check with tier 0 enabled and an empty cache | same as `bfs` |
+| `continue-deadlock` | TLC `-continue` | `check --continue` | counts and shortest trace for each invariant and deadlock. The native command ranks an invariant above a deadlock |
+| `continue-tlc` | TLC `-continue` | `tlc -continue` | TLC's final verdict, counts and shortest traces |
+| `simulate`, `generate` | TLC `-simulate` or `-generate` | `warpspec tlc` with the same options | verdict, generated count and ordered counterexample states |
 
-Every run except `jit`'s passes `--cpu-backend rustc`. A report that names another backend than the one asked for is a fault, so no backend is ever checked against itself. Every mode of one spec reuses the model its first check built. A model directory that did not exist before a run is deleted once the spec is done; one the `--cache-dir` already held, built by an earlier campaign or for another backend, is left alone. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
+Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
+
+Use `--checks` to select checks. By default, `simulation-order` runs both walks. The other four new families run `bfs,jit,interp,cold-auto`. Both failure families also run `continue-tlc`, and `continued-deadlock` adds `continue-deadlock`. The remaining families run the four backend checks plus `threads,compact,spill,continue,dfid`, subject to template skips.
+
+A report that names a different backend from the one requested is a fault. The cache counts come from the report's `cache.hit`. A miss can occur in an existing directory when a different backend compiles the model. Only new model directories under `<cache>/v1/models/` are removed after the spec. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
 
 Each check of each spec ends in one [terminal outcome](#comparison-accounting):
 
 | Result | Outcome | Meaning |
 |---|---|---|
 | `agree` | `matched` | Everything compared matched |
-| `mismatch` | `mismatched` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. That includes a fault of the rustc run that `jit`, `threads` and `compact` compare against, so a campaign of only those checks still reports it. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
-| unanswered | `refused`, `timed_out` or `no_reference` | A side had no answer: a refusal, an encoding stop on a successor, or a model the zero-rustc backend cannot lower (`refused`); a timeout (`timed_out`); a spec TLC rejects, or a TLC exit 255 the JVM itself raised, such as a `java.lang.` failure (`no_reference`). A standard module's error, also exit 255, compares as an evaluation error. A spec warpspec's `bfs` run refuses is `refused` in every check |
+| `mismatch` | `mismatched` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. That includes a fault of the rustc run that `spill`, `threads` and `compact` compare against, so a campaign of only those checks still reports it. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
+| unanswered | `refused`, `unsupported`, `timed_out` or `no_reference` | A side had no answer: a refusal or encoding stop on a successor (`refused`), a model the backend cannot lower (`unsupported`); a timeout (`timed_out`); a spec TLC rejects, or a TLC exit 255 the JVM itself raised, such as a `java.lang.` failure (`no_reference`). A standard module's error, also exit 255, compares as an evaluation error. Each check runs independently |
 | skipped | `skipped` | The template skips the check before running it |
 
-A spec's class in `specs.tsv` and `totals` is `mismatch` when any check mismatched. Otherwise, when `bfs` had no answer, it is `bfs`'s reason, since every other check builds on it. Otherwise it is `agree` only when every check that ran matched, and `partial` when some matched and others compared nothing. A spec where `bfs` agreed and `continue` timed out is `partial`, not `agree`.
+A spec's class in `specs.tsv` and `totals` is `mismatch` when any check mismatched. Otherwise it is `agree` only when every check that ran matched, and `partial` when some matched and others compared nothing. A spec where `bfs` agreed and `continue` timed out is `partial`, not `agree`.
 
 Every selected check that the template does not skip is mandatory unless `--optional-checks` names it. The campaign fails when any check mismatched or any mandatory check falls short of the threshold:
 
 - it compared no spec, whatever it attempted, so 40 `bfs` matches beside 40 `continue` timeouts fail;
 - it compared fewer than `--min-compared` specs (default 1);
-- it compared under `--min-coverage` percent of the specs it attempted (default 50).
+- it compared under `--min-coverage` percent of the specs it attempted (default 50, or 25 for `mixed-failures` because continuation cannot run action properties or `_POSSIBLE`).
 
-The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing it.
+The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 
 `summary.json` reports, for each check under `per_check`:
 
-- `mode`: the reference, the search (`bfs`, `continue`, `dfid`), the storage (`exact`, `compact`, `spill`), the requested CPU backend and the thread count;
-- `outcomes`: `attempted`, `compared`, `matched`, `mismatched`, `refused`, `timed_out`, `no_reference` and `skipped`;
+- `mode`: the reference, the search, the storage, the requested CPU backend and the thread count (`null` for automatic selection);
+- `outcomes`: `attempted`, `compared`, `matched`, `mismatched`, `refused`, `unsupported`, `timed_out`, `no_reference` and `skipped`;
 - `reasons`: why each uncompared check went uncompared;
 - `actual_backend`: the backend each warpspec run reported (`unreported` for a run that stopped first, `not_run` for a check with no run of its own);
-- `cache`: whether each run `built` its model, `reused` one already in the cache, or reported no search;
+- `cache`: whether each run `built` its model, `reused` one already in the cache, or omitted `cache.hit` (`unreported`);
 - `mandatory`, and `shortfall` when a mandatory check fell short.
 
 `comparisons` sums every check, and `passed` and `failures` give the verdict.
