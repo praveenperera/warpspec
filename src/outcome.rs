@@ -1464,16 +1464,13 @@ impl Verdict {
     }
 
     /// The public exit after the postcondition pass. A constant simulation postcondition
-    /// is a configuration error, except when the runner did not give a result
+    /// is a configuration error regardless of the search result
     pub fn report_exit(
         &self,
         mode: Mode,
         post: Option<&crate::postcondition::PostconditionReport>,
     ) -> u8 {
-        if mode == Mode::Simulate
-            && !matches!(self, Self::Stopped(_) | Self::EncodingLimit(_))
-            && post.is_some_and(|p| p.constant_error().is_some())
-        {
+        if mode == Mode::Simulate && post.is_some_and(|p| p.constant_error().is_some()) {
             return 151;
         }
         self.exit_code(mode)
@@ -3464,6 +3461,8 @@ pub(crate) const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer fille
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn only_consistent_terminal_records_can_give_a_verdict() {
         use serde_json::json;
@@ -3540,8 +3539,6 @@ mod tests {
             })
         ));
     }
-
-    use super::*;
 
     #[test]
     fn stop_totals_write_init_generated_once_init_is_done() {

@@ -132,7 +132,7 @@ impl Found {
     /// the CPU stops on the GPU's failure or, when the GPU's last level failed more than one
     /// way, on whichever of them TLC's order meets first; anything else is a disagreement.
     /// Under a VIEW the two may keep different states for one view, as two runs of TLC with
-    /// several workers may, so there the GPU's failure stands without the CPU's trace
+    /// several workers may, so only a proven GPU failure stands without the CPU trace
     pub fn settle(self, cpu: &RunnerOutcome) -> Result<Settled, Stop> {
         let gpu = self.gpu.name();
         let run = if self.replay.is_some() {
@@ -1638,8 +1638,42 @@ mod tests {
         assert!(err.message.contains("disagree"), "{}", err.message);
     }
 
+    #[test]
+    fn a_different_view_representative_cannot_prove_the_first_gpu_failure() {
+        let cpu = parse_runner(
+            true,
+            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
+            "",
+        );
+        assert!(matches!(cpu.verdict, Verdict::Passed(_)));
+        let mut model = meta(true);
+        model.view = true;
+        model.inv_one_code = false;
+        let stop = warpspec_lir::meta::Stop::new(ERR_INVARIANT, 1);
+        for (names, expected) in [
+            (vec!["Inv".into(), "Other".into()], Settles::Ordered),
+            (vec!["Inv".into()], Settles::Trace),
+        ] {
+            model.invariant_names = names;
+            for gpu in [Gpu::Metal, Gpu::Cuda] {
+                let mut failure = Found {
+                    gpu,
+                    view: true,
+                    ..found()
+                };
+                failure.settles = settlement(&model, Some(&stop), &failure.verdict, false, false);
+                assert_eq!(failure.settles, expected);
+                let error = failure
+                    .settle(&cpu)
+                    .expect_err("the CPU did not reach the failure");
+                assert_eq!(error.kind, StopKind::Runner);
+                assert_eq!(error.kind.exit_code(), 1);
+            }
+        }
+    }
+
     /// Under a VIEW the CPU rerun may keep another state for a view than the GPU did and so
-    /// pass, or fail otherwise: the GPU's violation stands, with no trace of the other run
+    /// pass, or fail otherwise: a proven GPU violation stands, with no trace of the other run
     #[test]
     fn a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation() {
         let passed = parse_runner(

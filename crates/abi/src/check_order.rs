@@ -1168,6 +1168,11 @@ pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> I
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::packed::{PRUNED_PROPERTY, PRUNED_TRUNCATED};
+
     #[test]
     fn a_level_reduction_is_not_an_ordered_stop() {
         use crate::{ERR_DEADLOCK, ERR_INVARIANT, ERR_TABLE_FULL};
@@ -1217,11 +1222,6 @@ mod tests {
             Some(255)
         );
     }
-
-    use std::vec::Vec;
-
-    use super::*;
-    use crate::packed::{PRUNED_PROPERTY, PRUNED_TRUNCATED};
 
     /// Which step failed, and how the scripted checks answer
     #[derive(Default)]

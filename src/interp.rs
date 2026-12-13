@@ -565,7 +565,7 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
                 .to_string(),
             FallbackTrigger::NextErrorClass,
         )),
-        // a replay the generator can classify is settled after the search
+        // only recheck a replay the generator cannot classify, including the stop under -continue
         _ if mode == Mode::Exhaustive => {
             let (_, replay) = v.stopping_replay()?;
             let why = match replay {
