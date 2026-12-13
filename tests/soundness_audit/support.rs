@@ -445,8 +445,8 @@ pub fn check_modes(
         ("spill", &spilled),
     ]
     .into_iter()
-    // tier 0 runs no compact or spilled search, so a cold default check of either is the
-    // JIT's, which the JIT's own runs cover
+    // interp rejects compact and spilled storage. A cold default check uses the JIT for
+    // both modes, which the JIT's own runs cover
     .filter(|(mode, _)| !matches!(backend, AUTO_COLD | "interp") || *mode == "exact")
     .map(|(mode, extra)| {
         let mut args = vec![

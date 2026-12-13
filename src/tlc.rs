@@ -138,8 +138,10 @@ Options:
 Warpspec options:
   --sound-symmetry-liveness
                       Check temporal PROPERTIES on the full state graph under SYMMETRY
-  --max-code-mb MB, --max-temps N
-                      Generator code-size (MB) and staged-temporary limits (0 removes either)
+  --max-code-mb MB    Generator code size limit in MB (0 removes the limit)
+  --max-temps N       Maximum staged temporaries (default 4000000). Above the default,
+                      N also sets the branch copy limit and proportionally increases
+                      the liveness atom candidate limit. 0 removes all three limits
 
 Run `warpspec check --help` for warpspec's native options.";
 

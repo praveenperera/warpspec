@@ -1698,7 +1698,8 @@ fn init_liveness_undefined_prime_exits_151() {
     }
 }
 
-/// TLC finds the violation at the last candidate, just beyond the default inline limit
+/// TLC 2026.11.28 finds the last candidate beyond the default inline limit
+/// (exit 13, 2 generated, 2 distinct, s = {} then {257})
 #[test]
 fn a_raised_staging_budget_checks_the_last_step_candidate() {
     let dir = tempfile::tempdir().unwrap();
