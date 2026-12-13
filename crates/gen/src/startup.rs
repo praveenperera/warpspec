@@ -1230,16 +1230,8 @@ fn reaches_act(
     r
 }
 
-/// The operators TLC's Java implements that make a string value, which TLC interns
-const STRING_JAVA: &[&str] = &[
-    "Json!ToJson",
-    "Json!ToJsonArray",
-    "Json!ToJsonObject",
-    "CBOR!FromCBOR",
-];
-
 /// A string produced by the search may already have a rank before the first ALIAS runs
-pub(crate) fn search_makes_strings(cfg: &cfg::Base, g: &Gen) -> bool {
+pub(crate) fn trace_order_known(cfg: &cfg::Base, g: &Gen) -> bool {
     let mut roots = cfg.clone();
     roots.alias = None;
     roots.postconditions.clear();
@@ -1247,14 +1239,22 @@ pub(crate) fn search_makes_strings(cfg: &cfg::Base, g: &Gen) -> bool {
         roots.init.get_or_insert_with(|| "Init".into());
         roots.next.get_or_insert_with(|| "Next".into());
     }
-    roots
+    !roots
         .named()
         .any(|n| makes_strings(n, g, &mut HashMap::new()))
+        && !cfg
+            .alias
+            .as_deref()
+            .is_some_and(|n| string_source(n, g, &mut HashMap::new(), true))
 }
 
 /// Whether the definition named `n` may make a string as it is computed: through every name
-/// its body uses, a `\o`, `ToString` or one of `STRING_JAVA`
+/// its body uses, a `\o`, `ToString` or a Java override
 fn makes_strings(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
+    string_source(n, g, seen, false)
+}
+
+fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_only: bool) -> bool {
     if let Some(&r) = seen.get(n) {
         return r;
     }
@@ -1264,29 +1264,35 @@ fn makes_strings(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     }
     if let Some(r) = g.subst.get(n).filter(|r| *r != n) {
         seen.insert(n.to_string(), false);
-        let made = makes_strings(r, g, seen);
+        let made = string_source(r, g, seen, unknown_only);
         seen.insert(n.to_string(), made);
         return made;
     }
     let Some(d) = g.defs.get(n) else {
-        return n == "ToString";
+        return !unknown_only && n == "ToString";
     };
     // a recursive definition makes what it makes without itself
     seen.insert(n.to_string(), false);
-    fn here(a: &Ast) -> bool {
+    fn here(a: &Ast, unknown_only: bool) -> bool {
         let made = match a {
-            Ast::Bin("\\o", ..) => true,
-            Ast::Ident(x) | Ast::Apply(x, _) if x == "ToString" => true,
+            Ast::Bin("\\o", ..) => !unknown_only,
+            Ast::Ident(x) | Ast::Apply(x, _) if x == "ToString" => !unknown_only,
             Ast::Apply(x, args) if x == bundled::JAVA_OVERRIDE => {
-                matches!(args.first(), Some(Ast::Str(op)) if STRING_JAVA.contains(&op.as_str()))
+                matches!(args.first(), Some(Ast::Str(op)) if const_eval::JavaStrings::of(op)
+                    .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder))
             }
             _ => false,
         };
-        made || warpspec_syntax::lower::children(a).into_iter().any(here)
+        made || warpspec_syntax::lower::children(a)
+            .into_iter()
+            .any(|e| here(e, unknown_only))
     }
     let mut names = BTreeSet::new();
     idents(&d.body, &mut names);
-    let r = here(&d.body) || names.iter().any(|m| makes_strings(m, g, seen));
+    let r = here(&d.body, unknown_only)
+        || names
+            .iter()
+            .any(|m| string_source(m, g, seen, unknown_only));
     seen.insert(n.to_string(), r);
     r
 }
