@@ -534,7 +534,15 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let start = Instant::now();
     let printing = P::meta().runtime.is_some_and(|r| !r.one_worker && r.recovery.is_some_and(|fx| fx.active()));
     let (result, log) = crate::rt::PrintLog::collect(printing, || search::<P>(inline, threads, sizing, deadlock));
-    let (tot, mut found, extra, end) = result?;
+    let (tot, mut found, extra, end) = match result {
+        Ok(found) => found,
+        Err(error) => {
+            if error.downcast_ref::<crate::HostStop>().is_some_and(|s| s.errors & ERR_TABLE_FULL != 0) {
+                log.emit(BTreeMap::new());
+            }
+            return Err(error);
+        }
+    };
     let mut walks = BTreeMap::new();
     let sites = std::mem::take(&mut found.sites);
     let most = found.most;
@@ -658,7 +666,9 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     // TLC prints each trace as it meets the failure, so none is printed before the run is
     // known to stand; when the search stopped on a narrow-encoding overflow (not a TLC error),
     // the CLI discards this narrow run's violations and traces to widen or report the overflow
-    if !encoding_overflow {
+    if encoding_overflow {
+        log.emit(BTreeMap::new());
+    } else {
         // the exhaustive search can meet failures after TLC has already stopped
         if let Some(stop) = cutoff {
             observations.retain(|f, _| *f == stop.failure || stop.before.contains(f));

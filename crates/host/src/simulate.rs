@@ -1223,7 +1223,7 @@ fn stopped<P: Spec>(safety: crate::init_order::Safety, initial: bool, states: Ve
     };
     let trace = match target.filter(|_| traced) {
         Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render_simulation::<P>(&p, inv, trace::PrunedChecks::Checked)) {
-            Ok(r) => r.display(),
+            Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("no counterexample trace: {e}");
                 None
@@ -1271,7 +1271,7 @@ mod tests {
         let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads, sim: &sim }).and_then(|r| r).map_err(|e| {
             let s = e.downcast::<Stopped>().expect("a stopped run");
-            (s.cause, s.trace.map(|t| t.json), s.summary.expect("a summary"))
+            (s.cause, s.trace.and_then(trace::RenderOutcome::display).map(|t| t.json), s.summary.expect("a summary"))
         })
     }
 

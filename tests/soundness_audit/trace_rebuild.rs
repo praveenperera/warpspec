@@ -1484,3 +1484,48 @@ Inv == x # 1
         assert_eq!(v["compiled_bfs"]["distinct"], 2, "{v}");
     }
 }
+
+/// The search finds x = 1, then writes a register on the way to x = 3.
+/// During recovery the second copy of the first action now throws after the match
+#[test]
+fn recovery_checks_later_slots_again_with_the_current_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, c) = write_spec(
+        dir.path(),
+        "ReplayChangedFault",
+        r#"---- MODULE ReplayChangedFault ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == x = 0
+Next == IF x = 0 THEN x' \in 1..2 /\ (x' = 1 \/ Assert(TLCGet(1) = 0, "late"))
+        ELSE x = 1 /\ TLCSet(1, 1) /\ x' = 3
+Inv == x # 3
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    if let Some(text) = java_tlc(dir.path(), "ReplayChangedFault", false, 12) {
+        assert!(
+            text.contains("4 states generated, 4 distinct states found, 1 states left on queue."),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("x = "))
+                .collect::<Vec<_>>(),
+            ["x = 0"]
+        );
+    }
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(
+            v["runner"]["trace_recovery"],
+            serde_json::json!({"phase":"LastStateRecovery","uncertainty":"RaisedClass"}),
+            "{v}"
+        );
+        assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
+    }
+}

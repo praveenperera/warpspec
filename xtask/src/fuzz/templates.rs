@@ -1656,6 +1656,24 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
     if rng.chance(1, 10) {
+        features.insert("recovery_register");
+        let limit = rng.range(2, 4);
+        let body = format!(
+            r#"VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == x = 0
+Next == IF x = 0 THEN x' \in 1..{limit} /\ (x' = 1 \/ Assert(TLCGet(1) = 0, "late"))
+        ELSE x = 1 /\ TLCSet(1, 1) /\ x' = {limit} + 1
+Inv == x <= {limit}
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 10) {
         // -continue can reach Quit even after Early fails. Only FALSE
         // permits the search to reach Late
         let (stop, feature, invariants) = *rng.pick(&[
@@ -2694,6 +2712,7 @@ mod tests {
                 Template::TlcgetKey,
                 &[
                     "post_register",
+                    "recovery_register",
                     "startup_default",
                     "numeric_init_branches",
                     "named_init_branches",

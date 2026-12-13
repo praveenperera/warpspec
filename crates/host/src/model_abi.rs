@@ -2590,7 +2590,7 @@ mod tests {
                 v.to_string()
             }
             Err(e) => match e.downcast::<Stopped>() {
-                Ok(s) => format!("stopped cause={:?} other={}\n{}\n{}", s.cause, s.other, s.trace.as_ref().map_or("", |t| t.text.as_str()), s.trace.as_ref().map_or(Value::Null, |t| t.json.clone())),
+                Ok(s) => format!("stopped cause={:?} other={}\n{}\n{}", s.cause, s.other, s.rendered().map_or("", |t| t.text.as_str()), s.rendered().map_or(Value::Null, |t| t.json.clone())),
                 Err(e) => format!("error: {e:#}"),
             },
         }
@@ -2738,7 +2738,7 @@ mod tests {
             let r = generated::cpu_run::<generated::Models>(args, 4, 1 << 16, None, &spill, &CheckpointArgs::default());
             let stop = r.expect_err("the run stops").downcast::<Stopped>().expect("a stopped run");
             assert_eq!(stop.cause, Cause::Overflow);
-            stop.trace.expect("a trace")
+            stop.trace.unwrap().display().expect("a trace")
         };
         let want = run(&args(Some(P::meta().name), false));
         // the division by zero is an error TLC raises too, site 0

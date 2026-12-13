@@ -358,6 +358,10 @@ Inv == x = 0";
         let (code, text) = tlc(dir.path(), backend, &["TupleRegisterTrace"]);
         assert_eq!(code, Some(12), "{backend}: {text}");
         assert!(
+            text.contains("The exception was a java.lang.NullPointerException"),
+            "{text}"
+        );
+        assert!(
             text.contains("2 states generated, 2 distinct states found, 0 states left on queue."),
             "{text}"
         );

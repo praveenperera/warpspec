@@ -568,6 +568,8 @@ pub enum NextOverflow {
 /// Why TLC fails (or may fail) rebuilding the counterexample trace's last step
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceRebuild {
+    /// TLC's printer received no matching successor of the initial state
+    NullSuccessor,
     /// A later successor in the stop's action raises an error TLC raises too
     Raised(Raised),
     /// An action reached rebuilding the trace's last step generates more successors than
@@ -583,6 +585,7 @@ impl TraceRebuild {
     /// Its JSON name in `trace_rebuild`
     pub fn name(self) -> &'static str {
         match self {
+            Self::NullSuccessor => "error",
             Self::Raised(r) => r.name(),
             Self::TooManyNextStates => "too_many_next_states",
             Self::Unknown => "unknown",
@@ -1122,7 +1125,7 @@ pub struct Stopped {
     /// overflow beside a failed invariant, whose successor might fail an invariant TLC checks
     /// first, so `warpspec check` settles it with a wider layout
     pub other: u64,
-    pub trace: Option<trace::Rendered>,
+    pub trace: Option<trace::RenderOutcome>,
     /// Private path for the CLI to compare when public trace output is suppressed
     pub(crate) verification_trace: Option<Value>,
     /// How the successor that stopped an overflow failed, when no trace names it
@@ -1216,6 +1219,15 @@ impl RaisedOn {
             Self::Unknown | Self::Kept => "",
             Self::Initial => INIT_SUFFIX,
             Self::Pruned => PRUNED_SUFFIX,
+        }
+    }
+}
+
+impl Stopped {
+    pub(crate) fn rendered(&self) -> Option<&trace::Rendered> {
+        match &self.trace {
+            Some(trace::RenderOutcome::Rendered(r)) => Some(r),
+            Some(trace::RenderOutcome::Unprintable(_)) | None => None,
         }
     }
 }
@@ -1677,7 +1689,7 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
 /// trace: nothing prints a second time, and every exploration starts where the search did,
 /// with `TLCGet("level")` at the initial states' and a model that writes registers from the
 /// search's start, in its order on one worker, so each state reads the registers the search
-/// read there
+/// read there. The original registers are restored before TLC recovery runs
 pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) -> T) -> T {
     let writes = writes_registers::<P>();
     let after_search = writes.then(crate::rt::snapshot);
@@ -1853,14 +1865,14 @@ pub(crate) fn traced<P: Spec>(
                         if t.no_trace || retry || t.trace_limit == 0 {
                             stop.verification_trace = Some(rendered.json["trace"].take());
                         } else {
-                            stop.trace = Some(rendered);
+                            stop.trace = Some(trace::RenderOutcome::Rendered(rendered));
                         }
                     }
                     TraceEmission::Suppressed => {}
                     TraceEmission::LimitNotice => {
                         eprintln!("no counterexample trace: the trace search passed --trace-limit ({})", t.trace_limit)
                     }
-                    TraceEmission::Print { .. } => stop.trace = trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)?.display(),
+                    TraceEmission::Print { .. } => stop.trace = Some(trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)?),
                 }
             }
             Err(e) => {
@@ -1871,7 +1883,7 @@ pub(crate) fn traced<P: Spec>(
     // the exit code tells a false Assert and an evaluation error from an overflow, so a run
     // without the trace that names one still finds how it failed, and whether Next raised
     // before generating any successor (which runs the POSTCONDITIONs with deadlock checking)
-    if stop.trace.is_none() && matches!(stop.cause, Cause::Overflow) {
+    if stop.rendered().is_none() && matches!(stop.cause, Cause::Overflow) {
         let (fault, then_deadlocked) = exploring_again::<P, _>(threads, |threads| {
             trace::overflow_stop::<P>(threads, checks, replay.deadlock)
         });
@@ -7132,7 +7144,7 @@ mod tests {
             assert_eq!(stop.cause, Cause::Invariant { code: 1, failure: InvFailure::Violated("Inv") }, "{threads} threads");
             // the behavior to it runs through the odd child at every level, each of which
             // collides with its even sibling on 64 bits
-            let text = &stop.trace.as_ref().expect("a trace").text;
+            let text = &stop.rendered().expect("a trace").text;
             let want: String = (0..=TREE_LEVELS)
                 .map(|a| {
                     let action = if a == 0 { "Initial predicate" } else { "Step" };

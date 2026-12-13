@@ -926,8 +926,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
             End::PrunedInit(j) => Ok(trace::pruned_init(target, j)),
         };
         match path.and_then(|p| trace::render::<P>(&p, inv, trace::PrunedChecks::Checked)) {
-            Ok(trace::RenderOutcome::Unprintable(e)) => eprintln!("no counterexample trace: {e}"),
-            Ok(trace::RenderOutcome::Rendered(r)) => stop.trace = Some(r),
+            Ok(r) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),
         }
     }
@@ -1037,7 +1036,7 @@ mod tests {
 
     /// The states of a rendered trace's JSON, decoded into the model's states
     fn trace_states(stop: &Stopped) -> Vec<Value> {
-        stop.trace.as_ref().expect("a trace").json["trace"].as_array().expect("trace steps").iter().map(|s| s["vars"].clone()).collect()
+        stop.rendered().expect("a trace").json["trace"].as_array().expect("trace steps").iter().map(|s| s["vars"].clone()).collect()
     }
 
     #[test]
@@ -1045,7 +1044,7 @@ mod tests {
         // Div divides by zero from x = 2, two steps from Init
         let stop = stopped::<trace_overflow::Params>(10);
         assert_eq!(stop.cause, Cause::Overflow);
-        let r = stop.trace.as_ref().expect("a trace");
+        let r = stop.rendered().expect("a trace");
         assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}));
         assert_eq!(trace_states(&stop), vec![json!({"x": 0}), json!({"x": 1}), json!({"x": 2})]);
         assert!(r.text.starts_with("Error: Evaluating action Div failed computing a successor of state 3.\n"), "{}", r.text);
@@ -1069,7 +1068,7 @@ mod tests {
         // the same counterexample however far past it the bound goes
         let deeper = stopped::<P>(40);
         assert_eq!(trace_states(&deeper), states);
-        let text = &stop.trace.as_ref().expect("a trace").text;
+        let text = &stop.rendered().expect("a trace").text;
         assert!(text.starts_with("Error: Invariant NotSolved is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n"), "{text}");
 
         // as long as the shortest trace the BFS driver reconstructs
@@ -1081,7 +1080,7 @@ mod tests {
     fn mcdieharder_trace_steps_are_successors() {
         type P = trace_mcdieharder::Params;
         let stop = stopped::<P>(64);
-        let path = stop.trace.as_ref().expect("a trace").json["trace"].as_array().expect("steps").len();
+        let path = stop.rendered().expect("a trace").json["trace"].as_array().expect("steps").len();
         let bfs = trace::reconstruct::<P>(Target::Invariant(code(&stop)), trace::PrunedChecks::Checked, 1, 1 << 20).expect("a BFS trace");
         assert_eq!(path, bfs.states.len());
     }
@@ -1093,7 +1092,7 @@ mod tests {
         assert_eq!(run_to::<P>(3)["dfid"]["complete"], false);
         let stop = stopped::<P>(4);
         assert_eq!(stop.cause, Cause::Deadlock);
-        let r = stop.trace.as_ref().expect("a trace");
+        let r = stop.rendered().expect("a trace");
         assert!(r.text.starts_with("Error: Deadlock reached.\nError: The behavior up to this point is:\n"), "{}", r.text);
         assert_eq!(r.json["trace"].as_array().map(Vec::len), Some(3));
         assert_eq!(r.json["trace"][2]["action"], json!("Acquire"));
@@ -1103,7 +1102,7 @@ mod tests {
 
     /// The words of a trace's last state, found again by walking its steps' slots from Init
     fn last_words<P: Spec>(stop: &Stopped) -> Vec<u64> {
-        let steps = stop.trace.as_ref().expect("a trace").json["trace"].as_array().expect("steps").clone();
+        let steps = stop.rendered().expect("a trace").json["trace"].as_array().expect("steps").clone();
         let want = |s: &P::St, i: usize| P::meta().var_names.iter().enumerate().all(|(j, n)| P::decode_var(s, j).expect("decodes").to_json() == steps[i]["vars"][*n]);
         let mut cur = *P::init().iter().find(|s| want(s, 0)).expect("the trace starts in Init");
         for (i, step) in steps.iter().enumerate().skip(1) {
@@ -1145,7 +1144,7 @@ mod tests {
         let stop = stopped::<Q>(10);
         assert!(matches!(stop.cause, Cause::Invariant { failure: InvFailure::Violated("Low"), .. }), "{:?}", stop.cause);
         assert_eq!(trace_states(&stop), vec![json!({"x": 3})]);
-        let text = &stop.trace.as_ref().expect("a trace").text;
+        let text = &stop.rendered().expect("a trace").text;
         assert!(text.starts_with("Error: Invariant Low is violated by the initial state:\n"), "{text}");
     }
 

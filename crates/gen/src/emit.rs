@@ -3583,7 +3583,10 @@ fn trace_module(m: &Model, families: bool) -> String {
     // one pass, as the arms and universes quote spec strings that may spell a placeholder
     // the decoders above have registered every helper they call; each group is imported
     // whole, though the decoders call only some of it
-    let names = crate::stage::word_helper_names();
+    let mut names = crate::stage::word_helper_names();
+    if m.rt.is_some() {
+        names.push("rt".into());
+    }
     let helpers = if names.is_empty() {
         String::new()
     } else {

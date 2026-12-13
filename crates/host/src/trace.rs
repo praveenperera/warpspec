@@ -558,7 +558,7 @@ pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t:
         && failure.phase() == RecoveryPhase::FinalActionRebuild
         && failure.kind() == RecoveryFailureKind::EvalFault
     {
-        rebuild.get_or_insert(TraceRebuild::Raised(crate::generated::Raised::Error));
+        rebuild.get_or_insert(TraceRebuild::NullSuccessor);
     }
     decision.emission_for(decision.plan().context().display, limited)
 }
@@ -625,7 +625,7 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
     }
     if plan.performs(RecoveryPhase::FinalActionRebuild) {
         pass.final_step = match search {
-            SearchRecovery::Bfs(Some(TraceRebuild::Raised(_)), _) => StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault),
+            SearchRecovery::Bfs(Some(TraceRebuild::Raised(_) | TraceRebuild::NullSuccessor), _) => StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault),
             SearchRecovery::Bfs(Some(TraceRebuild::TooManyNextStates), _) => {
                 StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates)
             }
@@ -647,8 +647,9 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
             Some(fx) if !fx.active() => tr::EffectEvidence::NoEffects,
             // continued violations need their effects before the search advances
             Some(fx) if (mode == CheckMode::Bfs || !runtime.one_worker) && crate::rt::recover(|| {
-                replay::<P>(&plan, p, overflow, fx, &mut pass, &mut second)
-                    && decide(pass, second, tr::EffectEvidence::ReplayedAsTlc).outcome().settled()
+                if !replay::<P>(&plan, p, overflow, fx, t.max_set_size, &mut pass, &mut second) { return false; }
+                let outcome = decide(pass, second, tr::EffectEvidence::ReplayedAsTlc).outcome();
+                outcome.settled() && !outcome.exits_run()
             }) => tr::EffectEvidence::ReplayedAsTlc,
             None if !runtime.one_worker && !runtime.prints && !crate::rt::init_prints() => tr::EffectEvidence::NoEffects,
             _ => tr::EffectEvidence::NotReplayed,
@@ -675,7 +676,7 @@ impl<St> GenSink<St> for UntilFault {
 }
 
 /// Replay only TLC's walks, from the registers the previous walk left behind
-fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> bool {
+fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, cap: u64, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> bool {
     use tr::RecoveryVisibility::TlcVisibleEffects;
     let visible = |phase| plan.effects(phase) == Some(TlcVisibleEffects);
     let prefix = p.fingerprint_steps().len();
@@ -703,20 +704,35 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
                     P::successors(&pair[0], false, &mut sink);
                 }) && sink.raised;
             }
+            // a check or an earlier recovery step can change the registers and hence
+            // the faults and counts of this action, even after a matching successor
+            if crate::generated::writes_registers::<P>() {
+                let evidence = crate::rt::at_level(i as u64 + 1, || action_fits::<P>(&pair[0], &ExpandFrom::now::<P>(), slot, cap));
+                if evidence != StepEvidence::Clean {
+                    match phase {
+                        RecoveryPhase::PrefixRecovery => pass.prefix = evidence,
+                        RecoveryPhase::LastStateRecovery => pass.last_state = evidence,
+                        RecoveryPhase::FinalActionRebuild => pass.final_step = evidence,
+                        RecoveryPhase::EnginePathRebuild | RecoveryPhase::Formatting => unreachable!(),
+                    }
+                    return false;
+                }
+            }
             let mut matched = None;
             if !fx.recover_action(slot, i as u64 + 1, || {
                 P::traced_successors(&pair[0], &mut |k, t| {
-                    if matched.is_none() && t.as_ref() == pair[1].as_ref() {
-                        matched = Some(P::meta().action_key(k));
+                    let same = t.as_ref() == pair[1].as_ref();
+                    if matched.is_none() && (same || (phase.matches_by_fingerprint() && P::fp(t) == P::fp(&pair[1]))) {
+                        matched = Some((P::meta().action_key(k), same));
                     }
                 });
             }) { return false; }
             let action = P::meta().action_key(slot);
-            if matched != Some(action) {
+            if matched != Some((action, true)) {
                 if phase == RecoveryPhase::FinalActionRebuild && matched.is_none()
                     && pass.final_step == StepEvidence::Clean
                     && P::meta().tlc_action_ids.last().is_some_and(|&id| action == crate::generated::ActionKey::Index(id))
-                    && !P::meta().pruned_checks && counterexample.is_none() {
+                    && !P::meta().pruned_checks && !P::meta().view && !P::meta().symmetry && counterexample.is_none() {
                     pass.final_step = StepEvidence::FailsLikeTlc(plan.exhausted_actions(phase));
                     return true;
                 }
@@ -731,6 +747,10 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
                 // different registers from those present at the stop
                 let Some(last) = p.states.last() else { return false; };
                 if pass.final_step != StepEvidence::Clean { return false; }
+                if crate::generated::writes_registers::<P>() {
+                    pass.final_step = crate::rt::at_level(p.states.len() as u64, || action_fits::<P>(last, &ExpandFrom::now::<P>(), *slot, cap));
+                    if pass.final_step != StepEvidence::Clean { return false; }
+                }
                 let mut matched = false;
                 return fx.recover_action(*slot, p.states.len() as u64, || {
                     P::traced_pruned(last, &mut |k, _, cursor| {

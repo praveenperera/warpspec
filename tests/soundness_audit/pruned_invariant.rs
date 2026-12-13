@@ -388,7 +388,13 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
                 // TLC's -continue stops at the Assert with 2 generated and 1 distinct, at depth
                 // 1, and prints x = 0 before it fails recovering the pruned successor; warpspec,
                 // which cannot print its `y` either, keeps the verdict and totals, traceless
-                if name == "PrunedLazy" && mode.iter().any(|a| a == "--continue") {
+                if name == "PrunedLazy"
+                    && (mode.iter().any(|a| a == "--continue")
+                        || mode.is_empty() && matches!(backend, "jit" | "rustc"))
+                {
+                    if mode.is_empty() {
+                        assert_eq!(v["runner"]["trace_unprintable"], true, "{what}");
+                    }
                     let s = ["stats", "stopped_bfs", "compiled_bfs"]
                         .into_iter()
                         .map(|k| &v[k])

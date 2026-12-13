@@ -1062,6 +1062,46 @@ fn exit_on(code: u8) -> Result<()> {
     }
 }
 
+fn recovery_json(reason: warpspec_abi::UnresolvedRecoveryReason) -> Value {
+    use warpspec_abi::trace_recovery::{RecoveryFailureKind as K, RecoveryPhase as P, Uncertainty as U, UnresolvedRecoveryReason as R};
+    let phase = |p| match p {
+        P::PrefixRecovery => "PrefixRecovery",
+        P::LastStateRecovery => "LastStateRecovery",
+        P::FinalActionRebuild => "FinalActionRebuild",
+        P::EnginePathRebuild => "EnginePathRebuild",
+        P::Formatting => "Formatting",
+    };
+    let kind = |k| match k {
+        K::NoMatchingInitialState => "NoMatchingInitialState",
+        K::NoMatchingTransition => "NoMatchingTransition",
+        K::PrunedByConstraint => "PrunedByConstraint",
+        K::PrunedSymmetryTwin => "PrunedSymmetryTwin",
+        K::EvalFault => "EvalFault",
+        K::TooManyNextStates => "TooManyNextStates",
+        K::ActionSplitAmbiguous => "ActionSplitAmbiguous",
+    };
+    match reason {
+        R::Uncertain(p, why) => {
+            let uncertainty = match why {
+                U::PrunedTwin => "PrunedTwin",
+                U::MaxSetSize => "MaxSetSize",
+                U::EncodingLimit => "EncodingLimit",
+                U::RaisedClass => "RaisedClass",
+            };
+            json!({"phase": phase(p), "uncertainty": uncertainty})
+        }
+        R::EvidenceNotGathered(p) => json!({"reason":"EvidenceNotGathered","phase":phase(p)}),
+        R::PlanDisagreement(p) => json!({"reason":"PlanDisagreement","phase":phase(p)}),
+        R::FailsWhileContinuing(k) => json!({"reason":"FailsWhileContinuing","failure":kind(k)}),
+        R::UnmodeledFailure(f) => json!({"reason":"UnmodeledFailure","phase":phase(f.phase()),"failure":kind(f.kind())}),
+        R::OverTraceLimit => json!({"reason":"OverTraceLimit"}),
+        R::EnginePathDiverged => json!({"reason":"EnginePathDiverged"}),
+        R::NotTlcStates => json!({"reason":"NotTlcStates"}),
+        R::EffectsNotReplayed => json!({"reason":"EffectsNotReplayed"}),
+        R::EffectsUnordered => json!({"reason":"EffectsUnordered"}),
+    }
+}
+
 fn runner_stop_json(e: &color_eyre::Report) -> Value {
     use warpspec_abi::{CheckerCauseKind, InvFailureKind, RaisedOn as AbiRaisedOn, StopReason};
 
@@ -1194,19 +1234,23 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
             // a counterexample goes to stderr as TLC prints it and to stdout as the run's JSON,
             // with what the run measured when it reports that on a stop too
             if let Some(stop) = e.downcast_ref::<generated::Stopped>() {
-                if let Some(t) = &stop.trace {
+                if let Some(t) = stop.rendered() {
                     eprint!("{}", t.text);
                 }
 
                 let mut out = stop.summary.clone().unwrap_or_else(|| json!({}));
+                if let Some(trace::RenderOutcome::Unprintable(e)) = &stop.trace {
+                    eprintln!("no counterexample trace: {e}");
+                    out["trace_unprintable"] = json!(true);
+                }
                 if let Some(path) = &stop.verification_trace {
                     out["verification_trace"] = path.clone();
                 }
-                if let (Some(o), Some(Value::Object(t))) = (out.as_object_mut(), stop.trace.as_ref().map(|t| &t.json)) {
+                if let (Some(o), Some(Value::Object(t))) = (out.as_object_mut(), stop.rendered().map(|t| &t.json)) {
                     o.extend(t.clone());
                 }
                 // the kind a trace's violation carries, for a run that printed none
-                if stop.trace.is_none()
+                if stop.rendered().is_none()
                     && let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault)
                 {
                     o.insert("violation".into(), f.violation());
@@ -1233,6 +1277,9 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 // the error TLC raises printing the trace, after the states before its last
                 if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
                     o.insert("trace_rebuild".into(), r.name().into());
+                    if r == generated::TraceRebuild::NullSuccessor {
+                        o.insert("trace_rebuild_detail".into(), "null_successor".into());
+                    }
                 }
                 // a breadth-first search reports no summary when it stopped inside Init, or past
                 // it where the one-worker replay placed the stop, which gives TLC's totals there;
@@ -1262,11 +1309,7 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 }
                 println!("{out}");
             } else if let Some(reason) = e.downcast_ref::<HostStop>().and_then(|h| h.recovery) {
-                let detail = match reason {
-                    warpspec_abi::UnresolvedRecoveryReason::Uncertain(phase, why) =>
-                        json!({"phase": format!("{phase:?}"), "uncertainty": format!("{why:?}")}),
-                    other => json!({"reason": format!("{other:?}")}),
-                };
+                let detail = recovery_json(reason);
                 println!("{}", json!({"trace_recovery": detail, "runner_stop": stop_json}));
             } else if e.downcast_ref::<generated::RecountLimit>().is_none()
                 && let Some(at) = progress::last_level()

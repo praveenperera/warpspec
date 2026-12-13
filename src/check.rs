@@ -1635,6 +1635,32 @@ fn run_simulate_runner(
     })
 }
 
+/// Decode the specific printer failure beside a runner's general rebuild error
+fn rebuild_report(
+    parsed: &crate::outcome::RunnerOutcome,
+) -> Result<Option<crate::report::Rebuild>, Stop> {
+    use crate::outcome::{Raised, TraceRebuild};
+    use crate::report::Rebuild;
+
+    let Some(detail) = parsed
+        .raw
+        .as_ref()
+        .and_then(|v| v.get("trace_rebuild_detail"))
+    else {
+        return Ok(parsed.trace_rebuild.map(Rebuild::of));
+    };
+    match (parsed.trace_rebuild, detail.as_str()) {
+        (Some(kind @ TraceRebuild::Raised(Raised::Error)), Some("null_successor")) => {
+            Ok(Some(Rebuild {
+                kind,
+                exception: "java.lang.NullPointerException",
+                message: r#"Cannot read field "state" because "currentStateInfo" is null"#.into(),
+            }))
+        }
+        _ => Err(Stop::new(StopKind::Runner, "invalid trace rebuild detail")),
+    }
+}
+
 /// [`run_into`] through a compiled runner, once [`prepare`] made it `ready`, which keeps the
 /// scratch space the runner reads until this function returns
 fn run_ready(
@@ -1739,10 +1765,10 @@ fn run_ready(
     let settled = cuda_found.map(|f| f.settle(&parsed)).transpose()?;
     // a rerun that kept another state for a view traced another failure, if any
     if settled.as_ref().is_none_or(|s| s.traced) {
+        report.rebuild = rebuild_report(&parsed)?;
         report.trace = parsed.trace;
         report.lasso_trace = parsed.lasso_trace;
         report.trace_text = parsed.trace_text;
-        report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
         report.then_deadlocked = parsed.then_deadlocked;
     }
     if let Some(s) = settled {
