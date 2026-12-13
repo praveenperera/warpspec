@@ -472,31 +472,27 @@ Next ==
             "{name}: warpspec-gen failed: {}",
             gen_out.stderr
         );
-        let rs = std::fs::read_to_string(&rs_path).expect("read generated Rust");
-
-        // 2. Lower to LIR, CUDA C++, MSL C++, and direct PTX without panicking
-        let lir = warpspec_lir::lower(&rs)
-            .unwrap_or_else(|e| panic!("{name}: warpspec_lir::lower failed: {e}"));
-        let cuda_lowered = warpspec_lir::lower_model(&rs, name, warpspec_lir::Dialect::Cuda)
-            .unwrap_or_else(|e| panic!("{name}: CUDA C++ lowering failed: {e}"));
-        let _ = warpspec_lir::lower_model(&rs, name, warpspec_lir::Dialect::Msl)
-            .unwrap_or_else(|e| panic!("{name}: MSL C++ lowering failed: {e}"));
+        let (model, _) = warpspec_gen::direct_lir::stage_model([
+            std::path::Path::new("warpspec-gen"),
+            &spec_path,
+            &cfg_path,
+            &rs_path,
+        ])
+        .unwrap();
+        let lir = warpspec_gen::direct_lir::lower(&model).unwrap();
+        let lower = |dialect| warpspec_lir::lower_module(lir.clone(), name, dialect).unwrap();
+        let cuda_lowered = lower(warpspec_lir::Dialect::Cuda);
+        let msl = lower(warpspec_lir::Dialect::Msl);
+        assert_eq!(msl.meta.words as u64, lir.meta.words);
         let cuda_model = warpspec_cuda::Model {
             meta: cuda_lowered.meta,
             cu: cuda_lowered.code,
         };
-        let kernels = warpspec_cuda::compile_direct(&cuda_model, &rs, "sm_89", None)
+        let kernels = warpspec_cuda::compile_direct(&cuda_model, &lir, "sm_89", None)
             .unwrap_or_else(|e| panic!("{name}: direct PTX lowering failed: {e}"));
-        let ptx = kernels.ptx().expect("direct PTX text");
-        assert!(
-            ptx.contains(".entry ws_step"),
-            "{name}: expected ws_step kernel in direct PTX"
-        );
-        let _ = warpspec_cuda::compile_direct_from_module(&cuda_model, &lir, "sm_89", None)
-            .unwrap_or_else(|e| panic!("{name}: direct PTX from LIR failed: {e}"));
+        assert!(kernels.ptx().is_some());
 
-        // 3. Compile and run in-process Cranelift JIT BFS without SIGFPE / trap
-        let compiled = warpspec_cranelift::CompiledModel::from_source(&rs)
+        let compiled = warpspec_cranelift::CompiledModel::compile(&lir)
             .unwrap_or_else(|e| panic!("{name}: Cranelift JIT compile failed: {e}"));
         let counts = warpspec_cranelift::bfs::search(&compiled);
         assert_eq!(

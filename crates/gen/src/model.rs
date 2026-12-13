@@ -107,7 +107,7 @@ pub struct ShownSuccessor {
 /// Both backends use the same printable variable and its staging bindings
 pub(crate) struct ShownValue {
     pub value: V,
-    pub calls: Result<Vec<crate::direct_lir::decoder::Call>, String>,
+    pub calls: crate::cv::R<Vec<crate::direct_lir::decoder::Call>>,
 }
 
 impl Pruned {

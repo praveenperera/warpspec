@@ -920,8 +920,7 @@ fn rebuilds_raised_step<P: Spec>(s: &P::St, from: &ExpandFrom, level: u64, code:
 /// -continue at the invariant instead. It expands `s` again from the registers `from` its
 /// expansion started with
 fn false_before_failed_build<P: Spec>(s: &P::St, from: &ExpandFrom, failed: Option<u32>, new: &[P::St]) -> bool {
-    let names = P::meta().slot_names;
-    let reached = |slot: u32| failed.is_none_or(|f| slot <= f && trace::Reach::of(names, f, slot) != trace::Reach::Skipped);
+    let reached = |slot: u32| failed.is_none_or(|f| slot <= f && trace::Reach::in_model(P::meta(), f, slot) != trace::Reach::Skipped);
     let new: FpSet<P::Fp> = new.iter().map(P::fp).collect();
     let mut kept = Vec::new();
     from.again(|| P::traced_successors(s, &mut |slot, t| {

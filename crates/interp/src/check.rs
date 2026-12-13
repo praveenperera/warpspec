@@ -3062,18 +3062,14 @@ impl<'m, 'p> Search<'m, 'p> {
                     let queue = (level.len() - at + next_level.len()) as u64;
                     progress(self.counts(depth, queue, 1));
                 }
-                if let Some(done) = self.expand_parent_seq(
-                    at,
-                    level.len(),
-                    i,
-                    depth,
-                    &start,
-                    &mut buf,
-                    &mut next_level,
-                )? {
+                if let Some(done) =
+                    self.expand_parent_seq(at, level.len(), i, depth, &mut buf, &mut next_level)?
+                {
                     return Ok(done);
                 }
-                if m.queue.get() == crate::eval::Queue::Finished { break; }
+                if m.queue.get() == crate::eval::Queue::Finished {
+                    break;
+                }
             }
             self.end_of_level()?;
             if let Some(w) = &mut self.dump {

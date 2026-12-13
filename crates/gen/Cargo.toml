@@ -15,6 +15,7 @@ name = "warpspec-gen"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = { version = "3", optional = true }
 warpspec-abi = { workspace = true }
 warpspec-syntax = { workspace = true }
 # shared semantic resolution, cfg override precedence, UniqueString interning, and shadowing
@@ -43,4 +44,4 @@ warpspec-cranelift = { workspace = true }
 tempfile = "3"
 
 [features]
-fixtures = []
+fixtures = ["dep:tempfile"]

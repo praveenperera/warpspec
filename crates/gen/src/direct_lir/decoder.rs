@@ -25,7 +25,7 @@ fn constant(c: &CV, out: &mut Vec<Call>) {
     out.extend(ops.into_iter().map(Call::Literal));
 }
 
-pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> Result<(), String> {
+pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::cv::R<()> {
     use Call::{Literal, Scalar, When};
     let open = |k| Literal(Op::Open(k));
     match v {

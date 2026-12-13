@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, WrapErr, bail, eyre};
+use color_eyre::eyre::{Result, bail, eyre};
 use regex::Regex;
 use tempfile::TempDir;
 
@@ -268,22 +268,5 @@ mod tests {
             fs::write(path, file).unwrap();
         }
         assert!(source.path().join("Bits.class").is_file());
-    }
-}
-impl GenModel {
-    fn stage_sources(&self, source: &Path) -> Result<Option<TempDir>> {
-        let Some(imports) = self.isolated_imports else {
-            return Ok(None);
-        };
-        let dir = tempfile::tempdir()?;
-        for file in [self.spec, self.cfg]
-            .into_iter()
-            .chain(imports.iter().copied())
-        {
-            let path = source.join(file);
-            fs::copy(&path, dir.path().join(file))
-                .wrap_err_with(|| format!("{}: copying {}", self.name, path.display()))?;
-        }
-        Ok(Some(dir))
     }
 }

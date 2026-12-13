@@ -6,8 +6,13 @@ use warpspec_lir::{Blocker, Dialect, Lowered, ir::Module};
 fn stage(name: &str) -> crate::Model {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut args = vec!["gen".into()];
+    let staged;
     if let Some(g) = GEN_MODELS.iter().find(|g| g.name == name) {
         let dir = root.join("specs").join(g.dir);
+        staged = g.stage_sources(&dir).unwrap();
+        let dir = staged
+            .as_ref()
+            .map_or(dir.as_path(), tempfile::TempDir::path);
         args.extend([
             dir.join(g.spec),
             dir.join(g.cfg),

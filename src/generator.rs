@@ -1579,8 +1579,8 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        Effect, EvalError, GenFailure, GenMeta, OverflowAt, Verdict, confirmed_refusal,
-        generator_failure, hex, lowering_hash, matches_running_exe,
+        Effect, EvalError, GenFailure, GenMeta, Verdict, confirmed_refusal, generator_failure, hex,
+        lowering_hash, matches_running_exe,
     };
 
     #[test]
@@ -1610,7 +1610,11 @@ mod tests {
     fn a_refusal_excludes_tlc_integer_errors_in_init() {
         let meta = GenMeta {
             finished: true,
-            failure: Some(GenFailure::InitInteger(warpspec_trace::gen_meta::IntError::Overflow { computing: "2147483647 + 1".into() })),
+            failure: Some(GenFailure::InitInteger(
+                warpspec_trace::gen_meta::IntError::Overflow {
+                    computing: "2147483647 + 1".into(),
+                },
+            )),
             effects: Some(Vec::new()),
             ..GenMeta::started()
         };

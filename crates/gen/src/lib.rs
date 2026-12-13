@@ -479,7 +479,11 @@ pub(crate) fn hinted(hint: GenHint, message: impl Into<String>) -> color_eyre::R
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ActionSplit(m) | Self::Spec(m) | Self::Config(m) | Self::Init(m) | Self::Assumption(m) => f.write_str(m),
+            Self::ActionSplit(m)
+            | Self::Spec(m)
+            | Self::Config(m)
+            | Self::Init(m)
+            | Self::Assumption(m) => f.write_str(m),
             Self::InitInteger(error) => write!(f, "{INIT_FAILED}{}", error.message()),
             Self::InvariantLevel { invariant } => {
                 write!(f, "{INVARIANT_LEVEL}{invariant}{INVARIANT_LEVEL_END}")

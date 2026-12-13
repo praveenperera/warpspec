@@ -740,7 +740,6 @@ pub(crate) struct Machine<'p> {
     /// Whether TLC is still computing what it computes once at startup, where a file write
     /// or a process runs once, or searching, where it would run for each state
     pub(crate) stage: StageCell,
-    pub stage: Cell<Stage>,
     /// A stop finishes the current enumeration before the next dequeue
     pub queue: Cell<Queue>,
     /// The model values `TLCModelValue` made, which CBOR's decoder reads back
@@ -972,7 +971,6 @@ impl<'p> Machine<'p> {
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
             stage: StageCell::default(),
-            stage: Cell::new(Stage::Startup),
             queue: Cell::new(Queue::Absent),
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
@@ -1039,7 +1037,7 @@ impl<'p> Machine<'p> {
         if self.prog.seed.is_none() {
             self.record_choice(match self.stage.get() {
                 Stage::Startup => Draws::Startup,
-                Stage::Init | Stage::Search => Draws::Other,
+                Stage::Init | Stage::Ordered | Stage::Search => Draws::Other,
             });
         }
         // SplitMix64, as simulation draws

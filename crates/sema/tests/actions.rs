@@ -494,7 +494,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
             return Lookup::BuiltIn;
         }
         if matches!(n, "TRUE" | "FALSE" | "BOOLEAN" | "STRING")
-            || warpspec_sema::is_java_override("Integers", n)
+            || warpspec_sema::overrides::JavaOverride::lookup("Integers", n).is_some()
         {
             return Lookup::Opaque(Written::Definition(n.to_string()));
         }

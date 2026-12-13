@@ -2771,6 +2771,7 @@ pub type Env<'a> = Option<Rc<Frame<'a>>>;
 /// A constant quantifier member with the representation TLC preserves when binding it
 #[derive(Clone)]
 pub(crate) struct ActionMember {
+    owed: ObligationSet,
     value: V,
     written: Option<Rc<[CV]>>,
     origins: OriginTree,
@@ -20273,6 +20274,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(v)
     }
 
+    /// Stops only where TLC would perform an effect that the model cannot reproduce
+    fn runtime_effect(&self, cx: &mut Cx, op: &str, skipped: String) -> R<V> {
+        if self.with_effects(|b| b.trap(op)).is_none() {
+            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.into());
+        }
+        // a later check must not merge into one before this stop, or vice versa
+        cx.no_merge = true;
+        self.check(
+            cx,
+            skipped,
+            overflow(
+                Why::RuntimeEffect,
+                op,
+                format!("{op} is unsupported during search"),
+            ),
+        );
+        Ok(V::C(CV::Bool(true)))
+    }
+
     /// `n` applied to `args` as the evaluator computes it itself: TLC's operators, the
     /// standard modules' and the natively computed ones of the bundled modules
     fn apply_standard(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
@@ -20334,7 +20354,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         None,
                     );
                 }
-                if bags.len() == 1 { return self.ev(cx, &scope, body); }
+                if bags.len() == 1 {
+                    return self.ev(cx, &scope, body);
+                }
                 // only the sum uses a synthetic constructor. Bags.addCounts raises
                 // a module error directly, after evaluating and validating both operands
                 let outer = std::mem::replace(&mut cx.no_func_source, true);
@@ -20380,7 +20402,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         .ok_or_else(|| crate::bundled::override_error(name))?;
                     return Ok(V::C(CV::Str(result)));
                 }
-                return Err(crate::bundled::override_error(name));
+                return Err(crate::bundled::override_error(name).into());
             }
             crate::bundled::JAVA_OVERRIDE => {
                 let (op, params) = match args {
@@ -21142,11 +21164,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             {
                 Ok(V::C(CV::Bool(true)))
             }
-            // only the sequential checker can stop between dequeues
-            ("TLCSet", [V::C(CV::Str(k)), v]) if k == "exit" => match v {
-                V::C(c) if *c != CV::Bool(true) => Ok(V::C(CV::Bool(true))),
-                _ => Err("TLCSet(\"exit\", TRUE) requires ordered interpreter evaluation".into()),
-            },
+            // TLCGetSet tests identity with BoolValue.ValTrue, even for a non-Boolean
+            ("TLCSet", [V::C(CV::Str(k)), v])
+                if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
+            {
+                let skipped = match v {
+                    V::C(CV::Bool(true)) => "false".into(),
+                    V::B(stop) => format!("!({stop})"),
+                    V::E(u, code) if let Some(i) = u.idx.get(&CV::Bool(true)) => {
+                        format!("{code} != {i}")
+                    }
+                    V::H(h) => format!("{h} != {}", self.h_const(&CV::Bool(true))?),
+                    _ => return Ok(V::C(CV::Bool(true))),
+                };
+                self.runtime_effect(cx, "TLCSet(\"exit\")", skipped)
+            }
             // a key that is never an integer or a string is TLC's error whatever value the
             // state gives it, before it reads anything the checker keeps
             ("TLCGet", [k]) if !matches!(k, V::C(_)) && !may_be_get_key(k) => {
@@ -21752,11 +21784,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let held = self.member_fn_origins(cx, env, &b.set, &origins, &members);
         self.record_fn_norm(cx, &held.sorted)?;
         self.record_fn_norm(cx, &held.maybe)?;
+        let owed = self.materialization(Some(cx), env, &b.set, 32);
         let rep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
         Ok(dom
             .into_iter()
             .zip(held.per)
             .map(|((value, _), origins)| ActionMember {
+                owed: owed.clone(),
                 written: written_order(&written, b, &value),
                 value,
                 origins,
@@ -21781,6 +21815,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             None,
             &member.origins,
             member.rep,
+            &member.owed,
         )
     }
 

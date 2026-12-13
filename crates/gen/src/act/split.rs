@@ -1,6 +1,6 @@
 //! Resolve TLC actions before staging any successor branches
 
-use crate::cv::{CV, EVAL_ERROR, R};
+use crate::cv::{CV, Fault, R};
 use crate::level::{DeclaredLevels, Level, Levels};
 use crate::stage::{
     Act, ActionMember, Bind, Cx, Env, Gen, LazyFrom, PureGen, V, bind, lookup_scoped,
@@ -45,11 +45,11 @@ impl<'a> Argument<'a> {
 
 type Result<T> = std::result::Result<T, HostError<String>>;
 
-fn fault(m: String) -> HostError<String> {
-    if m.starts_with(EVAL_ERROR) {
-        HostError::Throws(m)
+fn fault(m: Fault) -> HostError<String> {
+    if m.is_tlc_error() {
+        HostError::Throws(m.to_string())
     } else {
-        HostError::Refuses(m)
+        HostError::Refuses(m.to_string())
     }
 }
 
@@ -75,7 +75,7 @@ impl<'a> Host<'_, 'a> {
             let mut cx = Cx::default();
             let value = eval(p, &mut cx)?;
             if cx.always_raises().is_some() {
-                return Err(format!("{EVAL_ERROR}: action evaluation failed"));
+                return Err(Fault::eval("action evaluation failed"));
             }
             if !cx.checks.is_empty() || !cx.effects.run().is_empty() {
                 return Err("runtime checks in a startup expression".into());
@@ -232,7 +232,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
         };
         self.g
             .bind_action_member(env, b, xs[i].clone())
-            .map_err(HostError::Throws)
+            .map_err(fault)
     }
     fn bind_let(&self, env: &Env<'a>, ds: &'a [Rc<Def>]) -> Env<'a> {
         self.g.bind_action_let(env, ds)

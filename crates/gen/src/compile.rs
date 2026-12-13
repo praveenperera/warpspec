@@ -164,11 +164,18 @@ fn locate_ast(
 fn initial_error(cx: &Cx, what: &str) -> Result<Option<cv::Fault>> {
     match alias::first_stop(&cx.checks) {
         None => Ok(None),
-        Some(alias::FirstStop::Raises(stage::Kind::Assert)) => {
-            Ok(Some(cv::Fault::assert("the first argument of Assert evaluated to FALSE")))
-        }
+        Some(alias::FirstStop::Raises(stage::Kind::Assert)) => Ok(Some(cv::Fault::assert(
+            "the first argument of Assert evaluated to FALSE",
+        ))),
         Some(alias::FirstStop::Raises(_)) => Ok(Some(
-            cx.failed.clone().map(stage::BranchFailure::into_eval_error).unwrap_or_else(|| cv::Fault::eval("an evaluation error, such as a function applied outside its domain")),
+            cx.failed
+                .clone()
+                .map(stage::BranchFailure::into_eval_error)
+                .unwrap_or_else(|| {
+                    cv::Fault::eval(
+                        "an evaluation error, such as a function applied outside its domain",
+                    )
+                }),
         )),
         Some(alias::FirstStop::Unsure(c)) => bail!("{what} raises a check that may fail: {c}"),
         Some(alias::FirstStop::Placeholder(_)) => {

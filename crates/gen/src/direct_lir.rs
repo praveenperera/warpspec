@@ -109,6 +109,7 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
         out.meta_mut().init_at = m.init_at.clone()
     }
     out.meta_mut().view = m.view.is_some();
+    out.meta_mut().tlc_action_ids = m.slots.iter().map(|s| s.cx.act.id).collect();
     match &m.init_error {
         Some(InitStop::View) => out.meta_mut().view_init_error = true,
         Some(InitStop::Eval(reason)) => out.meta_mut().init_error = reason.clone(),

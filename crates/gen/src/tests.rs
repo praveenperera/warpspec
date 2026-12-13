@@ -5039,3 +5039,31 @@ fn only_a_direct_init_overflow_is_an_integer_diagnostic() {
         GenFailure::Init("Evaluating Init failed: Overflow when computing 2147483647+1".into())
     );
 }
+
+#[test]
+fn direct_lowering_preserves_action_ids_across_repeated_names() {
+    let (model, _) = compile_model(
+        "action-ids",
+        &[(
+            "Main",
+            r"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Step(n) == x' = (x + n) % 3
+Next == Step(1) \/ Step(2)",
+        )],
+        "INIT Init\nNEXT Next\n",
+    )
+    .unwrap();
+    for lower in [
+        crate::direct_lir::lower,
+        crate::direct_lir::lower_skipping_pruned_checks,
+    ] {
+        let module = lower(&model).unwrap();
+        assert_eq!(module.meta.tlc_action_ids, [0, 1]);
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let gpu = warpspec_lir::lower_module(module.clone(), "actions", dialect).unwrap();
+            assert_eq!(gpu.meta.tlc_action_ids, [0, 1]);
+        }
+    }
+}

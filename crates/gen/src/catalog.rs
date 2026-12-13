@@ -1,3 +1,7 @@
+use color_eyre::eyre::{Result, WrapErr};
+use std::{fs, path::Path};
+use tempfile::TempDir;
+
 /// One model `model/gen/` holds: what the generator reads and the flags it gets
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenModel {
@@ -631,3 +635,21 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
 ];
+impl GenModel {
+    /// Isolate the declared sources from Toolbox Java overrides
+    pub fn stage_sources(&self, source: &Path) -> Result<Option<TempDir>> {
+        let Some(imports) = self.isolated_imports else {
+            return Ok(None);
+        };
+        let dir = tempfile::tempdir()?;
+        for file in [self.spec, self.cfg]
+            .into_iter()
+            .chain(imports.iter().copied())
+        {
+            let path = source.join(file);
+            fs::copy(&path, dir.path().join(file))
+                .wrap_err_with(|| format!("{}: copying {}", self.name, path.display()))?;
+        }
+        Ok(Some(dir))
+    }
+}

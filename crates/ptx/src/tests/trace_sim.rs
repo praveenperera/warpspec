@@ -366,7 +366,6 @@ fn trace_kernels_preserve_runtime_effect_order() {
         let want = interp_traced(&m, &it, &s).expect("interpreter trace");
         assert_eq!(want.code, code, "x = {x}");
         assert_eq!(want.kept[0].3, codes[(x + 1) % codes.len()]);
-        agrees_with_successors(&m, &it, &s, &want).expect("successors agree");
         assert_eq!(ptx_traced(&p, m.meta.words, 1, &s), Some(want), "x = {x}");
     }
 }

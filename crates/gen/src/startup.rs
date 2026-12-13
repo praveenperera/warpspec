@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_sema::STANDARD_OPS;
 use warpspec_sema::evaluation::Startup as Retention;
-use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
 use warpspec_sema::liveness::{Setup, setup};
+use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
@@ -330,11 +330,11 @@ fn tableau(
                     return Err(Rejected::Temporal { property, error }.into());
                 }
                 if let Err(why) = classified {
-            if simulating {
-                bail!("{why}");
-            }
-            whole = false;
-        }
+                    if simulating {
+                        bail!("{why}");
+                    }
+                    whole = false;
+                }
             }
         }
     }
@@ -1125,7 +1125,7 @@ fn startup_plan<'g>(
             if state
                 && effects
                 && reaches_act(name, g, &mut writers, |n| {
-                    startup_action(n).map(Id::runtime_writer)
+                    startup_action(n).is_some_and(Id::runtime_writer)
                 })
             {
                 return Err(format!(
@@ -1202,7 +1202,9 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
 /// Whether the definition named `n` may print or read or write a file as it is computed,
 /// through every name its body uses: with draws treated separately
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
-    reaches_act(n, g, seen, |a| startup_action(a).is_some_and(|id| id.operator().effect != OverrideEffect::Random))
+    reaches_act(n, g, seen, |a| {
+        startup_action(a).is_some_and(|id| id.operator().effect != OverrideEffect::Random)
+    })
 }
 
 /// Whether TLC computing the definition named `n` once more may show: it prints, draws,
@@ -1454,7 +1456,12 @@ fn may_write(name: &str) -> bool {
 }
 
 fn standard_override(name: &str) -> Option<Id> {
-    Id::qualified(name).or_else(|| Id::ALL.iter().copied().find(|id| id.operator().name == name))
+    Id::qualified(name).or_else(|| {
+        Id::ALL
+            .iter()
+            .copied()
+            .find(|id| id.operator().name == name)
+    })
 }
 
 /// The body of definition `r` when TLC computes it once at startup as a constant: it has no
@@ -1477,7 +1484,8 @@ pub(crate) fn reach_effects(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) 
     // the default is read before the checker exists. A model value registered
     // here must already be known when a later definition decodes CBOR
     reaches_act(n, g, seen, |m| {
-        startup_action(m).is_some() || matches!(m, "TLCExt!TLCGetOrDefault" | "TLCExt!TLCModelValue")
+        startup_action(m).is_some()
+            || matches!(m, "TLCExt!TLCGetOrDefault" | "TLCExt!TLCModelValue")
     })
 }
 

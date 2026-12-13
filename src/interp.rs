@@ -1430,12 +1430,7 @@ fn run(
         }
         report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
         report.trace = r.trace.and_then(|t| t.json.get("trace").cloned());
-        return Ok(Some(verdict(
-            r.verdict,
-            &r.stats,
-            opts.generator.ints,
-            opts.no_trace,
-        )));
+        return Ok(Some(verdict(r.verdict, &r.stats, opts.no_trace)));
     }
     let seconds = start.elapsed().as_secs_f64();
     let tier0 = |outcome, reason: Option<String>| Tier0 {

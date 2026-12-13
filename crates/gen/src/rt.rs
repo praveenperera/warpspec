@@ -943,12 +943,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             V::C(c) => self.put(cx, o, on, &tlc_text(c)),
             V::I(c) => {
                 if !o.muted {
-                self.flush(cx, o);
-                o.tok = self.host(
-                    cx,
-                    HostFn::PrInt,
-                    [o.tok.clone(), on.into(), c.clone()].map(StageExpr::raw),
-                );
+                    self.flush(cx, o);
+                    o.tok = self.host(
+                        cx,
+                        HostFn::PrInt,
+                        [o.tok.clone(), on.into(), c.clone()].map(StageExpr::raw),
+                    );
                 }
             }
             V::B(c) => {

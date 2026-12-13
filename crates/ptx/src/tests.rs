@@ -1775,47 +1775,59 @@ fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
         vec![0, -1],
         vec![0, 0],
     ];
+    use warpspec_lir::{build::StagedVal as V, ir::Intrinsic};
     let cases = vec![
-        case::Case {
-            name: "div_const_neg_one".into(),
-            params: vec![Int::I64],
-            ret: case::Ret::Int(Int::I64),
-            src: "fn div_const_neg_one(a: i64) -> i64 {\n    if a == i64::MIN { 0 } else { a.wrapping_neg() }\n}".into(),
-            rows: vec![
-                vec![i128::from(i64::MIN)],
-                vec![i128::from(i64::MAX)],
-                vec![-7],
-                vec![0],
-                vec![5],
-            ],
-        },
-        case::Case {
-            name: "div_var_guarded".into(),
-            params: vec![Int::I64, Int::I64],
-            ret: case::Ret::Int(Int::I64),
-            src: "fn div_var_guarded(a: i64, b: i64) -> i64 {\n    if b == 0 || (a == i64::MIN && b == -1) { 0 } else { a.div_euclid(b) - ((b < 0 && a.rem_euclid(b) != 0) as i64) }\n}".into(),
-            rows: rows.clone(),
-        },
-        case::Case {
-            name: "rem_var_guarded".into(),
-            params: vec![Int::I64, Int::I64],
-            ret: case::Ret::Int(Int::I64),
-            src: "fn rem_var_guarded(a: i64, b: i64) -> i64 {\n    if b <= 0 { 0 } else { a.rem_euclid(b) }\n}".into(),
+        wm(
+            "div_const_neg_one",
+            |_, args| {
+                let a = args[0].clone();
+                V::select(
+                    a.clone().eq(V::i64(i64::MIN))?,
+                    V::i64(0),
+                    a.wrapping_neg()?,
+                )
+            },
+            &[Int::I64],
+            Int::I64,
+            [i64::MIN, i64::MAX, -7, 0, 5]
+                .map(|n| vec![i128::from(n)])
+                .into(),
+        ),
+        wm(
+            "div_var_guarded",
+            |_, args| {
+                let b = args[1].clone();
+                let trap = args[0]
+                    .clone()
+                    .eq(V::i64(i64::MIN))?
+                    .and(b.clone().eq(V::i64(-1))?)?;
+                let zero = b.clone().eq(V::i64(0))?;
+                let q = V::intrinsic(Intrinsic::DivEuclid, args.to_vec())?;
+                let r = V::intrinsic(Intrinsic::RemEuclid, args.to_vec())?;
+                let adjust = b.lt(V::i64(0))?.and(r.ne(V::i64(0))?)?.cast(Int::I64)?;
+                V::select(zero.or(trap)?, V::i64(0), q.wrapping_sub(adjust)?)
+            },
+            &[Int::I64, Int::I64],
+            Int::I64,
+            rows.clone(),
+        ),
+        wm(
+            "rem_var_guarded",
+            |_, args| {
+                V::select(
+                    args[1].clone().le(V::i64(0))?,
+                    V::i64(0),
+                    V::intrinsic(Intrinsic::RemEuclid, args.to_vec())?,
+                )
+            },
+            &[Int::I64, Int::I64],
+            Int::I64,
             rows,
-        },
+        ),
     ];
-    // the simulator and interpreter must agree even on unused branches
     let (ran, _, _) = run_cases(&cases, "guarded_i64_min_div_rem");
     assert_eq!(ran, 29);
-
-    // the machine minimum divided by -1 would trap without the guard
-    let mut src = String::from(case::PRELUDE);
-    for c in &cases {
-        src.push('\n');
-        src.push_str(&c.src);
-        src.push('\n');
-    }
-    let m = warpspec_lir::lower(&src).expect("lower guarded div/rem");
+    let m = case::module(&cases);
     let cx = ModuleCx::new(&m).expect("context");
     let mut data = DataSet::default();
     let funcs: Vec<_> = cases
