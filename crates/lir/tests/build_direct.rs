@@ -751,6 +751,7 @@ fn build_wide_model(lay: &WideLayout) -> BuildResult<Module> {
                 sw.default(|_| Ok(()))
             })?;
             let packed = state::pack(
+                r,
                 w,
                 vec![
                     (lay.pc, u64v(0)),
@@ -1293,6 +1294,278 @@ fn main() {{
 }
 
 // ---------------------------------------------------------------------------
+// Operand effects: once, in order, and only where the value is evaluated
+// ---------------------------------------------------------------------------
+
+const ORDER_KS: [u64; 14] = [0, 1, 2, 3, 4, 7, 50, 51, 99, 100, 150, 199, 200, u64::MAX];
+const ORDER_Y: [u64; 3] = [MIXK, PRIME, 5];
+
+/// The native reference of `order_trace(k)` and `order_hash(k)`: every traced call appends
+/// its tag as one hex digit, and runs only where its operand is evaluated
+fn ref_order(k: u64) -> (u64, u64) {
+    let mut t = 0u64;
+    let mut push = |tag: u64| t = t.wrapping_mul(16).wrapping_add(tag);
+    let mut x = Big(vec![k, k ^ 1, k ^ 2]);
+    let y = Big(ORDER_Y.to_vec());
+    let zero = Big(vec![0; 3]);
+    let mut h = 0x1234u64;
+    let m = k < 100 && {
+        push(1);
+        k <= 50
+    };
+    hash_words(&mut h, &[u64::from(k >= 100 || m)]);
+    let sel = if k.is_multiple_of(2) {
+        push(2);
+        push(3);
+        x.zip(&y, |a, b| a ^ b)
+    } else {
+        zero.clone()
+    };
+    hash_words(&mut h, &sel.0);
+    let sh = if k < 200 {
+        push(4);
+        push(5);
+        x.shift_dyn((k as u32) & 255, true)
+    } else {
+        zero.clone()
+    };
+    hash_words(&mut h, &sh.0);
+    let fd = if k >= 2 {
+        push(6);
+        x.field(60, 8)
+    } else {
+        0
+    };
+    hash_words(&mut h, &[fd]);
+    let cv = if k != 3 {
+        push(7);
+        x.resized(5)
+    } else {
+        Big(vec![0; 5])
+    };
+    hash_words(&mut h, &cv.0);
+    let nt = if k == 1 {
+        push(10);
+        x.not()
+    } else {
+        zero
+    };
+    hash_words(&mut h, &nt.0);
+    let md = if k < 5 {
+        push(11);
+        mask(k as u32)
+    } else {
+        0
+    };
+    hash_words(&mut h, &[md]);
+    push(8);
+    push(9);
+    hash_words(&mut h, &[(k.wrapping_add(1) & 0xff) << 4, 0, k & 0xff]);
+    let ax = x.zip(&y, |a, b| a & b);
+    x = y;
+    hash_words(&mut h, &ax.0);
+    hash_words(&mut h, &x.0);
+    (t, h)
+}
+
+/// A function `name(c: &mut u64, tag: u64, v: ty) -> ty` that appends `tag` to the trace in
+/// `c` and gives `v` back
+fn traced_identity(mb: &mut ModuleBuilder, name: &str, ty: Ty) -> BuildResult<()> {
+    mb.func(name, ty.clone(), false, |fb| {
+        let c = fb.param("c", u64_ty(), Pass::RefMut)?;
+        let tag = fb.param("tag", u64_ty(), Pass::Value)?;
+        let v = fb.param("v", ty, Pass::Value)?;
+        let mut b = fb.body();
+        let next = c.get().wrapping_mul(u64v(16))?.wrapping_add(tag.get())?;
+        b.assign(c.place(), next)?;
+        b.ret(v.get())
+    })
+}
+
+/// The order test's body: every carrier helper, pattern test and pack gets operands that
+/// call, inside selects and short-circuits that skip them for some `k`
+fn build_order_fn(mb: &mut ModuleBuilder, name: &str, give_trace: bool) -> BuildResult<()> {
+    mb.func(name, u64_ty(), false, |fb| {
+        let k = fb.param("k", u64_ty(), Pass::Value)?;
+        let mut b = fb.body();
+        let w3 = Carrier::new(3)?;
+        let w5 = Carrier::new(5)?;
+        let c = b.let_val("c", u64v(0))?;
+        let x = b.let_val(
+            "x",
+            StagedVal::array(
+                u64_ty(),
+                vec![
+                    k.get(),
+                    k.get().bit_xor(u64v(1))?,
+                    k.get().bit_xor(u64v(2))?,
+                ],
+            )?,
+        )?;
+        let y = || StagedVal::array(u64_ty(), ORDER_Y.iter().map(|v| u64v(*v)).collect());
+        let h = b.let_val("h", u64v(0x1234))?;
+        let call = |b: &BlockBuilder<'_, '_>, f: &str, tag: u64, v: StagedVal| {
+            b.call(
+                f,
+                vec![
+                    StagedArg::local_ref(&c),
+                    StagedArg::value(u64v(tag)),
+                    StagedArg::value(v),
+                ],
+            )
+        };
+
+        let m = call(&b, "tr64", 1, k.get())?;
+        let m = b.matches(
+            m,
+            &[CasePat::Range(Bound::Included(0), Bound::Included(50))],
+        )?;
+        let hit = StagedVal::any(vec![k.get().ge(u64v(100))?, m])?;
+        hash_into(&mut b, &h, vec![hit.cast(Int::U64)?])?;
+
+        let (l, r) = (call(&b, "trw", 2, x.get())?, call(&b, "trw", 3, y()?)?);
+        let xo = w3.xor(&mut b, l, r)?;
+        let even = k.get().rem_trunc(u64v(2))?.eq(u64v(0))?;
+        let sel = StagedVal::select(even, xo, w3.zero())?;
+        hash_carrier(&mut b, &h, w3, sel)?;
+
+        let (v, s) = (
+            call(&b, "trw", 4, x.get())?,
+            call(&b, "tr32", 5, k.get().cast(Int::U32)?.bit_and(u32v(255))?)?,
+        );
+        let sh = w3.shl_dyn(&mut b, v, s)?;
+        let sh = StagedVal::select(k.get().lt(u64v(200))?, sh, w3.zero())?;
+        hash_carrier(&mut b, &h, w3, sh)?;
+
+        let v = call(&b, "trw", 6, x.get())?;
+        let fd = w3.field(&mut b, v, 60, 8)?;
+        let fd = StagedVal::select(k.get().ge(u64v(2))?, fd, u64v(0))?;
+        hash_into(&mut b, &h, vec![fd])?;
+
+        let v = call(&b, "trw", 7, x.get())?;
+        let cv = Carrier::conv(w3, w5, &mut b, v)?;
+        let cv = StagedVal::select(k.get().ne(u64v(3))?, cv, w5.zero())?;
+        hash_carrier(&mut b, &h, w5, cv)?;
+
+        let v = call(&b, "trw", 10, x.get())?;
+        let nt = w3.not(&mut b, v)?;
+        let nt = StagedVal::select(k.get().eq(u64v(1))?, nt, w3.zero())?;
+        hash_carrier(&mut b, &h, w3, nt)?;
+
+        let v = call(&b, "tr32", 11, k.get().cast(Int::U32)?)?;
+        let md = Carrier::new(1)?.mask_dyn(&mut b, v)?;
+        let md = StagedVal::select(k.get().lt(u64v(5))?, md, u64v(0))?;
+        hash_into(&mut b, &h, vec![md])?;
+
+        // given out of word order, so the values are bound in the order given
+        let (hi, lo) = (
+            call(&b, "tr64", 8, k.get())?,
+            call(&b, "tr64", 9, k.get().wrapping_add(u64v(1))?)?,
+        );
+        let pk = state::pack(
+            &mut b,
+            3,
+            vec![(Leaf::new(3, 2, 0, 8)?, hi), (Leaf::new(3, 0, 4, 8)?, lo)],
+        )?;
+        hash_carrier(&mut b, &h, w3, pk)?;
+
+        // `x` is read before the call that assigns it
+        let set = b.call(
+            "setw",
+            vec![StagedArg::local_ref(&x), StagedArg::value(y()?)],
+        )?;
+        let ax = w3.and(&mut b, x.get(), set)?;
+        hash_carrier(&mut b, &h, w3, ax)?;
+        hash_carrier(&mut b, &h, w3, x.get())?;
+        b.ret(if give_trace { c.get() } else { h.get() })
+    })
+}
+
+fn build_order_module() -> BuildResult<Module> {
+    let mut mb = function_module()?;
+    traced_identity(&mut mb, "tr64", u64_ty())?;
+    traced_identity(&mut mb, "tr32", Ty::Int(Int::U32))?;
+    traced_identity(&mut mb, "trw", words_ty(3))?;
+    mb.func("setw", words_ty(3), false, |fb| {
+        let x = fb.param("x", words_ty(3), Pass::RefMut)?;
+        let v = fb.param("v", words_ty(3), Pass::Value)?;
+        let mut b = fb.body();
+        b.assign(x.place(), v.get())?;
+        b.ret(v.get())
+    })?;
+    build_order_fn(&mut mb, "order_trace", true)?;
+    build_order_fn(&mut mb, "order_hash", false)?;
+    mb.finish()
+}
+
+#[test]
+fn helper_operands_run_once_in_order_and_only_where_evaluated() {
+    let m = build_order_module().unwrap();
+    let want: Vec<String> = ORDER_KS
+        .iter()
+        .map(|&k| {
+            let (t, h) = ref_order(k);
+            format!("order {t:016x} {h:016x}")
+        })
+        .collect();
+
+    for (label, module) in [("raw", m.clone()), ("opt", optimize(&m))] {
+        let it = Interp::new(&module).expect("interp");
+        let got: Vec<String> = ORDER_KS
+            .iter()
+            .map(|&k| {
+                let arg = || [Value::int(Int::U64, i128::from(k))];
+                let t = call_u64(&it, "order_trace", &mut arg());
+                let h = call_u64(&it, "order_hash", &mut arg());
+                format!("order {t:016x} {h:016x}")
+            })
+            .collect();
+        assert_eq!(
+            got, want,
+            "{label} interp disagreed with the native reference"
+        );
+    }
+
+    let dir = scratch("direct-order");
+    let src = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+fn main() {{
+    for &k in &{ks:?} {{ println!("order {{:016x}} {{:016x}}", m::order_trace(k), m::order_hash(k)); }}
+}}
+"#,
+        code = rust_source(&m),
+        ks = ORDER_KS
+    );
+    let rs = dir.join("order.rs");
+    std::fs::write(&rs, src).unwrap();
+    let out = compile_and_run_rust(&rs, &dir.join("order"));
+    let lines: Vec<String> = out.lines().map(|l| l.trim().to_string()).collect();
+    assert_eq!(lines, want, "rust_emit disagreed with the native reference");
+
+    #[cfg(unix)]
+    {
+        let code = emit(&m, Dialect::Cuda).expect("emit CUDA C++");
+        let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
+        let mut cpp = format!(
+            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{code}\nint main() {{\n",
+            host.join("cuda_prelude.h").display()
+        );
+        for k in ORDER_KS {
+            cpp.push_str(&format!(
+                "    printf(\"order %016llx %016llx\\n\", (unsigned long long)m_order_trace({k}ull), (unsigned long long)m_order_hash({k}ull));\n"
+            ));
+        }
+        cpp.push_str("    return 0;\n}\n");
+        let lines = harness::compile_and_run_cpp(&dir, "order", &cpp);
+        assert_eq!(lines, want, "CUDA C++ disagreed with the native reference");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
 // Refusals
 // ---------------------------------------------------------------------------
 
@@ -1371,13 +1644,31 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
     let a = Leaf::new(12, 4, 0, 8).unwrap();
     let b = Leaf::new(12, 4, 7, 2).unwrap();
     assert!(matches!(
-        state::pack(12, vec![(a, u64v(1)), (b, u64v(1))]),
-        Err(BuildError::InvalidLayout(_))
+        refused(|bb, _, _| state::pack(bb, 12, vec![(a, u64v(1)), (b, u64v(1))]).map(drop)),
+        BuildError::InvalidLayout(_)
     ));
     assert!(matches!(
-        state::pack(18, vec![(a, u64v(1))]),
+        refused(|bb, _, _| state::pack(bb, 18, vec![(a, u64v(1))]).map(drop)),
+        BuildError::InvalidLayout(_)
+    ));
+    // word counts past the widest state the ABI supports are refused, not allocated
+    let max = u64::from(warpspec_lir::build::words::MAX_WORDS);
+    for words in [0, max + 1, u64::MAX] {
+        assert!(matches!(
+            refused(|bb, _, _| state::pack(bb, words, vec![]).map(drop)),
+            BuildError::InvalidLayout(_)
+        ));
+        assert!(matches!(
+            Leaf::new(words, 0, 0, 1),
+            Err(BuildError::InvalidLayout(_))
+        ));
+    }
+    assert_eq!(Leaf::new(max, max - 1, 0, 1).unwrap().state_words(), max);
+    assert!(matches!(
+        Carrier::new(warpspec_lir::build::words::MAX_WORDS + 1),
         Err(BuildError::InvalidLayout(_))
     ));
+    assert_eq!(Carrier::new(512).unwrap().room(), 64 * 512);
     assert!(matches!(
         refused(|b, s, _| {
             let c = Carrier::new(12)?;
@@ -1501,6 +1792,29 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
             value: -1
         }
     );
+    // ranges that hold no value, which rustc refuses in a pattern too
+    for (lo, hi) in [
+        (Bound::Included(5), Bound::Excluded(5)),
+        (Bound::Included(5), Bound::Included(4)),
+        (Bound::Excluded(4), Bound::Included(4)),
+        (Bound::Unbounded, Bound::Excluded(0)),
+        (Bound::Excluded(i128::from(u32::MAX)), Bound::Unbounded),
+    ] {
+        assert!(matches!(
+            refused(|b, _, k| b.matches(k.get(), &[CasePat::Range(lo, hi)]).map(drop)),
+            BuildError::InvalidSwitch(_)
+        ));
+    }
+    let mut mb = ModuleBuilder::new();
+    mb.func("wide_open", Ty::Bool, false, |fb| {
+        let x = fb.param("x", Ty::Int(Int::U128), Pass::Value)?;
+        let mut b = fb.body();
+        // u128 values lie past i128::MAX, so this range is not empty
+        let open = CasePat::Range(Bound::Excluded(i128::MAX), Bound::Unbounded);
+        let hit = b.matches(x.get(), &[open])?;
+        b.ret(hit)
+    })
+    .unwrap();
     assert!(matches!(
         refused(|b, _, k| { b.for_range_val("i", k.get(), u64v(3), |_, _| Ok(())) }),
         BuildError::TypeMismatch { .. }
