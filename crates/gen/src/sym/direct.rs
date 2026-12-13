@@ -259,7 +259,7 @@ pub(crate) fn canon(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
 }
 
 pub(crate) fn permutations(plan: &Canon) -> Vec<Vec<(String, String)>> {
-    if plan.tables.dyns.is_empty() {
+    if !plan.checks_orbit() {
         return vec![];
     }
     plan.group

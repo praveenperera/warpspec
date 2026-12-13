@@ -13980,7 +13980,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             self.check(cx, format!("{len} <= {tcap}"), k);
         }
-        let mut parts = vec![wt.up(&len)];
+        let mut packed = wt.up(&len);
         for k in 1..=fcap.min(tcap) {
             let inside = self.t(cx, "bool", format!("{k}u64 <= {len}"));
             let raw = Self::under(cx, &inside, true, |cx| {
@@ -13988,11 +13988,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.encode(cx, telem, &x)
             })?;
             if tew > 0 {
-                let at = wt.shl(&wt.up(&format!("({raw})")), tl + tew * (k as u32 - 1));
-                parts.push(format!("(if {inside} {{ {at} }} else {{ {} }})", wt.zero()));
+                let element = wt.guarded_element(&inside, &raw);
+                let placed = wt.shl(&element, tl + tew * (k as u32 - 1));
+                // each word reads the previous carrier, so share it across those reads
+                packed = self.t(cx, &wt.ty(), wt.or(&packed, &placed));
             }
         }
-        Ok(self.t(cx, &wt.ty(), wt.or_all(&parts)))
+        Ok(packed)
     }
 
     /// The packed type of a runtime value's every possible value, when it has one: integers
@@ -24043,7 +24045,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             let keep = bv(&keep)?;
             let raw = self.encode(cx, elem, &x)?;
-            let kept = w.up(&format!("(if {keep} {{ {raw} }} else {{ 0u64 }})"));
+            let kept = w.guarded_element(&keep, &raw);
             let at = format!("(({lw} + {ew} * {n}) as u32)");
             let term = w.shl_dyn(&kept, &at);
             body = self.t(cx, &w.ty(), w.or(&body, &term));

@@ -1499,3 +1499,20 @@ fn interned_symmetry_build_and_fault_agree() {
         }
     }
 }
+
+#[test]
+fn recast_to_wide_sequence_keeps_only_present_elements() {
+    let (model, _) = stage(
+        r"EXTENDS Naturals, Sequences
+VARIABLES src, dst
+TypeOK == /\ src \in Seq(1..8) /\ Len(src) <= 16
+          /\ dst \in Seq(0..1023) /\ Len(dst) <= 16
+Init == src = <<1, 3, 8, 4, 5, 2, 6, 7, 1, 2, 4, 6, 8, 5>> /\ dst = <<>>
+Next == dst' = src /\ UNCHANGED src
+OK == dst = <<>> \/ dst = <<1, 3, 8, 4, 5, 2, 6, 7, 1, 2, 4, 6, 8, 5>>",
+        "INVARIANT TypeOK\nINVARIANT OK",
+        &[],
+    );
+    assert!(model.layout.words >= 3);
+    assert_eq!(compare_staged(&model), (2, 0, 0));
+}

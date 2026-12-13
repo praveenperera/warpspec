@@ -244,6 +244,11 @@ impl Word {
         }
     }
 
+    /// Guard the element before widening so the shift never needs a statement in a select arm
+    pub(super) fn guarded_element(self, guard: &str, raw: &str) -> String {
+        self.up(&format!("(if {guard} {{ {raw} }} else {{ 0u64 }})"))
+    }
+
     /// `e`, a u64, in this carrier
     pub fn up(self, e: &str) -> String {
         match self.n {
