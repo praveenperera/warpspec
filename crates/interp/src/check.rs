@@ -946,7 +946,8 @@ pub fn run<F: FnMut(Progress)>(
                 "runtime file writes with a trace that TLC may reconstruct".into(),
             ));
         }
-        m.commit_writes().map_err(stop)?;
+        m.commit_writes()
+            .map_err(|f| Stop::Unsupported(f.message().into()))?;
     }
     let regs = m
         .regs

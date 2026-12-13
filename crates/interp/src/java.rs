@@ -1315,7 +1315,55 @@ impl<'p> Machine<'p> {
 
     /// Commits each state write once, only after a search that required no trace recovery
     pub(crate) fn commit_writes(&self) -> R<()> {
-        for w in self.pending_writes.take().iter() {
+        let writes = self.pending_writes.take();
+        // check the whole sequence before changing the first file. JSON and CBOR
+        // can create directories that a later CSV append needs
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Destination {
+            File,
+            Directory,
+        }
+        let mut planned = HashMap::new();
+        for w in writes.iter() {
+            let name = w.op.name();
+            let path = self.path(w.path.as_str(), &name)?;
+            let invalid =
+                |p: &Path| Fault::unsupported(format!("{name}: cannot write to {}", p.display()));
+            for p in path.ancestors() {
+                let kind = if p == path {
+                    Destination::File
+                } else {
+                    Destination::Directory
+                };
+                if let Some(previous) = planned.get(p) {
+                    if *previous != kind {
+                        return Err(invalid(p));
+                    }
+                    break;
+                }
+                match p.symlink_metadata() {
+                    Ok(m) if m.is_dir() && kind == Destination::Directory => break,
+                    Ok(m) if m.is_file() && kind == Destination::File => {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(p)
+                            .map_err(|_| invalid(p))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if kind == Destination::Directory
+                            && matches!(w.op, Java::CsvWrite | Java::CsvWriteRecord)
+                        {
+                            return Err(invalid(p));
+                        }
+                    }
+                    _ => return Err(invalid(p)),
+                }
+                admit_hashmap_insert(&mut planned, p.to_owned(), kind, &self.memory, || {
+                    "runtime file destinations".into()
+                })?;
+            }
+        }
+        for w in writes.iter() {
             self.write_now(w.op, w.path.as_str(), &w.data)?;
         }
         Ok(())
