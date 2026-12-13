@@ -1217,6 +1217,26 @@ fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
 /// which merge into a union or keep its repeats as the run decides
 fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_class_set"]);
+    if rng.chance(1, 8) {
+        features.insert("variant_domain");
+        let id = rng.range(1, 9);
+        let key = if rng.chance(1, 2) { "ack" } else { "id" };
+        let body = format!(
+            r#"VARIABLE s
+Init == s = {{[id |-> 0], [id |-> {id}, ack |-> TRUE]}}
+Next == \E p \in s :
+          \/ "{key}" \in DOMAIN p /\ s' = s \ {{p}}
+          \/ "{key}" \notin DOMAIN p /\ s' = s
+TypeOK == s \subseteq ([id : Nat] \cup [id : Nat, ack : BOOLEAN])
+Inv == \A p \in s : ("ack" \in DOMAIN p) = (p.id # 0)
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", false),
+            features,
+        };
+    }
     let steps = rng.range(2, 4);
     let (init, init_feature) = match rng.below(4) {
         0 => ("{}", "init_empty"),
@@ -1772,6 +1792,7 @@ mod tests {
             (
                 Template::RuntimeClassSet,
                 &[
+                    "variant_domain",
                     "init_empty",
                     "init_enum",
                     "init_lazy_cup",
