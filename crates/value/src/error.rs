@@ -5,11 +5,17 @@ use std::fmt;
 
 /// The start of a message for an error TLC's evaluation reports too, such as applying a
 /// function outside its domain, as opposed to something an engine cannot lower.
+///
+/// Transitional: engines that still carry errors as strings mark them with this prefix. Parse
+/// such a string once with [`Fault::from_marked`] and classify it with [`Fault::class`]
+/// instead of testing the prefix again downstream.
 pub const EVAL_ERROR: &str = "evaluation error: ";
 
 /// Follows [`EVAL_ERROR`] in the message of an error a standard module's operator raised,
 /// such as `\div` by zero or `Head(<<>>)`, which TLC exits 255 on where its core evaluator's
 /// errors exit 75; [`eval_message`] leaves it out of every message shown.
+///
+/// Transitional, like [`EVAL_ERROR`]: [`FaultClass::Module`] carries the same fact as a type.
 pub const MODULE_MARK: char = '\u{1f}';
 
 /// Which TLC exception class an evaluation error corresponds to: TLC's call-stack replay
@@ -27,6 +33,7 @@ pub enum EvalErrorKind {
 }
 
 impl EvalErrorKind {
+    /// The kind's name, as reports and tests spell it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Core => "core",
@@ -45,6 +52,8 @@ impl EvalErrorKind {
 }
 
 /// Formats an error TLC's core evaluator raises, such as a function applied outside its domain.
+///
+/// Transitional string encoding; [`Fault::into_marked`] produces it without losing a class.
 pub fn eval_error(m: String) -> String {
     format!("{EVAL_ERROR}{m}")
 }
@@ -66,6 +75,138 @@ pub fn unmarked(m: &str) -> String {
     m.replace(MODULE_MARK, "")
 }
 
+/// TLC's message for an identifier evaluation reaches with no value, such as a primed variable
+/// Next reads before it assigns it (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, code 2280), up
+/// to the identifier.
+const UNDEFINED_IDENT: &str = "In evaluation, the identifier ";
+
+/// The rest of TLC's message for an undefined identifier, after the identifier.
+const UNDEFINED_IDENT_END: &str = " is either undefined or not an operator.";
+
+/// The identifier TLC's undefined-identifier message `m` names, or `None` when `m` is no such
+/// message. `m` is the message without the [`EVAL_ERROR`] prefix.
+pub fn undefined_identifier(m: &str) -> Option<&str> {
+    m.strip_prefix(UNDEFINED_IDENT)
+        .and_then(|m| m.strip_suffix(UNDEFINED_IDENT_END))
+        .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+}
+
+/// Which Java exception TLC raises for an error, which decides how its callers catch it and
+/// so which exit code the run ends with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TlcException {
+    /// `util.Assert$TLCRuntimeException` (or its detailed subclass), which `util.Assert.fail`
+    /// throws from TLC's core evaluator (`Tool`, `Value`): exit 75 computing a successor.
+    Runtime,
+    /// `tlc2.tool.FingerprintException`, which a value built with its source wraps an error
+    /// in: exit 75 whatever raised the error inside it.
+    Fingerprint,
+    /// `tlc2.tool.EvalException`, which a standard module's Java operator throws with the
+    /// module's error code: exit 255 computing a successor, or 14 for a false `Assert`.
+    Eval,
+}
+
+impl TlcException {
+    /// The exception's fully qualified Java class name in `tla2tools.jar`.
+    pub fn java_class(self) -> &'static str {
+        match self {
+            Self::Runtime => "util.Assert$TLCRuntimeException",
+            Self::Fingerprint => "tlc2.tool.FingerprintException",
+            Self::Eval => "tlc2.tool.EvalException",
+        }
+    }
+}
+
+/// The class of a [`Fault`], one per variant, without its message: what callers match on to
+/// pick TLC's exit code, cause or report, in place of testing marker characters in a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FaultClass {
+    /// [`Fault::Eval`]: TLC's core evaluator raises it.
+    Core,
+    /// [`Fault::Sourced`]: raised inside a value built with its source.
+    Sourced,
+    /// [`Fault::Undefined`]: an identifier evaluation reaches with no value.
+    Undefined,
+    /// [`Fault::Module`]: a standard module's operator raises it.
+    Module,
+    /// [`Fault::Overflow`]: a standard module's result past TLC's 32-bit integers.
+    Overflow,
+    /// [`Fault::Assert`]: a false `TLC!Assert`.
+    Assert,
+    /// [`Fault::MaybeEval`]: an error TLC may or may not raise, which the engine refuses.
+    MaybeEval,
+    /// [`Fault::Unsupported`]: a construct the engine does not decide.
+    Unsupported,
+}
+
+impl FaultClass {
+    /// Every class, in declaration order.
+    pub const ALL: [FaultClass; 8] = [
+        Self::Core,
+        Self::Sourced,
+        Self::Undefined,
+        Self::Module,
+        Self::Overflow,
+        Self::Assert,
+        Self::MaybeEval,
+        Self::Unsupported,
+    ];
+
+    /// The class's name, as reports and tests spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Sourced => "sourced",
+            Self::Undefined => "undefined",
+            Self::Module => "module",
+            Self::Overflow => "overflow",
+            Self::Assert => "assert",
+            Self::MaybeEval => "maybe-eval",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// Whether TLC raises an error of this class too, so it is part of TLC's answer.
+    pub fn is_tlc_error(self) -> bool {
+        self.tlc_exception().is_some()
+    }
+
+    /// Whether the engine gives no answer for this class rather than TLC's: exactly the
+    /// classes that are not TLC errors.
+    pub fn is_refusal(self) -> bool {
+        !self.is_tlc_error()
+    }
+
+    /// The Java exception TLC raises for this class, or `None` for a refusal.
+    pub fn tlc_exception(self) -> Option<TlcException> {
+        match self {
+            // `Tool` raises an undefined identifier through `util.Assert.fail(2280, ...)`
+            Self::Core | Self::Undefined => Some(TlcException::Runtime),
+            Self::Sourced => Some(TlcException::Fingerprint),
+            // `TLC.Assert` throws `EvalException(2132)`; `Integers` throws its overflow as
+            // `EvalException(2178)`
+            Self::Module | Self::Overflow | Self::Assert => Some(TlcException::Eval),
+            Self::MaybeEval | Self::Unsupported => None,
+        }
+    }
+
+    /// The legacy [`EvalErrorKind`] of this class, or `None` for a refusal.
+    pub fn eval_error_kind(self) -> Option<EvalErrorKind> {
+        match self {
+            Self::Core | Self::Sourced | Self::Undefined => Some(EvalErrorKind::Core),
+            Self::Module | Self::Overflow => Some(EvalErrorKind::Module),
+            Self::Assert => Some(EvalErrorKind::Assert),
+            Self::MaybeEval | Self::Unsupported => None,
+        }
+    }
+}
+
+impl fmt::Display for FaultClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Why evaluation did not produce a value: an error TLC raises too, or a construct the
 /// evaluator does not decide.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,8 +220,9 @@ pub enum Fault {
     /// that value with its source and raises the error as a `FingerprintException`, which it
     /// keeps going past, counting every initial state.
     Sourced(String),
-    /// An undefined identifier or unassigned primed variable in evaluation (`EC.TLC_EVAL_ID_UNDEFINED`,
-    /// code 2280), which TLC exits 151 for on an initial liveness atom.
+    /// An undefined identifier or unassigned primed variable in evaluation
+    /// (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, code 2280), which TLC exits 151 for on an
+    /// initial liveness atom.
     Undefined(String),
     /// A standard-module `EvalException` (arithmetic div-by-zero/overflow/arg errors,
     /// Sequences, FiniteSets, TLC module ops, and direct membership in `Nat`/`Int`/`STRING`/`Seq`):
@@ -104,37 +246,102 @@ pub enum Fault {
 /// Excludes `MaybeEval` and `Unsupported` by construction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DeferredFault {
+    /// A held [`Fault::Eval`].
     Eval(String),
+    /// A held [`Fault::Sourced`].
     Sourced(String),
+    /// A held [`Fault::Undefined`].
     Undefined(String),
+    /// A held [`Fault::Module`].
     Module(String),
+    /// A held [`Fault::Overflow`].
     Overflow(String),
+    /// A held [`Fault::Assert`].
     Assert(String),
 }
 
 impl DeferredFault {
     /// Captures a TLC evaluation fault, returning `None` for refusals (`MaybeEval`/`Unsupported`).
     pub fn of(f: &Fault) -> Option<Self> {
-        Some(match f {
-            Fault::Eval(m) => Self::Eval(m.clone()),
-            Fault::Sourced(m) => Self::Sourced(m.clone()),
-            Fault::Undefined(m) => Self::Undefined(m.clone()),
-            Fault::Module(m) => Self::Module(m.clone()),
-            Fault::Overflow(m) => Self::Overflow(m.clone()),
-            Fault::Assert(m) => Self::Assert(m.clone()),
-            Fault::MaybeEval(_) | Fault::Unsupported(_) => return None,
-        })
+        f.clone().into_deferred().ok()
     }
 
     /// Reconstructs the underlying [`Fault`] when the lazy set is forced.
     pub fn to_fault(&self) -> Fault {
+        self.clone().into_fault()
+    }
+
+    /// The underlying [`Fault`], without copying its message.
+    pub fn into_fault(self) -> Fault {
         match self {
-            Self::Eval(m) => Fault::Eval(m.clone()),
-            Self::Sourced(m) => Fault::Sourced(m.clone()),
-            Self::Undefined(m) => Fault::Undefined(m.clone()),
-            Self::Module(m) => Fault::Module(m.clone()),
-            Self::Overflow(m) => Fault::Overflow(m.clone()),
-            Self::Assert(m) => Fault::Assert(m.clone()),
+            Self::Eval(m) => Fault::Eval(m),
+            Self::Sourced(m) => Fault::Sourced(m),
+            Self::Undefined(m) => Fault::Undefined(m),
+            Self::Module(m) => Fault::Module(m),
+            Self::Overflow(m) => Fault::Overflow(m),
+            Self::Assert(m) => Fault::Assert(m),
+        }
+    }
+
+    /// The class of the fault held, which is always a TLC error.
+    pub fn class(&self) -> FaultClass {
+        match self {
+            Self::Eval(_) => FaultClass::Core,
+            Self::Sourced(_) => FaultClass::Sourced,
+            Self::Undefined(_) => FaultClass::Undefined,
+            Self::Module(_) => FaultClass::Module,
+            Self::Overflow(_) => FaultClass::Overflow,
+            Self::Assert(_) => FaultClass::Assert,
+        }
+    }
+
+    /// The message.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Eval(m)
+            | Self::Sourced(m)
+            | Self::Undefined(m)
+            | Self::Module(m)
+            | Self::Overflow(m)
+            | Self::Assert(m) => m,
+        }
+    }
+}
+
+/// A [`Fault`] that is no TLC error: the engine gives no answer rather than TLC's. The other
+/// half of [`Fault::into_deferred`]'s partition, so a caller that splits a fault keeps the
+/// refusal's message and kind instead of collapsing it to `None`.
+// no `From<Refusal>` or `From<DeferredFault>` for `Fault`: a second `From` into `Fault` leaves
+// `?` in closures across the workspace without an inferable error type
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// A held [`Fault::MaybeEval`].
+    MaybeEval(String),
+    /// A held [`Fault::Unsupported`].
+    Unsupported(String),
+}
+
+impl Refusal {
+    /// The class of the refusal held, which is never a TLC error.
+    pub fn class(&self) -> FaultClass {
+        match self {
+            Self::MaybeEval(_) => FaultClass::MaybeEval,
+            Self::Unsupported(_) => FaultClass::Unsupported,
+        }
+    }
+
+    /// The message.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::MaybeEval(m) | Self::Unsupported(m) => m,
+        }
+    }
+
+    /// The underlying [`Fault`], without copying its message.
+    pub fn into_fault(self) -> Fault {
+        match self {
+            Self::MaybeEval(m) => Fault::MaybeEval(m),
+            Self::Unsupported(m) => Fault::Unsupported(m),
         }
     }
 }
@@ -143,12 +350,20 @@ impl DeferredFault {
 pub type R<T> = Result<T, Fault>;
 
 impl Fault {
+    /// An error TLC's core evaluator raises, such as a function applied outside its domain.
     pub fn eval(m: impl Into<String>) -> Self {
         Fault::Eval(m.into())
     }
 
+    /// An identifier evaluation reaches with no value, with the message `m`.
     pub fn undefined(m: impl Into<String>) -> Self {
         Fault::Undefined(m.into())
+    }
+
+    /// TLC's error for the identifier `name` reached with no value, such as `x'` read before
+    /// Next assigns it, with TLC's exact message.
+    pub fn undefined_identifier(name: &str) -> Self {
+        Fault::Undefined(format!("{UNDEFINED_IDENT}{name}{UNDEFINED_IDENT_END}"))
     }
 
     /// `self` raised inside an operation of a composite value the expression being evaluated
@@ -160,18 +375,27 @@ impl Fault {
         }
     }
 
+    /// An error a standard module's operator raises, such as `\div` by zero.
     pub fn module(m: impl Into<String>) -> Self {
         Fault::Module(m.into())
     }
 
+    /// A standard module's result past TLC's 32-bit integers.
     pub fn overflow(m: impl Into<String>) -> Self {
         Fault::Overflow(m.into())
     }
 
+    /// A false `TLC!Assert`, with its message.
+    pub fn assert(m: impl Into<String>) -> Self {
+        Fault::Assert(m.into())
+    }
+
+    /// An error TLC may or may not raise, which the engine refuses rather than guess.
     pub fn maybe_eval(m: impl Into<String>) -> Self {
         Fault::MaybeEval(m.into())
     }
 
+    /// A construct the engine does not decide.
     pub fn unsupported(m: impl Into<String>) -> Self {
         Fault::Unsupported(m.into())
     }
@@ -182,6 +406,87 @@ impl Fault {
         match self {
             Fault::Module(m) | Fault::Overflow(m) | Fault::Undefined(m) => Fault::Eval(m),
             other => other,
+        }
+    }
+
+    /// The fault's class, which picks TLC's exception and exit code.
+    pub fn class(&self) -> FaultClass {
+        match self {
+            Fault::Eval(_) => FaultClass::Core,
+            Fault::Sourced(_) => FaultClass::Sourced,
+            Fault::Undefined(_) => FaultClass::Undefined,
+            Fault::Module(_) => FaultClass::Module,
+            Fault::Overflow(_) => FaultClass::Overflow,
+            Fault::Assert(_) => FaultClass::Assert,
+            Fault::MaybeEval(_) => FaultClass::MaybeEval,
+            Fault::Unsupported(_) => FaultClass::Unsupported,
+        }
+    }
+
+    /// Whether TLC raises this error too, so it is part of TLC's answer.
+    pub fn is_tlc_error(&self) -> bool {
+        self.class().is_tlc_error()
+    }
+
+    /// Whether the engine gives no answer here rather than TLC's.
+    pub fn is_refusal(&self) -> bool {
+        self.class().is_refusal()
+    }
+
+    /// Splits the fault into a TLC error a lazy value may hold until TLC forces it, or the
+    /// refusal it is, keeping the message either way.
+    pub fn into_deferred(self) -> Result<DeferredFault, Refusal> {
+        match self {
+            Fault::Eval(m) => Ok(DeferredFault::Eval(m)),
+            Fault::Sourced(m) => Ok(DeferredFault::Sourced(m)),
+            Fault::Undefined(m) => Ok(DeferredFault::Undefined(m)),
+            Fault::Module(m) => Ok(DeferredFault::Module(m)),
+            Fault::Overflow(m) => Ok(DeferredFault::Overflow(m)),
+            Fault::Assert(m) => Ok(DeferredFault::Assert(m)),
+            Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
+            Fault::Unsupported(m) => Err(Refusal::Unsupported(m)),
+        }
+    }
+
+    /// The fault a lazy value held, raised now that TLC forces the value.
+    pub fn from_deferred(f: DeferredFault) -> Self {
+        f.into_fault()
+    }
+
+    /// Parses an engine's legacy string error once at its boundary: a message marked with
+    /// [`EVAL_ERROR`] (and [`MODULE_MARK`]) becomes the TLC error it encodes, recognizing
+    /// TLC's undefined-identifier message, and any other message is a refusal
+    /// ([`Fault::Unsupported`]). The string encoding cannot tell `Sourced`, `Overflow`,
+    /// `Assert` or `MaybeEval` apart, so it never yields them.
+    pub fn from_marked(m: String) -> Self {
+        let Some(rest) = m.strip_prefix(EVAL_ERROR) else {
+            return Fault::Unsupported(m);
+        };
+        if let Some(rest) = rest.strip_prefix(MODULE_MARK) {
+            return Fault::Module(rest.to_string());
+        }
+        if undefined_identifier(rest).is_some() {
+            return Fault::Undefined(rest.to_string());
+        }
+        Fault::Eval(rest.to_string())
+    }
+
+    /// The legacy string encoding of the fault, for an engine that still carries errors as
+    /// strings, or the fault itself back when that encoding would lose its class or message:
+    /// `Ok(s)` holds exactly when [`Fault::from_marked`] gives `self` back from `s`.
+    pub fn into_marked(self) -> Result<String, Self> {
+        let s = match &self {
+            Fault::Eval(m) | Fault::Undefined(m) => eval_error(m.clone()),
+            Fault::Module(m) => module_error(m.clone()),
+            Fault::Unsupported(m) => m.clone(),
+            Fault::Sourced(_) | Fault::Overflow(_) | Fault::Assert(_) | Fault::MaybeEval(_) => {
+                return Err(self);
+            }
+        };
+        if Fault::from_marked(s.clone()) == self {
+            Ok(s)
+        } else {
+            Err(self)
         }
     }
 
