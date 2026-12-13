@@ -830,7 +830,7 @@ Z == 0
     let inst =
         |name: &str, params: &[&str], module: &str, subs: Vec<(&str, Ast)>, local| Instance {
             name: name.to_owned(),
-            params: params.iter().map(|p| (*p).to_owned()).collect(),
+            params: params.iter().map(|p| ((*p).to_owned(), 0)).collect(),
             module: module.to_owned(),
             subs: subs.into_iter().map(|(x, e)| (x.to_owned(), e)).collect(),
             local,
@@ -1280,12 +1280,12 @@ fn raw_synonym_operator_params_do_not_shadow_canonical_ops() {
     assert_eq!(infix_syn.op_arity, [2]);
 
     let inst = m.instances.iter().find(|i| i.name == "M").unwrap();
-    assert_eq!(inst.params, ["$syn:#"]);
+    assert_eq!(inst.params, [("$syn:#".into(), 2)]);
 
     let Ast::LetInstance(let_inst, _) = body(&m, "L") else {
         panic!("expected Ast::LetInstance");
     };
-    assert_eq!(let_inst.params, ["$syn:#"]);
+    assert_eq!(let_inst.params, [("$syn:#".into(), 2)]);
 }
 
 /// The modules SANY accepts in `results/syntax/sany-parity.tsv`, the parity harness's last run
@@ -1483,6 +1483,6 @@ PInst == LET I(Len) == INSTANCE SeqM WITH N <- Len
             renamed_pinst.body
         );
     };
-    assert_eq!(pinst.params, ["Len$0"]);
+    assert_eq!(pinst.params, [("Len$0".into(), 0)]);
     assert_eq!(pinst.subs, vec![("N".to_string(), id("Len$0"))]);
 }

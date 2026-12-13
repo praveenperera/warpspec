@@ -221,8 +221,8 @@ impl PartialEq for Def {
 pub struct Instance {
     /// The instance's name, empty for a bare INSTANCE
     pub name: String,
-    /// The parameters of a parameterized instance `I(p) == INSTANCE M`, in order
-    pub params: Vec<String>,
+    /// The parameters of a parameterized instance `I(p) == INSTANCE M`, in order as (name, operator arity), with zero for values
+    pub params: Vec<(String, usize)>,
     /// The instantiated module
     pub module: String,
     /// The explicit substitutions `x <- e`, in order

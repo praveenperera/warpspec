@@ -32,7 +32,7 @@ fn bound_names(a: &Ast, out: &mut HashSet<String>) {
                 out.extend(d.params.iter().cloned());
             }
         }
-        Ast::LetInstance(inst, _) => out.extend(inst.params.iter().cloned()),
+        Ast::LetInstance(inst, _) => out.extend(inst.params.iter().map(|(name, _)| name.clone())),
         _ => {}
     }
     for c in children(a) {
@@ -100,23 +100,22 @@ fn param_name(inst: &Instance, p: &str, taken: &HashSet<&str>) -> String {
 
 /// `P(v) == INSTANCE M` for a variable `v` of M substitutes `v` by the parameter, as TLA+'s
 /// implicit substitution does: the parameter is renamed to `v!`, which no TLA+ source can
-/// write, in `ps` and in the WITH expressions, and `v <- v!` joins the substitutions, so `v`
+/// write, in the parameter list and in the WITH expressions, and `v <- v!` joins the substitutions, so `v`
 /// in M reads the instance's argument and `v' = e` assigns the variable it names, as for any
 /// substitution that reads a parameter. An explicit `WITH v <- e` keeps its place, and the
-/// parameter is then read only by the WITH expressions. Returns `inst` and `ps` unchanged when
+/// parameter is then read only by the WITH expressions. Returns `inst` unchanged when
 /// no parameter names a variable of M
-pub fn variable_params(
-    inst: &Instance,
-    ps: &[String],
-    group: &[Module],
-) -> Result<(Instance, Vec<String>), String> {
+pub fn variable_params(inst: &Instance, group: &[Module]) -> Result<Instance, String> {
     let vars: HashSet<&str> = group
         .iter()
         .flat_map(|g| g.variables.iter().map(String::as_str))
         .collect();
     let mut inst = inst.clone();
-    let mut ps = ps.to_vec();
-    for p in ps.iter_mut().filter(|p| vars.contains(p.as_str())) {
+    for (p, _) in inst
+        .params
+        .iter_mut()
+        .filter(|(p, _)| vars.contains(p.as_str()))
+    {
         // an explicit `WITH v <- e` replaces the implicit one, and the parameter is then read
         // only by the WITH expressions
         let explicit = inst.subs.iter().any(|(x, _)| x == p);
@@ -129,13 +128,14 @@ pub fn variable_params(
         }
         *p = fresh;
     }
-    Ok((inst, ps))
+    Ok(inst)
 }
 
 /// The definitions `P(x)!Op` of the parameterized instance `inst` of the modules `group`, each
-/// taking the instance's parameters `ps` before its own; `M`'s ASSUMEs are dropped, since they
+/// taking the instance's parameters before its own; `M`'s ASSUMEs are dropped, since they
 /// read the parameters and TLC checks only the root module's and those it extends
-pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expanded, String> {
+pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
+    let ps: Vec<_> = inst.params.iter().map(|(name, _)| name.clone()).collect();
     let m = &inst.module;
     let consts: HashSet<&str> = group
         .iter()
@@ -145,7 +145,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         .iter()
         .flat_map(|g| g.variables.iter().map(String::as_str))
         .collect();
-    for p in ps {
+    for p in &ps {
         // `variable_params` has made a variable parameter a substitution
         if vars.contains(p.as_str()) {
             return Err(format!(
@@ -217,7 +217,10 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         defs.push(Rc::new(Def {
             name: d.name.clone(),
             params: qs.iter().cloned().chain(d.params.iter().cloned()).collect(),
-            op_arity: std::iter::repeat_n(0, ps.len())
+            op_arity: inst
+                .params
+                .iter()
+                .map(|(_, arity)| *arity)
                 .chain(d.op_arity.iter().copied())
                 .collect(),
             body,
