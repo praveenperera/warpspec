@@ -711,6 +711,14 @@ impl VerifyTrace {
         let Ok(r) = warpspec_interp::check(&inputs.spec, &inputs.cfg, &options, limits) else {
             return false;
         };
+        if !r.trace.as_ref().and_then(|t| t.recovery).is_some_and(|d| {
+            matches!(
+                d.outcome(),
+                warpspec_abi::trace_recovery::TraceRecoveryOutcome::Succeeded
+            )
+        }) {
+            return false;
+        }
         if r.drew_random || stopped(&r.verdict, &r.stats) != Some(totals) {
             return false;
         }
@@ -736,11 +744,7 @@ pub(crate) fn fallback(
     after: &mut Option<AfterCheck>,
     v: Verdict,
 ) -> Verdict {
-    let hidden = report
-        .runner
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|runner| runner.remove("verification_trace"));
+    let hidden = report.verification_trace.take();
     if report
         .rebuild
         .as_ref()

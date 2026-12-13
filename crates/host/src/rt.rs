@@ -144,6 +144,14 @@ pub fn set_thread_level(level: Option<u64>) {
     THREAD_LEVEL.with(|l| l.set(level.map(|l| l as i64)));
 }
 
+/// Run a diagnostic expansion at its original depth without changing the search level
+pub(crate) fn at_level<T>(level: u64, f: impl FnOnce() -> T) -> T {
+    let previous = THREAD_LEVEL.replace(Some(level as i64));
+    let result = f();
+    THREAD_LEVEL.set(previous);
+    result
+}
+
 /// Mutes effects while the drivers explore states again, as to rebuild a trace, so nothing
 /// prints twice; returns what was muted before
 pub fn mute(m: Mute) -> Mute {

@@ -195,6 +195,8 @@ pub struct Draft {
     pub runner: Option<Value>,
     /// Counterexample trace steps as JSON, when a violation or deadlock was traced
     pub trace: Option<Value>,
+    /// A private recovery path, removed from runner output before reporting
+    pub verification_trace: Option<Value>,
     /// A liveness counterexample's decoded stem, cycle and closing step, when one was traced
     pub lasso_trace: Option<Value>,
     /// TLC-formatted counterexample trace text for human output
@@ -281,6 +283,7 @@ impl Draft {
             runner_log: Vec::new(),
             runner: None,
             trace: None,
+            verification_trace: None,
             lasso_trace: None,
             trace_text: None,
             trace_bare_end: false,
@@ -310,6 +313,7 @@ impl Draft {
     /// Drops the counterexample trace fields that belong to a verdict the check no longer reports
     pub fn clear_trace(&mut self) {
         self.trace = None;
+        self.verification_trace = None;
         self.lasso_trace = None;
         self.trace_text = None;
     }

@@ -832,6 +832,8 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
 }
 
 struct Search<'m, 'p> {
+    /// Random stream at the start of Init, before any state expansion reseeds it
+    init_rng: u64,
     m: &'m Machine<'p>,
     prog: &'p Program,
     props: &'m ResolvedProps<'p>,
@@ -1456,6 +1458,7 @@ fn run_with<'a>(
     m.stage.set(crate::eval::Stage::Search);
     m.distinct.set(Some(0));
     let mut s = Search {
+        init_rng: m.rng_state(),
         m,
         prog,
         props: &props,
@@ -1537,6 +1540,7 @@ fn unreduced_liveness<'p>(
     start: Instant,
 ) -> Result<Option<(String, Lasso)>, Stop> {
     let mut s = Search {
+        init_rng: m.rng_state(),
         m,
         prog,
         props,
@@ -5757,7 +5761,10 @@ impl<'m, 'p> Search<'m, 'p> {
         let parent = expanded(path.len().saturating_sub(1));
         let failure = match f {
             Failure::Deadlock(_) => TraceFailure::Deadlock(expanded(path.len())),
-            Failure::Liveness { .. } => TraceFailure::Liveness,
+            Failure::Liveness { .. } => TraceFailure::EvalError(EvalErrorSite::Expansion(
+                expanded(path.len()),
+                tr::DeadlockAfterError::NotReported,
+            )),
             Failure::Next(b) => {
                 if let Some((values, label)) = &b.successor
                     && b.cause.constraint()
@@ -5774,9 +5781,14 @@ impl<'m, 'p> Search<'m, 'p> {
                         TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(from)),
                     );
                 }
-                if b.successor.is_some() {
-                    // a partial successor cannot stand in for an equality match
-                    return Err(recovery("a successor without complete recovery evidence"));
+                if let Some((values, label)) = &b.successor {
+                    return self.recover_path(
+                        &path,
+                        TraceFailure::EvalError(EvalErrorSite::SuccessorUnassigned(expanded(
+                            path.len(),
+                        ))),
+                        Some((values, label)),
+                    );
                 }
                 let after = if empty && self.prog.check_deadlock {
                     tr::DeadlockAfterError::Reported
@@ -5807,6 +5819,15 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Only TLC's own walk can change the registers and print stream
     fn recovered(&self, path: &[Step], failure: TraceFailure) -> R<tr::DecidedRecovery> {
+        self.recover_path(path, failure, None)
+    }
+
+    fn recover_path(
+        &self,
+        path: &[Step],
+        failure: TraceFailure,
+        partial: Option<(&[Option<Value>], &Label)>,
+    ) -> R<tr::DecidedRecovery> {
         let plan = tr::plan_trace_recovery(&tr::RecoveryContext {
             mode: if self.cont.is_some() {
                 CheckMode::Continue
@@ -5830,7 +5851,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let writes = m.reg_writes.get();
         let prints = m.prints.borrow().len();
         let pass = || {
-            let result = self.recover(path, &plan);
+            let result = self.recover(path, &plan, partial);
             m.level.set(level);
             m.next_level.set(next_level);
             result
@@ -5871,7 +5892,12 @@ impl<'m, 'p> Search<'m, 'p> {
         }
     }
 
-    fn recover(&self, path: &[Step], plan: &tr::RecoveryPlan) -> R<PassEvidence> {
+    fn recover(
+        &self,
+        path: &[Step],
+        plan: &tr::RecoveryPlan,
+        partial: Option<(&[Option<Value>], &Label)>,
+    ) -> R<PassEvidence> {
         let (m, prog) = (self.m, self.prog);
         let mut evidence = PassEvidence::NOT_REQUIRED;
         if !plan.tlc_evaluates() {
@@ -5882,7 +5908,8 @@ impl<'m, 'p> Search<'m, 'p> {
             return Err(recovery("a random draw during continued search"));
         }
         let mut buf = vec![None; prog.vars.len()];
-        let expanded = path.len() - usize::from(plan.performs(RecoveryPhase::FinalActionRebuild));
+        let expanded = path.len()
+            - usize::from(partial.is_none() && plan.performs(RecoveryPhase::FinalActionRebuild));
         let stored = |step: &Step| {
             step.3
                 .clone()
@@ -5900,6 +5927,7 @@ impl<'m, 'p> Search<'m, 'p> {
             key
         };
         if plan.performs(RecoveryPhase::PrefixRecovery) {
+            m.set_rng_state(self.init_rng);
             let want = stored(first);
             let want_state = &first.0;
             let mut problem: Option<&'static str> = None;
@@ -5948,8 +5976,12 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let start: Rc<str> = Rc::from("Next");
         let cap = prog.max_set_size;
-        for (j, pair) in path.windows(2).enumerate() {
-            let ((from, ..), (to, label, ..)) = (&pair[0], &pair[1]);
+        for (j, (from, ..)) in path
+            .iter()
+            .take(path.len() - 1 + usize::from(partial.is_some()))
+            .enumerate()
+        {
+            let next = path.get(j + 1);
             let depth = j as u64 + 1;
             // Tool.getState(t, s) compares the held final successor by equality
             let held = j + 2 > expanded;
@@ -5960,14 +5992,15 @@ impl<'m, 'p> Search<'m, 'p> {
                     .map_err(recovered_fault)
             };
             let mut problem = None;
-            let want = if held {
-                listed(to)?
-            } else if j + 2 == expanded {
-                keyed(to, depth + 1, &mut problem)
-                    .map_err(recovered_fault)?
-                    .0
-            } else {
-                stored(&pair[1])
+            let want = match next {
+                Some((to, ..)) if held => Some(listed(to)?),
+                Some((to, ..)) if j + 2 == expanded => Some(
+                    keyed(to, depth + 1, &mut problem)
+                        .map_err(recovered_fault)?
+                        .0,
+                ),
+                Some(step) => Some(stored(step)),
+                None => None,
             };
             // the action the match is in, once found
             let mut matched: Option<u64> = None;
@@ -5980,7 +6013,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let res = {
                 let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
 
-                let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
+                let mut emit = |values: &[Option<Value>], act: &crate::action::Act| -> R<bool> {
                     let split = act.split();
                     if matched.is_some_and(|s| s != split) {
                         return Ok(false);
@@ -6003,9 +6036,25 @@ impl<'m, 'p> Search<'m, 'p> {
                     if matched.is_some() {
                         return Ok(true);
                     }
-                    let t = t.to_list();
+                    let (Some((to, label, ..)), Some(want)) = (next, want.as_ref()) else {
+                        let (expected, label) =
+                            partial.ok_or_else(|| recovery("a missing partial successor"))?;
+                        if values == expected {
+                            if label.name != act.name || label.args != act.label().args {
+                                return Err(recovery(
+                                    "another action that builds the partial successor",
+                                ));
+                            }
+                            *matched = Some(split);
+                            boundary.set(Some(split));
+                        }
+                        return Ok(true);
+                    };
+                    let t = Succ::complete(values)
+                        .ok_or_else(|| recovery("an incomplete successor"))?
+                        .to_list();
                     let same_state = if held {
-                        if listed(&t)? != want {
+                        if listed(&t)? != *want {
                             return Ok(true);
                         }
                         true
@@ -6020,7 +6069,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         if problem.is_some() {
                             return Ok(false);
                         }
-                        if key != want {
+                        if key != *want {
                             return Ok(true);
                         }
                         norm_t.as_ref().unwrap_or(&t) == to

@@ -12,7 +12,7 @@ use warpspec_abi::trace_recovery::{
 };
 use warpspec_lir::ir::VisitOp;
 use warpspec_lir::meta::{InvFailure, ModelMeta, PrunedFail, Stop as KernelStop};
-use warpspec_trace::search::Error as SearchError;
+use warpspec_trace::search::{Error as SearchError, RecoveryCounts};
 use warpspec_trace::{
     End, Expand, Failure, InvKind, Layout, Path as TracePath, PrunedEnd, Rendered, Val,
 };
@@ -307,6 +307,21 @@ pub fn search<X: Expand>(
             failure.clone(),
         ),
     };
+    let initial = check_recovery(meta, &path, &failure, x.recovery_counts())?;
+    Ok(Traced {
+        rendered: finish(layout, &path, &failure, rs)?,
+        end: path.end,
+        failure,
+        initial,
+    })
+}
+
+fn check_recovery(
+    meta: &ModelMeta,
+    path: &TracePath,
+    failure: &Failure,
+    counts: Option<RecoveryCounts>,
+) -> Result<bool, NoTrace> {
     let initial = match &path.end {
         End::Pruned(PrunedEnd::Init(_)) => true,
         End::Last => path.states.len() == 1,
@@ -318,7 +333,7 @@ pub fn search<X: Expand>(
     } else {
         ExpandedState::Initial
     };
-    let site = match &failure {
+    let site = match failure {
         Failure::Deadlock => TraceFailure::Deadlock(expanded),
         Failure::Invariant {
             kind: InvKind::EvalError,
@@ -337,7 +352,18 @@ pub fn search<X: Expand>(
             tr::EvalErrorSite::Expansion(expanded, tr::DeadlockAfterError::NotReported),
         ),
     };
-    let counts = x.recovery_counts();
+    // an incomplete successor belongs in the trace, but the kernel returns only its parent
+    if matches!(
+        path.end,
+        End::Overflow(_, Some(warpspec_abi::INCOMPLETE_SITE))
+    ) {
+        return Err(NoTrace::Gpu(
+            "the GPU cannot recover an incomplete successor".into(),
+        ));
+    }
+    // the overflow search stops at the first failing expansion. Its parent is the
+    // last state to recover, so TLC never rebuilds the failing action itself
+    let expansion_fault = matches!(path.end, End::Overflow(..));
     let pruned = counts.is_none_or(|c| c.pruned)
         || meta.init_generated > (meta.init.len() / meta.words.max(1)) as u64;
     let features = tr::SpecFeatures {
@@ -362,7 +388,8 @@ pub fn search<X: Expand>(
         {
             StepEvidence::Undetermined(tr::Uncertainty::PrunedTwin)
         } else if counts.is_none_or(|c| {
-            c.failed || u64::from(c.maximum) > warpspec_interp::DEFAULT_MAX_SET_SIZE
+            (!expansion_fault && c.failed)
+                || u64::from(c.maximum) > warpspec_interp::DEFAULT_MAX_SET_SIZE
         }) {
             StepEvidence::NotGathered
         } else {
@@ -391,12 +418,7 @@ pub fn search<X: Expand>(
             "the GPU cannot verify TLC trace recovery ({why:?})"
         )));
     }
-    Ok(Traced {
-        rendered: finish(layout, &path, &failure, rs)?,
-        end: path.end,
-        failure,
-        initial,
-    })
+    Ok(initial)
 }
 
 /// The counterexample of a random walk through `states` that failed as `failure` says, each
@@ -622,6 +644,30 @@ fn val_of(ops: &[VisitOp]) -> Option<Val> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_on_the_expanded_state_does_not_invalidate_its_prefix() {
+        let module = warpspec_lir::lower(include_str!("../model/gen/trace_overflow.rs")).unwrap();
+        let meta = ModelMeta::new("overflow", &module, None);
+        let mut path = TracePath {
+            states: vec![vec![0], vec![1], vec![2]],
+            slots: vec![0, 0],
+            end: End::Overflow(1, Some(0)),
+        };
+        let counts = Some(RecoveryCounts {
+            maximum: 1,
+            pruned: false,
+            failed: true,
+        });
+        assert_eq!(
+            check_recovery(&meta, &path, &Failure::Overflow, counts),
+            Ok(false)
+        );
+        path.end = End::Overflow(1, Some(warpspec_abi::INCOMPLETE_SITE));
+        assert!(check_recovery(&meta, &path, &Failure::Overflow, counts).is_err());
+        path.end = End::Last;
+        assert!(check_recovery(&meta, &path, &Failure::Deadlock, counts).is_err());
+    }
 
     /// Under a VIEW, a trace search that keeps another state for a view and so never reaches
     /// the failure leaves the violation standing with a note, as the CPU, in Next's order

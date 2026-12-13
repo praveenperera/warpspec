@@ -96,9 +96,7 @@ pub enum Settles {
     /// The GPU search: the CPU runner reruns only for the trace, so the verdict stands
     /// without it
     Gpu,
-    /// The CPU runner: the search's last level failed more than one way, or failed an
-    /// invariant whose code does not name the failure TLC meets first, and only a search in
-    /// TLC's order tells which it is, so the GPU's verdict is none until the CPU names it
+    /// The CPU must identify the first failure or verify recovery when GPU evidence is incomplete
     Cpu,
     /// The CPU runner: the search's last level overflowed its table or buffers beside a spec
     /// fault, leaving some successors unchecked, so the GPU's verdict is incomplete and any
@@ -125,7 +123,7 @@ impl Found {
             Settles::Cpu => Some(Stop {
                 kind: stop.kind,
                 message: format!(
-                    "the {} search's last level failed more than one way or failed an invariant, and the CPU runner, which tells which failure TLC meets first there, stopped before it did: {}",
+                    "the {} search needs the CPU runner to confirm TLC's first failure or recover its trace, but the runner stopped before it did: {}",
                     self.gpu.name(),
                     stop.message
                 ),

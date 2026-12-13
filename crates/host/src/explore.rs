@@ -1087,6 +1087,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
     let at_stop = dump.first.at();
     let d = diagnostics(cov.as_ref(), dump)?;
     match (live, res?) {
+        // only the labeled pass proves the path to the first action failure in TLC order
         (_, Ended::Action { out, fail, from, to, at, keep, behavior }) => {
             action_verdict::<P>(out, fail, (&from, to), at, keep, behavior, args.trace)
                 .map(|out| merged(out, &d))
@@ -1135,14 +1136,16 @@ fn action_verdict<P: Spec>(
             }
             StepTo::Pruned { code, .. } => trace::path_through::<P>(target, states, None).and_then(|p| trace::ends_pruned::<P>(p, code)),
         });
-        let path = path?;
+        let path = path.map_err(trace::unsupported)?;
         let search = trace::SearchRecovery::Bfs(None, warpspec_abi::trace_recovery::StorageMode::Exact);
         let recovery = trace::decide::<P>(&path, None, display, search);
-        if !recovery.outcome().settled() {
-            return Err(eyre!("cannot confirm TLC's recovery of the action property trace"));
+        if recovery.outcome() != warpspec_abi::trace_recovery::TraceRecoveryOutcome::Succeeded {
+            return Err(crate::HostStop::trace_recovery("cannot confirm TLC's recovery of the action property trace").into());
         }
-        if !display.no_trace && path.len() as u64 <= display.trace_limit {
-            let rendered = trace::render_step_failure::<P>(&head, &path)?;
+        if !display.no_trace && path.len() as u64 > display.trace_limit {
+            eprintln!("no counterexample trace: the trace search passed --trace-limit ({})", display.trace_limit);
+        } else if !display.no_trace {
+            let rendered = trace::render_step_failure::<P>(&head, &path).map_err(trace::unsupported)?;
             eprint!("{}", rendered.text);
             out["trace"] = rendered.json;
         }

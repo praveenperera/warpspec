@@ -491,25 +491,34 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
             return Err(crate::HostStop::trace_recovery("cannot verify every trace TLC recovers for repeated failures during --continue").into());
         }
         let targets: Vec<_> = found.failures.iter().map(|(&f, s)| failure_target(f, s.origin)).collect();
-        let decisions = crate::generated::exploring_again::<P, _>(threads, |n| {
-            let limit = if t.no_trace { trace::RECOVERY_LIMIT } else { t.trace_limit };
+        let decisions = crate::generated::exploring_again::<P, _>(threads, |n| -> Result<_> {
+            let budget = trace::recovery_limit::<P>();
+            let limit = if t.no_trace { budget } else { t.trace_limit };
             let paths = trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, n, limit);
+            let limited = |e: &color_eyre::Report| {
+                limit < budget && matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_)))
+            };
+            let missing: Vec<_> = targets.iter().zip(&paths)
+                .filter_map(|(&target, path)| path.as_ref().is_err_and(limited).then_some(target))
+                .collect();
+            // one bounded second search for every target beyond the display limit
+            let mut retries = if missing.is_empty() {
+                Vec::new()
+            } else {
+                trace::reconstruct_all::<P>(&missing, PrunedChecks::Checked, n, budget)
+            }.into_iter();
             let mut decisions = Vec::with_capacity(targets.len());
-            for ((&f, seen), path) in found.failures.iter().zip(paths) {
+            for (&f, path) in found.failures.keys().zip(paths) {
                 let inv = match f {
                     Failure::Invariant(c) => Some(parse_inv_failure::<P>(c)?),
                     _ => None,
                 };
                 let (p, limited) = match path {
                     Ok(p) => (p, false),
-                    Err(e)
-                        if limit < trace::RECOVERY_LIMIT
-                            && matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) =>
-                    {
-                        let target = failure_target(f, seen.origin);
-                        (trace::reconstruct::<P>(target, PrunedChecks::Checked, n, trace::RECOVERY_LIMIT)?, true)
+                    Err(e) if limited(&e) => {
+                        (retries.next().expect("one result per missing target").map_err(trace::unsupported)?, true)
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(trace::unsupported(e).into()),
                 };
                 let decision = trace::decide::<P>(&p, inv, t, trace::SearchRecovery::Continue(storage));
                 decisions.push(decision);
@@ -534,7 +543,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     if !spilled
         && end == InitEnd::Done
         && kinds.iter().any(|k| k.failures.iter().any(|&(f, _)| fatal(f)))
-        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, trace::RECOVERY_LIMIT))
+        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, trace::recovery_limit::<P>()))
         && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
     {
         for (k, v) in kinds.iter().zip(violations.iter_mut()) {
@@ -1303,7 +1312,7 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMap<Fa
                 v["trace"] = r.json["trace"].clone();
                 v["text"] = json!(r.text);
             }
-            Some(Err(e)) if !matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) => return Err(e),
+            Some(Err(e)) if !matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) => return Err(trace::unsupported(e).into()),
             Some(Err(e)) => {
                 let what = name.map_or_else(|| kind.replace('_', " "), |n| format!("{kind} {n}"));
                 eprintln!("no counterexample trace for {what}: {e}");

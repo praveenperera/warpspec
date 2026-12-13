@@ -386,9 +386,11 @@ impl Reach {
 /// fails the rebuild with that error. False where the model cannot tell. Next runs again at
 /// `from`'s TLC level `level`, from the registers `regs` its expansion started with, printing
 /// nothing and leaving the registers as they were
-pub(crate) fn rebuilds_last_step<P: Spec>(from: &P::St, regs: &ExpandFrom, level: u64, k: u32, cap: u64) -> bool {
-    crate::rt::set_thread_level(None);
-    crate::rt::set_level(level);
+fn rebuilds_last_step<P: Spec>(from: &P::St, regs: &ExpandFrom, level: u64, k: u32, cap: u64) -> bool {
+    crate::rt::at_level(level, || action_fits::<P>(from, regs, k, cap))
+}
+
+fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> bool {
     let names = P::meta().slot_names;
     match regs.again(|| P::next_overflow_action(from, PrunedChecks::Checked)) {
         NextOverflow::None => {}
@@ -487,8 +489,17 @@ fn final_action<P: Spec>(p: &Path<P::St>, cap: u64, overflow: Option<OverflowAct
     }
 }
 
-/// A bounded evidence search independent of the requested display
-pub(crate) const RECOVERY_LIMIT: u64 = 1 << 26;
+/// Budget for hidden evidence, allowing for the frontier, parent links and fingerprint table
+pub(crate) fn recovery_limit<P: Spec>() -> u64 {
+    let budget = crate::memory::available().map_or(256 << 20, |n| (n / 8).min(256 << 20));
+    let per_state = 2 * std::mem::size_of::<P::St>() as u64 + 128;
+    budget / per_state
+}
+
+/// A model unable to reconstruct or decode the trace can still run on the interpreter
+pub(crate) fn unsupported(e: color_eyre::Report) -> crate::HostStop {
+    crate::HostStop::trace_recovery(format!("cannot recover TLC's trace: {e:#}"))
+}
 
 /// The search owns plain BFS's observation of the final action. Continued search must
 /// check the action again before it can group failures

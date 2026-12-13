@@ -1771,6 +1771,8 @@ pub(crate) fn traced<P: Spec>(
     };
     {
         use warpspec_abi::trace_recovery::TraceEmission;
+        let budget = trace::recovery_limit::<P>();
+        let limit = if t.no_trace { budget } else { t.trace_limit };
         let found = if let Some(path) = settled_path {
             path
         } else if let Some(item) = stop.init_item
@@ -1789,14 +1791,14 @@ pub(crate) fn traced<P: Spec>(
             })
         } else {
             exploring_again::<P, _>(threads, |threads| {
-                trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, threads, t.trace_limit)
+                trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, threads, limit)
             })
         };
         let retry =
             found.as_ref().is_err_and(|e| matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))));
-        let evidence = if retry && t.trace_limit < trace::RECOVERY_LIMIT {
+        let evidence = if retry && limit < budget {
             exploring_again::<P, _>(threads, |n| {
-                trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, n, trace::RECOVERY_LIMIT)
+                trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, n, budget)
             })
         } else {
             found
@@ -1815,14 +1817,14 @@ pub(crate) fn traced<P: Spec>(
                     }
                     TraceEmission::StopUnresolved(_) if t.no_trace || retry || t.trace_limit == 0 => {
                         // the CLI compares the path even when the user hides the trace
-                        let mut rendered = trace::render::<P>(&p, inv, checks)?;
+                        let mut rendered = trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)?;
                         stop.verification_trace = Some(rendered.json["trace"].take());
                     }
                     TraceEmission::Suppressed => {}
                     TraceEmission::LimitNotice => {
                         eprintln!("no counterexample trace: the trace search passed --trace-limit ({})", t.trace_limit)
                     }
-                    _ => stop.trace = Some(trace::render::<P>(&p, inv, checks)?),
+                    _ => stop.trace = Some(trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)?),
                 }
             }
             Err(e) => {

@@ -606,3 +606,79 @@ Inv == x # 2
         assert_eq!(v["stats"]["distinct"], 5, "{v}");
     }
 }
+
+#[test]
+fn liveness_atom_error_recovers_the_expanded_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "LiveDepth";
+    write_spec(
+        dir.path(),
+        name,
+        r#"---- MODULE LiveDepth ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Spec == Init /\ [][Next]_x
+StepProp == []<><<x = 1 /\ x' = 2 /\ (1 \div (x - 1) = 0)>>_x
+====
+"#,
+        "SPECIFICATION Spec\nPROPERTY StepProp\n",
+    );
+    let verify = |text: &str| {
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("x = "))
+                .collect::<Vec<_>>(),
+            ["x = 0", "x = 1"],
+            "{text}"
+        );
+        assert!(
+            text.contains("3 states generated, 3 distinct states found, 1 states left on queue."),
+            "{text}"
+        );
+    };
+    if let Some(text) = java_tlc(dir.path(), name, false, 255) {
+        verify(&text);
+    }
+    let (exit, text) = tlc(dir.path(), "interp", &[name]);
+    assert_eq!(exit, Some(255), "{text}");
+    verify(&text);
+}
+
+#[test]
+fn random_init_replays_the_same_draw() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "DrawInit";
+    write_spec(
+        dir.path(),
+        name,
+        r#"---- MODULE DrawInit ----
+EXTENDS Naturals, Randomization
+VARIABLES x, y
+Init == x = 0 /\ y = RandomSubset(1, 1..10000)
+Next == x < 2 /\ x' = x + 1 /\ UNCHANGED y
+Inv == x # 2
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let verify = |text: &str| {
+        let draws: Vec<_> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("/\\ y = "))
+            .collect();
+        assert_eq!(draws.len(), 3, "{text}");
+        assert!(draws.iter().all(|d| *d == draws[0]), "{text}");
+        assert!(
+            text.contains("3 states generated, 3 distinct states found"),
+            "{text}"
+        );
+    };
+    if let Some(text) = java_tlc(dir.path(), name, false, 12) {
+        verify(&text);
+    }
+    let (exit, text) = tlc(dir.path(), "interp", &[name]);
+    assert_eq!(exit, Some(12), "{text}");
+    verify(&text);
+}

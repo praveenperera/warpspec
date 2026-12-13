@@ -1672,6 +1672,11 @@ fn run_ready(
     report.prints.extend(parsed.prints);
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
+    report.verification_trace = report
+        .runner
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|runner| runner.remove("verification_trace"));
     // the report says how the pass checked the PROPERTIES only once it ran, not when the
     // runner refused the run or stopped before it
     let pass_ran = report
