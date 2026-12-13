@@ -75,6 +75,8 @@ Next == x' = {replace}(<<0>>, <<{arg}>>, x)
 Inv == /\ x = <<{arg}, {arg}>>
        /\ TestRandomSetOfSubsets(0, 0, {{}})[1] = 1
        /\ P(factorial, {op})!Value = {expected}
+       /\ ReplaceAllSubSeqs("{arg}", "a", "aa") = "{arg}{arg}"
+       /\ ReplaceFirstSubSeq("{k}", "b", "bb") = "{k}b"
 ====
 "#
         ),

@@ -133,9 +133,9 @@ cargo xtask fuzz diff --seed 7 --only 123 --keep-work --out /tmp/diff-7-123
 # only the zero-rustc CPU backend against the rustc runner
 cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 
-# 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity,
+# 100 specs from one adversarial family (override, module-overrides, symmetry, hostile-text, multiplicity,
 # runtime-set-tuple, lazy-function, infinite-compare, subseq, temporal, tlcget-key,
-# module-overrides, runtime-class-set)
+# runtime-class-set)
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
