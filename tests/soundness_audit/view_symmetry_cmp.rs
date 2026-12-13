@@ -211,16 +211,47 @@ TypeOK == q \in Seq(Seq({F}))
     let dyn_incomp_cfg = "CONSTANTS p1 = p1\n          p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
     let want = Tlc::Successor(75, "next_evaluation", &[serde_json::json!({"q":[]})]);
     // a singleton string or record range takes no bits but its image still matters
-    for (name, value) in [
-        ("SymDynIncompImg", "FALSE"),
-        ("SymBadStr", "\"text\""),
-        ("SymBadRec", "[n |-> 1]"),
-        ("SymBadFun", "(p1 :> 2)"),
-    ] {
+    for (name, value) in MIXED_RANGES {
         let tla = dyn_incomp_tla
             .replace("SymDynIncompImg", name)
             .replace(":> FALSE", &format!(":> {value}"));
         check_matrix(dir.path(), name, &tla, dyn_incomp_cfg, &want, &want, &want);
+    }
+}
+
+const MIXED_RANGES: [(&str, &str); 4] = [
+    ("SymDynIncompImg", "FALSE"),
+    ("SymBadStr", "\"text\""),
+    ("SymBadRec", "[n |-> 1]"),
+    ("SymBadFun", "(p1 :> 2)"),
+];
+
+/// TLC compares the same ranges during Init when the function is stored directly
+#[test]
+fn symmetry_checks_direct_function_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, value) in MIXED_RANGES {
+        let direct = format!("Direct{name}");
+        let tla = format!(
+            "---- MODULE {direct} ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2
+VARIABLE q
+Sym == Permutations({{p1, p2}})
+Init == q = (p1 :> 0) @@ (p2 :> {value})
+Next == UNCHANGED q
+====
+"
+        );
+        check_matrix(
+            dir.path(),
+            &direct,
+            &tla,
+            "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            &Tlc::InitEvaluation,
+            &Tlc::Refused,
+            &Tlc::Refused,
+        );
     }
 }
 
