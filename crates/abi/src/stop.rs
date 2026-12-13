@@ -206,6 +206,10 @@ pub enum StopReason {
     Usage,
     /// Runner requires `--skip-liveness` for the requested mode/model.
     NeedSkipLiveness,
+    /// TLC's verdict hangs on what the model does not record, such as how TLC splits `Next`
+    /// into actions or whether TLC prints a counterexample as the search found it, so the
+    /// runner gives no verdict.
+    Unsettled,
     /// Any other runner error.
     RunnerError,
 }
@@ -228,6 +232,7 @@ impl StopReason {
             Self::Capacity(CapacityKind::CandidateOverflow) => "capacity_candidate_overflow",
             Self::Usage => "usage",
             Self::NeedSkipLiveness => "need_skip_liveness",
+            Self::Unsettled => "unsettled",
             Self::RunnerError => "runner_error",
         }
     }
@@ -248,6 +253,7 @@ impl StopReason {
             "capacity_candidate_overflow" => Some(Self::Capacity(CapacityKind::CandidateOverflow)),
             "usage" => Some(Self::Usage),
             "need_skip_liveness" => Some(Self::NeedSkipLiveness),
+            "unsettled" => Some(Self::Unsettled),
             "runner_error" => Some(Self::RunnerError),
             _ => None,
         }

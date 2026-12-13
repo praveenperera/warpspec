@@ -1082,7 +1082,7 @@ mod tests {
         );
         // a runner stop where warpspec cannot tell what TLC answers is a sound refusal, and
         // any other runner stop (the engines disagreeing, a runner that died) a fault
-        let unknown = r#"{"result":"stopped","exit_code":1,"cpu_backend":null,"error":{"kind":"runner","message":"Invariant Inv is violated: whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"}}"#;
+        let unknown = r#"{"result":"stopped","exit_code":1,"cpu_backend":null,"error":{"kind":"runner","message":"Invariant Inv is violated: whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints initial states or successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"}}"#;
         let run = parse_warpspec(unknown, Some(1), rustc);
         assert_eq!(run.outcome, Outcome::Unanswered(Unanswered::Refused));
         assert!(run.detail.contains("is not known"), "{}", run.detail);

@@ -296,12 +296,11 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
     for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &unordered) {
         let at = format!("trace limit on {run:?}: {v}");
         match run {
-            // the interpreter reaches the deadlock but no trace to it within the limit, which
-            // the POSTCONDITION reads
+            // the interpreter reaches the deadlock but holds more states than the limit, so
+            // it gives no trace to the stop, which stops the run as the compiled search does
             Run::Interp => {
-                let untraced =
-                    "the continued search has no trace it could verify, within --trace-limit";
-                assert_stop(&at, code, &v, "generation", untraced, false)
+                let untraced = "The search could not give the requested trace to where TLC's -continue stops within --trace-limit";
+                assert_stop(&at, code, &v, "runner", untraced, false)
             }
             Run::JitCompact | Run::JitSpill => {
                 assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false)

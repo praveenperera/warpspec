@@ -412,7 +412,8 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
 /// set, and read each variable as the model holds it. `LazyCupReplay` stores the constant
 /// lazy `(SUBSET {1}) \cup (SUBSET {2})`, which a printed state cannot carry: TLC's replay
 /// raises testing `2` against it (exit 75), where reading it listed skipped to the later
-/// Assert (exit 14), so the run stops rather than guess. An ALIAS reads a variable holding
+/// Assert (exit 14), so a compiled run stops rather than guess, and tier 0, which holds the
+/// lazy union as TLC does, gives TLC's error. An ALIAS reads a variable holding
 /// an interval, and the primed `s'` of a function keyed by a set, as the model holds them:
 /// TLC prints `{1, 2}` for `s \cup {}` and `{{1}}` for `DOMAIN s'`. TLC 2.19's answers, from
 /// `tla2tools.jar`
@@ -428,6 +429,23 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        // tier 0 holds the lazy union as TLC does and gives TLC's answer: the error, the
+        // trace to v = 1, and 3 states generated, 2 distinct, depth 2
+        if tier0_on(at) {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            let shown: Vec<(&Value, &Value)> = trace
+                .iter()
+                .map(|s| (&s["tla"]["v"], &s["tla"]["s"]))
+                .collect();
+            let s = json!("{{}, {1}, {2}}");
+            assert_eq!(shown, [(&json!("0"), &s), (&json!("1"), &s)], "{at}: {v}");
+            assert_eq!(stopped_counts(v), (3, 2, 2), "{at}: {v}");
+            return;
+        }
         assert_eq!(code, Some(1), "{at}: {v}");
         assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
@@ -452,14 +470,10 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\n{alias}\n====\n"
         );
         check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            // tier 0 prints an interval as TLC does, `1..2`, which the ALIAS's evaluation does
-            // not read back yet: it reports the ALIAS's error and prints the variables
-            if name == "AliasInterval" && at.contains(AUTO_COLD) {
-                assert!(v["alias"]["error"].is_string(), "{at}: {v}");
-                return;
-            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["result"], "violation", "{at}: {v}");
+            // TLC: 2 distinct, 2 generated, depth 2
+            assert_eq!(stopped_counts(v), (2, 2, 2), "{at}: {v}");
             let trace = v["trace"].as_array().expect("trace");
             assert_eq!(trace.len(), 2, "{at}: {v}");
             for (state, shown) in trace.iter().zip(shown) {
@@ -491,14 +505,10 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\n{alias}\n====\n"
         );
         check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-            // tier 0 prints an interval as `1..2`, which `--eval-alias` does not parse yet
-            if name == "AliasEnabledInterval" && at.contains(AUTO_COLD) {
-                assert!(v["alias"]["error"].is_string(), "{at}: {v}");
-                return;
-            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["result"], "violation", "{at}: {v}");
             assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+            assert_eq!(stopped_counts(v), (2, 2, 2), "{at}: {v}");
             let trace = v["trace"].as_array().expect("trace");
             assert_eq!(trace.len(), 2, "{at}: {v}");
             assert_eq!(

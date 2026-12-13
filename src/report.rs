@@ -1109,7 +1109,7 @@ fn found_json(f: &Found) -> Value {
         "states": f.states,
         "depth": f.depth,
         "trace": f.trace,
-        "trace_error": f.trace_error,
+        "trace_error": f.trace_error.as_ref().map(crate::outcome::TraceGap::message),
     })
 }
 

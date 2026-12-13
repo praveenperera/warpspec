@@ -150,6 +150,9 @@ pub enum FallbackTrigger {
     /// An invariant failed to evaluate on a successor, and the run cannot tell what TLC's
     /// replay of the step raises first, which gives TLC's exit
     InvariantReplay,
+    /// The compiled pipeline stopped where TLC's answer hangs on how TLC splits `Next` into
+    /// actions or which traces its `-continue` prints, which only the interpreter models
+    Unsettled,
 }
 
 impl FallbackTrigger {
@@ -157,7 +160,7 @@ impl FallbackTrigger {
     /// than answer the check with no limit, as the compiled pipeline reached no verdict
     pub const fn bounded(self) -> bool {
         match self {
-            Self::GeneratorRefused | Self::EncodingOverflow => false,
+            Self::GeneratorRefused | Self::EncodingOverflow | Self::Unsettled => false,
             Self::NextErrorClass | Self::InvariantReplay => true,
         }
     }

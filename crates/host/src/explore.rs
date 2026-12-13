@@ -1476,7 +1476,7 @@ fn search<P: Spec>(
                                     (_, NextOverflow::None) => Rebuild::Clean,
                                     (_, NextOverflow::Unknown) => Rebuild::Unknown,
                                     (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })) => {
-                                        let same = slot <= k || names.get(slot as usize) == names.get(k as usize);
+                                        let same = trace::Reach::of(names, slot, k) != trace::Reach::Skipped;
                                         match (same, Raised::of(Some(fault))) {
                                             (false, _) => Rebuild::Clean,
                                             (true, Some(r)) => Rebuild::Raised(r),
@@ -1501,6 +1501,10 @@ fn search<P: Spec>(
                         let cap = rebuild_cap(P::meta().slot_names, &chunk.succ[e.first..e.first + e.len], e, stop_slot, max_set_size);
                         if cap != Rebuild::Clean {
                             match stop.failure {
+                                // TLC keeps a false invariant's verdict, but the error it
+                                // throws printing the trace to an invariant's own error ends
+                                // the run before the replay that gives its exit and totals
+                                Failure::Invariant(code) if code & warpspec_abi::INV_EVAL_ERROR != 0 => stop.rebuild = Rebuild::Unknown,
                                 Failure::Invariant(_) => stop.rebuild = cap,
                                 Failure::Action { .. } => {
                                     dump.first = FirstStop::Unplaced;

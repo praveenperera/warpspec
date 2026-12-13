@@ -201,6 +201,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 )
 .write_bytes(StopReason::Usage.as_wire().as_bytes())
 .write_bytes(StopReason::NeedSkipLiveness.as_wire().as_bytes())
+.write_bytes(StopReason::Unsettled.as_wire().as_bytes())
 .write_bytes(StopReason::RunnerError.as_wire().as_bytes())
 .write_bytes(CheckerCauseKind::Deadlock.as_wire().as_bytes())
 .write_bytes(CheckerCauseKind::EncodingOverflow.as_wire().as_bytes())

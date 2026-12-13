@@ -578,8 +578,8 @@ pub enum TraceRebuild {
     /// could pass TLC's trace-rebuild cap)
     Unknown,
     /// Whether TLC recovers an earlier state of the trace by its fingerprint is unknown: under
-    /// VIEW or SYMMETRY it fingerprints a pruned successor the search never did, or Next
-    /// generates more successors there than TLC's `StateVec` cap
+    /// VIEW or SYMMETRY it fingerprints a pruned initial state or successor the search never
+    /// did, or Next generates more successors there than TLC's `StateVec` cap
     RecoverUnknown,
 }
 
@@ -625,6 +625,26 @@ impl ExpandFrom {
     pub(crate) fn now<P: Spec>() -> Self {
         Self(writes_registers::<P>().then(crate::rt::snapshot))
     }
+
+    /// `f`, which expands a state again, run from these registers and printing nothing: a
+    /// register the expansion wrote is read again as it read it, and writes on where it
+    /// wrote, so a slot reads what a sibling before it wrote. The registers are left as they
+    /// were before
+    pub(crate) fn again<T>(&self, f: impl FnOnce() -> T) -> T {
+        let after = self.0.as_ref().map(|r| {
+            let after = crate::rt::snapshot();
+            crate::rt::restore(r);
+            after
+        });
+        let was = crate::rt::mute(if after.is_some() { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+        crate::rt::expand_begin();
+        let out = f();
+        crate::rt::mute(was);
+        if let Some(r) = &after {
+            crate::rt::restore(r);
+        }
+        out
+    }
 }
 
 /// Whether the build that overflowed from `s`, the first in Next's order, is a successor TLC
@@ -642,21 +662,8 @@ pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
 /// The build that overflowed from `s`, the first in Next's order, found by expanding `s` again
 /// as [`overflow_counts`] does
 pub(crate) fn overflow_build<P: Spec>(s: &P::St, from: &ExpandFrom) -> Option<OverflowAction> {
-    let after = from.0.as_ref().map(|r| {
-        let after = crate::rt::snapshot();
-        crate::rt::restore(r);
-        after
-    });
-    // writes on where the expansion wrote, so a slot reads what a sibling before it wrote, as
-    // `trace::overflow_from` names the action of a behavior's last state
-    let was = crate::rt::mute(if after.is_some() { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::expand_begin();
-    let action = P::overflow_action(s, crate::trace::PrunedChecks::Unchecked);
-    crate::rt::mute(was);
-    if let Some(r) = &after {
-        crate::rt::restore(r);
-    }
-    action
+    // as `trace::overflow_from` names the action of a behavior's last state
+    from.again(|| P::overflow_action(s, crate::trace::PrunedChecks::Unchecked))
 }
 
 /// Whether TLC counts the build `action` names as generated before it fails
@@ -1789,10 +1796,10 @@ pub(crate) fn traced<P: Spec>(
         } else {
             exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, threads, t.trace_limit))
         };
-        // TLC recovers the states before the last step by fingerprint, before it prints any
-        // of them or meets the last step
+        // TLC recovers the states before the last step by fingerprint, the first among Init's,
+        // before it prints any of them or meets the last step
         if let Ok(p) = &found
-            && !p.fingerprint_steps().iter().all(|r| r.clean(t.max_set_size))
+            && !trace::tlc_recovers::<P>(p, t.max_set_size)
         {
             stop.rebuild = Some(TraceRebuild::RecoverUnknown);
         }

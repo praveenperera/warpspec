@@ -1195,8 +1195,8 @@ pub struct Found {
     pub trace: Option<Value>,
     /// The trace as TLC prints it
     pub trace_text: Option<String>,
-    /// Why the trace search found no trace
-    pub trace_error: Option<String>,
+    /// Why the search shows no trace
+    pub trace_error: Option<TraceGap>,
     /// Where the search first met one: the level it expanded, the place in that level of
     /// the state it expanded, and the order Next emitted it among that state's successors,
     /// kept or pruned
@@ -1208,6 +1208,42 @@ pub struct Found {
     /// Where this failure sits against the one TLC's `-continue` stops at, when the runner
     /// replayed the search in one worker's order to find that stop
     pub placed: Option<Placed>,
+}
+
+/// Why a `--continue` search shows no trace for a failure it found
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TraceGap {
+    /// The trace is one TLC recovers as the search found it, but it ends at a pruned
+    /// successor holding a value warpspec cannot print: there is no trace to show, and so
+    /// none to mistake for TLC's
+    Unprintable(String),
+    /// The trace search could not find or check the trace, such as past `--trace-limit`
+    Failed(String),
+}
+
+impl TraceGap {
+    /// The gap from a failure the runner reported: its `trace_error` message, and whether it
+    /// marked the trace one it cannot print (`trace_unprintable`)
+    fn of(v: &Value) -> Option<Self> {
+        let message = v.get("trace_error")?.as_str()?.to_string();
+        Some(match v.get("trace_unprintable") {
+            Some(Value::Bool(true)) => Self::Unprintable(message),
+            _ => Self::Failed(message),
+        })
+    }
+
+    /// Why there is no trace, as the runner said
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unprintable(m) | Self::Failed(m) => m,
+        }
+    }
+}
+
+impl std::fmt::Display for TraceGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
 }
 
 /// Where a `--continue` failure sits against the first failure TLC's `-continue` stops at, in
@@ -1571,6 +1607,10 @@ pub enum StopKind {
     /// A level failed past the CPU search's replay limit under `--compact`, `--spill` or
     /// several threads, so warpspec cannot recount TLC's totals at the failure and reports none
     RecountLimit,
+    /// The compiled pipeline cannot tell TLC's answer, which hangs on what only the
+    /// interpreter models, such as how TLC splits `Next` into actions or which traces its
+    /// `-continue` prints; the default check hands it to tier 0
+    Unsettled,
     /// The runner failed in a way the CLI does not recognise
     Runner,
 }
@@ -1592,7 +1632,8 @@ impl StopKind {
             Self::GpuUnavailable => warpspec_abi::StopKind::GpuUnavailable,
             Self::Capacity => warpspec_abi::StopKind::Capacity,
             Self::RecountLimit => warpspec_abi::StopKind::RecountLimit,
-            Self::Runner => warpspec_abi::StopKind::Runner,
+            // the wire and exit keep a runner stop's, which only the hand-off tells apart
+            Self::Unsettled | Self::Runner => warpspec_abi::StopKind::Runner,
         }
     }
 
@@ -2545,6 +2586,7 @@ fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
                 .into(),
             false,
         ),
+        StopReason::Unsettled => (Stop::new(StopKind::Unsettled, msg()).into(), false),
         StopReason::RunnerError => (Stop::new(StopKind::Runner, msg()).into(), false),
     }
 }
@@ -3339,9 +3381,9 @@ fn interrupted<'a>(
         return None;
     }
 
-    let refuse = |why: &str| {
+    let refuse = |kind: StopKind, why: &str| {
         Verdict::Stopped(Stop::new(
-            StopKind::Runner,
+            kind,
             format!("{why} The search stopped without a verdict."),
         ))
     };
@@ -3363,6 +3405,7 @@ fn interrupted<'a>(
         return Some(Interrupted {
             at: StoppedAt {
                 verdict: refuse(
+                    StopKind::Runner,
                     "The search could not establish the order of failures at a possible runtime effect.",
                 ),
                 trace: None,
@@ -3374,15 +3417,18 @@ fn interrupted<'a>(
     };
     let mut verdict = match &stop {
         Verdict::EncodingLimit(OverflowSite::Invariant(name)) if let Some(s) = invariant(name) => {
-            refuse(&format!(
-                "Invariant {} reached an unsupported runtime effect.",
-                s.detail
-            ))
+            refuse(
+                StopKind::Runner,
+                &format!(
+                    "Invariant {} reached an unsupported runtime effect.",
+                    s.detail
+                ),
+            )
         }
         Verdict::EncodingLimit(OverflowSite::Next { site: Some(id), .. })
             if let Some(s) = action(*id) =>
         {
-            refuse(&format!("{}.", s.detail))
+            refuse(StopKind::Runner, &format!("{}.", s.detail))
         }
         // where a real error or ordinary overflow was first, keep its classification
         // and let the caller widen or explain that failure as usual
@@ -3446,19 +3492,32 @@ fn interrupted<'a>(
             Some(Value::Bool(true)) if f.trace.is_some() && f.trace_text.is_some() => {
                 verified = Some(f);
             }
+            // a trace TLC recovers, ending at a value warpspec cannot print, which the check
+            // reports without --continue too: the ordered replay placed the stop and its
+            // totals, and with no trace there is none to mistake for TLC's, while a
+            // POSTCONDITION that reads one stops on its own. Any other trace the search could
+            // not find or check stops the run
+            Some(Value::Bool(false))
+                if f.trace.is_none()
+                    && f.trace_text.is_none()
+                    && matches!(f.trace_error, Some(TraceGap::Unprintable(_))) => {}
             // a requested trace the ordered search could not confirm leads to TLC's stop may
             // end at another state of the stop's kind, which the POSTCONDITION would read too
             _ => {
                 pruned = None;
                 raised = None;
-                verdict = refuse(&format!(
-                    "The ordered search could not verify the requested trace for the earlier {}.",
-                    if matches!(verdict, Verdict::Deadlock) {
-                        "deadlock"
-                    } else {
-                        "error"
-                    }
-                ));
+                // the interpreter rebuilds the trace through TLC's own actions
+                verdict = refuse(
+                    StopKind::Unsettled,
+                    &format!(
+                        "The ordered search could not verify the requested trace for the earlier {}.",
+                        if matches!(verdict, Verdict::Deadlock) {
+                            "deadlock"
+                        } else {
+                            "error"
+                        }
+                    ),
+                );
             }
         }
     }
@@ -3670,7 +3729,7 @@ fn found_of(v: &Value) -> Option<Found> {
         depth,
         trace: v.get("trace").filter(|t| t.is_array()).cloned(),
         trace_text: text("text").map(|t| t.trim_end().to_string()),
-        trace_error: text("trace_error"),
+        trace_error: TraceGap::of(v),
         first: v.get("first").and_then(|f| {
             let at = |i: usize| f.get(i).and_then(Value::as_u64);
             Some((at(0)?, at(1)?, at(2)?))
@@ -4636,7 +4695,9 @@ mod tests {
         let Verdict::Stopped(stop) = out.verdict else {
             panic!("unverified deadlock trace: {:?}", out.verdict)
         };
-        assert_eq!(stop.kind, StopKind::Runner);
+        // the default check hands it to tier 0, which rebuilds the trace through TLC's actions
+        assert_eq!(stop.kind, StopKind::Unsettled);
+        assert_eq!(stop.kind.exit_code(), 1);
         assert!(
             stop.message
                 .contains("could not verify the requested trace for the earlier deadlock"),
@@ -4644,6 +4705,67 @@ mod tests {
             stop.message
         );
         assert!(out.trace.is_none() && out.trace_text.is_none());
+    }
+
+    /// A stop the ordered replay placed, whose trace ends at a pruned successor holding a value
+    /// warpspec cannot print (`trace_unprintable`), keeps its verdict and totals, traceless;
+    /// any other trace the search could not find, such as past `--trace-limit`, stops the run
+    #[test]
+    fn continued_stop_keeps_its_verdict_only_with_an_unprintable_trace() {
+        let summary = |gap: &str| {
+            serde_json::json!({
+                "init":1,"distinct":1,"generated_all":2,"depth":1,"seconds":0.01,
+                "status":"violations","violations":[
+                    serde_json::from_str::<Value>(&format!(
+                        r#"{{"kind":"deadlock","name":null,"states":1,"depth":1,
+                            "trace":null,"text":null,{gap}
+                            "tlc_cutoff":"stop","stop_trace":false,
+                            "stopped_bfs":{{"generated":2,"distinct":1,"depth":1,"queue":0}}}}"#
+                    ))
+                    .expect("a violation")
+                ]
+            })
+            .to_string()
+        };
+        let out = parse_for_model(
+            false,
+            &summary(
+                r#""trace_error":"the pruned successor's y cannot be printed","trace_unprintable":true,"#,
+            ),
+            "",
+            &[],
+        );
+        assert!(
+            matches!(out.verdict, Verdict::Deadlock),
+            "{:?}",
+            out.verdict
+        );
+        assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 11);
+        assert!(out.trace.is_none() && out.trace_text.is_none());
+        let Some(StopTotals::Interrupted(ref stop)) = out.stopped_bfs else {
+            panic!("the stop's totals: {:?}", out.stopped_bfs)
+        };
+        assert_eq!(
+            (
+                stop.totals.generated,
+                stop.totals.distinct,
+                stop.totals.queue
+            ),
+            (2, 1, 0)
+        );
+        for gap in [
+            r#""trace_error":"the trace search passed --trace-limit (2 states)","#,
+            r#""trace_error":"the trace search passed --trace-limit (2 states)","trace_unprintable":false,"#,
+        ] {
+            let out = parse_for_model(false, &summary(gap), "", &[]);
+            assert!(
+                matches!(out.verdict, Verdict::Stopped(_)),
+                "{gap}: {:?}",
+                out.verdict
+            );
+            assert_eq!(out.verdict.exit_code(Mode::Exhaustive), 1, "{gap}");
+            assert!(out.trace.is_none() && out.trace_text.is_none());
+        }
     }
 
     #[test]

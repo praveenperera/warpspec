@@ -63,7 +63,9 @@ fn a_fingerprint_assumption_fails_as_in_tlc() {
 }
 
 /// TLC fingerprints a model value by the number SANY gave its name (TLC 2026.11.28 passes,
-/// exit 0) and fails on `Nat` (exit 10); warpspec knows neither, so it refuses both
+/// exit 0) and fails on `Nat` (exit 10, before any state); the compiled tiers know neither,
+/// so they refuse both, and tier 0 refuses the model value but fails the `Nat` ASSUME as TLC
+/// does
 #[test]
 fn a_fingerprint_warpspec_cannot_compute_is_refused() {
     assert_verdict(
@@ -73,13 +75,14 @@ fn a_fingerprint_warpspec_cannot_compute_is_refused() {
         &[],
         Verdict::Refused,
     );
-    assert_verdict(
-        "Nat",
-        &spec("ASSUME TLCFP(Nat) # 0"),
-        CFG,
-        &[],
-        Verdict::Refused,
-    );
+    let nat = spec("ASSUME TLCFP(Nat) # 0");
+    assert_verdict_past("Nat", &nat, CFG, &[], Verdict::Refused, Verdict::Error(10));
+    for (at, (code, v)) in check_modes(&nat, CFG, &[], AUTO_COLD) {
+        assert_eq!(code, Some(10), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "assumption", "{at}: {v}");
+        // TLC stops checking the ASSUMEs before it computes any state
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+    }
 }
 
 /// A state's fingerprint: `1..2`, then `{2}`, which TLC 2026.11.28 reports violating Inv in

@@ -1200,7 +1200,7 @@ fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
     let why = match (&draft.stopped_bfs, unknown) {
         (Some(StopTotals::Unknown(why)), _) => Some(why.clone()),
         (_, Some(crate::outcome::TraceRebuild::RecoverUnknown)) => Some(
-            "whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"
+            "whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints initial states or successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"
                 .to_string(),
         ),
         (_, Some(_)) => Some(

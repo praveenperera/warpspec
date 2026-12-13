@@ -467,6 +467,20 @@ impl HostStop {
         }
     }
 
+    /// TLC's verdict hangs on what the model does not record, such as how TLC splits `Next`
+    /// into actions or whether it prints a counterexample as the search found it
+    pub(crate) fn unsettled(message: impl Into<String>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::Unsettled,
+            message: message.into(),
+            hint: None,
+            atom: None,
+            initial: false,
+            errors: 0,
+            invariant: None,
+        }
+    }
+
     pub(crate) fn need_skip_liveness(message: impl Into<String>) -> Self {
         Self {
             reason: warpspec_abi::StopReason::NeedSkipLiveness,

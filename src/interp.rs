@@ -583,9 +583,10 @@ pub(crate) fn race(
 }
 
 /// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead, and
-/// how: the generator refused the spec, or the runner met a value its encoding cannot hold,
-/// which it reports as TLC's evaluation error since it cannot tell the two apart, and the
-/// interpreter checks it with no limit; or the runner met an error computing a successor,
+/// how: the generator refused the spec, the runner stopped where TLC's answer hangs on its
+/// split of Next into actions or on the traces its -continue prints, or it met a value its
+/// encoding cannot hold, which it reports as TLC's evaluation error since it cannot tell the
+/// two apart, and the interpreter checks it with no limit; or the runner met an error computing a successor,
 /// which it cannot tell from a standard-module exception (TLC's exit 255), or an invariant
 /// that failed to evaluate on a successor where it cannot tell what TLC's replay of the step
 /// raises first in a breadth-first check, which gives the exit, and the interpreter tells
@@ -595,6 +596,13 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
         Verdict::Stopped(s) if s.kind == StopKind::Generation => {
             Some((refusal(&s.message), FallbackTrigger::GeneratorRefused))
         }
+        Verdict::Stopped(s) if s.kind == StopKind::Unsettled => Some((
+            format!(
+                "the compiled pipeline could not settle TLC's answer ({})",
+                first_line(&s.message)
+            ),
+            FallbackTrigger::Unsettled,
+        )),
         Verdict::EncodingLimit(_) => Some((
             "the compiled model's state encoding overflowed".to_string(),
             FallbackTrigger::EncodingOverflow,
@@ -677,6 +685,7 @@ fn same_error(trigger: FallbackTrigger, v: &Verdict, found: &Verdict) -> bool {
         (
             FallbackTrigger::GeneratorRefused
             | FallbackTrigger::EncodingOverflow
+            | FallbackTrigger::Unsettled
             | FallbackTrigger::NextErrorClass
             | FallbackTrigger::InvariantReplay,
             _,
@@ -1563,6 +1572,18 @@ fn run(
                 },
                 None,
             ),
+            // a requested trace past --trace-limit leaves the stop unverified, which stops
+            // the run without a verdict or totals, as a compiled search's does
+            Settled::Stopped(_) if !opts.no_trace && past_limit => {
+                return Err(Stop::new(
+                    StopKind::Runner,
+                    format!(
+                        "The search could not give the requested trace to where TLC's -continue stops within --trace-limit ({} states). The search stopped without a verdict.",
+                        opts.trace_limit.unwrap_or_default()
+                    ),
+                )
+                .with_hint("raise --trace-limit, or pass --no-trace"));
+            }
             Settled::Stopped(at) => {
                 let at = *at;
                 totals = at.stop.map(StopTotals::Interrupted);

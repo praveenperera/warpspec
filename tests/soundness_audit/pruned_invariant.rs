@@ -385,6 +385,22 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} {mode:?} {backend}: {v}");
                 assert_eq!(code, Some(bfs_want), "{what}");
+                // TLC's -continue stops at the Assert with 2 generated and 1 distinct, at depth
+                // 1, and prints x = 0 before it fails recovering the pruned successor; warpspec,
+                // which cannot print its `y` either, keeps the verdict and totals, traceless
+                if name == "PrunedLazy" && mode.iter().any(|a| a == "--continue") {
+                    let s = ["stats", "stopped_bfs", "compiled_bfs"]
+                        .into_iter()
+                        .map(|k| &v[k])
+                        .find(|s| !s.is_null())
+                        .unwrap_or_else(|| panic!("{what}"));
+                    assert_eq!(
+                        (&s["generated"], &s["distinct"], &s["depth"]),
+                        (&2.into(), &1.into(), &1.into()),
+                        "{what}"
+                    );
+                    assert!(v["trace"].is_null(), "{what}");
+                }
             }
             let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "2".into()]);
             assert_eq!(code, Some(76), "{name} dfid {backend}: {v}");
