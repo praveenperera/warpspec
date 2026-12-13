@@ -513,3 +513,27 @@ impl Values {
         Ok(Val::tuple(fields))
     }
 }
+
+impl Values {
+    pub fn count(&self, b: &mut BlockBuilder<'_, '_>, mult: crate::stage::Mult) -> R<Val> {
+        use crate::stage::Mult;
+        match mult {
+            Mult::Const(n) => Ok(Val::u32(n)),
+            Mult::Runtime(c, factors) => {
+                // two capped factors fit in a u64; zero is the packed overflow sentinel
+                let cap = Val::u64(warpspec_abi::MULT_CAP_I64 as u64);
+                let clamp = |x| Val::intrinsic(Intrinsic::Min, vec![x, cap.clone()]);
+                let product = b.let_val("product", Val::u64(c))?;
+                for factor in factors {
+                    let x = self.value(&factor, Ty::Int(Int::I64))?.cast(Int::U64)?;
+                    b.assign_local(&product, clamp(product.get().wrapping_mul(clamp(x)?)?)?)?;
+                }
+                Val::select(
+                    product.get().ge(cap)?,
+                    Val::u32(0),
+                    product.get().cast(Int::U32)?,
+                )
+            }
+        }
+    }
+}

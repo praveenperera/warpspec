@@ -115,12 +115,28 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                 };
                 let bits = f.param("out", array(ns.div_ceil(64).max(1)), Pass::RefMut)?;
                 let mut b = f.body();
-                let vars = Values::bind(&mut b, s.get(), &l.state_stmts)?;
+                let active = |k: usize| match name {
+                    "live_init" => l.inits.iter().any(|(_, i)| *i == k),
+                    "live_tableau" => {
+                        l.init_only.get(k) != Some(&true) && l.tableau_atoms.contains(&k)
+                    }
+                    _ => true,
+                };
+                let roots: Vec<_> = l
+                    .state
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| active(*k))
+                    .map(|(_, (h, _))| h.as_str())
+                    .collect();
+                let vars = Values::bind(
+                    &mut b,
+                    s.get(),
+                    &crate::emit::needed(&l.state_stmts, &roots),
+                )?;
                 for (k, (h, _)) in l.state.iter().enumerate() {
                     let only = l.init_only.get(k) == Some(&true);
-                    if name == "live_init" && !l.inits.iter().any(|(_, i)| *i == k)
-                        || name == "live_tableau" && (only || !l.tableau_atoms.contains(&k))
-                    {
+                    if !active(k) {
                         continue;
                     }
                     let mut cond = vars.cond(h)?;
@@ -140,7 +156,12 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
             let mut b = f.body();
             for (k, (stmts, h, _)) in l.step.iter().enumerate() {
                 let body = |b: &mut BlockBuilder<'_, '_>| {
-                    let vars = Values::transition(b, s.get(), Some(t.get()), stmts)?;
+                    let vars = Values::transition(
+                        b,
+                        s.get(),
+                        Some(t.get()),
+                        &crate::emit::needed(stmts, &[h]),
+                    )?;
                     set(b, &bits, k, vars.cond(h)?)
                 };
                 if l.real_only.get(k) == Some(&true) {
