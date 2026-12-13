@@ -703,19 +703,22 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
 #[test]
 fn assume_exit_stops_before_a_false_verdict() {
     let dir = tempfile::tempdir().unwrap();
-    for (setup, refusal) in [
-        (
-            r#"ASSUME TLCSet("exit", TRUE)"#,
-            Some("stopping the active checker"),
-        ),
+    use crate::harness::{AUTO_COLD, counts};
+    enum Exit {
+        Active,
+        Precomputed,
+        Ignored,
+    }
+    for (setup, exit) in [
+        (r#"ASSUME TLCSet("exit", TRUE)"#, Exit::Active),
         (
             r#"Stop == TLCSet("exit", TRUE)
 ASSUME Stop"#,
-            Some("before the checker started or during the assumption"),
+            Exit::Precomputed,
         ),
-        (r#"ASSUME TLCSet("exit", FALSE)"#, None),
-        (r#"ASSUME TLCSet("exit", 1)"#, None),
-        (r#"ASSUME TLCSet("exit", "TRUE")"#, None),
+        (r#"ASSUME TLCSet("exit", FALSE)"#, Exit::Ignored),
+        (r#"ASSUME TLCSet("exit", 1)"#, Exit::Ignored),
+        (r#"ASSUME TLCSet("exit", "TRUE")"#, Exit::Ignored),
     ] {
         let tla = format!(
             r#"---- MODULE ExitAssume ----
@@ -728,31 +731,41 @@ Inv == x < 2
 ====
 "#
         );
-        let cfg = if refusal.is_some() {
-            "INIT Init\nNEXT Next\nINVARIANT Inv\n"
-        } else {
-            "INIT Init\nNEXT Next\n"
+        let cfg = match exit {
+            Exit::Ignored => "INIT Init\nNEXT Next\n",
+            Exit::Active | Exit::Precomputed => "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         };
         for b in BACKENDS.into_iter().chain(["interp"]) {
             let (code, v) = check(dir.path(), "ExitAssume", &tla, cfg, b, &["--threads", "1"]);
             let at = format!("{setup} {b}: {v}");
-            if refusal.is_some() || b == "interp" {
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert!(
-                    v["stats"].is_null() && v["violation"].is_null() && v["trace"].is_null(),
-                    "{at}"
-                );
-                let why = v["error"]["message"].as_str().unwrap();
-                assert!(why.contains(r#"TLCSet("exit""#), "{at}");
-                if b != "interp"
-                    && let Some(reason) = refusal
-                {
-                    assert!(why.contains(reason), "{at}");
+            match exit {
+                Exit::Ignored => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(counts(&v), (4, 5, 4), "{at}");
+                    assert_eq!(v["stats"]["queue"], 0, "{at}");
                 }
-            } else {
-                assert_eq!(code, Some(0), "{at}");
-                assert_eq!(crate::harness::counts(&v), (4, 5, 4), "{at}");
+                Exit::Active if !matches!(b, AUTO_COLD | "interp") => {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    for k in ["stats", "violation", "trace", "runner"] {
+                        assert!(v[k].is_null(), "{at}");
+                    }
+                }
+                Exit::Active => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(counts(&v), (1, 1, 1), "{at}");
+                    assert_eq!(v["stats"]["queue"], 1, "{at}");
+                    assert!(v["trace"].is_null(), "{at}");
+                }
+                Exit::Precomputed => {
+                    assert_eq!(code, Some(12), "{at}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                    for k in ["generated", "distinct", "depth"] {
+                        assert_eq!(crate::support::stop_totals(&v)[k], 3, "{at}");
+                    }
+                    assert_eq!(crate::support::stop_totals(&v)["queue"], 0, "{at}");
+                    assert_eq!(v["trace"][2]["vars"]["x"], 2, "{at}");
+                }
             }
         }
     }

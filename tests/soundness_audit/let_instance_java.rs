@@ -755,11 +755,7 @@ Next == UNCHANGED x
             "{v}"
         );
         assert!(v["stats"].is_null(), "{v}");
-        let row = if cfg!(windows) { "1\r\n" } else { "1\n" };
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("before.csv")).unwrap(),
-            row
-        );
+        assert!(!dir.path().join("before.csv").try_exists().unwrap());
         assert!(!dir.path().join("after.csv").try_exists().unwrap());
     }
 }
