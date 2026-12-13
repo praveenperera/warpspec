@@ -899,7 +899,12 @@ fn symmetry_lir_uses_values_not_handle_order() {
             ])])])])
         };
         let intern = |n| u64::from(queue.arena.get().intern(&item(n)).unwrap().raw());
-        assert!(intern(order[0]) < intern(order[1]));
+        let first = intern(order[0]);
+        // ids count entries within each shard, not across the whole arena
+        for i in 0..4096 {
+            queue.arena.get().intern_int(i).unwrap();
+        }
+        assert!(first < intern(order[1]));
         let least = state(intern("p1"));
         let mut frontier = vec![state(module.meta.init[0])];
         let mut seen = Vec::new();
