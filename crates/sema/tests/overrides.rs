@@ -11,7 +11,8 @@ use warpspec_sema::{
     DeclId, JAVA_OVERRIDES, JAVA_STANDARD, JvmProfile, JvmProperties, Node, OverrideEntry,
     OverrideKind,
 };
-use warpspec_syntax::lower::parse_module;
+use warpspec_syntax::lower::{parse_module, spelling};
+use warpspec_syntax::standard_source;
 
 fn declaration(module: &str, name: &str) -> DeclId {
     DeclId {
@@ -43,10 +44,22 @@ fn unique_canonical_keys_round_trip_and_cover_shared_tables() {
         };
         assert_eq!(resolve(op.module, op.name, op.arity), expected, "{id:?}");
     }
-    assert_eq!(keys.len(), 167);
     for &(module, names) in JAVA_OVERRIDES {
         for &name in names {
             assert!(keys.contains(&(module, name)), "{module}!{name}");
+        }
+    }
+    for &id in Java::ALL {
+        let op = id.operator();
+        // the name-only table includes a register wrapper and omits two evaluation callbacks
+        match id {
+            Java::TlcGetAndSet => assert!(!id.direct()),
+            Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs => assert!(id.direct()),
+            _ => assert_eq!(
+                warpspec_sema::is_java_override(op.module, op.name),
+                id.direct(),
+                "{id:?}"
+            ),
         }
     }
     for &module in JAVA_STANDARD {
@@ -60,15 +73,17 @@ fn unique_canonical_keys_round_trip_and_cover_shared_tables() {
 
 #[test]
 fn bundled_declarations_match_catalog_signatures() {
-    let mut checked = 0;
-    for (module, source) in warpspec_modules::all() {
+    let modules: HashSet<_> = Java::ALL.iter().map(|id| id.operator().module).collect();
+    for module in modules {
+        let Some(source) = warpspec_modules::source(module).or_else(|| standard_source(module))
+        else {
+            assert!(matches!(module, "AnySet" | "TransitiveClosure"), "{module}");
+            continue;
+        };
         let ops = Java::ALL
             .iter()
             .map(|id| id.operator())
             .filter(|op| op.module == module);
-        if ops.clone().next().is_none() {
-            continue;
-        }
         let parsed = parse_module(module, source).unwrap();
         for op in ops {
             // these methods are only reached from other versions or local module copies
@@ -78,10 +93,19 @@ fn bundled_declarations_match_catalog_signatures() {
             ) {
                 continue;
             }
+            let name = spelling(op.name).unwrap_or(op.name);
+            if module == "Integers" && !matches!(name, "Int" | "-.") {
+                // the Integers class also exports the methods inherited from Naturals
+                assert!(!parsed.defs.iter().any(|d| d.name == name));
+                let origin = Java::lookup("Naturals", name).unwrap();
+                assert_eq!(op.arity, origin.operator().arity);
+                assert_eq!(op.effect, origin.operator().effect);
+                continue;
+            }
             let def = parsed
                 .defs
                 .iter()
-                .find(|d| d.name == op.name)
+                .find(|d| d.name == name)
                 .unwrap_or_else(|| panic!("{op:?}"));
             if (module, op.name) == ("Combinatorics", "factorial") {
                 // factorial[n] defines a nullary function value, not the unary Java operator
@@ -91,10 +115,22 @@ fn bundled_declarations_match_catalog_signatures() {
                 continue;
             }
             assert_eq!(def.params.len(), op.arity, "{op:?}");
-            checked += 1;
         }
     }
-    assert!(checked >= 95, "{checked}");
+}
+
+#[test]
+fn scoped_factorial_value_survives_the_unary_java_method() {
+    let entry = OverrideEntry {
+        module: Some("Combinatorics".into()),
+        name: "factorial".into(),
+        kind: OverrideKind::Value(Value::Int(7)),
+        order: 0,
+    };
+    let target = declaration("Combinatorics", "factorial");
+    let apply = |arity| resolve_override(&target, arity, (&entry).into(), OverrideClasses::BuiltIn);
+    assert_eq!(apply(0), ReplacedByCfg);
+    assert_eq!(apply(1), Native(Java::Factorial));
 }
 
 #[test]
