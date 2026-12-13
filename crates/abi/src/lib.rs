@@ -4,7 +4,9 @@
 //! Every packed bit-layout (`(count << 2) | outcome`), fault code, invariant code, search
 //! error bit, overflow site sentinel, stop reason, and MSL/CUDA/PTX constant definition lives
 //! here once so no two subsystems can silently drift, as does TLC's check order for each search
-//! mode ([`check_order`]), which every engine's checks follow.
+//! mode ([`check_order`]), which every engine's checks follow, and the single owner of a
+//! check's external effects across speculative runs, handoffs and postconditions
+//! ([`effect_gate`]).
 
 #![no_std]
 
@@ -13,12 +15,21 @@ extern crate std;
 
 pub mod check_order;
 pub mod codegen;
+pub mod effect_gate;
 pub mod fault;
 pub mod hash;
 pub mod packed;
 pub mod stop;
 
 pub use check_order::{InitPropCheck, check_init_props};
+pub use effect_gate::{
+    EffectCount, EffectEvent, EffectGate, EffectGateError, EffectPermission, EmitPermit,
+    ExternalEffect, Finalizers, Handoff, LedgerStatus, LiveAuthority, LiveExecutionPhase,
+    LiveGrant, LiveOwner, LiveStartupEffect, Observation, OrderedReplay, PostconditionRun,
+    ReplayState, ReuseBlockedReason, RunEnding, SpeculativeEffect, SpeculativeLedger,
+    SpeculativeReuseProof, StartupCommitted, StartupDirective, StartupEffectSummary, StartupPhase,
+    StartupRecord, StartupStatus, can_reuse_speculative,
+};
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
     FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK,
