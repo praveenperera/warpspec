@@ -474,7 +474,7 @@ fn install_ready(ready: Ready) -> Result<()> {
     let hosts = artifact.model.hosts(image_meta.runtime.then(runtime));
     let meta = &desc.meta;
     // the code's own VIEW flags, which its description must not drop
-    let (view, init_error) = (image_meta.view, image_meta.view_init_error);
+    let (view, init_error) = (image_meta.view, image_meta.view_init_error());
     if (view, init_error) != (meta.view, meta.view_init_error) {
         return Err(eyre!("the model's VIEW and its description's disagree"));
     }
@@ -576,7 +576,10 @@ fn install_ready(ready: Ready) -> Result<()> {
         action_fault: jit._live.as_ref().and_then(LiveModel::step_fault_entry),
         // under a VIEW only: the runner tests the tableaux's atoms alone on each successor
         live_tableau: if view { live_tableau } else { None },
-        init_error: leak_str(&image_meta.init_error),
+        init_error: leak_str(match &image_meta.init_stop {
+            Some(warpspec_lir::ir::InitStop::Eval(why)) => why,
+            _ => "",
+        }),
         runtime: match &meta.runtime {
             Some(rt) => Box::leak(Box::new(ModelRuntime {
                 install: Some(rt_install),
@@ -646,7 +649,10 @@ fn install_ready(ready: Ready) -> Result<()> {
             _ => std::ptr::null(),
         },
         init_at,
-        init_constraint_error: leak_str(&image_meta.init_constraint_error),
+        init_constraint_error: leak_str(match &image_meta.init_stop {
+            Some(warpspec_lir::ir::InitStop::Constraint(why)) => why,
+            _ => "",
+        }),
         decode_overflow_var: Some(decode_overflow_var),
         overflow_next: Some(overflow_next),
         live_safety_sinks: match &meta.liveness {

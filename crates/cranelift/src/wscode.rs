@@ -32,7 +32,8 @@ use crate::{LiveImage, ModelImage};
 /// `FAULT_MODULE` and its meta `init_constraint_error`; 4 to 6 named other sink layouts, so an
 /// image written with any of them is rebuilt. 9 adds private calls within an image
 /// 10 assigns stable import IDs and checks the import table hash
-pub const FORMAT: u32 = 10;
+/// 11 stores a single optional initial stop in the metadata
+pub const FORMAT: u32 = 11;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

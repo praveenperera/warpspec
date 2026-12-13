@@ -1231,6 +1231,7 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop>
 fn stop(f: Fault) -> Stop {
     match f {
         Fault::MaybeEval(w) => Stop::MaybeEval(w),
+        Fault::EffectRequired => Stop::Unsupported(f.to_string()),
         Fault::Unsupported(w) => Stop::Unsupported(w),
         Fault::Eval(w)
         | Fault::Sourced(w)
@@ -3212,7 +3213,7 @@ impl<'m, 'p> Search<'m, 'p> {
         buf.iter_mut().for_each(|x| *x = None);
         if let Err(f) = res {
             let (message, cause) = match (f.fault, &f.partial) {
-                (Fault::Unsupported(w), _) => return Err(Fault::Unsupported(w)),
+                (f @ (Fault::EffectRequired | Fault::Unsupported(_)), _) => return Err(f),
                 (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
                 (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), Some(_)) => {
                     (why, NextCause::Incomplete)
@@ -5448,7 +5449,13 @@ impl<'m, 'p> Search<'m, 'p> {
                 // an incomplete successor, or a result outside TLC's integers, which no run
                 // against TLC has shown the replay's exit for
                 (Fault::Eval(_) | Fault::Sourced(_) | Fault::Undefined(_), Some(_))
-                | (Fault::Overflow(_) | Fault::Unsupported(_) | Fault::MaybeEval(_), _) => None,
+                | (
+                    Fault::Overflow(_)
+                    | Fault::EffectRequired
+                    | Fault::Unsupported(_)
+                    | Fault::MaybeEval(_),
+                    _,
+                ) => None,
             };
             return match (&phase, kind) {
                 (ReplayPhase::Checking { queued: 0 }, Some(kind)) => Ok(Replay::Raised {
@@ -5456,7 +5463,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     kind: Some(kind),
                 }),
                 _ => Err(match f.fault {
-                    u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+                    u if u.is_refusal() => u,
                     _ => Fault::unsupported(
                         "an error computing a successor in TLC's replay of the step an \
                          invariant failed to evaluate on, after a successor TLC may check after \
@@ -5498,7 +5505,7 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         let on_false = self.replay_false();
         let placed = |f: Fault| match f {
-            u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+            u if u.is_refusal() => u,
             f => refused(&f),
         };
         let stop = |met| {
@@ -6179,7 +6186,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(_) => {}
                 // TLC never generates an action after the match's
                 Err(f) if matched.is_some() && f.split.is_some() && f.split != matched => {
-                    if matches!(f.fault, Fault::Unsupported(_) | Fault::MaybeEval(_)) {
+                    if f.fault.is_refusal() {
                         return Err(f.fault);
                     }
                 }
@@ -6346,7 +6353,7 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(_) => {}
             // TLC never generates an action after the match's
             Err(f) if split.is_some() && f.split.is_some() && f.split != split => {
-                if matches!(f.fault, Fault::Unsupported(_) | Fault::MaybeEval(_)) {
+                if f.fault.is_refusal() {
                     return Err(f.fault);
                 }
             }
@@ -6828,7 +6835,7 @@ fn expanded(states: usize) -> ExpandedState {
 /// The refusal of a trace whose recovery raised `f`, which TLC raises recovering it too
 fn recovered_fault(f: Fault) -> Fault {
     match f {
-        u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+        u if u.is_refusal() => u,
         _ => recovery("an error"),
     }
 }

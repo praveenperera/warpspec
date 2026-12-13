@@ -2451,3 +2451,39 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
         );
     }
 }
+
+#[test]
+fn wire_preserves_one_initial_stop_and_rejects_conflicts() {
+    use warpspec_lir::{ir::InitStop, wire};
+
+    for stop in [
+        None,
+        Some(InitStop::View),
+        Some(InitStop::Eval("eval".into())),
+        Some(InitStop::Constraint("constraint".into())),
+    ] {
+        let mut builder = ModuleBuilder::new();
+        builder.set_init(1, vec![0], 1);
+        builder.meta_mut().view = true;
+        builder.meta_mut().init_stop = stop.clone();
+        builder
+            .add_bool_const("INIT_ERROR", stop == Some(InitStop::View))
+            .unwrap();
+        let module = builder.finish().unwrap();
+        let text = wire::to_string(&module, "model").unwrap();
+        assert_eq!(wire::from_str(&text, "model").unwrap().meta.init_stop, stop);
+        let mut input: serde_json::Value = serde_json::from_str(&text).unwrap();
+        input["meta"]["view_init_error"] = true.into();
+        input["meta"]["init_error"] = "eval".into();
+        assert!(wire::from_str(&input.to_string(), "model").is_err());
+        let mut input: serde_json::Value = serde_json::from_str(&text).unwrap();
+        input["meta"]["init_stop"] = serde_json::json!({"Eval":"a","Constraint":"b"});
+        assert!(wire::from_str(&input.to_string(), "model").is_err());
+        input["meta"]["init_stop"] = if stop == Some(InitStop::View) {
+            serde_json::Value::Null
+        } else {
+            "View".into()
+        };
+        assert!(wire::from_str(&input.to_string(), "model").is_err());
+    }
+}

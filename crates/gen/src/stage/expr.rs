@@ -65,20 +65,63 @@ pub(crate) enum QuantUse {
     Branches(bool),
 }
 
+/// A failed predicate check, distinct from both Boolean results
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuantFaultCode(u64);
+
+impl QuantFaultCode {
+    pub(super) fn encode(index: usize) -> crate::cv::R<Self> {
+        u64::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_add(2))
+            .map(Self)
+            .ok_or_else(|| crate::cv::Fault::unsupported("too many quantifier checks"))
+    }
+
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum QuantMode {
+    PredicateSearch {
+        all: bool,
+        checks: Vec<(QuantFaultCode, StageExpr)>,
+    },
+    BranchCount {
+        all: bool,
+    },
+}
+
+impl QuantMode {
+    pub(crate) fn all(&self) -> bool {
+        match self {
+            Self::PredicateSearch { all, .. } | Self::BranchCount { all } => *all,
+        }
+    }
+
+    pub(crate) fn checks(&self) -> &[(QuantFaultCode, StageExpr)] {
+        match self {
+            Self::PredicateSearch { checks, .. } => checks,
+            Self::BranchCount { .. } => &[],
+        }
+    }
+}
+
 /// A search whose first failed check returns its own result code
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct QuantLoop {
-    pub(crate) mode: QuantUse,
+    pub(crate) mode: QuantMode,
     pub(crate) open: StageExpr,
     pub(crate) cursors: Vec<Cursor>,
     pub(crate) statements: Vec<Stmt>,
-    pub(crate) checks: Vec<StageExpr>,
     pub(crate) answer: StageExpr,
 }
 
 impl fmt::Display for QuantLoop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (QuantUse::Predicate(all) | QuantUse::Branches(all)) = self.mode;
+        let all = self.mode.all();
         let init = u64::from(all);
         write!(f, "{{ let mut qr: u64 = {init}u64; if {} {{ ", self.open)?;
         for Cursor {
@@ -96,10 +139,10 @@ impl fmt::Display for QuantLoop {
             write!(f, "{stmt} ")?;
         }
         // the first failed check leaves the inner loop and stops all outer cursors
-        for (i, ok) in self.checks.iter().enumerate() {
-            write!(f, "if !({ok}) {{ qr = {}u64; break; }} ", i + 2)?;
+        for (code, ok) in self.mode.checks() {
+            write!(f, "if !({ok}) {{ qr = {}u64; break; }} ", code.get())?;
         }
-        if self.mode == QuantUse::Branches(false) {
+        if matches!(self.mode, QuantMode::BranchCount { all: false }) {
             write!(f, "if {} {{ qr = qr.wrapping_add(1u64); }}", self.answer)?;
         } else {
             write!(
@@ -111,7 +154,7 @@ impl fmt::Display for QuantLoop {
         }
         for Cursor { index, .. } in &self.cursors {
             f.write_str(" } ")?;
-            if self.mode != QuantUse::Branches(false) {
+            if !matches!(self.mode, QuantMode::BranchCount { all: false }) {
                 write!(f, "if qr != {init}u64 {{ break; }} ")?;
             }
             write!(f, "{index} = {index}.wrapping_add(1u64); }}")?;
@@ -168,7 +211,7 @@ pub enum RuntimeOp {
         guard: Option<StageExpr>,
         elem: Temp,
         body: Vec<super::Stmt>,
-        checks: Vec<StageExpr>,
+        checks: Vec<(QuantFaultCode, StageExpr)>,
         /// A staging error leaves only a failing check
         predicate: Option<StageExpr>,
     },
@@ -300,7 +343,13 @@ impl RuntimeOp {
                 for t in body
                     .iter()
                     .flat_map(super::Stmt::deps)
-                    .chain(checks.iter().chain(predicate).flat_map(StageExpr::deps))
+                    .chain(
+                        checks
+                            .iter()
+                            .map(|(_, ok)| ok)
+                            .chain(predicate)
+                            .flat_map(StageExpr::deps),
+                    )
                     .filter(|t| !locals.contains(t))
                 {
                     add(&[*t]);
@@ -437,7 +486,8 @@ impl RuntimeOp {
                 let init = u64::from(*forall);
                 let hit = 1 - init;
                 let mut step = super::Stmt::join_rendered(body);
-                for (code, ok) in (2u64..).zip(checks) {
+                for (code, ok) in checks {
+                    let code = code.get();
                     step.push_str(&format!(" if !({ok}) {{ qr = {code}u64; break; }}"));
                 }
                 if let Some(value) = predicate {
@@ -793,7 +843,7 @@ impl RuntimeOp {
                 rename(hi);
                 guard
                     .iter_mut()
-                    .chain(checks)
+                    .chain(checks.iter_mut().map(|(_, ok)| ok))
                     .chain(predicate)
                     .for_each(rename);
                 // only captured temps trigger a rename, but any mapped local must
@@ -1003,7 +1053,7 @@ impl StageExpr {
         for part in std::iter::once(&search.open)
             .chain(parts)
             .chain(search.statements.iter().map(Stmt::expr))
-            .chain(&search.checks)
+            .chain(search.mode.checks().iter().map(|(_, ok)| ok))
             .chain([&search.answer])
         {
             for &t in part.deps() {
@@ -1045,7 +1095,16 @@ impl StageExpr {
             ExprKind::Runtime(op, _) => Self::runtime(op.renamed(rename)),
             ExprKind::Scalar(root) => root.renamed(rename).into(),
             ExprKind::Loop { search: q, .. } => Self::quant(QuantLoop {
-                mode: q.mode,
+                mode: match &q.mode {
+                    QuantMode::PredicateSearch { all, checks } => QuantMode::PredicateSearch {
+                        all: *all,
+                        checks: checks
+                            .iter()
+                            .map(|(code, ok)| (*code, ok.rename(rename)))
+                            .collect(),
+                    },
+                    QuantMode::BranchCount { all } => QuantMode::BranchCount { all: *all },
+                },
                 open: q.open.rename(rename),
                 cursors: q
                     .cursors
@@ -1064,7 +1123,6 @@ impl StageExpr {
                         ..s.clone()
                     })
                     .collect(),
-                checks: q.checks.iter().map(|ok| ok.rename(rename)).collect(),
                 answer: q.answer.rename(rename),
             }),
         }
@@ -1126,6 +1184,15 @@ impl fmt::Debug for StageExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn predicate_faults_follow_boolean_results() {
+        assert_eq!(QuantFaultCode::encode(0).unwrap().get(), 2);
+        assert_eq!(QuantFaultCode::encode(1).unwrap().get(), 3);
+        if usize::BITS == 64 {
+            assert!(QuantFaultCode::encode(usize::MAX).is_err());
+        }
+    }
     use crate::stage::Root;
     use crate::stage::temp;
 

@@ -712,7 +712,7 @@ fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R
     if meta.view && !existing.contains("VIEW") {
         writeln!(out, "pub const VIEW: bool = true;").unwrap();
     }
-    if meta.view_init_error && !existing.contains("INIT_ERROR") {
+    if meta.view_init_error() && !existing.contains("INIT_ERROR") {
         writeln!(out, "pub const INIT_ERROR: bool = true;").unwrap();
     }
     if meta.inv_one_code && !existing.contains("INV_ONE_CODE") {
@@ -726,19 +726,23 @@ fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R
         )
         .unwrap();
     }
-    if !meta.init_error.is_empty() && !existing.contains("INIT_EVAL_ERROR") {
+    if let Some(crate::ir::InitStop::Eval(why)) = &meta.init_stop
+        && !existing.contains("INIT_EVAL_ERROR")
+    {
         writeln!(
             out,
             "pub const INIT_EVAL_ERROR: &str = {};",
-            rust_str_lit(&meta.init_error)
+            rust_str_lit(why)
         )
         .unwrap();
     }
-    if !meta.init_constraint_error.is_empty() && !existing.contains("INIT_CONSTRAINT_ERROR") {
+    if let Some(crate::ir::InitStop::Constraint(why)) = &meta.init_stop
+        && !existing.contains("INIT_CONSTRAINT_ERROR")
+    {
         writeln!(
             out,
             "pub const INIT_CONSTRAINT_ERROR: &str = {};",
-            rust_str_lit(&meta.init_constraint_error)
+            rust_str_lit(why)
         )
         .unwrap();
     }

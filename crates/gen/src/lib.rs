@@ -659,18 +659,7 @@ pub(crate) fn init_eval_error(why: &str) -> color_eyre::Report {
     Rejected::Init(format!("{INIT_FAILED}{why}")).into()
 }
 
-/// Where TLC stops computing the initial states, after the last of `Model::init`
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InitStop {
-    /// Evaluating the cfg's VIEW of the next initial state fails
-    View,
-    /// The next branch of Init raises TLC's error, worded as the run reports it
-    Eval(String),
-    /// Evaluating a CONSTRAINT on the next initial state raises TLC's error, worded as the run
-    /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
-    /// initial states before stopping on it
-    Constraint(String),
-}
+pub use warpspec_lir::ir::InitStop;
 
 /// A cfg that names what the spec does not define, or that does not parse
 pub fn config_error(message: impl Into<String>) -> color_eyre::Report {

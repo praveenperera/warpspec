@@ -18621,7 +18621,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     b.enter(crate::const_eval::FrameKind::Def, &name);
                     (name, was)
                 }) else {
-                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
+                    return Err(crate::cv::Fault::EffectRequired);
                 };
                 let v = self.ev(cx, &None, &d.body);
                 self.with_effects(|b| b.redraw(was));
@@ -19066,7 +19066,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // others, so what the ones it reads drew is drawn again for it rather than lent
             if self.read_builtins(|b| b.redrawing() && (b.drew(n) || b.draws_via(n))) {
                 let Some(name) = self.with_effects(|b| b.enter_definition(n, true)) else {
-                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
+                    return Err(crate::cv::Fault::EffectRequired);
                 };
                 let v = self.ev(cx, &None, &d.body);
                 if let Some(res) = self.with_effects(|b| b.leave(matches!(v, Ok(V::C(_))), &name)) {
@@ -20727,7 +20727,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Stops only where TLC would perform an effect that the model cannot reproduce
     fn runtime_effect(&self, cx: &mut Cx, op: &str, skipped: Root) -> R<V> {
         if self.with_effects(|b| b.trap(op)).is_none() {
-            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.into());
+            return Err(crate::cv::Fault::EffectRequired);
         }
         // a later check must not merge into one before this stop, or vice versa
         cx.no_merge = true;
@@ -21023,7 +21023,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             && at != crate::cv::MadeAt::AfterSearch
                             && self.order.rank(&s).is_none()
                         {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
+                            return Err(crate::cv::Fault::EffectRequired);
                         }
                         self.order.intern(&s, at)?;
                     }
@@ -21100,18 +21100,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 if !self.read_builtins(|b| b.prints_here()) {
                     if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
-                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
+                        return Err(crate::cv::Fault::EffectRequired);
                     }
                     return Ok(V::C(CV::Bool(true)));
                 }
                 return match self.const_cv(&v) {
                     Some(v) => match self.with_effects(|b| b.print_t(&v)) {
                         Some(res) => Ok(V::C(res)),
-                        None => Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into()),
+                        None => Err(crate::cv::Fault::EffectRequired),
                     },
                     None => {
                         if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
-                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
+                            return Err(crate::cv::Fault::EffectRequired);
                         }
                         Ok(V::C(CV::Bool(true)))
                     }
@@ -21131,7 +21131,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 let res = if !self.read_builtins(|b| b.prints_here()) {
                     if self.with_effects(|b| b.print_skipped("Print")).is_none() {
-                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
+                        return Err(crate::cv::Fault::EffectRequired);
                     }
                     v
                 } else {
@@ -21139,16 +21139,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         (Some(out), Some(vc)) => match self.with_effects(|b| b.print2(&out, &vc)) {
                             Some(res) => V::C(res),
                             None => {
-                                return Err(crate::const_eval::PURE_EFFECT_REFUSAL
-                                    .to_string()
-                                    .into());
+                                return Err(crate::cv::Fault::EffectRequired);
                             }
                         },
                         _ => {
                             if self.with_effects(|b| b.print_skipped("Print")).is_none() {
-                                return Err(crate::const_eval::PURE_EFFECT_REFUSAL
-                                    .to_string()
-                                    .into());
+                                return Err(crate::cv::Fault::EffectRequired);
                             }
                             v
                         }
@@ -26089,11 +26085,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         cx.vars_read.extend(sub.vars_read);
         cx.used_prime |= sub.used_prime;
-        let sub_checks: Vec<(Cond, Kind)> = sub
+        let mut checks = Vec::new();
+        let mut failures = Vec::new();
+        for (ok, kind) in sub
             .checks
             .into_iter()
             .filter(|(ok, k)| *k != Kind::Constrained && !ok.is_true())
-            .collect();
+        {
+            let code = expr::QuantFaultCode::encode(checks.len())?;
+            checks.push((code, StageExpr::from(Root::from(&ok))));
+            failures.push((code, kind));
+        }
         let op = expr::RuntimeOp::QuantRange {
             forall,
             lo: StageExpr::from(lo_code),
@@ -26101,17 +26103,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             guard: open.map(StageExpr::from),
             elem,
             body: sub.stmts.into_vec(),
-            checks: sub_checks
-                .iter()
-                .map(|(ok, _)| StageExpr::from(Root::from(ok)))
-                .collect(),
+            checks,
             predicate: rv.as_ref().map(bv).transpose()?.map(StageExpr::from),
         };
         let res = self.fresh_expr(cx, BindTy::U64, StageExpr::runtime(op));
-        for (code, (_, kind)) in (2u64..).zip(sub_checks) {
+        for (code, kind) in failures {
             self.check(
                 cx,
-                Root::from(&res).binary(BinOp::Ne, Root::u64(code)),
+                Root::from(&res).binary(BinOp::Ne, Root::u64(code.get())),
                 kind,
             );
         }
@@ -27892,7 +27891,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 "applying a function at one key, whose other keys may add checks or effects"
                     .to_string()
             }
-            Err(m) if m.message() == crate::const_eval::PURE_EFFECT_REFUSAL => {
+            Err(crate::cv::Fault::EffectRequired) => {
                 if !global_ids.is_empty() {
                     self.record_global_lazy_use(global_ids)?;
                 }
@@ -30960,14 +30959,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Whether the generator can evaluate `s` to a value here, found by evaluating it in a
     /// type-enforced pure probe (`PureGen`, where `&mut Builtins` is statically unreachable)
     /// so the caller then evaluates `s`, or what it is built from, once for real. If the
-    /// probe encounters an effectful builtin (`PURE_EFFECT_REFUSAL`), returns `true` so the
+    /// probe encounters an effectful builtin (`crate::cv::Fault::EffectRequired`), returns `true` so the
     /// caller evaluates `s` once in effectful mode rather than splitting it across syntax
     /// passes that would re-evaluate subterms.
     fn builds(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast) -> bool {
         let mut probe = cx.clone();
         let (built, _) = self.pure_probe(|g| match g.ev(&mut probe, env, s) {
             Ok(_) => true,
-            Err(m) if m.message() == crate::const_eval::PURE_EFFECT_REFUSAL => true,
+            Err(crate::cv::Fault::EffectRequired) => true,
             Err(_) => false,
         });
         built
@@ -32135,7 +32134,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     && at != crate::cv::MadeAt::AfterSearch
                     && self.order.rank(&s).is_none()
                 {
-                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
+                    return Err(crate::cv::Fault::EffectRequired);
                 }
                 self.order.intern(&s, at)?;
             }

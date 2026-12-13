@@ -1,6 +1,6 @@
 //! Short-circuit searches over packed state sets
 
-use super::expr::{Cursor, QuantLoop, QuantUse};
+use super::expr::{Cursor, QuantLoop, QuantMode, QuantUse};
 use super::*;
 
 impl Cx {
@@ -238,28 +238,33 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if open.is_some() {
             self.mark_guarded();
         }
-        let (checks, failures): (Vec<_>, Vec<_>) = sub
-            .checks
-            .into_iter()
-            .filter(|(ok, _)| !ok.is_true())
-            .map(|(ok, kind)| (StageExpr::from(Root::from(&ok)), kind))
-            .unzip();
+        let mut failures = Vec::new();
+        let loop_mode = match mode {
+            QuantUse::Predicate(all) => {
+                let mut checks = Vec::new();
+                for (ok, kind) in sub.checks.into_iter().filter(|(ok, _)| !ok.is_true()) {
+                    let code = expr::QuantFaultCode::encode(checks.len())?;
+                    checks.push((code, StageExpr::from(Root::from(&ok))));
+                    failures.push((code, kind));
+                }
+                QuantMode::PredicateSearch { all, checks }
+            }
+            QuantUse::Branches(all) => QuantMode::BranchCount { all },
+        };
         let search = StageExpr::quant(QuantLoop {
-            mode,
+            mode: loop_mode,
             open: StageExpr::from(open.unwrap_or_else(|| true.into())),
             cursors,
             statements: sub.stmts.into_vec(),
-            checks,
             answer: StageExpr::from(answer),
         });
         let result = Temp(self.tmp.get());
         self.tmp.set(result.0 + 1);
         cx.stmts.push(Stmt::impure(result, BindTy::U64, search));
-        for (i, kind) in failures.into_iter().enumerate() {
-            let code = i + 2;
+        for (code, kind) in failures {
             self.check(
                 cx,
-                Root::from(&result).binary(BinOp::Ne, Root::u64(code)),
+                Root::from(&result).binary(BinOp::Ne, Root::u64(code.get())),
                 kind,
             );
         }

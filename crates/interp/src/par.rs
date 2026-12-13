@@ -2288,6 +2288,7 @@ fn fault_to_send(m: &Machine<'_>, f: Fault) -> SendFault {
         return SendFault::Limit;
     }
     match f {
+        Fault::EffectRequired => SendFault::Unsupported(f.to_string()),
         Fault::Unsupported(w) => SendFault::Unsupported(w),
         Fault::MaybeEval(w) => SendFault::MaybeEval(w),
         other => SendFault::MaybeEval(format!("an evaluation error outside a state: {other}")),
@@ -2695,7 +2696,7 @@ fn expand_one_parent<'p>(
                             Some(NextCause::ConstraintModule(by))
                         }
                         Fault::Overflow(_) => Some(NextCause::ConstraintOverflow(by)),
-                        Fault::Unsupported(_) | Fault::MaybeEval(_) => None,
+                        Fault::EffectRequired | Fault::Unsupported(_) | Fault::MaybeEval(_) => None,
                     };
                     if let Some(cause) = cause {
                         let vars = t
@@ -2865,7 +2866,7 @@ fn expand_one_parent<'p>(
             if f.partial.is_some() {
                 count += 1;
             }
-            if matches!(f.fault, Fault::Unsupported(_) | Fault::MaybeEval(_)) {
+            if f.fault.is_refusal() {
                 return ParentResult {
                     buf: wbuf,
                     count,

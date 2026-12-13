@@ -568,7 +568,7 @@ impl ModelMeta {
             liveness,
             symmetry: m.symmetry,
             view: m.view,
-            view_init_error: m.view_init_error,
+            view_init_error: m.view_init_error(),
             inv_one_code: m.inv_one_code,
             dense_key_bits: m.dense_key_bits,
             int_bits: module.widest_int(),

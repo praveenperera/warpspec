@@ -795,12 +795,6 @@ fn on_disk_now(p: &Path) -> FileWas {
     }
 }
 
-/// Marker error returned when a pure/probe/speculative evaluation encounters an effectful
-/// builtin (`Print`, `PrintT`, `TLCSet`, `IOExec`, file I/O, RNG draw, or startup string
-/// interning). Callers such as `builds` distinguish this from unbuildable sets without ever
-/// executing the effect.
-pub(crate) const PURE_EFFECT_REFUSAL: &str = "!pure-effect";
-
 /// Read-only capability for pure, probe, and speculative evaluation contexts.
 ///
 /// Wraps only an immutable shared reference (`&'b Builtins`): `&mut Builtins` is statically
@@ -1449,7 +1443,7 @@ impl Builtins {
             Some(crate::cv::MadeAt::Startup | crate::cv::MadeAt::Trace)
         ) && self.order.rank(&s).is_none()
         {
-            return Err(PURE_EFFECT_REFUSAL.to_string().into());
+            return Err(crate::cv::Fault::EffectRequired);
         }
         Ok(CV::Str(s))
     }
@@ -2096,7 +2090,7 @@ impl Builtins {
 
     /// Pure subset of [`Builtins::tlc`] callable through [`PureBuiltins`]: refuses any
     /// effectful or stateful operator (`TLCSet`, `RandomElement`, register-reading `TLCGet`,
-    /// or `ToString` interning a brand-new startup string) with [`PURE_EFFECT_REFUSAL`].
+    /// or `ToString` interning a brand-new startup string) with [`crate::cv::Fault::EffectRequired`].
     pub fn tlc_pure(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         Some(match (op, args) {
@@ -2106,7 +2100,7 @@ impl Builtins {
                     Some(crate::cv::MadeAt::Startup | crate::cv::MadeAt::Trace)
                 ) && self.order.rank(&s).is_none()
                 {
-                    return Err(PURE_EFFECT_REFUSAL.to_string().into());
+                    return Err(crate::cv::Fault::EffectRequired);
                 }
                 Ok(CV::Str(s))
             }),
@@ -2133,7 +2127,7 @@ impl Builtins {
             )
             .into()),
             ("RandomElement", [_]) | ("TLCGet", [_]) | ("TLCSet", [_, _]) => {
-                Err(PURE_EFFECT_REFUSAL.to_string().into())
+                Err(crate::cv::Fault::EffectRequired)
             }
             _ => return None,
         })
@@ -2160,7 +2154,7 @@ impl Builtins {
     }
 
     /// Pure zero-arity TLC operator `name`, or `None` (refuses `JavaTime` with
-    /// [`PURE_EFFECT_REFUSAL`]).
+    /// [`crate::cv::Fault::EffectRequired`]).
     pub fn tlc_name_pure(&self, name: &str) -> Option<R<CV>> {
         match name {
             "Any" => Some(Ok(CV::Sym(Box::new(Sym::Any)))),
@@ -2169,7 +2163,7 @@ impl Builtins {
                 "the wall-clock time TLC reads for each state",
             )
             .into())),
-            "JavaTime" => Some(Err(PURE_EFFECT_REFUSAL.to_string().into())),
+            "JavaTime" => Some(Err(crate::cv::Fault::EffectRequired)),
             _ => None,
         }
     }
@@ -2893,7 +2887,7 @@ impl Builtins {
 
     /// Pure subset of [`Builtins::java`] callable through [`PureBuiltins`]: evaluates only
     /// side-effect-free Java operators and refuses I/O, process execution, RNG draws, and
-    /// model-value creation with [`PURE_EFFECT_REFUSAL`].
+    /// model-value creation with [`crate::cv::Fault::EffectRequired`].
     pub fn java_pure(
         &self,
         op: &str,
@@ -3000,7 +2994,7 @@ impl Builtins {
                 | "TLCExt!CounterExample"
                 | "_Possible!_Counts",
                 _,
-            ) => Err(PURE_EFFECT_REFUSAL.to_string().into()),
+            ) => Err(crate::cv::Fault::EffectRequired),
             (op, args) if JAVA_TYPED.contains(&op) => Err(eval_error(format!(
                 "{op} of {}, an argument of a type TLC's Java rejects",
                 args.iter()
@@ -4450,7 +4444,7 @@ impl Builtins {
         // Java constructs a StringValue on every return, including nested elements
         if let Some(at) = self.made_at() {
             if pure && at != crate::cv::MadeAt::AfterSearch && self.order.rank(&out).is_none() {
-                return Err(PURE_EFFECT_REFUSAL.into());
+                return Err(crate::cv::Fault::EffectRequired);
             }
             self.order.intern(&out, at)?;
         }
@@ -6839,7 +6833,7 @@ mod tests {
         // Pure read-only queries work through PureBuiltins (&Builtins).
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure("ToString", &[CV::Int(42)], &[])),
-            Some(Err(PURE_EFFECT_REFUSAL.into()))
+            Some(Err(crate::cv::Fault::EffectRequired))
         );
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure("TLCEval", &[CV::Int(7)], &[])),
@@ -6850,10 +6844,10 @@ mod tests {
             Some(Ok(CV::Sym(Box::new(Sym::Any))))
         );
 
-        // Effectful operations are refused with PURE_EFFECT_REFUSAL and never mutate Builtins.
+        // a refused probe must leave the builtins unchanged
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure("TLCSet", &[CV::Int(1), CV::Int(2)], &[])),
-            Some(Err(PURE_EFFECT_REFUSAL.into()))
+            Some(Err(crate::cv::Fault::EffectRequired))
         );
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure(
@@ -6861,11 +6855,11 @@ mod tests {
                 &[CV::set(vec![CV::Int(1), CV::Int(2)])],
                 &[]
             )),
-            Some(Err(PURE_EFFECT_REFUSAL.into()))
+            Some(Err(crate::cv::Fault::EffectRequired))
         );
         assert_eq!(
             pure.read_builtins(|b| b.tlc_name_pure("JavaTime")),
-            Some(Err(PURE_EFFECT_REFUSAL.into()))
+            Some(Err(crate::cv::Fault::EffectRequired))
         );
         assert_eq!(
             pure.read_builtins(|b| b.java_pure(
@@ -6874,7 +6868,7 @@ mod tests {
                 &[false],
                 &[]
             )),
-            Some(Err(PURE_EFFECT_REFUSAL.into()))
+            Some(Err(crate::cv::Fault::EffectRequired))
         );
         assert_eq!(
             pure.read_builtins(|b| b.java_pure(
@@ -6887,7 +6881,7 @@ mod tests {
                 &[false, false, false],
                 &[]
             )),
-            Some(Err(PURE_EFFECT_REFUSAL.into()))
+            Some(Err(crate::cv::Fault::EffectRequired))
         );
         assert_eq!(pure.read_builtins(|b| b.uncached()), 0);
         b.leave(true, "ASSUME").unwrap();

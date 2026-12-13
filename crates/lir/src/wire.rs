@@ -154,6 +154,8 @@ pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
     if wire.source != source_digest(src) {
         return Err("the lowered model is of other generated Rust".into());
     }
+    crate::build::validate_meta_consts(&wire.consts, &wire.meta)
+        .map_err(|(name, _)| format!("inconsistent metadata constant {name}"))?;
     Ok(Module {
         consts: wire.consts,
         funcs: wire.funcs,

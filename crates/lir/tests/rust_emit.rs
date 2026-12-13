@@ -556,8 +556,9 @@ fn emitted_rust_handles_hostile_strings_keywords_and_wide_tuples() {
             ],
             false,
         );
-    mb.meta_mut().init_error = "bad \"init\" \\ \n text".into();
-    mb.meta_mut().init_constraint_error = "bad 'constraint' \t \0".into();
+    mb.meta_mut().init_stop = Some(warpspec_lir::ir::InitStop::Eval(
+        concat!("bad \"init\" \\ \n text", "bad 'constraint' \t \0").into(),
+    ));
 
     // 1-tuple, nested tuple `.0.1`, Rust 2024 keyword locals (`gen`, `match`, `ws_sink`),
     // and 14-field wide tuple comparison (>12 std trait limit).

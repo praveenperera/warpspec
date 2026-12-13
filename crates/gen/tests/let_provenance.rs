@@ -143,11 +143,11 @@ fn nested_projection_lazy_function_and_wide_key_effect_fallback_generate_cleanly
     let res2 = generate(&tla2, &cfg2, &out2);
     assert!(
         res2.status.success(),
-        "WideKeyPureEffectFallback should fall through past !pure-effect:\n{}",
+        "WideKeyPureEffectFallback should use the fallback after a refused probe:\n{}",
         String::from_utf8_lossy(&res2.stderr)
     );
 
-    // Wide key with CBORDeserialize (always PURE_EFFECT_REFUSAL in PureBuiltins) on unvisited key 65
+    // the pure probe refuses CBORDeserialize on unvisited key 65
     let tla3 = dir.path().join("WideKeyDeserializeFallback.tla");
     let cfg3 = dir.path().join("WideKeyDeserializeFallback.cfg");
     let out3 = dir.path().join("WideKeyDeserializeFallback.rs");
@@ -160,7 +160,7 @@ fn nested_projection_lazy_function_and_wide_key_effect_fallback_generate_cleanly
     let res3 = generate(&tla3, &cfg3, &out3);
     assert!(
         res3.status.success(),
-        "WideKeyDeserializeFallback should fall through past !pure-effect:\n{}",
+        "WideKeyDeserializeFallback should use the fallback after a refused probe:\n{}",
         String::from_utf8_lossy(&res3.stderr)
     );
 }

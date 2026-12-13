@@ -898,8 +898,22 @@ pub struct RecoveryEffects {
     pub through: Vec<u32>,
 }
 
+/// Where TLC stops computing the initial states, after the last of `Meta::init`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InitStop {
+    /// Evaluating the cfg's VIEW of the next initial state fails
+    View,
+    /// The next branch of Init raises TLC's error, worded as the run reports it
+    Eval(String),
+    /// Evaluating a CONSTRAINT on the next initial state raises TLC's error, worded as the run
+    /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
+    /// initial states before stopping on it
+    Constraint(String),
+}
+
 /// What the host needs besides the code
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Meta {
     /// u64 words per state
     pub words: u64,
@@ -918,10 +932,8 @@ pub struct Meta {
     /// fingerprint can stand for several states
     #[serde(default)]
     pub view: bool,
-    /// Whether TLC stops with an error evaluating the VIEW of an initial state, once Init's
-    /// states (those before it) are checked
-    #[serde(default)]
-    pub view_init_error: bool,
+    /// The first error after the initial states already generated
+    pub init_stop: Option<InitStop>,
     /// Whether `invariants_hold` fails with one code only (the generated model's
     /// `INV_ONE_CODE`), so the lowest code a level reports is the first TLC meets
     #[serde(default)]
@@ -974,14 +986,13 @@ pub struct Meta {
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
     #[serde(default)]
     pub optimized: bool,
-    /// TLC's error the branch of Init after the last of `init` raises, which stops the run once
-    /// those states are checked, or empty where none does
-    #[serde(default)]
-    pub init_error: String,
-    /// TLC's error evaluating a CONSTRAINT on the initial state after the last of `init`, which
-    /// stops the run once those states are checked, or empty where none does
-    #[serde(default)]
-    pub init_constraint_error: String,
+}
+
+impl Meta {
+    /// Whether the initial VIEW stops the search
+    pub fn view_init_error(&self) -> bool {
+        self.init_stop == Some(InitStop::View)
+    }
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it

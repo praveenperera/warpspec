@@ -618,6 +618,29 @@ Next == /\ PrintT(x) /\ x' = ~x",
 }
 
 #[test]
+fn two_witnesses_are_two_successors() {
+    let (m, _) = stage(
+        r"EXTENDS Naturals
+VARIABLE s
+Init == s = 1..12
+Next == /\ \E a \in s : a <= 2
+        /\ UNCHANGED s",
+        "",
+        &[],
+    );
+    let direct = lower(&m).unwrap();
+    for module in [&direct, &warpspec_lir::opt::optimize(&direct)] {
+        let it = Interp::new(module).unwrap();
+        let mut ev = Events::default();
+        let n = it
+            .call("successors", &mut [state(&module.meta.init)], Some(&mut ev))
+            .unwrap();
+        assert_eq!(n.bits(), Some(2));
+        assert_eq!((ev.generated, ev.overflow), (2, 0));
+    }
+}
+
+#[test]
 fn copy_counts() {
     let spec = r"EXTENDS Naturals
 VARIABLE x
@@ -753,15 +776,14 @@ Bound == Key > 0"
         );
         let direct = lower(&m).unwrap();
         assert_eq!(direct.meta.words as usize, m.layout.words);
-        let meta = direct.meta;
-        assert_eq!(
-            [
-                meta.view_init_error,
-                !meta.init_constraint_error.is_empty(),
-                !meta.init_error.is_empty()
-            ],
-            [kind == 0, kind == 1, kind == 2]
-        );
+        use warpspec_lir::ir::InitStop;
+        assert_eq!(direct.meta.init_stop, m.init_error);
+        assert!(matches!(
+            (kind, direct.meta.init_stop),
+            (0, Some(InitStop::View))
+                | (1, Some(InitStop::Constraint(_)))
+                | (2, Some(InitStop::Eval(_)))
+        ));
     }
 }
 

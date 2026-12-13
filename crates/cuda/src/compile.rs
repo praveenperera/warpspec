@@ -388,7 +388,7 @@ fn agrees(
             ),
         ));
     }
-    if (ir.view, ir.view_init_error) != (meta.view, meta.view_init_error) {
+    if (ir.view, ir.view_init_error()) != (meta.view, meta.view_init_error) {
         return Err(Blocker::construct(
             warpspec_ptx::BACKEND,
             "the IR's VIEW and its metadata's disagree",

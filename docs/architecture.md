@@ -339,6 +339,8 @@ body: meta JSON  Init's states (u32 count, u64s)  arena seed JSON (null without 
       has liveness u8  [state, step and total widths, live image]
 ```
 
+Format 11 stores one optional initial stop in the metadata. It identifies a VIEW, Init or CONSTRAINT error. The reader rejects older images and conflicting stop fields.
+
 Format 10 assigns each import a fixed number. Before loading code, the reader checks a hash of the import numbers and names. A different table requires a rebuild.
 
 The file is named `<build>-<model>.wscode`. `<build>` is 16 hex digits of a SHA-256 over the file format, the model ABI's version, the CPU target (its triple, Cranelift's ISA flags with the CPU's features, and the shared settings) and `CODE_BUILD`, which `cli/build.rs` hashes from the sources that decide what the code means: `cranelift/src`, `lir/src`, `intern/src` (whose seed fixes the handles the code names as constants), `cli/src/zero_rustc`, the host's model ABI and runtime, `Cargo.lock`, `rustc -vV`, the target and the profile. `<model>` is 40 hex digits of a SHA-256 over the generated `model.rs`, its `model.lir` and its `model.json`. The file is stamped with the CPU target it was compiled for, which a reader must share, and with its whole name, and checksummed, so one for another CPU, renamed, cut short or damaged is refused, removed and compiled again. None of that proves a file's machine code is what this build compiles, so `wscode::Artifact::decode` is an `unsafe` function whose caller vouches for the bytes: the code cache reads only files a `warpspec` of the same build wrote into the user's own cache, which is as trusted as the executable.

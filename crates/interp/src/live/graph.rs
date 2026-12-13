@@ -510,7 +510,7 @@ impl<'p> Recorder<'p> {
             }
             let (atom0, err0) = certain[0];
             for &(_, err) in &certain {
-                if matches!(err.fault(), Fault::Unsupported(_) | Fault::MaybeEval(_)) {
+                if err.fault().is_refusal() {
                     return Err(err.fault().clone());
                 }
             }

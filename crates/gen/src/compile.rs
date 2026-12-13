@@ -1687,15 +1687,14 @@ fn compile_staged(
                 pg.ev(&mut cx, env, body)
             });
             used_rt
-                || (matches!(res, Err(ref m) if m.message() == const_eval::PURE_EFFECT_REFUSAL)
-                    && g.reaches_rt_ops(body, env))
+                || (matches!(res, Err(cv::Fault::EffectRequired)) && g.reaches_rt_ops(body, env))
         })
         .collect();
     let rt_checks = !residual.is_empty()
         && (inv_rt.iter().any(|&x| x) || {
             let (res, used_rt) = g.pure_probe(|pg| stage_rt_constraint(pg, &residual));
             used_rt
-                || (matches!(res, Err(ref e) if e.to_string() == const_eval::PURE_EFFECT_REFUSAL)
+                || (matches!(res, Err(cv::Fault::EffectRequired))
                     && residual.iter().any(|(a, env)| g.reaches_rt_ops(a, env)))
         });
     if rt_checks && !action_constraints.is_empty() {
@@ -2342,7 +2341,7 @@ fn compile_staged(
     }
     let mut rt_constraint_vars: BTreeSet<String> = BTreeSet::new();
     let rt_constraint = if rt_checks {
-        let (mut cx, parts) = stage_rt_constraint(&g, &residual)?;
+        let (mut cx, parts) = stage_rt_constraint(&g, &residual).map_err(e)?;
         rt_constraint_vars = cx.vars_read;
         // a check raised while evaluating the constraint stops the run, as TLC's error
         // would, rather than pruning the successor
@@ -2924,11 +2923,7 @@ fn stage_rt_constraint<
 >(
     g: &Gen<'a, B, C>,
     residual: &[(&'a Ast, Env<'a>)],
-) -> Result<(Cx, Vec<Root>)> {
-    let e = |fault: cv::Fault| match fault {
-        cv::Fault::Unsupported(why) => eyre!(why),
-        other => eyre!(other),
-    };
+) -> cv::R<(Cx, Vec<Root>)> {
     let mut cx = Cx::on("t");
     cx.when = rt::When::Successor;
     let mut parts = Vec::new();
@@ -2947,10 +2942,10 @@ fn stage_rt_constraint<
                 g.check(&mut cx, false.into(), stage::Kind::Error(cv::raise_of(&m)));
                 break;
             }
-            Err(m) => return Err(e(m)),
+            Err(m) => return Err(m),
         };
-        acc = g.and(&mut cx, acc, v.clone()).map_err(e)?;
-        match stage::bool_cond(&v).map_err(e)? {
+        acc = g.and(&mut cx, acc, v.clone())?;
+        match stage::bool_cond(&v)? {
             stage::Cond::Const(true) => {}
             stage::Cond::Const(false) => parts.push(Root::from(false)),
             stage::Cond::Rt(c) => parts.push(c.clone()),

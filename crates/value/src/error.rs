@@ -211,6 +211,8 @@ impl fmt::Display for FaultClass {
     }
 }
 
+const EFFECT_REQUIRED: &str = "evaluation requires an effect";
+
 /// Why evaluation did not produce a value: an error TLC raises too, or a construct the
 /// evaluator does not decide.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -244,6 +246,8 @@ pub enum Fault {
     MaybeEval(String),
     /// The evaluator does not decide this, so it gives no answer rather than a guess.
     Unsupported(String),
+    /// A pure probe cannot perform the requested effect
+    EffectRequired,
 }
 
 /// A TLC evaluation fault held inside a lazy set (`SetPredValue`) until TLC forces it.
@@ -336,6 +340,8 @@ pub enum Refusal {
     MaybeEval(String),
     /// A held [`Fault::Unsupported`].
     Unsupported(String),
+    /// A pure probe cannot perform the requested effect
+    EffectRequired,
 }
 
 impl Refusal {
@@ -343,13 +349,14 @@ impl Refusal {
     pub fn class(&self) -> FaultClass {
         match self {
             Self::MaybeEval(_) => FaultClass::MaybeEval,
-            Self::Unsupported(_) => FaultClass::Unsupported,
+            Self::EffectRequired | Self::Unsupported(_) => FaultClass::Unsupported,
         }
     }
 
     /// The message.
     pub fn message(&self) -> &str {
         match self {
+            Self::EffectRequired => EFFECT_REQUIRED,
             Self::MaybeEval(m) | Self::Unsupported(m) => m,
         }
     }
@@ -358,6 +365,7 @@ impl Refusal {
     pub fn into_fault(self) -> Fault {
         match self {
             Self::MaybeEval(m) => Fault::MaybeEval(m),
+            Self::EffectRequired => Fault::EffectRequired,
             Self::Unsupported(m) => Fault::Unsupported(m),
         }
     }
@@ -453,7 +461,7 @@ impl Fault {
             Fault::Overflow(_) => FaultClass::Overflow,
             Fault::Assert(_) => FaultClass::Assert,
             Fault::MaybeEval(_) => FaultClass::MaybeEval,
-            Fault::Unsupported(_) => FaultClass::Unsupported,
+            Fault::EffectRequired | Fault::Unsupported(_) => FaultClass::Unsupported,
         }
     }
 
@@ -479,6 +487,7 @@ impl Fault {
             Fault::Overflow(m) => Ok(DeferredFault::Overflow(m)),
             Fault::Assert(m) => Ok(DeferredFault::Assert(m)),
             Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
+            Fault::EffectRequired => Err(Refusal::EffectRequired),
             Fault::Unsupported(m) => Err(Refusal::Unsupported(m)),
         }
     }
@@ -516,6 +525,7 @@ impl Fault {
         let s = match &self {
             Fault::Eval(m) | Fault::Undefined(m) => eval_error(m.clone()),
             Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
+            Fault::EffectRequired => return Err(self),
             Fault::Unsupported(m) => m.clone(),
             Fault::Arithmetic(..) | Fault::Sourced(_) | Fault::Assert(_) | Fault::MaybeEval(_) => {
                 return Err(self);
@@ -540,6 +550,7 @@ impl Fault {
             | Fault::Assert(m)
             | Fault::MaybeEval(m)
             | Fault::Unsupported(m) => m,
+            Fault::EffectRequired => EFFECT_REQUIRED,
         }
     }
 }
@@ -554,6 +565,7 @@ impl fmt::Display for Fault {
             | Fault::Arithmetic(_, m)
             | Fault::Overflow(m)
             | Fault::Assert(m) => f.write_str(m),
+            Fault::EffectRequired => f.write_str(EFFECT_REQUIRED),
             Fault::MaybeEval(m) | Fault::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }

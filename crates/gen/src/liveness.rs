@@ -70,7 +70,7 @@ enum PureConst {
     /// Raised a TLC evaluation error (a fault or a constant-false error check)
     EvalError(TableauError),
     /// Reaches an effectful or TLC runtime operator (`reaches_rt_ops`, `pure_probe` runtime hit,
-    /// or `PURE_EFFECT_REFUSAL`)
+    /// or `crate::cv::Fault::EffectRequired`)
     Effect,
     /// Did not fold to a clean constant value (residual checks/stmts, runtime value, or other
     /// generator refusal)
@@ -85,7 +85,7 @@ fn eval_pure_const<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> PureConst {
     }
     let mut cx = Cx::default();
     let (v, runs) = g.pure_probe(|p| p.ev(&mut cx, env, a));
-    if runs || matches!(&v, Err(m) if m.message() == crate::const_eval::PURE_EFFECT_REFUSAL) {
+    if runs || matches!(&v, Err(crate::cv::Fault::EffectRequired)) {
         return PureConst::Effect;
     }
     if let Err(m) = &v

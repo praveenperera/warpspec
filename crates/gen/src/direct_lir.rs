@@ -7,7 +7,7 @@ mod pruned;
 mod runtime;
 mod scalar;
 use crate::{
-    Args, InitStop, Model, Slot,
+    Args, Model, Slot,
     emit::{self, Body as Mode, FaultStage, SlotEnd, SlotStep},
     stage,
 };
@@ -110,12 +110,7 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
     }
     out.meta_mut().view = m.view.is_some();
     out.meta_mut().tlc_action_ids = m.slots.iter().map(|s| s.cx.act.id).collect();
-    match &m.init_error {
-        Some(InitStop::View) => out.meta_mut().view_init_error = true,
-        Some(InitStop::Eval(reason)) => out.meta_mut().init_error = reason.clone(),
-        Some(InitStop::Constraint(reason)) => out.meta_mut().init_constraint_error = reason.clone(),
-        None => {}
-    }
+    out.meta_mut().init_stop = m.init_error.clone();
     out.meta_mut().pruned_checks =
         !m.init_pruned.is_empty() || m.slots.iter().any(|s| s.pruned.is_some());
     if m.view.is_none()
@@ -148,7 +143,7 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(n))?;
     out.add_bool_const("SYMMETRY", m.canon.is_some())?;
-    out.add_bool_const("INIT_ERROR", out.meta().view_init_error)?;
+    out.add_bool_const("INIT_ERROR", out.meta().view_init_error())?;
     out.add_u64_const("INIT_GENERATED", m.init_generated as u64)?;
     out.add_bool_const("CHECK_DEADLOCK", m.check_deadlock)?;
     out.add_bool_const("INV_ONE_CODE", one)?;

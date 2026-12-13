@@ -1385,7 +1385,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     });
                     if let Err(m) = ev_res
                         && !m.is_tlc_error()
-                        && m.message() != crate::const_eval::PURE_EFFECT_REFUSAL
+                        && !matches!(m, crate::cv::Fault::EffectRequired)
                     {
                         return Err(m);
                     }

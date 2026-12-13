@@ -44,9 +44,9 @@ impl Values {
                         let mut vars = self.clone();
                         vars.temps.insert(*elem, it.get());
                         let vars = vars.extend(b, s, t, body)?;
-                        for (code, ok) in (2u64..).zip(checks) {
+                        for (code, ok) in checks {
                             b.if_then(vars.operand(ok, Ty::Bool)?.eq(Val::bool(false))?, |b| {
-                                b.assign_local(&result, Val::u64(code))?;
+                                b.assign_local(&result, Val::u64(code.get()))?;
                                 b.break_loop()
                             })?;
                         }
@@ -214,7 +214,7 @@ impl Search<'_> {
     }
 }
 
-use crate::stage::expr::{Cursor, QuantLoop, QuantUse};
+use crate::stage::expr::{Cursor, QuantLoop, QuantMode};
 
 impl Values {
     pub(super) fn quantifier(
@@ -224,7 +224,7 @@ impl Values {
         s: Val,
         t: Option<Val>,
     ) -> R<Val> {
-        let (QuantUse::Predicate(all) | QuantUse::Branches(all)) = q.mode;
+        let all = q.mode.all();
         b.expr_block(U64, |b, exit| {
             let result = b.let_val("result", Val::u64(u64::from(all)))?;
             b.if_then(self.operand(&q.open, Ty::Bool)?, |b| {
@@ -262,17 +262,17 @@ impl QuantSearch<'_> {
             });
         }
         let vars = vars.extend(b, self.s.clone(), self.t.clone(), &self.q.statements)?;
-        for (i, ok) in self.q.checks.iter().enumerate() {
+        for (code, ok) in self.q.mode.checks() {
             b.if_then(vars.operand(ok, Ty::Bool)?.logical_not()?, |b| {
-                b.exit_val(self.exit, Val::u64(i as u64 + 2))
+                b.exit_val(self.exit, Val::u64(code.get()))
             })?;
         }
         let answer = vars.operand(&self.q.answer, Ty::Bool)?;
         match self.q.mode {
-            QuantUse::Branches(false) => b.if_then(answer, |b| {
+            QuantMode::BranchCount { all: false } => b.if_then(answer, |b| {
                 b.assign_local(self.result, self.result.get().wrapping_add(Val::u64(1))?)
             }),
-            QuantUse::Predicate(all) | QuantUse::Branches(all) => b
+            QuantMode::PredicateSearch { all, .. } | QuantMode::BranchCount { all } => b
                 .if_then(answer.ne(Val::bool(all))?, |b| {
                     b.exit_val(self.exit, Val::u64(u64::from(!all)))
                 }),
