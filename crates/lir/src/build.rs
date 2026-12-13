@@ -24,8 +24,15 @@
 //!   runs), [`BlockBuilder::block_val`] and [`BlockBuilder::loop_val`].
 //! - Effect-only control flow: [`BlockBuilder::switch_unit`] (arms that fall through),
 //!   [`BlockBuilder::guard`] and [`BlockBuilder::unwrap_ok`] (fault and disabled-action
-//!   propagation), [`BlockBuilder::matches`] (`matches!` patterns with ranges) and
-//!   [`BlockBuilder::for_range_val`].
+//!   propagation) and [`BlockBuilder::for_range_val`].
+//! - Pattern tests: [`BlockBuilder::matches`] (`matches!` patterns with ranges) as a `Bool`.
+//!
+//! A value block leaves only through its own label: C-family backends build it as a lambda,
+//! so a `return`, `break` or `continue` inside it cannot reach the function or loop around
+//! it, and the builder refuses one. A fault raised inside a value expression therefore
+//! leaves the block with a value through the label [`BlockBuilder::expr_block`] or
+//! [`ValueSwitchBuilder::label`] hands out, for the statements after it to test, or the
+//! faulting part is built as statements before the expression.
 //! - Evaluate-once temporaries ([`BlockBuilder::once`]) for helpers that read an operand more
 //!   than once, and reads through a place ([`StagedPlace::get`]). A helper that binds an
 //!   operand which may call or fault does so inside a value block at the operand's own
@@ -4070,7 +4077,8 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// or local read (through literal indices and fields) as is, anything else bound to a
     /// fresh local named after `hint` first. The binding is a statement here, so `val` runs
     /// at this point of the block: to keep it inside a short-circuit or a select branch, bind
-    /// it within that operand's own [`Self::block_val`]
+    /// it within that operand's own [`Self::block_val`]. A local read comes back unbound, so it
+    /// reads the local where it is used: an assignment to that local in between shows through
     pub fn once(&mut self, hint: &str, val: impl Into<StagedVal>) -> BuildResult<StagedVal> {
         self.once_before(hint, val, &[])
     }
@@ -4440,21 +4448,23 @@ fn place_read(place: &Place, ty: Ty) -> Expr {
     }
 }
 
-/// Whether no value of `it` lies between `lo` and `hi`, both literals of `it`
+/// Whether no value of `it` lies between `lo` and `hi`, both literals of `it`. A `u128`
+/// literal past `i128::MAX` is held as its bit pattern, so bounds compare by their place in
+/// the type's own order: signed values with the sign bit flipped, `u128` by its bits
 fn range_is_empty(it: Int, lo: &Bound<i128>, hi: &Bound<i128>) -> bool {
-    let hi = match hi {
-        Bound::Included(v) => Some(*v),
-        Bound::Excluded(v) => v.checked_sub(1),
-        Bound::Unbounded => match it.max() {
-            Some(max) => Some(max),
-            // u128's maximum is past every literal, so an open top always holds a value
-            None => return false,
-        },
+    let key = |v: i128| {
+        let bits = u128::from_ne_bytes(v.to_ne_bytes());
+        if it.signed() { bits ^ (1 << 127) } else { bits }
     };
     let lo = match lo {
-        Bound::Included(v) => Some(*v),
-        Bound::Excluded(v) => v.checked_add(1),
-        Bound::Unbounded => Some(it.min()),
+        Bound::Included(v) => Some(key(*v)),
+        Bound::Excluded(v) => key(*v).checked_add(1),
+        Bound::Unbounded => Some(key(it.min())),
+    };
+    let hi = match hi {
+        Bound::Included(v) => Some(key(*v)),
+        Bound::Excluded(v) => key(*v).checked_sub(1),
+        Bound::Unbounded => Some(it.max().map_or(u128::MAX, key)),
     };
     match (lo, hi) {
         (Some(lo), Some(hi)) => lo > hi,
