@@ -750,9 +750,7 @@ fn build_wide_model(lay: &WideLayout) -> BuildResult<Module> {
                 sw.arm(&[1], |_| Ok(()))?;
                 sw.default(|_| Ok(()))
             })?;
-            let packed = state::pack(
-                r,
-                w,
+            let leaves = || {
                 vec![
                     (lay.pc, u64v(0)),
                     (lay.marker, u64v(MARKER)),
@@ -761,8 +759,28 @@ fn build_wide_model(lay: &WideLayout) -> BuildResult<Module> {
                     (lay.flag, StagedVal::bool(false)),
                     (lay.x, found.get()),
                     (lay.filler, u64v(FILLER)),
-                ],
-            )?;
+                ]
+            };
+            // the same state three ways, as a wide value switch with a wide value if inside:
+            // packed from scratch, or `s` with every leaf but the constant ones rewritten
+            let flag = state::read(s.get(), lay.flag)?.eq(u64v(1))?;
+            let packed = r.switch_val(st.clone(), pc.get().cast(Int::U32)?, |sw| {
+                sw.arm(&[0, 1], |a| state::pack(a, w, leaves()))?;
+                sw.default(|a| {
+                    a.if_val(
+                        st.clone(),
+                        flag,
+                        |t| state::pack(t, w, leaves()),
+                        |e| {
+                            let u = e.let_val("u", s.get())?;
+                            for (leaf, v) in leaves() {
+                                state::write(e, u.place(), leaf, v)?;
+                            }
+                            Ok(u.get())
+                        },
+                    )
+                })
+            })?;
             r.sink_generated()?;
             r.sink_emit(packed)?;
             r.assign_local(&n, n.get().wrapping_add(u32v(1))?)
@@ -885,9 +903,12 @@ fn wide_state_models_with_value_switches_match_across_backends() {
             let want = format!(
                 "{{\"distinct\":{distinct},\"generated\":{generated},\"depth\":{depth},\"stop\":\"none\",\"code\":0}}"
             );
-            for d in [Dialect::Msl, Dialect::Cuda] {
-                let line = harness::run_c_host_bfs(&m, d, &dir, &format!("bfs-{w}-{d:?}"));
-                assert_eq!(line, want, "W={w} {d:?}");
+            for (label, module) in [("raw", m.clone()), ("opt", optimize(&m))] {
+                for d in [Dialect::Msl, Dialect::Cuda] {
+                    let tag = format!("bfs-{w}-{label}-{d:?}");
+                    let line = harness::run_c_host_bfs(&module, d, &dir, &tag);
+                    assert_eq!(line, want, "W={w} {label} {d:?}");
+                }
             }
         }
 
@@ -1304,63 +1325,66 @@ const ORDER_Y: [u64; 3] = [MIXK, PRIME, 5];
 /// its tag as one hex digit, and runs only where its operand is evaluated
 fn ref_order(k: u64) -> (u64, u64) {
     let mut t = 0u64;
-    let mut push = |tag: u64| t = t.wrapping_mul(16).wrapping_add(tag);
+    let push = |t: &mut u64, tag: u64| *t = t.wrapping_mul(16).wrapping_add(tag);
     let mut x = Big(vec![k, k ^ 1, k ^ 2]);
     let y = Big(ORDER_Y.to_vec());
     let zero = Big(vec![0; 3]);
     let mut h = 0x1234u64;
     let m = k < 100 && {
-        push(1);
+        push(&mut t, 1);
         k <= 50
     };
     hash_words(&mut h, &[u64::from(k >= 100 || m)]);
     let sel = if k.is_multiple_of(2) {
-        push(2);
-        push(3);
+        push(&mut t, 2);
+        push(&mut t, 3);
         x.zip(&y, |a, b| a ^ b)
     } else {
         zero.clone()
     };
     hash_words(&mut h, &sel.0);
     let sh = if k < 200 {
-        push(4);
-        push(5);
+        push(&mut t, 4);
+        push(&mut t, 5);
         x.shift_dyn((k as u32) & 255, true)
     } else {
         zero.clone()
     };
     hash_words(&mut h, &sh.0);
     let fd = if k >= 2 {
-        push(6);
+        push(&mut t, 6);
         x.field(60, 8)
     } else {
         0
     };
     hash_words(&mut h, &[fd]);
     let cv = if k != 3 {
-        push(7);
+        push(&mut t, 7);
         x.resized(5)
     } else {
         Big(vec![0; 5])
     };
     hash_words(&mut h, &cv.0);
     let nt = if k == 1 {
-        push(10);
+        push(&mut t, 10);
         x.not()
     } else {
         zero
     };
     hash_words(&mut h, &nt.0);
     let md = if k < 5 {
-        push(11);
+        push(&mut t, 11);
         mask(k as u32)
     } else {
         0
     };
     hash_words(&mut h, &[md]);
-    push(8);
-    push(9);
+    push(&mut t, 8);
+    push(&mut t, 9);
     hash_words(&mut h, &[(k.wrapping_add(1) & 0xff) << 4, 0, k & 0xff]);
+    let before = t & 0xff;
+    push(&mut t, 12);
+    hash_words(&mut h, &[k & 0xff, before, 0]);
     let ax = x.zip(&y, |a, b| a & b);
     x = y;
     hash_words(&mut h, &ax.0);
@@ -1466,6 +1490,18 @@ fn build_order_fn(mb: &mut ModuleBuilder, name: &str, give_trace: bool) -> Build
             &mut b,
             3,
             vec![(Leaf::new(3, 2, 0, 8)?, hi), (Leaf::new(3, 0, 4, 8)?, lo)],
+        )?;
+        hash_carrier(&mut b, &h, w3, pk)?;
+
+        // the trace `c` is read for word 1 before the call that appends to it
+        let later = call(&b, "tr64", 12, k.get())?;
+        let pk = state::pack(
+            &mut b,
+            3,
+            vec![
+                (Leaf::new(3, 1, 0, 8)?, c.get()),
+                (Leaf::new(3, 0, 0, 8)?, later),
+            ],
         )?;
         hash_carrier(&mut b, &h, w3, pk)?;
 
@@ -1805,13 +1841,23 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
             BuildError::InvalidSwitch(_)
         ));
     }
+    // `u128::MAX..=5` holds nothing, though -1 < 5 as an i128
+    assert!(matches!(
+        refused(|b, _, k| {
+            let range = CasePat::Range(Bound::Included(-1), Bound::Included(5));
+            b.matches(k.get().cast(Int::U128)?, &[range]).map(drop)
+        }),
+        BuildError::InvalidSwitch(_)
+    ));
     let mut mb = ModuleBuilder::new();
     mb.func("wide_open", Ty::Bool, false, |fb| {
         let x = fb.param("x", Ty::Int(Int::U128), Pass::Value)?;
         let mut b = fb.body();
         // u128 values lie past i128::MAX, so this range is not empty
         let open = CasePat::Range(Bound::Excluded(i128::MAX), Bound::Unbounded);
-        let hit = b.matches(x.get(), &[open])?;
+        // `5..=u128::MAX`, whose top literal holds u128::MAX's bits
+        let to_max = CasePat::Range(Bound::Included(5), Bound::Included(-1));
+        let hit = b.matches(x.get(), &[open, to_max])?;
         b.ret(hit)
     })
     .unwrap();

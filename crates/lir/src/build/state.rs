@@ -215,14 +215,15 @@ pub fn pack(
     let pure = in_order || all_pure(&vals);
     let ty = Ty::Array(Box::new(Ty::Int(Int::U64)), words);
     b.in_place(ty, pure, |b| {
+        if in_order {
+            return assemble(words, leaves);
+        }
         let mut bound = Vec::with_capacity(leaves.len());
-        for (leaf, raw) in leaves {
-            let raw = if in_order {
-                raw
-            } else {
-                b.once("ws_leaf", raw)?
-            };
-            bound.push((leaf, raw));
+        let mut rest = leaves.into_iter();
+        while let Some((leaf, raw)) = rest.next() {
+            // a later value that calls could assign a local this one reads
+            let later: Vec<&StagedVal> = rest.as_slice().iter().map(|(_, v)| v).collect();
+            bound.push((leaf, b.once_before("ws_leaf", raw, &later)?));
         }
         assemble(words, bound)
     })
