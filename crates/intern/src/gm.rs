@@ -835,8 +835,62 @@ pub fn perm_named(a: &InternArena, pairs: &[(&str, &str)]) -> Perm {
     Perm::new(&ids).unwrap_or_else(|e| panic!("a SYMMETRY permutation: {e}"))
 }
 
-/// The image of handle `x` under `p`. Building it only interns values, so the one failure
-/// is a full arena, which stops the run as any full table does
+/// A sufficient proof that comparison always pairs like positions. A set or a
+/// function with moving keys can reorder its entries, so use the full check there
+fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
+    let node = a.node(x);
+    if !node.has_model {
+        return true;
+    }
+    match &node.val {
+        ArenaVal::Model(m) => {
+            let ty = a.model_type(*m);
+            perms.iter().all(|p| a.model_type(p.apply(*m)) == ty)
+        }
+        ArenaVal::Seq(xs) => xs.iter().all(|&v| aligned(a, v, perms)),
+        ArenaVal::Record(fs) => fs.iter().all(|&(_, v)| aligned(a, v, perms)),
+        ArenaVal::Func(kv) => kv
+            .iter()
+            .all(|&(k, v)| !a.node(k).has_model && aligned(a, v, perms)),
+        ArenaVal::Set(_) => false,
+        ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) => true,
+    }
+}
+
+/// Whether every pair of distinct images of this value compares in TLC, independent
+/// of the order in which TLC visits variables and group elements. The flags say
+/// whether comparisons succeeded and whether all required images could be built
+pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
+    if !a.node(h(x)).has_model {
+        return (true, true);
+    }
+    let check_pairs = perms.len() <= 1 || !aligned(a, h(x), perms);
+    let mut images = vec![h(x)];
+    for p in perms {
+        let img = match a.rt_permute_handle(h(x), p) {
+            Ok(img) => img,
+            // TLC can defer sorting a nested set until comparison reaches it
+            Err(RtError::Incomparable { .. }) => return (false, false),
+            Err(_) => return (true, false),
+        };
+        if check_pairs && !images.contains(&img) {
+            if images.iter().any(|&v| a.rt_cmp(img, v).is_err()) {
+                return (false, true);
+            }
+            images.push(img);
+        }
+    }
+    (true, true)
+}
+
+/// Structural order within an orbit already admitted by [`orbit_ok`]
+pub fn sym_less(a: &InternArena, x: u32, y: u32) -> bool {
+    a.rt_cmp(h(x), h(y))
+        .expect("checked SYMMETRY orbit")
+        .is_lt()
+}
+
+/// The image of handle `x` under `p` in an orbit admitted by [`orbit_ok`]
 pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
     a.rt_permute_handle(h(x), p)
         .unwrap_or_else(|e| panic!("permuting a state for SYMMETRY: {e}"))

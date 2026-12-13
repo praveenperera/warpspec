@@ -33,6 +33,25 @@ fn rename(v: &DynVal, f: &impl Fn(&str) -> String) -> DynVal {
 }
 
 #[test]
+fn orbit_comparison_distinguishes_positions_from_moving_keys() {
+    use warpspec_intern::gm::orbit_ok;
+    let a = InternArena::new();
+    let [x, y, z] = ["x", "y", "z"].map(|n| a.model_id(n).unwrap());
+    let rot = Perm::new(&[(x, y), (y, z), (z, x)]).unwrap();
+    let group = [rot.inverse(), rot];
+    let check = |v| orbit_ok(&a, a.intern(&v).unwrap().raw(), &group);
+    let fixed = seq(vec![m("x"), int(0), b(false)]);
+    assert_eq!(check(fixed), (true, true));
+    let moved = func(vec![(m("x"), int(0)), (m("y"), b(false)), (m("z"), int(1))]);
+    assert_eq!(check(seq(vec![moved])), (false, true));
+    // an untyped model compares with both typed images, which do not compare with each other
+    let [u, v] = ["a_1", "b_1"].map(|n| a.model_id(n).unwrap());
+    let rot = Perm::new(&[(x, u), (u, v), (v, x)]).unwrap();
+    let h = a.intern(&seq(vec![m("x")])).unwrap();
+    assert_eq!(orbit_ok(&a, h.raw(), &[rot.inverse(), rot]), (false, true));
+}
+
+#[test]
 fn permutations_round_trip_over_nested_values() {
     let a = InternArena::new();
     let [n1, n2, n3] = ["n1", "n2", "n3"].map(|n| a.model_id(n).unwrap());

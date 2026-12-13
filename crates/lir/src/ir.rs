@@ -547,6 +547,10 @@ pub enum ArenaFn {
     SubseteqLazy,
     /// `permute(x: u32, k: u32) -> u32`: `x` under permutation `k` of [`Intern::perms`]
     Permute,
+    /// Whether all images of a handle under the model's group compare
+    OrbitOk,
+    /// Structural order on two images of a checked handle
+    SymLess,
     /// `members(s: u32) -> ((u32, u64), bool)`: a set's members as the slice `(s, len)`,
     /// which [`ArenaFn::At`] reads
     Members,
@@ -575,7 +579,7 @@ impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 41] = [
+    pub const ALL: [ArenaFn; 43] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -607,6 +611,8 @@ impl ArenaFn {
         ArenaFn::MemLazy,
         ArenaFn::SubseteqLazy,
         ArenaFn::Permute,
+        ArenaFn::OrbitOk,
+        ArenaFn::SymLess,
         ArenaFn::Members,
         ArenaFn::Elems,
         ArenaFn::At,
@@ -654,6 +660,8 @@ impl ArenaFn {
             ArenaFn::MemLazy => "mem_lazy",
             ArenaFn::SubseteqLazy => "subseteq_lazy",
             ArenaFn::Permute => "permute",
+            ArenaFn::OrbitOk => "orbit_ok",
+            ArenaFn::SymLess => "sym_less",
             ArenaFn::Members => "members",
             ArenaFn::Elems => "elems",
             ArenaFn::At => "at",
@@ -704,6 +712,8 @@ impl ArenaFn {
             ArenaFn::Except => (vec![h.clone(), h.clone(), h.clone()], ok(h)),
             ArenaFn::IsTuple => (vec![h, u], b),
             ArenaFn::Permute => (vec![h.clone(), h.clone()], h),
+            ArenaFn::OrbitOk => (vec![h], ok(b)),
+            ArenaFn::SymLess => (vec![h.clone(), h], b),
             ArenaFn::Members | ArenaFn::Elems => (vec![h], slice),
             ArenaFn::At => (vec![h, u], Ty::Int(Int::U32)),
             ArenaFn::VecNew => (vec![], u),

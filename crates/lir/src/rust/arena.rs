@@ -309,6 +309,14 @@ impl Desugar {
                 let f = id(name);
                 Ok(parse_quote!(gm::#f(#x, #k)))
             }
+            "orbit_ok" => {
+                let [x, p] = <[Expr; 2]>::try_from(args).map_err(|_| "gm::orbit_ok arity")?;
+                if !matches!(&p, Expr::Call(c) if c.args.is_empty() && callee(c).is_some_and(|p| p.last().is_some_and(|n| n == "sym_perms")))
+                {
+                    return Err("expected the model's sym_perms()".into());
+                }
+                Ok(parse_quote!(gm::orbit_ok(#x)))
+            }
             "permute" => {
                 let [x, p] = <[Expr; 2]>::try_from(args).map_err(|_| "gm::permute arity")?;
                 // `&sym_perms()[k]`

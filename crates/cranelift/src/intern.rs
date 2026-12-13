@@ -60,8 +60,8 @@ impl Arena {
         self.model.install(bytes, |a| self.seed(a))
     }
 
-    fn perm(&self, k: u32) -> &Perm {
-        let perms = self.perms.get_or_init(|| {
+    fn perms(&self) -> &[Perm] {
+        self.perms.get_or_init(|| {
             let a = self.get();
             self.perm_names
                 .iter()
@@ -71,8 +71,7 @@ impl Arena {
                     gm::perm_named(a, &pairs)
                 })
                 .collect()
-        });
-        &perms[k as usize]
+        })
     }
 
     /// The address of `f`'s trampoline
@@ -161,6 +160,8 @@ fn tramp(f: ArenaFn) -> Tramp {
         ArenaFn::MemLazy => mem_lazy,
         ArenaFn::SubseteqLazy => subseteq_lazy,
         ArenaFn::Permute => permute,
+        ArenaFn::OrbitOk => orbit_ok,
+        ArenaFn::SymLess => sym_less,
         ArenaFn::Members => members,
         ArenaFn::Elems => elems,
         ArenaFn::At => at,
@@ -264,7 +265,9 @@ tramps! {
     single |ar, a, x, y, z| pack_h(gm::single(a, x as u32, y as u32));
     mem_lazy |ar, a, x, y, z| pack_b(gm::mem_lazy(a, x as u32, &ar.lazies[y as usize]));
     subseteq_lazy |ar, a, x, y, z| pack_b(gm::subseteq_lazy(a, x as u32, &ar.lazies[y as usize]));
-    permute |ar, a, x, y, z| u64::from(gm::permute(a, x as u32, ar.perm(y as u32)));
+    permute |ar, a, x, y, z| u64::from(gm::permute(a, x as u32, &ar.perms()[y as usize]));
+    orbit_ok |ar, a, x, y, z| pack_b(gm::orbit_ok(a, x as u32, ar.perms()));
+    sym_less |ar, a, x, y, z| u64::from(gm::sym_less(a, x as u32, y as u32));
     members |ar, a, x, y, z| pack_slice(gm::members(a, x as u32));
     elems |ar, a, x, y, z| pack_slice(gm::elems(a, x as u32));
     at |ar, a, x, y, z| u64::from(nth(a, x as u32, y));

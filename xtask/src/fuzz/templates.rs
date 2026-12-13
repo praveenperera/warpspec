@@ -444,6 +444,40 @@ const SYM_NAMES: &[&str] = &["zb", "ya", "m1", "b2", "a9", "q", "p1", "p2", "p3"
 
 fn symmetry_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["symmetry"]);
+    // preserve the original random stream for seeds that still select the hand-off model
+    if rng.clone().chance(1, 5) {
+        features.extend(["interned_queue", "asymmetric_invariant"]);
+        let entry = if rng.chance(1, 2) {
+            "(p1 :> 0) @@ (p2 :> FALSE)"
+        } else {
+            "p :> <<0, FALSE>>"
+        };
+        let first = rng.range(1, 2);
+        let limit = rng.range(0, 2);
+        let body = format!(
+            r"CONSTANTS p1, p2
+VARIABLE q
+vars == <<q>>
+P == {{p1, p2}}
+Perms == Permutations(P)
+Entry(p) == {entry}
+Init == q = <<>>
+Next == Len(q) < {limit} /\ \E p \in P : q' = Append(q, <<<<Entry(p)>>>>)
+TypeOK == q \in Seq(Seq(Seq({{Entry(p) : p \in P}})))
+First == q = <<>> \/ Head(q) = <<<<Entry(p{first})>>>>
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(
+                &["p1 = p1".into(), "p2 = p2".into()],
+                &["TypeOK".into(), "First".into()],
+                "SYMMETRY Perms\n",
+                false,
+            ),
+            features,
+        };
+    }
     let n = rng.range(2, 3) as usize;
     let names: Vec<&str> = if rng.chance(1, 2) {
         ["p1", "p2", "p3"][..n].to_vec()
@@ -1862,6 +1896,7 @@ mod tests {
         }
         let s = features(Template::Symmetry);
         for f in [
+            "interned_queue",
             "unordered_names",
             "constraint",
             "handoff",
