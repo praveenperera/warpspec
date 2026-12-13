@@ -1,0 +1,502 @@
+//! Java bindings for declarations after SANY scope resolution and module ownership checks
+//!
+//! Pass the original declaration, not its name at a call site or the importing module.
+//! A local CommunityModules file has the same Java bindings as the bundled file. A
+//! different module with an identically named operator does not. The loader remains
+//! responsible for rejecting modified standard copies and checking source equivalence
+//! before optimizing any TLA+ wrapper
+
+use std::path::PathBuf;
+use warpspec_syntax::lower::canonical_name;
+
+use crate::{DeclId, JvmProperties, OVERRIDES_PROPERTY, OverrideEntry, OverrideKind, shadow};
+
+/// Intrinsic effect, in addition to the effects of evaluated arguments and callbacks
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverrideEffect {
+    /// Computes a value from its inputs
+    Pure,
+    /// Reads a file, the environment or the clock
+    Read,
+    /// Writes a file or prints output
+    Write,
+    /// Runs a process that can read or change external state
+    Process,
+    /// Creates a model value visible to later decoders
+    Names,
+    /// Reads or changes TLC registers
+    Registers,
+    /// Depends on the run, worker, trace or current evaluation context
+    State,
+    /// Consumes random draws
+    Random,
+}
+
+/// When an engine can reproduce TLC's external effects
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EffectContext {
+    /// Speculative execution, replay or a check without effect permission
+    #[default]
+    Withheld,
+    /// Authorized one-time startup evaluation
+    Startup,
+    /// Per-state evaluation without runtime effect support
+    Runtime,
+    /// Authorized runtime evaluation that preserves TLC's order and multiplicity
+    RuntimeWithEffects,
+}
+
+impl OverrideEffect {
+    /// Whether evaluation needs permission to change the outside world
+    pub const fn requires_permission(self) -> bool {
+        matches!(self, Self::Write | Self::Process)
+    }
+
+    /// Whether external changes are allowed here, independent of value support
+    pub const fn permitted(self, context: EffectContext) -> bool {
+        !self.requires_permission()
+            || matches!(
+                context,
+                EffectContext::Startup | EffectContext::RuntimeWithEffects
+            )
+    }
+}
+
+/// Why an engine must decline an evaluation it cannot reproduce
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unsupported {
+    /// The result exposes Java exception text
+    ExceptionText,
+    /// The result depends on Java hash map traversal
+    HashOrder,
+    /// The result needs a Java library or value representation not modeled here
+    JavaClass,
+    /// TLC looks up and evaluates a definition by name
+    DynamicDefinition,
+}
+
+/// Evaluation requirements independent of an engine's implementation
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverrideSupport {
+    /// No additional restriction beyond the operator's effect
+    Available,
+    /// Requires an engine that can reproduce the indicated behavior for these inputs
+    Conditional(Unsupported),
+    /// Neither engine implements this Java behavior
+    Refused(Unsupported),
+}
+
+// only @TLAPlusOperator checks the Java parameter count before installing a method
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Binding {
+    Method,
+    Operator,
+    Evaluation,
+    Wrapper,
+}
+
+/// Canonical operator metadata, indexed by a closed JavaOverride identity
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Operator {
+    /// Module that defines the operator
+    pub module: &'static str,
+    /// SANY operator name
+    pub name: &'static str,
+    /// Number of TLA+ parameters, not the reflective evaluation callback signature
+    pub arity: usize,
+    /// Effect of the operator itself
+    pub effect: OverrideEffect,
+    binding: Binding,
+}
+
+macro_rules! catalog {
+    ($($module:literal { $($id:ident: $name:literal, $arity:literal, $effect:ident, $binding:ident;)+ })+) => {
+        /// A Java binding or a source wrapper recognized by an engine
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        pub enum JavaOverride {
+            $($(#[doc = concat!("Operator `", $module, "!", $name, "`")]
+                $id,)+)+
+        }
+
+        impl JavaOverride {
+            /// Every catalog identity, including wrappers that are not Java methods
+            pub const ALL: &'static [Self] = &[$($(Self::$id,)+)+];
+
+            /// Looks up a declaration by origin and name, including lowered symbol spellings
+            pub fn lookup(module: &str, name: &str) -> Option<Self> {
+                match (module, canonical_name(name).unwrap_or(name)) {
+                    $($(($module, $name) => Some(Self::$id),)+)+
+                    _ => None,
+                }
+            }
+
+            /// The single catalog row for this identity
+            pub const fn operator(self) -> &'static Operator {
+                match self {
+                    $($(Self::$id => &Operator {
+                        module: $module, name: $name, arity: $arity,
+                        effect: OverrideEffect::$effect, binding: Binding::$binding,
+                    },)+)+
+                }
+            }
+        }
+    };
+}
+
+catalog! {
+    "Naturals" {
+        Nat: "Nat", 0, Pure, Method;
+        NatAdd: "+", 2, Pure, Method;
+        NatSub: "-", 2, Pure, Method;
+        NatMul: "*", 2, Pure, Method;
+        NatLt: "<", 2, Pure, Method;
+        NatLe: "\\leq", 2, Pure, Method;
+        NatGt: ">", 2, Pure, Method;
+        NatGe: "\\geq", 2, Pure, Method;
+        NatRange: "..", 2, Pure, Method;
+        NatDiv: "\\div", 2, Pure, Method;
+        NatMod: "%", 2, Pure, Method;
+        NatPow: "^", 2, Pure, Method;
+    }
+    "Integers" {
+        Int: "Int", 0, Pure, Method;
+        IntNat: "Nat", 0, Pure, Method;
+        IntAdd: "+", 2, Pure, Method;
+        IntSub: "-", 2, Pure, Method;
+        IntMul: "*", 2, Pure, Method;
+        IntLt: "<", 2, Pure, Method;
+        IntLe: "\\leq", 2, Pure, Method;
+        IntGt: ">", 2, Pure, Method;
+        IntGe: "\\geq", 2, Pure, Method;
+        IntRange: "..", 2, Pure, Method;
+        IntNeg: "-.", 1, Pure, Method;
+        IntDiv: "\\div", 2, Pure, Method;
+        IntMod: "%", 2, Pure, Method;
+        IntPow: "^", 2, Pure, Method;
+    }
+    "Sequences" {
+        Seq: "Seq", 1, Pure, Method;
+        Len: "Len", 1, Pure, Method;
+        Head: "Head", 1, Pure, Method;
+        Tail: "Tail", 1, Pure, Method;
+        Append: "Append", 2, Pure, Method;
+        Concat: "\\o", 2, Pure, Method;
+        SubSeq: "SubSeq", 3, Pure, Method;
+        SelectSeq: "SelectSeq", 2, Pure, Method;
+    }
+    "FiniteSets" {
+        IsFiniteSet: "IsFiniteSet", 1, Pure, Method;
+        Cardinality: "Cardinality", 1, Pure, Method;
+    }
+    "TLC" {
+        Print: "Print", 2, Write, Method;
+        PrintT: "PrintT", 1, Write, Method;
+        ToString: "ToString", 1, Pure, Method;
+        Assert: "Assert", 2, Pure, Method;
+        JavaTime: "JavaTime", 0, Read, Method;
+        MakeFcn: ":>", 2, Pure, Method;
+        CombineFcn: "@@", 2, Pure, Method;
+        SortSeq: "SortSeq", 2, Pure, Method;
+        Permutations: "Permutations", 1, Pure, Method;
+        RandomElement: "RandomElement", 1, Random, Method;
+        Any: "Any", 0, Pure, Method;
+        TlcGet: "TLCGet", 1, Registers, Evaluation;
+        TlcSet: "TLCSet", 2, Registers, Operator;
+        TlcEval: "TLCEval", 1, Pure, Evaluation;
+    }
+    "TLCExt" {
+        AssertError: "AssertError", 2, Pure, Evaluation;
+        PickSuccessor: "PickSuccessor", 1, State, Evaluation;
+        ToTrace: "ToTrace", 1, Pure, Operator;
+        CounterExample: "CounterExample", 0, State, Evaluation;
+        Trace: "Trace", 0, State, Evaluation;
+        TlcDefer: "TLCDefer", 1, State, Evaluation;
+        TlcNoOp: "TLCNoOp", 1, Pure, Operator;
+        TlcModelValue: "TLCModelValue", 1, Names, Operator;
+        TlcCache: "TLCCache", 2, State, Evaluation;
+        TlcFp: "TLCFP", 1, State, Operator;
+        TlcEvalDefinition: "TLCEvalDefinition", 1, State, Evaluation;
+        TlcGetOrDefault: "TLCGetOrDefault", 2, Registers, Operator;
+        TlcGetAndSet: "TLCGetAndSet", 4, Registers, Wrapper;
+    }
+    "AnySet" { AnySet: "ANY", 0, Pure, Method; }
+    "Bags" {
+        EmptyBag: "EmptyBag", 0, Pure, Method;
+        IsABag: "IsABag", 1, Pure, Method;
+        BagCardinality: "BagCardinality", 1, Pure, Method;
+        BagIn: "BagIn", 2, Pure, Method;
+        CopiesIn: "CopiesIn", 2, Pure, Method;
+        BagCup: "\\oplus", 2, Pure, Method;
+        BagDiff: "\\ominus", 2, Pure, Method;
+        BagUnion: "BagUnion", 1, Pure, Method;
+        SubBagEq: "\\sqsubseteq", 2, Pure, Method;
+        BagOfAll: "BagOfAll", 2, Pure, Method;
+        BagToSet: "BagToSet", 1, Pure, Method;
+        SetToBag: "SetToBag", 1, Pure, Method;
+    }
+    "BagsExt" { FoldBag: "FoldBag", 3, Pure, Operator; }
+    "Bitwise" {
+        And: "And", 4, Pure, Operator;
+        Or: "Or", 4, Pure, Operator;
+        Xor: "Xor", 4, Pure, Operator;
+        BitAnd: "&", 2, Pure, Wrapper;
+        BitOr: "|", 2, Pure, Wrapper;
+        BitXor: "^^", 2, Pure, Wrapper;
+        BitNot: "Not", 1, Pure, Operator;
+        BitShiftR: "shiftR", 2, Pure, Operator;
+    }
+    "CBOR" {
+        ToCbor: "ToCBOR", 1, Pure, Operator;
+        FromCbor: "FromCBOR", 1, State, Operator;
+        CborSerialize: "CBORSerialize", 2, Write, Operator;
+        CborDeserialize: "CBORDeserialize", 1, Read, Operator;
+    }
+    "CSV" {
+        CsvWrite: "CSVWrite", 3, Write, Operator;
+        CsvWriteRecord: "CSVWriteRecord", 4, Write, Operator;
+        CsvRead: "CSVRead", 3, Read, Operator;
+        CsvRecords: "CSVRecords", 1, Read, Operator;
+    }
+    "Combinatorics" {
+        Factorial: "factorial", 1, Pure, Operator;
+        Choose: "choose", 2, Pure, Operator;
+    }
+    "DyadicRationals" { DyadicReduce: "Reduce", 1, Pure, Operator; }
+    "FiniteSetsExt" {
+        Quantify: "Quantify", 2, Pure, Operator;
+        KSubset: "kSubset", 2, Pure, Operator;
+        FoldSet: "FoldSet", 3, Pure, Operator;
+    }
+    "Functions" {
+        IsInjective: "IsInjective", 1, Pure, Operator;
+        AntiFunction: "AntiFunction", 1, Pure, Operator;
+        FoldFunction: "FoldFunction", 3, Pure, Operator;
+        FoldFunctionOnSet: "FoldFunctionOnSet", 4, Pure, Operator;
+        Range: "Range", 1, Pure, Wrapper;
+    }
+    "GraphViz" { DotDiGraph: "DotDiGraph", 3, State, Operator; }
+    "Graphs" {
+        SimplePath: "SimplePath", 1, Pure, Operator;
+        AreConnectedIn: "AreConnectedIn", 3, Pure, Operator;
+        IsStronglyConnected: "IsStronglyConnected", 1, Pure, Operator;
+    }
+    "IOUtils" {
+        IoEnv: "IOEnv", 0, Read, Operator;
+        IoExec: "IOExec", 1, Process, Operator;
+        IoEnvExec: "IOEnvExec", 2, Process, Operator;
+        IoExecTemplate: "IOExecTemplate", 2, Process, Operator;
+        IoEnvExecTemplate: "IOEnvExecTemplate", 3, Process, Operator;
+        Serialize: "Serialize", 3, Write, Evaluation;
+        Deserialize: "Deserialize", 2, Read, Evaluation;
+        IoSerialize: "IOSerialize", 3, Write, Operator;
+        IoDeserialize: "IODeserialize", 2, Read, Operator;
+        Atoi: "atoi", 1, Pure, Operator;
+    }
+    "Json" {
+        ToJson: "ToJson", 1, Pure, Operator;
+        ToJsonArray: "ToJsonArray", 1, Pure, Operator;
+        ToJsonObject: "ToJsonObject", 1, Pure, Operator;
+        JsonSerialize: "JsonSerialize", 2, Write, Operator;
+        JsonDeserialize: "JsonDeserialize", 1, Read, Operator;
+        NdJsonSerialize: "ndJsonSerialize", 2, Write, Operator;
+        NdJsonDeserialize: "ndJsonDeserialize", 1, Read, Operator;
+    }
+    "Randomization" {
+        RandomSubset: "RandomSubset", 2, Random, Method;
+        RandomSetOfSubsets: "RandomSetOfSubsets", 3, Random, Method;
+        RandomSubsetSet: "RandomSubsetSet", 3, Random, Method;
+        TestRandomSetOfSubsets: "TestRandomSetOfSubsets", 3, Random, Wrapper;
+        RandomSetOfSubsetsSet: "RandomSetOfSubsetsSet", 4, Random, Wrapper;
+    }
+    "SVG" {
+        SvgElemToString: "SVGElemToString", 1, Pure, Operator;
+        NodeOfRingNetwork: "NodeOfRingNetwork", 5, Pure, Operator;
+        NodesOfDirectedMultiGraph: "NodesOfDirectedMultiGraph", 3, Pure, Operator;
+        PointOnLine: "PointOnLine", 3, Pure, Operator;
+    }
+    "SequencesExt" {
+        SetToSeq: "SetToSeq", 1, Pure, Operator;
+        SetToSeqs: "SetToSeqs", 1, Pure, Operator;
+        Contains: "Contains", 2, Pure, Operator;
+        LongestCommonPrefix: "LongestCommonPrefix", 1, Pure, Operator;
+        FoldSeq: "FoldSeq", 3, Pure, Operator;
+        FoldLeft: "FoldLeft", 3, Pure, Operator;
+        FoldRight: "FoldRight", 3, Pure, Operator;
+        FoldLeftDomain: "FoldLeftDomain", 3, Pure, Operator;
+        FoldRightDomain: "FoldRightDomain", 3, Pure, Operator;
+        IsPrefix: "IsPrefix", 2, Pure, Operator;
+        SelectInSeq: "SelectInSeq", 2, Pure, Operator;
+        SelectInSubSeq: "SelectInSubSeq", 4, Pure, Operator;
+        SelectLastInSeq: "SelectLastInSeq", 2, Pure, Operator;
+        SelectLastInSubSeq: "SelectLastInSubSeq", 4, Pure, Operator;
+        RemoveFirst: "RemoveFirst", 2, Pure, Operator;
+        RemoveFirstMatch: "RemoveFirstMatch", 2, Pure, Operator;
+        ReplaceFirstSubSeq: "ReplaceFirstSubSeq", 3, Pure, Evaluation;
+        ReplaceAllSubSeqs: "ReplaceAllSubSeqs", 3, Pure, Evaluation;
+        Suffixes: "Suffixes", 1, Pure, Operator;
+        AllSubSeqs: "AllSubSeqs", 1, Pure, Operator;
+    }
+    "ShiViz" {
+        Host: "Host", 0, State, Wrapper;
+        Clock: "Clock", 0, State, Wrapper;
+    }
+    "Statistics" { ChiSquare: "ChiSquare", 3, Pure, Operator; }
+    "TransitiveClosure" { Warshall: "Warshall", 1, Pure, Method; }
+    "UndirectedGraphs" {
+        UndirectedSimplePath: "SimplePath", 1, Pure, Operator;
+        UndirectedAreConnectedIn: "AreConnectedIn", 3, Pure, Operator;
+        ConnectedComponents: "ConnectedComponents", 1, Pure, Operator;
+    }
+    "VectorClocks" { CausalOrder: "CausalOrder", 4, Pure, Operator; }
+    "_JsonTrace" { JsonState: "_TLCState", 1, State, Evaluation; }
+    "_Possible" { Counts: "_Counts", 0, State, Operator; }
+    "_TLCTrace" {
+        TraceSerialize: "_TLCTraceSerialize", 2, Write, Operator;
+        TraceDeserialize: "_TLCTraceDeserialize", 1, Read, Operator;
+        TraceState: "_TLCState", 1, State, Evaluation;
+    }
+}
+
+impl JavaOverride {
+    /// Whether TLC replaces the definition itself, rather than a helper it calls
+    pub const fn direct(self) -> bool {
+        !matches!(self.operator().binding, Binding::Wrapper)
+    }
+
+    /// Whether this declaration belongs to a standard module with a Java class
+    pub fn standard(self) -> bool {
+        shadow::is_java_standard(self.operator().module)
+    }
+
+    /// Requirements for reproducing this operator, not a promise of backend support
+    pub const fn support(self) -> OverrideSupport {
+        use OverrideSupport::{Available, Conditional, Refused};
+        use Unsupported::{DynamicDefinition, ExceptionText, HashOrder, JavaClass};
+        match self {
+            Self::AssertError | Self::Serialize | Self::Deserialize => Conditional(ExceptionText),
+            Self::IoEnv | Self::CausalOrder => Conditional(HashOrder),
+            Self::NodesOfDirectedMultiGraph | Self::KSubset => Refused(JavaClass),
+            Self::TlcEvalDefinition => Refused(DynamicDefinition),
+            _ => Available,
+        }
+    }
+}
+
+/// The winning config entry for this declaration, after scope resolution
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConfigBinding {
+    /// No entry targets this declaration
+    #[default]
+    None,
+    /// An unscoped value or a scoped or unscoped replacement
+    Direct,
+    /// A module-scoped value installed on the body before Java methods
+    ScopedValue,
+}
+
+impl From<&OverrideEntry> for ConfigBinding {
+    fn from(entry: &OverrideEntry) -> Self {
+        match (&entry.module, &entry.kind) {
+            (Some(_), OverrideKind::Value(_)) => Self::ScopedValue,
+            _ => Self::Direct,
+        }
+    }
+}
+
+/// Run-wide Java class policy, checked before evaluating any declaration
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OverrideClasses {
+    /// The TLC and CommunityModules classes modeled by the catalog
+    #[default]
+    BuiltIn,
+    /// A module class or override index found by [`shadow::user_module_override`]
+    Local,
+    /// A JVM property that changes the override index
+    CustomIndex,
+}
+
+impl OverrideClasses {
+    /// Combines the loader's class search with TLC's override index property
+    pub fn detect(jvm: &JvmProperties, local: Option<&(String, PathBuf)>) -> Self {
+        // an explicitly empty index disables the default CommunityModules index
+        if !jvm.custom_override_classes().is_empty()
+            || jvm.get_tlc(OVERRIDES_PROPERTY).is_ok_and(|value| {
+                value
+                    .split(if cfg!(windows) { ';' } else { ':' })
+                    .all(str::is_empty)
+            })
+        {
+            Self::CustomIndex
+        } else if local.is_some() {
+            Self::Local
+        } else {
+            Self::BuiltIn
+        }
+    }
+}
+
+/// Why it is unsafe to use either a native implementation or the source body
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverrideRefusal {
+    /// A local Java class can replace arbitrary definitions
+    LocalClass,
+    /// A nondefault override index can change the available Java methods
+    CustomIndex,
+    /// TLC installs this method but the declaration has an unsupported signature
+    Arity(JavaOverride),
+    /// The installed Java implementation cannot be reproduced
+    Unsupported(Unsupported),
+}
+
+/// Which definition supplies the result of a resolved operator
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverrideResolution {
+    /// Dispatch by identity, subject to its effect and evaluation requirements
+    Native(JavaOverride),
+    /// Evaluate the actual TLA+ definition, including any overrides of its callees
+    SourceDefinition,
+    /// Evaluate the winning config entry instead
+    ReplacedByCfg,
+    /// Stop without evaluating a substitute body
+    Refused(OverrideRefusal),
+}
+
+/// Resolves a declaration using TLC's SpecProcessor order
+///
+/// Class discovery is a run-wide precondition, not a per-call fallback. Direct config
+/// entries win over Java; Java overwrites scoped values on the body. A TLAPlusOperator
+/// annotation with a different parameter count installs nothing, unlike an Evaluation
+/// callback or class-named method. For those, decline an unknown signature rather than
+/// execute a body TLC bypasses
+pub fn resolve_override(
+    declaration: &DeclId,
+    arity: usize,
+    config: ConfigBinding,
+    classes: OverrideClasses,
+) -> OverrideResolution {
+    use OverrideResolution::{Native, Refused, ReplacedByCfg, SourceDefinition};
+    match classes {
+        OverrideClasses::Local => return Refused(OverrideRefusal::LocalClass),
+        OverrideClasses::CustomIndex => return Refused(OverrideRefusal::CustomIndex),
+        OverrideClasses::BuiltIn => {}
+    }
+    let source = match config {
+        ConfigBinding::Direct => return ReplacedByCfg,
+        ConfigBinding::None => SourceDefinition,
+        ConfigBinding::ScopedValue => ReplacedByCfg,
+    };
+    let Some(id) = JavaOverride::lookup(declaration.at.origin_module(), &declaration.name) else {
+        return source;
+    };
+    let op = id.operator();
+    if !id.direct() || (op.binding == Binding::Operator && arity != op.arity) {
+        return source;
+    }
+    if arity != op.arity {
+        return Refused(OverrideRefusal::Arity(id));
+    }
+    match id.support() {
+        OverrideSupport::Refused(reason) => Refused(OverrideRefusal::Unsupported(reason)),
+        OverrideSupport::Available | OverrideSupport::Conditional(_) => Native(id),
+    }
+}
