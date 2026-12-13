@@ -57,6 +57,8 @@ The depth of the complete state graph search is 5.
 
 An `ALIAS` can write an SVG file for each state in a counterexample. For example, `SVGSerialize(doc, "frame", TLCGet("level"))` writes `frame001.svg`, `frame002.svg`, and so on in the directory where you run the check.
 
+The CPU JIT also supports packed sets stored inside interned values, such as a sequence of sequences of sets. These models run on the CPU.
+
 ## Commands
 
 ```bash

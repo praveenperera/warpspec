@@ -859,6 +859,26 @@ fn runtime_set(rng: &mut Rng, elems: SetElems) -> String {
 /// generated model must not fix from `Init`'s tuple
 fn runtime_set_tuple_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["runtime_set_tuple"]);
+    if rng.chance(1, 5) {
+        // a nested sequence makes the outer tuple intern its packed sets
+        features.extend(["append", "int_sets", "interned_set"]);
+        let last = rng.pick(&[65, 70, 127, 128, 129]);
+        let remove = rng.pick(&["{}", "{1, 64}", "{65}", "s"]);
+        let body = format!(
+            r"VARIABLES q, s
+vars == <<q, s>>
+Init == q = <<>> /\ s = {{1, 64, 65, {last}}}
+Next == Len(q) < 2 /\ q' = Append(q, <<s>>) /\ s' = s \ {remove}
+TypeOK == q \in Seq(Seq(SUBSET (1..{last}))) /\ s \in SUBSET (1..{last})
+Inv == Len(q) < 2 \/ q[2][1] = {{}}
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", false),
+            features,
+        };
+    }
     let elems = if rng.chance(1, 2) {
         SetElems::Bool
     } else {
@@ -1868,6 +1888,7 @@ mod tests {
                     "concat",
                     "tail",
                     "except_union",
+                    "interned_set",
                     "int_sets",
                     "len_bound",
                 ][..],
