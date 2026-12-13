@@ -88,6 +88,7 @@ on:
       - xtask/src/publish.rs
       - xtask/src/verify/release_record.rs
       - scripts/verify_release_runs.py
+      - scripts/ci_tests.py
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:

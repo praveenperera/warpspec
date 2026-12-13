@@ -54,7 +54,7 @@
 //! `fingerprint_hi`, a second hash of the words `fingerprint` hashes, which `--fp128` pairs
 //! with it; an older model with its own `fingerprint` runs no `--fp128`. Version 18 appends
 //! `tlc_action_ids`, the ordered TLC action index for each generated slot. Version 19
-//! retains that layout and marks the generator contract with fixed native import IDs
+//! retains the version 18 table layout and callback signatures
 //!
 //! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
 //! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
