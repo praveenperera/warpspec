@@ -369,3 +369,90 @@ Inv == JsonDeserialize("{0}") = <<x>>
         assert_eq!(fs::read(&file).unwrap(), b"[9]");
     }
 }
+
+#[test]
+fn check_destinations_before_the_first_write() {
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for create in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().display();
+            let file = dir.path().join("ok.csv");
+            fs::write(&file, "before\n").unwrap();
+            let first = if create {
+                format!(r#"JsonSerialize("{path}/new/out.json", <<x>>)"#)
+            } else {
+                format!(r#"CSVWrite("%s", <<x>>, "{path}/ok.csv")"#)
+            };
+            let spec = format!(
+                r#"---- MODULE Main ----
+EXTENDS Naturals, TLC, CSV, Json
+VARIABLE x
+Init == x = 0 /\ {first}
+Next == x = 0 /\ x' = 1 /\ CSVWrite("%s", <<x'>>, "{path}/new/x.csv")
+====
+"#
+            );
+            let (tla, cfg) = write_spec(
+                dir.path(),
+                "Main",
+                &spec,
+                "INIT Init NEXT Next CHECK_DEADLOCK FALSE",
+            );
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(fs::read(&file).unwrap(), b"before\n");
+            if create && [AUTO_COLD, "interp"].contains(&backend) {
+                assert_eq!(code, Some(0), "{v}");
+                assert_eq!(counts(&v), (2, 2, 2));
+                assert_eq!(fs::read(dir.path().join("new/out.json")).unwrap(), b"[0]");
+                assert_eq!(fs::read(dir.path().join("new/x.csv")).unwrap(), b"1\n");
+            } else {
+                assert_eq!(code, Some(1), "{v}");
+                assert_eq!(v["result"], "stopped");
+                assert!(!dir.path().join("new").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn next_retries_numeric_settings_and_keeps_named_settings() {
+    for named in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (definitions, guard) = if named {
+            (
+                "SetKey == TLCSet(\"s:k\", 1)\nASSUME TLCSet(\"s:k\", 2)",
+                r#"SetKey /\ TLCGet("s:k") = 2 /\ "#,
+            )
+        } else {
+            ("", "")
+        };
+        let spec = format!(
+            r#"---- MODULE Main ----
+EXTENDS Naturals, TLC
+VARIABLE x
+N == TLCSet(1, 5)
+{definitions}
+Init == x = 0
+Next == x < 2 /\ x' = x + 1 /\ {guard}TLCSet(1, 0) /\ N /\ TLCGet(1) = 5
+====
+"#
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            "Main",
+            &spec,
+            "INIT Init NEXT Next CHECK_DEADLOCK FALSE",
+        );
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            if named && matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{v}");
+                assert!(v["error"]["message"].as_str().unwrap().contains("TLCGet"));
+            } else {
+                assert_eq!(code, Some(0), "{v}");
+                assert_eq!(counts(&v), (3, 3, 3));
+                assert_eq!(v["stats"]["queue"], 0);
+            }
+        }
+    }
+}
