@@ -1175,7 +1175,7 @@ impl Value {
                         }
                         v.write_as(out, Writing::Strict(budget))?
                     }
-                    Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
+                    Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
                     Err(_) => {
                         return Err(Fault::unsupported(
                             "ToString of an infinite lazy function, which TLC writes in its AST form",
@@ -2478,7 +2478,7 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
                 }
                 v.write_as(out, Writing::Strict(budget))
             }
-            Err(Fault::Unsupported(w)) => Err(Fault::Unsupported(w)),
+            Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => Err(f),
             Err(_) => Err(Fault::unsupported(
                 "ToString of an infinite lazy filter, which TLC writes in its AST form",
             )),
@@ -2912,7 +2912,7 @@ pub fn strictly_sorted(xs: &[Value], budget: Budget<'_>) -> R<bool> {
         match cmp(&w[0], &w[1], budget) {
             Ok(Ordering::Less) => {}
             Ok(_) => return Ok(false),
-            Err(Fault::Unsupported(why)) => return Err(Fault::Unsupported(why)),
+            Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
             Err(_) => return Ok(false),
         }
     }
@@ -4827,7 +4827,7 @@ fn unreduced_member(
                 // TLC raises an evaluation error either way, the test's until it lists the
                 // filter
                 (Err(f @ Fault::Eval(_)), Err(Fault::Eval(_))) => Err(f),
-                (Err(f @ (Fault::MaybeEval(_) | Fault::Unsupported(_))), _) => Err(f),
+                (Err(f), _) if f.is_refusal() => Err(f),
                 _ => Err(Fault::unsupported(format!(
                     "testing {x} for membership in the filter {s}, which TLC answers by \
                      whether it has listed the filter"

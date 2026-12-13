@@ -222,8 +222,7 @@ fn run_inner<'a>(
 
     if let Err(e) = init_res {
         return match e.fault {
-            Fault::Unsupported(w) => Err(Stop::Unsupported(w)),
-            Fault::MaybeEval(w) => Err(Stop::MaybeEval(w)),
+            f if f.is_refusal() => Err(crate::check::stop(f)),
             f => {
                 let secs = start.elapsed().as_secs_f64();
                 let at = if e.partial.is_some() {
@@ -501,8 +500,7 @@ fn run_inner<'a>(
 
             if let Err(e) = step_res {
                 return match e.fault {
-                    Fault::Unsupported(w) => Err(Stop::Unsupported(w)),
-                    Fault::MaybeEval(w) => Err(Stop::MaybeEval(w)),
+                    f if f.is_refusal() => Err(crate::check::stop(f)),
                     _ if sim.refuse_draws && (multi_action || step_emitted > 0) => {
                         Err(Stop::Unsupported(
                             "tier-0 --simulate with -seed refuses a step where action order determines whether a fault or successor is observed".into(),
@@ -797,7 +795,7 @@ impl SimFail {
     /// cannot evaluate it
     fn constraint(by: Pruner, f: Fault) -> Self {
         match f {
-            Fault::Unsupported(_) | Fault::MaybeEval(_) => Self::Fault(f),
+            f if f.is_refusal() => Self::Fault(f),
             f => Self::Constraint(by, f),
         }
     }
@@ -1078,8 +1076,7 @@ fn check_invariants<'a>(
                     SimBreach::Error(format!("Invariant evaluated to non-Boolean {v}")),
                 )));
             }
-            Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
-            Err(Fault::MaybeEval(w)) => return Err(Fault::MaybeEval(w)),
+            Err(f) if f.is_refusal() => return Err(f),
             Err(f) => return Ok(Some((idx, SimBreach::Error(f.message().to_string())))),
         }
     }
@@ -1105,8 +1102,7 @@ fn check_action_props<'a>(
                     PropBreach::NotBoolean(format!("Action property evaluated to non-Boolean {v}")),
                 )));
             }
-            Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
-            Err(Fault::MaybeEval(w)) => return Err(Fault::MaybeEval(w)),
+            Err(f) if f.is_refusal() => return Err(f),
             Err(f) => return Ok(Some((idx, PropBreach::Raised(f)))),
         }
     }

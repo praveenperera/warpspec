@@ -556,10 +556,6 @@ fn emitted_rust_handles_hostile_strings_keywords_and_wide_tuples() {
             ],
             false,
         );
-    mb.meta_mut().init_stop = Some(warpspec_lir::ir::InitStop::Eval(
-        concat!("bad \"init\" \\ \n text", "bad 'constraint' \t \0").into(),
-    ));
-
     // 1-tuple, nested tuple `.0.1`, Rust 2024 keyword locals (`gen`, `match`, `ws_sink`),
     // and 14-field wide tuple comparison (>12 std trait limit).
     let wide_ty = Ty::Tuple(vec![Ty::Int(Int::U32); 14]);
@@ -604,61 +600,74 @@ fn emitted_rust_handles_hostile_strings_keywords_and_wide_tuples() {
     })
     .unwrap();
 
-    let m = mb.finish().unwrap();
-    let it = Interp::new(&m).unwrap();
-    let emitted = emit_rust_with(
-        &m,
-        &RustOptions {
-            crate_attrs: false,
-            ..RustOptions::default()
-        },
-    )
-    .expect("emit");
+    use warpspec_lir::ir::InitStop;
+    let mut m = mb.finish().unwrap();
+    for stop in [
+        InitStop::Eval("bad \"init\" \\ \n text".into()),
+        InitStop::Constraint("bad 'constraint' \t \0".into()),
+    ] {
+        let (name, message) = match &stop {
+            InitStop::Eval(why) => ("INIT_EVAL_ERROR", why),
+            InitStop::Constraint(why) => ("INIT_CONSTRAINT_ERROR", why),
+            InitStop::View => unreachable!(),
+        };
+        m.meta.init_stop = Some(stop.clone());
+        let it = Interp::new(&m).unwrap();
+        let emitted = emit_rust_with(
+            &m,
+            &RustOptions {
+                crate_attrs: false,
+                ..RustOptions::default()
+            },
+        )
+        .expect("emit");
 
-    let dir = scratch("hostile");
-    let harness = format!(
-        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+        let dir = scratch("hostile");
+        let harness = format!(
+            r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
 mod m {{
 {code}
 }}
 fn main() {{
+    assert_eq!(m::{name}, {message:?});
     for &(a, b, c) in &[(1u32, 2u32, 12u32), (1, 2, 13), (1, 2, 14), (u32::MAX, 5, 0)] {{
         println!("{{}}", m::tricky(a, b, c));
     }}
 }}
 "#,
-        code = emitted.code
-    );
-    let rs_path = dir.join("hostile.rs");
-    let exe_path = dir.join("hostile");
-    std::fs::write(&rs_path, harness).unwrap();
-    let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
-    let got: Vec<u32> = stdout.lines().map(|l| l.trim().parse().unwrap()).collect();
+            code = emitted.code
+        );
+        let rs_path = dir.join("hostile.rs");
+        let exe_path = dir.join("hostile");
+        std::fs::write(&rs_path, harness).unwrap();
+        let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+        let got: Vec<u32> = stdout.lines().map(|l| l.trim().parse().unwrap()).collect();
 
-    let mut want = Vec::new();
-    for (a, b, c) in [
-        (1u32, 2u32, 12u32),
-        (1, 2, 13),
-        (1, 2, 14),
-        (u32::MAX, 5, 0),
-    ] {
-        let v = it
-            .call(
-                "tricky",
-                &mut [
-                    Value::Int(Int::U32, i128::from(a)),
-                    Value::Int(Int::U32, i128::from(b)),
-                    Value::Int(Int::U32, i128::from(c)),
-                ],
-                None,
-            )
-            .unwrap()
-            .bits()
-            .unwrap() as u32;
-        want.push(v);
+        let mut want = Vec::new();
+        for (a, b, c) in [
+            (1u32, 2u32, 12u32),
+            (1, 2, 13),
+            (1, 2, 14),
+            (u32::MAX, 5, 0),
+        ] {
+            let v = it
+                .call(
+                    "tricky",
+                    &mut [
+                        Value::Int(Int::U32, i128::from(a)),
+                        Value::Int(Int::U32, i128::from(b)),
+                        Value::Int(Int::U32, i128::from(c)),
+                    ],
+                    None,
+                )
+                .unwrap()
+                .bits()
+                .unwrap() as u32;
+            want.push(v);
+        }
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    assert_eq!(got, want);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

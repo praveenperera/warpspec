@@ -105,7 +105,7 @@ enum Arg<'p> {
 type Result<T> = std::result::Result<T, HostError<Fault>>;
 fn fault(f: Fault) -> HostError<Fault> {
     match f {
-        Fault::Unsupported(_) | Fault::MaybeEval(_) => HostError::Refuses(f),
+        f if f.is_refusal() => HostError::Refuses(f),
         _ => HostError::Throws(f),
     }
 }

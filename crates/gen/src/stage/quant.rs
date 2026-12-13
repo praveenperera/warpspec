@@ -249,7 +249,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 QuantMode::PredicateSearch { all, checks }
             }
-            QuantUse::Branches(all) => QuantMode::BranchCount { all },
+            QuantUse::Branches(all) => {
+                debug_assert!(sub.checks.is_empty());
+                QuantMode::BranchCount { all }
+            }
         };
         let search = StageExpr::quant(QuantLoop {
             mode: loop_mode,

@@ -1228,7 +1228,7 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop>
 }
 
 /// An error outside the search's own handling: one the interpreter cannot rank as TLC does
-fn stop(f: Fault) -> Stop {
+pub(crate) fn stop(f: Fault) -> Stop {
     match f {
         Fault::MaybeEval(w) => Stop::MaybeEval(w),
         Fault::EffectRequired => Stop::Unsupported(f.to_string()),

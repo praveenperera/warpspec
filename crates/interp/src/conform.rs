@@ -306,8 +306,7 @@ fn run_inner<'a>(
     m.enter_stage(Stage::Search);
     if let Err(e) = init_res {
         return Err(ConformStop::Stop(match e.fault {
-            Fault::Unsupported(w) => Stop::Unsupported(w),
-            Fault::MaybeEval(w) => Stop::MaybeEval(w),
+            f if f.is_refusal() => crate::check::stop(f),
             f => Stop::Unsupported(format!("Init evaluation failed: {}", f.message())),
         }));
     }
@@ -641,8 +640,7 @@ fn run_inner<'a>(
                 };
                 if let Err(e) = res {
                     return Err(match e.fault {
-                        Fault::Unsupported(w) => ConformStop::Stop(Stop::Unsupported(w)),
-                        Fault::MaybeEval(w) => ConformStop::Stop(Stop::MaybeEval(w)),
+                        f if f.is_refusal() => ConformStop::Stop(crate::check::stop(f)),
                         f => ConformStop::Stop(Stop::Unsupported(format!(
                             "action {} raised an error during conformance (incomplete successor expansion): {}",
                             e.action.as_deref().unwrap_or("Next"),
@@ -1140,8 +1138,7 @@ fn check_init_state<'p>(
                 let atom = &plan.state[atom_idx];
                 match crate::live::eval_state_raw(m, atom, state) {
                     Ok(_) => {}
-                    Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
-                    Err(Fault::MaybeEval(w)) => return Err(Fault::MaybeEval(w)),
+                    Err(f) if f.is_refusal() => return Err(f),
                     Err(_) => {
                         let prop_name = atom.label.split(':').next().unwrap_or(&atom.label).trim();
                         return Ok(Some((
@@ -1197,8 +1194,7 @@ fn check_init_state<'p>(
                 let atom = &plan.state[atom_idx];
                 match crate::live::eval_state_raw(m, atom, state) {
                     Ok(_) => {}
-                    Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
-                    Err(Fault::MaybeEval(w)) => return Err(Fault::MaybeEval(w)),
+                    Err(f) if f.is_refusal() => return Err(f),
                     Err(_) => {
                         let prop_name = atom.label.split(':').next().unwrap_or(&atom.label).trim();
                         return Ok(Some((

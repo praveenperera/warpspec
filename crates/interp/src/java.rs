@@ -973,7 +973,7 @@ impl<'p> Machine<'p> {
         // an operator argument's error is the Java's exception, whose text TLC wraps
         let apply = |c, v: Value| {
             self.apply_closure(c, vec![v], cx).map_err(|f| match f {
-                u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+                u if u.is_refusal() => u,
                 f => decline(format!(
                     "with an operator argument failing ({}), which TLC reports as the Java's exception",
                     f.message()
