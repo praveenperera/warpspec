@@ -16,7 +16,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
             };
             let (key, n, one) = if let Some(view) = &m.view {
                 let roots: Vec<_> = view.writes.iter().map(|w| w.3.as_str()).collect();
-                let v = Values::bind(&mut b, s.get(), &crate::emit::needed(&view.stmts, &roots))?;
+                let v = Values::bind(&mut b, s.get(), &crate::plan::needed(&view.stmts, &roots))?;
                 let key = b.let_val("view", Val::fill(Val::u64(0), view.words as u64))?;
                 write(&mut b, &key, &v, &view.writes)?;
                 (key, view.words as u64, view.one_word)

@@ -989,7 +989,7 @@ fn compile_report(case: &str, files: &[(&str, &str)], cfg: &str) -> color_eyre::
 }
 
 /// `compile_main`, keeping the model and the report
-fn compile_model(
+pub(super) fn compile_model(
     case: &str,
     files: &[(&str, &str)],
     cfg: &str,

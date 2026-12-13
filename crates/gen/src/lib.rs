@@ -8,7 +8,7 @@
 //!
 //! The front end is `warpspec-syntax`, which parses and checks the spec as SANY does and
 //! lowers each module to the expression tree evaluated here. See `stage.rs` for values, `act.rs` for successor enumeration,
-//! `ty.rs` for types and layout, and `emit.rs` for the generated file
+//! `ty.rs` for types and layout, `plan.rs` for shared planning, and `emit.rs` for generated Rust
 
 mod act;
 mod alias;
@@ -35,6 +35,7 @@ mod liveness;
 mod locate;
 mod meta;
 mod model;
+mod plan;
 mod possible;
 mod postcondition;
 mod rt;

@@ -5,7 +5,7 @@
 //! code with the leaves reordered so comparing keys compares values as TLC does), sorted
 //! ascending in the first `count` slots, the rest zero, so equal sets stage and pack the
 //! same and ranging over the slots follows value order. Operations that rebuild a set go
-//! through the generated `sp_build_K_L` and `sp_keep_K` helpers (`emit::sparse_helpers`),
+//! through the generated `sp_build_K_L` and `sp_keep_K` helpers,
 //! one per slot count, whose loops run over constant bounds, so they inline with no calls on
 //! the GPU and lower to MSL, which has no const generics. Each call records its sizes in
 //! `Gen::sparse` as it is staged, and the model defines the helpers from that record alone

@@ -225,7 +225,7 @@ pub(super) fn render(
 }
 
 /// The loop of branches that all walk the levels `lv`, which steps their cursor as the
-/// slot builder's odometer does (`emit::slot_body`): the innermost level with a value after
+/// slot builder's odometer does: the innermost level with a value after
 /// its current one advances, and the levels inside it restart
 fn witness_flat(cur: &str, lv: &[Level], stmts: &str, tests: &[Vec<(StageExpr, u64)>]) -> String {
     let mut body = stmts.to_string();

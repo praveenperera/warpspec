@@ -12,7 +12,7 @@
 //! among them as a [`Cut`] on every temp the value reads: the mechanism a value an `Append`
 //! cut short already used. A guard that reads a cut value raises the check at its position
 //! (`Cx::push_guard`), and a slot stops the run on it before any check or pruning
-//! that reads the value (`emit::Lossy`). No operator, present or added later, can stage a
+//! that reads the value (`plan::Lossy`). No operator, present or added later, can stage a
 //! value whose witness is lost: a value folded to a constant, which no reader can trace,
 //! stops the run where it was staged.
 //!

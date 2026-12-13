@@ -30,7 +30,7 @@ impl Values {
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
         s: Val,
-        block: &mut crate::emit::Block,
+        block: &mut crate::plan::Block,
         stmts: &[Stmt],
     ) -> R<usize> {
         let mut n = 0;

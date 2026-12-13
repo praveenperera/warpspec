@@ -1338,9 +1338,9 @@ fn write_tlc(c: &CV, o: &mut String) {
             }
             o.push_str(close);
         }
-        CV::Sym(_) => match crate::emit::listed(c) {
+        CV::Sym(_) => match crate::plan::listed(c) {
             Some(xs) => write_tlc(&CV::Set(xs), o),
-            None => o.push_str(&crate::emit::cv_tla(c)),
+            None => o.push_str(&crate::plan::cv_tla(c)),
         },
     }
 }

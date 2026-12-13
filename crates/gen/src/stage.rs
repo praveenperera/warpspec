@@ -1153,7 +1153,7 @@ pub fn tlc_enumerable_class(v: &V) -> TlcEnumerableClass {
 }
 
 /// One straight-line `let` binding staged into a context: its temp name, Rust type, right-hand
-/// expression, and whether `emit::Block` may deduplicate and alias it onto an earlier identical
+/// expression, and whether `plan::Block` may deduplicate and alias it onto an earlier identical
 /// binding. Its fields are private so the temps it reads always come from its expression
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stmt {
@@ -1216,7 +1216,7 @@ impl Stmt {
         self.expr.deps()
     }
 
-    /// Whether `emit::Block` may alias it onto an earlier binding of the same value
+    /// Whether `plan::Block` may alias it onto an earlier binding of the same value
     pub fn reusable(&self) -> bool {
         self.reusable
     }
@@ -3392,7 +3392,7 @@ pub struct GenCore<'a> {
     /// `action_unroll` set to `WITNESS_ELEMS` would walk in a loop instead
     pub unrolled_members: Cell<bool>,
     /// Whether a loop level walks a powerset through `subset_next`, which the model then
-    /// defines (`emit::SUBSET_NEXT`)
+    /// defines
     pub subset_walk: Cell<bool>,
     /// The most branches a conjunction may fork into while an action is walked, past which
     /// the walk fails and sets `over_cap`; unbounded but for a liveness step's action
@@ -3849,7 +3849,7 @@ pub enum VReads {
     /// read every temp
     Every,
     /// What the code of values with no described set reads
-    Temps(crate::emit::Reads),
+    Temps(crate::plan::Reads),
 }
 
 impl VReads {

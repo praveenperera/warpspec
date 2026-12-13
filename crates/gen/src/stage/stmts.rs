@@ -8,7 +8,7 @@
 
 use super::Stmt;
 use super::temp::Temp;
-use crate::emit::Reads;
+use crate::plan::Reads;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -163,8 +163,8 @@ mod tests {
             StageExpr::from(crate::stage::Root::from(2)),
         ));
         assert_eq!(read(&s, 1), [0, 1]);
-        // the statements `emit::needed` keeps for it, which index the slice afresh
-        let kept = crate::emit::needed(&s, &[&Temp(1).to_string()]);
+        // the statements `plan::needed` keeps for it, which index the slice afresh
+        let kept = crate::plan::needed(&s, &[&Temp(1).to_string()]);
         assert_eq!(kept, s[..2]);
         // dropping the second definition keeps the first
         s.truncate(2);

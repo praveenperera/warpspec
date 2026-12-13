@@ -11,7 +11,7 @@ use warpspec_trace::layout::{self as desc, Field, Map, VarField};
 
 use crate::Model;
 use crate::cv::{CV, Univ};
-use crate::emit::{Shape, cv_tla, is_field, keys_of, listed};
+use crate::plan::{Shape, cv_tla, is_field, keys_of, listed};
 use crate::stage::TlcOrder;
 use crate::ty::{KeySeg, Lay, Pos, Ty, clog2};
 

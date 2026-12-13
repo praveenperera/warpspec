@@ -8,7 +8,7 @@ mod runtime;
 mod scalar;
 use crate::{
     Args, InitStop, Model, Slot,
-    emit::{self, Body as Mode, FaultStage, SlotEnd, SlotStep},
+    plan::{self, Body as Mode, FaultStage, SlotEnd, SlotStep},
     stage,
 };
 use clap::Parser;
@@ -164,20 +164,20 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
         let mut b = f.body();
         let mask = b.let_val("mask", Val::fill(Val::u64(0), masks))?;
         let mut v = Values::default();
-        let mut group = emit::Block::default();
+        let mut group = plan::Block::default();
         let mut bindings = 0;
         for (i, sl) in m.slots.iter().enumerate() {
-            if bindings >= emit::ENABLED_LETS {
+            if bindings >= plan::ENABLED_LETS {
                 bindings = 0;
                 v = Values::default();
-                group = emit::Block::default();
+                group = plan::Block::default();
             }
             let roots: Vec<_> = sl.cx.pre.iter().map(stage::Root::as_str).collect();
             bindings += v.shared(
                 &mut b,
                 s.get(),
                 &mut group,
-                &emit::needed(&sl.cx.stmts, &roots),
+                &plan::needed(&sl.cx.stmts, &roots),
             )?;
             b.block(|b| {
                 let on = Val::all(sl.cx.pre.iter().map(|x| v.cond(x)).collect::<R<_>>()?)?;
@@ -192,7 +192,7 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
         out.func("view_ok", Ty::Bool, false, |f| {
             let s = f.param("s", array(words), Pass::Ref)?;
             let mut b = f.body();
-            let stmts = emit::needed(&view.stmts, &[view.ok.code()]);
+            let stmts = plan::needed(&view.stmts, &[view.ok.code()]);
             let vars = Values::bind(&mut b, s.get(), &stmts)?;
             b.ret(vars.check(&view.ok)?)
         })?;
@@ -214,7 +214,7 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
                 })
                 .collect();
             let mut vars = if m.rt.is_none() {
-                Values::bind(&mut b, s.get(), &emit::needed(&m.invariants.stmts, &roots))?
+                Values::bind(&mut b, s.get(), &plan::needed(&m.invariants.stmts, &roots))?
             } else {
                 Values::default()
             };
@@ -226,7 +226,7 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
                         .chain(i.errors.iter().chain(&i.overflows).map(stage::Root::as_str))
                         .chain(rt.invariants[index].iter().map(String::as_str))
                         .collect();
-                    emit::needed(&m.invariants.stmts, &roots)
+                    plan::needed(&m.invariants.stmts, &roots)
                 } else {
                     vec![]
                 };
@@ -447,7 +447,7 @@ fn slot(
     mode: Mode,
     cursor: Option<&StagedLocal>,
 ) -> R<()> {
-    let plan = emit::slot_checks(m, sl, mode);
+    let plan = plan::slot_checks(m, sl, mode);
     let mult = &sl.copies;
     let mut v = Values::with_cursor(cursor.map(StagedLocal::get)).extend(
         b,
@@ -477,13 +477,13 @@ fn slot(
                 b.guard(v.check(ok)?, |b| {
                     if mode == Mode::Fault {
                         return b.ret(Val::u32(
-                            abi::FaultKind::new(emit::fault_cause(*kind), FaultStage::Next)
+                            abi::FaultKind::new(plan::fault_cause(*kind), FaultStage::Next)
                                 .to_code(),
                         ));
                     }
                     b.assign(
                         t.place().index(Val::u64(0))?,
-                        Val::u64(emit::check_site(sl, *ix, *kind)),
+                        Val::u64(plan::check_site(sl, *ix, *kind)),
                     )?;
                     b.ret(Val::u32((1 << abi::COUNT_SHIFT) | abi::OVERFLOW))
                 })?;
@@ -510,14 +510,14 @@ fn slot(
             .shift_left(Val::u32(abi::COUNT_SHIFT))?
             .bit_or(Val::u32(outcome.to_bits()))
     };
-    let stop = |b: &mut BlockBuilder<'_, '_>, cond: &stage::Cond, kind, site, stage| {
-        b.guard(v.check(cond)?, |b| {
+    let stop = |b: &mut BlockBuilder<'_, '_>, check: plan::PlannedStop| {
+        b.guard(v.check(&check.cond)?, |b| {
             if mode == Mode::Fault {
                 return b.ret(Val::u32(
-                    abi::FaultKind::new(emit::fault_cause(kind), stage).to_code(),
+                    abi::FaultKind::new(plan::fault_cause(check.kind), check.stage).to_code(),
                 ));
             }
-            b.assign(t.place().index(Val::u64(0))?, Val::u64(site))?;
+            b.assign(t.place().index(Val::u64(0))?, Val::u64(check.site))?;
             b.ret(packed(abi::BuildOutcome::Overflow)?)
         })
     };
@@ -533,8 +533,8 @@ fn slot(
     for step in plan.steps {
         match step {
             SlotStep::Stops(xs) => {
-                for (c, k, site, stage) in xs {
-                    stop(b, &c, k, site, stage)?;
+                for check in xs {
+                    stop(b, check)?;
                 }
             }
             SlotStep::Prune(xs) => {
@@ -552,13 +552,13 @@ fn slot(
                     .chain((mode == Mode::Build).then_some(c.holds.as_str()))
                     .collect();
                 let cv =
-                    Values::transition(b, t.get(), Some(t.get()), &emit::needed(&c.stmts, &roots))?;
+                    Values::transition(b, t.get(), Some(t.get()), &plan::needed(&c.stmts, &roots))?;
                 for (ok, kind) in &c.checks {
                     b.guard(cv.cond(ok)?, |b| {
                         if mode == Mode::Fault {
                             return b.ret(Val::u32(
                                 abi::FaultKind::new(
-                                    emit::fault_cause(*kind),
+                                    plan::fault_cause(*kind),
                                     FaultStage::Constraint,
                                 )
                                 .to_code(),

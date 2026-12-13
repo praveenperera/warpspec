@@ -1,9 +1,9 @@
 //! Visitor calls for a discarded successor, before packing loses out-of-range values
-use super::{ModuleBuilder, Pass, R, U32, U64, Val, Values, array, emit, pruned::visit, stage};
+use super::{ModuleBuilder, Pass, R, U32, U64, Val, Values, array, pruned::visit, stage};
 use crate::{
     Model,
     cv::CV,
-    emit::Shape,
+    plan::{self, Shape},
     stage::{Cx, Gen, Root, V},
     ty::Ty,
 };
@@ -220,7 +220,7 @@ pub(super) fn build(m: &Model, words: u64, depth: u64, trace: &mut PrunedTrace) 
                                     b,
                                     s.get(),
                                     None,
-                                    &emit::needed(&sh.stmts, &refs),
+                                    &plan::needed(&sh.stmts, &refs),
                                 )?;
                                 calls(b, &values, ops, &mut trace.strings)?;
                                 b.ret_unit()

@@ -1,6 +1,10 @@
 //! Checks on states that constraints discard, including Init's original order
-use super::{BuildError, Model, ModuleBuilder, Pass, R, U32, Val, Values, array, emit, stage};
-use crate::{InitFail, cv::CV, emit::Shape};
+use super::{BuildError, Model, ModuleBuilder, Pass, R, U32, Val, Values, array, stage};
+use crate::{
+    InitFail,
+    cv::CV,
+    plan::{self, Shape},
+};
 use warpspec_abi as abi;
 use warpspec_lir::ir::{PrunedTrace, VisitOp as Op};
 
@@ -55,9 +59,9 @@ pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
             }
             out.push(Op::Close);
         }
-        CV::Sym(_) => match emit::listed(c) {
+        CV::Sym(_) => match plan::listed(c) {
             Some(xs) => visit(&CV::Set(xs), out),
-            None => out.push(Op::ModelValue(emit::cv_tla(c))),
+            None => out.push(Op::ModelValue(plan::cv_tla(c))),
         },
     }
 }
@@ -107,7 +111,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64, depth: u64) 
                         b,
                         s.get(),
                         None,
-                        &emit::needed(&p.stmts, &roots),
+                        &plan::needed(&p.stmts, &roots),
                     )?;
                     for c in trunc {
                         b.guard(vars.check(c)?, |b| b.ret(Val::u32(abi::PRUNED_TRUNCATED)))?;

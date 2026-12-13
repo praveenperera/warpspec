@@ -2834,7 +2834,7 @@ fn with_witnesses(b: &Cx, oks: Errs) -> Errs {
     let mut placed: BTreeSet<usize> = oks.iter().map(|o| o.3).collect();
     let mut out = Vec::with_capacity(oks.len());
     for ok in oks {
-        let mut reads: Option<emit::Reads> = None;
+        let mut reads: Option<crate::plan::Reads> = None;
         for c in &b.cut {
             let Some((cond, k)) = b.checks.get(c.ix) else {
                 continue;

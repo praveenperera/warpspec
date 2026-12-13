@@ -3,10 +3,10 @@ use super::{
     BlockBuilder, Model, ModuleBuilder, Pass, R, StagedLocal, Ty, U32, Val, Values, array, refuse,
 };
 use crate::{
-    emit::{self, Step},
     liveness::{AtomChecks, LiveCode},
+    plan::{self, FaultStage, Step},
 };
-use warpspec_abi::{FaultKind, FaultStage};
+use warpspec_abi::FaultKind;
 fn code(k: usize) -> R<Val> {
     u32::try_from(k + 1)
         .map(Val::u32)
@@ -21,7 +21,7 @@ fn check(
     for (ok, kind) in checks {
         let failure = match atom {
             Some(k) => code(k)?,
-            None => Val::u32(FaultKind::new(emit::fault_cause(*kind), FaultStage::Next).to_code()),
+            None => Val::u32(FaultKind::new(plan::fault_cause(*kind), FaultStage::Next).to_code()),
         };
         b.guard(v.cond(ok)?, |b| b.ret(failure))?;
     }
@@ -178,7 +178,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                 let bits = f.param("out", array(ns.div_ceil(64).max(1)), Pass::RefMut)?;
                 let mut b = f.body();
                 let mut indices = vec![];
-                let (initial, other) = emit::state_steps(l);
+                let (initial, other) = plan::state_steps(l);
                 let mut table = vec![];
                 match name {
                     "live_init" => {
@@ -192,7 +192,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                         indices.clone_from(&l.tableau_atoms);
                         for sol in &l.solutions {
                             for node in &sol.nodes {
-                                emit::push_node(&mut table, node, &|k| {
+                                plan::push_node(&mut table, node, &|k| {
                                     indices.contains(&k) && !l.state[k].1.is_empty()
                                 });
                             }
@@ -219,7 +219,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                         std::iter::once(h.as_str()).chain(checks.iter().map(|(c, _)| c.as_str()))
                     })
                     .collect();
-                let vars = Values::bind(&mut b, s.get(), &emit::needed(&l.state_stmts, &roots))?;
+                let vars = Values::bind(&mut b, s.get(), &plan::needed(&l.state_stmts, &roots))?;
                 for k in indices {
                     let (h, checks) = &l.state[k];
                     if name == "live_init" {
@@ -257,7 +257,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
             let real = f.param("real", Ty::Bool, Pass::Value)?;
             let bits = f.param("out", array(ne.div_ceil(64).max(1)), Pass::RefMut)?;
             let mut b = f.body();
-            for k in emit::step_order(l).0 {
+            for k in plan::step_order(l).0 {
                 let (stmts, h, checks) = &l.step[k];
                 let roots: Vec<_> = std::iter::once(h.as_str())
                     .chain(checks.iter().map(|(c, _)| c.as_str()))
@@ -267,7 +267,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                         b,
                         s.get(),
                         Some(t.get()),
-                        &emit::needed(stmts, &roots),
+                        &plan::needed(stmts, &roots),
                     )?;
                     check(b, &vars, checks, Some(k))?;
                     set(b, &bits, k, vars.cond(h)?)
@@ -298,7 +298,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                         b,
                         s.get(),
                         Some(t.get()),
-                        &emit::needed(stmts, &roots),
+                        &plan::needed(stmts, &roots),
                     )?;
                     check(b, &vars, checks, None)
                 };
@@ -317,7 +317,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64) -> R<()> {
                         }
                     }
                 } else {
-                    let (order, actions) = emit::step_order(l);
+                    let (order, actions) = plan::step_order(l);
                     for &k in &order[..actions] {
                         let (st, _, c) = &l.step[k];
                         fault(&mut b, st, c)?;
