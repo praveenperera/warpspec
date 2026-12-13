@@ -11,16 +11,29 @@
 //! such as `-deadlock`; this suite gives both checkers the same defaults instead, so it
 //! compares the two, not each with what a test expects.
 //!
-//! Each model gets one class:
+//! Both reports are parsed strictly before they are compared. TLC's needs its banner and its
+//! final `Finished in` report, and on a pass its generated and distinct state counts. warpspec's
+//! needs a JSON report whose `exit_code` is the process's exit status, and on a pass an `ok`
+//! result with its generated, distinct and depth counts. A report that fails either check is
+//! no verdict at all, never a match.
 //!
-//! - `match`: the same exit code, and on a search that passed the same distinct states
+//! Each model gets one class, its terminal outcome:
+//!
+//! - `match`: the same exit code and the same counts. On a pass warpspec must report every
+//!   count TLC reports (generated and distinct states, and the search depth where TLC prints
+//!   it); on a violation or error with the same exit code, each count both report must agree
 //! - `expected_unsupported`: warpspec refused the model at generation (exit 1,
 //!   `stopped:generation`), or stopped on its own encoding's limit (exit 1,
 //!   `stopped:encoding_overflow`), so it gave no answer
 //! - `mismatch`: any other difference, such as a different verdict or count
 //! - `timeout`: either checker ran past `--timeout`
-//! - `harness_error`: TLC printed no banner or no final report, such as when the JVM could
-//!   not start it, so there is no verdict to compare; never cached, and it always fails
+//! - `harness_error`: either checker's report is missing or malformed, such as when the JVM
+//!   could not start TLC or warpspec printed no valid JSON report, so there is no verdict to
+//!   compare; never cached, never recorded in a baseline, and it always fails
+//!
+//! The totals derive from those outcomes: `compared` is `match` plus `mismatch`, and refusals,
+//! timeouts, harness errors and the models the run skipped (cfgs with no spec to pair, and
+//! models `--only` leaves out) are counted apart from it.
 //!
 //! The rows go to a TSV, and `results/tlc-suite/baseline.tsv` records each model's class with
 //! a note, under a `# tlaplus <rev>` line that pins the revision it was recorded at. The run
@@ -28,11 +41,14 @@
 //! that pin, or, on a full run, when the models differ from the baseline's; `tla2tools.jar`,
 //! `CommunityModules-deps.jar`, and the jar's `X-Git-Revision` are verified lazily on the first
 //! cache miss (or up front under `--no-cache`), so a populated `--tlc-cache` satisfies hits
-//! without Java or TLC installed. The gate fails on a mismatch the baseline does not list as
-//! one, on a model the baseline lists as a match that is now unsupported or a mismatch, and on
-//! any harness error; a match that timed out is only reported, since a loaded machine can cause
-//! it. `--update-baseline` rewrites the baseline from the run, keeping each model's note, and a
-//! model's earlier finished class where it now times out. TLC runs with `-seed 0 -fp 0` and
+//! without Java or TLC installed. The gate fails on any harness error, on a mismatch the
+//! baseline does not list as one, on any model the baseline lists as a match that is now
+//! anything else (a timeout or a refusal included), and on a listed mismatch that now times
+//! out, since a timeout leaves the known mismatch unresolved rather than fixed. Each such
+//! failure stands until the baseline is edited to record it. `--update-baseline` rewrites the
+//! baseline from the run, keeping each model's note, and a model's earlier finished class where
+//! it now times out, so a slow run never records a timeout over a verdict: a model that now
+//! times out for good is recorded by editing its baseline row. TLC runs with `-seed 0 -fp 0` and
 //! its verdicts (and timeouts, tagged with their timeout duration) are cached under
 //! `target/tlc-suite-cache` (or `--tlc-cache`) with a machine-portable key built from
 //! [`TLAPLUS_REV`], the portable TLC flags, the `.class` overrides under `test-model`, the
@@ -176,17 +192,20 @@ fn pair<'s>(cfg: &str, specs: &'s [String]) -> Option<&'s str> {
 pub enum Run {
     Done {
         exit: i32,
-        /// Distinct and generated states, where the checker reported them
+        /// Distinct and generated states and the search depth, where the checker reported
+        /// them; a pass parsed by [`tlc_run`] or [`warpspec_run`] always has both state counts
         distinct: Option<u64>,
         generated: Option<u64>,
+        depth: Option<u64>,
         /// warpspec's `result`, and `error.kind` or the stop's kind when it has one
         result: String,
         /// The first line of its error, if any
         error: String,
     },
     Timeout,
-    /// TLC exited without its banner or final report, so it never reached a verdict, as when
-    /// the JVM fails to start or load TLC
+    /// The checker exited without a valid report, so it never reached a verdict: TLC without
+    /// its banner, final report, or a pass's counts, as when the JVM fails to start or load
+    /// TLC; warpspec without a well-formed JSON report that agrees with its exit status
     NoVerdict {
         exit: i32,
         /// The last line it printed
@@ -223,13 +242,53 @@ impl Class {
             Self::HarnessError => "harness_error",
         }
     }
+}
 
-    /// A class a baseline can record, which a harness error never is
+/// A class a baseline can record: every class but a harness error, which is no verdict and so
+/// nothing a later run could be held to
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    Match,
+    ExpectedUnsupported,
+    Mismatch,
+    Timeout,
+}
+
+impl Recorded {
+    const ALL: [Self; 4] = [
+        Self::Match,
+        Self::ExpectedUnsupported,
+        Self::Mismatch,
+        Self::Timeout,
+    ];
+
+    pub fn class(self) -> Class {
+        match self {
+            Self::Match => Class::Match,
+            Self::ExpectedUnsupported => Class::ExpectedUnsupported,
+            Self::Mismatch => Class::Mismatch,
+            Self::Timeout => Class::Timeout,
+        }
+    }
+
+    /// The record of a run's class, or none for a harness error
+    pub fn of(class: Class) -> Option<Self> {
+        match class {
+            Class::Match => Some(Self::Match),
+            Class::ExpectedUnsupported => Some(Self::ExpectedUnsupported),
+            Class::Mismatch => Some(Self::Mismatch),
+            Class::Timeout => Some(Self::Timeout),
+            Class::HarnessError => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.class().label()
+    }
+
+    /// The record a baseline's class column names
     pub fn parse(label: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .filter(|c| *c != Self::HarnessError)
-            .find(|c| c.label() == label)
+        Self::ALL.into_iter().find(|r| r.label() == label)
     }
 }
 
@@ -238,13 +297,11 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
     let (
         Run::Done {
             exit: te,
-            distinct: td,
             error: terr,
             ..
         },
         Run::Done {
             exit: we,
-            distinct: wd,
             result: wres,
             error: werr,
             ..
@@ -252,9 +309,13 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
     ) = (tlc, ws)
     else {
         return match (tlc, ws) {
-            (Run::NoVerdict { exit, detail }, _) | (_, Run::NoVerdict { exit, detail }) => (
+            (Run::NoVerdict { exit, detail }, _) => (
                 Class::HarnessError,
-                format!("no verdict, exit {exit}: {detail}"),
+                format!("TLC gave no verdict, exit {exit}: {detail}"),
+            ),
+            (_, Run::NoVerdict { exit, detail }) => (
+                Class::HarnessError,
+                format!("warpspec gave no valid report, exit {exit}: {detail}"),
             ),
             (Run::Timeout, Run::Timeout) => (Class::Timeout, "both timed out".into()),
             (Run::Timeout, _) => (Class::Timeout, "TLC timed out".into()),
@@ -262,12 +323,9 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
         };
     };
     if te == we {
-        return match (te, td, wd) {
-            (0, Some(t), Some(w)) if t != w => (
-                Class::Mismatch,
-                format!("both pass, TLC finds {t} distinct states, warpspec {w}"),
-            ),
-            _ => (Class::Match, String::new()),
+        return match count_mismatch(*te, tlc, ws) {
+            Some(why) => (Class::Mismatch, why),
+            None => (Class::Match, String::new()),
         };
     }
     // a refusal names a construct warpspec lacks, and an overflow its encoding's limit: each
@@ -289,8 +347,56 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
     )
 }
 
+/// Each count a finished run reports, named as a mismatch's detail names it
+fn counts(run: &Run) -> [(&'static str, Option<u64>); 3] {
+    match run {
+        Run::Done {
+            distinct,
+            generated,
+            depth,
+            ..
+        } => [
+            ("distinct states", *distinct),
+            ("generated states", *generated),
+            ("search depth", *depth),
+        ],
+        Run::Timeout | Run::NoVerdict { .. } => [
+            ("distinct states", None),
+            ("generated states", None),
+            ("search depth", None),
+        ],
+    }
+}
+
+/// Why two runs that both exited `exit` disagree on their counts, if they do. On a pass
+/// warpspec must report every count TLC reports; on a violation or error, warpspec's report
+/// may leave the search's counts out (an invariant violation's has no `stats`), so only the
+/// counts both report are compared
+fn count_mismatch(exit: i32, tlc: &Run, ws: &Run) -> Option<String> {
+    let both = match exit {
+        0 => "both pass".to_string(),
+        e => format!("both exit {e}"),
+    };
+    counts(tlc)
+        .into_iter()
+        .zip(counts(ws))
+        .find_map(|((what, t), (_, w))| match (t, w) {
+            (Some(t), Some(w)) if t != w => {
+                Some(format!("{both}, TLC's {what} {t}, warpspec's {w}"))
+            }
+            (Some(t), None) if exit == 0 => {
+                Some(format!("{both}, TLC's {what} {t}, warpspec reports none"))
+            }
+            _ => None,
+        })
+}
+
 static COUNTS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d+) states generated, (\d+) distinct states found").expect("a valid regex")
+});
+
+static DEPTH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"The depth of the complete state graph search is (\d+)\.").expect("a valid regex")
 });
 
 /// TLC's run from its exit status and output; a verdict needs TLC's banner and its final
@@ -307,40 +413,111 @@ pub fn tlc_run(exit: i32, output: &str) -> Run {
     }
     let counts = COUNTS.captures_iter(output).last();
     let num = |i: usize| counts.as_ref().and_then(|c| c[i].parse().ok());
+    let depth = DEPTH
+        .captures_iter(output)
+        .last()
+        .and_then(|c| c[1].parse().ok());
     let error = output
         .lines()
         .find(|l| l.starts_with("Error: "))
         .map(|l| clip(l.trim_start_matches("Error: "), 160).to_string())
         .unwrap_or_default();
+    tlc_done(exit, num(2), num(1), depth, error)
+}
+
+/// TLC's finished run, or no verdict for a pass without its state counts, which leaves
+/// nothing to compare warpspec's pass with
+fn tlc_done(
+    exit: i32,
+    distinct: Option<u64>,
+    generated: Option<u64>,
+    depth: Option<u64>,
+    error: String,
+) -> Run {
+    if exit == 0 && (distinct.is_none() || generated.is_none()) {
+        return Run::NoVerdict {
+            exit,
+            detail: "TLC passed without its generated and distinct state counts".into(),
+        };
+    }
     Run::Done {
         exit,
-        distinct: num(2),
-        generated: num(1),
+        distinct,
+        generated,
+        depth,
         result: String::new(),
         error,
     }
 }
 
-/// warpspec's run from its exit status and `--json` report
+/// The fields of warpspec's `--json` report the suite reads
+#[derive(Deserialize)]
+struct WarpspecReport {
+    result: String,
+    exit_code: i32,
+    stats: Option<WarpspecStats>,
+    error: Option<WarpspecError>,
+}
+
+/// A report's `stats`, which carries every count whenever it is present
+#[derive(Deserialize)]
+struct WarpspecStats {
+    distinct: u64,
+    generated: u64,
+    depth: u64,
+}
+
+#[derive(Deserialize)]
+struct WarpspecError {
+    kind: Option<String>,
+    message: Option<String>,
+}
+
+/// warpspec's run from its exit status and `--json` report: the last line that is a JSON
+/// object, which must name the process's exit code and, on a pass, an `ok` result with its
+/// counts; any other report is no verdict
 pub fn warpspec_run(exit: i32, report: &str) -> Run {
-    let v: Value = report
-        .lines()
-        .rev()
-        .find_map(|l| serde_json::from_str(l).ok())
-        .unwrap_or(Value::Null);
-    let result = v["result"].as_str().unwrap_or("no_report");
-    let kind = v["error"]["kind"].as_str();
-    let error = v["error"]["message"]
-        .as_str()
+    let no_verdict = |detail: String| Run::NoVerdict {
+        exit,
+        detail: clip(&detail, 160).to_string(),
+    };
+    let Some(v) = report.lines().rev().find_map(|l| {
+        serde_json::from_str::<Value>(l)
+            .ok()
+            .filter(Value::is_object)
+    }) else {
+        return no_verdict("warpspec printed no JSON report".into());
+    };
+    let r: WarpspecReport = match serde_json::from_value(v) {
+        Ok(r) => r,
+        Err(e) => return no_verdict(format!("malformed JSON report: {e}")),
+    };
+    if r.exit_code != exit {
+        return no_verdict(format!(
+            "the report names exit code {}, the process exited {exit}",
+            r.exit_code
+        ));
+    }
+    if exit == 0 && r.result != "ok" {
+        return no_verdict(format!("exited 0 with result {:?}", r.result));
+    }
+    let stats = match (exit, r.stats) {
+        (_, Some(s)) => Some(s),
+        (0, None) => return no_verdict("passed without its stats".into()),
+        (_, None) => None,
+    };
+    let (kind, message) = r.error.map(|e| (e.kind, e.message)).unwrap_or((None, None));
+    let error = message
         .map(|m| clip(m.lines().next().unwrap_or_default(), 160).to_string())
         .unwrap_or_default();
     Run::Done {
         exit,
-        distinct: v["stats"]["distinct"].as_u64(),
-        generated: v["stats"]["generated"].as_u64(),
+        distinct: stats.as_ref().map(|s| s.distinct),
+        generated: stats.as_ref().map(|s| s.generated),
+        depth: stats.as_ref().map(|s| s.depth),
         result: match kind {
-            Some(k) => format!("{result}:{k}"),
-            None => result.to_string(),
+            Some(k) => format!("{}:{k}", r.result),
+            None => r.result,
         },
         error,
     }
@@ -368,7 +545,7 @@ pub struct Row {
 /// A baseline entry: the class a model had and why
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Baseline {
-    pub class: Class,
+    pub class: Recorded,
     pub note: String,
 }
 
@@ -402,11 +579,17 @@ pub fn parse_baseline(text: &str) -> Result<BaselineFile> {
         let (Some(model), Some(class)) = (cols.next(), cols.next()) else {
             bail!("baseline line {}: not model<TAB>class<TAB>note", i + 1);
         };
-        let class = Class::parse(class)
+        let class = Recorded::parse(class)
             .ok_or_else(|| eyre!("baseline line {}: unknown class {class:?}", i + 1))?;
         let note = cols.next().unwrap_or_default().to_string();
-        out.models
-            .insert(model.to_string(), Baseline { class, note });
+        // a second row would silently replace the first, so which class gates is ambiguous
+        if out
+            .models
+            .insert(model.to_string(), Baseline { class, note })
+            .is_some()
+        {
+            bail!("baseline line {}: {model} is listed twice", i + 1);
+        }
     }
     Ok(out)
 }
@@ -435,45 +618,120 @@ pub fn inventory_diff(
 pub struct Gate {
     /// Models that fail the gate, with why
     pub failures: Vec<String>,
-    /// Matches that timed out, reported only
-    pub unsteady: Vec<String>,
     /// Models that now do better than the baseline says
     pub improved: Vec<String>,
+    /// Models whose class moved between two that give no answer (a refusal and a timeout), or
+    /// that the baseline lacks and give no answer, reported only
+    pub changed: Vec<String>,
+}
+
+/// How one model's class stands against its baseline record
+enum Judged {
+    Same,
+    Failed(String),
+    Improved(String),
+    Changed(String),
+}
+
+/// One model's standing against `was`, its baseline record, if any. Every pair is named, so a
+/// new class or record cannot pass the gate by falling through
+fn judge(was: Option<Recorded>, now: Class, detail: &str) -> Judged {
+    use Judged::{Changed, Failed, Improved, Same};
+    let was_label = was.map_or("new", Recorded::label);
+    let moved = format!("{was_label} -> {}", now.label());
+    match (was, now) {
+        (_, Class::HarnessError) => Failed(format!("a harness error: {detail}")),
+        (Some(Recorded::Match), Class::Match)
+        | (Some(Recorded::Mismatch), Class::Mismatch)
+        | (Some(Recorded::ExpectedUnsupported), Class::ExpectedUnsupported)
+        | (Some(Recorded::Timeout), Class::Timeout) => Same,
+        // a match is the one class that says warpspec answered as TLC did, so losing it in any
+        // way, a timeout or a refusal included, is a regression until the baseline records it
+        (Some(Recorded::Match), Class::ExpectedUnsupported | Class::Mismatch | Class::Timeout) => {
+            Failed(format!("lost a baseline match: {moved}: {detail}"))
+        }
+        // a known wrong answer that now times out may still be wrong, so it is not fixed
+        (Some(Recorded::Mismatch), Class::Timeout) => Failed(format!(
+            "a baseline mismatch now times out, so it is unresolved: {moved}: {detail}"
+        )),
+        (None | Some(Recorded::ExpectedUnsupported | Recorded::Timeout), Class::Mismatch) => {
+            Failed(format!("a new mismatch: {moved}: {detail}"))
+        }
+        (
+            None | Some(Recorded::Mismatch | Recorded::ExpectedUnsupported | Recorded::Timeout),
+            Class::Match,
+        )
+        | (Some(Recorded::Mismatch), Class::ExpectedUnsupported) => Improved(moved),
+        (None | Some(Recorded::Timeout), Class::ExpectedUnsupported)
+        | (None | Some(Recorded::ExpectedUnsupported), Class::Timeout) => Changed(moved),
+    }
 }
 
 /// The gate over `rows` against `baseline`
 pub fn gate(rows: &[Row], baseline: &BTreeMap<String, Baseline>) -> Gate {
     let mut g = Gate::default();
     for r in rows {
-        let was = baseline.get(&r.model.name).map(|b| b.class);
         let name = &r.model.name;
-        match (was, r.class) {
-            (_, Class::HarnessError) => g
-                .failures
-                .push(format!("{name}: a harness error: {}", r.detail)),
-            (Some(w), now) if w == now => {}
-            (_, Class::Mismatch) => g
-                .failures
-                .push(format!("{name}: a new mismatch: {}", r.detail)),
-            (Some(Class::Mismatch), now) => {
-                g.improved
-                    .push(format!("{name}: mismatch -> {}", now.label()));
-            }
-            (Some(Class::Match), Class::Timeout) => {
-                g.unsteady.push(format!("{name}: match -> timeout"));
-            }
-            (Some(Class::Match), now) => {
-                g.failures
-                    .push(format!("{name}: match -> {}: {}", now.label(), r.detail))
-            }
-            (Some(w), Class::Match) => {
-                g.improved.push(format!("{name}: {} -> match", w.label()));
-            }
-            (None, Class::Match) => g.improved.push(format!("{name}: new, a match")),
-            _ => {}
+        let was = baseline.get(name).map(|b| b.class);
+        match judge(was, r.class, &r.detail) {
+            Judged::Same => {}
+            Judged::Failed(why) => g.failures.push(format!("{name}: {why}")),
+            Judged::Improved(why) => g.improved.push(format!("{name}: {why}")),
+            Judged::Changed(why) => g.changed.push(format!("{name}: {why}")),
         }
     }
     g
+}
+
+/// Every attempted model's terminal outcome counted once, and the models the run skipped
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub matched: usize,
+    pub mismatched: usize,
+    pub expected_unsupported: usize,
+    pub timeout: usize,
+    pub harness_error: usize,
+    /// cfgs with no spec to pair, never attempted
+    pub unpaired: usize,
+    /// Models `--only` left out, never attempted
+    pub filtered: usize,
+}
+
+impl Tally {
+    /// The tally of `rows`, one per attempted model, with the counts of skipped models
+    pub fn of(rows: &[Row], unpaired: usize, filtered: usize) -> Self {
+        let mut t = Self {
+            unpaired,
+            filtered,
+            ..Self::default()
+        };
+        for r in rows {
+            let slot = match r.class {
+                Class::Match => &mut t.matched,
+                Class::Mismatch => &mut t.mismatched,
+                Class::ExpectedUnsupported => &mut t.expected_unsupported,
+                Class::Timeout => &mut t.timeout,
+                Class::HarnessError => &mut t.harness_error,
+            };
+            *slot += 1;
+        }
+        t
+    }
+
+    /// Models both checkers answered, so their verdicts were compared
+    pub fn compared(&self) -> usize {
+        self.matched + self.mismatched
+    }
+
+    /// Models the run checked, each with exactly one terminal outcome
+    pub fn attempted(&self) -> usize {
+        self.compared() + self.expected_unsupported + self.timeout + self.harness_error
+    }
+
+    /// Models the run did not check
+    pub fn skipped(&self) -> usize {
+        self.unpaired + self.filtered
+    }
 }
 
 /// Runs the suite, writes the TSV, and gates on (or with `--update-baseline` rewrites) the
@@ -487,9 +745,11 @@ pub fn tlc_suite(opts: &SuiteOpts) -> Result<bool> {
         );
     }
     let (mut models, unpaired) = models(&opts.test_model)?;
+    let discovered = models.len();
     if !opts.only.is_empty() {
         models.retain(|m| opts.only.iter().any(|o| m.name.contains(o.as_str())));
     }
+    let filtered = discovered - models.len();
     if models.is_empty() {
         bail!("no models selected (--only {:?})", opts.only);
     }
@@ -582,22 +842,13 @@ pub fn tlc_suite(opts: &SuiteOpts) -> Result<bool> {
         let _ = fs::remove_dir_all(&meta);
     }
     write_tsv(&opts.tsv, &rows)?;
-    summarize(&rows, started.elapsed());
+    summarize(
+        &rows,
+        Tally::of(&rows, unpaired.len(), filtered),
+        started.elapsed(),
+    );
     println!("wrote {}", opts.tsv.display());
     if opts.update_baseline {
-        // a harness error is no class at all, so recording the run would lose the model's
-        let broken: Vec<&str> = rows
-            .iter()
-            .filter(|r| r.class == Class::HarnessError)
-            .map(|r| r.model.name.as_str())
-            .collect();
-        if !broken.is_empty() {
-            bail!(
-                "TLC gave no verdict on {} models ({}); the baseline is unchanged",
-                broken.len(),
-                broken.join(", ")
-            );
-        }
         write_baseline(&opts.baseline, &rows, &baseline.models, full)?;
         println!("wrote {}", opts.baseline.display());
         return Ok(true);
@@ -605,7 +856,7 @@ pub fn tlc_suite(opts: &SuiteOpts) -> Result<bool> {
     let g = gate(&rows, &baseline.models);
     for (title, list) in [
         ("improved on the baseline", &g.improved),
-        ("matches that timed out", &g.unsteady),
+        ("changed with no answer either way", &g.changed),
         ("FAIL", &g.failures),
     ] {
         if !list.is_empty() {
@@ -810,7 +1061,7 @@ fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
 }
 
 /// Version tag mixed into portable oracle cache keys so format changes never alias older entries
-const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v2";
+const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v3";
 
 /// Monotonic suffix for atomic cache temp files across parallel workers
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -830,6 +1081,7 @@ enum CachedRun {
         exit: i32,
         distinct: Option<u64>,
         generated: Option<u64>,
+        depth: Option<u64>,
         result: String,
         error: String,
     },
@@ -845,12 +1097,14 @@ impl CachedRun {
                 exit,
                 distinct,
                 generated,
+                depth,
                 result,
                 error,
             } => Some(Self::Done {
                 exit: *exit,
                 distinct: *distinct,
                 generated: *generated,
+                depth: *depth,
                 result: result.clone(),
                 error: error.clone(),
             }),
@@ -861,21 +1115,36 @@ impl CachedRun {
         }
     }
 
+    /// The cached run, or none where it cannot stand for this run: a timeout recorded under a
+    /// shorter limit, or an entry [`tlc_run`] would not have produced, such as a pass without
+    /// its counts, which is read as a miss so TLC runs again
     fn into_run(self, timeout: Duration) -> Option<Run> {
         match self {
             Self::Done {
                 exit,
                 distinct,
                 generated,
+                depth,
                 result,
                 error,
-            } => Some(Run::Done {
-                exit,
-                distinct,
-                generated,
-                result,
-                error,
-            }),
+            } => match tlc_done(exit, distinct, generated, depth, error) {
+                Run::Done {
+                    exit,
+                    distinct,
+                    generated,
+                    depth,
+                    error,
+                    ..
+                } => Some(Run::Done {
+                    exit,
+                    distinct,
+                    generated,
+                    depth,
+                    result,
+                    error,
+                }),
+                Run::Timeout | Run::NoVerdict { .. } => None,
+            },
             Self::Timeout { after_secs } if after_secs >= timeout.as_secs() => Some(Run::Timeout),
             Self::Timeout { .. } => None,
         }
@@ -1192,23 +1461,31 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-const HEADER: &str = "model\tspec\ttlc_exit\ttlc_distinct\ttlc_generated\twarpspec_exit\twarpspec_result\twarpspec_distinct\twarpspec_generated\tclass\tdetail\ttlc_s\twarpspec_s";
+const HEADER: &str = "model\tspec\ttlc_exit\ttlc_distinct\ttlc_generated\ttlc_depth\twarpspec_exit\twarpspec_result\twarpspec_distinct\twarpspec_generated\twarpspec_depth\tclass\tdetail\ttlc_s\twarpspec_s";
 
 fn write_tsv(path: &Path, rows: &[Row]) -> Result<()> {
     let mut out = String::from(HEADER);
     out.push('\n');
-    let cols = |r: &Run| -> [String; 4] {
+    let cols = |r: &Run| -> [String; 5] {
         let n = |x: &Option<u64>| x.map(|v| v.to_string()).unwrap_or_default();
         match r {
             Run::Done {
                 exit,
                 distinct,
                 generated,
+                depth,
                 result,
                 ..
-            } => [exit.to_string(), n(distinct), n(generated), result.clone()],
+            } => [
+                exit.to_string(),
+                n(distinct),
+                n(generated),
+                n(depth),
+                result.clone(),
+            ],
             Run::Timeout => [
                 "timeout".into(),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1218,16 +1495,17 @@ fn write_tsv(path: &Path, rows: &[Row]) -> Result<()> {
                 String::new(),
                 String::new(),
                 String::new(),
+                String::new(),
             ],
         }
     };
     for r in rows {
-        let [te, td, tg, _] = cols(&r.tlc);
-        let [we, wd, wg, wres] = cols(&r.warpspec);
+        let [te, td, tg, tdepth, _] = cols(&r.tlc);
+        let [we, wd, wg, wdepth, wres] = cols(&r.warpspec);
         let detail = r.detail.replace(['\t', '\n'], " ");
         let _ = writeln!(
             out,
-            "{}\t{}.tla\t{te}\t{td}\t{tg}\t{we}\t{wres}\t{wd}\t{wg}\t{}\t{detail}\t{:.2}\t{:.2}",
+            "{}\t{}.tla\t{te}\t{td}\t{tg}\t{tdepth}\t{we}\t{wres}\t{wd}\t{wg}\t{wdepth}\t{}\t{detail}\t{:.2}\t{:.2}",
             r.model.name,
             r.model.spec,
             r.class.label(),
@@ -1252,17 +1530,34 @@ fn write_baseline(
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, baseline_text(rows, old, full))
-        .wrap_err_with(|| format!("write {}", path.display()))
+    let text = baseline_text(rows, old, full)?;
+    fs::write(path, text).wrap_err_with(|| format!("write {}", path.display()))
 }
 
-fn baseline_text(rows: &[Row], old: &BTreeMap<String, Baseline>, full: bool) -> String {
+/// The baseline text for `rows`; fails, leaving the baseline unchanged, when any model has a
+/// harness error, since that is no class at all and recording the run would lose the model's
+fn baseline_text(rows: &[Row], old: &BTreeMap<String, Baseline>, full: bool) -> Result<String> {
+    let broken: Vec<&str> = rows
+        .iter()
+        .filter(|r| Recorded::of(r.class).is_none())
+        .map(|r| r.model.name.as_str())
+        .collect();
+    if !broken.is_empty() {
+        bail!(
+            "{} models gave no verdict ({}); the baseline is unchanged",
+            broken.len(),
+            broken.join(", ")
+        );
+    }
     let mut all: BTreeMap<String, Baseline> = if full { BTreeMap::new() } else { old.clone() };
     for r in rows {
+        let Some(class) = Recorded::of(r.class) else {
+            continue;
+        };
         let before = old.get(&r.model.name);
         // a timeout says only that this run was slow, so it does not erase a finished class
-        if r.class == Class::Timeout
-            && let Some(b) = before.filter(|b| b.class != Class::Timeout)
+        if class == Recorded::Timeout
+            && let Some(b) = before.filter(|b| b.class != Recorded::Timeout)
         {
             println!(
                 "keeping {}'s baseline {} over this run's timeout",
@@ -1273,38 +1568,41 @@ fn baseline_text(rows: &[Row], old: &BTreeMap<String, Baseline>, full: bool) -> 
             continue;
         }
         let note = before
-            .filter(|b| b.class == r.class)
+            .filter(|b| b.class == class)
             .map(|b| b.note.clone())
             .unwrap_or_else(|| r.detail.replace(['\t', '\n'], " "));
-        all.insert(
-            r.model.name.clone(),
-            Baseline {
-                class: r.class,
-                note,
-            },
-        );
+        all.insert(r.model.name.clone(), Baseline { class, note });
     }
     let mut out = format!("{PIN_PREFIX}{TLAPLUS_REV}\n{BASELINE_HEADER}\n");
     for (m, b) in &all {
         let _ = writeln!(out, "{m}\t{}\t{}", b.class.label(), b.note);
     }
-    out
+    Ok(out)
 }
 
-fn summarize(rows: &[Row], took: Duration) {
-    let mut counts: BTreeMap<Class, usize> = BTreeMap::new();
-    for r in rows {
-        *counts.entry(r.class).or_default() += 1;
-    }
-    let line = Class::ALL
-        .iter()
-        .map(|c| format!("{} {}", counts.get(c).copied().unwrap_or(0), c.label()))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// The run's totals line: compared models split into matches and mismatches, and the
+/// outcomes that compared nothing, and the skipped models, apart from them
+fn tally_line(t: &Tally) -> String {
+    format!(
+        "{} attempted: {} compared ({} match, {} mismatch), {} expected_unsupported, {} timeout, {} harness_error; {} skipped ({} cfgs with no spec, {} left out by --only)",
+        t.attempted(),
+        t.compared(),
+        t.matched,
+        t.mismatched,
+        t.expected_unsupported,
+        t.timeout,
+        t.harness_error,
+        t.skipped(),
+        t.unpaired,
+        t.filtered
+    )
+}
+
+fn summarize(rows: &[Row], tally: Tally, took: Duration) {
     println!(
-        "tlc-suite: {} models in {:.0}s: {line}",
-        rows.len(),
-        took.as_secs_f64()
+        "tlc-suite: in {:.0}s, {}",
+        took.as_secs_f64(),
+        tally_line(&tally)
     );
     for r in rows
         .iter()
@@ -1394,6 +1692,7 @@ mod tests {
             exit,
             distinct,
             generated: None,
+            depth: None,
             result: result.into(),
             error: "e".into(),
         }
@@ -1490,6 +1789,7 @@ mod tests {
                 exit: 12,
                 distinct: Some(4),
                 generated: Some(7),
+                depth: None,
                 result: String::new(),
                 error: "Invariant Inv is violated.".into(),
             }
@@ -1514,7 +1814,7 @@ mod tests {
         ));
         let w = warpspec_run(
             1,
-            "{\"result\":\"stopped\",\"error\":{\"kind\":\"generation\",\"message\":\"no SUBSET\\nmore\"},\"stats\":null}\n",
+            "{\"result\":\"stopped\",\"exit_code\":1,\"error\":{\"kind\":\"generation\",\"message\":\"no SUBSET\\nmore\"},\"stats\":null}\n",
         );
         assert_eq!(
             w,
@@ -1522,6 +1822,7 @@ mod tests {
                 exit: 1,
                 distinct: None,
                 generated: None,
+                depth: None,
                 result: "stopped:generation".into(),
                 error: "no SUBSET".into(),
             }
@@ -1565,8 +1866,9 @@ mod tests {
         assert_eq!(
             g.failures,
             vec![
-                "A: match -> expected_unsupported: why".to_string(),
-                "E: a new mismatch: why".to_string(),
+                "A: lost a baseline match: match -> expected_unsupported: why".to_string(),
+                "D: lost a baseline match: match -> timeout: why".to_string(),
+                "E: a new mismatch: new -> mismatch: why".to_string(),
                 "F: a harness error: why".to_string(),
             ]
         );
@@ -1574,7 +1876,7 @@ mod tests {
             g.improved,
             vec!["B: expected_unsupported -> match".to_string()]
         );
-        assert_eq!(g.unsteady, vec!["D: match -> timeout".to_string()]);
+        assert!(g.changed.is_empty(), "{:?}", g.changed);
     }
 
     #[test]
@@ -1609,11 +1911,403 @@ mod tests {
             row("D", Class::Timeout),
         ];
         assert_eq!(
-            baseline_text(&rows, &old, true),
+            baseline_text(&rows, &old, true).unwrap(),
             format!(
                 "# tlaplus {TLAPLUS_REV}\nmodel\tclass\tnote\nA\tmatch\t\nB\ttimeout\tslow\nC\tmatch\twhy\nD\ttimeout\twhy\n"
             )
         );
+    }
+
+    /// TLC 2026.12.01's report on `Init == x = 0`, `Next == x' = (x + 1) % 3`: a pass with 4
+    /// generated and 3 distinct states, at depth 3
+    const TLC_PASS: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nRunning breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 16 cores with 3641MB heap and 64MB offheap memory.\nStarting... (2026-12-03 22:38:43)\nComputing initial states...\nFinished computing initial states: 1 distinct state generated at 2026-12-03 22:38:43.\nModel checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = 2.2E-19\n4 states generated, 3 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 3.\nThe average outdegree of the complete state graph is 1 (minimum is 1, the maximum 1 and the 95th percentile is 1).\nFinished in 00s at (2026-12-03 22:38:43)\n";
+
+    /// warpspec's `--json` report on the same model, after a progress line
+    const WS_PASS: &str = "{\"kind\":\"bfs\",\"depth\":1,\"generated\":1,\"distinct\":1}\n{\"tool\":\"warpspec\",\"schema_version\":1,\"result\":\"ok\",\"exit_code\":0,\"mode\":\"check\",\"stats\":{\"distinct\":3,\"generated\":4,\"depth\":3,\"init\":1,\"widest_level\":1,\"seconds\":0.001,\"distinct_per_s\":3000.0,\"generated_per_s\":4000.0},\"violation\":null,\"trace\":null,\"error\":null}\n";
+
+    /// TLC's report on a liveness violation, with its counts and depth
+    const TLC_LIVE: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nStarting... (2026-12-03 22:38:43)\nError: Temporal properties were violated.\nError: The following behavior constitutes a counter-example:\nState 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering\n12 states generated, 6 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 4.\nFinished in 00s at (2026-12-03 22:38:43)\n";
+
+    /// warpspec's report on that violation
+    const WS_LIVE: &str = "{\"result\":\"violation\",\"exit_code\":13,\"stats\":{\"distinct\":6,\"generated\":12,\"depth\":4,\"init\":1,\"widest_level\":2,\"seconds\":0.0,\"distinct_per_s\":0.0,\"generated_per_s\":0.0},\"violation\":{\"kind\":\"liveness\",\"property\":\"Live\"},\"error\":null}\n";
+
+    /// The gate over one model `M`, recorded as `was`, from the two checkers' raw reports
+    fn gate_reports(was: &str, tlc: Run, ws: Run) -> (Class, Gate) {
+        let baseline = parse_baseline(&format!(
+            "# tlaplus {TLAPLUS_REV}\nmodel\tclass\tnote\nM\t{was}\t\n"
+        ))
+        .unwrap();
+        let (class, detail) = classify(&tlc, &ws);
+        let mut r = row("M", class);
+        r.tlc = tlc;
+        r.warpspec = ws;
+        r.detail = detail;
+        (class, gate(&[r], &baseline.models))
+    }
+
+    #[test]
+    fn every_corrupted_report_fails_the_gate() {
+        // the fixtures agree, so the uncorrupted pair is a match the gate keeps
+        let tlc = tlc_run(0, TLC_PASS);
+        assert_eq!(
+            tlc,
+            Run::Done {
+                exit: 0,
+                distinct: Some(3),
+                generated: Some(4),
+                depth: Some(3),
+                result: String::new(),
+                error: String::new(),
+            }
+        );
+        let (class, g) = gate_reports("match", tlc.clone(), warpspec_run(0, WS_PASS));
+        assert_eq!(class, Class::Match);
+        assert_eq!(g, Gate::default());
+        let (class, g) = gate_reports("match", tlc_run(13, TLC_LIVE), warpspec_run(13, WS_LIVE));
+        assert_eq!((class, g), (Class::Match, Gate::default()));
+
+        let ws_pass = |from: &str, to: &str| {
+            assert!(WS_PASS.contains(from), "{from}");
+            WS_PASS.replace(from, to)
+        };
+        let tlc_pass = |from: &str, to: &str| {
+            assert!(TLC_PASS.contains(from), "{from}");
+            TLC_PASS.replace(from, to)
+        };
+        let ws_live = |from: &str, to: &str| {
+            assert!(WS_LIVE.contains(from), "{from}");
+            WS_LIVE.replace(from, to)
+        };
+        let ws_last_line = WS_PASS.lines().last().unwrap();
+        // each corruption, the runs it makes, and the class it must get
+        let cases: Vec<(&str, Run, Run, Class)> = vec![
+            (
+                "missing warpspec report",
+                tlc.clone(),
+                warpspec_run(0, ""),
+                Class::HarnessError,
+            ),
+            (
+                "warpspec report replaced by a panic",
+                tlc.clone(),
+                warpspec_run(0, "thread 'main' panicked at src/main.rs:1:1\n"),
+                Class::HarnessError,
+            ),
+            (
+                "truncated warpspec report",
+                tlc.clone(),
+                warpspec_run(0, &ws_last_line[..ws_last_line.len() / 2]),
+                Class::HarnessError,
+            ),
+            (
+                "warpspec report without a result",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"result\":\"ok\",", "")),
+                Class::HarnessError,
+            ),
+            (
+                "warpspec report naming another exit code",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"exit_code\":0", "\"exit_code\":12")),
+                Class::HarnessError,
+            ),
+            (
+                "warpspec pass without stats",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"stats\":{", "\"stats\":null,\"was\":{")),
+                Class::HarnessError,
+            ),
+            (
+                "warpspec pass stats without a depth",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"depth\":3,", "")),
+                Class::HarnessError,
+            ),
+            (
+                "warpspec exit 0 with a result other than ok",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"result\":\"ok\"", "\"result\":\"stopped\"")),
+                Class::HarnessError,
+            ),
+            (
+                "changed generated count",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"generated\":4,", "\"generated\":5,")),
+                Class::Mismatch,
+            ),
+            (
+                "changed distinct count",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"distinct\":3,", "\"distinct\":2,")),
+                Class::Mismatch,
+            ),
+            (
+                "changed depth",
+                tlc.clone(),
+                warpspec_run(0, &ws_pass("\"depth\":3,", "\"depth\":4,")),
+                Class::Mismatch,
+            ),
+            (
+                "changed exit code",
+                tlc.clone(),
+                warpspec_run(
+                    12,
+                    &ws_pass("\"exit_code\":0", "\"exit_code\":12")
+                        .replace("\"result\":\"ok\"", "\"result\":\"violation\""),
+                ),
+                Class::Mismatch,
+            ),
+            (
+                "missing TLC report",
+                tlc_run(0, ""),
+                warpspec_run(0, WS_PASS),
+                Class::HarnessError,
+            ),
+            (
+                "TLC report without its final line",
+                tlc_run(0, &tlc_pass("Finished in 00s", "Stopped in 00s")),
+                warpspec_run(0, WS_PASS),
+                Class::HarnessError,
+            ),
+            (
+                "TLC pass without its counts",
+                tlc_run(
+                    0,
+                    &tlc_pass(
+                        "4 states generated, 3 distinct states found, 0 states left on queue.\n",
+                        "",
+                    ),
+                ),
+                warpspec_run(0, WS_PASS),
+                Class::HarnessError,
+            ),
+            (
+                "changed TLC depth",
+                tlc_run(0, &tlc_pass("search is 3.", "search is 2.")),
+                warpspec_run(0, WS_PASS),
+                Class::Mismatch,
+            ),
+            (
+                "changed generated count on a violation",
+                tlc_run(13, TLC_LIVE),
+                warpspec_run(13, &ws_live("\"generated\":12,", "\"generated\":13,")),
+                Class::Mismatch,
+            ),
+            (
+                "changed distinct count on a violation",
+                tlc_run(13, TLC_LIVE),
+                warpspec_run(13, &ws_live("\"distinct\":6,", "\"distinct\":5,")),
+                Class::Mismatch,
+            ),
+            (
+                "changed depth on a violation",
+                tlc_run(13, TLC_LIVE),
+                warpspec_run(13, &ws_live("\"depth\":4,", "\"depth\":3,")),
+                Class::Mismatch,
+            ),
+            (
+                "baseline match now times out",
+                tlc.clone(),
+                Run::Timeout,
+                Class::Timeout,
+            ),
+            (
+                "baseline match now refused",
+                tlc.clone(),
+                warpspec_run(
+                    1,
+                    "{\"result\":\"stopped\",\"exit_code\":1,\"stats\":null,\"error\":{\"kind\":\"generation\",\"message\":\"no SUBSET\"}}\n",
+                ),
+                Class::ExpectedUnsupported,
+            ),
+        ];
+        for (what, tlc, ws, want) in cases {
+            let (class, g) = gate_reports("match", tlc, ws);
+            assert_eq!(class, want, "{what}");
+            assert_eq!(g.failures.len(), 1, "{what} must fail the gate: {g:?}");
+            assert!(g.improved.is_empty(), "{what}: {g:?}");
+        }
+
+        // a known mismatch that now times out is unresolved, never an improvement
+        for ws in [Run::Timeout, warpspec_run(0, "")] {
+            let (_, g) = gate_reports("mismatch", tlc.clone(), ws);
+            assert_eq!(g.failures.len(), 1, "{g:?}");
+            assert!(g.improved.is_empty(), "{g:?}");
+        }
+        let (_, g) = gate_reports("mismatch", Run::Timeout, warpspec_run(0, WS_PASS));
+        assert_eq!(g.failures.len(), 1, "{g:?}");
+        assert!(
+            g.failures[0].contains("a baseline mismatch now times out"),
+            "{g:?}"
+        );
+    }
+
+    #[test]
+    fn the_gate_names_every_baseline_and_class_pair() {
+        let pairs = [None]
+            .into_iter()
+            .chain(Recorded::ALL.into_iter().map(Some))
+            .flat_map(|was| Class::ALL.into_iter().map(move |now| (was, now)));
+        for (was, now) in pairs {
+            let judged = judge(was, now, "why");
+            let fails = matches!(judged, Judged::Failed(_));
+            let expected = now == Class::HarnessError
+                || (was == Some(Recorded::Match) && now != Class::Match)
+                || (was == Some(Recorded::Mismatch) && now == Class::Timeout)
+                || (was != Some(Recorded::Mismatch) && now == Class::Mismatch);
+            assert_eq!(fails, expected, "{was:?} -> {now:?}");
+            if was.map(Recorded::class) == Some(now) {
+                assert!(matches!(judged, Judged::Same), "{was:?} -> {now:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn totals_count_each_attempted_model_once() {
+        let rows = [
+            row("A", Class::Match),
+            row("B", Class::Match),
+            row("C", Class::Mismatch),
+            row("D", Class::ExpectedUnsupported),
+            row("E", Class::Timeout),
+            row("F", Class::HarnessError),
+        ];
+        let t = Tally::of(&rows, 3, 4);
+        assert_eq!(
+            t,
+            Tally {
+                matched: 2,
+                mismatched: 1,
+                expected_unsupported: 1,
+                timeout: 1,
+                harness_error: 1,
+                unpaired: 3,
+                filtered: 4,
+            }
+        );
+        assert_eq!(t.compared(), t.matched + t.mismatched);
+        assert_eq!(t.compared(), 3);
+        assert_eq!(t.attempted(), rows.len());
+        assert_eq!(t.skipped(), 7);
+        assert_eq!(
+            tally_line(&t),
+            "6 attempted: 3 compared (2 match, 1 mismatch), 1 expected_unsupported, 1 timeout, 1 harness_error; 7 skipped (3 cfgs with no spec, 4 left out by --only)"
+        );
+
+        // a harness error is no class, so an update refuses to record the run
+        let err = baseline_text(&rows, &BTreeMap::new(), true).unwrap_err();
+        assert!(
+            err.to_string().contains("1 models gave no verdict (F)"),
+            "{err}"
+        );
+        // and a baseline cannot name one, or name a model twice
+        assert!(parse_baseline("A\tharness_error\t\n").is_err());
+        assert!(parse_baseline("A\tmatch\t\nA\tmismatch\t\n").is_err());
+    }
+
+    #[test]
+    fn a_cached_pass_without_counts_is_a_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("entry.json");
+        let t = Duration::from_secs(120);
+        fs::write(
+            &path,
+            r#"{"Done":{"exit":0,"distinct":null,"generated":2,"depth":1,"result":"","error":""}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_cached(&path, t), None);
+        fs::write(
+            &path,
+            r#"{"Done":{"exit":0,"distinct":1,"generated":2,"depth":1,"result":"","error":""}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_cached(&path, t),
+            Some(Run::Done {
+                distinct: Some(1),
+                generated: Some(2),
+                depth: Some(1),
+                ..
+            })
+        ));
+    }
+
+    /// Runs the whole suite on one cached model, TLC's answer `tlc`, against a fake warpspec
+    /// that prints `stdout` and exits `exit`, with the baseline recording the model as `was`
+    #[cfg(unix)]
+    fn suite_passes(tlc: &Run, exit: i32, stdout: &str, was: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("test-model");
+        let model = write_sample_suite(&root, "sub", "INIT Init\nNEXT Next\n", b"class");
+        let jar = tmp.path().join("no-such-tools/tla2tools.jar");
+        let deps = community_modules(&jar);
+        let cache = tmp.path().join("cache");
+        let meta = tmp.path().join("meta");
+        let timeout = Duration::from_secs(120);
+        let oracle = Oracle::new(&jar, &deps, &root, &cache, &meta, false, timeout).unwrap();
+        let key = oracle.key(&model).unwrap();
+        write_cached(&cache.join(format!("{key}.json")), tlc, timeout).unwrap();
+        let out = tmp.path().join("report.json");
+        fs::write(&out, stdout).unwrap();
+        let fake = tmp.path().join("fake-warpspec");
+        fs::write(
+            &fake,
+            format!("#!/bin/sh\ncat '{}'\nexit {exit}\n", out.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let baseline = tmp.path().join("baseline.tsv");
+        fs::write(
+            &baseline,
+            format!("# tlaplus {TLAPLUS_REV}\nmodel\tclass\tnote\nsub/Foo\t{was}\t\n"),
+        )
+        .unwrap();
+        tlc_suite(&SuiteOpts {
+            test_model: root,
+            jar,
+            warpspec: fake,
+            cache_dir: None,
+            jobs: 1,
+            threads: 1,
+            timeout,
+            only: Vec::new(),
+            no_cache: false,
+            tlc_cache: cache,
+            tsv: tmp.path().join("out.tsv"),
+            baseline,
+            update_baseline: false,
+        })
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_suite_fails_on_a_corrupted_warpspec_report() {
+        let tlc = tlc_run(0, TLC_PASS);
+        assert!(suite_passes(&tlc, 0, WS_PASS, "match"));
+        for (what, exit, stdout) in [
+            ("missing report", 0, String::new()),
+            (
+                "changed distinct count",
+                0,
+                WS_PASS.replace("\"distinct\":3,", "\"distinct\":2,"),
+            ),
+            (
+                "changed depth",
+                0,
+                WS_PASS.replace("\"depth\":3,", "\"depth\":9,"),
+            ),
+            (
+                "exit code the report does not name",
+                12,
+                WS_PASS.to_string(),
+            ),
+        ] {
+            assert!(!suite_passes(&tlc, exit, &stdout, "match"), "{what}");
+        }
+        // a recorded mismatch is not fixed by a TLC timeout
+        assert!(!suite_passes(&Run::Timeout, 0, WS_PASS, "mismatch"));
     }
 
     #[test]
@@ -1776,6 +2470,7 @@ mod tests {
             exit: 0,
             distinct: Some(1),
             generated: Some(2),
+            depth: Some(1),
             result: String::new(),
             error: String::new(),
         };
@@ -1849,7 +2544,7 @@ mod tests {
             let fake_ws = tmp.path().join("fake-warpspec");
             fs::write(
                 &fake_ws,
-                "#!/bin/sh\necho '{\"result\":\"ok\",\"stats\":{\"distinct\":1,\"generated\":2}}'\n",
+                "#!/bin/sh\necho '{\"result\":\"ok\",\"exit_code\":0,\"stats\":{\"distinct\":1,\"generated\":2,\"depth\":1}}'\n",
             )
             .unwrap();
             fs::set_permissions(&fake_ws, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1878,7 +2573,7 @@ mod tests {
             assert!(tlc_suite(&opts).unwrap());
             let written = fs::read_to_string(&tsv).unwrap();
             assert!(
-                written.contains("sub/Foo\tFoo.tla\t0\t1\t2\t0\tok\t1\t2\tmatch"),
+                written.contains("sub/Foo\tFoo.tla\t0\t1\t2\t1\t0\tok\t1\t2\t1\tmatch"),
                 "{written}"
             );
         }
@@ -2083,6 +2778,7 @@ mod tests {
             exit: 0,
             distinct: Some(42),
             generated: Some(99),
+            depth: Some(7),
             result: String::new(),
             error: String::new(),
         };

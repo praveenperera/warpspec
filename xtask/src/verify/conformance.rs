@@ -268,6 +268,8 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
             exit,
             distinct,
             generated,
+            // this gate compares counts and traces, not the search's depth
+            depth: _,
             result,
             error,
         } => {
