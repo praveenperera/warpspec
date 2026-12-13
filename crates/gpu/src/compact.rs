@@ -45,7 +45,7 @@ pub struct DeviceCompactOutcome {
 
 /// Backend operations for [`run_device_compact`] (all frontiers resident in GPU VRAM).
 pub trait CompactDevice {
-    type Error;
+    type Error: From<warpspec_lir::meta::InitError>;
 
     fn device_name(&self) -> String;
     fn stopped_error(msg: String) -> Self::Error;
@@ -424,7 +424,7 @@ pub fn run_host_compact<D: SpillDevice>(
     let w = adapter.dev().words();
     let chunk = adapter.dev().chunk().max(1);
     let batch = batch_len(w, chunk, 0) * 4;
-    let init_pruned = crate::init_pruned_stop(meta);
+    let init_pruned = crate::init_pruned_stop(meta)?;
     let mut s = HostCompact {
         adapter,
         w,

@@ -246,7 +246,7 @@ pub trait BfsDevice {
     type State;
     /// Token representing one submitted batch (`()` on CUDA; `InFlight` command buffer on Metal).
     type InFlight;
-    type Error;
+    type Error: From<warpspec_lir::meta::InitError>;
 
     fn device_name(&self) -> String;
 

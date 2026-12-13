@@ -611,7 +611,15 @@ fn record<D: LiveDevice>(
     // TLC's second pass over Init.
     let mut seen_ids = HashSet::with_capacity(n_init as usize);
     let mut kept_seen: u64 = 0;
-    let pruned = meta.pruned.codes();
+    let init = meta.init_evidence().map_err(checker)?;
+    if init_err.len() != n_init as usize * 3
+        || (!live.init.is_empty() && init_bits.len() != n_init as usize * sw)
+        || run.kept_id.iter().any(|&id| id >= n_init as usize)
+    {
+        return Err(checker("invalid Init liveness tables"));
+    }
+    let codes: Vec<_> = run.kept_id.iter().map(|&id| init_err[3 * id + 2]).collect();
+    let codes = init.invariants(&codes).map_err(checker)?;
     let cutoff = |at: u32, distinct: usize| InitCutoff {
         generated: (u64::from(at) + 1).min(meta.init_generated),
         distinct: distinct as u64,
@@ -622,12 +630,10 @@ fn record<D: LiveDevice>(
         tot.distinct = cut.distinct;
         tot.depth = 1;
     };
-    for (at, item) in meta.init_items() {
+    for (at, item) in init.items() {
         match item {
             InitItem::Kept(i) => {
-                let Some(&id) = run.kept_id.get(i) else {
-                    continue;
-                };
+                let id = run.kept_id[i];
                 if !seen_ids.insert(id) {
                     continue;
                 }
@@ -635,7 +641,7 @@ fn record<D: LiveDevice>(
                 let cut = cutoff(at, seen_ids.len());
                 let temp_err = init_err[3 * id];
                 let state_err = init_err[3 * id + 1];
-                let inv = init_err[3 * id + 2];
+                let inv = codes[i];
                 if temp_err != 0 {
                     return Ok(Some(atom(0, u64::from(temp_err), AtomPhase::Initial)));
                 }
@@ -671,13 +677,8 @@ fn record<D: LiveDevice>(
                 }
             }
             InitItem::Pruned(j) => {
-                let Some(p) = pruned else { continue };
-                let code = p.init.get(j).copied().unwrap_or(0);
-                if code == 0 {
-                    continue;
-                }
                 let cut = cutoff(at, seen_ids.len());
-                match p.parse(code) {
+                match init.pruned()[j] {
                     PrunedFail::Invariant(inv) => {
                         apply_cutoff(tot, cut, kept_seen);
                         return Ok(Some(Verdict::Stopped(Stop::in_init(
@@ -690,23 +691,14 @@ fn record<D: LiveDevice>(
                         apply_cutoff(tot, cut, kept_seen);
                         return Ok(Some(Verdict::Stopped(Stop::in_init(ERR_ENCODING, 0, cut))));
                     }
-                    PrunedFail::Property => {
-                        if p.truncated.is_power_of_two() && (code & p.truncated) != 0 {
-                            return Err(LiveError::Failed(format!(
-                                "invalid pruned initial property code {code:#x}"
-                            )));
-                        }
-                        let Some((k, is_err)) =
-                            p.parse_property(code, meta.inv_eval_error, meta.inv_overflow)
-                        else {
-                            return Err(LiveError::Failed(format!(
-                                "invalid pruned initial property code {code:#x}"
-                            )));
-                        };
+                    PrunedFail::Property {
+                        index: k,
+                        error: is_err,
+                    } => {
                         if is_err {
                             let Some(&(_, a)) = live.init.get(k) else {
                                 return Err(LiveError::Failed(format!(
-                                    "out-of-range pruned initial property index {k} (code {code:#x})"
+                                    "out-of-range pruned initial property index {k}"
                                 )));
                             };
                             apply_cutoff(tot, cut, kept_seen);
@@ -714,7 +706,7 @@ fn record<D: LiveDevice>(
                         }
                         let Some((name, _)) = live.init.get(k) else {
                             return Err(LiveError::Failed(format!(
-                                "out-of-range pruned initial property index {k} (code {code:#x})"
+                                "out-of-range pruned initial property index {k}"
                             )));
                         };
                         apply_cutoff(tot, cut, kept_seen);

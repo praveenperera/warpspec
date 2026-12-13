@@ -782,7 +782,7 @@ impl BfsDevice for CudaBfs<'_> {
         }
         p.front[0].upload(&meta.init).map_err(drv_err)?;
         p.stats
-            .upload_at(3, &init_pruned_stats(meta))
+            .upload_at(3, &init_pruned_stats(meta)?)
             .map_err(drv_err)?;
         self.0.dev.synchronize().map_err(drv_err)?;
         Ok(p)
@@ -1117,7 +1117,7 @@ impl CompactDevice for CudaCompact<'_> {
     fn seed_init(&mut self, meta: &ModelMeta) -> R<()> {
         self.cur.upload(&meta.init).map_err(drv_err)?;
         self.stats
-            .upload_at(3, &init_pruned_stats(meta))
+            .upload_at(3, &init_pruned_stats(meta)?)
             .map_err(drv_err)
     }
 

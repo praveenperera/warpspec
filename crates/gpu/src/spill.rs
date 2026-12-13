@@ -470,7 +470,7 @@ pub fn run_spill<D: SpillDevice>(
         let msg = meta.stop_message(&stop);
         Err(SpillStop { stop, msg }.into())
     };
-    let init_pruned = init_pruned_stop(meta);
+    let init_pruned = init_pruned_stop(meta)?;
     let shape = Shape {
         w: meta.words,
         init: &meta.init,

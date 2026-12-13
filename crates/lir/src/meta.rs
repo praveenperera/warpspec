@@ -4,6 +4,8 @@
 //! C++ it lowers, and the Metal and CUDA hosts read it back through [`ModelMeta::parse`]
 
 use serde::{Deserialize, Serialize};
+mod init;
+pub use init::{InitError, InitEvidence, PrunedFail, Seed};
 
 /// What the host needs to know about a model besides its code
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,7 +64,7 @@ pub struct ModelMeta {
     #[serde(default, skip_serializing_if = "Pruned::is_none")]
     pub pruned: Pruned,
     /// The place in Init's order of each kept initial state, then each entry of `pruned`'s
-    /// `init`; empty when the places are the entries' own indices
+    /// `init`; omitted on the wire when the places are the entries' own indices
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init_at: Vec<u32>,
     /// Ordered TLC action index per slot, absent in older models
@@ -119,85 +121,6 @@ fn is_zero(n: &u32) -> bool {
 
 fn one() -> usize {
     1
-}
-
-/// A failed check on a pruned state, parsed from its nonzero code
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrunedFail {
-    /// An `invariants_hold` code
-    Invariant(u32),
-    /// A PROPERTY conjunct, which only the liveness pass checks
-    Property,
-    /// A sequence cut short at its capacity, which stops a run as an encoding overflow
-    Truncated,
-}
-
-impl PrunedCodes {
-    /// Flag masks for decoding pruned-state failure codes through `warpspec-abi`
-    fn abi_codes(&self, eval_error: u32, overflow: u32) -> warpspec_abi::PrunedCodes {
-        warpspec_abi::PrunedCodes {
-            property: self.property,
-            truncated: self.truncated,
-            eval_error,
-            overflow,
-        }
-    }
-
-    /// The failure the nonzero `code` names
-    pub fn parse(&self, code: u32) -> PrunedFail {
-        match self
-            .abi_codes(warpspec_abi::INV_EVAL_ERROR, warpspec_abi::INV_OVERFLOW)
-            .decode_pruned(code)
-        {
-            Some(warpspec_abi::DecodedPrunedCode::Truncated) => PrunedFail::Truncated,
-            Some(warpspec_abi::DecodedPrunedCode::Property { .. }) => PrunedFail::Property,
-            Some(warpspec_abi::DecodedPrunedCode::Invariant(_)) | None => {
-                PrunedFail::Invariant(code)
-            }
-        }
-    }
-
-    /// For a code where [`PrunedCodes::parse`] returned [`PrunedFail::Property`], returns
-    /// `(init_index, is_error)`: the 0-based index into [`LiveMeta::init`] and whether the
-    /// property failed with an evaluation or encoding error rather than evaluating false
-    pub fn parse_property(
-        &self,
-        code: u32,
-        inv_eval_error: u32,
-        inv_overflow: u32,
-    ) -> Option<(usize, bool)> {
-        match self
-            .abi_codes(inv_eval_error, inv_overflow)
-            .decode_pruned(code)
-        {
-            Some(warpspec_abi::DecodedPrunedCode::Property {
-                index,
-                eval_error,
-                overflow,
-            }) => Some((index, eval_error || overflow)),
-            _ => None,
-        }
-    }
-
-    /// What Init's pruned states fail, as a search folds them into its first level: error bits
-    /// (1 for an invariant, 4 for a sequence cut short) and the lowest invariant code
-    pub fn init_failure(&self) -> Stop {
-        let mut stop = Stop::new(0, 0);
-        for &c in &self.init {
-            if c == 0 {
-                continue;
-            }
-            match self.parse(c) {
-                PrunedFail::Invariant(c) => {
-                    stop.err |= warpspec_abi::ERR_INVARIANT;
-                    stop.inv = first_failure(stop.inv, c);
-                }
-                PrunedFail::Truncated => stop.err |= warpspec_abi::ERR_ENCODING,
-                PrunedFail::Property => {}
-            }
-        }
-        stop
-    }
 }
 
 /// The failure of two invariant codes that a run reports: the lowest, 0 being none
@@ -686,7 +609,12 @@ impl ModelMeta {
         {
             o.insert("pruned".into(), serde_json::json!("skipped"));
         }
-        serde_json::from_value(json)
+        let explicit_order = json.get("init_at").is_some();
+        let model: Self = serde_json::from_value(json)?;
+        model
+            .parse_init(explicit_order.then_some(&model.init_at))
+            .map_err(serde::de::Error::custom)?;
+        Ok(model)
     }
 
     /// Whether the cfg's PROPERTIES need the liveness pass
@@ -696,95 +624,6 @@ impl ModelMeta {
 
     pub fn init_states(&self) -> usize {
         self.init.len() / self.words.max(1)
-    }
-
-    /// Init's kept and pruned states in TLC's generation order (`init_at`), preserving ties in
-    /// slice order
-    pub fn init_items(&self) -> Vec<(u32, InitItem)> {
-        let kept = self.init_states();
-        let pruned = self.pruned.codes().map_or(0, |c| c.init.len());
-        let mut order = Vec::with_capacity(kept + pruned);
-        for i in 0..kept {
-            let at = self.init_at.get(i).copied().unwrap_or(i as u32);
-            order.push((at, InitItem::Kept(i)));
-        }
-        for j in 0..pruned {
-            let at = self
-                .init_at
-                .get(kept + j)
-                .copied()
-                .unwrap_or((kept + j) as u32);
-            order.push((at, InitItem::Pruned(j)));
-        }
-        order.sort_by_key(|&(at, _)| at);
-        order
-    }
-
-    /// The first initial state, kept or pruned, that fails an invariant or encoding check in
-    /// Init's order. When `kept_fps` is given, a kept state whose fingerprint an earlier kept
-    /// state already took is skipped, matching TLC's `SYMMETRY` / duplicate-fingerprint
-    /// deduplication
-    pub fn first_init_failure(
-        &self,
-        kept_codes: &[u32],
-        kept_fps: Option<&[u64]>,
-    ) -> Option<InitStop> {
-        let mut seen = kept_fps.map(|fps| std::collections::HashSet::with_capacity(fps.len()));
-        let mut distinct: u64 = 0;
-        let pruned = self.pruned.codes();
-        let cutoff = |at: u32, distinct: u64| InitCutoff {
-            generated: (u64::from(at) + 1).min(self.init_generated),
-            distinct,
-        };
-        for (at, item) in self.init_items() {
-            match item {
-                InitItem::Kept(i) => {
-                    if let (Some(fps), Some(seen)) = (kept_fps, seen.as_mut()) {
-                        if let Some(&fp) = fps.get(i)
-                            && !seen.insert(fp)
-                        {
-                            continue;
-                        }
-                        distinct = seen.len() as u64;
-                    } else {
-                        distinct += 1;
-                    }
-                    let c = kept_codes.get(i).copied().unwrap_or(0);
-                    if c != 0 {
-                        return Some(InitStop {
-                            at,
-                            item,
-                            stop: Stop::in_init(1, c, cutoff(at, distinct)),
-                        });
-                    }
-                }
-                InitItem::Pruned(j) => {
-                    let Some(p) = pruned else { continue };
-                    let c = p.init.get(j).copied().unwrap_or(0);
-                    if c == 0 {
-                        continue;
-                    }
-                    match p.parse(c) {
-                        PrunedFail::Invariant(code) => {
-                            return Some(InitStop {
-                                at,
-                                item,
-                                stop: Stop::in_init(1, code, cutoff(at, distinct)),
-                            });
-                        }
-                        PrunedFail::Truncated => {
-                            return Some(InitStop {
-                                at,
-                                item,
-                                stop: Stop::in_init(4, 0, cutoff(at, distinct)),
-                            });
-                        }
-                        PrunedFail::Property => {}
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// The failure an `invariants_hold` code names, decoded through `warpspec-abi`
@@ -1045,13 +884,92 @@ mod tests {
     }
 
     #[test]
+    fn only_an_omitted_order_table_has_implicit_positions() {
+        let mut m = meta();
+        m.init = vec![4, 5];
+        m.init_generated = 3;
+        m.pruned = Pruned::Checked(PrunedCodes {
+            init: vec![1],
+            property: warpspec_abi::PRUNED_PROPERTY,
+            truncated: warpspec_abi::PRUNED_TRUNCATED,
+            cursor_words: 1,
+        });
+        let mut json = serde_json::to_value(&m).unwrap();
+        let legacy = ModelMeta::parse(json.clone()).unwrap();
+        assert_eq!(
+            legacy.init_evidence().unwrap().items().collect::<Vec<_>>(),
+            [
+                (0, InitItem::Kept(0)),
+                (1, InitItem::Kept(1)),
+                (2, InitItem::Pruned(0))
+            ]
+        );
+        for at in [vec![], vec![0, 1], vec![0, 1, 2, 3]] {
+            json["init_at"] = serde_json::json!(at);
+            assert!(ModelMeta::parse(json.clone()).is_err());
+        }
+        m.init_at = vec![0, 1];
+        assert_eq!(
+            m.first_init_failure(&[0, 0], &[1, 2]),
+            Err(InitError::Length {
+                table: "order",
+                expected: 3,
+                actual: 2
+            })
+        );
+    }
+
+    #[test]
+    fn seed_tables_must_cover_every_kept_state_even_after_failure() {
+        let mut m = meta();
+        m.init = vec![4, 5];
+        m.init_generated = 2;
+        for actual in [0, 1, 3] {
+            assert_eq!(
+                m.first_init_failure(&vec![1; actual], &[1, 2]),
+                Err(InitError::Length {
+                    table: "invariants",
+                    expected: 2,
+                    actual
+                })
+            );
+            assert_eq!(
+                m.first_init_failure(&[1, 0], &vec![1; actual]),
+                Err(InitError::Length {
+                    table: "fingerprints",
+                    expected: 2,
+                    actual
+                })
+            );
+        }
+        for code in [3, m.inv_eval_error, warpspec_abi::PRUNED_PROPERTY | 1] {
+            assert_eq!(
+                m.first_init_failure(&[1, code], &[1, 1]),
+                Err(InitError::Code {
+                    item: InitItem::Kept(1),
+                    code
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn builder_refuses_partial_order() {
+        use crate::build::{BuildError, ModuleBuilder};
+        let mut builder = ModuleBuilder::new();
+        builder.set_init(1, vec![4, 5], 2);
+        builder.meta_mut().init_at = vec![1];
+        assert!(matches!(builder.finish(), Err(BuildError::InvalidMeta(_))));
+    }
+
+    #[test]
     fn first_init_failure_follows_init_at_order_and_dedups_fingerprints() {
         let mut m = meta();
         m.init = vec![0, 1];
         m.init_generated = 2;
         // state 0 fails inv 2, state 1 fails inv 1 -> state 0 (inv 2) wins in Init order
         assert_eq!(
-            m.first_init_failure(&[2, 1], Some(&[10, 20])),
+            m.first_init_failure(&[2, 1], &[10, 20]).unwrap(),
             Some(InitStop {
                 at: 0,
                 item: InitItem::Kept(0),
@@ -1070,7 +988,7 @@ mod tests {
         m.init = vec![0, 1, 2];
         m.init_generated = 3;
         assert_eq!(
-            m.first_init_failure(&[0, 1, 2], Some(&[10, 10, 30])),
+            m.first_init_failure(&[0, 1, 2], &[10, 10, 30]).unwrap(),
             Some(InitStop {
                 at: 2,
                 item: InitItem::Kept(2),
@@ -1096,7 +1014,7 @@ mod tests {
         m.pruned = Pruned::Checked(pruned_codes.clone());
         m.init_at = vec![1, 2, 0];
         assert_eq!(
-            m.first_init_failure(&[1, 0], Some(&[11, 22])),
+            m.first_init_failure(&[1, 0], &[11, 22]).unwrap(),
             Some(InitStop {
                 at: 0,
                 item: InitItem::Pruned(0),
@@ -1110,19 +1028,6 @@ mod tests {
                 ),
             })
         );
-        // pruned property codes parse index and error bit, and are ignored by first_init_failure
-        assert_eq!(
-            pruned_codes.parse_property((1 << 28) | 2, m.inv_eval_error, m.inv_overflow),
-            Some((1, false))
-        );
-        assert_eq!(
-            pruned_codes.parse_property(
-                (1 << 28) | m.inv_eval_error | 1,
-                m.inv_eval_error,
-                m.inv_overflow
-            ),
-            Some((0, true))
-        );
         m.pruned = Pruned::Checked(PrunedCodes {
             init: vec![(1 << 28) | 1, 1 << 27],
             ..pruned_codes
@@ -1130,7 +1035,7 @@ mod tests {
         m.init_generated = 4;
         m.init_at = vec![2, 3, 0, 1];
         assert_eq!(
-            m.first_init_failure(&[1, 0], Some(&[11, 22])),
+            m.first_init_failure(&[1, 0], &[11, 22]).unwrap(),
             Some(InitStop {
                 at: 1,
                 item: InitItem::Pruned(1),

@@ -8,7 +8,7 @@ fn index(i: usize) -> R<u32> {
     u32::try_from(i)
         .ok()
         .and_then(|n| n.checked_add(1))
-        .filter(|&n| n <= abi::PRUNED_PROPERTY_INDEX_MASK)
+        .filter(|&n| n < abi::PRUNED_TRUNCATED)
         .ok_or_else(|| BuildError::InvalidMeta("too many pruned checks".into()))
 }
 
@@ -144,4 +144,20 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64, depth: u64) 
             sw.default(|b| b.ret(Val::u32(0)))
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_based_index_stops_before_truncation() {
+        let sentinel = abi::PRUNED_TRUNCATED;
+        assert_eq!(index(sentinel as usize - 2).unwrap(), sentinel - 1);
+        assert!(matches!(
+            index(sentinel as usize - 1),
+            Err(BuildError::InvalidMeta(_))
+        ));
+        assert!(index(usize::MAX).is_err());
+    }
 }

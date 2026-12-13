@@ -1150,7 +1150,8 @@ fn init_order_resolves_earliest_failing_initial_state() {
     let (meta, fps, codes) = eval_init("init_order_gpu");
     assert_eq!(codes, vec![2, 1]);
     let first = meta
-        .first_init_failure(&codes, Some(&fps))
+        .first_init_failure(&codes, &fps)
+        .unwrap()
         .expect("init failure");
     assert_eq!(first.item, InitItem::Kept(0));
     assert_eq!(
@@ -1172,7 +1173,8 @@ fn init_order_resolves_earliest_failing_initial_state() {
     assert_eq!(meta.init_at, vec![1, 2, 0]);
     assert_eq!(codes, vec![1, 0]);
     let first = meta
-        .first_init_failure(&codes, Some(&fps))
+        .first_init_failure(&codes, &fps)
+        .unwrap()
         .expect("pruned init failure");
     assert_eq!(first.item, InitItem::Pruned(0));
     assert_eq!(

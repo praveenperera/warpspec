@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- GPU checks now stop if initial state records are incomplete or contain invalid failure codes. Older models can still omit the order table.
 - The JIT and GPU backends now support large integer ranges with variable bounds in liveness properties. They stop at the first witness, counterexample, or evaluation error.
 
 ## [0.4.1] - 2026-12-12

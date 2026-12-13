@@ -2685,6 +2685,20 @@ impl ModuleBuilder {
                 "meta.init is non-empty while meta.words is 0".into(),
             ));
         }
+        let m = &self.meta;
+        meta::InitEvidence::parse(
+            m.init.len() / (m.words as usize).max(1),
+            (!m.init_at.is_empty()).then_some(&m.init_at),
+            &m.init_pruned,
+            warpspec_abi::PrunedCodes {
+                property: m.pruned_property,
+                truncated: m.pruned_truncated,
+                eval_error: m.inv_eval_error,
+                overflow: m.inv_overflow,
+            },
+            m.invariant_names.len(),
+        )
+        .map_err(|e| BuildError::InvalidMeta(e.to_string()))?;
         Ok(Module {
             consts: self.consts,
             funcs: self.funcs,

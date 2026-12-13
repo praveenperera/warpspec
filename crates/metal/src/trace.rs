@@ -199,7 +199,7 @@ impl Tracer {
             gpu_s: 0.0,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, &model.meta, max_run),
+            inner: SharedTracer::new(dev, &model.meta, max_run)?,
             compile_s: t.elapsed().as_secs_f64(),
             gpu_s: 0.0,
         })

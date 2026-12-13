@@ -4,7 +4,7 @@
 //! (`warpspec_trace::twopass`): count successors/pruned records/overflows, turn counts into
 //! prefix offsets on the host, then emit successors and pruned records at those offsets.
 
-use warpspec_lir::meta::{ModelMeta, PrunedFail};
+use warpspec_lir::meta::{InitEvidence, ModelMeta, PrunedFail};
 use warpspec_trace::twopass::{Counted, Emitted, Offsets};
 use warpspec_trace::{Expand, Expansion, States};
 
@@ -59,6 +59,7 @@ pub struct Tracer<D> {
     dev: D,
     words: usize,
     init: Vec<u64>,
+    evidence: InitEvidence,
     init_pruned: Vec<u32>,
     init_at: Vec<u32>,
     cursor_words: usize,
@@ -67,26 +68,30 @@ pub struct Tracer<D> {
 }
 
 impl<D: TraceDevice> Tracer<D> {
-    pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Self {
+    /// Build a tracer only after parsing the initial state tables
+    pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Result<Self, D::Error> {
+        let init = meta
+            .init_evidence()
+            .map_err(|e| D::stopped_error(e.to_string()))?;
         let codes = meta.pruned.codes();
-        Self {
+        Ok(Self {
             dev,
             words: meta.words,
             init: meta.init.clone(),
-            init_pruned: codes.map_or_else(Vec::new, |c| {
-                c.init
-                    .iter()
-                    .map(|&x| match c.parse(x) {
-                        PrunedFail::Invariant(x) => x,
-                        PrunedFail::Property | PrunedFail::Truncated => 0,
-                    })
-                    .collect()
-            }),
+            init_pruned: init
+                .pruned()
+                .iter()
+                .map(|&failure| match failure {
+                    PrunedFail::Invariant(code) => code,
+                    PrunedFail::Property { .. } | PrunedFail::Truncated => 0,
+                })
+                .collect(),
             init_at: meta.init_at.clone(),
+            evidence: init,
             cursor_words: codes.map_or(1, |c| c.cursor_words.max(1)),
             check_deadlock: meta.check_deadlock,
             max_run: max_run.clamp(1, MAX_RUN),
-        }
+        })
     }
 
     pub fn dev(&self) -> &D {
@@ -120,6 +125,9 @@ impl<D: TraceDevice> Expand for Tracer<D> {
     fn init(&mut self) -> Result<States, Self::Error> {
         let n = self.init.len() / self.words.max(1);
         let (fingerprints, codes) = self.dev.eval(&self.init, n)?;
+        self.evidence
+            .seed(&codes, &fingerprints)
+            .map_err(|e| D::stopped_error(e.to_string()))?;
         Ok(States {
             words: self.init.clone(),
             fingerprints,

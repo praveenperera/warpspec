@@ -188,34 +188,24 @@ pub fn oxide_blocker() -> Blocker {
 /// The first initial state in Init's order (`init_at`) with a nonzero invariant code, `codes`
 /// holding each kept one's, which fails the run before any walk, as TLC checks every initial
 /// state first (kept and CONSTRAINT-pruned alike)
-pub fn init_failure(codes: &[u32], meta: &ModelMeta) -> Option<Ended> {
-    let pruned = meta.pruned.codes();
-    for (_, item) in meta.init_items() {
-        match item {
-            InitItem::Kept(i) => {
-                let code = codes.get(i).copied().unwrap_or(0);
-                if code != 0 {
-                    return Some(Ended::Init {
-                        at: InitAt::Kept(i),
-                        code,
-                    });
-                }
-            }
-            InitItem::Pruned(j) => {
-                let Some(p) = pruned else { continue };
-                let c = p.init.get(j).copied().unwrap_or(0);
-                if c != 0
-                    && let PrunedFail::Invariant(code) = p.parse(c)
-                {
-                    return Some(Ended::Init {
-                        at: InitAt::Pruned(j),
-                        code,
-                    });
-                }
-            }
-        }
+pub fn init_failure(
+    codes: &[u32],
+    meta: &ModelMeta,
+) -> Result<Option<Ended>, warpspec_lir::meta::InitError> {
+    let init = meta.init_evidence()?;
+    let codes = init.invariants(codes)?;
+    for (_, item) in init.items() {
+        let (at, code) = match item {
+            InitItem::Kept(i) if codes[i] != 0 => (InitAt::Kept(i), codes[i]),
+            InitItem::Kept(_) => continue,
+            InitItem::Pruned(j) => match init.pruned()[j] {
+                PrunedFail::Invariant(code) => (InitAt::Pruned(j), code),
+                PrunedFail::Property { .. } | PrunedFail::Truncated => continue,
+            },
+        };
+        return Ok(Some(Ended::Init { at, code }));
     }
-    None
+    Ok(None)
 }
 
 /// A finished GPU simulation in the runner's output formats
@@ -515,10 +505,10 @@ mod tests {
     fn init_failure_follows_init_order() {
         let mut m = meta();
         m.init = vec![0, 1, 2, 3];
-        assert_eq!(init_failure(&[0, 0, 0, 0], &m), None);
+        assert_eq!(init_failure(&[0, 0, 0, 0], &m).unwrap(), None);
         // earlier Init state failing code 2 beats a later Init state failing code 1
         assert_eq!(
-            init_failure(&[0, 2, 1, 1], &m),
+            init_failure(&[0, 2, 1, 1], &m).unwrap(),
             Some(Ended::Init {
                 at: InitAt::Kept(1),
                 code: 2
@@ -538,7 +528,7 @@ mod tests {
         };
         let m = pruned(vec![1 << 28 | 1, 1 << 27, 2], Vec::new());
         assert_eq!(
-            init_failure(&[0, 0], &m),
+            init_failure(&[0, 0], &m).unwrap(),
             Some(Ended::Init {
                 at: InitAt::Pruned(2),
                 code: 2
@@ -546,16 +536,16 @@ mod tests {
         );
         // without init_at, kept states come before pruned states
         assert_eq!(
-            init_failure(&[0, 2], &m),
+            init_failure(&[0, 2], &m).unwrap(),
             Some(Ended::Init {
                 at: InitAt::Kept(1),
                 code: 2
             })
         );
         // with init_at placing a pruned failure before a kept failure, the pruned one wins
-        let m = pruned(vec![0, 2], vec![1, 2, 0, 0]);
+        let m = pruned(vec![1 << 28 | 1, 2], vec![1, 2, 0, 0]);
         assert_eq!(
-            init_failure(&[0, 1], &m),
+            init_failure(&[0, 1], &m).unwrap(),
             Some(Ended::Init {
                 at: InitAt::Pruned(1),
                 code: 2

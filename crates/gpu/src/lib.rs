@@ -24,7 +24,7 @@ mod mock;
 
 use std::collections::HashMap;
 
-use warpspec_lir::meta::{ModelMeta, Pruned, Stop};
+use warpspec_lir::meta::{InitError, ModelMeta, Pruned, Stop};
 
 pub use error::{CapacityKind, CapacityLimit, Full, Limit, LiveError, SearchError};
 
@@ -96,9 +96,16 @@ pub struct Totals {
     pub widest: u64,
 }
 
+impl From<InitError> for SearchError {
+    fn from(error: InitError) -> Self {
+        Self::Load(error.to_string())
+    }
+}
+
 /// Refuses models lowered without the checks TLC makes on CONSTRAINT- or
 /// ACTION_CONSTRAINT-pruned states.
 pub fn checks_pruned(meta: &ModelMeta) -> Result<(), SearchError> {
+    meta.init_evidence()?;
     if matches!(meta.pruned, Pruned::Skipped) {
         return Err(SearchError::Load(
             "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec".into(),
@@ -109,25 +116,23 @@ pub fn checks_pruned(meta: &ModelMeta) -> Result<(), SearchError> {
 
 /// What Init's pruned states fail, which no kernel sees: TLC checks them with Init's kept
 /// states, so a failure stops the search after level 0 as a kept initial state's would.
-pub fn init_pruned_stop(meta: &ModelMeta) -> Stop {
-    meta.pruned
-        .codes()
-        .map_or(Stop::new(0, 0), |c| c.init_failure())
+pub fn init_pruned_stop(meta: &ModelMeta) -> Result<Stop, InitError> {
+    Ok(meta.init_evidence()?.pruned_stop())
 }
 
 /// The seed level's error bits and stats[4] key for what Init's pruned states fail.
-pub fn init_pruned_stats(meta: &ModelMeta) -> [u64; 2] {
-    let s = init_pruned_stop(meta);
-    if s.err != 0 {
+pub fn init_pruned_stats(meta: &ModelMeta) -> Result<[u64; 2], InitError> {
+    let s = init_pruned_stop(meta)?;
+    Ok(if s.err != 0 {
         [s.err, u64::from(abi::inv_key(s.inv))]
     } else {
         [0, 0]
-    }
+    })
 }
 
 /// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),
 /// keeping any non-spec capacity bits intact.
-pub fn resolve_init_stop<E>(
+pub fn resolve_init_stop<E: From<InitError>>(
     meta: &ModelMeta,
     stop: Stop,
     eval_init: impl FnOnce(&[u64]) -> Result<(Vec<u64>, Vec<u32>), E>,
@@ -136,7 +141,7 @@ pub fn resolve_init_stop<E>(
         return Ok(stop);
     }
     let (fps, codes) = eval_init(&meta.init)?;
-    if let Some(first) = meta.first_init_failure(&codes, Some(&fps)) {
+    if let Some(first) = meta.first_init_failure(&codes, &fps)? {
         let other = stop.err & !(abi::ERR_INVARIANT | abi::ERR_ENCODING);
         return Ok(Stop {
             err: other | first.stop.err,

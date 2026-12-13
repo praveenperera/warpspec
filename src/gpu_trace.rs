@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use warpspec_lir::ir::VisitOp;
-use warpspec_lir::meta::{InvFailure, ModelMeta, PrunedFail, Stop as KernelStop};
+use warpspec_lir::meta::{InvFailure, ModelMeta, Stop as KernelStop};
 use warpspec_trace::search::Error as SearchError;
 use warpspec_trace::{
     End, Expand, Failure, InvKind, Layout, Path as TracePath, PrunedEnd, Rendered, Val,
@@ -293,11 +293,7 @@ pub fn search<X: Expand>(
         // the kernels report the level's lowest invariant code, while TLC stops at the first
         // state in its order that fails any invariant
         Failure::Invariant { .. } => {
-            let is_invariant = |c: u32| {
-                meta.pruned
-                    .codes()
-                    .is_none_or(|p| matches!(p.parse(c), PrunedFail::Invariant(_)))
-            };
+            let is_invariant = |c: u32| meta.check_flags().decode_inv(c).is_some();
             let first = warpspec_trace::reconstruct_first_invariant(x, &is_invariant, limit)
                 .map_err(|e| no_trace(e, "GPU trace", view))?;
             let found = invariant(meta, first.code).ok_or_else(|| {

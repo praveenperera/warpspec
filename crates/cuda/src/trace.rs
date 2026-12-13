@@ -216,7 +216,7 @@ impl Tracer {
             eval: f("ws_tr_eval")?,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, &model.meta, max_run),
+            inner: SharedTracer::new(dev, &model.meta, max_run)?,
             setup_s: t.elapsed().as_secs_f64(),
         })
     }

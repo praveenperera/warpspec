@@ -220,7 +220,7 @@ impl BfsDevice for MockBfsModel {
         if self.mem_words > 0 && need > self.mem_words {
             return Err(SearchError::Capacity("out of mock VRAM".into()));
         }
-        let pruned = init_pruned_stop(meta);
+        let pruned = init_pruned_stop(meta)?;
         Ok(RefCell::new(MockBfsState {
             front: [meta.init.clone(), Vec::new()],
             frontier_cap: frontier,
@@ -374,7 +374,7 @@ impl BfsDevice for MockBfsModel {
         let fit = first_fit(growth_sizes(cur_slots, to), |s| {
             let peak = st.used_words + s;
             if self.mem_words > 0 && peak > self.mem_words {
-                Ok(None)
+                Ok::<_, SearchError>(None)
             } else {
                 Ok(Some(s))
             }
@@ -400,7 +400,7 @@ impl BfsDevice for MockBfsModel {
         let fit = first_fit(growth_sizes(cur_f, to), |f| {
             let peak = st.used_words - cur_f + 2 * f;
             if self.mem_words > 0 && peak > self.mem_words {
-                Ok(None)
+                Ok::<_, SearchError>(None)
             } else {
                 Ok(Some(f))
             }
@@ -936,7 +936,7 @@ impl CompactDevice for MockDeviceCompact {
 
     fn seed_init(&mut self, meta: &ModelMeta) -> Result<(), SearchError> {
         self.cur = meta.init.clone();
-        let p = crate::init_pruned_stats(meta);
+        let p = crate::init_pruned_stats(meta)?;
         self.stats[3] = p[0];
         self.stats[4] = p[1];
         Ok(())
@@ -3262,9 +3262,61 @@ fn two_pass_tracer_reconstructs_shortest_counterexample() {
             },
             inv: |s| if s == 3 { 1 } else { 0 },
         };
-        let mut tracer = Tracer::new(dev, &meta, max_run);
+        let mut tracer = Tracer::new(dev, &meta, max_run).unwrap();
         let path = warpspec_trace::reconstruct(&mut tracer, Target::Invariant(1), 1000).unwrap();
         assert_eq!(path.states, vec![vec![0], vec![1], vec![3]]);
         assert_eq!(path.slots, vec![1, 3]);
     }
+}
+
+#[test]
+fn invalid_pruned_seed_is_never_an_invariant_stop() {
+    use warpspec_abi::{INV_EVAL_ERROR, PRUNED_PROPERTY, PRUNED_TRUNCATED};
+    use warpspec_lir::meta::{InitError, InitItem, PrunedCodes};
+
+    let mut meta = base_meta(vec![1], vec!["Safe"]);
+    meta.init_generated = 3;
+    for code in [
+        0,
+        2,
+        INV_EVAL_ERROR,
+        PRUNED_PROPERTY,
+        PRUNED_TRUNCATED | 1,
+        PRUNED_PROPERTY | PRUNED_TRUNCATED | 1,
+    ] {
+        meta.pruned = Pruned::Checked(PrunedCodes {
+            init: vec![1, code],
+            property: PRUNED_PROPERTY,
+            truncated: PRUNED_TRUNCATED,
+            cursor_words: 1,
+        });
+        assert_eq!(
+            crate::init_pruned_stats(&meta),
+            Err(InitError::Code {
+                item: InitItem::Pruned(1),
+                code
+            })
+        );
+        assert!(matches!(
+            crate::checks_pruned(&meta),
+            Err(SearchError::Load(_))
+        ));
+    }
+}
+
+#[test]
+fn seed_resolution_refuses_incomplete_device_results() {
+    use warpspec_lir::meta::{InitError, Stop};
+    let meta = base_meta(vec![1, 2], vec!["Safe"]);
+    let result = crate::resolve_init_stop(&meta, Stop::invariant(1), |_| {
+        Ok::<_, InitError>((vec![10], vec![1, 0]))
+    });
+    assert_eq!(
+        result,
+        Err(InitError::Length {
+            table: "fingerprints",
+            expected: 2,
+            actual: 1
+        })
+    );
 }

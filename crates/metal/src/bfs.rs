@@ -345,7 +345,7 @@ impl BfsDevice for MetalBfs<'_> {
             ctl.slice_mut::<u32>(CTL_WORDS).fill(0);
             let st = stats.slice_mut::<u32>(STATS_WORDS);
             st.fill(0);
-            let init = init_pruned_stop(meta);
+            let init = init_pruned_stop(meta)?;
             st[6] = init.err as u32;
             st[7] = inv_key(init.inv);
         }
