@@ -10,6 +10,7 @@ Res == Op(K, 3)
 Via == Apply2(Op, K, 3)
 ====
 "#;
+
 #[test]
 fn instance_operator_arguments_keep_their_arity() {
     let spec = r#"---- MODULE M ----
@@ -35,6 +36,7 @@ Inv == /\ x = 5 /\ P(2, Add)!Via = 5 /\ Q( + )!Res = 7 /\ R(Add)!Res = 5
         Verdict::Ok(1, 2),
     );
 }
+
 #[test]
 fn let_instance_operator_effects_follow_call_order() {
     let spec = r#"---- MODULE M ----
@@ -48,7 +50,7 @@ Next == UNCHANGED x
 Inv == x = 0
 ====
 "#;
-    for backend in BACKENDS {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
         let dir = tempfile::tempdir().unwrap();
         write_spec(dir.path(), "M", spec, CFG);
         std::fs::write(dir.path().join("Sub.tla"), SUB).unwrap();

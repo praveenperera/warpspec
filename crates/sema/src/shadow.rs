@@ -183,11 +183,6 @@ pub const JAVA_BUNDLED: &[&str] = &[
     "_TLCTrace",
 ];
 
-/// Whether the catalog entry is a direct Java binding at its declared signature
-pub fn is_java_override(module: &str, op: &str) -> bool {
-    crate::overrides::JavaOverride::lookup(module, op).is_some_and(|id| id.direct())
-}
-
 /// Whether `path` names a TLC trace-exploration spec file (`*_TTrace*`), matching
 /// `tlc2.TraceExplorationSpec.isTESpecFile`, for which TLC skips loading `_TLCTrace.tla`.
 pub fn is_te_spec_file(path: &Path) -> bool {

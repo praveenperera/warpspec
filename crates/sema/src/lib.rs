@@ -32,7 +32,7 @@ pub use order::{
 };
 pub use scopes::{DeclId, ModuleId, Node, Scopes, Sym, SymKind};
 pub use shadow::{
-    JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, is_java_override,
-    is_te_spec_file, same_module_text, shadowed_tlc_trace, user_module_override,
+    JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, is_te_spec_file,
+    same_module_text, shadowed_tlc_trace, user_module_override,
 };
 pub use spec_processor::{OverrideEntry, OverrideKind, ResolvedOverride, SpecProcessor};

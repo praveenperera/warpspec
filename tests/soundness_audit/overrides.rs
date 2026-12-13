@@ -38,6 +38,27 @@ Inv == /\ x = "Xab"
 "#;
     assert_verdict("string replacements", spec, CFG, &[], Verdict::Ok(1, 2));
 }
+
+#[test]
+fn sequence_argument_forces_source_fallback_with_variable_input() {
+    let spec = r#"---- MODULE M ----
+EXTENDS SequencesExt
+VARIABLE x
+Empty(s) == {}
+Init == x = <<1>>
+Next == x' = ReplaceFirstSubSeq(<<9>>, <<1>>, x)
+Inv == x = <<1>>
+====
+"#;
+    assert_verdict(
+        "sequence fallback",
+        spec,
+        &format!("{CFG}CONSTANT SubSeqs <- Empty\n"),
+        &[],
+        Verdict::Ok(1, 2),
+    );
+}
+
 #[test]
 fn register_wrapper_uses_configured_getter() {
     let spec = r#"---- MODULE M ----
@@ -58,6 +79,7 @@ Inv == x = 0
         Verdict::Ok(1, 2),
     );
 }
+
 #[test]
 fn random_wrapper_uses_configured_draw() {
     let spec = r#"---- MODULE M ----

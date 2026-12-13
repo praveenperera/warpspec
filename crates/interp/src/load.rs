@@ -786,14 +786,10 @@ fn load_inner(
         };
         return Err(unsupported(msg));
     }
-    let custom_overrides = opts.jvm.custom_override_classes();
-    if warpspec_sema::overrides::OverrideClasses::detect(&opts.jvm, None)
-        == warpspec_sema::overrides::OverrideClasses::CustomIndex
-    {
+    if let Some(index) = opts.jvm.custom_override_index() {
         return Err(unsupported(format!(
-            "custom Java module override property -D{}={} is set, which the interpreter does not execute",
+            "custom Java module override property -D{}={index:?} changes the default override index, which the interpreter does not execute",
             warpspec_sema::OVERRIDES_PROPERTY,
-            custom_overrides.join(", ")
         )));
     }
     if snapshot_modules.is_none() {
