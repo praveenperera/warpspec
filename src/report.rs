@@ -223,9 +223,6 @@ pub struct Draft {
     pub alias: Option<AliasReport>,
     /// What the tier-0 interpreter did, when the check ran it
     pub tier0: Option<crate::interp::Tier0>,
-    /// What the check's generator run did outside the spec, when one ran, which a tier-0
-    /// check after it must not do again
-    pub generator_effects: Option<crate::generator::Effects>,
     /// The counterexample files `--dump-trace-json` and `--dump-trace-tla` wrote
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
@@ -245,8 +242,6 @@ pub struct Draft {
     pub level_overflow: bool,
     /// The model's SPECIFICATION has no `[][Next]_v`, from its generation
     pub no_next_action: bool,
-    /// Evaluating the constants read or wrote outside the spec and cfg
-    pub effects: bool,
     /// What adaptive re-layout did, and the layout flags the last run had; set once the
     /// check is done
     pub auto_widen: Option<(crate::widen::Log, crate::widen::Room)>,
@@ -293,7 +288,6 @@ impl Draft {
             diagnostics: Diagnostics::default(),
             alias: None,
             tier0: None,
-            generator_effects: None,
             trace_dumps: Vec::new(),
             postcondition: None,
             possible_stop: None,
@@ -302,7 +296,6 @@ impl Draft {
             overflow_sites: Vec::new(),
             level_overflow: false,
             no_next_action: false,
-            effects: false,
             auto_widen: None,
         }
     }

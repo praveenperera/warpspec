@@ -336,6 +336,8 @@ pub enum StartupPhase {
 pub enum AfterSearch {
     /// Nothing does, so the gate refuses the trace replay and the postcondition
     Nothing,
+    /// Only an error can need explanation. Check replay safety if that error occurs
+    ExplainOnError,
     /// Something does, so startup may make no read it could see differently
     Reevaluates,
 }
@@ -676,6 +678,7 @@ enum LedgerStage {
 #[derive(Debug, PartialEq, Eq)]
 pub struct SpeculativeLedger {
     gate: GateId,
+    after: AfterSearch,
     run: SpeculativeRun,
     stage: LedgerStage,
     summary: StartupEffectSummary,
@@ -794,6 +797,7 @@ impl SpeculativeLedger {
         };
         CompletedLedger {
             gate: self.gate,
+            after: self.after,
             run: self.run,
             summary: self.summary,
             search_register_writes,
@@ -809,6 +813,7 @@ impl SpeculativeLedger {
 #[derive(Debug, PartialEq, Eq)]
 pub struct CompletedLedger {
     gate: GateId,
+    after: AfterSearch,
     run: SpeculativeRun,
     summary: StartupEffectSummary,
     search_register_writes: EffectCount,
@@ -930,7 +935,8 @@ impl SpeculativeReuseProof {
 }
 
 /// Whether a completed speculative run's outcome may stand for the authoritative run's: only
-/// with no effect skipped and no read a re-evaluation could see differently
+/// with no effect skipped. A completed tier-0 search can keep its own draws if no
+/// replay is required. Any later request to replay still checks the committed reads
 pub fn can_reuse_speculative(
     ledger: CompletedLedger,
 ) -> Result<SpeculativeReuseProof, ReuseBlockedReason> {
@@ -940,7 +946,9 @@ pub fn can_reuse_speculative(
         });
     }
     let observations = ledger.summary.divergent_reads();
-    if !observations.is_zero() {
+    let keeps_own_search =
+        ledger.run == SpeculativeRun::Tier0 && ledger.after != AfterSearch::Reevaluates;
+    if !observations.is_zero() && !keeps_own_search {
         return Err(ReuseBlockedReason::ObservedNondeterminism { observations });
     }
     Ok(SpeculativeReuseProof {
@@ -1333,6 +1341,7 @@ impl EffectGate {
     pub const fn speculative_ledger(&self, run: SpeculativeRun) -> SpeculativeLedger {
         SpeculativeLedger {
             gate: self.id,
+            after: self.after,
             run,
             stage: LedgerStage::Startup,
             summary: StartupEffectSummary::EMPTY,
@@ -1676,6 +1685,15 @@ impl EffectGate {
                 error,
             }),
         }
+    }
+
+    /// Checks a proposed handoff without replacing the current run or its output
+    pub fn can_hand_off(
+        &self,
+        authority: &LiveAuthority,
+        handoff: Handoff,
+    ) -> Result<(), EffectGateError> {
+        self.handoff_target(authority, handoff).map(|_| ())
     }
 
     /// Where `handoff` leaves the check
@@ -2174,8 +2192,26 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_tier0_search_keeps_its_draw_but_cannot_replay_it() {
+        let mut gate = gate(AfterSearch::ExplainOnError);
+        let mut random = gate.speculative_ledger(SpeculativeRun::Tier0);
+        random.record(RANDOM);
+        let proof = can_reuse_speculative(random.complete(StartupOutcome::Evaluated)).unwrap();
+        let grant = gate.adopt_speculative(proof).unwrap();
+        gate.finish(grant.authority, RunEnding::Verdict(Finalizers::Skip))
+            .unwrap();
+        assert_eq!(
+            gate.ordered_replay(),
+            Err(EffectGateError::ReevaluationWouldDiverge {
+                divergent_reads: EffectCount(1)
+            })
+        );
+        assert_eq!(gate.publish_output().unwrap().owner(), LiveOwner::Tier0);
+    }
+
+    #[test]
     fn unrecorded_nondeterministic_reads_block_reuse_and_world_reads_do_not() {
-        let gate = gate(AfterSearch::Nothing);
+        let gate = gate(AfterSearch::Reevaluates);
         let mut random = gate.speculative_ledger(SpeculativeRun::Tier0);
         random.record(RANDOM);
         let random = random.complete(StartupOutcome::Evaluated);
@@ -2552,7 +2588,9 @@ mod tests {
         gate.record_startup(&auth, WRITE).unwrap();
         gate.commit_startup(&auth, StartupOutcome::Evaluated)
             .unwrap();
+        let reason = gate.can_hand_off(&auth, Handoff::Retry).unwrap_err();
         let refused = gate.hand_off(auth, Handoff::Retry).unwrap_err();
+        assert_eq!(reason, refused.error);
         assert_eq!(
             refused.error,
             EffectGateError::ReevaluationWouldDiverge {

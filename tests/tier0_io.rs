@@ -84,36 +84,33 @@ fn a_cold_check_declines_writes_and_the_compiled_check_makes_each_once() {
 
 #[test]
 fn the_interpreter_alone_makes_each_write_once() {
-    let d = workdir(TIER0, "IoWrites", |_| {});
-    let out = check(
-        d.path(),
-        "IoWrites",
-        &[],
-        &["--json", "--cpu-backend", "interp"],
-    );
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(v["cpu_backend"], "interp", "{v}");
-    assert_eq!(counts(&v), (3, 4, 3));
-    assert_eq!(v["prints"], serde_json::json!(["\"ran\\n\""]), "{v}");
-    assert_eq!(read(d.path(), "log.csv"), "1#\"a\"\n");
-    assert_eq!(read(d.path(), "runs.txt"), "ran\n");
+    for extra in [&[][..], &["--tlc-ints"]] {
+        let d = workdir(TIER0, "IoWrites", |_| {});
+        let out = check(
+            d.path(),
+            "IoWrites",
+            &[],
+            &[&["--json", "--cpu-backend", "interp"][..], extra].concat(),
+        );
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["cpu_backend"], "interp", "{v}");
+        assert_eq!(counts(&v), (3, 4, 3));
+        assert_eq!(v["prints"], serde_json::json!(["\"ran\\n\""]), "{v}");
+        assert_eq!(read(d.path(), "log.csv"), "1#\"a\"\n");
+        assert_eq!(read(d.path(), "runs.txt"), "ran\n");
+    }
 }
 
 #[test]
 fn a_fallback_redoes_nothing_the_generator_did() {
-    // the generator writes out.csv and then refuses the sets of no bound, so the fallback
-    // declines rather than write it again, and the generator's refusal stands
+    // the generator refuses the sets of no bound before committing its pending write
     let d = workdir(TIER0, "FallbackWrite", |_| {});
     let out = check(d.path(), "FallbackWrite", &[], &["--json"]);
     let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert_eq!(outcome(&v), "refused", "{v}");
-    assert!(
-        reason(&v).contains("the compiled pipeline did already"),
-        "{v}"
-    );
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(outcome(&v), "fallback", "{v}");
+    assert_eq!(counts(&v), (6, 7, 6), "{v}");
     assert_eq!(read(d.path(), "out.csv"), "1\n");
 
     // a read and a print change nothing, so the fallback after a promoted cold check
@@ -505,4 +502,24 @@ fn an_alias_after_a_startup_write_sees_what_tlc_read() {
         "",
         "the interpreter wrote nothing"
     );
+}
+
+/// TLC runs the command once and reaches six states. If the compiler stops after
+/// the command, no second engine can safely repeat startup
+#[test]
+fn a_process_before_a_generation_refusal_blocks_handoff() {
+    let d = workdir(TIER0, "FallbackWrite", |d| {
+        let tla = read(d, "FallbackWrite.tla")
+            .replace("TLC, CSV", "TLC, CSV, IOUtils")
+            .replace("ASSUME CSVWrite", r#"ASSUME PrintT("begin") /\ IOExec(<<"sh", "-c", "echo ran >> runs.txt">>).exitValue = 0
+ASSUME CSVWrite"#);
+        std::fs::write(d.join("FallbackWrite.tla"), tla).unwrap();
+    });
+    let out = check(d.path(), "FallbackWrite", &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+    assert_eq!(read(d.path(), "runs.txt"), "ran\n");
+    assert!(!d.path().join("out.csv").exists(), "{v}");
 }

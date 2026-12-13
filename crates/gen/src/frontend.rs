@@ -71,6 +71,8 @@ pub(crate) struct Locals {
     instanced: HashSet<String>,
     /// each instance's expansion into the module's definitions
     groups: Vec<Group>,
+    /// Indices in lexical order when this module becomes a sequence of LET bindings
+    let_order: Vec<usize>,
 }
 
 /// The definitions one INSTANCE expansion appended to a module's definitions
@@ -604,7 +606,23 @@ fn load(
     for e in m.extends.clone() {
         load(sources, &e, out, uses, skipped)?;
     }
+    // module lookup sees the whole group, but a LET closure captures only earlier
+    // bindings. Preserve where each appended INSTANCE appeared among the definitions
+    let mut declarations = m.decls.iter();
+    let own_defs = m.defs.len();
+    let mut bound = 0;
     for inst in m.instances.clone() {
+        for decl in declarations.by_ref() {
+            match decl {
+                warpspec_syntax::lower::Decl::Instance { .. } => break,
+                warpspec_syntax::lower::Decl::Sym { name, .. } => {
+                    if let Some(i) = m.defs[bound..own_defs].iter().position(|d| &d.name == name) {
+                        locals.let_order.extend(bound..=bound + i);
+                        bound += i + 1;
+                    }
+                }
+            }
+        }
         let mut inst = inst;
         let mut group = Vec::new();
         // an INSTANCE the model never uses may fail to lower or expand; skip it then, as SANY
@@ -852,6 +870,14 @@ fn load(
                 }
                 m.wrapped_by.extend(wrapped);
                 m.internal_refs.extend(x.internal_refs);
+                let mut start = m.defs.len() + subs;
+                locals.let_order.extend(m.defs.len()..start);
+                for module in &group {
+                    let order = &uses.locals[&module.name].let_order;
+                    locals.let_order.extend(order.iter().map(|i| start + i));
+                    start += module.defs.len();
+                }
+                locals.let_order.extend(start..m.defs.len() + x.defs.len());
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -894,6 +920,7 @@ fn load(
             m.name
         );
     }
+    locals.let_order.extend(bound..own_defs);
     uses.locals.insert(m.name.clone(), locals);
     uses.visible.insert(m.name.clone(), visible);
     uses.declared
@@ -994,6 +1021,10 @@ fn expand_let_instances(
                     bundled::refuse_let_nullary_overrides(g);
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
+                for module in &mut group {
+                    let order = &uses.locals[&module.name].let_order;
+                    module.defs = order.iter().map(|&i| module.defs[i].clone()).collect();
+                }
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
                 let substitutes = group
                     .iter()

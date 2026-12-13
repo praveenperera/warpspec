@@ -1,8 +1,13 @@
 //! `warpspec check`: generate, compile (cached) and run, collecting everything into a report
 
+use crate::effects::{refused, unresolved};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use warpspec_abi::effect_gate::{
+    AfterSearch, ReplayOutcome, SpeculativeReuseProof, SpeculativeRun, StartupDirective,
+    StartupOutcome, StartupStatus, can_reuse_speculative,
+};
 
 use warpspec_abi::UNSETTLED_REPLAY;
 use warpspec_abi::check_order::CheckMode;
@@ -438,14 +443,26 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     // TLC counts the _POSSIBLE predicates as its search meets each state and step, which the
     // CPU's labeled search writes to a witness log here for the generator to count them over;
     // the scratch space holds it until they are checked
-    let possible = match configured.possible.is_empty() {
+    let possible = match configured.possible.is_empty() && opts.diagnostics.dump.is_none() {
         true => None,
-        false => Cache::locate(opts.cache_dir.as_deref())
-            .and_then(|c| c.scratch("possible"))
-            .ok(),
+        false => match Cache::locate(opts.cache_dir.as_deref()).and_then(|c| c.scratch("possible"))
+        {
+            Ok(scratch) => Some(scratch),
+            Err(e) => {
+                return Report {
+                    draft: Draft::new(Some(&opts.spec)),
+                    verdict: Verdict::Stopped(Stop::new(
+                        StopKind::Runner,
+                        format!("prepare search output: {e:#}"),
+                    )),
+                };
+            }
+        },
     };
     if let Some(s) = &possible {
-        opts.diagnostics.possible_log = Some(s.path().join("witness.jsonl"));
+        if !configured.possible.is_empty() {
+            opts.diagnostics.possible_log = Some(s.path().join("witness.jsonl"));
+        }
         // a _POSSIBLE predicate replayed after the search may stop TLC before it wrote any
         // state, or partway, so the dump waits in the scratch space until that is known
         if opts.diagnostics.dump.is_some() {
@@ -482,7 +499,23 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     // Check loaded `.tla` files once for stale PlusCal translations, matching TLC/SANY
     let pcal_warnings = stale_pcal_warnings(&opts);
     // every layout the check tries runs the generator its first run pinned
-    let mut generator = generator::CheckGenerator::default();
+    let after_search_mode = if postconditions
+        || (opts.trace_output.view && view)
+        || cfg.as_deref().and_then(crate::alias::configured).is_some()
+    {
+        AfterSearch::Reevaluates
+    } else {
+        AfterSearch::ExplainOnError
+    };
+    let mut generator = match generator::CheckGenerator::new(after_search_mode) {
+        Ok(g) => g,
+        Err(stop) => {
+            return Report {
+                draft: Draft::new(Some(&opts.spec)),
+                verdict: Verdict::Stopped(stop),
+            };
+        }
+    };
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
         draft.mode = mode;
@@ -540,7 +573,10 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
                 log.cause = None;
             }
             if let Some(cause) = log.cause.clone() {
-                match next_room(&opts, &draft, &verdict, &log, &cause) {
+                match next_room(&opts, &verdict, &log, &cause).and_then(|rooms| {
+                    generator.effects.lock().can_retry().map_err(Some)?;
+                    Ok(rooms)
+                }) {
                     Ok(choices) => {
                         let (&to, rest) = choices.split_first().expect("a wider room");
                         let step = widen::Step {
@@ -657,8 +693,16 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             unsettled,
             hide_trace,
         };
+        let mut execution = generator.effects.lock();
+        let follow = postconditions
+            && draft.rebuild.is_none()
+            && crate::postcondition::finalizers_follow(mode, &verdict);
+        if let Err(stop) = execution.finish(&verdict, follow) {
+            verdict = Verdict::Stopped(stop);
+        }
         if let Some(check) = after
             && let Err(stop) = after_search(
+                &mut execution.gate,
                 &ctx,
                 &check,
                 &mut trace_output,
@@ -692,13 +736,15 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         }
         // a trace the check hides is dumped nowhere either, nor one TLC failed printing or a
         // refused stop, before the postconditions that write -dumpTrace's files
-        let pending =
-            match hide_trace || draft.rebuild.is_some() || matches!(verdict, Verdict::Stopped(_)) {
-                true => Vec::new(),
-                false => pending
-                    .unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict)),
-            };
-        trace_output.apply(&pending, opts.simulate.is_some(), &mut draft, &mut verdict);
+        let pending = match hide_trace
+            || draft.rebuild.is_some()
+            || draft.view_error.is_some()
+            || unresolved(&verdict)
+        {
+            true => Vec::new(),
+            false => pending
+                .unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict)),
+        };
         if let Some(why) = &log.refused {
             note_to(
                 &mut draft,
@@ -706,10 +752,25 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
                 format!("not checked again with a wider layout: {why}"),
             );
         }
-        if let (Some(stage), Some(dump)) = (&opts.diagnostics.dump_stage, &opts.diagnostics.dump)
+        if !unresolved(&verdict)
+            && let (Some(stage), Some(dump)) =
+                (&opts.diagnostics.dump_stage, &opts.diagnostics.dump)
             && let Err(e) = settle_dump(stage, dump, &mut draft)
         {
             verdict = Verdict::Stopped(Stop::new(StopKind::Runner, e));
+        }
+        if let Err(stop) = execution.publish(&verdict) {
+            verdict = Verdict::Stopped(stop);
+        }
+        if unresolved(&verdict) {
+            draft.prints.clear();
+            if let Some(p) = &mut draft.postcondition {
+                p.printed.clear();
+            }
+            draft.diagnostics.dump_states = None;
+            draft.diagnostics.dump_dot = None;
+        } else {
+            trace_output.apply(&pending, opts.simulate.is_some(), &mut draft, &mut verdict);
         }
         drop(possible);
         draft.auto_widen = Some((log, widen::Room::of(&opts.generator)));
@@ -1211,6 +1272,7 @@ struct AfterContext<'a> {
 /// witness replay, the ALIAS or `-view`, and the post-search finalizers, which stop the check
 /// when its generator can no longer evaluate them
 fn after_search(
+    gate: &mut warpspec_abi::effect_gate::EffectGate,
     ctx: &AfterContext<'_>,
     check: &AfterCheck,
     trace_output: &mut crate::trace_dump::TraceOutput,
@@ -1221,6 +1283,66 @@ fn after_search(
     if matches!(verdict, Verdict::Stopped(_)) {
         return Ok(());
     }
+    let opts = ctx.opts;
+    let log = opts.diagnostics.possible_log.as_deref();
+    let needs_replay = crate::postcondition::witness_scope(draft.mode, verdict, log.is_some())
+        .is_some()
+        || crate::explain::applies(verdict, opts.generator.ints == Ints::Tlc)
+        || ((trace_output.view || crate::alias::configured(&check.cfg).is_some())
+            && (draft.trace.is_some()
+                || draft.lasso_trace.is_some()
+                || matches!(verdict, Verdict::Violations { .. })));
+    let replay =
+        if needs_replay && (!unresolved(verdict) || matches!(verdict, Verdict::EncodingLimit(_))) {
+            Some(gate.ordered_replay().map_err(refused)?)
+        } else {
+            None
+        };
+    let result = replay_search(ctx, check, trace_output, draft, verdict);
+    if let Some(replay) = replay {
+        let outcome = if result.is_err() || unresolved(verdict) || draft.view_error.is_some() {
+            ReplayOutcome::CancelsFinalizers
+        } else {
+            ReplayOutcome::Kept
+        };
+        gate.finish_replay(replay, outcome)
+            .map_err(|r| refused(r.error))?;
+    }
+    let Some(plan) = result? else { return Ok(()) };
+    // the dumps hold the states as they print, through the ALIAS; a trace the check hides is
+    // dumped nowhere, the POSTCONDITIONs' place for the dumps included
+    let dumps = pending.insert(match ctx.hide_trace {
+        true => Vec::new(),
+        false => trace_output.render(&opts.generator.libs, draft, verdict),
+    });
+    if plan == crate::postcondition::Plan::WitnessAndFinalizers
+        && !unresolved(verdict)
+        && draft.view_error.is_none()
+    {
+        let mut post = gate.run_postcondition().map_err(refused)?;
+        let result = crate::postcondition::apply_finalizers(
+            &mut post,
+            &opts.diagnostics,
+            check,
+            log,
+            dumps,
+            draft,
+            verdict,
+        );
+        gate.finish_postcondition(post)
+            .map_err(|r| refused(r.error))?;
+        result?;
+    }
+    Ok(())
+}
+
+fn replay_search(
+    ctx: &AfterContext<'_>,
+    check: &AfterCheck,
+    trace_output: &mut crate::trace_dump::TraceOutput,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> Result<Option<crate::postcondition::Plan>, Stop> {
     let opts = ctx.opts;
     let log = opts.diagnostics.possible_log.as_deref();
     // every backend's trace is in the draft by now, so one pass explains them all, over the
@@ -1241,7 +1363,7 @@ fn after_search(
     }
     resolve_unknown_stop(draft, verdict);
     if matches!(verdict, Verdict::Stopped(_)) {
-        return Ok(());
+        return Ok(None);
     }
     if raised.is_some() {
         // TLC's simulator checks each successor's INVARIANTs, and the `[][A]_v` conjuncts of
@@ -1274,12 +1396,12 @@ fn after_search(
         }
     };
     if ctx.unsettled || preempted {
-        return Ok(());
+        return Ok(None);
     }
     let alias = crate::alias::configured(&check.cfg);
-    let view = warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
     let scope_before_format =
         crate::postcondition::witness_scope(draft.mode, verdict, needs_witness_replay);
+    let view = warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
     if let Some(name) = alias {
         let run = AliasRun {
             name,
@@ -1298,25 +1420,14 @@ fn after_search(
         let diffed = crate::alias::apply_view(check, diff, draft, verdict)?;
         trace_output.diff &= !diffed;
     }
-    // the dumps hold the states as they print, through the ALIAS; a trace the check hides is
-    // dumped nowhere, the POSTCONDITIONs' place for the dumps included
-    let dumps = pending.insert(match ctx.hide_trace {
-        true => Vec::new(),
-        false => trace_output.render(&opts.generator.libs, draft, verdict),
-    });
-    // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased,
-    // unless it failed printing it; if ALIAS or -view stopped formatting the trace, still
-    // replay the search-time `_POSSIBLE` prefix so an earlier Init failure is not hidden
-    if plan == crate::postcondition::Plan::WitnessAndFinalizers {
-        if matches!(verdict, Verdict::Stopped(_)) {
-            if let Some(scope) = scope_before_format {
-                crate::postcondition::replay_witnesses(check, scope, log, draft, verdict)?;
-            }
-        } else {
-            crate::postcondition::apply_finalizers(check, log, dumps, draft, verdict)?;
-        }
+    // a witness failure can precede the failure that stopped trace formatting
+    if (matches!(verdict, Verdict::Stopped(_)) || draft.view_error.is_some())
+        && plan == crate::postcondition::Plan::WitnessAndFinalizers
+        && let Some(scope) = scope_before_format
+    {
+        crate::postcondition::replay_witnesses(check, scope, log, draft, verdict)?;
     }
-    Ok(())
+    Ok(Some(plan))
 }
 
 /// The last run that stopped on an overflow, kept while the wider layouts tried after it
@@ -1335,7 +1446,6 @@ struct Narrow {
 /// is tried
 fn next_room(
     opts: &CheckOptions,
-    draft: &Draft,
     verdict: &Verdict,
     log: &widen::Log,
     cause: &widen::Cause,
@@ -1363,11 +1473,6 @@ fn next_room(
     {
         return Err(Some(
             "--continue had found violations already, and a wider search past the overflow may not end; pass a larger --int-bits or --seq-words, or --seq-cap-room, to search past it".into(),
-        ));
-    }
-    if draft.effects {
-        return Err(Some(
-            "evaluating the constants read or wrote outside the spec, which a second run would do again".into(),
         ));
     }
     if log.steps.len() >= widen::MAX_WIDENINGS {
@@ -1445,7 +1550,8 @@ fn run_into(
     let raced = race.is_some();
     let ran = match prepare_with_generate(opts, generator, report, after, race, generate) {
         Ok(Prep::Ready(ready)) => Ran::Compiled(
-            run_ready(opts, report, *ready, generate).unwrap_or_else(Verdict::Stopped),
+            run_ready(opts, report, *ready, generate, &generator.effects)
+                .unwrap_or_else(Verdict::Stopped),
         ),
         Ok(Prep::Done(v)) => Ran::Compiled(v),
         Ok(Prep::Settled(v)) => Ran::Settled(v),
@@ -1493,6 +1599,7 @@ fn run_ready(
     report: &mut Draft,
     mut ready: Ready,
     generate: bool,
+    effects: &crate::effects::CheckEffects,
 ) -> Result<Verdict, Stop> {
     let (exe, gpu, cache) = (&ready.exe, ready.gpu, &ready.cache);
     let cuda_found = ready.cuda_found.take();
@@ -1661,6 +1768,7 @@ fn run_ready(
             .map_err(|e| Stop::new(StopKind::Runner, format!("write -simulate file: {e:#}")))?;
         }
     }
+    effects.lock().search_prints(&parsed.prints)?;
     report.prints.extend(parsed.prints);
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
@@ -1816,23 +1924,34 @@ fn prepare_with_generate(
     let choice = backend_choice(opts, report)?;
     // a race with tier 0 runs the CPU's generation as the probe's does, beside it
     let beside = choice == BackendChoice::Auto || (choice == BackendChoice::Cpu && race.is_some());
-    if beside && opts.cpu_backend.wants_lowering() {
+    if beside
+        && opts.cpu_backend.wants_lowering()
+        && matches!(
+            check_generator.effects.lock().gate.startup(),
+            warpspec_abi::effect_gate::StartupPhase::Pending
+        )
+    {
         let plan = plan.clone();
         let cancel = crate::proc::Cancel::default();
         let stop = cancel.clone();
         let tier0 = warpspec_interp::Cancel::default();
         let usable = tier0.clone();
+        let mut ledger = check_generator
+            .effects
+            .lock()
+            .gate
+            .speculative_ledger(SpeculativeRun::Generation);
         speculative = Some(Speculative {
             run: Some(std::thread::spawn(move || {
-                let outcome = generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop));
-                // a generation the check can adopt ends tier 0's race with it
-                if outcome
-                    .as_ref()
-                    .is_ok_and(|g| !g.generated.effects.any_skipped())
-                {
-                    usable.cancel();
+                let generation =
+                    generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop)).ok()?;
+                for event in generation.generated.effects.events()? {
+                    ledger.record(event);
                 }
-                outcome
+                let proof =
+                    can_reuse_speculative(ledger.complete(StartupOutcome::Evaluated)).ok()?;
+                usable.cancel();
+                Some(Box::new(Reusable { generation, proof }))
             })),
             cancel,
             tier0,
@@ -1890,25 +2009,61 @@ fn prepare_with_generate(
                 |ready| crate::interp::race(race, opts, check_generator, report, after, ready);
             match s.race(tier0) {
                 Raced::Tier0(v) => return Ok(Prep::Settled(v)),
-                Raced::Generation(outcome) => outcome.map(|o| o.map(|g| *g)),
+                Raced::Generation(outcome) => outcome,
             }
         }
         (Some(s), None) => s.finish(),
         (None, _) => None,
     };
-    let generation = match outcome.and_then(|outcome| match outcome {
-        Ok(g) => adopt_speculative(g, &plan, &backend, zero).map(Ok),
-        Err(f) => Some(Err(f)),
-    }) {
-        Some(g) => g,
-        // constants that need what a skipped effect gives, such as IOExec's output, build
-        // only by performing it; a print or write the build skipped changes nothing it
-        // computes, so a failure without such a need stands
-        None if opts.build_only => match generate_for(&plan, &backend, zero, Run::Build) {
-            Err(f) if f.withheld => generate_for(&plan, &backend, zero, Run::Check),
-            r => r,
-        },
-        None => generate_for(&plan, &backend, zero, Run::Check),
+    let generation = if let Some(reusable) = outcome
+        && let Some(g) = adopt_speculative(reusable.generation, &plan, &backend, zero)
+    {
+        check_generator
+            .effects
+            .lock()
+            .adopt_generation(reusable.proof)?;
+        Ok(g)
+    } else {
+        let directive = check_generator.effects.lock().compiled()?;
+        let run = match directive {
+            StartupDirective::Perform(_) if opts.build_only => Run::Build,
+            StartupDirective::Perform(_) => Run::Check,
+            StartupDirective::AlreadyCommitted(_) => Run::Replay(check_generator.startup.as_ref()),
+        };
+        let (run, result) = match generate_for(&plan, &backend, zero, run) {
+            Err(f) if matches!(run, Run::Build) && f.withheld => {
+                (Run::Check, generate_for(&plan, &backend, zero, Run::Check))
+            }
+            r => (run, r),
+        };
+        let (effects, status) = match &result {
+            Ok(g) => (&g.generated.effects, StartupStatus::Evaluated),
+            Err(f) => (
+                &f.effects,
+                match f.verdict.as_ref() {
+                    Verdict::Error(EvalError::Assumption(_)) => StartupStatus::Failed,
+                    Verdict::Error(_) => StartupStatus::Evaluated,
+                    _ => StartupStatus::Unresolved,
+                },
+            ),
+        };
+        // a dry build reports what a check would do, but performed none of it
+        let dry = generator::Effects::Reported(Vec::new());
+        let applied = if matches!(run, Run::Build) {
+            &dry
+        } else {
+            effects
+        };
+        if let Err(stop) = check_generator.effects.lock().generation(applied, status) {
+            // a missing startup record closes the owner but does not replace its diagnostic
+            if let Err(f) = &result
+                && let Verdict::Stopped(original) = f.verdict.as_ref()
+            {
+                return Err(original.clone());
+            }
+            return Err(stop);
+        }
+        result
     };
     let Generation {
         files,
@@ -1922,12 +2077,13 @@ fn prepare_with_generate(
         // TLC's Init check order (e.g. --simulate checks invariants before a CONSTRAINT error)
         Err(f) => {
             refuse_init_cut(opts, f.init_cut)?;
-            report.prints = f.prints;
-            report.generator_effects = Some(f.effects);
+            report.prints = check_generator
+                .startup
+                .as_ref()
+                .map_or(f.prints, |(_, prints)| prints.clone());
             return Ok(Prep::Done(*f.verdict));
         }
     };
-    report.generator_effects = Some(generated.effects.clone());
     report.timings.generate_s = generated.seconds;
     // the evaluations after the check read a printed state as this model reads it
     if let Some(a) = after.as_mut() {
@@ -1951,6 +2107,11 @@ fn prepare_with_generate(
                 ),
             )
         })?);
+    }
+    if check_generator.startup.is_none()
+        && let Some(record) = after.as_ref().and_then(|a| a.assumed_io.as_ref())
+    {
+        check_generator.startup = Some((record.clone(), generated.prints.clone()));
     }
     // the summary states the cfg's deadlock check, which --no-deadlock overrides at run time
     report.model_summary = generated.summary.as_ref().map(|s| {
@@ -1987,7 +2148,6 @@ fn prepare_with_generate(
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
     report.no_next_action = generated.no_next_action;
-    report.effects = !generated.effects.is_empty();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
     // it to the CPU before anything is built for the GPU
@@ -2315,11 +2475,16 @@ struct Generation {
     pending: PendingPublish,
 }
 
+struct Reusable {
+    generation: Generation,
+    proof: SpeculativeReuseProof,
+}
+
 /// The CPU's generation running beside the GPU probe, or beside tier 0's race. Dropped
 /// unused, it kills the generator and joins the thread, so its scratch space is gone and no
 /// generator outlives the choice
 struct Speculative {
-    run: Option<std::thread::JoinHandle<Result<Generation, generator::Failed>>>,
+    run: Option<std::thread::JoinHandle<Option<Box<Reusable>>>>,
     cancel: crate::proc::Cancel,
     /// What gives tier 0's race up once the generation is one the check can adopt
     tier0: warpspec_interp::Cancel,
@@ -2331,7 +2496,7 @@ enum Raced {
     Tier0(Verdict),
     /// Tier 0 handed the spec on, and this is the generation's outcome, as
     /// [`Speculative::finish`] gives it
-    Generation(Option<Result<Box<Generation>, generator::Failed>>),
+    Generation(Option<Box<Reusable>>),
 }
 
 /// The share of the memory available as a race starts that the generator may hold resident
@@ -2378,19 +2543,14 @@ impl Speculative {
             Ok(Some(v)) => Raced::Tier0(v),
             Err(s) => Raced::Tier0(Verdict::Stopped(s)),
             Ok(None) if killed => Raced::Generation(None),
-            Ok(None) => Raced::Generation(self.finish().map(|o| o.map(Box::new))),
+            Ok(None) => Raced::Generation(self.finish()),
         }
     }
 
     /// Its outcome once the generator is done, when that stands for a run that performs the
     /// constants' prints and writes: it had none to skip
-    fn finish(mut self) -> Option<Result<Generation, generator::Failed>> {
-        let outcome = self.run.take()?.join().ok()?;
-        let effects = match &outcome {
-            Ok(g) => &g.generated.effects,
-            Err(f) => &f.effects,
-        };
-        (!effects.any_skipped()).then_some(outcome)
+    fn finish(mut self) -> Option<Box<Reusable>> {
+        self.run.take()?.join().ok()?
     }
 }
 
@@ -2402,6 +2562,8 @@ enum Run<'a> {
     Speculative(&'a crate::proc::Cancel),
     /// The check's own, which prints and writes them as TLC does
     Check,
+    /// A wider layout reads the first generation's record and inherits its output
+    Replay(Option<&'a (serde_json::Value, Vec<String>)>),
     /// A `--build-only` check's, which runs no search, so it skips them for the check that
     /// runs the model to make, unless the model cannot be built without them
     Build,
@@ -2587,6 +2749,23 @@ fn generate_for(
             },
             Some(c),
         ),
+        Run::Replay(record) => {
+            let replay = if let Some((io, _)) = record {
+                let path = files.scratch.path().join("startup.json");
+                std::fs::write(&path, io.to_string())
+                    .map_err(|e| generator::Failed::from(Verdict::Stopped(refused(e))))?;
+                Some(path)
+            } else {
+                None
+            };
+            (
+                EffectMode::Skip {
+                    replay,
+                    record: None,
+                },
+                None,
+            )
+        }
         Run::Build => (
             EffectMode::Skip {
                 replay: None,
@@ -2601,7 +2780,7 @@ fn generate_for(
             None,
         ),
     };
-    let generated = generator::generate(
+    let mut generated = generator::generate(
         &plan.generator,
         &plan.inputs.spec,
         &plan.inputs.cfg,
@@ -2613,6 +2792,10 @@ fn generate_for(
         &modules,
         cancel,
     )?;
+    if let Run::Replay(Some((_, prints))) = run {
+        generated.io_record = Some(files.scratch.path().join("startup.json"));
+        generated.prints.clone_from(prints);
+    }
     // the record only saves the next check the generator run, so failing to write it fails
     // nothing. Inputs that changed while the generator ran may not be what it read, so the
     // key must still match afterwards

@@ -371,7 +371,7 @@ impl Plan {
 }
 
 /// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`
-fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
+pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
     match verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
@@ -451,7 +451,7 @@ pub fn replay_witnesses(
     }
     .into();
     let mut no_dumps = Vec::new();
-    match evaluate(check, &req) {
+    match evaluate(check, &req, After::Witness) {
         Ok((report, _)) => {
             if let Some(e) = report.init_failure() {
                 fail_at_init(e, &mut no_dumps, draft, verdict);
@@ -493,6 +493,8 @@ pub fn replay_witnesses(
 /// cfg's `_POSSIBLE` predicates are counted over, when it names any; a `_POSSIBLE` predicate
 /// that fails on an initial state is TLC's error before whatever the check found after them
 pub fn apply_finalizers(
+    post: &mut warpspec_abi::effect_gate::PostconditionRun,
+    diagnostics: &crate::runner::Diagnostics,
     check: &AfterCheck,
     possible_log: Option<&std::path::Path>,
     dumps: &mut Vec<Rendered>,
@@ -510,6 +512,11 @@ pub fn apply_finalizers(
     if let Some(regs) = &check.regs {
         req["regs"] = json!(regs);
     }
+    if let (Some(dump), Some(stage)) = (&diagnostics.dump, &diagnostics.dump_stage)
+        && stage.is_file()
+    {
+        req["state_dump"] = json!([dump.path, stage]);
+    }
     req["dumps"] = dumps
         .iter()
         .map(|r| {
@@ -524,7 +531,7 @@ pub fn apply_finalizers(
             })
         })
         .collect();
-    let report = match evaluate(check, &req) {
+    let report = match evaluate(check, &req, After::Postcondition(post)) {
         Ok((r, written)) => {
             // the evaluation wrote each dump it reached, among the POSTCONDITIONs, and TLC
             // stopped before the others
@@ -878,7 +885,11 @@ fn counter_example(draft: &Draft, verdict: &Verdict) -> Value {
 
 /// The generator's verdict on each POSTCONDITION, and what became of each dump it reached,
 /// by its place in the request
-fn evaluate(check: &AfterCheck, req: &Value) -> Result<(PostconditionReport, Dumped), EvalFailure> {
+fn evaluate(
+    check: &AfterCheck,
+    req: &Value,
+    pass: After<'_>,
+) -> Result<(PostconditionReport, Dumped), EvalFailure> {
     let scratch = check
         .cache
         .scratch("postcondition")
@@ -887,7 +898,7 @@ fn evaluate(check: &AfterCheck, req: &Value) -> Result<(PostconditionReport, Dum
     let out = scratch.path().join("checked.json");
     std::fs::write(&input, req.to_string())
         .map_err(|e| format!("POSTCONDITION: write {}: {e}", input.display()))?;
-    check.eval(After::Postcondition, &input, &out)?;
+    check.eval(pass, &input, &out)?;
     let text = std::fs::read_to_string(&out)
         .map_err(|e| format!("POSTCONDITION: read {}: {e}", out.display()))?;
     let v: Value = serde_json::from_str(&text)

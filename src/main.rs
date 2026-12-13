@@ -32,6 +32,7 @@ mod cuda;
 mod cuda_live;
 mod doctor;
 mod download;
+mod effects;
 mod eligibility;
 mod explain;
 mod generator;

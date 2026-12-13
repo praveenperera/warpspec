@@ -146,7 +146,11 @@ pub(crate) fn replay_startup<'a>(
 
 /// `--eval-postcondition`: each POSTCONDITION of the cfg over the finished run in `input`,
 /// written to `args.out`
-pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
+pub fn evaluate(
+    args: &crate::Args,
+    input: &Path,
+    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
+) -> Result<()> {
     let Front {
         modules,
         option_scopes,
@@ -253,6 +257,10 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         )?;
         return Ok(());
     }
+    if let Some(dump) = req.get("state_dump") {
+        let (path, stage): (String, std::path::PathBuf) = serde_json::from_value(dump.clone())?;
+        g.builtins.stage_dump(&path, stage).map_err(|m| eyre!(m))?;
+    }
     g.builtins.set_finished(Finished {
         counters: ints(&req["counters"])?.into_iter().collect(),
         stats: stats_record(&req["stats"], &req["stats_unknown"])?,
@@ -275,6 +283,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // TLC checks the _POSSIBLE predicates before the cfg's POSTCONDITIONs, and stops at the
     // first that fails
     let mut stopped = false;
+    let mut refused = false;
     // a predicate that fails where TLC evaluates it, or prints there, stops TLC there, so
     // TLC checks nothing after it; where that is not known, neither is whether TLC evaluated
     // the command line's postconditions or wrote its dumps, so none is
@@ -348,6 +357,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
                 o => o,
             },
         };
+        refused |= matches!(outcome, Outcome::Refused(_));
         let (kind, message) = outcome.json();
         results.push(json!({"kind": "postcondition", "name": p.op, "location": at, "outcome": kind, "message": message}));
         if !matches!(outcome, Outcome::True) {
@@ -389,6 +399,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             }
             _ => eval_one(&g, name, &Ast::Ident(name.to_string())),
         };
+        refused |= matches!(outcome, Outcome::Refused(_));
         let (kind, message) = outcome.json();
         results.push(json!({"kind": "postcondition", "name": name, "location": at, "outcome": kind, "message": message}));
         if !matches!(outcome, Outcome::True) {
@@ -397,10 +408,18 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     }
 
     let mut io = g.builtins.take_io();
-    if !args.no_effects {
-        io.apply().map_err(|m| eyre!(m))?;
-    }
     io.printed.extend(printed_counts);
+    if refused || crate::meta::has_withheld() {
+        io.printed.clear();
+        dumped.clear();
+    } else if !args.no_effects {
+        match post {
+            Some(post) => io.apply_post(post).map_err(|m| eyre!(m))?,
+            None => {
+                io.apply().map_err(|m| eyre!(m))?;
+            }
+        }
+    }
     std::fs::write(
         &args.out,
         serde_json::to_string(

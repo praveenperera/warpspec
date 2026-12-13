@@ -31,11 +31,12 @@ fn tier0_answers_the_race_when_the_generator_refuses_the_spec() {
     assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
 }
 
-/// Next prints once, past the cold limit: TLC prints `"thirty"` once and finds 51 distinct
+/// Startup and Next each print once, across the cold limit. TLC finds 51 distinct
 /// states, 52 generated, depth 51
 const PRINTS: &str = "---- MODULE RacePrint ----
 EXTENDS Naturals, TLC
 VARIABLE x
+ASSUME PrintT(\"startup\")
 Init == x = 0
 Next == \\/ x < 50 /\\ x' = x + 1 /\\ (x = 30 => PrintT(\"thirty\"))
         \\/ x = 50 /\\ UNCHANGED x
@@ -49,7 +50,7 @@ fn tier0_reports_a_print_from_the_race_once() {
     let (code, v) = raced(arg(&s), arg(&c));
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(counts(&v), (51, 52, 51), "{v}");
-    assert_eq!(v["prints"], json!(["\"thirty\""]), "{v}");
+    assert_eq!(v["prints"], json!(["\"startup\"", "\"thirty\""]), "{v}");
 }
 
 /// A 500 by 500 grid either counter steps around: TLC finds 250,000 distinct states,

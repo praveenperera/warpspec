@@ -22,6 +22,7 @@
 //! compiled runners tell a standard module's error apart too, so the two agree on its exit
 
 use std::time::{Duration, Instant};
+use warpspec_abi::effect_gate::{FirstOwner, SpeculativeRun};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -154,39 +155,6 @@ impl std::fmt::Display for Outcome {
 
 /// How a check uses the interpreter, the role the capability table answers for
 use crate::capability::Tier0Role as Use;
-
-/// Whether a tier-0 check writes files and starts processes. A cold check may hand the spec
-/// on, and the compiled pipeline then performs them, so it declines the spec instead. A
-/// fallback performs them only where the generator run before it performed none, so each
-/// happens once, as under TLC. Neither performs them where the generator may evaluate the
-/// cfg's ALIAS, VIEW or POSTCONDITION after the check (`replays`): it reads the files anew,
-/// past what the writes changed, where TLC reads what its startup saw, and tier 0 keeps no
-/// record of that for it
-fn effect_policy(how: Use, report: &Draft, replays: bool) -> warpspec_interp::EffectPolicy {
-    use warpspec_interp::EffectPolicy::{Decline, Perform, Performed, Withheld};
-    match how {
-        Use::SpeculativeCold | Use::SpeculativeRace => Decline,
-        Use::Fallback
-            if report
-                .generator_effects
-                .as_ref()
-                .is_some_and(|e| e.changed_world()) =>
-        {
-            Performed
-        }
-        Use::Only | Use::Fallback if replays => Withheld,
-        Use::Only | Use::Fallback => Perform,
-    }
-}
-
-/// Whether the generator may evaluate part of the spec after the check whatever its verdict:
-/// the cfg's ALIAS over a trace, its VIEW for `-view`, or a POSTCONDITION
-fn replays_after(opts: &CheckOptions, inputs: &Inputs) -> bool {
-    crate::alias::configured(&inputs.cfg).is_some()
-        || (opts.trace_output.view
-            && warpspec_syntax::cfg::parse_file(&inputs.cfg).is_ok_and(|c| c.view.is_some()))
-        || crate::postcondition::Configured::read(&inputs.cfg).any()
-}
 
 /// Whether tier 0 is turned off by `WARPSPEC_TIER0`
 pub(crate) fn disabled() -> bool {
@@ -369,7 +337,6 @@ fn after_check(
     inputs: &Inputs,
     trace: bool,
     verdict: &Verdict,
-    changed_world: bool,
     regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
     // `-view` prints the trace as the cfg's VIEW of it, which the generator evaluates
@@ -379,18 +346,11 @@ fn after_check(
     };
     let needed = crate::explain::applies(verdict, opts.generator.ints == Ints::Tlc)
         || (trace && (crate::alias::configured(&inputs.cfg).is_some() || view()))
+        || !opts.trace_output.no_dumps()
+        || !opts.generator.postconditions.is_empty()
         || crate::postcondition::Configured::read(&inputs.cfg).any();
     if !needed {
         return Ok(None);
-    }
-    // the generator would read the files anew, past what tier 0's writes and processes
-    // changed, where TLC evaluates over what its startup read, which tier 0 keeps no record of
-    if changed_world {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "unsupported by the interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
-        )
-        .with_hint("use --cpu-backend auto, which records what its startup read for the evaluations after it"));
     }
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     let _ = generator.get()?;
@@ -403,7 +363,11 @@ fn after_check(
         flags: crate::check::gen_flags(opts),
         bundled,
         cache,
-        assumed_io: None,
+        assumed_io: generator
+            .startup
+            .as_ref()
+            .map(|(io, _)| io.clone())
+            .or_else(|| generator.effects.lock().files.record()),
         stored_sets: None,
         regs,
     }))
@@ -461,7 +425,16 @@ pub(crate) fn before(
             cancel: None,
         },
     };
-    run(opts, generator, report, after, &inputs, role, limits, true)
+    if only {
+        generator.effects.lock().first(FirstOwner::Tier0)?;
+    } else {
+        generator.effects.lock().speculate(SpeculativeRun::Tier0);
+    }
+    let answer = run(opts, generator, report, after, &inputs, role, limits, true)?;
+    if let Some(v) = &answer {
+        generator.effects.lock().interpreter_result(v)?;
+    }
+    Ok(answer)
 }
 
 /// A cold check that passed only its state or time limit, so the interpreter may still check
@@ -512,7 +485,8 @@ pub(crate) fn race(
         cancel: Some(ready),
         ..Default::default()
     };
-    run(
+    generator.effects.lock().speculate(SpeculativeRun::Tier0);
+    let answer = run(
         opts,
         generator,
         report,
@@ -521,7 +495,11 @@ pub(crate) fn race(
         Use::SpeculativeRace,
         limits,
         false,
-    )
+    )?;
+    if let Some(v) = &answer {
+        generator.effects.lock().interpreter_result(v)?;
+    }
+    Ok(answer)
 }
 
 /// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead, and
@@ -648,8 +626,14 @@ pub(crate) fn fallback(
         return v;
     };
     let mut tried = Draft::new(Some(&opts.spec));
-    // what the generator did outside the spec decides whether tier 0 may do it again
-    tried.generator_effects = report.generator_effects.clone();
+    if generator
+        .effects
+        .lock()
+        .fallback(recheck.bounded())
+        .is_err()
+    {
+        return v;
+    }
     let mut tried_after = None;
     // the memory bound holds here too, so a search no state limit stops reports rather than
     // aborts where it outgrows the memory
@@ -682,6 +666,8 @@ pub(crate) fn fallback(
     );
     if recheck.bounded() {
         return match found {
+            // a recheck that could not reproduce startup cannot contradict the search
+            Ok(Some(ref found)) if generator.effects.lock().interpreter_result(found).is_err() => v,
             Ok(Some(found)) if same_error(recheck, &v, &found) => {
                 adopt(report, tried);
                 *after = tried_after;
@@ -716,6 +702,9 @@ pub(crate) fn fallback(
     }
     match found {
         Ok(Some(found)) => {
+            if let Err(stop) = generator.effects.lock().interpreter_result(&found) {
+                return stop_compiled(report, after, stop);
+            }
             adopt(report, tried);
             *after = tried_after;
             crate::check::note_to(
@@ -912,7 +901,7 @@ fn run(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        effects: effect_policy(how, report, replays_after(opts, inputs)),
+        effects: warpspec_interp::EffectPolicy::Checked(generator.effects.clone()),
         symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
             Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
             Some(SymmetryLiveness::Unreduced) | None => {
@@ -1038,15 +1027,7 @@ fn run(
                 opts.no_trace,
             ),
         };
-        *after = after_check(
-            opts,
-            generator,
-            inputs,
-            report.trace.is_some(),
-            &v,
-            r.changed_world,
-            None,
-        )?;
+        *after = after_check(opts, generator, inputs, report.trace.is_some(), &v, None)?;
         return Ok(Some(v));
     }
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
@@ -1197,7 +1178,18 @@ fn run(
         | warpspec_interp::Verdict::ActionPropertyError { .. }
         | warpspec_interp::Verdict::TemporalError { .. } => true,
     };
-    if matches!(how, Use::SpeculativeCold | Use::SpeculativeRace) && handed {
+    // the generator cannot explain an error over the interpreter's private draw stream
+    let explain_draw = r.drew_random
+        && crate::explain::applies(
+            &verdict(
+                r.verdict.clone(),
+                &r.stats,
+                opts.generator.ints,
+                opts.no_trace,
+            ),
+            opts.generator.ints == Ints::Tlc,
+        );
+    if matches!(how, Use::SpeculativeCold | Use::SpeculativeRace) && (handed || explain_draw) {
         declined(
             report,
             Outcome::Declined,
@@ -1348,7 +1340,6 @@ fn run(
         inputs,
         report.trace.is_some() || report.lasso_trace.is_some(),
         &v,
-        r.changed_world,
         regs,
     )?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too

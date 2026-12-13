@@ -242,9 +242,22 @@ fn log_stop(line: Option<u64>, message: &str) -> Stop {
 pub fn run(opts: ConformOptions) -> Report {
     let start = Instant::now();
     let mut draft = Draft::new(Some(&opts.spec));
-    let outcome = match run_into(&opts, &mut draft) {
+    let result =
+        crate::generator::CheckGenerator::new(warpspec_abi::effect_gate::AfterSearch::Nothing)
+            .and_then(|mut generator| {
+                let result = run_into(&opts, &mut draft, &mut generator);
+                generator
+                    .effects
+                    .lock()
+                    .finish_conformance(result.is_ok())?;
+                result
+            });
+    let outcome = match result {
         Ok(run) => Outcome::Run(run),
-        Err(stop) => Outcome::Stopped(stop),
+        Err(stop) => {
+            draft.prints.clear();
+            Outcome::Stopped(stop)
+        }
     };
     draft.timings.total_s = start.elapsed().as_secs_f64();
     Report {
@@ -254,7 +267,11 @@ pub fn run(opts: ConformOptions) -> Report {
     }
 }
 
-fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> {
+fn run_into(
+    opts: &ConformOptions,
+    draft: &mut Draft,
+    generator: &mut crate::generator::CheckGenerator,
+) -> Result<Box<Run>, Stop> {
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     // a malformed log stops before any model is generated or built
     let text = std::fs::read_to_string(&opts.log)
@@ -264,7 +281,7 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
         .map_err(|e| usage(format!("{}: {e}", opts.log.display())))?;
 
     if opts.cpu_backend == CpuBackendChoice::Interp {
-        return run_interp(opts, draft, text, None);
+        return run_interp(opts, draft, generator, text, None);
     }
 
     let check = check_options(opts);
@@ -272,13 +289,7 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
     let mut after = None;
     // the prepared check owns the scratch space a `--no-cache` model lives in, so it stays
     // until the runner is done
-    let prepared = check::prepare(
-        &check,
-        &mut crate::generator::CheckGenerator::default(),
-        draft,
-        &mut after,
-        None,
-    );
+    let prepared = check::prepare(&check, generator, draft, &mut after, None);
     let ready: Box<Ready> = match prepared {
         Ok(Prep::Ready(r)) => r,
         Ok(
@@ -294,7 +305,7 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
                 .next()
                 .unwrap_or(&stop.message)
                 .to_string();
-            return match run_interp(opts, draft, text, Some(reason)) {
+            return match run_interp(opts, draft, generator, text, Some(reason)) {
                 Ok(run) => Ok(run),
                 Err(istop) if istop.kind == StopKind::Usage => Err(istop),
                 Err(_) => Err(stop),
@@ -315,7 +326,7 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
                 .next()
                 .unwrap_or(&stop.message)
                 .to_string();
-            return match run_interp(opts, draft, text, Some(reason)) {
+            return match run_interp(opts, draft, generator, text, Some(reason)) {
                 Ok(run) => Ok(run),
                 Err(istop) if istop.kind == StopKind::Usage => Err(istop),
                 Err(_) => Err(stop),
@@ -350,21 +361,21 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
 fn run_interp(
     opts: &ConformOptions,
     draft: &mut Draft,
+    generator: &crate::generator::CheckGenerator,
     log_text: String,
     fallback_reason: Option<String>,
 ) -> Result<Box<Run>, Stop> {
     let start = Instant::now();
     let inputs = crate::check::Inputs::resolve(&opts.spec, Some(&opts.cfg))?;
-    let effects = if fallback_reason.is_some()
-        && draft
-            .generator_effects
-            .as_ref()
-            .is_some_and(|e| e.changed_world())
-    {
-        warpspec_interp::EffectPolicy::Performed
+    if fallback_reason.is_some() {
+        generator.effects.lock().fallback(false)?;
     } else {
-        warpspec_interp::EffectPolicy::Perform
-    };
+        generator
+            .effects
+            .lock()
+            .first(warpspec_abi::effect_gate::FirstOwner::Tier0)?;
+    }
+    let effects = warpspec_interp::EffectPolicy::Checked(generator.effects.clone());
     let iopts = warpspec_interp::Options {
         lib_first: opts.generator.lib_first.clone(),
         libs: opts.generator.libs.clone(),
@@ -423,6 +434,10 @@ fn run_interp(
             return Err(Stop::new(StopKind::Generation, e.message().to_string()));
         }
     };
+    generator
+        .effects
+        .lock()
+        .accept_interpreter(warpspec_abi::effect_gate::StartupOutcome::Evaluated)?;
     let run: Run = serde_json::from_value(val).map_err(|e| {
         Stop::new(
             StopKind::Runner,

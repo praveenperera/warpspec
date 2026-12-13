@@ -20285,6 +20285,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
+                if self.read_builtins(|b| b.trace_effect(op)) {
+                    crate::meta::withheld();
+                    return Err(format!("{op} during trace evaluation"));
+                }
                 // a file TLC writes for each state stops the run where it is reached, so a
                 // model that never reaches it, such as an export in the disjunct after an
                 // invariant that holds, still checks
@@ -21030,7 +21034,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
             // any other value leaves the search going
             ("TLCSet", [V::C(CV::Str(k)), v])
-                if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
+                if k == "exit" && !self.read_builtins(|b| b.in_assume() || b.in_post()) =>
             {
                 match v {
                     V::C(CV::Bool(true)) => {

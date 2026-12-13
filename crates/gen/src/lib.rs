@@ -17,6 +17,7 @@ mod cbor;
 mod cfg;
 mod compile;
 mod const_eval;
+pub use const_eval::StartupFiles;
 mod cv;
 mod emit;
 mod explain;
@@ -1067,6 +1068,29 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    run_worker(argv, None)
+}
+
+/// Runs the check's finalizers while it holds the postcondition authority
+pub fn run_finalizers<I, T>(
+    argv: I,
+    post: &mut warpspec_abi::effect_gate::PostconditionRun,
+) -> RunOutput
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    run_worker(argv, Some(post))
+}
+
+fn run_worker<I, T>(
+    argv: I,
+    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
+) -> RunOutput
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     let args = match Args::try_parse_from(argv) {
         Ok(args) => args,
         Err(e) => {
@@ -1083,46 +1107,61 @@ where
             };
         }
     };
-    let worker = std::thread::Builder::new()
-        .name("warpspec-gen".into())
-        .stack_size(GEN_STACK)
-        .spawn(move || {
-            meta::enter_in_process();
-            let out = dispatch_on_worker(args);
-            let (exit_code, failure, err_line) = match &out {
-                Ok(()) => (None, None, None),
-                Err(e) => {
-                    let code = e.downcast_ref::<Rejected>().map_or(1, Rejected::exit_code);
-                    (
-                        Some(code),
-                        Some(to_failure(e)),
-                        Some(format!("Error: {e:?}\n")),
-                    )
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("warpspec-gen".into())
+            .stack_size(GEN_STACK)
+            .spawn_scoped(scope, move || {
+                meta::enter_in_process();
+                let out = dispatch_on_worker(args, post);
+                let (exit_code, failure, err_line) = match &out {
+                    Ok(()) => (None, None, None),
+                    Err(e) => {
+                        let code = e.downcast_ref::<Rejected>().map_or(1, Rejected::exit_code);
+                        (
+                            Some(code),
+                            Some(to_failure(e)),
+                            Some(format!("Error: {e:?}\n")),
+                        )
+                    }
+                };
+                let (meta, mut stderr) = meta::leave_in_process(failure);
+                if let Some(line) = err_line {
+                    stderr.push_str(&line);
                 }
-            };
-            let (meta, mut stderr) = meta::leave_in_process(failure);
-            if let Some(line) = err_line {
-                stderr.push_str(&line);
-            }
-            RunOutput {
-                exit_code,
-                meta,
-                stderr,
-            }
-        });
-    match worker {
-        Ok(handle) => match handle.join() {
-            Ok(out) => out,
-            Err(panic) => {
-                let msg = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "generator thread panicked".to_string());
+                RunOutput {
+                    exit_code,
+                    meta,
+                    stderr,
+                }
+            });
+        match worker {
+            Ok(handle) => match handle.join() {
+                Ok(out) => out,
+                Err(panic) => {
+                    let msg = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "generator thread panicked".to_string());
+                    RunOutput {
+                        exit_code: Some(1),
+                        meta: warpspec_trace::gen_meta::GenMeta {
+                            finished: false,
+                            failure: Some(GenFailure::Other(msg.clone())),
+                            generator_id: meta::identity(),
+                            ..warpspec_trace::gen_meta::GenMeta::started()
+                        },
+                        stderr: format!("{msg}\n"),
+                    }
+                }
+            },
+            Err(e) => {
+                let msg = format!("spawn generator thread: {e}");
                 RunOutput {
                     exit_code: Some(1),
                     meta: warpspec_trace::gen_meta::GenMeta {
-                        finished: false,
+                        finished: true,
                         failure: Some(GenFailure::Other(msg.clone())),
                         generator_id: meta::identity(),
                         ..warpspec_trace::gen_meta::GenMeta::started()
@@ -1130,21 +1169,8 @@ where
                     stderr: format!("{msg}\n"),
                 }
             }
-        },
-        Err(e) => {
-            let msg = format!("spawn generator thread: {e}");
-            RunOutput {
-                exit_code: Some(1),
-                meta: warpspec_trace::gen_meta::GenMeta {
-                    finished: true,
-                    failure: Some(GenFailure::Other(msg.clone())),
-                    generator_id: meta::identity(),
-                    ..warpspec_trace::gen_meta::GenMeta::started()
-                },
-                stderr: format!("{msg}\n"),
-            }
         }
-    }
+    })
 }
 
 /// Runs the generator CLI from `argv` (whose element 0 is the program name), printing
@@ -1178,7 +1204,7 @@ where
         .stack_size(GEN_STACK)
         .spawn(move || {
             meta::enter_cli(meta_out);
-            let out = dispatch_on_worker(args);
+            let out = dispatch_on_worker(args, None);
             let failure = out.as_ref().err().map(to_failure);
             let finish = meta::leave_cli(failure);
             (out, finish)
@@ -1210,7 +1236,10 @@ where
 }
 
 /// Checks the command line's outputs, then dispatches on the current `GEN_STACK` worker thread
-fn dispatch_on_worker(mut args: Args) -> Result<()> {
+fn dispatch_on_worker(
+    mut args: Args,
+    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
+) -> Result<()> {
     // TLC's integers are 32-bit, so an open side gets as many bits, clamped to TLC's range
     if args.tlc_ints {
         args.int_bits = Some(32);
@@ -1222,7 +1251,7 @@ fn dispatch_on_worker(mut args: Args) -> Result<()> {
         return explain::explain_error(&args, input);
     }
     if let Some(input) = &args.eval_postcondition {
-        return postcondition::evaluate(&args, input);
+        return postcondition::evaluate(&args, input, post);
     }
     if let Some(input) = &args.eval_alias {
         return eval_alias(&args, input);
@@ -1283,7 +1312,9 @@ fn run(args: &Args) -> Result<()> {
     let (model, report, src) = generate_nullable(args).map_err(|e| {
         // TLC printed and wrote what the constants did before the ASSUME that failed
         let io = const_eval::failed_io();
-        if let Some(io) = &io {
+        // an unsupported generation can still hand off to the interpreter
+        let settled = e.downcast_ref::<Rejected>().is_some();
+        if settled && let Some(io) = &io {
             if !args.no_effects {
                 for line in &io.printed {
                     meta::print(line);
@@ -1293,7 +1324,11 @@ fn run(args: &Args) -> Result<()> {
                 meta::note(format!("{w}"));
             }
         }
-        report_effects(io.as_ref());
+        if !settled && let Some(io) = &io {
+            meta::effects(&io.applied_effects());
+        } else {
+            report_effects(io.as_ref());
+        }
         // a refusal of an operator TLC evaluates for each state says where the spec calls it;
         // preserve typed error wrappers such as `OverLimit`
         if e.downcast_ref::<compile::OverLimit>().is_none() {
@@ -1312,11 +1347,8 @@ fn run(args: &Args) -> Result<()> {
         }
         e
     })?;
-    // before the writes and the size check, either of which may fail the run
-    report_effects(Some(&report.io));
-    // TLC prints and writes these before its search, once, so only the final round of
-    // `generate` does
-    perform_effects(args, &report.io)?;
+    // only a process can have published anything if a lowering fails
+    meta::effects(&report.io.applied_effects());
     let limits = args.code_limits();
     if limits.classify(src.len()) == CodeSize::TooLarge
         && let Some(limit) = limits.hard
@@ -1465,6 +1497,9 @@ fn run(args: &Args) -> Result<()> {
     if let Some(u) = &model.live.under_symmetry {
         meta::symmetry_liveness(u);
     }
+    // report even a partial write as irreversible if applying startup fails
+    report_effects(Some(&report.io));
+    perform_effects(args, &report.io)?;
     if !args.no_effects {
         for line in &report.io.printed {
             meta::print(line);

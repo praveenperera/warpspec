@@ -230,6 +230,13 @@ pub fn withheld() {
     with_meta(|m| m.withheld = true);
 }
 
+/// Whether the current evaluation omitted an effect it needed
+pub fn has_withheld() -> bool {
+    let mut withheld = false;
+    with_meta(|m| withheld = m.withheld);
+    withheld
+}
+
 /// The written model's size
 pub fn summary(out: &Path, s: Summary) {
     emit_line(&format!("{}: {s}", out.display()));

@@ -178,7 +178,8 @@ fn report_into(opts: &mut CheckOptions, draft: &mut Draft) -> Result<GpuReport, 
         opts.generator.init = generator::InitStates::Emitted;
     }
     check::check_options_with_generate(opts, false)?;
-    let generator = generator::CheckGenerator::default().get()?;
+    let generator =
+        generator::CheckGenerator::new(warpspec_abi::effect_gate::AfterSearch::Nothing)?.get()?;
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     let use_ = if opts.no_cache {
         CacheUse::Bypass
@@ -228,7 +229,6 @@ fn report_into(opts: &mut CheckOptions, draft: &mut Draft) -> Result<GpuReport, 
         Err(f) => {
             check::refuse_init_cut(opts, f.init_cut)?;
             draft.prints = f.prints;
-            draft.generator_effects = Some(f.effects);
             return Err(*f.verdict);
         }
     };

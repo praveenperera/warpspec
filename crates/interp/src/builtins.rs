@@ -1,6 +1,7 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
 use std::rc::Rc;
+use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect, Observation};
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
@@ -661,6 +662,7 @@ impl<'p> Machine<'p> {
                         Err(f) => Err(f),
                     }
                 };
+                self.observe(EffectEvent::External(ExternalEffect::Print))?;
                 self.prints
                     .borrow_mut()
                     .push(vec![fmt_val(&out)?, fmt_val(&v)?]);
@@ -685,6 +687,7 @@ impl<'p> Machine<'p> {
                     ) => return Err(Fault::eval(m)),
                     Err(f) => return Err(f),
                 };
+                self.observe(EffectEvent::External(ExternalEffect::Print))?;
                 self.prints.borrow_mut().push(vec![rendered]);
                 Ok(Value::TRUE)
             }
@@ -779,6 +782,7 @@ impl<'p> Machine<'p> {
                     // stands for them all, as one worker that took every step
                     k if let Some(r) = Register::of(&k) => {
                         let v = v.normalized(self.budget())?;
+                        self.observe(EffectEvent::RegisterWrite)?;
                         self.regs.borrow_mut().insert(r, v);
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
                         Ok(Value::TRUE)
@@ -893,6 +897,7 @@ impl<'p> Machine<'p> {
                 if xs.is_empty() {
                     return Err(Fault::unsupported("RandomElement of the empty set"));
                 }
+                self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
                 Ok(xs[self.draw_below(xs.len() as u64) as usize].clone())
             }
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
@@ -938,6 +943,7 @@ impl<'p> Machine<'p> {
         let old = self.regs.borrow().get(&k).cloned().unwrap_or(default_val);
         let val = self.eval(&args[2], env, cx)?;
         let new = self.apply_closure(&op, vec![old.clone(), val], cx)?;
+        self.observe(EffectEvent::RegisterWrite)?;
         self.regs.borrow_mut().insert(k, new);
         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
         Ok(old)

@@ -120,16 +120,8 @@ pub enum Effect {
     /// Started this IOUtils command, which `--no-effects` refuses unless its `--io-replay`
     /// record holds what it gave
     Runs(String),
-    /// Read the environment, the time or a file
+    /// Read the environment, the time, a file or the generator seed
     Reads(String),
-}
-
-impl Effect {
-    /// Whether `--no-effects` skips it; a read happens regardless, as evaluating needs its
-    /// value
-    pub fn skipped(&self) -> bool {
-        !matches!(self, Effect::Reads(_))
-    }
 }
 
 impl fmt::Display for Effect {

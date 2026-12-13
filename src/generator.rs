@@ -390,24 +390,21 @@ impl Effects {
         matches!(self, Effects::Reported(es) if es.is_empty())
     }
 
-    /// Whether the run may have written a file or started a process, which another run over
-    /// the same inputs would do again
-    pub fn changed_world(&self) -> bool {
-        match self {
-            Effects::Reported(es) => es
-                .iter()
-                .any(|e| !matches!(e, Effect::Prints | Effect::Reads(_))),
-            Effects::Unknown => true,
-        }
-    }
-
-    /// Whether a run with [`EffectMode::Skip`] may have left out something a run that
-    /// performs the effects does, so its outcome cannot stand for that run's
-    pub fn any_skipped(&self) -> bool {
-        match self {
-            Effects::Reported(es) => es.iter().any(Effect::skipped),
-            Effects::Unknown => true,
-        }
+    /// Events in generation order, absent if the generator stopped before reporting
+    pub(crate) fn events(
+        &self,
+    ) -> Option<impl Iterator<Item = warpspec_abi::effect_gate::EffectEvent> + '_> {
+        use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect, Observation};
+        let Self::Reported(events) = self else {
+            return None;
+        };
+        Some(events.iter().map(|event| match event {
+            Effect::Prints => EffectEvent::External(ExternalEffect::Print),
+            Effect::Writes(_) => EffectEvent::External(ExternalEffect::FILE_WRITE),
+            Effect::Runs(_) => EffectEvent::External(ExternalEffect::PROCESS_RUN),
+            // the generator replays files and clocks from its record and draws from Seed::stream
+            Effect::Reads(_) => EffectEvent::Observe(Observation::Recorded),
+        }))
     }
 }
 
@@ -775,17 +772,30 @@ fn verify_running_exe(exe: &Path, before: Option<&str>) -> Result<(), Stop> {
 
 /// The generator of a whole check, pinned when the check first needs it and reused by every
 /// run the check makes after
-#[derive(Debug, Default)]
-pub struct CheckGenerator(Option<Generator>);
+#[derive(Debug)]
+pub struct CheckGenerator {
+    pinned: Option<Generator>,
+    pub(crate) effects: std::sync::Arc<crate::effects::CheckEffects>,
+    pub(crate) startup: Option<(serde_json::Value, Vec<String>)>,
+}
 
 impl CheckGenerator {
+    /// Starts a check with no authoritative owner
+    pub fn new(after: warpspec_abi::effect_gate::AfterSearch) -> Result<Self, Stop> {
+        Ok(Self {
+            pinned: None,
+            effects: crate::effects::CheckEffects::new(after)?,
+            startup: None,
+        })
+    }
+
     /// The check's generator, pinning it ([`Generator::pin`]) on first use
     pub fn get(&mut self) -> Result<Generator, Stop> {
-        if let Some(g) = &self.0 {
+        if let Some(g) = &self.pinned {
             return Ok(g.clone());
         }
         let g = Generator::pin()?;
-        self.0 = Some(g.clone());
+        self.pinned = Some(g.clone());
         Ok(g)
     }
 }
@@ -1186,12 +1196,14 @@ fn pass_backtrace_ioenv(cmd: &mut Command) {
 }
 
 /// What the generator evaluates over a finished check, from what the check printed
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum After {
+#[derive(Debug)]
+pub enum After<'a> {
     /// The trace states through the cfg's ALIAS (`--eval-alias`)
     Alias,
     /// The cfg's POSTCONDITIONs over the run's counts and counterexample (`--eval-postcondition`)
-    Postcondition,
+    Postcondition(&'a mut warpspec_abi::effect_gate::PostconditionRun),
+    /// Search-time witness evaluation has no permission to change the world
+    Witness,
     /// Under `--tlc-ints`, the error TLC raises at a counterexample's last state
     /// (`--explain-error`, see gen/src/explain.rs)
     Explain,
@@ -1239,7 +1251,7 @@ impl From<String> for EvalFailure {
 impl AfterCheck {
     /// Evaluates `what` over the request in `input`, writing the result into `out`, or says
     /// why it could not
-    pub fn eval(&self, what: After, input: &Path, out: &Path) -> Result<(), EvalFailure> {
+    pub fn eval(&self, what: After<'_>, input: &Path, out: &Path) -> Result<(), EvalFailure> {
         let mut args = vec![
             OsString::from("warpspec-gen"),
             self.spec.as_os_str().to_os_string(),
@@ -1247,7 +1259,7 @@ impl AfterCheck {
             out.as_os_str().to_os_string(),
             OsString::from(match what {
                 After::Alias => "--eval-alias",
-                After::Postcondition => "--eval-postcondition",
+                After::Postcondition(_) | After::Witness => "--eval-postcondition",
                 After::Explain => "--explain-error",
             }),
             input.as_os_str().to_os_string(),
@@ -1290,7 +1302,19 @@ impl AfterCheck {
             args.push(OsString::from("--parse-module"));
             args.push(OsString::from(m));
         }
-        let res = warpspec_gen::run_in_process(&args);
+        let res = match what {
+            After::Postcondition(post) => warpspec_gen::run_finalizers(&args, post),
+            After::Alias | After::Witness | After::Explain => {
+                args.push(OsString::from("--no-effects"));
+                warpspec_gen::run_in_process(&args)
+            }
+        };
+        if res.meta.withheld {
+            return Err(EvalFailure::Generator(Stop::new(
+                StopKind::Generation,
+                "cannot reproduce external effects during trace evaluation",
+            )));
+        }
         if res.exit_code.is_none() {
             return Ok(());
         }

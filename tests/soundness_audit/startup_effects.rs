@@ -289,3 +289,253 @@ fn a_startup_assert_prints_once() {
         assert_eq!(counts(&v).0, 1, "{b}: {v}");
     }
 }
+
+/// Java TLC generates 41 distinct states and prints each line once. The compiled search
+/// runs out of integer bits at 32 and must replay the first run's observations
+#[test]
+fn startup_and_finalizers_publish_once_across_widening() {
+    let tla = r#"---- MODULE Once ----
+EXTENDS Naturals, TLC, CSV, Json, IOUtils
+VARIABLE x
+ASSUME PrintT("begin") /\ Print("ready", TRUE)
+ASSUME CSVWrite("%1$s", <<1>>, "events.csv")
+ASSUME JsonSerialize("out.json", <<1, 2>>)
+ASSUME Serialize("a", "io.txt", [format |-> "TXT", charset |-> "UTF-8", openOptions |-> <<"CREATE", "APPEND">>]).exitValue = 0
+Init == x = 0
+Next == x < 40 /\ x' = x + 1
+Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "events.csv")
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for flags in [
+            &[][..],
+            &["--compact", "64"],
+            &["--compact", "64", "--spill", "pages", "--spill-ram", "0"],
+        ] {
+            if backend == "interp" && !flags.is_empty() {
+                continue;
+            }
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            write_spec(d, "Once", tla, cfg);
+            let (code, v) = check_in(d, "Once", backend, flags);
+            assert_eq!(code, Some(0), "{backend} {flags:?}: {v}");
+            assert_eq!(counts(&v), (41, 41, 41), "{v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!([r#""begin""#, r#""ready"  TRUE"#]),
+                "{v}"
+            );
+            assert_eq!(
+                v["postcondition"]["printed"],
+                serde_json::json!([r#""done""#]),
+                "{v}"
+            );
+            if backend != "interp" {
+                assert_eq!(v["auto_widen"]["steps"][0]["to"]["int_bits"], 10, "{v}");
+            }
+            for (file, expected) in [
+                ("events.csv", "1\n2\n"),
+                ("io.txt", "a"),
+                ("out.json", "[1,2]"),
+            ] {
+                assert_eq!(
+                    std::fs::read_to_string(d.join(file)).unwrap(),
+                    expected,
+                    "{backend} {flags:?} {file}"
+                );
+            }
+        }
+    }
+}
+
+/// TLC evaluates the ALIAS when printing the trace and when constructing the counterexample
+/// for its postcondition. A checker that cannot preserve both must refuse before either writes
+#[test]
+fn an_effectful_alias_cannot_publish_a_partial_trace() {
+    let tla = r#"---- MODULE AliasWrite ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+ASSUME PrintT("start")
+Init == x = 0
+Next == x' = 1
+Inv == x = 0
+A == [x |-> x, ok |-> CSVWrite("%1$s", <<x>>, "alias.csv")]
+Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\nPOSTCONDITION Post\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        write_spec(d, "AliasWrite", tla, cfg);
+        let (code, v) = check_in(d, "AliasWrite", backend, &["--dump-dot", "graph.dot"]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("trace")),
+            "{v}"
+        );
+        for file in ["graph.dot", "alias.csv"] {
+            assert!(!d.join(file).exists(), "{backend} published {file}: {v}");
+        }
+    }
+}
+
+/// The compiled search overflows after startup has appended a row. The interpreter
+/// inherits that write and owns the postcondition
+#[test]
+fn a_fallback_after_overflow_withholds_the_committed_write() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    write_spec(
+        d,
+        "Once",
+        r#"---- MODULE Once ----
+EXTENDS Naturals, TLC, CSV, Json
+VARIABLE x
+ASSUME PrintT("begin") /\ Print("ready", TRUE)
+ASSUME CSVWrite("%1$s", <<1>>, "events.csv")
+ASSUME JsonSerialize("out.json", <<1, 2>>)
+Init == x = 0
+Next == x < 40 /\ x' = x + 1
+Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "events.csv")
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
+    );
+    let (code, v) = check_in(d, "Once", crate::harness::AUTO_COLD, &["--no-auto-widen"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    assert_eq!(counts(&v), (41, 41, 41));
+    assert_eq!(
+        v["prints"],
+        serde_json::json!([r#""begin""#, r#""ready"  TRUE"#])
+    );
+    assert_eq!(
+        v["postcondition"]["printed"],
+        serde_json::json!([r#""done""#])
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("events.csv")).unwrap(),
+        "1\n2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("out.json")).unwrap(),
+        "[1,2]"
+    );
+}
+
+/// A refused postcondition cannot publish its prefix or the search's staged graph
+#[test]
+fn a_refused_postcondition_discards_its_output() {
+    let tla = r#"---- MODULE Refused ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+ASSUME PrintT("start")
+Init == x = 0
+Next == x' = x
+Post == TLCGet("distinct") = 1 /\ PrintT("post") /\ CSVWrite("%1$s", <<1>>, "events.csv") /\ TLCGet("unknown") = 0
+====
+"#;
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        write_spec(
+            d,
+            "Refused",
+            tla,
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        );
+        std::fs::write(d.join("graph.dot"), "previous").unwrap();
+        let (code, v) = check_in(d, "Refused", backend, &["--dump-dot", "graph.dot"]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "refused",
+            "{v}"
+        );
+        assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+        assert_eq!(v["postcondition"]["printed"], serde_json::json!([]), "{v}");
+        assert!(!d.join("events.csv").exists(), "{v}");
+        assert_eq!(
+            std::fs::read_to_string(d.join("graph.dot")).unwrap(),
+            "previous"
+        );
+    }
+}
+
+/// TLCSet returns TRUE after the search has ended. TLC exits successfully and
+/// keeps the row written by the preceding conjunct
+#[test]
+fn exit_in_a_postcondition_keeps_the_preceding_write() {
+    let tla = r#"---- MODULE Exit ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Post == TLCGet("distinct") = 4 /\ CSVWrite("%1$s", <<2>>, "p.csv") /\ TLCSet("exit", TRUE)
+====
+"#;
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        write_spec(
+            d,
+            "Exit",
+            tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
+        );
+        let (code, v) = check_in(d, "Exit", backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (4, 4, 4));
+        assert_eq!(std::fs::read_to_string(d.join("p.csv")).unwrap(), "2\n");
+    }
+}
+
+/// The generator can replay its own startup stream. A speculative interpreter
+/// must leave the whole check to it when a later pass needs the same draw
+#[test]
+fn a_startup_draw_survives_widening_postconditions_and_explanation() {
+    for backend in BACKENDS {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        write_spec(
+            d,
+            "Draw",
+            r#"---- MODULE Draw ----
+EXTENDS Naturals, TLC
+C == RandomElement({1})
+VARIABLE x
+Init == x = 0
+Next == x < 40 /\ x' = x + C
+Post == TLCGet("distinct") = 40 + C
+====
+"#,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
+        );
+        let (code, v) = check_in(d, "Draw", backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (41, 41, 41));
+        assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{v}");
+
+        write_spec(
+            d,
+            "ExplainDraw",
+            r#"---- MODULE ExplainDraw ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 2147483600
+C == RandomElement({30})
+Next == x' = x + C
+====
+"#,
+            "INIT Init\nNEXT Next\n",
+        );
+        let (code, v) = check_in(d, "ExplainDraw", backend, &["--tlc-ints"]);
+        assert_eq!(code, Some(255), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
+    }
+}

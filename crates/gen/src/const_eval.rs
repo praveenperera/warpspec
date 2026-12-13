@@ -441,6 +441,24 @@ impl Unwritable {
     }
 }
 
+/// Files the interpreter changed before handing startup to the trace evaluator
+#[derive(Debug, Default)]
+pub struct StartupFiles(Snapshot);
+
+impl StartupFiles {
+    /// Saves the first value only, even when several writes target the same file
+    pub fn before_write(&mut self, path: &Path) {
+        self.0
+            .entry(path.to_path_buf())
+            .or_insert_with(|| on_disk_now(path));
+    }
+
+    /// The file part of the generator's startup record
+    pub fn record(&self) -> Option<serde_json::Value> {
+        (!self.0.is_empty()).then(|| serde_json::json!({"files": self.0}))
+    }
+}
+
 /// What each file a run wrote held before it
 pub type Snapshot = BTreeMap<PathBuf, FileWas>;
 
@@ -556,6 +574,38 @@ pub struct Io {
 }
 
 impl Io {
+    /// Only a process can have flushed queued writes before generation stopped
+    pub fn applied_effects(&self) -> Vec<Effect> {
+        let mut applied = FLUSHED.with(|f| f.borrow().0);
+        self.effects
+            .iter()
+            .filter(|e| match e {
+                Effect::Writes(_) if applied > 0 => {
+                    applied -= 1;
+                    true
+                }
+                Effect::Writes(_) | Effect::Prints => false,
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Performs a settled postcondition's output under its single authority
+    pub fn apply_post(&self, post: &mut warpspec_abi::effect_gate::PostconditionRun) -> R<()> {
+        use warpspec_abi::effect_gate::ExternalEffect;
+        for effect in &self.effects {
+            let external = match effect {
+                Effect::Prints => ExternalEffect::Print,
+                Effect::Writes(_) => ExternalEffect::FILE_WRITE,
+                Effect::Runs(_) => ExternalEffect::PROCESS_RUN,
+                Effect::Reads(_) => continue,
+            };
+            let _ = post.emit(external);
+        }
+        self.apply().map(|_| ())
+    }
+
     /// What the evaluation read, for a run that performs none of its writes
     pub fn reads(&self) -> Record {
         Record {
@@ -817,6 +867,14 @@ impl EffectBuiltins {
         self.0.borrow_mut().replaying(seen)
     }
 
+    /// Routes reads and writes of the search dump to the search's private file
+    pub fn stage_dump(&self, path: &str, stage: PathBuf) -> R<()> {
+        let mut b = self.0.borrow_mut();
+        let target = b.path(path, "-dump")?;
+        b.dump = Some((target, stage));
+        Ok(())
+    }
+
     pub fn replayed(&self, state: (Option<Record>, Effects)) {
         self.0.borrow_mut().replayed(state);
     }
@@ -982,6 +1040,8 @@ pub struct Builtins {
     /// How many startup writes were recorded during `Replay::Startup` and are already on disk
     /// from the check's generation, so `Replay::AfterCheck` does not overlay or re-flush them
     startup_writes: usize,
+    /// The search dump is visible to finalizers before publication
+    dump: Option<(PathBuf, PathBuf)>,
     /// The first read or process a startup replay found no record of, which it did not
     /// perform live
     missed: Option<String>,
@@ -1655,7 +1715,7 @@ impl Builtins {
 
     fn effect(&mut self, e: Effect) {
         self.uncached += 1;
-        if !self.io.effects.contains(&e) {
+        if !matches!(e, Effect::Reads(_)) || !self.io.effects.contains(&e) {
             self.io.effects.push(e);
         }
     }
@@ -1783,6 +1843,9 @@ impl Builtins {
     /// Notes that a print outside every frame, whose value is known only for each state, is
     /// not shown
     pub fn print_skipped(&mut self, op: &str) {
+        if self.mode == Replay::AfterCheck && !self.in_post() {
+            crate::meta::withheld();
+        }
         self.uncached += 1;
         self.skipped_prints += 1;
         if !self.in_frame() {
@@ -1919,9 +1982,28 @@ impl Builtins {
         )
     }
 
+    /// Trace rendering and witness checks cannot reproduce TLC's external actions
+    pub fn trace_effect(&self, op: &str) -> bool {
+        self.mode == Replay::AfterCheck
+            && !self.in_post()
+            && (Self::is_effect(op)
+                || matches!(
+                    op,
+                    "CSV!CSVWriteRecord"
+                        | "CBOR!CBORSerialize"
+                        | "IOUtils!IOExec"
+                        | "IOUtils!IOEnvExec"
+                        | "IOUtils!IOExecTemplate"
+                        | "IOUtils!IOEnvExecTemplate"
+                ))
+    }
+
     /// Notes that evaluating effect `op` for a state stops the run, as the caller raises a
     /// check there
     pub fn trap(&mut self, op: &str) {
+        if self.mode == Replay::AfterCheck && !self.in_post() {
+            crate::meta::withheld();
+        }
         self.note(format!(
             "{op} for a state stops the run with an evaluation error where it is reached: TLC performs it each time, which the generator does only in an ASSUME"
         ));
@@ -2361,7 +2443,7 @@ impl Builtins {
         } else {
             self.uncached += 1;
         }
-        // TLCSet("exit", TRUE) stops a search, and there is none yet
+        // TLCSet("exit", TRUE) returns TRUE before the search and after it ends
         if matches!(k, CV::Int(_)) || named {
             self.frames
                 .last_mut()
@@ -2915,7 +2997,13 @@ impl Builtins {
                 c => cur.push(c),
             }
         }
-        Ok(self.on_disk(&cur))
+        let path = self.on_disk(&cur);
+        if let Some((target, stage)) = &self.dump
+            && &path == target
+        {
+            return Ok(stage.clone());
+        }
+        Ok(path)
     }
 
     /// `p` with the part of it that exists spelled canonically, links followed

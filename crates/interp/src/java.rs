@@ -31,27 +31,43 @@ use crate::load::RecordOrder;
 use crate::value::{Atom, Budget, Dom, Lazy, Value, eq};
 use crate::{cbor, formats};
 
+use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect, Observation};
+
+/// Whether a file operation still needs permission to change the world
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupWrite {
+    /// Ask for a live write before touching the file
+    Pending,
+    /// Reuse the earlier run's successful operation
+    Committed,
+}
+
+/// The caller that owns the run and decides whether a startup operation can proceed
+pub trait EffectObserver: std::fmt::Debug + Send + Sync {
+    /// Retains the original file for read-only replay of this startup
+    fn before_write(&self, path: &Path);
+
+    /// Accounts for a successful file write the earlier owner already performed
+    fn startup_write(&self, path: &Path) -> StartupWrite;
+
+    /// Accounts for an event before it happens, refusing any unavailable effect
+    fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String>;
+}
+
 /// Whether a check may change what lies outside the spec: write files and start processes,
 /// as the IOUtils, CSV, Json and CBOR operators do when TLC evaluates the constants
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub enum EffectPolicy {
+    /// Consult the enclosing check for each effect
+    Checked(std::sync::Arc<dyn EffectObserver>),
     /// Writes and starts nothing, and refuses the spec at the first operator that would, so a
     /// caller can hand it to another engine that performs them once (a speculative check,
     /// whose verdict may be set aside)
     #[default]
     Decline,
-    /// Writes and starts nothing, and refuses the spec at the first operator that would, as
-    /// the compiled pipeline that ran before this check did them already and TLC does each
-    /// once
-    Performed,
     /// Writes the files and starts the processes the startup definitions and ASSUMEs call
     /// for, once each, in TLC's order, as TLC does
     Perform,
-    /// Writes and starts nothing, and refuses the spec at the first operator that would, as
-    /// the check would perform them alone, and an evaluation after it (an ALIAS, a VIEW, a
-    /// POSTCONDITION) reads the files anew, past what its writes changed, with no record of
-    /// what its startup read
-    Withheld,
 }
 
 /// An operator TLC computes in Java that tier 0 computes as well
@@ -566,6 +582,9 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         taken: Taken,
     ) -> R<Value> {
+        if self.stage.get() == Stage::Startup && op.reach() == Reach::Reads {
+            self.observe(EffectEvent::Observe(Observation::World))?;
+        }
         // the names' order is fixed at load, so this refuses before any effect
         if taken == Taken::Whole && op.gives_result_record() {
             self.result_order(op)?;
@@ -954,8 +973,17 @@ impl<'p> Machine<'p> {
         }
     }
 
+    pub(crate) fn observe(&self, event: EffectEvent) -> R<()> {
+        if let EffectPolicy::Checked(owner) = &self.prog.effects {
+            owner
+                .record(event, self.stage.get() == Stage::Startup)
+                .map_err(Fault::unsupported)?;
+        }
+        Ok(())
+    }
+
     /// Refuses an operator that changes what lies outside the spec where tier 0 does not
-    /// perform it: during Init or Search, or under any [`EffectPolicy`] but `Perform`
+    /// perform it: during Init or Search, or when the enclosing check denies it
     fn changes_world(&self, op: Java, what: &str) -> R<()> {
         if self.stage.get() != Stage::Startup {
             return Err(Fault::unsupported(format!(
@@ -963,21 +991,24 @@ impl<'p> Machine<'p> {
                 op.name()
             )));
         }
-        match self.prog.effects {
+        match &self.prog.effects {
+            EffectPolicy::Checked(owner) => {
+                let effect = match op.reach() {
+                    Reach::Runs => ExternalEffect::PROCESS_RUN,
+                    _ => ExternalEffect::FILE_WRITE,
+                };
+                owner
+                    .record(EffectEvent::External(effect), true)
+                    .map_err(|why| Fault::unsupported(format!("{} {what}, {why}", op.name())))?;
+                self.changed_world.set(true);
+                Ok(())
+            }
             EffectPolicy::Perform => {
                 self.changed_world.set(true);
                 Ok(())
             }
-            EffectPolicy::Withheld => Err(Fault::unsupported(format!(
-                "{} {what}, which an ALIAS, VIEW or POSTCONDITION evaluated after this check would read past, where TLC evaluates them over what its startup read",
-                op.name()
-            ))),
             EffectPolicy::Decline => Err(Fault::unsupported(format!(
                 "{} {what}, an effect this speculative interpreter check does not perform",
-                op.name()
-            ))),
-            EffectPolicy::Performed => Err(Fault::unsupported(format!(
-                "{} {what}, which the compiled pipeline did already, and TLC does once",
                 op.name()
             ))),
         }
@@ -1426,10 +1457,20 @@ impl<'p> Machine<'p> {
     /// Writes `data` to `path`, appending or replacing, making its directories when
     /// `mkdir`, as the Json and CBOR writers do and CSVWrite does not
     fn write_file(&self, op: Java, path: &str, data: &[u8], append: bool, mkdir: bool) -> R<()> {
-        self.changes_world(op, &format!("writes {path}"))?;
         let name = op.name();
         let short = name.rsplit('!').next().unwrap_or(&name);
         let p = self.path(path, short)?;
+        // CSV, Json and CBOR writers return TRUE on success, unlike Serialize and IOExec
+        if self.stage.get() == Stage::Startup
+            && let EffectPolicy::Checked(owner) = &self.prog.effects
+            && owner.startup_write(&p) == StartupWrite::Committed
+        {
+            return Ok(());
+        }
+        self.changes_world(op, &format!("writes {path}"))?;
+        if let EffectPolicy::Checked(owner) = &self.prog.effects {
+            owner.before_write(&p);
+        }
         if let Some(dir) = p.parent()
             && !dir.as_os_str().is_empty()
             && !dir.is_dir()
@@ -2047,6 +2088,9 @@ impl<'p> Machine<'p> {
             Err(f @ Fault::Unsupported(_)) => return Err(f),
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
+        if let EffectPolicy::Checked(owner) = &self.prog.effects {
+            owner.before_write(&p);
+        }
         // Java writes without reading what was there, where reading a pipe would take it
         let was = self.read_was(&p, "Serialize")?;
         let is_dir = was == FileWas::Dir;
@@ -2650,6 +2694,7 @@ impl<'p> Machine<'p> {
     /// Ensures Randomization draws only run unseeded (matching `Bi::RandomElement`'s seeded
     /// soundness contract: an explicit `-seed` depends on TLC's Java `RandomGenerator`).
     fn check_randomization_allowed(&self, op: &str) -> R<()> {
+        self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         if self.prog.seed.is_some() {
             return Err(Fault::unsupported(format!(
                 "{op}, which TLC computes from its Java RandomGenerator (seeded)"
