@@ -2130,6 +2130,7 @@ fn is_scratch_tree(name: &str, dir: &Path, stamped: bool) -> bool {
                             | "model.metal"
                             | "model.cu"
                             | "model.lir"
+                            | "model.gpu.lir"
                             | "model.json"
                             | "gpu.json"
                             | "io.json"

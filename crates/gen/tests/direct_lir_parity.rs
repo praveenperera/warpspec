@@ -1215,3 +1215,43 @@ fn universal_lazy_set_accepts_distinct_arena_types() {
         }
     }
 }
+
+#[test]
+fn long_enum_chains_in_constrained_sequences() {
+    let (model, _) = stage(
+        r#"EXTENDS Naturals, Sequences, TLC
+VARIABLES q, x
+Init == q = <<>> /\ x \in 1..2
+Next == /\ Len(q) < 3
+        /\ x' \in 1..2
+        /\ \/ q' = Append(q, [p |-> ("a" :> x)])
+           \/ q' = Append(q, [p |-> ("a" :> x) @@ ("b" :> x)])
+Inv == Len(q) < 5
+Con == Len(q) < 2"#,
+        "INVARIANT Inv\nCONSTRAINT Con",
+        &[],
+    );
+    let raw = lower(&model).unwrap();
+    for module in [&raw, &warpspec_lir::opt::optimize(&raw)] {
+        let jit = warpspec_cranelift::CompiledModel::compile(module).unwrap();
+        let mut queue: VecDeque<_> = module
+            .meta
+            .init
+            .chunks_exact(jit.words())
+            .map(<[_]>::to_vec)
+            .collect();
+        let mut generated = queue.len();
+        let mut seen = HashSet::new();
+        while let Some(s) = queue.pop_front() {
+            if !seen.insert(s.clone()) {
+                continue;
+            }
+            assert_eq!(jit.invariants_hold(&s), 0);
+            let mut buf = warpspec_cranelift::StateBuf::new(jit.words());
+            generated += jit.successors(&s, &mut buf) as usize;
+            assert!(buf.pruned().is_empty());
+            queue.extend(buf.words().chunks_exact(jit.words()).map(<[_]>::to_vec));
+        }
+        assert_eq!((generated, seen.len()), (42, 10));
+    }
+}

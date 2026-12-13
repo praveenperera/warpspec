@@ -121,6 +121,8 @@ pub enum BuildError {
     },
     CapacityOverflow(&'static str),
     InvalidLiveness(String),
+    /// A staged expression outside the builder's supported vocabulary
+    UnsupportedExpression(String),
     InvalidMeta(String),
     /// A literal index past the end of a fixed-length array
     IndexOutOfBounds {
@@ -203,6 +205,7 @@ impl fmt::Display for BuildError {
             ),
             Self::CapacityOverflow(what) => write!(f, "IR builder capacity overflow: {what}"),
             Self::InvalidLiveness(msg) => write!(f, "invalid liveness tables: {msg}"),
+            Self::UnsupportedExpression(msg) => write!(f, "unsupported staged scalar: {msg}"),
             Self::InvalidMeta(msg) => write!(f, "inconsistent module metadata: {msg}"),
             Self::IndexOutOfBounds { index, len } => {
                 write!(f, "index {index} out of bounds for array of length {len}")

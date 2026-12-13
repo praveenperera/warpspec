@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use crate::ir::{Const, Func, Intern, Live, Liveness, Meta, Module, PrunedTrace, Table};
 
-/// The source the IR's types are defined in, which `format` hashes
-const IR_SOURCE: &str = include_str!("ir.rs");
+/// Both the IR types and their serialized representation define compatibility
+const IR_SOURCE: &str = concat!(include_str!("ir.rs"), include_str!("wire.rs"));
 
 /// What names this build's IR: FNV-1a over the IR's source, as 16 hex digits
 pub fn format() -> String {

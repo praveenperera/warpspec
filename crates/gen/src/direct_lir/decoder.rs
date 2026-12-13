@@ -206,9 +206,8 @@ pub(super) fn build(m: &Model, words: u64, depth: u64, trace: &mut PrunedTrace) 
                     b.switch(i.get(), |vars| {
                         for (index, (name, _)) in m.layout.vars.iter().enumerate() {
                             let Ok(shown) = &sh.vars[name] else { continue };
-                            let ops = shown.calls.as_ref().map_err(|why| {
-                                BuildError::InvalidMeta(format!("decode {name}: {why}"))
-                            })?;
+                            // an empty visit reports an undecodable value only if the trace needs it
+                            let Ok(ops) = &shown.calls else { continue };
                             vars.arm(&[index as i128], |b| {
                                 let mut refs = vec![];
                                 roots(ops, &mut refs);
