@@ -229,7 +229,7 @@ Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed vari
 
 Use `--checks` to select checks. By default, `simulation-order` runs both walks. The other four new families run `bfs,jit,interp,cold-auto`. Both failure families also run `continue-tlc`, and `continued-deadlock` adds `continue-deadlock`. The remaining families run the four backend checks plus `threads,compact,spill,continue,dfid`, subject to template skips.
 
-A report that names a different backend from the one requested is a fault. The cache counts come from the report's `cache.hit`. A miss can occur in an existing directory when a different backend compiles the model. Only new model directories under `<cache>/v1/models/` are removed after the spec. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
+A report that names a different backend from the one requested is a fault. The cache counts come from the JSON report's `cache.hit`. The `warpspec tlc` commands use a private cache and one worker. Their text output omits the backend and cache status, so both are `unreported`. A miss can occur in an existing directory when a different backend compiles the model. Only new model directories under `<cache>/v1/models/` are removed after the spec. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
 
 Each check of each spec ends in one [terminal outcome](#comparison-accounting):
 
@@ -246,7 +246,7 @@ Every selected check that the template does not skip is mandatory unless `--opti
 
 - it compared no spec, whatever it attempted, so 40 `bfs` matches beside 40 `continue` timeouts fail;
 - it compared fewer than `--min-compared` specs (default 1);
-- it compared under `--min-coverage` percent of the specs it attempted (default 50, or 25 for `mixed-failures` because continuation cannot run action properties or `_POSSIBLE`).
+- it compared under `--min-coverage` percent of the specs it attempted (default 50, or 25 only for `continue-tlc` on `mixed-failures` because continuation cannot run action properties or `_POSSIBLE`).
 
 The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing its threshold. A campaign with zero comparisons still fails.
 
@@ -257,7 +257,7 @@ The same threshold applies to a `--only` rerun, so a rerun of one refused spec e
 - `reasons`: why each uncompared check went uncompared;
 - `actual_backend`: the backend each warpspec run reported (`unreported` for a run that stopped first, `not_run` for a check with no run of its own);
 - `cache`: whether each run `built` its model, `reused` one already in the cache, or omitted `cache.hit` (`unreported`);
-- `mandatory`, and `shortfall` when a mandatory check fell short.
+- `threshold` for that check, `mandatory`, and `shortfall` when a mandatory check fell short.
 
 `comparisons` sums every check, and `passed` and `failures` give the verdict.
 

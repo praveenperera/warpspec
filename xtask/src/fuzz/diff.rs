@@ -12,7 +12,7 @@
 //! | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts and every violated invariant with its shortest trace |
 //! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict; on a pass the distinct and generated states |
 //! | `jit`, `interp`, `cold-auto` | TLC | compiled, interpreted or cold default search | verdict, counts, trace length, invariant |
-//! | `continue-deadlock`, `continue-tlc` | TLC `-continue` | native or TLC-compatible continuation | violations, counts, exit policy |
+//! | `continue-deadlock`, `continue-tlc` | TLC `-continue` | native or TLC-compatible continuation | violations, counts, verdict |
 //! | `simulate`, `generate` | TLC's seeded walk | the same walk | verdict, generated count and ordered trace |
 //!
 //! Specs come from the typed random generator ([`super::spec`]) or, under `--template`, from
@@ -380,8 +380,11 @@ impl<'a> Session<'a> {
     // writes at startup or in ASSUME must not become inputs to the other engine
     fn isolated(&self, check: impl FnOnce(&Path) -> Result<Run>) -> Result<Run> {
         // the source path is part of the compiled cache key, so reuse the path only
-        let work = self.dir.join("oracle-run");
-        fs::create_dir(&work)?;
+        let scratch = tempfile::Builder::new()
+            .prefix("oracle-run")
+            .rand_bytes(0)
+            .tempdir_in(&self.dir)?;
+        let work = scratch.path();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             if matches!(
@@ -391,14 +394,14 @@ impl<'a> Session<'a> {
                 fs::copy(entry.path(), work.join(entry.file_name()))?;
             }
         }
-        let mut run = check(&work)?;
+        let mut run = check(work)?;
         for name in ["effects.csv", "effects.json", "effects.cbor", "effects.txt"] {
             let path = work.join(name);
             if path.try_exists()? {
                 run.effects.insert(name.into(), fs::read(path)?);
             }
         }
-        fs::remove_dir_all(work)?;
+        scratch.close()?;
         Ok(run)
     }
 
@@ -508,7 +511,14 @@ struct Rules {
 impl Rules {
     fn for_check(check: Check) -> Self {
         match check {
-            Check::Bfs | Check::Compact | Check::Spill => Self {
+            Check::Bfs
+            | Check::Compact
+            | Check::Spill
+            | Check::Jit
+            | Check::Interp
+            | Check::ColdAuto
+            | Check::Simulate
+            | Check::Generate => Self {
                 pass_depth: true,
                 trace: true,
                 invariant: true,
@@ -535,15 +545,6 @@ impl Rules {
                 invariant: false,
                 violations: false,
             },
-            // the zero-rustc backend drives the same host search as the rustc runner
-            Check::Jit | Check::Interp | Check::ColdAuto | Check::Simulate | Check::Generate => {
-                Self {
-                    pass_depth: true,
-                    trace: true,
-                    invariant: true,
-                    violations: false,
-                }
-            }
         }
     }
 }
@@ -598,6 +599,15 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         return CheckResult::Mismatch {
             mismatches: vec![mismatch(
                 Field::InitEncoding,
+                reference.outcome.to_string(),
+                ws.detail.clone(),
+            )],
+        };
+    }
+    if ws.outcome == Outcome::Rejected && reference.outcome.answered() {
+        return CheckResult::Mismatch {
+            mismatches: vec![mismatch(
+                Field::Verdict,
                 reference.outcome.to_string(),
                 ws.detail.clone(),
             )],
@@ -776,7 +786,7 @@ pub struct DiffArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
     pub min_compared: u64,
     /// The smallest share, in percent, of the specs a mandatory check ran on that it must
-    /// compare (default 25 for mixed failures, 50 otherwise)
+    /// compare (default 25 for mixed-failures continue-tlc, 50 otherwise)
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
     pub min_coverage: Option<u8>,
     /// Checks whose coverage is reported but not enforced. Every other selected check the
@@ -786,13 +796,32 @@ pub struct DiffArgs {
 }
 
 impl DiffArgs {
-    fn threshold(&self) -> Threshold {
-        Threshold {
-            min_compared: self.min_compared,
-            min_coverage_pct: self.min_coverage.unwrap_or(match self.template {
-                Template::MixedFailures => 25,
-                _ => 50,
-            }),
+    fn thresholds(&self) -> Thresholds {
+        Thresholds {
+            standard: Threshold {
+                min_compared: self.min_compared,
+                min_coverage_pct: self.min_coverage.unwrap_or(50),
+            },
+            mixed_continuation: self.template == Template::MixedFailures
+                && self.min_coverage.is_none(),
+        }
+    }
+}
+
+struct Thresholds {
+    standard: Threshold,
+    mixed_continuation: bool,
+}
+
+impl Thresholds {
+    fn for_check(&self, check: Check) -> Threshold {
+        if self.mixed_continuation && check == Check::ContinueTlc {
+            Threshold {
+                min_coverage_pct: 25,
+                ..self.standard
+            }
+        } else {
+            self.standard
         }
     }
 }
@@ -1010,6 +1039,8 @@ impl SpecResult {
 /// One check's accounting across a campaign
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CheckSummary {
+    /// The effective threshold for this check
+    pub threshold: Threshold,
     pub mode: ModeSpec,
     /// Whether the campaign fails when this check falls short of the threshold
     pub mandatory: bool,
@@ -1036,10 +1067,10 @@ pub struct Accounting {
 }
 
 impl Accounting {
-    pub fn of(
+    fn of(
         checks: &[Check],
         mandatory: &BTreeSet<Check>,
-        threshold: Threshold,
+        thresholds: Thresholds,
         results: &[SpecResult],
     ) -> Self {
         let mut per_check: BTreeMap<Check, CheckSummary> = checks
@@ -1049,6 +1080,7 @@ impl Accounting {
                     c,
                     CheckSummary {
                         mode: c.mode(),
+                        threshold: thresholds.for_check(c),
                         mandatory: mandatory.contains(&c),
                         outcomes: Tally::default(),
                         reasons: BTreeMap::new(),
@@ -1084,7 +1116,7 @@ impl Accounting {
                 ));
             }
             if s.mandatory {
-                s.shortfall = threshold.shortfall(&s.outcomes);
+                s.shortfall = s.threshold.shortfall(&s.outcomes);
                 if let Some(why) = &s.shortfall {
                     failures.push(format!("{} (mandatory): {why}", c.label()));
                 }
@@ -1094,7 +1126,7 @@ impl Accounting {
             failures.push("no comparisons across the selected checks".into());
         }
         Self {
-            threshold,
+            threshold: thresholds.standard,
             per_check,
             comparisons,
             failures,
@@ -1564,7 +1596,7 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         let _ = fs::remove_dir_all(&work);
     }
     let mandatory = mandatory_checks(a.template, &checks, &a.optional_checks);
-    let accounting = Accounting::of(&checks, &mandatory, a.threshold(), &results);
+    let accounting = Accounting::of(&checks, &mandatory, a.thresholds(), &results);
     let summary = summarize(
         a.template,
         seed,
@@ -2069,11 +2101,46 @@ mod tests {
         }
     }
 
-    fn threshold() -> Threshold {
-        Threshold {
-            min_compared: 1,
-            min_coverage_pct: 50,
+    fn threshold() -> Thresholds {
+        Thresholds {
+            standard: Threshold {
+                min_compared: 1,
+                min_coverage_pct: 50,
+            },
+            mixed_continuation: false,
         }
+    }
+
+    #[test]
+    fn mixed_continuation_alone_has_a_lower_default() {
+        let policy = Thresholds {
+            mixed_continuation: true,
+            ..threshold()
+        };
+        assert_eq!(policy.for_check(Check::ContinueTlc).min_coverage_pct, 25);
+        for check in [Check::Bfs, Check::Jit, Check::Interp, Check::ColdAuto] {
+            assert_eq!(policy.for_check(check).min_coverage_pct, 50);
+        }
+    }
+
+    #[test]
+    fn compatibility_rejection_needs_a_reference_for_a_mismatch() {
+        let ws = run(Outcome::Rejected, None, None);
+        let check = Check::ContinueTlc;
+        let compare_with = |outcome| {
+            compare(
+                check,
+                &Rules::for_check(check),
+                &run(outcome, None, None),
+                &ws,
+            )
+            .terminal()
+        };
+        assert_eq!(
+            compare_with(Outcome::Unanswered(Unanswered::Tlc)),
+            Terminal::NoReference
+        );
+        assert_eq!(compare_with(Outcome::Pass), Terminal::Mismatched);
     }
 
     #[test]

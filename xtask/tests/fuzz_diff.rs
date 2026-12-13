@@ -7,9 +7,10 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use xtask::fuzz::diff::coverage::Terminal;
 use xtask::fuzz::diff::{self, Case, Check, CheckResult, Oracles, Session};
 use xtask::fuzz::minimize;
-use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, WsMode};
+use xtask::fuzz::oracle::{CpuBackend, Outcome, Stats, TlcMode, Walk, WsMode};
 use xtask::fuzz::spec::{Action, Cmp, Expr, Init, Kind, Spec, Update, Var};
 use xtask::fuzz::templates::Template;
 
@@ -326,8 +327,7 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
     let scratch = tempfile::tempdir().unwrap();
     let oracles = oracles(&scratch.path().join("cache"));
     for t in Template::ADVERSARIAL {
-        // Temporal phase/classification and folding parity fixes land separately; keep
-        // `temporal` out of the strict agreement assertion until those fixes are merged.
+        // temporal cases and seeded walks have their own oracle tests below
         if matches!(t, Template::Temporal | Template::SimulationOrder) {
             continue;
         }
@@ -351,12 +351,27 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
             }
             // `--compact` and `--spill` refuse any cfg with a VIEW before they run
             let view = features.iter().any(|f| f.starts_with("view"));
-            for check in [Check::Spill, Check::Jit] {
+            let checks = match t {
+                Template::ContinuedDeadlock
+                | Template::StatementCache
+                | Template::CommunityIo
+                | Template::MixedFailures => t.default_checks(),
+                _ => vec![Check::Spill, Check::Jit],
+            };
+            for check in checks {
                 if t.skip_reason(check).is_some() || (view && check == Check::Spill) {
                     continue;
                 }
+                let result = s.check(check).unwrap();
+                if check == Check::ContinueTlc
+                    && (features.contains(&"action_property")
+                        || features.contains(&"postcondition"))
+                {
+                    assert_eq!(result.terminal(), Terminal::Unsupported, "{result:?}");
+                    continue;
+                }
                 assert_eq!(
-                    s.check(check).unwrap(),
+                    result,
                     CheckResult::Agree,
                     "{} seed {seed} {}",
                     t.label(),
@@ -373,28 +388,39 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
 }
 
 #[test]
-fn seeded_walks_compare_the_ordered_counterexample() {
+fn seeded_walks_compare_counterexamples_and_distinguish_stops() {
     let scratch = tempfile::tempdir().unwrap();
     let oracles = oracles(&scratch.path().join("cache"));
-    let (case, _) = (0..100)
-        .map(|seed| Case::generate(Template::SimulationOrder, seed))
-        .find(|(_, features)| features.contains(&"ordered_trace"))
-        .unwrap();
-    case.write(scratch.path()).unwrap();
-    let mut session = Session::for_spec(&oracles, scratch.path(), 3);
-    for check in Template::SimulationOrder.default_checks() {
-        assert_eq!(
-            session.check(check).unwrap(),
-            CheckResult::Agree,
-            "{check:?}"
+    for (index, feature, expected) in [
+        (0, "live_deadlock", Terminal::Matched),
+        (1, "random_element", Terminal::Unsupported),
+        (2, "successor_order", Terminal::Refused),
+        (6, "ordered_trace", Terminal::Matched),
+        (8, "walk_deadlock", Terminal::Matched),
+        (11, "bounded_walk", Terminal::Matched),
+    ] {
+        let (case, features) = Case::generate(
+            Template::SimulationOrder,
+            xtask::fuzz::spec::spec_seed(17, index),
         );
+        assert_eq!(features, [feature]);
+        case.write(scratch.path()).unwrap();
+        let mut session = Session::for_spec(&oracles, scratch.path(), 3);
+        for check in Template::SimulationOrder.default_checks() {
+            let result = session.check(check).unwrap();
+            assert_eq!(
+                result.terminal(),
+                expected,
+                "{check:?} {feature}: {result:?}"
+            );
+        }
+        if feature == "ordered_trace" {
+            let run = session.tlc(TlcMode::Walk(Walk::Simulate)).unwrap();
+            assert_eq!(run.outcome, Outcome::Invariant("First".into()));
+            assert_eq!(run.states.len(), 3);
+            assert_eq!(run.generated, Some(3));
+        }
     }
-    let run = session
-        .tlc(TlcMode::Walk(xtask::fuzz::oracle::Walk::Simulate))
-        .unwrap();
-    assert_eq!(run.outcome, Outcome::Invariant("First".into()));
-    assert_eq!(run.states.len(), 3);
-    assert_eq!(run.generated, Some(3));
 }
 
 #[test]

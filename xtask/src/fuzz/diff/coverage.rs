@@ -19,8 +19,7 @@ pub enum Terminal {
     Matched,
     /// Both sides answered and something differed, or warpspec faulted: a candidate bug
     Mismatched,
-    /// warpspec gave no answer it stands behind: a refusal, an encoding stop, a model the
-    /// asked-for backend cannot lower
+    /// warpspec stopped without a verdict, such as on an encoding limit or uncertain replay
     Refused,
     /// The requested backend or mode cannot run this model
     Unsupported,

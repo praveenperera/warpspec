@@ -36,6 +36,8 @@ pub enum Outcome {
     EvalError(Option<u8>),
     /// warpspec itself failed: a crash, a build error, output it should not give. A bug
     Fault,
+    /// The compatibility command rejected the module or configuration
+    Rejected,
     /// No answer to compare: why
     Unanswered(Unanswered),
 }
@@ -55,7 +57,7 @@ pub enum Unanswered {
     Timeout,
     /// TLC rejected the spec or crashed
     Tlc,
-    /// The asked-for zero-rustc CPU backend cannot lower or compile the model
+    /// A backend, mode or operation explicitly unsupported for this spec
     Backend,
 }
 
@@ -70,6 +72,7 @@ impl Outcome {
             Outcome::Assumption => "assumption",
             Outcome::EvalError(_) => "eval_error",
             Outcome::Fault => "fault",
+            Outcome::Rejected => "rejected",
             Outcome::Unanswered(u) => match u {
                 Unanswered::Encoding => "encoding",
                 Unanswered::InitEncoding => "encoding_init",
@@ -82,7 +85,7 @@ impl Outcome {
     }
 
     pub fn answered(&self) -> bool {
-        !matches!(self, Outcome::Unanswered(_))
+        !matches!(self, Outcome::Unanswered(_) | Outcome::Rejected)
     }
 
     /// The TLC evaluation exit code, when this outcome is a coded evaluation error
@@ -598,12 +601,17 @@ impl Warpspec {
             .env_remove("WARPSPEC_TEST_CACHE_DIR")
             .env_remove("WARPSPEC_CACHE_DIR")
             .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_RACE")
+            .env_remove("WARPSPEC_TIER0_MAX_MS")
+            .env_remove("WARPSPEC_TIER0_MAX_STATES")
+            .env_remove("WARPSPEC_CACHE_MAX")
+            .env_remove("WARPSPEC_CODE_CACHE_MAX")
             .env_remove("WARPSPEC_CPU_BACKEND");
         if let Some(compat) = mode.compatibility() {
             cmd.arg("tlc")
                 .args(["-workers", "1", "-config"])
                 .arg(format!("{module}.cfg"))
-                .env("WARPSPEC_CACHE_DIR", &self.cache_dir);
+                .env("WARPSPEC_CACHE_DIR", dir.join("compat-cache"));
             match compat {
                 TlcMode::Walk(walk) => walk.configure(&mut cmd),
                 _ => {
@@ -702,7 +710,12 @@ fn unsupported(message: &str) -> bool {
         "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own",
     ]
     .iter()
-    .any(|prefix| message.starts_with(prefix))
+    .any(|prefix| {
+        message.starts_with(prefix)
+            || message
+                .match_indices(": ")
+                .any(|(index, _)| message[index + 2..].starts_with(prefix))
+    })
 }
 
 fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcMode) -> Run {
@@ -710,6 +723,7 @@ fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcM
     if matches!(run.outcome, Outcome::Unanswered(_)) {
         let message = run.detail.strip_prefix("Error: ").unwrap_or(&run.detail);
         run.outcome = match code {
+            Some(150 | 151) => Outcome::Rejected,
             Some(1)
                 if sound_runner_refusal(message)
                     || message.starts_with(
@@ -968,13 +982,19 @@ mod tests {
     #[test]
     fn seeded_stops_are_not_answers_or_crashes() {
         let mode = TlcMode::Walk(Walk::Generate);
+        for code in [150, 151] {
+            assert_eq!(
+                parse_compatibility("Error: rejected", "", Some(code), mode).outcome,
+                Outcome::Rejected
+            );
+        }
         for (message, expected) in [
             (
                 "Error: warpspec does not reproduce the draws of TLC's simulator for -seed: ambiguous",
                 Outcome::Unanswered(Unanswered::Refused),
             ),
             (
-                "Error: RandomElement needs a new value each time",
+                "Error: invariant Inv: RandomElement needs a new value each time",
                 Outcome::Unanswered(Unanswered::Backend),
             ),
             ("Error: runner crashed", Outcome::Fault),
