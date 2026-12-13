@@ -174,7 +174,7 @@ enum Global<'a> {
         def: &'a Def,
         module: &'a str,
         substituted: bool,
-        over: Overridden<'a>,
+        over: Overridden<&'a str>,
     },
 }
 
@@ -221,9 +221,37 @@ impl<'a> Host<'a> {
     }
 
     fn global(&self, m: &'a str, n: &'a str) -> Option<Global<'a>> {
-        let resolved: &'static ResolvedOverride =
-            Box::leak(Box::new(self.procs.resolve_in_name(m, n)));
-        let over = Overridden::of(resolved);
+        let resolved = self.procs.resolve_in_name(m, n);
+        let over = Overridden::of(&resolved, |y| {
+            let sym = self.scopes.resolve_symbol(self.root(), y)?;
+            (sym.kind == SymKind::Definition
+                && !sym.standard
+                && !self.held.contains(y)
+                && !matches!(
+                    self.procs.resolve_in_name(self.root(), y),
+                    ResolvedOverride::Cfg(OverrideEntry {
+                        kind: OverrideKind::Value(_),
+                        ..
+                    })
+                ))
+            .then(|| keep(y))
+        });
+        if let Overridden::Replaced(y) = over {
+            let target = self.scopes.resolve_symbol(self.root(), y)?;
+            let module = keep(target.node.origin_module());
+            let kind = if n.contains('!') {
+                self.scopes.resolve_qualified(m, n)?.1.kind
+            } else {
+                self.scopes.resolve_symbol(m, n)?.kind
+            };
+            return Some(Global::Def {
+                kind,
+                def: self.def_in(module, y),
+                module,
+                substituted: matches!(target.body, Node::Copied { .. }),
+                over,
+            });
+        }
         if n.contains('!') {
             let (op, sym) = self.scopes.resolve_qualified(m, n)?;
             let inst = n.split('!').next().unwrap();
@@ -251,13 +279,6 @@ impl<'a> Host<'a> {
         let sym = self.scopes.resolve_symbol(m, n)?;
         Some(match (sym.kind, over) {
             (SymKind::Variable, _) => Global::Variable,
-            (SymKind::Constant, Overridden::Replaced(y)) => Global::Def {
-                kind: sym.kind,
-                def: self.def_in(self.root(), y),
-                module: self.root(),
-                substituted: false,
-                over,
-            },
             (SymKind::Constant, _) => Global::Constant(self.constant(n)),
             (SymKind::Definition, _) => {
                 let origin = keep(sym.node.origin_module());
@@ -360,12 +381,7 @@ impl<'a> Host<'a> {
             Some(Global::Variable) => throws(format!("the variable {n} read with no state")),
             Some(Global::Constant(Some(v))) => Ok(v),
             Some(Global::Constant(None)) => throws(format!("the constant {n} has no value")),
-            Some(Global::Def {
-                def, module, over, ..
-            }) => match over {
-                Overridden::Replaced(y) => call(self.def_in(self.root(), y), Env::top(self.root())),
-                _ => call(def, Env::top(module)),
-            },
+            Some(Global::Def { def, module, .. }) => call(def, Env::top(module)),
             None => throws(format!("unknown name {n}")),
         }
     }
@@ -446,6 +462,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
     type Op = String;
     type Fault = String;
     type Domain = Domain<'a>;
+    const MAX_SPLIT_WORK: usize = 16_384;
 
     fn lookup(&self, n: &'a str, env: &Env<'a>) -> Lookup<'a, Env<'a>, String> {
         match env.local(n) {
@@ -505,7 +522,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
         };
         match over {
             Overridden::Opaque => Lookup::Opaque(written),
-            Overridden::Replaced(y) => Lookup::Def(callee(y, def, module, false)),
+            Overridden::Replaced(y) => Lookup::Def(callee(y, def, module, substituted)),
             Overridden::AsWritten if self.held.contains(n) => Lookup::Opaque(written),
             Overridden::AsWritten => Lookup::Def(callee(n, def, module, substituted)),
         }
@@ -1096,16 +1113,19 @@ fn override_resolution_maps_onto_lookup() {
         })
     };
     let replaced = entry(OverrideKind::Replace("Y".into()));
-    assert_eq!(Overridden::of(&replaced), Overridden::Replaced("Y"));
+    assert_eq!(
+        Overridden::of(&replaced, |y| Some(y.to_owned())),
+        Overridden::Replaced("Y".to_owned())
+    );
     let valued = entry(OverrideKind::Value(CfgValue::Int(1)));
-    assert_eq!(Overridden::of(&valued), Overridden::Opaque);
+    assert_eq!(Overridden::of(&valued, |_| None::<()>), Overridden::Opaque);
     let java = ResolvedOverride::JavaStandard {
         module: "Sequences".into(),
         name: "Len".into(),
     };
-    assert_eq!(Overridden::of(&java), Overridden::Opaque);
+    assert_eq!(Overridden::of(&java, |_| None::<()>), Overridden::Opaque);
     assert_eq!(
-        Overridden::of(&ResolvedOverride::SpecBody),
+        Overridden::of(&ResolvedOverride::SpecBody, |_| None::<()>),
         Overridden::AsWritten
     );
     assert_eq!(
@@ -1188,6 +1208,48 @@ fn wrong_domain_count_is_a_refusal() {
         SplitError::Refused(Refusal::DomainCount {
             bounds: 1,
             domains: 0
+        })
+    );
+}
+
+#[test]
+fn recursive_whole_call_uses_the_enclosing_formals() {
+    let decls =
+        with_base("RECURSIVE R(_)\nR(n) == (n = 0 /\\ x' = 1) \\/ (\\E i \\in 1..n : R(x))");
+    let run = run_with(&decls, "R(1)", &[], "", &[]);
+    assert_eq!(
+        run.actions.unwrap(),
+        strs(&["R(1)", "R(1) @1 [state argument 0]"])
+    );
+}
+
+#[test]
+fn replacement_uses_the_installed_object() {
+    let decls = with_base("X(n) == A\nY(n) == C \\/ D");
+    let run = run_with(&decls, "X(1)", &[], "CONSTANT X <- Y\n", &[]);
+    assert_eq!(run.actions.unwrap(), strs(&["C", "D"]));
+    let decls = format!("CONSTANT Flag\n{BASE}\nX == A \\/ C");
+    let run = run_with(
+        &decls,
+        "X",
+        &[],
+        "CONSTANT Flag = FALSE\nCONSTANT X <- Flag\n",
+        &[],
+    );
+    assert_eq!(run.actions.unwrap(), strs(&["X [opaque]"]));
+}
+
+#[test]
+fn exponential_disjunctions_stop_before_materializing_every_path() {
+    let mut decls = with_base("D0 == x' = 0");
+    for i in 0..30 {
+        decls.push_str(&format!("\nD{} == D{i} \\/ D{i}", i + 1));
+    }
+    let run = run_with(&decls, "D30", &[], "", &[]);
+    assert_eq!(
+        run.actions.unwrap_err(),
+        SplitError::Refused(Refusal::WorkLimit {
+            limit: Host::MAX_SPLIT_WORK
         })
     );
 }

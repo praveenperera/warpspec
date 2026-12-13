@@ -62,6 +62,9 @@ pub trait ActionHost<'a> {
     /// A resettable cursor over one bound's domain
     type Domain;
 
+    /// Maximum actions plus copied path steps, including work later rolled back
+    const MAX_SPLIT_WORK: usize = 1_000_000;
+
     /// What `name` stands for in `env`, as TLC's `Tool.lookup(opNode, con, false)` finds it
     /// after the cfg and Java overrides are installed
     fn lookup(&self, name: &'a str, env: &Self::Env) -> Lookup<'a, Self::Env, Self::Op>;
@@ -197,22 +200,25 @@ pub enum Body<'a> {
 /// What the cfg or a Java method makes a name to the split, where `SpecProcessor` resolved the
 /// name to `r`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Overridden<'r> {
+pub enum Overridden<D> {
     /// A value or a Java method: [`Lookup::Opaque`]
     Opaque,
     /// `X <- Y`: [`Lookup::Def`] of the root module's `Y`, with `X` as [`Callee::written`]
-    Replaced(&'r str),
+    Replaced(D),
     /// The declaration as the spec wrote it
     AsWritten,
 }
 
-impl<'r> Overridden<'r> {
-    /// What `r` makes the name it resolved
-    pub fn of(r: &'r ResolvedOverride) -> Self {
+impl<D> Overridden<D> {
+    /// Resolve a replacement through TLC's installed root table. Return Some for a
+    /// definition and None for a value or Java method
+    pub fn of(r: &ResolvedOverride, definition: impl FnOnce(&str) -> Option<D>) -> Self {
         match r {
             ResolvedOverride::Cfg(e) => match &e.kind {
                 OverrideKind::Value(_) => Overridden::Opaque,
-                OverrideKind::Replace(y) => Overridden::Replaced(y),
+                OverrideKind::Replace(y) => {
+                    definition(y).map_or(Overridden::Opaque, Overridden::Replaced)
+                }
             },
             ResolvedOverride::JavaStandard { .. } => Overridden::Opaque,
             ResolvedOverride::SpecBody => Overridden::AsWritten,
@@ -322,16 +328,13 @@ pub struct Action<'a, E, V, O, F> {
     pub stop: Stop<F>,
 }
 
-impl<'a, E, V, O, F> Action<'a, E, V, O, F> {
-    /// The values of the arguments of the call whose definition names the action, which a
-    /// trace lists after the name; none where the name is the one the split started with or a
-    /// call kept whole
+impl<'a, E, V, O: PartialEq, F> Action<'a, E, V, O, F> {
+    /// The nearest bindings of the naming definition's formals, by definition identity.
+    /// A recursive call kept whole can still see an enclosing call's bindings
     pub fn name_args(&self) -> Option<&[V]> {
-        if self.stop.whole_call() {
-            return None;
-        }
+        let name = self.name.as_ref()?;
         self.path.iter().rev().find_map(|s| match s {
-            Step::Call { args, .. } => Some(args.as_slice()),
+            Step::Call { op, args } if op == name => Some(args.as_slice()),
             _ => None,
         })
     }
@@ -360,6 +363,8 @@ pub enum SplitError<F> {
 pub enum Refusal<F> {
     /// The call exceeds warpspec's conservative depth limit, not the JVM stack limit
     TooDeep { name: String },
+    /// Copying another action and its path would exceed the host's work limit
+    WorkLimit { limit: usize },
     /// The host did not provide exactly one cursor per bound
     DomainCount { bounds: usize, domains: usize },
     /// A previously nonempty cursor had no first member after reset
@@ -386,6 +391,7 @@ pub fn split<'a, H: ActionHost<'a>>(
 ) -> Result<Vec<HostAction<'a, H>>, SplitError<H::Fault>> {
     let mut walk = Walk {
         host,
+        remaining: H::MAX_SPLIT_WORK,
         out: Vec::new(),
         path: Vec::new(),
     };
@@ -420,6 +426,7 @@ impl<F> From<HostError<F>> for Abort<F> {
 
 struct Walk<'a, 'h, H: ActionHost<'a>> {
     host: &'h mut H,
+    remaining: usize,
     out: Vec<HostAction<'a, H>>,
     path: Vec<Step<'a, H::Value, H::Op>>,
 }
@@ -436,10 +443,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
     ) -> Done<H::Fault> {
         match body {
             Body::Plain(e) => self.actions(e, env, name, depth),
-            Body::Substituted(e) => {
-                self.push(e, env, name.clone(), Stop::Substituted);
-                Ok(())
-            }
+            Body::Substituted(e) => self.push(e, env, name.clone(), Stop::Substituted),
         }
     }
 
@@ -485,10 +489,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
             Ast::Num(_) | Ast::Str(_) | Ast::At | Ast::Lambda(..) => {
                 Err(Abort::Throw(Thrown::NotBoolean))
             }
-            _ => {
-                self.push(e, env, name.clone(), Stop::Form);
-                Ok(())
-            }
+            _ => self.push(e, env, name.clone(), Stop::Form),
         }
     }
 
@@ -507,8 +508,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         match self.exists_split(e, bounds, body, env, name, depth) {
             Err(Abort::Throw(t)) => {
                 self.out.truncate(mark);
-                self.push(e, env, name.clone(), Stop::ExistsThrew(t));
-                Ok(())
+                self.push(e, env, name.clone(), Stop::ExistsThrew(t))
             }
             done => done,
         }
@@ -533,8 +533,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         let mut current = Vec::with_capacity(bounds.len());
         for domain in &mut domains {
             let Some(value) = self.host.next_member(domain)? else {
-                self.push(e, env, name.clone(), Stop::EmptyDomain);
-                return Ok(());
+                return self.push(e, env, name.clone(), Stop::EmptyDomain);
             };
             current.push(value);
         }
@@ -585,8 +584,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
     ) -> Done<H::Fault> {
         let (written, stop) = match self.host.lookup(n, env) {
             Lookup::BuiltIn => {
-                self.push(e, env, name.clone(), Stop::Form);
-                return Ok(());
+                return self.push(e, env, name.clone(), Stop::Form);
             }
             Lookup::Opaque(written) => (written, Stop::Opaque),
             Lookup::Def(callee) => {
@@ -612,10 +610,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
             }
         };
         match written {
-            Written::Definition(op) => {
-                self.push(e, env, Some(op), stop);
-                Ok(())
-            }
+            Written::Definition(op) => self.push(e, env, Some(op), stop),
             Written::NotDefinition => Err(Abort::Throw(Thrown::NotDefinition {
                 name: n.to_string(),
             })),
@@ -680,7 +675,19 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
         done
     }
 
-    fn push(&mut self, pred: &'a Ast, env: &H::Env, name: Option<H::Op>, stop: Stop<H::Fault>) {
+    fn push(
+        &mut self,
+        pred: &'a Ast,
+        env: &H::Env,
+        name: Option<H::Op>,
+        stop: Stop<H::Fault>,
+    ) -> Done<H::Fault> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1 + self.path.len())
+            .ok_or(Abort::Refuse(Refusal::WorkLimit {
+                limit: H::MAX_SPLIT_WORK,
+            }))?;
         self.out.push(Action {
             pred,
             env: env.clone(),
@@ -688,6 +695,7 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
             path: self.path.clone(),
             stop,
         });
+        Ok(())
     }
 }
 
