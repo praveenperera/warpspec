@@ -19,7 +19,7 @@ pub struct Evidence {
     states: Vec<State>,
     pub(super) prints: Vec<String>,
     post_prints: Vec<String>,
-    postcondition_failure: Option<(String, String)>,
+    pub(crate) postcondition_failure: Option<(String, String)>,
     pub(super) passed_posts: Vec<String>,
 }
 

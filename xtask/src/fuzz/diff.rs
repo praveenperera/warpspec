@@ -642,7 +642,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     let stopped = |r: &Run| matches!(r.outcome, Outcome::EvalError(_) | Outcome::Assumption);
     let full_search = (rules.violations && !stopped(reference) && !stopped(ws))
         || (same
-            && (reference.outcome == Outcome::Pass
+            && (matches!(reference.outcome, Outcome::Pass | Outcome::Postcondition)
                 || (matches!(reference.outcome, Outcome::Temporal(_)) && !reference.finite_trace)));
     if reference.effects != ws.effects {
         out.push(mismatch(
@@ -692,6 +692,15 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         }
     }
     if same {
+        if reference.outcome == Outcome::Postcondition
+            && reference.evidence.postcondition_failure != ws.evidence.postcondition_failure
+        {
+            out.push(mismatch(
+                Field::Invariant,
+                format!("{:?}", reference.evidence.postcondition_failure),
+                format!("{:?}", ws.evidence.postcondition_failure),
+            ));
+        }
         if let (Outcome::EvalError(Some(a)), Outcome::EvalError(Some(b))) =
             (&reference.outcome, &ws.outcome)
             && a != b
@@ -1901,6 +1910,36 @@ mod tests {
             panic!("accepted a different middle state")
         };
         assert_eq!(mismatches[0].field, Field::Trace);
+    }
+
+    #[test]
+    fn a_failed_postcondition_still_requires_search_depth() {
+        use crate::fuzz::oracle::{parse_tlc, parse_warpspec};
+
+        let reference = parse_tlc(
+            "Error: Postcondition Post at line 7 is false.\n\
+             6 states generated, 1 distinct states found, 0 states left on queue.\n\
+             The depth of the complete state graph search is 1.\n",
+            Some(10),
+            TlcMode::Bfs,
+        );
+        assert_eq!(reference.outcome, Outcome::Postcondition);
+        let mut report = json!({
+            "result":"violation","exit_code":10,"cpu_backend":"rustc",
+            "stats":{"generated":6,"distinct":1,"depth":1},
+            "violation":{"kind":"postcondition","property":"Post"},
+            "postcondition":{"checked":[{"kind":"postcondition","name":"Post","outcome":"false"}]}
+        });
+        let check = |report: &serde_json::Value| {
+            let ws = parse_warpspec(&report.to_string(), Some(10), CpuBackend::Rustc);
+            compare(Check::Bfs, &Rules::for_check(Check::Bfs), &reference, &ws)
+        };
+        assert_eq!(check(&report), CheckResult::Agree);
+        report["stats"].as_object_mut().unwrap().remove("depth");
+        let CheckResult::Mismatch { mismatches } = check(&report) else {
+            panic!("accepted missing depth")
+        };
+        assert_eq!(mismatches[0].field, Field::Depth);
     }
 
     #[test]

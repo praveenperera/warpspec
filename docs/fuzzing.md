@@ -227,7 +227,7 @@ Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `s
 
 Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If the replay tool cannot run the check, the comparison has no reference.
 
-Completed breadth-first searches, including liveness checks, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
+Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 

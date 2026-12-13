@@ -40,6 +40,8 @@ pub enum Outcome {
     Deadlock,
     /// An ASSUME was false (TLC exit 10)
     Assumption,
+    /// A postcondition failed after the search (also TLC exit 10)
+    Postcondition,
     /// An expression failed to evaluate, with TLC's exit code when reported (14, 75..=77, 255)
     EvalError(Option<u8>),
     /// warpspec itself failed: a crash, a build error, output it should not give. A bug
@@ -78,6 +80,7 @@ impl Outcome {
             Outcome::Temporal(_) => "temporal",
             Outcome::Deadlock => "deadlock",
             Outcome::Assumption => "assumption",
+            Outcome::Postcondition => "postcondition",
             Outcome::EvalError(_) => "eval_error",
             Outcome::Fault => "fault",
             Outcome::Rejected => "rejected",
@@ -575,6 +578,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
             None => Outcome::Pass,
         },
         (_, Some(0)) => Outcome::Pass,
+        (_, Some(10)) if evidence.postcondition_failure.is_some() => Outcome::Postcondition,
         (_, Some(10)) => Outcome::Assumption,
         (_, Some(11)) => Outcome::Deadlock,
         (_, Some(12)) => match errors.first() {
@@ -912,6 +916,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     let outcome = match report.result.as_str() {
         "ok" => Outcome::Pass,
         "violation" => match (report.exit_code, report.violation) {
+            (10, Some(v)) if v.kind.as_deref() == Some("postcondition") => Outcome::Postcondition,
             (12, Some(v)) => Outcome::Invariant(v.property.unwrap_or_default()),
             (13, Some(v)) => Outcome::Temporal(v.property.unwrap_or_default()),
             _ => Outcome::Fault,
