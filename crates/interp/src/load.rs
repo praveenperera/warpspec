@@ -108,6 +108,7 @@ pub struct Program {
     pub(crate) spec_checks: Vec<SpecConstant>,
     /// The next-state action
     pub(crate) next: Expr,
+    pub(crate) action_source: crate::action::split::Source,
     /// The cfg's INVARIANTs, in cfg order
     pub(crate) invariants: Vec<(String, Expr)>,
     /// The cfg's INVARIANTs, then its PROPERTYs, that are constant definitions TLC computes
@@ -880,6 +881,7 @@ fn load_inner(
         instance_params: HashMap::new(),
         let_inst_subs: HashSet::new(),
         let_substituted_copies: HashSet::new(),
+        substituted_copies: HashSet::new(),
     };
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
@@ -1007,6 +1009,7 @@ fn load_inner(
     loader.substitutions = substitutions;
     loader.let_inst_subs = let_inst_subs;
     loader.let_substituted_copies = let_substituted_copies;
+    loader.substituted_copies = scope.substituted_copies;
     loader.parsed = parsed_modules(&checked);
     let mut prog = loader.finish(&cfg, opts, &fresh)?;
     if interner_names.is_none()
@@ -1093,6 +1096,7 @@ struct LoadScope<'s> {
     /// Names of `LET` `INSTANCE` expanded definitions whose instantiated module declares
     /// constants or variables (which TLC wraps in a `SubstInNode` and does not split as actions)
     let_substituted_copies: HashSet<String>,
+    substituted_copies: HashSet<String>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -1144,6 +1148,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
     // the definitions an expansion copied from the instantiated modules, whose symbols are
     // resolved there already
     let mut copied: Vec<Range<usize>> = Vec::new();
+    let mut wrapped_actions = Vec::new();
     // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
     let mut imported: Vec<String> = Vec::new();
     for inst in m.instances.clone() {
@@ -1206,6 +1211,9 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                 let substitutes = group
                     .iter()
                     .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
+                if substitutes {
+                    wrapped_actions.push(start + subs..start + x.defs.len());
+                }
                 let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
                 if prefix.is_empty() {
                     let copied_in: HashMap<String, String> = x.copied_by.into_iter().collect();
@@ -1308,6 +1316,11 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         a.expr = lower::resolve_symbols(&a.expr, &user);
     }
     expand_let_instances(scope, &mut m);
+    for range in wrapped_actions {
+        scope
+            .substituted_copies
+            .extend(m.defs[range].iter().map(|d| d.name.clone()));
+    }
     out.push(m);
     Ok(())
 }
@@ -1750,6 +1763,7 @@ struct Loader<'a> {
     /// Names of `LET` `INSTANCE` expanded definitions whose instantiated module declares
     /// constants or variables
     let_substituted_copies: HashSet<String>,
+    substituted_copies: HashSet<String>,
     standard: StandardScope,
     interner: Interner,
     /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
@@ -1822,6 +1836,7 @@ impl<'a> Loader<'a> {
             substitutions: HashSet::new(),
             let_inst_subs: HashSet::new(),
             let_substituted_copies: HashSet::new(),
+            substituted_copies: HashSet::new(),
             standard,
             interner,
             sany_levels: HashMap::new(),
@@ -3164,6 +3179,7 @@ impl<'a> Loader<'a> {
         let mut fairness = Vec::new();
         let mut spec_init_names: Option<Vec<String>> = None;
         let mut spec_next_name: Option<String> = None;
+        let mut spec_action = None;
         let (init, next) = match (&cfg.specification, &cfg.init, &cfg.next) {
             (Some(s), _, _) => {
                 let (_, d) = self
@@ -3222,6 +3238,7 @@ impl<'a> Loader<'a> {
                     1 => Some(top(inits[0])),
                     _ => Some(Expr::And(inits.into_iter().map(top).collect())),
                 };
+                spec_action = next.cloned();
                 let next_expr = match next {
                     Some(n) => top(n),
                     None => Expr::Lit(Value::FALSE),
@@ -3821,6 +3838,35 @@ impl<'a> Loader<'a> {
             }
         }
 
+        let action_source = crate::action::split::Source {
+            defs: self.defs,
+            spec: spec_action,
+            declared: self
+                .modules
+                .iter()
+                .flat_map(|m| m.constants.iter().cloned())
+                .collect(),
+            substituted: self.substituted_copies,
+            origins: self
+                .modules
+                .iter()
+                .flat_map(|m| {
+                    m.origins
+                        .iter()
+                        .map(|(n, (_, original))| (n.clone(), original.clone()))
+                })
+                .collect(),
+            replacements: cfg
+                .constants
+                .iter()
+                .filter_map(|c| match c {
+                    Constant::Replace { name, by, .. } => {
+                        Some((name.name.clone(), by.name.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        };
         let Loader {
             interner,
             var_names,
@@ -3914,6 +3960,7 @@ impl<'a> Loader<'a> {
         let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         Ok(Program {
+            action_source,
             record_order,
             effects: opts.effects,
             fp: opts.fp,

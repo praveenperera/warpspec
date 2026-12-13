@@ -359,6 +359,9 @@ impl<P: Spec> Expansion<'_, P> {
             NextAfter::Raised { slot: e } => match self.slot(met) {
                 None => Order::Unknown(UNNAMED),
                 Some(f) if f == e => Order::NextFirst,
+                Some(f) if !P::meta().tlc_action_ids.is_empty() => {
+                    if P::meta().action_key(f) == P::meta().action_key(e) { Order::NextFirst } else { Order::Stands(None) }
+                }
                 Some(f) => {
                     let names = P::meta().slot_names;
                     match (names.get(f as usize), names.get(e as usize)) {

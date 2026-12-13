@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 17, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 18, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -34,7 +34,7 @@
  * module's operator raised. Version 16 lets live_atom_fault and overflow_fault flag
  * WS_FAULT_UNDEFINED and appends live_safety_sinks, each safety-temporal check's accepting sink.
  * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. A runner
- * reads all seventeen
+ * reads all eighteen versions. Version 18 adds tlc_action_ids for trace recovery.
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -43,7 +43,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 17u
+#define WS_ABI_VERSION 18u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -340,6 +340,8 @@ typedef struct {
        and mixer unrelated to its, never 0; --fp128 keys on the pair. A model with fingerprint
        and without it runs no --fp128; one without fingerprint needs neither */
     uint64_t (*fingerprint_hi)(void *ctx, const uint64_t *state);
+    /* version 18: ordered TLC action index per slot, empty when unavailable */
+    ws_u32_slice tlc_action_ids;
 } ws_model_vtable;
 
 #endif

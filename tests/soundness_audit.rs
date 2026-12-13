@@ -122,6 +122,9 @@ mod tlc_module_errors;
 #[path = "soundness_audit/domain_forms.rs"]
 mod domain_forms;
 
+#[path = "soundness_audit/action_split.rs"]
+mod action_split;
+
 #[path = "soundness_audit/first_stop.rs"]
 mod first_stop;
 

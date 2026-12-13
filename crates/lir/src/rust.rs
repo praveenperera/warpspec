@@ -107,6 +107,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         pruned_checks: m.pruned_checks || funcs.iter().any(func_has_sink_pruned),
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),
+        tlc_action_ids: m.tlc_action_ids.clone(),
         // the places of the pruned entries go with their codes, which a lowering that leaves
         // the checks out drops
         init_at: {
@@ -854,6 +855,7 @@ struct ModuleCx {
     init_pruned: Vec<u32>,
     /// `INIT_AT`: the places in Init's order of `INIT`'s states, then of `INIT_PRUNED`'s
     init_at: Vec<u32>,
+    tlc_action_ids: Vec<u32>,
     /// The `trace` module's items, when the lowering keeps the checks
     trace_items: Option<Vec<Item>>,
     /// Set while the trace module's decoders lower: their visitor `v` is dropped like
@@ -1630,20 +1632,26 @@ impl ModuleCx {
                 self.init.extend(init);
                 return Ok(());
             }
-            "INIT_AT" => {
+            "INIT_AT" | "TLC_ACTION_IDS" => {
                 let SynExpr::Reference(r) = &*c.expr else {
-                    return Err("INIT_AT is not a slice".into());
+                    return Err(format!("{name} is not a slice"));
                 };
                 if has_any_cfg(expr_attrs(&r.expr)) {
-                    return Err("conditional cfg attribute in INIT_AT is unsupported".into());
+                    return Err(format!(
+                        "conditional cfg attribute in {name} is unsupported"
+                    ));
                 }
                 let SynExpr::Array(a) = &*r.expr else {
-                    return Err("INIT_AT is not a slice".into());
+                    return Err(format!("{name} is not a slice"));
                 };
                 for e in &a.elems {
                     let v = self.eval(e, &T::Int(Int::U32))?;
-                    self.init_at
-                        .push(u32::try_from(v).map_err(|_| "an INIT_AT place out of range")?);
+                    if name == "INIT_AT" {
+                        &mut self.init_at
+                    } else {
+                        &mut self.tlc_action_ids
+                    }
+                    .push(u32::try_from(v).map_err(|_| format!("entry in {name} out of range"))?);
                 }
                 return Ok(());
             }

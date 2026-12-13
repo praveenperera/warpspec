@@ -102,7 +102,6 @@ impl Machine<'_> {
     pub(crate) fn config_field(&self, name: &str) -> R<Value> {
         match self.effects.get() {
             Effects::Run => {}
-            Effects::Label => return Err(Fault::eval("a trace label's argument with an effect")),
             Effects::Deferred(at) => {
                 return Err(Fault::unsupported(format!(
                     "TLCGet(\"config\") in {}",
@@ -206,7 +205,6 @@ impl Machine<'_> {
     pub(crate) fn spec_field(&self, name: &str) -> R<Value> {
         match self.effects.get() {
             Effects::Run => {}
-            Effects::Label => return Err(Fault::eval("a trace label's argument with an effect")),
             Effects::Deferred(at) => {
                 return Err(Fault::unsupported(format!(
                     "TLCGet(\"spec\") in {}",
@@ -331,10 +329,6 @@ impl<'p> Machine<'p> {
         ) {
             match self.effects.get() {
                 Effects::Run => {}
-                // the label goes without its arguments rather than print, set or draw
-                Effects::Label => {
-                    return Err(Fault::eval("a trace label's argument with an effect"));
-                }
                 Effects::Deferred(at) => {
                     return Err(Fault::unsupported(format!("{bi:?} in {}", at.site())));
                 }

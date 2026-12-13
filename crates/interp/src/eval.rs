@@ -692,6 +692,7 @@ pub(crate) type TlcCacheKey = (usize, Value);
 
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
+    pub(crate) actions: std::cell::OnceCell<Vec<crate::action::split::Planned<'p>>>,
     pub prog: &'p Program,
     /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
     pub prints: RefCell<Vec<Vec<String>>>,
@@ -799,8 +800,6 @@ pub enum Stage {
 pub enum Effects {
     /// It runs, as TLC runs it there
     Run,
-    /// A trace label's arguments, which TLC never evaluates, so the label goes without them
-    Label,
     /// Evaluation TLC defers that the interpreter does in full, so the effect would run at
     /// another time or for values TLC never evaluates
     Deferred(Deferral),
@@ -880,6 +879,7 @@ impl<'p> Machine<'p> {
                 .finish()
         });
         Machine {
+            actions: Default::default(),
             prog,
             prints: RefCell::new(Vec::new()),
             regs: RefCell::new(HashMap::new()),

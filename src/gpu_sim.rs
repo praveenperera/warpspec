@@ -386,6 +386,7 @@ mod tests {
             runtime: None,
             pruned: Default::default(),
             init_at: Vec::new(),
+            tlc_action_ids: Vec::new(),
         }
     }
 

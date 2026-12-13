@@ -581,6 +581,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         decode_var: Some(decode_var),
         fingerprint: Some(jit.entry.fingerprint),
         fingerprint_hi: jit.entry.fingerprint_hi,
+        tlc_action_ids: leak_u32s(&image_meta.tlc_action_ids),
         canonicalize: None,
         live_state: jit.live.map(|(state, _)| state),
         live_step: jit.live.map(|(_, step)| step),

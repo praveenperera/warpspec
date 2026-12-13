@@ -119,6 +119,8 @@ impl TracedModel {
     /// Compiles `m`'s traced successors against `hosts`: the checker's runtime, which a model
     /// that calls it needs, and the arena its search was compiled against
     pub fn compile_with(m: &Module, hosts: &crate::Hosts) -> Result<Self, Error> {
+        m.check_action_slots()
+            .map_err(|why| Error::new("TLC_ACTION_IDS", why))?;
         let enabled = m
             .func("enabled")
             .ok_or_else(|| Error::new("enabled", "the model has no such function"))?;

@@ -514,15 +514,12 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         }
         let effects = crate::rt::effects();
         let n = P::successors(&cur, plan.inline, ex);
-        // TLC draws which action to try first and stops at the first with a successor. Slots
-        // split Next at least as finely as TLC's actions, and their names do not tell apart
-        // two of Next's own disjuncts, so with more than one slot a lone successor or error is
-        // the only one TLC can reach whatever its draws, and anything more, or effects, may
-        // be met in another order or not at all.
+        // TLC draws the first action to try. Several slots of one action still run in
+        // generation order before the draw among successors
         // A build that fails, its guard included, is generated before its error, so
         // `generated` counts every successor and error once
         let level = path.len() as u64;
-        let one_action = P::meta().slot_names.len() <= 1;
+        let one_action = P::meta().single_action();
         if plan.generate {
             if plan.refuse_draws {
                 let draw = match ex.generated {

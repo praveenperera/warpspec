@@ -1234,6 +1234,17 @@ fn file_in(m: &Model, r: &Report) -> String {
         names.join(", ")
     )
     .unwrap();
+    let ids = m
+        .slots
+        .iter()
+        .map(|s| s.cx.act.id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        o,
+        "/// Ordered TLC action index of each slot\npub const TLC_ACTION_IDS: &[u32] = &[{ids}];"
+    )
+    .unwrap();
     let acts: Vec<String> = m
         .slots
         .iter()

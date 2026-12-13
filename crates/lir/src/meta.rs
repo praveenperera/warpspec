@@ -65,6 +65,9 @@ pub struct ModelMeta {
     /// `init`; empty when the places are the entries' own indices
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init_at: Vec<u32>,
+    /// Ordered TLC action index per slot, absent in older models
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tlc_action_ids: Vec<u32>,
 }
 
 /// The checks a model makes on the states CONSTRAINT or ACTION_CONSTRAINT prunes, as the
@@ -654,6 +657,7 @@ impl ModelMeta {
                 }),
             },
             init_at: m.init_at.clone(),
+            tlc_action_ids: m.tlc_action_ids.clone(),
         }
     }
 
@@ -886,6 +890,7 @@ mod tests {
             runtime: None,
             pruned: Pruned::None,
             init_at: Vec::new(),
+            tlc_action_ids: Vec::new(),
             symmetry: false,
             view: false,
             view_init_error: false,

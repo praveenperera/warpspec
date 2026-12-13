@@ -2944,9 +2944,6 @@ impl<'p> Machine<'p> {
         if op.reach() != Reach::Pure {
             match self.effects.get() {
                 Effects::Run => {}
-                Effects::Label => {
-                    return Err(Fault::eval("a trace label's argument with an effect"));
-                }
                 Effects::Deferred(at) => {
                     return Err(Fault::unsupported(format!(
                         "{} in {}",

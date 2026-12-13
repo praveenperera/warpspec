@@ -659,20 +659,20 @@ enum Rebuild {
 
 /// Whether TLC hits its `StateVec` cap (`cap` copies in one action, `-maxSetSize`) rebuilding
 /// the step from `e` to `stop_slot`
-fn rebuild_cap<St: Copy, K>(names: &[&str], succs: &[Succ<St, K>], e: &Expanded<K>, stop_slot: Option<u32>, cap: u64) -> Rebuild {
+fn rebuild_cap<St: Copy, K>(meta: &crate::generated::SpecMeta, succs: &[Succ<St, K>], e: &Expanded<K>, stop_slot: Option<u32>, cap: u64) -> Rebuild {
     if e.gen_all <= cap {
         return Rebuild::Clean;
     }
     let reached = |slot: u32| match stop_slot {
-        Some(k) => slot <= k || names.get(slot as usize) == names.get(k as usize),
+        Some(k) => slot <= k || meta.action_key(slot) == meta.action_key(k),
         None => true,
     };
-    let mut by_action: Vec<(&str, u64)> = Vec::new();
+    let mut by_action: Vec<(crate::generated::ActionKey, u64)> = Vec::new();
     for s in succs {
         if !reached(s.slot) {
             continue;
         }
-        let name = names.get(s.slot as usize).copied().unwrap_or("");
+        let name = meta.action_key(s.slot);
         if let Some((_, count)) = by_action.iter_mut().find(|(n, _)| *n == name) {
             *count = count.saturating_add(u64::from(s.mult));
         } else {
@@ -687,7 +687,7 @@ fn rebuild_cap<St: Copy, K>(names: &[&str], succs: &[Succ<St, K>], e: &Expanded<
     // `StateVec`
     let non_failed = e.gen_all.saturating_sub(e.failed);
     if non_failed > cap {
-        let single_action = names.first().is_some_and(|first| names.iter().all(|n| n == first));
+        let single_action = meta.single_action();
         if single_action {
             return Rebuild::TooManyNextStates;
         }
@@ -1102,7 +1102,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
                 o["stopped_bfs"] = at.json();
                 return Ok(merged(o, &d));
             }
-            action_verdict::<P>(out, fail, &from, to, at, keep, behavior, !args.trace.no_trace)
+            action_verdict::<P>(out, fail, &from, to, at, keep, (!args.trace.no_trace).then_some(behavior))
                 .map(|out| merged(out, &d))
                 .map_err(|e| with_diag(e, d, None))
         }
@@ -1125,8 +1125,7 @@ fn action_verdict<P: Spec>(
     to: StepTo<P::St>,
     at: AtStop,
     keep: KeepCallStack,
-    behavior: Result<Vec<P::St>>,
-    trace: bool,
+    behavior: Option<Result<Vec<P::St>>>,
 ) -> Result<Value> {
     let (status, head) = fail.verdict::<P>(|| match to {
         StepTo::Kept(t) => Fault::from_code(P::step_fault(from, &t)),
@@ -1140,7 +1139,7 @@ fn action_verdict<P: Spec>(
     if keep == KeepCallStack::Cleared {
         out["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
     }
-    if trace {
+    if let Some(behavior) = behavior {
         let target = trace::Target::Property(PropertyKind::Action, fail.property::<P>());
         let path = behavior.and_then(|mut states| match to {
             StepTo::Kept(t) => {
@@ -1466,17 +1465,17 @@ fn search<P: Spec>(
                                 }
                             }
                             // TLC rebuilds the trace's last step action by action, so it meets
-                            // a Next failure again unless that is in a later action; slots split
-                            // TLC's actions further but carry their names, so only a later slot
-                            // of another name is surely another action. An error TLC raises
+                            // a Next failure again unless that is in a later action; slots can split
+                            // TLC actions further. Older libraries supply only names,
+                            // so equal names there can be ambiguous. An error TLC raises
                             // there is its own, after the verdict and the states before the step
                             Failure::Deadlock | Failure::Invariant(_) => {
-                                let names = P::meta().slot_names;
+                                let meta = P::meta();
                                 stop.rebuild = match (stop_slot, next_failed) {
                                     (_, NextOverflow::None) => Rebuild::Clean,
                                     (_, NextOverflow::Unknown) => Rebuild::Unknown,
                                     (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })) => {
-                                        let same = slot <= k || names.get(slot as usize) == names.get(k as usize);
+                                        let same = slot <= k || meta.action_key(slot) == meta.action_key(k);
                                         match (same, Raised::of(Some(fault))) {
                                             (false, _) => Rebuild::Clean,
                                             (true, Some(r)) => Rebuild::Raised(r),
@@ -1498,7 +1497,7 @@ fn search<P: Spec>(
                         && stop.rebuild == Rebuild::Clean
                         && matches!(stop.failure, Failure::Invariant(_) | Failure::Action { .. })
                     {
-                        let cap = rebuild_cap(P::meta().slot_names, &chunk.succ[e.first..e.first + e.len], e, stop_slot, max_set_size);
+                        let cap = rebuild_cap(P::meta(), &chunk.succ[e.first..e.first + e.len], e, stop_slot, max_set_size);
                         if cap != Rebuild::Clean {
                             match stop.failure {
                                 Failure::Invariant(_) => stop.rebuild = cap,

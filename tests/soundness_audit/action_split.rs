@@ -1,0 +1,253 @@
+//! Compare startup action boundaries, labels and counts with single-worker TLC
+
+use crate::harness::{AUTO_COLD, counts};
+use crate::support::{check, modes, tlc, write_spec};
+use std::path::Path;
+use std::process::Command;
+
+const ENGINES: [&str; 4] = [AUTO_COLD, "interp", "jit", "rustc"];
+const ORDER: &str = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A(i) == x' = 4
+B(i) == x' = i
+Step(i,j) == x' = 10*i+j
+Empty == \E i \in {} : A(i)
+Next == \/ L:: LET Do(i,j) == Step(i,j) IN \E i,j \in {1,2} : Do(i,j)
+        \/ A(3)
+        \/ A(x)
+        \/ Empty
+Inv == x # 21 /\ x # 12
+====
+"#;
+const CFG: &str = "INIT Init\nNEXT Next\nCONSTANT A <- B\n";
+
+fn java(d: &Path, args: &[&str], exit: i32, expected: &[&str]) {
+    let jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/tla2tools.jar");
+    if !jar.is_file() {
+        return;
+    }
+    let out = Command::new("java")
+        .current_dir(d)
+        .arg("-cp")
+        .arg(jar)
+        .args(["tlc2.TLC", "-workers", "1", "-fp", "0"])
+        .args(args)
+        .arg("M")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(exit), "{text}");
+    for want in expected {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+#[test]
+fn order_and_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (spec, cfg) = write_spec(d, "M", ORDER, CFG);
+    java(
+        d,
+        &["-coverage", "1"],
+        0,
+        &[
+            "37 states generated, 6 distinct states found",
+            "<Step line 7, col 1 to line 7, col 9 of module M>: 4:24",
+            "<Empty line 8, col 1 to line 8, col 5 of module M>: 0:0",
+            "<B line 6, col 1 to line 6, col 4 of module M>: 1:6",
+            "<A line 5, col 1 to line 5, col 4 of module M (11 12 11 15)>: 0:6",
+        ],
+    );
+    for b in ENGINES {
+        let (code, v) = check(&spec, &cfg, b, &["--coverage".into()]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (6, 37, 2), "{b}: {v}");
+        let rows = v["coverage"].as_array().unwrap();
+        for (name, distinct, generated) in
+            [("Step", 4, 24), ("A", 0, 6), ("B", 1, 6), ("Empty", 0, 0)]
+        {
+            assert!(
+                rows.iter().any(|r| r["action"] == name
+                    && r["generated"] == generated
+                    && r["distinct"] == distinct),
+                "{b} {name}: {v}"
+            );
+        }
+    }
+    write_spec(d, "M", ORDER, &format!("{CFG}INVARIANT Inv\n"));
+    java(
+        d,
+        &[],
+        12,
+        &[
+            "State 2: <Step(2,1)",
+            "x = 21",
+            "3 states generated, 3 distinct states found",
+        ],
+    );
+    for b in ENGINES {
+        for extra in modes(d, b)
+            .iter()
+            .take(if matches!(b, "jit" | "rustc") { 3 } else { 1 })
+        {
+            let (code, v) = check(&spec, &cfg, b, extra);
+            assert_eq!(code, Some(12), "{b} {extra:?}: {v}");
+            assert_eq!(v["trace"][1]["action"], "Step", "{b}: {v}");
+            assert_eq!(v["trace"][1]["tla"]["x"], "21", "{b}: {v}");
+        }
+    }
+}
+
+#[test]
+fn same_name_separate_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \/ (x' = 1 \div x)
+Inv == x = 0
+====
+"#;
+    write_spec(d, "M", spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let want = [
+        "State 2: <Next",
+        "x = 1",
+        "2 states generated, 2 distinct states found",
+    ];
+    java(d, &[], 12, &want);
+    for b in ENGINES {
+        let (code, text) = tlc(d, b, &["M"]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        for s in want {
+            assert!(text.contains(s), "{b}: {text}");
+        }
+    }
+}
+
+#[test]
+fn call_retains_prefix_and_quantifier_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let spec = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+A == x' = 1
+K(i) == FALSE
+Twice(F(_)) == A \/ F(x)
+Once == \E b \in {FALSE} : A \/ b
+Next == Twice(K) \/ Once
+====
+"#;
+    let (spec, cfg) = write_spec(d, "M", spec, "INIT Init\nNEXT Next\n");
+    java(
+        d,
+        &["-coverage", "1"],
+        0,
+        &[
+            "7 states generated, 2 distinct states found",
+            "<A line",
+            "<Twice line",
+            "<Once line",
+        ],
+    );
+    for b in ENGINES {
+        let (code, v) = check(&spec, &cfg, b, &["--coverage".into()]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (2, 7, 2), "{b}: {v}");
+        for name in ["A", "Twice", "Once"] {
+            assert!(
+                v["coverage"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["action"] == name && r["generated"] == 2),
+                "{b}: {v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn instance_wrappers_infix_and_predefined_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("P.tla"),
+        r#"---- MODULE P ----
+VARIABLE x
+Inner == x' = 2
+Outer == Inner \/ x' = 3
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("Pure.tla"),
+        r#"---- MODULE Pure ----
+PA == FALSE
+PB(n) == n = 0
+Both(n) == PA \/ PB(n)
+====
+"#,
+    )
+    .unwrap();
+    let spec = r#"---- MODULE M ----
+VARIABLE x
+J == INSTANCE P
+I == INSTANCE Pure
+Init == x = 0
+a ++ b == x' = a \/ x' = b
+Skip == x' = 6
+Next == (1 ++ 4) \/ J!Outer \/ I!Both(1) \/ Skip
+====
+"#;
+    let (spec, cfg) = write_spec(
+        d,
+        "M",
+        spec,
+        "INIT Init\nNEXT Next\nCONSTANT Skip <- FALSE\n",
+    );
+    java(
+        d,
+        &["-coverage", "1"],
+        0,
+        &[
+            "21 states generated, 5 distinct states found",
+            "<J!Outer line",
+            "<++ line",
+            "<PB line",
+            "<PA line",
+            "<Skip line",
+        ],
+    );
+    for b in ENGINES {
+        let (code, v) = check(&spec, &cfg, b, &["--coverage".into()]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (5, 21, 2), "{b}: {v}");
+        for (name, n) in [
+            ("++", 10),
+            ("J!Outer", 10),
+            ("PA", 0),
+            ("PB", 0),
+            ("Skip", 0),
+        ] {
+            assert!(
+                v["coverage"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["action"] == name && r["generated"] == n),
+                "{b}: {v}"
+            );
+        }
+    }
+}

@@ -488,37 +488,14 @@ impl ContinueTracker {
     }
 }
 
-/// Extracts top-level action names from `prog.next` for pre-seeding `--coverage` rows.
-pub(crate) fn next_action_names(prog: &Program) -> Vec<String> {
-    use crate::ir::Expr;
-    fn walk(prog: &Program, e: &Expr, depth: usize, out: &mut Vec<String>) {
-        if depth > 16 {
-            return;
-        }
-        match e {
-            Expr::Or(xs) => {
-                for x in xs {
-                    walk(prog, x, depth + 1, out);
-                }
-            }
-            Expr::Quant(false, _, body) => walk(prog, body, depth + 1, out),
-            Expr::Call(id, args) => {
-                let op = &prog.ops[*id as usize];
-                if depth == 0 && args.is_empty() {
-                    walk(prog, &op.body, depth + 1, out);
-                } else {
-                    let name = op.name.clone();
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(prog, &prog.next, 0, &mut out);
-    out
+/// Include actions that never produce a successor
+pub(crate) fn next_action_names(m: &crate::eval::Machine<'_>) -> Vec<String> {
+    m.actions
+        .get()
+        .expect("actions split at startup")
+        .iter()
+        .map(|a| a.act.name.to_string())
+        .collect()
 }
 
 /// Writes a completed simulated behavior to `{prefix}_{worker}_{local_id}` as a valid TLA+

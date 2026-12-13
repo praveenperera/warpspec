@@ -141,6 +141,7 @@ pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
         runtime: None,
         pruned: Pruned::None,
         init_at: Vec::new(),
+        tlc_action_ids: Vec::new(),
         symmetry: false,
         view: false,
         view_init_error: false,

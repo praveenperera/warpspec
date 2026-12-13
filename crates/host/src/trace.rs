@@ -329,7 +329,7 @@ pub struct Path<St> {
 /// CONSTRAINT or ACTION_CONSTRAINT, and fingerprints each until one matches
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recover {
-    /// Successors Next generated from the step's source, every action's, kept and pruned
+    /// Upper bound on the largest action TLC reaches, including any pruned successors
     pub generated: u64,
     /// Whether TLC surely finds the step's state as the search did: no successor failed to
     /// build, and under VIEW or SYMMETRY no pruned successor, whose fingerprint the search
@@ -348,7 +348,7 @@ impl Recover {
 
 /// How TLC recovers `to` from `from` by its fingerprint, which the sink reads from Next in
 /// the order TLC generates the successors
-fn recover<P: Spec>(from: &P::St, to: &P::St) -> Recover {
+fn recover<P: Spec>(from: &P::St, to: &P::St, reached: Reached) -> Recover {
     struct Step<P: Spec> {
         want: P::Fp,
         generated: u64,
@@ -387,7 +387,13 @@ fn recover<P: Spec>(from: &P::St, to: &P::St) -> Recover {
     let mut step = Step::<P> { want: P::fp(to), generated: 0, kept_before: 0, matched: false, pruned_before: false, failed: false, _model: std::marker::PhantomData };
     P::successors(from, false, &mut step);
     let fingerprints_pruned = P::meta().view || P::meta().symmetry;
-    Recover { generated: step.generated, sure: step.matched && !step.failed && !(fingerprints_pruned && step.pruned_before) }
+    let generated = if P::meta().tlc_action_ids.is_empty() || !P::meta().labels_each_copy || reached.kept > step.generated {
+        step.generated
+    } else {
+        // pruned successors carry no slot, so conservatively charge all of them to the largest action
+        reached.largest.saturating_add(step.generated - reached.kept)
+    };
+    Recover { generated, sure: step.matched && !step.failed && !(fingerprints_pruned && step.pruned_before) }
 }
 
 impl<St> Path<St> {
@@ -1450,11 +1456,11 @@ fn path_through_with<P: Spec>(target: Target, states: Vec<P::St>, end: Option<us
         crate::rt::set_level(j as u64 + 1);
         before(j);
         crate::rt::expand_begin();
-        let k = slot_between::<P>(&w[0], &w[1]).ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?;
+        let (k, reached) = slot_between::<P>(&w[0], &w[1]).ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?;
         slots.push(k);
         before(j);
         crate::rt::expand_begin();
-        recovers.push(recover::<P>(&w[0], &w[1]));
+        recovers.push(recover::<P>(&w[0], &w[1], reached));
         Ok::<(), color_eyre::Report>(())
     });
     // the last state is expanded again to name an action that fails from it, under the
@@ -1536,15 +1542,32 @@ pub(crate) fn expansion_slots<P: Spec>(s: &P::St, level: u64) -> Option<Expansio
     Some(ExpansionSlots { kept, pruned, overflow })
 }
 
-/// The first slot that builds `to` from `from`, or None when no action of Next does
-fn slot_between<P: Spec>(from: &P::St, to: &P::St) -> Option<u32> {
+/// Counts from the same pass that finds the slot, through the end of its action
+#[derive(Default)]
+struct Reached {
+    kept: u64,
+    largest: u64,
+}
+
+/// The first slot that builds `to` and how many copies each reached action can contribute
+fn slot_between<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, Reached)> {
     let mut slot = None;
+    let mut reached = Reached::default();
+    let mut previous = None;
+    let mut count = 0u64;
     P::traced_successors(from, &mut |k, t| {
-        if slot.is_none() && t.as_ref() == to.as_ref() {
-            slot = Some(k);
+        reached.kept = reached.kept.saturating_add(1);
+        let action = P::meta().action_key(k);
+        if previous != Some(action) {
+            if slot.is_some() { return; }
+            previous = Some(action);
+            count = 0;
         }
+        count = count.saturating_add(1);
+        reached.largest = reached.largest.max(count);
+        if slot.is_none() && t.as_ref() == to.as_ref() { slot = Some(k); }
     });
-    slot
+    slot.map(|k| (k, reached))
 }
 
 /// The first slot whose successor of `from` has fingerprint `fp`, and that successor
@@ -1566,7 +1589,7 @@ fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
     if P::meta().view {
         successor_with::<P>(from, P::fp(to))
     } else {
-        slot_between::<P>(from, to).map(|k| (k, *to))
+        slot_between::<P>(from, to).map(|(k, _)| (k, *to))
     }
 }
 

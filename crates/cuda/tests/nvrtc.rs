@@ -101,6 +101,7 @@ fn toy() -> Model {
             runtime: None,
             pruned: Default::default(),
             init_at: Vec::new(),
+            tlc_action_ids: Vec::new(),
             symmetry: false,
             view: false,
             view_init_error: false,

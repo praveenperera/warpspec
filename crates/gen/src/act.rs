@@ -21,6 +21,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def};
 
 pub(crate) mod listing;
 pub(crate) mod shared;
+pub(crate) mod split;
 
 /// Continuation callback for one bound of an action-level `\E`
 type ExistsBody<'f, 'a> = dyn Fn(&Env<'a>, Cx, &Rc<Cont<'a>>) -> R<Walk<'a>> + 'f;
@@ -198,8 +199,6 @@ fn startup_literal(a: &Ast) -> Option<CV> {
 /// Snapshot of action-enumeration side state, restored when a speculative family loop
 /// attempt is discarded in favor of unrolling
 struct EnumSnap {
-    actions: Vec<String>,
-    dead_actions: BTreeSet<String>,
     unrolled_members: bool,
     over_cap: bool,
     rt: crate::rt::RuntimeSnap,
@@ -249,20 +248,7 @@ pub enum CfgBinding<'s, 'a> {
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
     Gen<'a, B, C>
 {
-    /// Records the action a branch is named for, in the order Next reaches it, so coverage
-    /// can list one no slot takes where TLC lists it
-    pub(crate) fn note_action(&self, br: &Cx) {
-        if let Some(n) = &br.act.name {
-            let base = n.split_once('(').map_or(n.as_str(), |(b, _)| b);
-            let mut seen = self.actions.borrow_mut();
-            if !seen.iter().any(|a| a == base) {
-                seen.push(base.to_string());
-            }
-        }
-    }
-
     fn guard(&self, br: Cx, v: V) -> R<Option<Cx>> {
-        self.note_action(&br);
         let mut br = br;
         Ok(match v {
             V::C(CV::Bool(true)) => Some(br),
@@ -274,12 +260,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     && br.effects.run().is_empty()
                     && br.effects.start().is_empty() =>
             {
-                // the action the branch is named for when it ends here, which TLC lists at 0:0
-                // unless another branch of it builds a successor
-                if let Some(n) = &br.act.name {
-                    let base = n.split_once('(').map_or(n.as_str(), |(b, _)| b);
-                    self.dead_actions.borrow_mut().insert(base.to_string());
-                }
                 None
             }
             V::C(CV::Bool(false)) => {
@@ -793,8 +773,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     ) -> (Cx, Env<'a>) {
         b0.used_prime = br.used_prime;
         b0.label.push(format!("{name}=*"));
-        // TLC splits Next at an \E only over a constant domain
-        b0.act.fixed = true;
         (b0, bind(env, name, Bind::Val(value)))
     }
     /// Runs `walk`, an action walked without the conjuncts after it (`Gen::cont` when
@@ -1117,7 +1095,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let cond = s_orig.flatten_conditional();
         self.record_fn_norm(b0, &cond)?;
         self.record_stored(b0, v, &cond)?;
-        b0.act.fixed = true;
         let mut out = Vec::new();
         for (i, (x, g)) in members.into_iter().enumerate() {
             let Some(mut b) = self.guard(b0.clone(), g)? else {
@@ -1150,21 +1127,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         // with eval (short-circuiting boolean guards, without branching or repeating states)
         if br.init && self.all_assigned(&br) {
             return self.enumerate_guard(e, env, br, cont);
-        }
-        // TLC splits Next into actions only through a label, `\/`, `\E`, LET and an operator
-        // call (Tool.getActions, getActionsAppl): any other form, a conjunction list of one
-        // included, is one action named for the operator the split last entered
-        let mut br = br;
-        if !matches!(
-            e,
-            Ast::Label(_)
-                | Ast::Or(_)
-                | Ast::Quant(false, ..)
-                | Ast::Let(..)
-                | Ast::Apply(..)
-                | Ast::Ident(_)
-        ) {
-            br.act.fixed = true;
         }
         // every arm with locals of its own is a method, so a recursive action's frames stay
         // small even unoptimized, where each local and temporary keeps its own stack slot
@@ -1508,8 +1470,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// attempt is discarded in favor of unrolling
     fn snap_enum(&self) -> EnumSnap {
         EnumSnap {
-            actions: self.actions.borrow().clone(),
-            dead_actions: self.dead_actions.borrow().clone(),
             unrolled_members: self.unrolled_members.get(),
             over_cap: self.over_cap.get(),
             rt: self.rt.snap(),
@@ -1519,8 +1479,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     fn restore_enum(&self, snap: &EnumSnap) {
-        *self.actions.borrow_mut() = snap.actions.clone();
-        *self.dead_actions.borrow_mut() = snap.dead_actions.clone();
         self.unrolled_members.set(snap.unrolled_members);
         self.over_cap.set(snap.over_cap);
         self.rt.restore(&snap.rt);
@@ -1566,10 +1524,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        // TLC's split into actions stops at [A]_v, so the action holding it names both, not
-        // the operators A reaches
-        let mut br = br;
-        br.act.fixed = true;
         let out = self.force(self.enumerate_cont(a, env, br.clone(), cont)?)?;
         self.within_cap(&out)?;
         let mut b = br;
@@ -1681,7 +1635,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let mut br = br;
         br.composed_from.get_or_insert(br.checks.len());
         br.no_family = true;
-        br.act.fixed = true;
         let before = std::mem::take(&mut br.assigns);
         let before_unreadable_next = std::mem::take(&mut br.unreadable_next);
         let before_sets = br.assigned_sets.clone();
@@ -2075,14 +2028,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         let mut out = Vec::new();
         let n = combos.len();
-        // TLC splits Next at an \E only where it computes the domain with no state, and one
-        // that reads a variable throws there and keeps the action whole, whatever it folds to
-        let stateless =
-            b0.act.fixed || bounds.iter().all(|bd| self.reads_no_variable(&bd.set, env));
         let mut had_live = b0.after_live;
         for (i, (e2, g, lab)) in combos.into_iter().enumerate() {
             self.charge_clone(&b0)?;
-            let constant = stateless && matches!(g, V::C(CV::Bool(true)));
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
@@ -2093,8 +2041,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 continue;
             }
             b.label.extend(lab);
-            // a domain known only at run time ends TLC's split of Next
-            b.act.fixed |= !constant;
             let w = then(&e2, b, cont)?;
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
@@ -2360,7 +2306,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         let mut b0 = br;
-        b0.act.fixed = true;
         let mark = (b0.checks.len(), b0.err_at.len());
         let mut combos = match self.search_bindings(&mut b0, env, bounds) {
             Ok(c) => c,
@@ -2386,8 +2331,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     ) -> R<Walk<'a>> {
         // TLC takes the first arm whose guard holds
         let mut out = Vec::new();
-        let mut br = br;
-        br.act.fixed = true;
         let mut rest = Some(br);
         for (c, x) in arms {
             let Some(mut b0) = rest.take() else { break };
@@ -2468,33 +2411,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     let out: Vec<Cx> = self.count_guard(b, env, e)?.into_iter().collect();
                     return self.run_cont_all(out, cont);
                 }
-                // TLC splits Next into a call only when SANY levels each argument constant
-                // and each evaluates with no state, and the slot is named `Op(a,b)` with
-                // their values, which a trace prints as the bare operator, as TLC 1.7 does,
-                // and reports as the step's call; a call with any other argument is one
-                // action named for the operator, even one whose value folds to a constant,
-                // such as `IF TRUE THEN 0 ELSE x`. An argument whose cfg replacement reads a
-                // variable may or may not throw there, so the call stays whole, and the
-                // depth-first search refuses where that decides which failure comes first
-                let splits = b.act.fixed
-                    || (!argl.iter().any(|a| a == "_")
-                        && args.iter().all(|a| {
-                            self.is_constant_level(a, env) && self.reads_no_variable(a, env)
-                        }));
-                if !splits {
-                    b.act.enter(n);
-                    b.act.fixed = true;
-                } else if argl.is_empty() {
-                    b.act.enter(n);
-                } else {
-                    b.act.enter(&format!("{n}({})", argl.join(",")));
-                }
-                // TLC never splits the body of a copy an INSTANCE with substitutions made
-                b.act.fixed |= self
-                    .substituted_copies
-                    .contains(self.subst.get(n).map_or(n, String::as_str))
-                    || self.let_substituted_copies.contains(n);
-                self.note_action(&b);
                 b.label.push(format!("{n}({})", argl.join(", ")));
                 // a recursive operator's actions unroll only as deep as staging would;
                 // RestoreDepth ensures later conjuncts run at the outer call depth
@@ -2627,9 +2543,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             if self.let_substituted_copies.contains(n) {
                 let display = warpspec_syntax::lower::strip_hygiene_suffix(n);
                 br.label.push(display.to_string());
-                br.act.enter(display);
-                br.act.fixed = true;
-                self.note_action(&br);
             }
             if !bound_before_enabled(env, n, &br) {
                 return self.enumerate_cont(a, &e2, br, cont);
@@ -2650,10 +2563,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             {
                 let mut b = br;
                 b.label.push(n.to_string());
-                b.act.enter(n);
-                // TLC never splits the body of a copy an INSTANCE with substitutions made
-                b.act.fixed |= self.substituted_copies.contains(n2);
-                self.note_action(&b);
                 let depth = self.depth.get();
                 if depth >= MAX_CALL_DEPTH {
                     return self.nested(n, || Ok(Vec::new().into()));
@@ -2868,7 +2777,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         let mut b0 = br;
-        b0.act.fixed = true;
         b0.used_prime = false;
         let cut_from = b0.cut.len();
         let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
@@ -2924,7 +2832,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         let (cur, level) = self.h_level(&mut b0, h, site);
         b0.family.push(level);
-        b0.act.fixed = true;
         b0.label.push(format!("{v}'=*"));
         b0.assigns.insert(v.to_string(), cur);
         Ok(vec![b0])

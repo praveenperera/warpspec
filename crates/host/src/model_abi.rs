@@ -52,7 +52,8 @@
 //! `live_atom_fault` and `overflow_fault` set `FAULT_UNDEFINED` (32) and appends
 //! `live_safety_sinks`, each safety-temporal check's accepting sink. Version 17 appends
 //! `fingerprint_hi`, a second hash of the words `fingerprint` hashes, which `--fp128` pairs
-//! with it; an older model with its own `fingerprint` runs no `--fp128`
+//! with it; an older model with its own `fingerprint` runs no `--fp128`. Version 18 appends
+//! `tlc_action_ids`, the ordered TLC action index for each generated slot
 //!
 //! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
 //! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
@@ -403,6 +404,8 @@ pub struct ModelVTable {
     /// without it cannot run `--fp128`; one without `fingerprint` needs neither, as the runner
     /// hashes the words itself
     pub fingerprint_hi: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
+    /// Version 18, ordered TLC action index per slot, empty for legacy models
+    pub tlc_action_ids: U32Slice,
 }
 
 /// One TLC liveness solution in the ABI: its `checkAction` entries (`atom << 1 | step`), its
@@ -850,6 +853,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         14 => std::mem::offset_of!(ModelVTable, init_constraint_error),
         15 => std::mem::offset_of!(ModelVTable, live_safety_sinks),
         16 => std::mem::offset_of!(ModelVTable, fingerprint_hi),
+        17 => std::mem::offset_of!(ModelVTable, tlc_action_ids),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -894,6 +898,12 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let name = unsafe { text(m.name, "name")? };
     let var_names = unsafe { names(m.var_names, m.n_vars, "var_names")? };
     let slot_names = unsafe { names(m.slot_names, m.n_slots, "slot_names")? };
+    let ids = vt.tlc_action_ids;
+    ensure!(ids.len == 0 || ids.len == m.n_slots, "TLC action count differs from slot count");
+    // SAFETY: the versioned table owns this slice for the library lifetime
+    let ids = unsafe { items(ids.ptr, ids.len, "tlc_action_ids")? };
+    ensure!(ids.is_sorted(), "TLC actions are out of order");
+    let tlc_action_ids = Vec::leak(ids.to_vec());
     let invariant_names = unsafe { names(m.invariant_names, m.n_invariants, "invariant_names")? };
     ensure!(m.n_invariants < INV_OVERFLOW as usize, "{} invariants overlap the invariant code's flags", m.n_invariants);
     let (live, live_fns) = if m.liveness.is_null() {
@@ -1001,6 +1011,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         dense_key_bits: extras.dense_key_bits,
         var_names,
         slot_names,
+        tlc_action_ids,
         init_pruned,
         init_replay,
         pruned_checks: pruned.is_some(),
@@ -2457,6 +2468,7 @@ mod tests {
                 decode_var: Some(Self::decode),
                 fingerprint: own_fp.then_some(Self::fingerprint as FpFn),
                 fingerprint_hi: own_fp.then_some(Self::fingerprint_hi as FpFn),
+                tlc_action_ids: u32s(m.tlc_action_ids),
                 canonicalize: None,
                 live_state: l.on.then_some(Self::live_state as LiveStateFn),
                 live_step: l.on.then_some(Self::live_step as LiveStepFn),
@@ -2853,6 +2865,8 @@ mod tests {
         };
         refuse(&|v, _| v.abi_version = ABI_VERSION + 1, &format!("ABI version {}", ABI_VERSION + 1));
         refuse(&|v, _| v.abi_version = 0, "ABI version 0");
+        refuse(&|v, _| v.tlc_action_ids = u32s(&[0]), "TLC action count differs");
+        refuse(&|v, m| { m.n_slots = 2; v.tlc_action_ids = u32s(&[2, 1]); }, "TLC actions are out of order");
         // a table of another version may be shorter than this one; only its version is read
         let short: &'static u64 = Box::leak(Box::new(u64::from(ABI_VERSION + 1)));
         let err = unsafe { install((short as *const u64).cast(), None, ModelCode::Library(0)) }.unwrap_err();
@@ -3200,6 +3214,7 @@ mod tests {
                 init_constraint_error: str_ref(""),
                 live_safety_sinks: u32s(&[]),
                 fingerprint_hi: None,
+                tlc_action_ids: u32s(&[]),
             };
             unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
             let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };

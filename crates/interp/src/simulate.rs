@@ -7,7 +7,6 @@
 //! writes behaviors to `{prefix}_{worker}_{id}`.
 
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Instant;
 use warpspec_abi::check_order::KeepCallStack;
 
@@ -355,8 +354,7 @@ fn run_inner<'a>(
         None => 0..sim.traces,
     };
 
-    let next_name: Rc<str> = Rc::from("Next");
-    let multi_action = crate::diag::next_action_names(prog).len() > 1;
+    let multi_action = crate::diag::next_action_names(m).len() > 1;
     let mut traces_completed: u64 = 0;
     let mut max_depth_reached: u64 = 0;
     let mut total_depth: u64 = 0;
@@ -404,10 +402,8 @@ fn run_inner<'a>(
                         m.budget().tick()?;
                         step_emitted += 1;
                         states_generated += 1;
-                        // Under `-seed` (`refuse_draws`), if more than one candidate successor
-                        // exists, TLC's seeded RNG decides which action/branch is checked first;
-                        // refuse before reporting an enumeration-order violation.
-                        if sim.refuse_draws && step_emitted > 1 {
+                        // TLC draws an action before checking its successors in generation order
+                        if sim.refuse_draws && multi_action && step_emitted > 1 {
                             return Err(Fault::unsupported(
                                 "tier-0 --simulate with -seed refuses a step choice that depends on TLC's RNG",
                             ));
@@ -445,7 +441,7 @@ fn run_inner<'a>(
                                 step_fail =
                                     Some(step_failure(prog, &props, act, fail, &fail_path)?);
                             }
-                            return Ok(sim.refuse_draws);
+                            return Ok(sim.refuse_draws && multi_action);
                         }
                         kept_succs.push((next_vals, label), Some(&m.memory), || {
                             "simulation step successors".into()
@@ -457,7 +453,7 @@ fn run_inner<'a>(
                     out
                 };
                 let mut sink = Sink::new(&mut emit);
-                enumerate_named(m, &prog.next, &None, &cur, &mut buf, &next_name, &mut sink)
+                enumerate_named(m, &cur, &mut buf, &mut sink)
             };
 
             if let Err(e) = step_res {
@@ -546,6 +542,11 @@ fn run_inner<'a>(
                     changed_world: m.changed_world.get(),
                     drew_random: m.drew.get(),
                 });
+            }
+            if sim.refuse_draws && step_emitted > 1 {
+                return Err(Stop::Unsupported(
+                    "tier-0 --simulate with -seed refuses a successor choice that depends on TLC's RNG".into(),
+                ));
             }
 
             if kept_succs.is_empty() {

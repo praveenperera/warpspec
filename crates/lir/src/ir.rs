@@ -928,6 +928,9 @@ pub struct Meta {
     /// whose kept states come first
     #[serde(default)]
     pub init_at: Vec<u32>,
+    /// Ordered TLC action index per slot, absent in older models
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tlc_action_ids: Vec<u32>,
     /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
     /// property rather than an invariant, when the lowering kept the checks
     #[serde(default)]
@@ -1108,6 +1111,25 @@ pub struct PrunedTrace {
 }
 
 impl Module {
+    /// Check that every traced slot has one action in TLC order when the model supplies IDs
+    pub fn check_action_slots(&self) -> Result<(), String> {
+        let ids = &self.meta.tlc_action_ids;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let slots = self
+            .consts
+            .iter()
+            .find_map(|c| match (c.name.as_str(), &c.value) {
+                ("SLOTS", ConstVal::Int(n)) => usize::try_from(*n).ok(),
+                _ => None,
+            });
+        if slots != Some(ids.len()) || !ids.is_sorted() {
+            return Err("expected one ordered TLC action index per slot".into());
+        }
+        Ok(())
+    }
+
     pub fn func(&self, name: &str) -> Option<&Func> {
         self.all_funcs().find(|f| f.name == name)
     }
