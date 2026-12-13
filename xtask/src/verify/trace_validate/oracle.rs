@@ -35,7 +35,7 @@ use regex::Regex;
 use super::cfg::{Behavior, TlcCfg};
 use super::report::{Action, Closing, Lasso, SafetyTrace, Search, State, Step, Witness};
 use super::spec::{Clause, ClauseKind, SpecInfo};
-use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, TlcCache};
+use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
 use crate::util::{Waited, capture};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
 
@@ -267,11 +267,12 @@ impl Oracle {
             classpath: self.classpath.clone(),
             // warnings stay on: -nowarning also switches TLC's successor walk once every
             // variable is assigned, away from the default warpspec matches
-            tlc: ["-workers", "1", "-cleanup", "-noTE"]
-                .map(str::to_owned)
-                .to_vec(),
-            metadir: Some(dir.join("meta")),
-            config: PathBuf::from(format!("{MODULE}.cfg")),
+            tlc: TlcArg::flags(["-workers", "1", "-cleanup", "-noTE"])
+                .chain([
+                    TlcArg::Metadir(dir.join("meta")),
+                    TlcArg::Config(PathBuf::from(format!("{MODULE}.cfg"))),
+                ])
+                .collect(),
             dir: dir.to_path_buf(),
             spec: format!("{MODULE}.tla"),
             env: ModelEnv::Inherited,

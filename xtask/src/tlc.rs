@@ -22,7 +22,7 @@ use crate::bench::host::{
 };
 use crate::bench::tlamc::{self, TlamcRun};
 use crate::scan::Manifest;
-use crate::tlc_cache::{self, LiveRun, ModelEnv, OracleInvocation, Outcome, TlcCache};
+use crate::tlc_cache::{self, LiveRun, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
 
 #[derive(Debug, Subcommand)]
 pub enum TlcCommand {
@@ -663,9 +663,13 @@ fn oracle_run(
         ],
         // warnings stay on: -nowarning also switches TLC's successor walk once every
         // variable is assigned, away from the default warpspec matches
-        tlc: ["-workers", "1", "-cleanup"].map(str::to_owned).to_vec(),
-        metadir: Some(PathBuf::from(format!("/var/tmp/tlc-oracle/{slug}"))),
-        config: examples.join(&model.cfg),
+        tlc: TlcArg::flags(["-workers", "1"])
+            .chain([TlcArg::Config(examples.join(&model.cfg))])
+            .chain(TlcArg::flags(["-cleanup"]))
+            .chain([TlcArg::Metadir(PathBuf::from(format!(
+                "/var/tmp/tlc-oracle/{slug}"
+            )))])
+            .collect(),
         dir: spec_dir(&spec).to_path_buf(),
         spec: spec_file_name(&spec).to_string_lossy().into_owned(),
         env: ModelEnv::Inherited,

@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use super::tlc_suite::{self, Model, Run};
 use crate::fuzz::adapter::{generator_crashed, init_outside_encoding};
-use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, Reads, TlcCache};
+use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
 use crate::util::{Waited, absolute, capture};
 
 /// Subpath of the `pstack` statechart corpus inside a `pstack` checkout
@@ -990,13 +990,16 @@ impl TlcOracle<'_> {
                 .chain(std::iter::once(self.suite_root))
                 .map(Path::to_path_buf)
                 .collect(),
-            tlc: TLC_FLAGS.iter().map(|a| (*a).to_owned()).collect(),
-            metadir: Some(self.meta.join(format!(
-                "{}-{}",
-                &name_hash[..16],
-                if with_symmetry { "sym" } else { "nosym" }
-            ))),
-            config: PathBuf::from(&m.cfg),
+            tlc: TlcArg::flags(TLC_FLAGS)
+                .chain([
+                    TlcArg::Metadir(self.meta.join(format!(
+                        "{}-{}",
+                        &name_hash[..16],
+                        if with_symmetry { "sym" } else { "nosym" }
+                    ))),
+                    TlcArg::Config(PathBuf::from(&m.cfg)),
+                ])
+                .collect(),
             dir: m.dir.clone(),
             spec: m.spec.clone(),
             env: ModelEnv::Exactly(model_vars(self.env)),
@@ -1009,7 +1012,7 @@ impl TlcOracle<'_> {
     /// so a fix to [`parse_tlc_run`] applies to stored runs too
     fn run_with_symmetry(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<RunSummary> {
         let invocation = self.invocation(sm, with_symmetry);
-        let metadir = invocation.metadir.clone();
+        let metadir = invocation.metadir().map(Path::to_path_buf);
         let served = self.cache.run(
             &invocation,
             |mut cmd| {

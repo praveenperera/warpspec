@@ -17,13 +17,17 @@
 //!   ([`ModelEnv::Exactly`]), else the variables that change JVM options or the locale.
 //!
 //! Paths themselves are not hashed, only what is in them, so the same model in another
-//! checkout or on another machine hits the same entry. A run whose modules call an operator
-//! that runs a command or reads a file (`IOExec` and its variants, the `Deserialize`
-//! family, `CSVRead`, `CSVRecords`), or `IOEnv` with an inherited environment, reads what
-//! the key cannot hold and is never cached; the modules that only define those operators
-//! (`IOUtils`, `Json`, `CSV`, `CBOR`) do not count. The key is computed again after a live
-//! run, and a run whose inputs changed meanwhile is not stored. A key that cannot be
-//! computed (an unreadable file) makes the run live and unstored, with a warning.
+//! checkout or on another machine hits the same entry; a served run's output still names
+//! the paths of the run that produced it. A run is never cached when a module, its config
+//! or a file beside it names an operator that runs a command, reads a file or writes one
+//! (`IOExec` and its variants, every `*Serialize` and `*Deserialize`, the CSV readers and
+//! writers), or `IOEnv` with an inherited environment: a served run would skip the effect,
+//! and what it reads is outside the key. The CommunityModules that define those operators
+//! (`IOUtils`, `Json`, `CSV`, `CBOR`, `SVG`) do not count when their text is the one this
+//! checkout carries. The key is computed again after a live run, and a run whose inputs
+//! changed meanwhile is not stored. A key that cannot be computed (an unreadable file)
+//! makes the run live and unstored, with a warning. A model that draws from TLC's random
+//! seed or the clock gets the draw its stored run made, which a live run could have made.
 //!
 //! Only runs that ended with one of TLC's own verdict exit codes are stored: a timeout, a
 //! JVM crash or kill, `ERROR_SYSTEM` (153, out of memory and the like) and TLC's catch-all
@@ -46,7 +50,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use color_eyre::eyre::{Context, Result, bail, eyre};
@@ -72,20 +76,46 @@ const VERDICT_EXIT_CODES: [i32; 12] = [0, 10, 11, 12, 13, 14, 75, 76, 77, 150, 1
 /// locale variables (`LANG`, `LC_*`) are keyed too
 const JVM_OPTION_VARS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
-/// Operators whose value comes from a command or a file, whatever the environment:
-/// `IOExec`, `IOEnvExec` and their `Template` forms, every `*Deserialize`, and the CSV
-/// readers
-const OUTSIDE_READERS: [&str; 5] = [
+/// Operators that run a command, read a file or write one, whatever the environment:
+/// `IOExec`, `IOEnvExec` and their `Template` forms, every `*Serialize` and `*Deserialize`
+/// (`IOUtils`, `Json`, `CBOR`, `SVG`), and the CSV readers and writers. A served run would
+/// skip the command or the write, and what they read is outside the key
+const OUTSIDE_EFFECTS: [&str; 7] = [
     "IOExec",
     "IOEnvExec",
+    "Serialize",
     "Deserialize",
     "CSVRead",
     "CSVRecords",
+    "CSVWrite",
 ];
 
-/// The CommunityModules that define [`OUTSIDE_READERS`] and `IOEnv`; a module calling one
-/// names it, so their own text is hashed but not scanned
-const READER_DEFINITIONS: [&str; 4] = ["IOUtils.tla", "Json.tla", "CSV.tla", "CBOR.tla"];
+/// The CommunityModules that define or wrap [`OUTSIDE_EFFECTS`] and `IOEnv`, with the text
+/// this checkout carries. A copy that reads as that text only defines them, and a module
+/// calling one names it, so such a copy is hashed but not scanned; any other text by one of
+/// these names is scanned like every module
+const EFFECT_DEFINITIONS: [(&str, &str); 5] = [
+    (
+        "IOUtils.tla",
+        include_str!("../../crates/modules/CommunityModules/IOUtils.tla"),
+    ),
+    (
+        "Json.tla",
+        include_str!("../../crates/modules/CommunityModules/Json.tla"),
+    ),
+    (
+        "CSV.tla",
+        include_str!("../../crates/modules/CommunityModules/CSV.tla"),
+    ),
+    (
+        "CBOR.tla",
+        include_str!("../../crates/modules/CommunityModules/CBOR.tla"),
+    ),
+    (
+        "SVG.tla",
+        include_str!("../../crates/modules/CommunityModules/SVG.tla"),
+    ),
+];
 
 /// Whether an exit code is one of TLC's verdicts
 pub fn is_verdict_exit_code(code: i32) -> bool {
@@ -160,12 +190,8 @@ pub struct OracleInvocation {
     pub library: Vec<PathBuf>,
     /// Classpath entries in order: `tla2tools.jar` first, then other jars and directories
     pub classpath: Vec<PathBuf>,
-    /// TLC options other than `-metadir` and `-config`
-    pub tlc: Vec<String>,
-    /// TLC's `-metadir`, which the key leaves out
-    pub metadir: Option<PathBuf>,
-    /// The model config, absolute or relative to `dir`
-    pub config: PathBuf,
+    /// TLC's options in order; exactly one is [`TlcArg::Config`]
+    pub tlc: Vec<TlcArg>,
     /// The directory TLC runs in, which holds the root module
     pub dir: PathBuf,
     /// The root module's plain file name in `dir`, as TLC is given it
@@ -176,9 +202,60 @@ pub struct OracleInvocation {
     pub outputs: Vec<String>,
 }
 
+/// One TLC option of an [`OracleInvocation`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TlcArg {
+    /// An option or its value, as given; the key holds it as written
+    Flag(String),
+    /// `-config` and the model config, absolute or relative to the run's directory; the key
+    /// holds the config's file name and bytes
+    Config(PathBuf),
+    /// `-metadir` and TLC's state directory, whose path the key leaves out
+    Metadir(PathBuf),
+}
+
+impl TlcArg {
+    /// Each of `flags` as a [`TlcArg::Flag`]
+    pub fn flags<'a>(flags: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = Self> {
+        flags.into_iter().map(|f| Self::Flag(f.to_owned()))
+    }
+}
+
 impl OracleInvocation {
+    /// The model config TLC reads
+    pub fn config(&self) -> Result<&Path> {
+        let mut configs = self.tlc.iter().filter_map(|a| match a {
+            TlcArg::Config(c) => Some(c.as_path()),
+            _ => None,
+        });
+        match (configs.next(), configs.next()) {
+            (Some(config), None) => Ok(config),
+            _ => bail!("an oracle run needs exactly one -config"),
+        }
+    }
+
+    /// TLC's state directory, when the run names one
+    pub fn metadir(&self) -> Option<&Path> {
+        self.tlc.iter().find_map(|a| match a {
+            TlcArg::Metadir(m) => Some(m.as_path()),
+            _ => None,
+        })
+    }
+
+    /// Refuses a run TLC would read differently from its key: no single config, or a root
+    /// module or output that is not a plain file name in the run's directory
+    fn check(&self) -> Result<()> {
+        self.config()?;
+        check_plain_name("root module", &self.spec)?;
+        for name in &self.outputs {
+            check_plain_name("TLC output", name)?;
+        }
+        Ok(())
+    }
+
     /// The `java` command for this run
     pub fn command(&self) -> Result<Command> {
+        self.check()?;
         let mut cmd = Command::new("java");
         if let ModelEnv::Exactly(vars) = &self.env {
             cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
@@ -197,12 +274,15 @@ impl OracleInvocation {
                 std::env::join_paths(&self.classpath)
                     .wrap_err("a classpath entry holds the path separator")?,
             )
-            .arg("tlc2.TLC")
-            .args(&self.tlc);
-        if let Some(metadir) = &self.metadir {
-            cmd.arg("-metadir").arg(metadir);
+            .arg("tlc2.TLC");
+        for arg in &self.tlc {
+            match arg {
+                TlcArg::Flag(flag) => cmd.arg(flag),
+                TlcArg::Config(config) => cmd.arg("-config").arg(config),
+                TlcArg::Metadir(metadir) => cmd.arg("-metadir").arg(metadir),
+            };
         }
-        cmd.arg("-config").arg(&self.config).arg(&self.spec);
+        cmd.arg(&self.spec);
         Ok(cmd)
     }
 }
@@ -331,14 +411,16 @@ impl Stamp {
 struct Memo {
     /// Jar digests, by path and identity
     jars: HashMap<PathBuf, (Stamp, [u8; 32])>,
-    /// Classpath directory digests, by path and whether the environment is inherited;
-    /// their classes do not change during a run
+    /// Classpath directory digests, by path and whether the environment is inherited,
+    /// reused only while the same files are there unchanged
     class_dirs: HashMap<(PathBuf, bool), ClassDir>,
 }
 
 /// What a classpath directory adds to a key
 #[derive(Clone, Debug)]
 struct ClassDir {
+    /// The files hashed, by path below the directory, with their identities when hashed
+    files: Vec<(PathBuf, Stamp)>,
     digest: [u8; 32],
     /// Whether one of its top-level modules reads the outside world, and which
     reads_outside: Option<String>,
@@ -347,8 +429,22 @@ struct ClassDir {
 #[derive(Debug)]
 struct Shared {
     entries: PathBuf,
-    java: OnceLock<Result<String, String>>,
+    java: JavaIdentity,
     memo: Mutex<Memo>,
+}
+
+/// `java -version`'s output by the pinned environment it ran under (`None` for the
+/// inherited one)
+type JvmProbes = HashMap<Option<Vec<(OsString, OsString)>>, Result<String, String>>;
+
+/// How the JVM a run starts is named in its key
+#[derive(Debug, Default)]
+struct JavaIdentity {
+    /// A fixed name instead of a probe, which only tests set, as they start no JVM
+    fixed: Option<String>,
+    /// `java -version` run once per environment, as `PATH` or `JAVA_HOME` there picks
+    /// the JVM
+    probed: Mutex<JvmProbes>,
 }
 
 /// The store, cheap to clone and safe to share between threads
@@ -364,17 +460,13 @@ impl TlcCache {
         Ok(Self::new(CacheSettings::from_env()?))
     }
 
-    /// The store at `settings.dir`; the JVM's identity comes from `java -version` once
+    /// The store at `settings.dir`; the JVM's identity comes from `java -version`, once per
+    /// environment
     pub fn new(settings: CacheSettings) -> Self {
-        Self::build(settings, OnceLock::new())
+        Self::build(settings, JavaIdentity::default())
     }
 
-    /// A store whose JVM identity is `java` rather than `java -version`'s output
-    pub fn with_java_identity(settings: CacheSettings, java: &str) -> Self {
-        Self::build(settings, OnceLock::from(Ok(java.to_owned())))
-    }
-
-    fn build(settings: CacheSettings, java: OnceLock<Result<String, String>>) -> Self {
+    fn build(settings: CacheSettings, java: JavaIdentity) -> Self {
         Self {
             shared: Arc::new(Shared {
                 entries: settings.dir.join(format!("v{SCHEMA_VERSION}")),
@@ -399,7 +491,7 @@ impl TlcCache {
     }
 
     /// The entry file for `key`
-    pub fn entry_path(&self, key: &CacheKey) -> PathBuf {
+    fn entry_path(&self, key: &CacheKey) -> PathBuf {
         self.shared
             .entries
             .join(&key.hex[..2])
@@ -414,10 +506,7 @@ impl TlcCache {
         live: impl FnOnce(Command) -> Result<LiveRun>,
         accept: impl Fn(&TlcOutput) -> bool,
     ) -> Result<Served> {
-        check_plain_name("root module", &invocation.spec)?;
-        for name in &invocation.outputs {
-            check_plain_name("TLC output", name)?;
-        }
+        invocation.check()?;
         let keyed = self.key_or_warn(invocation);
         let key = match &keyed {
             Keyed::Cacheable(key) => Some(key),
@@ -426,11 +515,22 @@ impl TlcCache {
         if self.reads == Reads::Use
             && let Some(key) = key
             && let Some(output) = self.load(key)
+            // an entry another caller stored under a looser rule is no answer for this one
+            && accept(&output)
         {
-            for (name, bytes) in &output.created_files {
+            // leave the directory as the live run left it, with no output it did not write
+            for name in &invocation.outputs {
                 let path = invocation.dir.join(name);
-                fs::write(&path, bytes)
-                    .wrap_err_with(|| format!("restoring {}", path.display()))?;
+                match output.created_files.get(name) {
+                    Some(bytes) => fs::write(&path, bytes)
+                        .wrap_err_with(|| format!("restoring {}", path.display()))?,
+                    None => match fs::remove_file(&path) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                            return Err(e).wrap_err_with(|| format!("removing {}", path.display()));
+                        }
+                        _ => {}
+                    },
+                }
             }
             return Ok(Served {
                 outcome: Outcome::Exited(output),
@@ -498,14 +598,14 @@ impl TlcCache {
     }
 
     /// The key of `invocation`, or why it has none
-    pub fn key(&self, invocation: &OracleInvocation) -> Result<Keyed> {
-        check_plain_name("root module", &invocation.spec)?;
+    fn key(&self, invocation: &OracleInvocation) -> Result<Keyed> {
+        invocation.check()?;
         let mut key = KeyHasher::default();
         let mut reads_outside: Option<String> = None;
         let inherited = invocation.env == ModelEnv::Inherited;
 
         key.field("schema", SCHEMA_VERSION.to_string().as_bytes());
-        key.field("java", self.java_identity()?.as_bytes());
+        key.field("java", self.java_identity(&invocation.env)?.as_bytes());
         for arg in &invocation.jvm {
             key.field("jvm", arg.as_bytes());
         }
@@ -537,22 +637,30 @@ impl TlcCache {
         }
 
         for arg in &invocation.tlc {
-            key.field("tlc", arg.as_bytes());
-        }
-
-        let config = invocation.dir.join(&invocation.config);
-        key.field(
-            "config",
-            invocation
-                .config
-                .file_name()
-                .unwrap_or_default()
-                .as_encoded_bytes(),
-        );
-        match fs::read(&config) {
-            Ok(bytes) => key.field("config-bytes", &bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => key.field("config-missing", b""),
-            Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", config.display())),
+            match arg {
+                TlcArg::Flag(flag) => key.field("tlc", flag.as_bytes()),
+                TlcArg::Metadir(_) => key.field("metadir", b""),
+                TlcArg::Config(config) => {
+                    key.field(
+                        "config",
+                        config.file_name().unwrap_or_default().as_encoded_bytes(),
+                    );
+                    let path = invocation.dir.join(config);
+                    match fs::read(&path) {
+                        Ok(bytes) => {
+                            // a config can bind a constant to `IOEnv` or a reader
+                            note_outside(&mut reads_outside, &path, &bytes, inherited);
+                            key.field("config-bytes", &bytes);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            key.field("config-missing", b"")
+                        }
+                        Err(e) => {
+                            return Err(e).wrap_err_with(|| format!("reading {}", path.display()));
+                        }
+                    }
+                }
+            }
         }
         key.field("spec", invocation.spec.as_bytes());
 
@@ -565,14 +673,13 @@ impl TlcCache {
             !is_tlc_trace_file(name, stem) && !invocation.outputs.iter().any(|o| name == o.as_str())
         };
         for (name, bytes) in top_level(&invocation.dir, keep)? {
-            if has_ext(&name, "tla") {
-                note_outside(
-                    &mut reads_outside,
-                    &invocation.dir.join(&name),
-                    &bytes,
-                    inherited,
-                );
-            }
+            // every file here, not only modules, as a config or data file can name a reader
+            note_outside(
+                &mut reads_outside,
+                &invocation.dir.join(&name),
+                &bytes,
+                inherited,
+            );
             key.file(&name, &bytes);
         }
 
@@ -613,11 +720,28 @@ impl TlcCache {
         })
     }
 
-    fn java_identity(&self) -> Result<&str> {
-        self.shared
+    fn java_identity(&self, env: &ModelEnv) -> Result<String> {
+        if let Some(name) = &self.shared.java.fixed {
+            return Ok(name.clone());
+        }
+        let pinned = match env {
+            ModelEnv::Inherited => None,
+            ModelEnv::Exactly(vars) => Some(vars.clone()),
+        };
+        let mut probed = self
+            .shared
             .java
-            .get_or_init(|| {
-                let out = Command::new("java")
+            .probed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        probed
+            .entry(pinned)
+            .or_insert_with_key(|pinned| {
+                let mut cmd = Command::new("java");
+                if let Some(vars) = pinned {
+                    cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
+                }
+                let out = cmd
                     .arg("-version")
                     .output()
                     .map_err(|e| format!("running java -version: {e}"))?;
@@ -633,7 +757,7 @@ impl TlcCache {
                     String::from_utf8_lossy(&out.stderr)
                 ))
             })
-            .as_deref()
+            .clone()
             .map_err(|e| eyre!("{e}"))
     }
 
@@ -653,10 +777,6 @@ impl TlcCache {
     }
 
     fn class_dir(&self, dir: &Path, inherited: bool) -> Result<ClassDir> {
-        let memo_key = (dir.to_path_buf(), inherited);
-        if let Some(seen) = self.memo().class_dirs.get(&memo_key) {
-            return Ok(seen.clone());
-        }
         // what java loads from a directory: classes, service and module resources, and
         // modules at its root
         let loaded = |rel: &Path| {
@@ -683,15 +803,25 @@ impl TlcCache {
                 } else if let Ok(rel) = p.strip_prefix(dir)
                     && loaded(rel)
                 {
-                    files.push(rel.to_path_buf());
+                    let meta =
+                        fs::metadata(&p).wrap_err_with(|| format!("reading {}", p.display()))?;
+                    files.push((rel.to_path_buf(), Stamp::of(&meta)));
                 }
             }
         }
-        files.sort();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // the walk is cheap; reading every class again for each model is not
+        let memo_key = (dir.to_path_buf(), inherited);
+        if let Some(seen) = self.memo().class_dirs.get(&memo_key)
+            && seen.files == files
+        {
+            return Ok(seen.clone());
+        }
         let mut key = KeyHasher::default();
         let mut reads_outside = None;
-        for rel in files {
-            let path = dir.join(&rel);
+        for (rel, _) in &files {
+            let path = dir.join(rel);
             let bytes = fs::read(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
             if rel.extension().is_some_and(|x| x == "tla") {
                 note_outside(&mut reads_outside, &path, &bytes, inherited);
@@ -699,6 +829,7 @@ impl TlcCache {
             key.file(rel.as_os_str(), &bytes);
         }
         let seen = ClassDir {
+            files,
             digest: key.0.finalize().into(),
             reads_outside,
         };
@@ -870,27 +1001,37 @@ fn is_tlc_trace_file(name: &OsStr, stem: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The operator a module's text names whose value the key cannot hold: one of
-/// [`OUTSIDE_READERS`] always, and `IOEnv` when the JVM inherits this process's environment
+/// The operator a text names whose effect the key cannot hold: one of [`OUTSIDE_EFFECTS`]
+/// always, and `IOEnv` when the JVM inherits this process's environment
 fn outside_reader(text: &[u8], inherited: bool) -> Option<&'static str> {
     let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
-    OUTSIDE_READERS
+    OUTSIDE_EFFECTS
         .into_iter()
         .find(|op| has(op.as_bytes()))
         .or_else(|| (inherited && has(b"IOEnv")).then_some("IOEnv"))
 }
 
-/// Records in `why` the first module that reads what the key cannot hold
+/// Records in `why` the first file whose text uses what the key cannot hold
 fn note_outside(why: &mut Option<String>, module: &Path, text: &[u8], inherited: bool) {
-    let defines = module
-        .file_name()
-        .is_some_and(|n| READER_DEFINITIONS.iter().any(|d| n == *d));
     if why.is_none()
-        && !defines
+        && !is_effect_definition(module, text)
         && let Some(op) = outside_reader(text, inherited)
     {
         *why = Some(format!("{} calls {op}", module.display()));
     }
+}
+
+/// Whether `module` is one of [`EFFECT_DEFINITIONS`] with the text this checkout carries
+fn is_effect_definition(module: &Path, text: &[u8]) -> bool {
+    let Some(name) = module.file_name() else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    EFFECT_DEFINITIONS
+        .iter()
+        .any(|(n, builtin)| name == *n && warpspec_syntax::same_module_text(text, builtin))
 }
 
 /// Refuses a name that is not a plain file name
@@ -985,9 +1126,13 @@ mod tests {
                     self.path("tools/tla2tools.jar"),
                     self.path("tools/deps.jar"),
                 ],
-                tlc: vec!["-workers".into(), "1".into(), "-deadlock".into()],
-                metadir: Some(self.path("meta")),
-                config: "Spec.cfg".into(),
+                tlc: vec![
+                    TlcArg::Flag("-workers".into()),
+                    TlcArg::Flag("1".into()),
+                    TlcArg::Flag("-deadlock".into()),
+                    TlcArg::Metadir(self.path("meta")),
+                    TlcArg::Config("Spec.cfg".into()),
+                ],
                 dir: self.path("spec"),
                 spec: "Spec.tla".into(),
                 env: ModelEnv::Exactly(vec![("PATH".into(), "/usr/bin".into())]),
@@ -996,14 +1141,19 @@ mod tests {
         }
 
         fn cache(&self, reads: Reads) -> TlcCache {
-            TlcCache::with_java_identity(
-                CacheSettings {
-                    dir: self.path("store"),
-                    reads,
-                },
-                "openjdk 21",
-            )
+            with_java(self.path("store"), reads, "openjdk 21")
         }
+    }
+
+    /// A store that names its JVM `java` and starts none
+    fn with_java(dir: PathBuf, reads: Reads, java: &str) -> TlcCache {
+        TlcCache::build(
+            CacheSettings { dir, reads },
+            JavaIdentity {
+                fixed: Some(java.to_owned()),
+                probed: Mutex::default(),
+            },
+        )
     }
 
     fn key(cache: &TlcCache, invocation: &OracleInvocation) -> CacheKey {
@@ -1149,10 +1299,10 @@ mod tests {
         });
 
         let mut inv = fx.invocation();
-        inv.tlc.push("-continue".into());
+        inv.tlc.push(TlcArg::Flag("-continue".into()));
         differs("a TLC flag", key(&cache, &inv));
         let mut inv = fx.invocation();
-        inv.tlc[1] = "2".into();
+        inv.tlc[1] = TlcArg::Flag("2".into());
         differs("the worker count", key(&cache, &inv));
         let mut inv = fx.invocation();
         inv.jvm
@@ -1164,19 +1314,21 @@ mod tests {
         let mut inv = fx.invocation();
         inv.library.clear();
         differs("the library path", key(&cache, &inv));
-        let other_jvm = TlcCache::with_java_identity(
-            CacheSettings {
-                dir: fx.path("store"),
-                reads: Reads::Use,
-            },
-            "openjdk 17",
-        );
+        let other_jvm = with_java(fx.path("store"), Reads::Use, "openjdk 17");
         differs("the JVM", key(&other_jvm, &fx.invocation()));
 
         // what TLC does not read leaves the key alone
         let mut inv = fx.invocation();
-        inv.metadir = Some(fx.path("elsewhere"));
-        assert_eq!(key(&cache, &inv), base, "-metadir is not an input");
+        inv.tlc[3] = TlcArg::Metadir(fx.path("elsewhere"));
+        assert_eq!(key(&cache, &inv), base, "the -metadir path is not an input");
+        let mut inv = fx.invocation();
+        inv.tlc.swap(2, 4);
+        differs("the order of TLC's options", key(&cache, &inv));
+        let mut inv = fx.invocation();
+        inv.tlc.push(TlcArg::Config("Other.cfg".into()));
+        assert!(cache.key(&inv).is_err(), "two configs");
+        inv.tlc.retain(|a| !matches!(a, TlcArg::Config(_)));
+        assert!(cache.key(&inv).is_err(), "no config");
         fs::write(fx.path("spec/Spec_TTrace_1700000000.tla"), b"trace").unwrap();
         fs::create_dir_all(fx.path("spec/states")).unwrap();
         assert_eq!(
@@ -1295,22 +1447,13 @@ mod tests {
     }
 
     #[test]
-    fn commands_and_file_readers_are_never_stored_but_their_definitions_are_fine() {
+    fn commands_reads_and_writes_are_never_stored_but_their_definitions_are_fine() {
         let fx = Fixture::new();
         let cache = fx.cache(Reads::Use);
-        // the CommunityModules that define the readers sit in a library directory
-        for (name, text) in [
-            (
-                "IOUtils.tla",
-                "IOExec(c) == 1\nIOEnvExec(e, c) == 1\nIOEnv == 1\nIODeserialize(f, c) == 1\n",
-            ),
-            (
-                "Json.tla",
-                "JsonDeserialize(f) == 1\nndJsonDeserialize(f) == 1\n",
-            ),
-            ("CSV.tla", "CSVRead(c, d, f) == 1\nCSVRecords(f) == 1\n"),
-            ("CBOR.tla", "CBORDeserialize(f) == 1\n"),
-        ] {
+        // the CommunityModules that define them sit in a library directory, one with its
+        // comments changed, which layout-blind comparison still takes as the same module
+        for (name, text) in EFFECT_DEFINITIONS {
+            let text = format!("\\* a local note\n{}", text.replace("(*", "(* edited "));
             fs::write(fx.path("lib").join(name), text).unwrap();
         }
         let mut inv = fx.invocation();
@@ -1334,6 +1477,16 @@ mod tests {
             ),
             ("CSVRead(<<\"a\">>, \",\", \"x.csv\")", "CSVRead"),
             ("CSVRecords(\"x.csv\")", "CSVRecords"),
+            ("JsonSerialize(\"out/t.json\", 1)", "Serialize"),
+            ("ndJsonSerialize(\"out/t.ndjson\", 1)", "Serialize"),
+            ("IOSerialize(1, \"/tmp/x\", FALSE)", "Serialize"),
+            ("CBORSerialize(\"x.cbor\", 1)", "Serialize"),
+            ("SVGSerialize(doc, \"frame\", 1)", "Serialize"),
+            ("CSVWrite(\"%1$s\", <<1>>, \"x.csv\")", "CSVWrite"),
+            (
+                "CSVWriteRecord([a |-> 1], \",\", TRUE, \"x.csv\")",
+                "CSVWrite",
+            ),
         ] {
             let module = format!("---- MODULE Helper ----\nH == {call}\n====\n");
             fs::write(fx.path("spec/Helper.tla"), module).unwrap();
@@ -1343,6 +1496,131 @@ mod tests {
                 "{call} was cacheable"
             );
         }
+        fs::write(
+            fx.path("spec/Helper.tla"),
+            "---- MODULE Helper ----\n====\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            cache.key(&fx.invocation()).unwrap(),
+            Keyed::Cacheable(_)
+        ));
+
+        // a module that only has the name of a definition is scanned like any other
+        fs::write(
+            fx.path("lib/IOUtils.tla"),
+            "---- MODULE IOUtils ----\nR == IOExec(<<\"date\">>)\n====\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            cache.key(&fx.invocation()).unwrap(),
+            Keyed::Uncacheable(why) if why.contains("IOUtils.tla")
+        ));
+    }
+
+    #[test]
+    fn a_config_or_data_file_using_the_environment_is_never_stored() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        fs::write(
+            fx.path("spec/Spec.cfg"),
+            "INIT Init\nNEXT Next\nCONSTANT Home <- IOEnv\n",
+        )
+        .unwrap();
+        let mut inv = fx.invocation();
+        assert!(
+            matches!(cache.key(&inv).unwrap(), Keyed::Cacheable(_)),
+            "pinned"
+        );
+        inv.env = ModelEnv::Inherited;
+        assert!(
+            matches!(cache.key(&inv).unwrap(), Keyed::Uncacheable(why) if why.contains("Spec.cfg"))
+        );
+
+        // a config outside the run's directory is scanned too
+        fs::write(fx.path("spec/Spec.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        fs::write(
+            fx.path("Outer.cfg"),
+            "INIT Init\nNEXT Next\nCONSTANT Home <- IOEnv\n",
+        )
+        .unwrap();
+        inv.tlc[4] = TlcArg::Config(fx.path("Outer.cfg"));
+        assert!(
+            matches!(cache.key(&inv).unwrap(), Keyed::Uncacheable(why) if why.contains("Outer.cfg"))
+        );
+    }
+
+    #[test]
+    fn a_classpath_directory_edited_later_in_the_process_changes_the_key() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let suite = fx.path("suite");
+        fs::create_dir_all(&suite).unwrap();
+        fs::write(suite.join("Shared.tla"), b"v1").unwrap();
+        let mut inv = fx.invocation();
+        inv.classpath.push(suite.clone());
+        let first = key(&cache, &inv);
+        assert_eq!(key(&cache, &inv), first);
+        fs::write(suite.join("Shared.tla"), b"version two").unwrap();
+        let edited = key(&cache, &inv);
+        assert_ne!(edited, first, "the same store saw no edit");
+        fs::write(suite.join("Op.class"), b"class").unwrap();
+        assert_ne!(key(&cache, &inv), edited, "the same store saw no new class");
+
+        // nor is a run stored under the content it started with
+        let calls = AtomicUsize::new(0);
+        let before = key(&cache, &inv);
+        cache
+            .run(
+                &inv,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    fs::write(suite.join("Op.class"), b"other class").unwrap();
+                    Ok(exited(0, "done"))
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(!cache.entry_path(&before).exists());
+    }
+
+    #[test]
+    fn a_stored_run_this_caller_would_refuse_is_not_served() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let inv = fx.invocation();
+        let calls = AtomicUsize::new(0);
+        run_counted(&cache, &inv, &calls, exited(0, "no counts"));
+        let served = cache
+            .run(
+                &inv,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(exited(0, "7 distinct states found"))
+                },
+                |out| out.stdout.contains("distinct"),
+            )
+            .unwrap();
+        assert_eq!(served.source, Source::Live);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(exited_output(&served).stdout, "7 distinct states found");
+    }
+
+    #[test]
+    fn a_served_run_leaves_only_the_outputs_it_wrote() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let mut inv = fx.invocation();
+        inv.outputs = vec!["dump.out".into()];
+        let calls = AtomicUsize::new(0);
+        run_counted(&cache, &inv, &calls, exited(0, "wrote nothing"));
+        fs::write(fx.path("spec/dump.out"), b"stale").unwrap();
+        let served = run_counted(&cache, &inv, &calls, exited(0, "live"));
+        assert_eq!(served.source, Source::Store);
+        assert!(
+            !fx.path("spec/dump.out").exists(),
+            "a stale output survived a hit"
+        );
     }
 
     #[test]
