@@ -871,20 +871,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             guards.push(bv(g)?);
         }
         self.sparse.borrow_mut().build.insert((cap, l));
-        let code = format!(
-            "sp_build_{cap}_{l}([{}], [{}])",
-            keys.join(", "),
-            guards.join(", ")
-        );
         let op = expr::RuntimeOp::SparseBuild {
             cap,
-            keys: keys.into_iter().map(str::to_owned).collect(),
-            guards,
+            keys: keys.into_iter().map(StageExpr::raw).collect(),
+            guards: guards.into_iter().map(StageExpr::raw).collect(),
         };
         let r = self.bind_expr(
             cx,
             &format!("([u64; {cap}], u64, bool)"),
-            StageExpr::runtime(op, code),
+            StageExpr::runtime(op),
         );
         if l > cap {
             self.check(cx, format!("!{r}.2"), kind);
@@ -920,16 +915,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             gs.push(bv(k)?);
         }
         self.sparse.borrow_mut().keep.insert(cap);
-        let code = format!("sp_keep_{cap}([{}], [{}])", ks.join(", "), gs.join(", "));
         let op = expr::RuntimeOp::SparseKeep {
-            keys: ks.clone(),
-            guards: gs,
+            keys: ks.iter().map(StageExpr::raw).collect(),
+            guards: gs.into_iter().map(StageExpr::raw).collect(),
         };
-        let r = self.bind_expr(
-            cx,
-            &format!("([u64; {cap}], u64)"),
-            StageExpr::runtime(op, code),
-        );
+        let r = self.bind_expr(cx, &format!("([u64; {cap}], u64)"), StageExpr::runtime(op));
         let n = self.t(cx, "u64", format!("{r}.1"));
         let out = (0..cap)
             .map(|i| self.t(cx, "u64", format!("{r}.0[{i}]")))

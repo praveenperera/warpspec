@@ -807,7 +807,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // the arena compares as TLC does, so TLC stops exactly where its equality fails
             (V::H(h), _) => {
                 let c = self.h_const(b)?;
-                let t = self.h_try(cx, "bool", "eq", &format!("{h}, {c}"));
+                let t = self.h_try(cx, "bool", "eq", [h.to_string(), c.to_string()]);
                 Ok((V::B(self.t(cx, "bool", format!("!{t}.1"))), no()))
             }
             (V::C(_) | V::E(..), _) => Ok((self.cmp_clash(cx, a, &V::C(b.clone()))?, no())),
@@ -990,14 +990,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if let V::E(u, c) = v
             && u.list.iter().any(|x| x.graph().is_none())
         {
-            let funs: Vec<String> = (0..u.list.len())
+            let funs: Vec<_> = (0..u.list.len())
                 .filter(|&i| u.list[i].graph().is_some())
-                .map(|i| i.to_string())
+                .map(|i| (i, i))
                 .collect();
             if funs.is_empty() {
                 return Ok(None);
             }
-            let held = self.t(cx, "bool", format!("matches!({c}, {})", funs.join(" | ")));
+            let held = self.match_codes(cx, c, funs);
             self.check(cx, held.clone(), Kind::Error(crate::stage::Raise::Core));
             let keys = u
                 .list
@@ -1673,7 +1673,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 // above where this one is in the domain, and is no hit elsewhere
                 V::H(h) if listed => {
                     let c = self.h_const(&keys.list[i])?;
-                    let t = self.h_try(cx, "bool", "eq", &format!("{h}, {c}"));
+                    let t = self.h_try(cx, "bool", "eq", [h.to_string(), c.to_string()]);
                     V::B(self.t(cx, "bool", format!("{t}.0")))
                 }
                 _ => self.eq(cx, key, &V::C(keys.list[i].clone()))?,

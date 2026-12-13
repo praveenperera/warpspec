@@ -165,8 +165,8 @@ pub struct Model {
     /// keyword
     pub constraints: Vec<(&'static str, String)>,
     pub check_deadlock: bool,
-    /// source for `canon`, when the cfg names a SYMMETRY set
-    pub canon: Option<String>,
+    /// Tables for `canon`, when the cfg names a SYMMETRY set
+    pub canon: Option<sym::Canon>,
     /// the cfg's VIEW, which `fingerprint` hashes in place of the state
     pub view: Option<ViewCode>,
     /// where TLC stops computing the initial states after the last of `init`

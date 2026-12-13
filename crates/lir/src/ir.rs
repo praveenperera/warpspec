@@ -302,7 +302,7 @@ pub enum UnOp {
     Neg,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinOp {
     /// Wrapping arithmetic
     Add,
@@ -340,7 +340,7 @@ impl BinOp {
 }
 
 /// The integer methods the models call
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Intrinsic {
     /// `wrapping_shl`/`wrapping_shr`: as Shl/Shr, the amount a u32
     WrappingShl,

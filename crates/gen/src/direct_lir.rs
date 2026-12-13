@@ -30,7 +30,7 @@ impl fmt::Display for DirectLowerUnsupported {
 }
 impl std::error::Error for DirectLowerUnsupported {}
 
-/// Stage generator arguments once for comparison with the legacy model
+/// Stage without effects using the CLI representation and code-size retries
 pub fn stage_model(
     args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
 ) -> color_eyre::Result<(Model, crate::Report)> {
@@ -43,16 +43,12 @@ pub fn stage_with_handles(
     handles: &[&str],
 ) -> color_eyre::Result<(Model, crate::Report)> {
     let mut args = Args::try_parse_from(args)?;
-    crate::const_eval::begin_generation();
-    crate::ty::NULLABLE_RECORDS.set(crate::ty::Nullable::Variant);
-    stage::DYN_WANT.with(|w| w.borrow_mut().clear());
-    stage::SPARSIFIED.with(|s| s.borrow_mut().clear());
-    stage::UNROLLED_MEMBERS.with(|u| u.set(false));
+    args.no_effects = true;
     for name in handles {
         args.dyn_vars
             .insert((*name).into(), "explicit handle representation".into());
     }
-    crate::compile::generate(&args)
+    crate::compile::generate_nullable(&args).map(|(m, r, _)| (m, r))
 }
 
 /// Render the reference model from exactly the same staging decisions
@@ -299,8 +295,8 @@ fn build(m: &Model) -> R<Module> {
         })?;
         b.ret(count.get())
     })?;
-    if m.canon.is_some() {
-        crate::sym::direct::canon(&mut out, &m.layout, &m.sym_gens)?;
+    if let Some(plan) = &m.canon {
+        crate::sym::direct::canon(&mut out, words, plan)?;
     }
     hashes::build(&mut out, m, words)?;
     if m.live.on() {
