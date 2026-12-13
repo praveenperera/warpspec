@@ -104,9 +104,9 @@ impl Carrier {
     }
 
     fn check_width(self, context: &str, width: u32) -> BuildResult<()> {
-        if width == 0 || width > 64 {
+        if width > 64 {
             return Err(BuildError::InvalidLayout(format!(
-                "{context}: a width of {width} bits is outside 1..=64"
+                "{context}: a width of {width} bits is outside 0..=64"
             )));
         }
         Ok(())
@@ -199,7 +199,7 @@ impl Carrier {
         }
     }
 
-    /// The low `bits` bits of `e`, `1 <= bits <= 64`, as a `u64`
+    /// The low `bits` bits of `e`, `0 <= bits <= 64`, as a `u64`
     pub fn low(self, e: impl Into<StagedVal>, bits: u32) -> BuildResult<StagedVal> {
         let e = e.into();
         self.check("carrier low", &e)?;
@@ -214,7 +214,7 @@ impl Carrier {
         }
     }
 
-    /// The `width` bits of `e` from bit `at`, as a `u64`: `1 <= width <= 64` and the field
+    /// The `width` bits of `e` from bit `at`, as a `u64`: `0 <= width <= 64` and the field
     /// inside the carrier; a field of a wide carrier may straddle two words
     pub fn field(
         self,
@@ -230,6 +230,9 @@ impl Carrier {
             BuildError::InvalidLayout(format!("field at bit {at} of {width} bits overflows"))
         })?;
         self.check_room("carrier field", end)?;
+        if width == 0 {
+            return self.low(e, 0);
+        }
         let m = mask(width);
         if !self.big() {
             let shifted = if at == 0 {
@@ -268,7 +271,7 @@ impl Carrier {
         })
     }
 
-    /// The `width` bits of `e` from bit `at`, a `u32` value, as a `u64`, `1 <= width <= 64`;
+    /// The `width` bits of `e` from bit `at`, a `u32` value, as a `u64`, `0 <= width <= 64`;
     /// bits past the carrier read as zero in a wide carrier, and `at` wraps in a `u64` or
     /// `u128` as `wrapping_shr` does
     pub fn field_dyn(
@@ -282,18 +285,7 @@ impl Carrier {
         self.check("carrier field_dyn", &e)?;
         Self::check_int("carrier field_dyn offset", &at, Int::U32)?;
         self.check_width("carrier field_dyn", width)?;
-        let m = mask(width);
-        if !self.big() {
-            let shifted = StagedVal::intrinsic(Intrinsic::WrappingShr, vec![e, at])?;
-            let masked = match self.n {
-                1 => shifted.bit_and(StagedVal::u64(m))?,
-                _ => shifted.bit_and(StagedVal::u128(u128::from(m)))?,
-            };
-            return self.down(masked);
-        }
-        self.shr_dyn(b, e, at)?
-            .index(StagedVal::u64(0))?
-            .bit_and(StagedVal::u64(m))
+        self.low(self.shr_dyn(b, e, at)?, width)
     }
 
     /// `x & y`
@@ -335,17 +327,29 @@ impl Carrier {
     ) -> BuildResult<StagedVal> {
         self.check("carrier lhs", &x)?;
         self.check("carrier rhs", &y)?;
-        if !self.big() {
-            return op(x, y);
-        }
-        let pure = all_pure(&[&x, &y]);
-        b.in_place(self.ty(), pure, |b| {
-            let x = b.once_before("ws_wx", x, &[&y])?;
-            let y = b.once("ws_wy", y)?;
+        self.ordered(b, x, y, |_, x, y| {
+            if !self.big() {
+                return op(x, y);
+            }
             let ws = (0..self.n)
                 .map(|i| op(Self::word(&x, i)?, Self::word(&y, i)?))
                 .collect::<BuildResult<Vec<_>>>()?;
             StagedVal::array(u64_ty(), ws)
+        })
+    }
+
+    /// Evaluates carrier operands in order even when the target leaves their order open
+    fn ordered(
+        self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        y: StagedVal,
+        f: impl FnOnce(&mut BlockBuilder<'_, '_>, StagedVal, StagedVal) -> BuildResult<StagedVal>,
+    ) -> BuildResult<StagedVal> {
+        b.in_place(self.ty(), all_pure(&[&x, &y]), |b| {
+            let x = b.once_before("ws_wx", x, &[&y])?;
+            let y = b.once("ws_wy", y)?;
+            f(b, x, y)
         })
     }
 
@@ -509,16 +513,17 @@ impl Carrier {
     ) -> BuildResult<StagedVal> {
         self.check("carrier shift", &x)?;
         Self::check_int("carrier shift amount", &s, Int::U32)?;
-        if !self.big() {
+        self.ordered(b, x, s, |b, x, s| {
+            if self.big() {
+                return self.cascade(b, x, s, left);
+            }
             let k = if left {
                 Intrinsic::WrappingShl
             } else {
                 Intrinsic::WrappingShr
             };
-            return StagedVal::intrinsic(k, vec![x, s]);
-        }
-        let pure = all_pure(&[&x, &s]);
-        b.in_place(self.ty(), pure, |b| self.cascade(b, x, s, left))
+            StagedVal::intrinsic(k, vec![x, s])
+        })
     }
 
     /// The wide dynamic shift: zero past the carrier, else whole words by each set bit of
@@ -531,8 +536,6 @@ impl Carrier {
         left: bool,
     ) -> BuildResult<StagedVal> {
         let n = self.n;
-        let x = b.once_before("ws_wa", x, &[&s])?;
-        let s = b.once("ws_ws", s)?;
         let past = s.clone().ge(StagedVal::u32(self.room()))?;
         let zero = self.zero();
         b.if_val(

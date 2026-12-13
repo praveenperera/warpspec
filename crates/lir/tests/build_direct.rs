@@ -1881,6 +1881,20 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
 
 #[test]
 fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<()> {
+    fn append_one(
+        b: &BlockBuilder<'_, '_>,
+        target: StagedArg,
+        result: u64,
+    ) -> BuildResult<StagedVal> {
+        b.call(
+            "change",
+            vec![
+                target,
+                StagedArg::value(u64v(1)),
+                StagedArg::value(u64v(result)),
+            ],
+        )
+    }
     let mut mb = function_module()?;
     traced_identity(&mut mb, "change", u64_ty())?;
     mb.func("write_index", u64_ty(), false, |fb| {
@@ -1896,14 +1910,7 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
                 ],
             )?,
         )?;
-        let raw = b.call(
-            "change",
-            vec![
-                StagedArg::local_ref(&i),
-                StagedArg::value(u64v(1)),
-                StagedArg::value(u64v(42)),
-            ],
-        )?;
+        let raw = append_one(&b, StagedArg::local_ref(&i), 42)?;
         state::write(
             &mut b,
             states.place().index(i.get())?,
@@ -1929,14 +1936,7 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
     mb.func("shared_word", u64_ty(), false, |fb| {
         let mut b = fb.body();
         let x = b.let_val("x", u64v(7))?;
-        let later = b.call(
-            "change",
-            vec![
-                StagedArg::local_ref(&x),
-                StagedArg::value(u64v(1)),
-                StagedArg::value(u64v(42)),
-            ],
-        )?;
+        let later = append_one(&b, StagedArg::local_ref(&x), 42)?;
         let packed = state::pack(
             &mut b,
             1,
@@ -1948,7 +1948,78 @@ fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<(
         let word = b.let_val("word", packed.index(u64v(0))?)?;
         b.ret(x.get().shift_left(u32v(16))?.bit_or(word.get())?)
     })?;
+    mb.func("scalar_order", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let x = b.let_val("x", u64v(7))?;
+        let change = append_one(&b, StagedArg::local_ref(&x), 3)?;
+        let c = Carrier::new(1)?;
+        let and = c.and(&mut b, x.get(), change.clone())?;
+        let first = b.let_val("first", and)?;
+        let field = c.field_dyn(&mut b, x.get(), change.cast(Int::U32)?, 8)?;
+        b.ret(first.get().shift_left(u32v(8))?.bit_or(field)?)
+    })?;
+    mb.func("other_word", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let s = b.let_val(
+            "s",
+            StagedVal::array(u64_ty(), vec![u64v(0xab00), u64v(2)])?,
+        )?;
+        let change = append_one(&b, StagedArg::place(s.place().index(u64v(1))?), 42)?;
+        state::write(&mut b, s.place(), Leaf::new(2, 0, 0, 8)?, change)?;
+        b.ret(
+            s.get()
+                .index(u64v(0))?
+                .shift_left(u32v(8))?
+                .bit_or(s.get().index(u64v(1))?)?,
+        )
+    })?;
+    mb.func("empty_fields", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let x = b.let_val("x", u64v(0))?;
+        let change = append_one(&b, StagedArg::local_ref(&x), 15)?;
+        let c = Carrier::new(1)?;
+        let fixed = c.field(&mut b, change.clone(), 64, 0)?;
+        let a = b.let_val("a", fixed)?;
+        let dynamic = c.field_dyn(&mut b, change.clone(), change.cast(Int::U32)?, 0)?;
+        let d = b.let_val("d", dynamic)?;
+        b.ret(
+            x.get()
+                .shift_left(u32v(8))?
+                .bit_or(a.get())?
+                .bit_or(d.get())?,
+        )
+    })?;
+    mb.func("retry", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let x = b.let_val("x", u64v(0))?;
+        let change = append_one(&b, StagedArg::local_ref(&x), 7)?;
+        let tuple = StagedVal::tuple(vec![change.clone(), StagedVal::bool(true)]);
+        assert!(matches!(
+            b.unwrap_ok("bad", tuple.clone(), |_| Ok(())),
+            Err(BuildError::ControlFlowCrossing(_))
+        ));
+        assert!(matches!(
+            b.for_range_val("i", change.clone(), change, |_, _| Err(
+                BuildError::InvalidLayout("bad body".into())
+            )),
+            Err(BuildError::InvalidLayout(_))
+        ));
+        let value = b.unwrap_ok("good", tuple, |f| f.ret(u64v(0)))?;
+        b.ret(x.get().shift_left(u32v(8))?.bit_or(value)?)
+    })?;
+    mb.func("many_patterns", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let x = b.let_val("x", u64v(299))?;
+        let patterns = (0..300).map(CasePat::Eq).collect::<Vec<_>>();
+        let hit = b.matches(x.get(), &patterns)?;
+        b.ret(hit.cast(Int::U64)?)
+    })?;
     let mut cases = vec![
+        ("scalar_order", 0x030e),
+        ("other_word", 0xab_2a21),
+        ("empty_fields", 0x0001_1100),
+        ("retry", 0x0107),
+        ("many_patterns", 1),
         ("write_index", 0x0001_ab2a_cd00u64),
         ("checked_tuple", 7),
         ("shared_word", 0x71_2a07),
