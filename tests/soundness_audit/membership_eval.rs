@@ -586,3 +586,33 @@ fn nested_model_values_keep_their_comparison_kind() {
         assert_verdict(atom, &spec(&inv), CFG, &[], want);
     }
 }
+
+/// TLC removes the shorter record first and deadlocks when both packets are gone
+#[test]
+fn membership_in_a_variant_record_domain() {
+    use crate::harness::AUTO_COLD;
+    use crate::support::{Tlc, assert_report, check, modes, stopped_counts};
+    use serde_json::json;
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [
+        json!({"packets": [{"id": 0}, {"id": 1, "ack": true}]}),
+        json!({"packets": [{"id": 1, "ack": true}]}),
+        json!({"packets": []}),
+    ];
+    let spec = Path::new("tests/specs/PacketFields.tla");
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for mut args in modes(dir.path(), backend) {
+            if !args.is_empty() && matches!(backend, "interp" | AUTO_COLD) {
+                continue;
+            }
+            // either parent can reach the empty set, so compare in TLC's queue order
+            args.extend(["--threads", "1"].map(String::from));
+            let at = format!("{backend} {args:?}");
+            let (code, v) = check(spec, &spec.with_extension("cfg"), backend, &args);
+            let v = assert_report(&at, code, v, &Tlc::Deadlock(&trace));
+            assert_eq!(stopped_counts(&v), (4, 5, 3), "{at}: {v}");
+        }
+    }
+}

@@ -24918,6 +24918,30 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         )
     }
 
+    /// The set of keys, shared by plain DOMAIN and set expressions that track interval form
+    fn value_domain(&self, cx: &mut Cx, v: &V) -> R<V> {
+        Ok(match v {
+            V::H(h) => V::H(self.h_call(cx, "u32", "domain", h)),
+            V::Map { keys, dom, .. } => map_dom(keys, dom),
+            V::RtFun(dom, _) => (**dom).clone(),
+            // a variant's tag identifies a field set, but is not itself a set for membership
+            // or other set operations. An atom in place of a record raises TLC's error
+            V::Var(u, c, _) => self.enum_as_set(cx, V::E(u.clone(), c.clone()))?,
+            V::Seq(t, c, _) => {
+                let len = self.seq_len(cx, t, c);
+                self.runtime_range(cx, &V::C(CV::Int(1)), &len)?
+            }
+            V::E(..) => self.enum_domain(cx, v)?.ok_or("DOMAIN of a non-function")?,
+            _ => V::C(CV::set(
+                graph(v)
+                    .ok_or("DOMAIN of a non-function")?
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect(),
+            )),
+        })
+    }
+
     /// `SUBSET`, `UNION` or `DOMAIN` of `x`; apart from `ev_node` so its frame stays small for
     /// deep recursion
     fn ev_prefix(&self, cx: &mut Cx, env: &Env<'a>, op: &str, x: &'a Ast) -> R<V> {
@@ -24958,35 +24982,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let build = self.union_build(env, x);
                 self.union_of(cx, v, build)?
             }
-            ("DOMAIN", V::H(h)) => V::H(self.h_call(cx, "u32", "domain", &h)),
-            ("DOMAIN", v) => match &v {
-                V::Map { keys, dom, .. } => map_dom(keys, dom),
-                V::RtFun(dom, _) => (**dom).clone(),
-                // a variant record's field set, one of its universe's; an untyped model value
-                // it may be instead is TLC's error
-                V::Var(u, c, _) => {
-                    if let Some(rec) = self.is_record(cx, &v)
-                        && !matches!(rec, C(CV::Bool(true)))
-                    {
-                        self.check(cx, bv(&rec)?, Kind::Error(Raise::Core));
-                    }
-                    V::E(u.clone(), c.clone())
-                }
-                V::Seq(t, c, _) => {
-                    let len = self.seq_len(cx, t, c);
-                    self.runtime_range(cx, &C(CV::Int(1)), &len)?
-                }
-                V::E(..) => self
-                    .enum_domain(cx, &v)?
-                    .ok_or("DOMAIN of a non-function")?,
-                _ => C(CV::set(
-                    graph(&v)
-                        .ok_or("DOMAIN of a non-function")?
-                        .into_iter()
-                        .map(|(k, _)| k)
-                        .collect(),
-                )),
-            },
+            ("DOMAIN", v) => self.value_domain(cx, &v)?,
             (op, v) => Err(format!("{op} of {v:?}"))?,
         };
         if let Some(keys) = keys {
@@ -28041,33 +28037,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let fv = self.ev(cx, env, f)?;
                 let repr = self.fcn_repr(&fv);
                 let intv = self.domain_intv(cx, &repr)?;
-                let dom = match &fv {
-                    V::H(h) => V::H(self.h_call(cx, "u32", "domain", h)),
-                    V::Map { keys, dom, .. } => map_dom(keys, dom),
-                    V::RtFun(dom, _) => (**dom).clone(),
-                    V::Var(u, c, _) => {
-                        if let Some(rec) = self.is_record(cx, &fv)
-                            && !matches!(rec, V::C(CV::Bool(true)))
-                        {
-                            self.check(cx, bv(&rec)?, Kind::Error(Raise::Core));
-                        }
-                        V::E(u.clone(), c.clone())
-                    }
-                    V::Seq(t, c, _) => {
-                        let len = self.seq_len(cx, t, c);
-                        self.runtime_range(cx, &V::C(CV::Int(1)), &len)?
-                    }
-                    V::E(..) => self
-                        .enum_domain(cx, &fv)?
-                        .ok_or("DOMAIN of a non-function")?,
-                    _ => V::C(CV::set(
-                        graph(&fv)
-                            .ok_or("DOMAIN of a non-function")?
-                            .into_iter()
-                            .map(|(k, _)| k)
-                            .collect(),
-                    )),
-                };
+                let dom = self.value_domain(cx, &fv)?;
                 Ok((dom, intv))
             }
             Ast::If(c, a, b) => {
