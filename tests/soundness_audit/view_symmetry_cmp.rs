@@ -54,11 +54,17 @@ fn check_matrix(
     );
     assert_report(&format!("{name} interp"), code, v, tier0_want);
 
+    let promoted_want = if matches!(compiled_want, Tlc::Refused) {
+        tier0_want
+    } else {
+        compiled_want
+    };
     check_auto_and_compiled(
         dir,
         name,
         (&spec, &conf),
         tier0_want,
+        promoted_want,
         compiled_want,
         compact_want,
     );
@@ -69,6 +75,7 @@ fn check_auto_and_compiled(
     name: &str,
     (spec, conf): (&Path, &Path),
     cold: &Tlc,
+    promoted_want: &Tlc,
     compiled_want: &Tlc,
     compact_want: &Tlc,
 ) {
@@ -84,11 +91,6 @@ fn check_auto_and_compiled(
         &["--cpu-backend", "auto", "--no-cache"],
         &[("WARPSPEC_TIER0_MAX_STATES", "0")],
     );
-    let promoted_want = if matches!(compiled_want, Tlc::Refused) {
-        cold
-    } else {
-        compiled_want
-    };
     assert_report(&format!("{name} auto-promoted"), code, v, promoted_want);
 
     // 4. Compiled exact: jit and rustc
@@ -1122,6 +1124,7 @@ fn symmetry_interned_initial_and_ambiguous_successor() {
         "SymMulti",
         (&spec, &conf),
         &Tlc::Stopped("runner"),
+        &fault,
         &Tlc::Stopped("runner"),
         &Tlc::Stopped("runner"),
     );
