@@ -78,3 +78,39 @@ Inv == /\ x = <<1, 1, 1, 1, 1>>
         Verdict::Ok(1, 2),
     );
 }
+
+#[test]
+fn random_wrapper_materializes_only_the_requested_entries() {
+    use crate::support::{BACKENDS, tlc, write_spec};
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals, Randomization, TLC, Sequences
+VARIABLE x
+Draw(k, n, s) == Print(k, {{}})
+Init == x = <<Len(TestRandomSetOfSubsets(5, 0, {})), TestRandomSetOfSubsets(1, 0, {})[1]>>
+Next == UNCHANGED x
+Inv == x = <<5, 1>>
+====
+"#;
+    let cfg = format!("{CFG}CONSTANT RandomSetOfSubsets <- Draw\n");
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", spec, &cfg);
+        let (code, out) = tlc(dir.path(), backend, &["M"]);
+        assert_eq!(code, Some(0), "{backend}: {out}");
+        assert!(
+            out.contains("2 states generated, 1 distinct"),
+            "{backend}: {out}"
+        );
+        let draws: Vec<_> = out
+            .lines()
+            .filter(|line| line.ends_with("  {{}}"))
+            .collect();
+        assert_eq!(
+            draws,
+            [
+                "5  {{}}", "5  {{}}", "5  {{}}", "5  {{}}", "5  {{}}", "1  {{}}"
+            ],
+            "{backend}: {out}"
+        );
+    }
+}

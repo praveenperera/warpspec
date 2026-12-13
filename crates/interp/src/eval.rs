@@ -1412,6 +1412,13 @@ impl<'p> Machine<'p> {
             }
             Expr::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
+                // TLC materializes reducible domains outside KeepLazy. Intervals also
+                // guarantee the same entry order, independently of set normalization
+                if self.lazy_depth.get() == 0
+                    && matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
+                {
+                    return self.build_func_cons_eager(binds, &sets, body, env, cx, self.effects.get());
+                }
                 self.build_func_cons(binds, &sets, body, env, cx)
             }
             Expr::FuncSet(d, r) => {
@@ -2251,7 +2258,14 @@ impl<'p> Machine<'p> {
                 });
             }
         }
-        self.build_func_cons_eager(binds, sets, body, env, cx)
+        self.build_func_cons_eager(
+            binds,
+            sets,
+            body,
+            env,
+            cx,
+            Effects::Deferred(Deferral::FunctionEntries),
+        )
     }
 
     /// Eagerly materializes a function constructor `[binds |-> body]` to a canonical function value
@@ -2262,6 +2276,7 @@ impl<'p> Machine<'p> {
         body: &'p Expr,
         env: &Env<'p>,
         cx: &Ctx,
+        entry_effects: Effects,
     ) -> R<Value> {
         let mut kv = Vec::new();
         let single = binds.len() == 1;
@@ -2277,8 +2292,7 @@ impl<'p> Machine<'p> {
             // an outer label or build keeps its own, stricter mode
             let was = self.effects.get();
             if was == Effects::Run {
-                self.effects
-                    .set(Effects::Deferred(Deferral::FunctionEntries));
+                self.effects.set(entry_effects);
             }
             let v = self.eval(body, env, cx);
             self.effects.set(was);
@@ -3615,8 +3629,14 @@ impl<'p> value::LazyEval for Machine<'p> {
             }
         }
         let cx = entry.ctx.as_ctx();
-        let mut built =
-            self.build_func_cons_eager(entry.binds, &entry.sets, entry.body, &entry.env, &cx)?;
+        let mut built = self.build_func_cons_eager(
+            entry.binds,
+            &entry.sets,
+            entry.body,
+            &entry.env,
+            &cx,
+            Effects::Deferred(Deferral::FunctionEntries),
+        )?;
         for ex in entry.excepts {
             built = self.take_except_val(&built, &ex.path, ex.value)?;
         }
