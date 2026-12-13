@@ -1029,7 +1029,14 @@ fn expand_let_instances(
                                 uses.let_substituted_copies.insert(d.name.clone());
                             }
                         }
-                        Ok(Ast::Let(x.defs, Box::new(body)))
+                        // module loading appends LOCAL INSTANCE definitions after their callers,
+                        // but a LET captures only preceding bindings. Java overrides depend
+                        // only on their parameters, so bind them first, after WITH arguments
+                        let mut defs = x.defs;
+                        defs[inst.subs.len()..].sort_by_key(
+                            |d| !matches!(&d.body, Ast::Apply(n, _) if n == bundled::JAVA_OVERRIDE),
+                        );
+                        Ok(Ast::Let(defs, Box::new(body)))
                     }
                     Ok(_) => {
                         meta::note(format!(

@@ -965,6 +965,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let may: u32 = ws.iter().map(|(_, m)| m.count_ones()).sum();
         let unroll = if br.cursor.is_some() {
             WITNESS_ELEMS
+        } else if crate::stage::map_path(u).is_some() && u.list.iter().any(CV::numeric_record) {
+            // a bag update tests the selected key against every possible key. Unrolling
+            // that update for every record in the domain makes the branch quadratic
+            8
         } else {
             self.action_unroll
         };

@@ -270,8 +270,17 @@ pub enum FrameKind {
 /// that one, each a record of the variables
 #[derive(Clone, Debug)]
 pub struct Behavior {
+    pub purpose: TracePurpose,
     pub states: std::rc::Rc<[CV]>,
     pub span: std::ops::Range<usize>,
+}
+
+/// Only a trace the check actually prints can write files or establish new string ranks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TracePurpose {
+    Probe,
+    View,
+    Alias { known_order: bool },
 }
 
 /// What a finished run tells its POSTCONDITIONs (TLC's `Tool.checkPostConditions`)
@@ -973,6 +982,8 @@ pub struct Builtins {
     /// with its fields out of TLC's order of names, which TLC holds in that order until it
     /// normalizes the record (`HeldFields`); only grows, a probe's included
     unsorted: BTreeSet<Vec<String>>,
+    /// Shapes built out of order as records, not only as functions normalized by toRcd
+    unsorted_records: BTreeSet<Vec<String>>,
     /// The order TLC prints the members of sets, records and functions in
     order: TlcOrder,
     /// How many times each frame has read `JavaTime`, which keys each read in a record
@@ -1174,7 +1185,7 @@ impl Builtins {
             .windows(2)
             .all(|w| name_cmp(w[0], w[1]) == std::cmp::Ordering::Less);
         if !sorted {
-            self.note_unsorted(names.iter().copied());
+            self.note_unsorted_record(names.iter().copied());
         }
     }
 
@@ -1190,15 +1201,22 @@ impl Builtins {
         };
         let held_unsorted = self.unsorted.contains(&key(f)) || self.unsorted.contains(&key(g));
         let names: Vec<&str> = both.iter().map(String::as_str).collect();
-        if held_unsorted {
+        if held_unsorted || !names.windows(2).all(|w| name_cmp(w[0], w[1]).is_lt()) {
             self.note_unsorted(names);
-        } else {
-            self.note_built(&names);
         }
     }
 
-    /// Notes a record TLC may hold with its fields `names` in some order other than its
-    /// order of names
+    /// Unlike a function converted by toRcd, a record can keep its construction order
+    fn note_unsorted_record<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+        let mut key: Vec<_> = names.into_iter().map(String::from).collect();
+        if key.len() > 1 {
+            key.sort();
+            self.unsorted_records.insert(key.clone());
+            self.unsorted.insert(key);
+        }
+    }
+
+    /// Notes a function whose keys TLC may hold out of name order
     pub fn note_unsorted<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
         let mut key: Vec<String> = names.into_iter().map(String::from).collect();
         if key.len() < 2 {
@@ -1213,7 +1231,7 @@ impl Builtins {
     fn note_unsorted_in(&mut self, v: &CV) {
         match v {
             CV::Rec(fs) => {
-                self.note_unsorted(fs.iter().map(|(n, _)| n.as_str()));
+                self.note_unsorted_record(fs.iter().map(|(n, _)| n.as_str()));
                 fs.iter().for_each(|(_, x)| self.note_unsorted_in(x));
             }
             CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| self.note_unsorted_in(x)),
@@ -1239,8 +1257,10 @@ impl Builtins {
     /// would intern a brand-new startup string into `self.order`.
     fn json_pure(&self, v: &CV, held: &HeldFields, write: JsonWriter) -> R<CV> {
         let s = self.printed(|p| write(v, Some(p), held))??.0;
-        if matches!(self.made_at(), Some(crate::cv::MadeAt::Startup))
-            && self.order.rank(&s).is_none()
+        if matches!(
+            self.made_at(),
+            Some(crate::cv::MadeAt::Startup | crate::cv::MadeAt::Trace)
+        ) && self.order.rank(&s).is_none()
         {
             return Err(PURE_EFFECT_REFUSAL.to_string());
         }
@@ -1385,10 +1405,12 @@ impl Builtins {
     /// performs once (`evaluates_once`)
     pub fn made_at(&self) -> Option<crate::cv::MadeAt> {
         use crate::cv::MadeAt;
-        self.evaluates_once().then(|| match self.in_post() {
-            true => MadeAt::AfterSearch,
-            false => MadeAt::Startup,
-        })
+        match self.trace.as_ref().map(|b| b.purpose) {
+            Some(TracePurpose::Alias { known_order: true }) => Some(MadeAt::Trace),
+            Some(_) => Some(MadeAt::AfterSearch),
+            None if self.in_post() => Some(MadeAt::AfterSearch),
+            None => self.evaluates_once().then_some(MadeAt::Startup),
+        }
     }
 
     /// Whether a POSTCONDITION encloses the current evaluation
@@ -1504,10 +1526,17 @@ impl Builtins {
         self.substituting = on;
     }
 
-    /// Whether a file write or `TLCSet("exit")` happens here, as TLC performs it once: in an
-    /// ASSUME, or in a definition TLC computes before the ASSUMEs
+    /// Whether this call is part of startup or a postcondition, evaluated once
     pub fn performs_effects(&self) -> bool {
         self.startup || self.in_assume() || self.in_post()
+    }
+
+    /// Whether this call prints a real trace step rather than checking an alias at startup
+    pub fn printing_alias(&self) -> bool {
+        matches!(
+            self.trace.as_ref().map(|b| b.purpose),
+            Some(TracePurpose::Alias { .. })
+        )
     }
 
     /// Whether a builtin failed the way TLC's Java fails since the last call, which makes an
@@ -1816,8 +1845,10 @@ impl Builtins {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         Some(match (op, args) {
             ("ToString", [v]) => self.tlc_string_strict(v, held(0)).and_then(|s| {
-                if matches!(self.made_at(), Some(crate::cv::MadeAt::Startup))
-                    && self.order.rank(&s).is_none()
+                if matches!(
+                    self.made_at(),
+                    Some(crate::cv::MadeAt::Startup | crate::cv::MadeAt::Trace)
+                ) && self.order.rank(&s).is_none()
                 {
                     return Err(PURE_EFFECT_REFUSAL.to_string());
                 }
@@ -2538,7 +2569,10 @@ impl Builtins {
             ("Json!ToJsonObject", [v]) => self.json_pure(v, held(0), json_object),
             ("CBOR!ToCBOR", [v]) => cbor::encode(v, "ToCBOR").map(bytes_tuple),
             ("CBOR!FromCBOR", [v])
-                if !matches!(self.made_at(), Some(crate::cv::MadeAt::Startup)) =>
+                if !matches!(
+                    self.made_at(),
+                    Some(crate::cv::MadeAt::Startup | crate::cv::MadeAt::Trace)
+                ) =>
             {
                 self.decode_cbor(v)
             }
@@ -3013,7 +3047,7 @@ impl Builtins {
     /// Whether a file write happens here: in an ASSUME or a definition TLC computes before
     /// the ASSUMEs, whose evaluation TLC performs exactly once
     fn writes_here(&self, op: &str) -> R<()> {
-        if self.performs_effects() {
+        if self.performs_effects() || (self.printing_alias() && op == "Serialize") {
             Ok(())
         } else {
             Err(per_state(
@@ -3598,6 +3632,12 @@ impl Builtins {
             set.extend([("CREATE", ()), ("TRUNCATE_EXISTING", ()), ("WRITE", ())]);
         }
         let has = |o: &str| set.contains_key(o);
+        // TLC may replay a trace. Only a full replacement has the same effect on replay
+        if self.printing_alias()
+            && !(has("CREATE") && has("TRUNCATE_EXISTING") && !has("CREATE_NEW"))
+        {
+            return None;
+        }
         if has("READ") {
             return Some(failed(
                 self,
@@ -4053,6 +4093,15 @@ impl Builtins {
         read: SvgRead,
     ) -> R<Vec<(String, CV)>> {
         let fs = self.in_tlc_order(fs, "SVGElemToString")?;
+        if matches!((held, read), (HeldFields::Unknown, SvgRead::Attrs)) {
+            let mut key: Vec<_> = fs.iter().map(|(n, _)| n.clone()).collect();
+            key.sort();
+            if !self.unsorted_records.contains(&key)
+                && !self.java_records.iter().any(|(x, _)| x == v)
+            {
+                return Ok(fs);
+            }
+        }
         match (held, read) {
             (HeldFields::Normalized, _) | (HeldFields::Function, SvgRead::Attrs) => Ok(fs),
             (

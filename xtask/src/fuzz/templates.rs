@@ -1308,6 +1308,11 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
         body,
         "TypeOK == s \\subseteq (0..4) \\X (0..4) /\\ n \\in 0..4 /\\ t \\in 0..4"
     );
+    if rng.chance(1, 4) {
+        features.insert("lazy_family");
+        body.push_str(r"          /\ {{0}} \in {p \in SUBSET SUBSET (0..n) : IF p = {} THEN 1 \div 0 = 0 ELSE UNION p = {0}}
+");
+    }
     TextSpec {
         module: wrap("", &body),
         cfg: cfg(

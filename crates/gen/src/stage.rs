@@ -1150,7 +1150,7 @@ pub fn tlc_enumerable_class(v: &V) -> TlcEnumerableClass {
 /// One straight-line `let` binding staged into a context: its temp name, Rust type, right-hand
 /// expression, and whether `emit::Block` may deduplicate and alias it onto an earlier identical
 /// binding. Its fields are private so the temps it reads always come from its expression
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stmt {
     /// The temp it binds
     name: Temp,
@@ -1160,6 +1160,14 @@ pub struct Stmt {
     expr: StageExpr,
     /// Whether the expression is pure and reusable across statements in one emitted block
     reusable: bool,
+}
+
+// branches share long prefixes; hash the temp in constant time and still compare the
+// entire binding on a collision, including bindings from separate staging contexts
+impl std::hash::Hash for Stmt {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
 }
 
 impl Stmt {
@@ -5415,7 +5423,7 @@ fn widen_kind(t: &Ty, v: &V) {
 }
 
 /// The path `Ty::infer` typed a map leaf under, read off its keys' universe
-fn map_path(keys: &Univ) -> Option<&str> {
+pub(crate) fn map_path(keys: &Univ) -> Option<&str> {
     keys.tag.as_deref().and_then(|t| t.strip_suffix("[dom]"))
 }
 
@@ -20449,7 +20457,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // model that never reaches it, such as an export in the disjunct after an
                 // invariant that holds, still checks
                 if crate::const_eval::Builtins::is_effect(op)
-                    && !self.read_builtins(|b| b.performs_effects())
+                    && !self.read_builtins(|b| {
+                        b.performs_effects() || (op == "IOUtils!Serialize" && b.printing_alias())
+                    })
                 {
                     if self.with_effects(|b| b.trap(op)).is_none() {
                         return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
@@ -20459,6 +20469,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op));
+                }
+                if let ("SequencesExt!FoldLeft", [func, base, seq]) = (op, params) {
+                    let func = self.op_arg(env, func)?;
+                    let mut acc = self.ev(cx, env, base)?;
+                    let seq = self.ev(cx, env, seq)?;
+                    // a function over an empty interval can still be a staged map
+                    let items = seq_graph(&seq)
+                        .or_else(|| seq_graph(&V::C(self.const_cv(&seq)?)))
+                        .ok_or_else(|| crate::bundled::override_error(op))?;
+                    for (_, x) in items {
+                        // repeated arguments still run the operator once per sequence item
+                        acc = self.call_body(cx, &func, vec![acc, x])?;
+                    }
+                    return Ok(acc);
                 }
                 if op == "VectorClocks!CausalOrder" {
                     return self.causal_order(cx, env, params).map(V::C);
@@ -20502,6 +20526,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         Some(c) => vals.push(c),
                         None => return Err(crate::bundled::override_error(op)),
                     }
+                }
+                // staging can continue past a failing check to collect its diagnostics.
+                // Never write a file on a step whose evaluation stopped before the call
+                if op == "IOUtils!Serialize"
+                    && self.read_builtins(|b| b.printing_alias())
+                    && (crate::alias::first_stop(&cx.checks).is_some()
+                        || cx.failed.is_some()
+                        || cx
+                            .conds
+                            .iter()
+                            .any(|c| crate::alias::const_bool(c) != Some(true)))
+                {
+                    return Err(crate::bundled::override_error(op));
                 }
                 return match self
                     .with_effects(|b| b.java(op, &vals, &fcns, &held))
@@ -20562,7 +20599,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     };
                     if let Some(at) = self.read_builtins(|b| b.made_at()) {
                         if B::IS_PURE
-                            && at == crate::cv::MadeAt::Startup
+                            && at != crate::cv::MadeAt::AfterSearch
                             && self.order.rank(&s).is_none()
                         {
                             return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
@@ -30139,7 +30176,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         a: &'a Ast,
         s: &'a Ast,
     ) -> R<Option<(V, OriginTree)>> {
-        if self.builds(cx, env, s) {
+        // TLC tests a lazy filter on the requested member. Even probing whether we can
+        // list a family of sets can visit 2^(2^n) candidates. Keep effectful expressions
+        // on the single-evaluation path: the syntax walk can revisit the base
+        let lazy_family = self.set_form_env(env, s).is_some_and(|(form, scope)| {
+            matches!(form, Ast::SetFilter(b, _) if matches!(&b.set,
+                Ast::Prefix("SUBSET", base) if matches!(**base, Ast::Prefix("SUBSET", _))))
+                && !self.reaches_rt_ops(form, &scope)
+                && !self.reaches(form, &scope, &|e| matches!(e, Ast::Apply(n, _) if n == crate::bundled::JAVA_OVERRIDE || n == "RandomElement"))
+        });
+        if !lazy_family && self.builds(cx, env, s) {
             return Ok(None);
         }
         // TLC evaluates `a` first
@@ -31190,7 +31236,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let (V::C(CV::Str(a)), V::C(CV::Str(b))) = (&x, &y) {
             let s = format!("{a}{b}");
             if let Some(at) = self.read_builtins(|b| b.made_at()) {
-                if B::IS_PURE && at == crate::cv::MadeAt::Startup && self.order.rank(&s).is_none() {
+                if B::IS_PURE
+                    && at != crate::cv::MadeAt::AfterSearch
+                    && self.order.rank(&s).is_none()
+                {
                     return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
                 }
                 self.order.intern(&s, at)?;

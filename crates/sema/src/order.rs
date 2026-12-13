@@ -36,6 +36,8 @@ pub enum MadeAt {
     Startup,
     /// After its search, evaluating a POSTCONDITION.
     AfterSearch,
+    /// While printing a trace after a search that cannot have interned new strings
+    Trace,
 }
 
 /// When TLC interned each string, model value and record field name, which is the order it
@@ -47,7 +49,7 @@ pub enum MadeAt {
 pub struct NameRanks {
     read: HashMap<String, usize>,
     made: RefCell<HashMap<String, usize>>,
-    /// Whether the startup is over, after which no string is ranked.
+    /// Whether startup has closed; only an ordered trace can assign more ranks
     closed: Cell<bool>,
     /// The unranked names compared with one another, whose order a later rank could
     /// contradict.
@@ -78,14 +80,14 @@ impl NameRanks {
     }
 
     /// Notes string `s`, which TLC made, and so interned, `at`. A string made after the
-    /// startup is left unranked, as TLC interns it after every string its search makes. A
+    /// startup is left unranked unless the trace has a known interning order. A
     /// string met only after the startup closed, or one some comparison already placed among
     /// the unranked names, cannot take its rank without reordering what was ordered then.
     pub fn make(&self, s: &str, at: MadeAt) -> Result<(), String> {
         if self.rank(s).is_some() || at == MadeAt::AfterSearch {
             return Ok(());
         }
-        if self.closed.get() {
+        if self.closed.get() && at != MadeAt::Trace {
             return Err(format!(
                 "the string {s:?}, which TLC interns as its startup makes it, was made only after the generator ordered the model's names, so its values may not follow TLC's order"
             ));
@@ -453,6 +455,9 @@ mod tests {
         assert!(ranks.make("late", MadeAt::Startup).is_err());
         ranks.make("post", MadeAt::AfterSearch).unwrap();
         assert_eq!(ranks.rank("post"), None);
+        ranks.make("zz", MadeAt::Trace).unwrap();
+        ranks.make("aa", MadeAt::Trace).unwrap();
+        assert_eq!(ranks.cmp("zz", "aa"), Ordering::Less);
     }
 
     #[test]

@@ -511,3 +511,64 @@ fn an_alias_reads_the_behavior_up_to_each_state() {
     let tlc = |n: &str| (n.to_string(), "0".to_string());
     assert_eq!(lens, [tlc("1"), tlc("2"), tlc("3")], "{}", stdout(&out));
 }
+
+/// TLC prints both serialization results and writes the cells in UniqueString order.
+/// The endpoints occur in the spec before the middle coordinate is made
+#[test]
+fn an_alias_writes_each_svg_frame_after_the_search() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Frames.tla"), r#"---- MODULE Frames ----
+EXTENDS Naturals, TLC, SVG, SequencesExt
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 1
+Frame == LET cells == {SVGElem("g", ("z" :> ToString(i) @@ "a" :> ToString(x)), <<>>, "") : i \in 8..10}
+         IN [x |-> x, result |-> SVGSerialize(Group(SetToSeq(cells), <<>>), "frame", 98 + TLCGet("level"))]
+====
+"#).unwrap();
+    std::fs::write(
+        dir.path().join("Frames.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Frame\n",
+    )
+    .unwrap();
+    for backend in [harness::AUTO_COLD, "jit", "rustc", "interp"] {
+        let run = dir.path().join(backend);
+        std::fs::create_dir(&run).unwrap();
+        let out = warpspec(&[
+            "check",
+            "../Frames.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .current_dir(&run)
+        .output()
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        let counts = [&v["compiled_bfs"], &v["stopped_bfs"], &v["stats"]]
+            .into_iter()
+            .find(|s| s.is_object())
+            .expect("search counts");
+        for field in ["distinct", "generated", "depth"] {
+            assert_eq!(counts[field], 2, "{v}");
+        }
+        assert_eq!(v["alias"]["warnings"], serde_json::json!([]), "{v}");
+        for x in 0..2 {
+            assert_eq!(
+                v["trace"][x]["vars"]["result"],
+                serde_json::json!({
+                    "exitValue": 0, "stdout": "Finish writing to the file with success!", "stderr": ""
+                }),
+                "{v}"
+            );
+            let svg = std::fs::read_to_string(run.join(format!("frame{:03}.svg", x + 99))).unwrap();
+            assert_eq!(
+                svg,
+                format!("<g><g a='{x}' z='8'></g><g a='{x}' z='10'></g><g a='{x}' z='9'></g></g>")
+            );
+        }
+    }
+}
