@@ -14,3 +14,7 @@ warpspec-lir = { workspace = true }
 [features]
 # the host simulator of the kernels, for a crate that drives them to test against with no GPU
 host = []
+
+[dev-dependencies]
+tempfile = "3"
+warpspec-gen = { workspace = true }

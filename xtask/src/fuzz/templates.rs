@@ -31,6 +31,7 @@
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on
+//! - `set-quantifier`: competing faults and decisions in packed and sparse sets
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -65,6 +66,7 @@ pub enum Template {
     Temporal,
     TlcgetKey,
     RuntimeClassSet,
+    SetQuantifier,
 }
 
 /// Why a template skips a check before running it
@@ -76,7 +78,7 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 11] = [
+    pub const ADVERSARIAL: [Template; 12] = [
         Template::Override,
         Template::Symmetry,
         Template::HostileText,
@@ -88,6 +90,7 @@ impl Template {
         Template::Temporal,
         Template::TlcgetKey,
         Template::RuntimeClassSet,
+        Template::SetQuantifier,
     ];
 
     pub fn label(self) -> &'static str {
@@ -104,6 +107,7 @@ impl Template {
             Template::Temporal => "temporal",
             Template::TlcgetKey => "tlcget-key",
             Template::RuntimeClassSet => "runtime-class-set",
+            Template::SetQuantifier => "set-quantifier",
         }
     }
 
@@ -125,7 +129,7 @@ impl Template {
             | Template::Subseq
             | Template::Temporal
             | Template::TlcgetKey
-            | Template::RuntimeClassSet => &[],
+            | Template::RuntimeClassSet | Template::SetQuantifier => &[],
         }
     }
 
@@ -173,6 +177,7 @@ impl Template {
             Template::Temporal => temporal_spec(&mut rng),
             Template::TlcgetKey => tlcget_key_spec(&mut rng),
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
+            Template::SetQuantifier => set_quantifier_spec(&mut rng),
         })
     }
 }
@@ -1296,6 +1301,25 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
     }
 }
 
+/// The first bound advances before the second, so swapping them changes which event wins
+fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
+    let (width, storage) = if rng.chance(1, 2) { (200, "packed") } else { (10000, "sparse") };
+    let k = rng.range(65, 150);
+    let (first, second, order) = if rng.chance(1, 2) { ("x", "y", "decide_first") } else { ("y", "x", "fault_first") };
+    let (op, decision, test) = if rng.chance(1, 2) { ("A", "FALSE", "0") } else { ("E", "TRUE", "1") };
+    let body = format!(r"VARIABLE s
+Init == s = {{1, {k}, 199}}
+Next == UNCHANGED s
+TypeOK == s \subseteq 1..{width}
+Inv == \{op} x, y \in s : IF {first} = {k} THEN {decision} ELSE 1 \div ({k} - {second}) = {test}
+");
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", true),
+        features: BTreeSet::from([storage, order]),
+    }
+}
+
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
@@ -1769,6 +1793,7 @@ mod tests {
                     "init",
                 ][..],
             ),
+            (Template::SetQuantifier, &["packed", "sparse", "decide_first", "fault_first"][..]),
             (
                 Template::RuntimeClassSet,
                 &[

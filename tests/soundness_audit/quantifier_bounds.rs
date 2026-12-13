@@ -229,3 +229,126 @@ fn unchanged_vars_keep_exact_init_bounds_while_primed_vars_widen() {
         );
     }
 }
+
+/// TLC advances x before y, including when the two names share a domain
+#[test]
+fn runtime_set_order_and_short_circuit() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n";
+    let trace = [serde_json::json!({"s": [1,65,99]})];
+    for (width, init, inv, want) in [
+        (
+            200,
+            "{1,65,99}",
+            r"\A x, y \in s : IF x = 65 THEN FALSE ELSE 1 \div (65 - y) = 0",
+            Tlc::Violated("Inv", &trace),
+        ),
+        (
+            200,
+            "{1,65,99}",
+            r"\A x, y \in s : IF y = 65 THEN FALSE ELSE 1 \div (65 - x) = 0",
+            Tlc::Evaluation,
+        ),
+        (10000, "{1,65,99}", r"\A x \in s : x", Tlc::Evaluation),
+        (
+            10000,
+            "{1,65,99}",
+            r"\E x, y \in s : IF x = 65 THEN TRUE ELSE 1 \div (65 - y) = 1",
+            Tlc::Passed((1, 2, 1)),
+        ),
+        (
+            10000,
+            "{1,65,99}",
+            r"\E x, y \in s : IF y = 65 THEN TRUE ELSE 1 \div (65 - x) = 1",
+            Tlc::Evaluation,
+        ),
+        (200, "{}", r"\A x \in s : 1", Tlc::Passed((1, 2, 1))),
+        (
+            100,
+            "{1,65,99}",
+            r#"\A x \in s : IF x = 65 THEN Assert(FALSE,"stop") ELSE x < 65"#,
+            Tlc::Evaluation,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE s\nInit == s = {init}\nNext == UNCHANGED s\nTypeOK == s \\subseteq 1..{width}\nInv == {inv}\n====\n"
+        );
+        assert_set_search(&tla, cfg, &want);
+    }
+}
+
+fn assert_set_search(tla: &str, cfg: &str, want: &Tlc) {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, config) = write_spec(dir.path(), "M", tla, cfg);
+    let interp = check(&spec, &config, "interp", &[]);
+    let compiled = crate::support::BACKENDS
+        .into_iter()
+        .flat_map(|backend| crate::support::check_modes(tla, cfg, &[], backend));
+    for (at, (code, v)) in std::iter::once(("interp".to_string(), interp)).chain(compiled) {
+        assert_report(&format!("{at} {tla}"), code, v, want);
+    }
+}
+
+#[test]
+fn tuple_and_record_members_in_nested_and_separate_domains() {
+    assert_set_search(
+        r"---- MODULE M ----
+EXTENDS Integers
+VARIABLES s, t
+Init == s = {<<1, 2>>, <<10, 1>>} /\ t = {[i |-> 3], [i |-> 19]}
+Next == /\ UNCHANGED <<s, t>>
+        /\ (\E <<x,y>> \in s, r \in t : x + y + r.i = 30) = TRUE
+TypeOK == s \subseteq ((1..10) \X (1..2)) /\ t \subseteq [i : 1..20]
+Inv == \A <<x,y>> \in s : \E r \in t : x + y <= r.i
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n",
+        &Tlc::Passed((1, 2, 1)),
+    );
+}
+
+#[test]
+fn next_stops_on_an_invalid_application_before_a_witness() {
+    assert_set_search(
+        r"---- MODULE M ----
+EXTENDS Integers
+VARIABLE s
+Init == s = {1,65,129}
+Next == /\ UNCHANGED s
+        /\ (\E x, y \in s : IF y = 65 THEN TRUE ELSE <<1>>[x] = 0) = TRUE
+TypeOK == s \subseteq 1..200
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        &Tlc::Successor(
+            75,
+            "next_evaluation",
+            &[serde_json::json!({"s":[1,65,129]})],
+        ),
+    );
+}
+
+/// The action counts all 64 sparse witnesses before assignment, including duplicate successors
+#[test]
+fn large_set_searches_match_tlc() {
+    for (name, tla, cfg, counts) in [
+        (
+            "QuantPacked",
+            include_str!("../specs/QuantPacked.tla"),
+            include_str!("../specs/QuantPacked.cfg"),
+            (2, 3, 2),
+        ),
+        (
+            "QuantSparse",
+            include_str!("../specs/QuantSparse.tla"),
+            include_str!("../specs/QuantSparse.cfg"),
+            (1, 65, 1),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, config) = write_spec(dir.path(), name, tla, cfg);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let (code, v) = check(&spec, &config, backend, &[]);
+            assert_report(&format!("{name} {backend}"), code, v, &Tlc::Passed(counts));
+        }
+    }
+}

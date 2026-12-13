@@ -1843,3 +1843,41 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
     assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
 }
+
+/// Generate the searches under a small staging budget and run both kernel paths against TLC
+#[test]
+fn set_quantifiers_match_tlc_on_interp_and_ptx() {
+    use warpspec_lir::{Dialect, lower_model};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/specs");
+    let dir = tempfile::tempdir().unwrap();
+    for (name, distinct, generated) in [("QuantPacked", 2, 3), ("QuantSparse", 1, 65)] {
+        let path = dir.path().join("model.rs");
+        let out = warpspec_gen::run_in_process([
+            Path::new("warpspec-gen"),
+            &root.join(format!("{name}.tla")),
+            &root.join(format!("{name}.cfg")),
+            &path,
+            Path::new("--max-temps"),
+            Path::new("10000"),
+        ]);
+        assert_eq!(out.exit_code, None, "{}", out.stderr);
+        let src = std::fs::read_to_string(path).unwrap();
+        assert!(src.len() < 256 * 1024, "{name}: {} bytes", src.len());
+        for dialect in [Dialect::Msl, Dialect::Cuda] {
+            let low = lower_model(&src, name, dialect).unwrap();
+            assert!(!low.code.is_empty());
+        }
+        let m = warpspec_lir::lower(&src).unwrap();
+        let it = Interp::new(&m).unwrap();
+        let levels = interp_search(&m, &it, 16, false);
+        let got = ptx_search(&m, &ptx(&m), 16, 0, u64::MAX);
+        assert_eq!(got, levels, "{name}");
+        let (stats, rest) = got.last().unwrap().as_ref().unwrap();
+        assert_eq!(
+            (stats[0] + 1, stats[2], stats[3]),
+            (generated, distinct, 0),
+            "{name}"
+        );
+        assert!(rest.is_empty());
+    }
+}

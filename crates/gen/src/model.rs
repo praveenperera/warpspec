@@ -178,7 +178,7 @@ pub struct Model {
     pub intern: Option<stage::dynv::Prelude>,
     /// The variables held as interned handles, each with why no packed type holds it, which
     /// keep the model off the GPU
-    pub interned: Vec<(String, String)>,
+    pub interned: Vec<InternedVar>,
     /// what TLC's runtime operators need, for a model that runs them as the search does
     pub rt: Option<rt::RtModel>,
     /// whether `successors_inline` is the ablation (`--inline`) rather than `successors`
@@ -1353,4 +1353,14 @@ pub(crate) fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> O
         }
         _ => None,
     }
+}
+
+/// A state variable stored in the CPU arena
+pub struct InternedVar {
+    /// The declared variable
+    pub name: String,
+    /// Why generation selected an arena handle
+    pub reason: String,
+    /// The limit that admits the original packed build, only for size retries
+    pub packed_mb: Option<usize>,
 }

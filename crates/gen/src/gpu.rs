@@ -119,7 +119,9 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
     let vars = model
         .interned
         .iter()
-        .map(|(name, why)| {
+        .map(|var| {
+            let name = &var.name;
+            let why = &var.reason;
             // the generator's reasons lead with the variable's path, which the blocker names
             let why = why.strip_prefix(&format!("{name}: ")).unwrap_or(why);
             Blocker::new(
@@ -127,9 +129,7 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
                 format!(
                     "variable `{name}` holds handles into the interned-value arena, which only the CPU keeps: {why}"
                 ),
-                format!(
-                    "bound `{name}`'s shape in an invariant such as TypeOK (a small set of elements for a set, `Len({name}) <= k` for a sequence, narrow ranges for its integers) so it packs into the state"
-                ),
+                interned_hint(name, var.packed_mb),
             )
             .about(SubjectKind::Variable, name)
             .at(src.and_then(|s| s.variable(name)))
@@ -317,4 +317,28 @@ fn pruned_checks(skips: &str, b: Blocker, model: &Model, src: Option<&Source>) -
             .at(src.and_then(|s| s.definition(c)))
         })
         .collect()
+}
+
+fn interned_hint(name: &str, packed_mb: Option<usize>) -> String {
+    match packed_mb {
+        Some(mb) => format!("raise --max-code-mb to {mb} to keep `{name}` packed"),
+        None => format!(
+            "bound `{name}`'s shape in an invariant such as TypeOK (a small set of elements for a set, `Len({name}) <= k` for a sequence, narrow ranges for its integers) so it packs into the state"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interned_hint;
+
+    #[test]
+    fn only_size_retries_suggest_a_code_limit() {
+        assert_eq!(
+            interned_hint("s", Some(19)),
+            "raise --max-code-mb to 19 to keep `s` packed"
+        );
+        let shape = interned_hint("s", None);
+        assert!(shape.contains("TypeOK") && !shape.contains("--max-code-mb"));
+    }
 }

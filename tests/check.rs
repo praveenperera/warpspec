@@ -4667,6 +4667,15 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
 mod metal {
     use super::*;
 
+    #[test]
+    fn packed_set_quantifiers_match_tlc_on_metal() {
+        let out = run(&["check", "tests/specs/QuantPacked.tla", "--gpu", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{v}");
+    }
+
     /// PaxosCommit with RM = 2 and 3 acceptors: TLC finds 1,321,761 distinct states,
     /// 16,959,159 generated, depth 28
     const PAXOS_COMMIT: [&str; 2] = [
