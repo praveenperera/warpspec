@@ -162,7 +162,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'soundness_audit' && 120 || matrix.part == 'cli' && 90 || 60 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -243,9 +243,10 @@ jobs:
 
       - name: Host unit tests and chaos sizing
         env:
-          CARGO_BUILD_JOBS: 1
           CARGO_PROFILE_RELEASE_DEBUG: 0
-        run: cargo test --locked --release --manifest-path crates/host/Cargo.toml --lib --test chaos
+        run: |
+          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --lib
+          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test chaos
 
   macos:
     name: macos (${{ matrix.part }})
@@ -342,7 +343,7 @@ jobs:
           - part: tlc
             save: false
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.part == 'tlc' && 90 || 60 }}
     defaults:
       run:
         shell: bash

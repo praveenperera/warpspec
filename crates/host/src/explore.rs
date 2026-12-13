@@ -1103,7 +1103,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
                 o["stopped_bfs"] = at.json();
                 return Ok(merged(o, &d));
             }
-            action_verdict::<P>(out, fail, &from, to, at, keep, behavior, !args.trace.no_trace)
+            action_verdict::<P>(out, fail, &from, to, at, keep, (!args.trace.no_trace).then_some(behavior))
                 .map(|out| merged(out, &d))
                 .map_err(|e| with_diag(e, d, None))
         }
@@ -1117,8 +1117,8 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
 }
 
 /// The run's JSON object for a step from `from` to `to` that fails a `[][A]_v` conjunct as
-/// `fail` says, the first failure TLC meets, with TLC's totals `at` it and, when `trace`,
-/// its trace through `behavior`, which goes to stderr as TLC prints it and into the JSON
+/// `fail` says, the first failure TLC meets, with TLC's totals `at` it and, when `behavior` is
+/// `Some`, its trace, which goes to stderr as TLC prints it and into the JSON
 fn action_verdict<P: Spec>(
     mut out: Value,
     fail: ActionFail,
@@ -1126,8 +1126,7 @@ fn action_verdict<P: Spec>(
     to: StepTo<P::St>,
     at: AtStop,
     keep: KeepCallStack,
-    behavior: Result<Vec<P::St>>,
-    trace: bool,
+    behavior: Option<Result<Vec<P::St>>>,
 ) -> Result<Value> {
     let (status, head) = fail.verdict::<P>(|| match to {
         StepTo::Kept(t) => Fault::from_code(P::step_fault(from, &t)),
@@ -1141,7 +1140,7 @@ fn action_verdict<P: Spec>(
     if keep == KeepCallStack::Cleared {
         out["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
     }
-    if trace {
+    if let Some(behavior) = behavior {
         let target = trace::Target::Property(PropertyKind::Action, fail.property::<P>());
         let path = behavior.and_then(|mut states| match to {
             StepTo::Kept(t) => {
@@ -1486,13 +1485,13 @@ fn search<P: Spec>(
                                     (_, NextOverflow::None) => Rebuild::Clean,
                                     (_, NextOverflow::Unknown) => Rebuild::Unknown,
                                     (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })) => {
-                                        match trace::Reach::of(names, slot, k) {
-                                            trace::Reach::Skipped => Rebuild::Clean,
-                                            trace::Reach::Unknown => Rebuild::Unknown,
-                                            trace::Reach::Built => match Raised::of(Some(fault)) {
-                                                Some(r) => Rebuild::Raised(r),
-                                                None => Rebuild::Encoding,
-                                            },
+                                        match (trace::Reach::of(names, slot, k), Raised::of(Some(fault))) {
+                                            (trace::Reach::Skipped, _) => Rebuild::Clean,
+                                            // a narrow-encoding overflow is not a TLC error, so let
+                                            // auto-widen retry in a wider layout rather than refusing
+                                            (_, None) => Rebuild::Encoding,
+                                            (trace::Reach::Unknown, Some(_)) => Rebuild::Unknown,
+                                            (trace::Reach::Built, Some(r)) => Rebuild::Raised(r),
                                         }
                                     }
                                     _ => Rebuild::Encoding,

@@ -569,9 +569,11 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
         true => crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, t.trace_limit, t.max_set_size, &mut candidates))?,
         false => None,
     };
+    let mut encoding_overflow = false;
     if let Some(stop) = placed
         && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
     {
+        encoding_overflow = stop.encoding_overflow;
         for (i, (k, v)) in kinds.iter().zip(violations.iter_mut()).enumerate() {
             let placed = if k.failures.iter().any(|(f, _)| *f == stop.failure) {
                 v["stopped_bfs"] = stop.totals.clone();
@@ -617,10 +619,13 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
         }
     }
     // TLC prints each trace as it meets the failure, so none is printed before the run is
-    // known to stand
-    unsettled_print::<P>(&kinds, &reached, &printed, unsure_recovery)?;
-    for text in printed.into_iter().filter_map(|(text, _)| text) {
-        eprint!("{text}");
+    // known to stand; when the search stopped on a narrow-encoding overflow (not a TLC error),
+    // the CLI discards this narrow run's violations and traces to widen or report the overflow
+    if !encoding_overflow {
+        unsettled_print::<P>(&kinds, &reached, &printed, unsure_recovery)?;
+        for text in printed.into_iter().filter_map(|(text, _)| text) {
+            eprint!("{text}");
+        }
     }
     let mut out = summary::<P>("cpu", &tot, secs, extra);
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
@@ -708,6 +713,8 @@ fn unsettled_print<P: Spec>(kinds: &[Kind<P::St>], reached: &[Reached], printed:
 /// past Init's states, and its totals there as TLC prints them (`stopped_bfs`)
 struct StopTotals {
     failure: Failure,
+    /// The stop is warpspec's own narrow-encoding overflow (`Fault::Overflow`), not a TLC error
+    encoding_overflow: bool,
     /// Ordered replay verified every edge of the trace and its terminal check
     traced: bool,
     /// The first failing build's own site, independent of the grouped overflow trace
@@ -818,12 +825,21 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, cap: u64, 
                     SafetyStop::Overflow | SafetyStop::Raised => Failure::Overflow,
                     SafetyStop::Deadlock => Failure::Deadlock,
                 };
-                // a build the model names no slot for may be in any action
+                // a build the model names no slot for may be in any action; only an error TLC
+                // raises too stops TLC's trace rebuild, whereas a narrow-encoding overflow
+                // (`Fault::Overflow`) lets auto-widen retry in a wider layout
+                let raised_build = match action {
+                    Some(OverflowAction::Slot { fault, .. }) => crate::generated::Raised::of(Some(fault)).is_some(),
+                    Some(OverflowAction::Unnamed) | None => true,
+                };
                 let failed_slot = action.and_then(|a| match a {
                     OverflowAction::Slot { slot, .. } if slot != warpspec_abi::NO_SLOT => Some(slot),
                     OverflowAction::Slot { .. } | OverflowAction::Unnamed => None,
                 });
-                if failure == Failure::Overflow && false_before_failed_build::<P>(s, &from, failed_slot, &step.next[start..]) {
+                if failure == Failure::Overflow
+                    && raised_build
+                    && false_before_failed_build::<P>(s, &from, failed_slot, &step.next[start..])
+                {
                     return Err(color_eyre::Report::new(crate::HostStop::unsettled(
                         "the --continue search cannot tell where TLC's -continue stops: a false invariant it met on a successor comes before an error building another in what may be the same action, and TLC's print of that invariant's trace rebuilds the whole action, which meets the error and stops -continue at the invariant; the model does not say how TLC splits Next into actions",
                     )));
@@ -854,7 +870,8 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, cap: u64, 
                 let traced = candidates.iter().any(|c| c.matches(depth, s, failure, step.stop_state.as_ref(), action));
                 let build = action.and_then(OverflowAction::failed).map(|f| f.violation());
                 let deadlock_after_raise = step.deadlock_after_raise;
-                return Ok(Some(StopTotals { failure, traced, build, totals, before, traced_before, state, pruned, replay, deadlock_after_raise }));
+                let encoding_overflow = failure == Failure::Overflow && !raised_build;
+                return Ok(Some(StopTotals { failure, encoding_overflow, traced, build, totals, before, traced_before, state, pruned, replay, deadlock_after_raise }));
             }
             for c in candidates.iter_mut() {
                 c.advance(depth, s, &step.next[start..]);
