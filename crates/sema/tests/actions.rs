@@ -480,9 +480,7 @@ impl<'a> ActionHost<'a> for Host<'a> {
         }
         if matches!(
             n,
-            "BOOLEAN"
-                | "="
-                | "#"
+            "=" | "#"
                 | "\\in"
                 | "\\notin"
                 | "=>"
@@ -495,7 +493,9 @@ impl<'a> ActionHost<'a> for Host<'a> {
         ) {
             return Lookup::BuiltIn;
         }
-        if warpspec_sema::is_java_override("Integers", n) {
+        if matches!(n, "TRUE" | "FALSE" | "BOOLEAN" | "STRING")
+            || warpspec_sema::is_java_override("Integers", n)
+        {
             return Lookup::Opaque(Written::Definition(n.to_string()));
         }
         let Some(Global::Def {
@@ -848,8 +848,7 @@ fn other_forms_are_one_action_under_the_current_name() {
     );
     assert_eq!(actions("A /\\ (C \\/ D)"), strs(&["Next"]));
     assert_eq!(actions("\\A i \\in {1} : B(i)"), strs(&["Next"]));
-    assert_eq!(actions("[A]_x \\/ TRUE"), strs(&["Next", "Next"]));
-    assert_eq!(actions("A \\/ BOOLEAN"), strs(&["A", "Next"]));
+    assert_eq!(actions("[A]_x \\/ TRUE"), strs(&["Next", "TRUE [opaque]"]));
     // inside a definition, the definition names the form, with the call's values
     let run = run_with(
         &with_base("Guarded(n) == IF n = 0 THEN C ELSE D"),
@@ -859,6 +858,16 @@ fn other_forms_are_one_action_under_the_current_name() {
         &[],
     );
     assert_eq!(run.actions.unwrap(), strs(&["Guarded(0)", "Guarded(1)"]));
+}
+
+#[test]
+fn predefined_values_name_their_own_actions() {
+    for value in ["TRUE", "FALSE", "BOOLEAN", "STRING"] {
+        assert_eq!(
+            actions(&format!("A \\/ {value}")),
+            ["A".to_string(), format!("{value} [opaque]")]
+        );
+    }
 }
 
 #[test]

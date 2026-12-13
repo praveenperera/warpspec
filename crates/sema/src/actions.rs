@@ -23,12 +23,13 @@
 //! - A body wrapped in an INSTANCE's substitutions (a `SubstInNode` with at least one
 //!   substitution) is one action under the current name, possibly unnamed.
 //! - A name TLC holds a value for (a constant definition it computed at startup, a cfg `=`
-//!   value, an operator implemented in Java) is one action named by the operator as written.
+//!   value, an operator implemented in Java, or TRUE, FALSE, BOOLEAN or STRING) is one
+//!   action named by the operator as written.
 //!   If what is written is no definition at all (a variable, a declared constant, a parameter,
 //!   a bound name), TLC's cast to `OpDefNode` throws a `ClassCastException`. An operator
 //!   parameter is one of these: the argument it holds is an operator value, never unfolded.
 //! - Any other form of the language (a conjunction, IF, CASE, `\A`, an unbounded `\E`, `=`,
-//!   `[A]_v`, TRUE, ...) is one action under the current name. A number or a string throws
+//!   `[A]_v`, ...) is one action under the current name. A number or a string throws
 //!   ("The next state relation is not a boolean expression").
 //!
 //! A throw no handler catches fails TLC at startup, which [`split`] reports as
@@ -141,9 +142,10 @@ pub enum Lookup<'a, E, O> {
     /// Anything else that is not a built-in: a definition TLC holds a value for (a constant
     /// definition it computed at startup, a cfg `=` value, an operator implemented in Java), a
     /// variable, a declared constant, or a parameter or bound name with a value, an operator
-    /// parameter included. TLC never unfolds it
+    /// parameter included. TRUE, FALSE, BOOLEAN and STRING are opaque definitions with
+    /// their own names, not operators with built-in opcodes
     Opaque(Written<O>),
-    /// An operator with a nonzero `BuiltInOPs.getOpCode`, such as `=` or `BOOLEAN`.
+    /// An operator with a nonzero `BuiltInOPs.getOpCode`, such as `=` or `\in`.
     /// TLC keeps it whole under the current name, unlike a Java override such as `<`
     BuiltIn,
 }
@@ -250,7 +252,7 @@ pub enum Step<'a, V, O> {
 #[derive(Clone, Debug)]
 pub enum Stop<F> {
     /// A form of the language TLC never splits: a conjunction, IF, CASE, `\A`, an unbounded
-    /// `\E`, `=`, a prime, `[A]_v`, TRUE, and so on
+    /// `\E`, `=`, a prime, `[A]_v`, and so on
     Form,
     /// A name TLC never unfolds ([`Lookup::Opaque`]): the call, named as written
     Opaque,
@@ -474,6 +476,10 @@ impl<'a, H: ActionHost<'a>> Walk<'a, '_, H> {
             }
             Ast::Quant(false, bounds, body) if !bounds.iter().any(unbounded) => {
                 self.exists(e, bounds, body, env, name, depth)
+            }
+            Ast::Bool(value) => {
+                let n = if *value { "TRUE" } else { "FALSE" };
+                self.call(e, n, std::iter::empty(), env, name, depth)
             }
             Ast::Ident(n) => self.call(e, n, std::iter::empty(), env, name, depth),
             Ast::Apply(n, args) => self.call(e, n, args.iter(), env, name, depth),
