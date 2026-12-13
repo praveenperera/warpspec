@@ -337,6 +337,7 @@ impl Rules {
     /// with no internal action is already satisfied after pruning
     pub fn cycle(&self, mut taken: impl FnMut(usize) -> bool) -> Cycle<'_> {
         Cycle {
+            sought: None,
             outstanding: self
                 .accept
                 .iter()
@@ -553,7 +554,12 @@ pub fn tight(from: u32, to: u32, s: u32, t: u32) -> bool {
 /// Ordered obligations that the walk has not yet witnessed
 pub struct Cycle<'a> {
     outstanding: Vec<Option<Need<'a>>>,
+    sought: Option<usize>,
 }
+
+/// A witness and the return distances to include when choosing its path
+pub type Target<'a, 'b> = (Need<'a>, Option<&'b [u32]>);
+
 impl<'a> Cycle<'a> {
     /// Take an internal step if no witness required one, then return to the start
     pub fn close(
@@ -584,11 +590,21 @@ impl<'a> Cycle<'a> {
             }
         }
     }
-    /// The first unmet obligation, with return distances only for the last one
-    pub fn target<'b>(&self, back: &'b [u32]) -> Option<(Need<'a>, Option<&'b [u32]>)> {
-        let mut remaining = self.outstanding.iter().flatten();
-        let first = *remaining.next()?;
-        Some((first, remaining.next().is_none().then_some(back)))
+    /// Selects the first unmet obligation, with return distances only for the last one.
+    /// Refuses to repeat a search whose path did not witness its target
+    pub fn target<'b>(&mut self, back: &'b [u32]) -> Result<Option<Target<'a, 'b>>, &'static str> {
+        if self.sought.is_some_and(|i| self.outstanding[i].is_some()) {
+            return Err("a liveness cycle path missed its required witness");
+        }
+        let mut remaining = self
+            .outstanding
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.map(|need| (i, need)));
+        Ok(remaining.next().map(|(i, need)| {
+            self.sought = Some(i);
+            (need, remaining.next().is_none().then_some(back))
+        }))
     }
 }
 
@@ -724,19 +740,31 @@ mod tests {
         let back = [2, 1];
         cycle.visit(0, 0, |_| true, None::<fn(usize) -> bool>);
         assert!(matches!(
-            cycle.target(&back),
+            cycle.target(&back).unwrap(),
             Some((Need::Promise(_), None))
         ));
         cycle.visit(1, 1, |_| false, Some(|a| a == 3));
         assert!(matches!(
-            cycle.target(&back),
+            cycle.target(&back).unwrap(),
             Some((Need::Action(5), Some([2, 1])))
         ));
         cycle.visit(0, 0, |_| true, Some(|a| a == 5));
-        assert!(cycle.target(&back).is_none());
+        assert!(cycle.target(&back).unwrap().is_none());
         let mut cycle = rules.cycle(|_| false);
         cycle.visit(1, 1, |_| false, None::<fn(usize) -> bool>);
-        assert!(cycle.target(&back).is_none());
+        assert!(cycle.target(&back).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_path_missing_its_witness_stops_instead_of_repeating() {
+        let rules = Rules::new(2, [[1]], []);
+        let mut cycle = rules.cycle(|_| false);
+        assert!(matches!(
+            cycle.target(&[1, 2]),
+            Ok(Some((Need::Promise(_), _)))
+        ));
+        cycle.visit(0, 0, |_| false, Some(|_| false));
+        assert!(cycle.target(&[1, 2]).is_err());
     }
 
     #[test]

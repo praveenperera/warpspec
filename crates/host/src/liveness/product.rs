@@ -1173,7 +1173,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
     let back = steps_to(p, k, start, mem)?;
     let mut walk = vec![start];
     visit(&mut cycle, None, start);
-    while let Some((need, closing)) = cycle.target(&back) {
+    while let Some((need, closing)) = cycle.target(&back).map_err(|why| eyre!("checker error: {why}"))? {
         let from = *walk.last().expect("the walk starts at start");
         let seg = seek(p, k, from, &need, closing, mem)?;
         for &(v, e) in &seg {

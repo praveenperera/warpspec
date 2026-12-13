@@ -1219,7 +1219,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
     let mut walk: BudgetedVec<u32> = BudgetedVec::new();
     walk.push(start, Some(gate), why)?;
     visit(&mut cycle, None, start);
-    while let Some((need, closing)) = cycle.target(&back) {
+    while let Some((need, closing)) = cycle.target(&back).map_err(Fault::unsupported)? {
         let from = *walk.last().expect("the walk starts at start");
         let seg = seek(p, k, from, &need, closing, clock)?;
         for &(v, e) in &seg {
