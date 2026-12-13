@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::{LazyLock, Mutex, mpsc};
 use std::thread;
@@ -15,9 +15,12 @@ use clap::Args;
 use color_eyre::eyre::{Report, Result, ensure, eyre};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::util::{self, Waited};
-use crate::verify::release_record::{AUDIT_SHARDS, ShardInventory, ShardResult, ShardStatus};
+use crate::verify::release_record::{
+    AUDIT_SHARDS, CommitSha, ShardInventory, ShardResult, ShardStatus,
+};
 
 /// Selection and resource limits for the soundness audit
 #[derive(Debug, Args)]
@@ -79,24 +82,27 @@ fn build(root: &Path) -> Result<PathBuf> {
         kind: Vec<String>,
     }
 
-    let output = util::capture_now(util::cargo().current_dir(root).args([
-        "test",
-        "--locked",
-        "-p",
-        "warpspec",
-        "--test",
-        "soundness_audit",
-        "--no-run",
-        "--message-format=json-render-diagnostics",
-    ]))?;
-    eprint!("{}", output.stderr);
+    let output = util::cargo()
+        .current_dir(root)
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "warpspec",
+            "--test",
+            "soundness_audit",
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+        ])
+        .stderr(Stdio::inherit())
+        .output()?;
     ensure!(
         output.status.success(),
         "audit build failed: {}",
         output.status
     );
     let mut bin = None;
-    for line in output.stdout.lines() {
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
         if let Message::Artifact {
             target,
             executable: Some(path),
@@ -136,7 +142,6 @@ fn partition<'a>(names: &'a [&'a str]) -> impl Iterator<Item = (Shard, &'a str)>
 }
 
 #[derive(Serialize)]
-
 struct Failure {
     test: String,
     exit_code: Option<i32>,
@@ -193,8 +198,59 @@ impl Summary {
 
 #[derive(Serialize)]
 struct ReportFile {
+    checkout: Option<Checkout>,
+    prebuilt: bool,
+    total_tests: usize,
+    test_list_sha256: String,
     soundness_audit: ShardInventory,
     shards: Vec<Summary>,
+}
+
+#[derive(Serialize)]
+struct Checkout {
+    commit_sha: CommitSha,
+    dirty: bool,
+}
+
+fn checkout(root: &Path) -> Option<Checkout> {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let head = git(&["rev-parse", "HEAD"])?;
+    Some(Checkout {
+        commit_sha: std::str::from_utf8(&head).ok()?.trim().parse().ok()?,
+        dirty: !git(&["status", "--porcelain"])?.is_empty(),
+    })
+}
+
+// a signal can bypass TempDir::drop; reclaim abandoned homes only when no run uses them
+fn worker_cache() -> Result<(fs::File, PathBuf)> {
+    let dir = util::cache_dir()?.join("audit-shards");
+    fs::create_dir_all(&dir)?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".lock"))?;
+    if lock.try_lock().is_ok() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_name().as_encoded_bytes().starts_with(b"worker-")
+                && entry.file_type()?.is_dir()
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        lock.unlock()?;
+    }
+    lock.lock_shared()?;
+    Ok((lock, dir))
 }
 
 fn ran_one(stdout: &str, filtered: usize) -> bool {
@@ -229,9 +285,11 @@ impl Suite<'_> {
             .env("HOME", home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("WARPSPEC_TEST_CACHE_DIR", home.join("models"));
-        // rustup proxies still need the installed compiler under an isolated HOME
-        if env::var_os("RUSTUP_HOME").is_none() {
-            cmd.env("RUSTUP_HOME", util::home()?.join(".rustup"));
+        // keep the installed toolchain, registry and mirrors visible under an isolated HOME
+        for (key, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+            if env::var_os(key).is_none() {
+                cmd.env(key, util::home()?.join(dir));
+            }
         }
         let (waited, stdout, stderr) = util::capture_parts(&mut cmd, Some(self.timeout))?;
         let (exit_code, timed_out) = match waited {
@@ -270,6 +328,16 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
         Instant::now().checked_add(timeout).is_some(),
         "timeout too large"
     );
+    if let Some(path) = &opts.json_out {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    let checkout = opts.json_out.as_ref().and_then(|_| checkout(root));
+    let prebuilt = opts.bin.is_some();
     let bin = match opts.bin {
         Some(path) => util::absolute(&path)?,
         None => build(root)?,
@@ -309,8 +377,13 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
         "{total} tests across {} shards, {workers} workers",
         summaries.len()
     );
+    let (_lock, cache) = worker_cache()?;
     let homes = (0..workers)
-        .map(|_| tempfile::tempdir())
+        .map(|_| {
+            tempfile::Builder::new()
+                .prefix("worker-")
+                .tempdir_in(&cache)
+        })
         .collect::<std::io::Result<Vec<_>>>()?;
     let queue = Mutex::new(jobs.into_iter());
     thread::scope(|scope| {
@@ -376,12 +449,13 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
     }
     if let Some(path) = opts.json_out {
         let report = ReportFile {
+            checkout,
+            prebuilt,
+            total_tests: names.len(),
+            test_list_sha256: format!("{:x}", Sha256::digest(names.join("\n"))),
             soundness_audit: ShardInventory::audit(results).map_err(Report::msg)?,
             shards: summaries.into_values().collect(),
         };
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
     Ok(passed)

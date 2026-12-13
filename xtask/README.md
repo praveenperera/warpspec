@@ -323,7 +323,10 @@ The runner builds the test executable once. To reuse a build from the same
 checkout, pass `--bin <path>` with the matching warpspec binary still in place.
 Shard K takes every 18th sorted test name starting at K, as in CI. Workers take
 the next test from any selected shard. Each worker reuses its own temporary
-home and cache until the run ends. The default worker count is the number of
+home and cache under `~/.cache/tla-gpu/audit-shards` until the run ends.
+Workers share Cargo's package downloads and the installed toolchain. The
+next run removes abandoned caches when no other run is active.
+The default worker count is the number of
 available CPUs. Use fewer workers on shared hosts or when memory is limited.
 
 Each test has 300 seconds by default. A timeout stops its process group.
@@ -332,6 +335,9 @@ makes the command fail. The JSON contains `soundness_audit` for the release
 record and `shards` for diagnostics. Each shard reports the sum of test times
 in `duration_s`. The failed count includes timeouts. Each failure includes
 the last 8 KiB of output. The terminal shows the full failure output.
+The report identifies the checkout at startup (`null` if Git data is unavailable)
+and the sorted test list. With `--bin`, `prebuilt` is true: the checkout
+does not identify the commit that produced the executable.
 
 ## Release records
 

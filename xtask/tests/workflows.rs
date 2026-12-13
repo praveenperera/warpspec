@@ -109,6 +109,9 @@ fn audit_pool_shares_work_but_not_caches_and_rejects_incomplete_runs() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("audit");
     let report = dir.path().join("summary.json");
+    let cache = dir.path().join(".cache/tla-gpu/audit-shards");
+    let stale = cache.join("worker-abandoned");
+    fs::create_dir_all(&stale).unwrap();
     // case01 blocks until another slot takes case19 from that same shard
     fs::write(&bin, r#"#!/bin/sh
 set -eu
@@ -121,11 +124,12 @@ if [ "$1" = --list ]; then
     exit 0
 fi
 [ "$1" = --exact ] && [ "$3" = --nocapture ] || exit 42
+[ "$CARGO_HOME" = "$LOG/.cargo" ] && [ "$RUSTUP_HOME" = "$LOG/.rustup" ] || exit 43
 echo "$HOME $XDG_CACHE_HOME $WARPSPEC_TEST_CACHE_DIR" > "$LOG/$2"
 case "$2" in
-    case01) while [ ! -f "$LOG/case19" ]; do sleep 0.02; done ;;
+    case01) while [ ! -f "$LOG/case19" ] && [ ! -f "$LOG/all" ]; do sleep 0.02; done ;;
     case02) touch "$HOME/warm" ;;
-    case19) test -f "$HOME/warm" ;;
+    case19) test -f "$LOG/all" || test -f "$HOME/warm" ;;
     case03) echo 'test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 19 filtered out'; exit 0 ;;
     case04) echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'; exit 0 ;;
     case05) echo panic >&2; exit 101 ;;
@@ -138,6 +142,9 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered ou
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .env("HOME", dir.path())
+            .env_remove("CARGO_HOME")
+            .env_remove("RUSTUP_HOME")
             .env("LOG", dir.path())
             .arg("audit-shards")
             .args(args)
@@ -163,6 +170,10 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered ou
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let read = || serde_json::from_slice::<Value>(&fs::read(&report).unwrap()).unwrap();
     let json = read();
+    assert!(!stale.exists());
+    assert_eq!(json["total_tests"], 20);
+    assert_eq!(json["prebuilt"], true);
+    assert_eq!(json["test_list_sha256"].as_str().unwrap().len(), 64);
     let inventory: ShardInventory =
         serde_json::from_value(json["soundness_audit"].clone()).unwrap();
     assert_eq!(inventory.shard(1).unwrap().status, ShardStatus::Passed);
@@ -176,16 +187,18 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered ou
     assert_eq!(second, paths("case19"));
     for (a, b) in first.split_whitespace().zip(second.split_whitespace()) {
         assert_ne!(a, b);
+        assert!(Path::new(a).starts_with(&cache) && Path::new(b).starts_with(&cache));
         assert!(!Path::new(a).exists() && !Path::new(b).exists());
     }
 
-    fs::remove_file(dir.path().join("case19")).unwrap();
+    fs::write(dir.path().join("all"), "").unwrap();
     let out = run(&["--all"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(dir.path().join("stopped").exists());
     let json = read();
     let shards = json["shards"].as_array().unwrap();
     assert_eq!(shards.len(), 18);
+    assert_eq!(shards[0]["passed"], 2);
     for s in &shards[2..6] {
         assert_eq!(s["failed"], 1);
         assert_eq!(s["passed"], 0);
@@ -200,4 +213,7 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered ou
             .contains("waiting")
     );
     assert_eq!(shards[17]["passed"], 1);
+    fs::remove_file(&bin).unwrap();
+    assert_eq!(run(&["1/18"]).status.code(), Some(1));
+    assert!(!report.exists());
 }

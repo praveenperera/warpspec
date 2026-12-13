@@ -16,9 +16,12 @@ cargo xtask audit-shards 1/18 2/18 --workers 4 --json-out local.json
 cargo xtask audit-shards --all --workers 60 --json-out audit.json
 ```
 
-Copy the complete run's `soundness_audit` object into the evidence file. For
-separate machines, combine their `soundness_audit.shards` arrays, keeping
-`total_shards` at 18. The local results do not replace the required workflow runs.
+Use reports from clean checkouts of the release commit. Check that
+`checkout.commit_sha` matches the candidate, `checkout.dirty` and `prebuilt`
+are false, and all machines report the same `total_tests` and `test_list_sha256`.
+For the test counts, copy `soundness_audit` from a complete run or combine
+the `soundness_audit.shards` arrays from separate machines with `total_shards`
+set to 18. Record the required GitHub workflow runs separately.
 
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
