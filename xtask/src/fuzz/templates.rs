@@ -390,17 +390,6 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
             "INSTANCE Bags",
             "BagCardinality(<<n + 1>> (+) <<1>>) = n + 2",
         )),
-        6 => Some((
-            "bag_subsets",
-            "INSTANCE Bags",
-            r#"Cardinality(SubBag([a \in {"S"} |-> n + 1])) = n + 2"#,
-        )),
-        7 => Some(("evaluated_assert", "", r#"TLCEval(Assert(n < 2, "limit"))"#)),
-        8 => Some((
-            "recursive_assert",
-            r#"F[i \in BOOLEAN] == IF i THEN Assert(n < 2, "limit") ELSE F[~i]"#,
-            r#"F = [i \in BOOLEAN |-> TRUE]"#,
-        )),
         // isolate the exception in Next so a random invariant cannot mask it
         op @ (4 | 5) => {
             let (feature, expr) = if op == 4 {
@@ -430,6 +419,17 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
                 features,
             };
         }
+        6 => Some((
+            "bag_subsets",
+            "INSTANCE Bags",
+            r#"Cardinality(SubBag([a \in {"S"} |-> n + 1])) = n + 2"#,
+        )),
+        7 => Some(("evaluated_assert", "", r#"TLCEval(Assert(n < 2, "limit"))"#)),
+        8 => Some((
+            "recursive_assert",
+            r#"F[i \in BOOLEAN] == IF i THEN Assert(n < 2, "limit") ELSE F[~i]"#,
+            r#"F = [i \in BOOLEAN |-> TRUE]"#,
+        )),
         _ => None,
     };
     if let Some((feature, module, predicate)) = extra_check {

@@ -514,14 +514,14 @@ pub enum Value {
     Lazy(Rc<Lazy>),
 }
 
-/// The form a function keeps its domain in, which only `DOMAIN` shows: TLC keeps the interval
+/// The form a function keeps its domain in, as shown by `DOMAIN`: TLC keeps the interval
 /// a function was built on, which prints as `a..b`, and the keys of any other, which print as
 /// `{a, ..., b}`. A tuple, a sequence operator's result and a function built on an interval
 /// (`[i \in 1..2 |-> e]`, a member of `[1..2 -> S]`) have an interval domain; a function built
 /// on a set listed in any other way (`[i \in {1, 2} |-> e]`, `1 :> e @@ 2 :> e`) has its keys.
 /// `EXCEPT` keeps the form. Structural `PartialEq` and hashing ignore it, while TLC's
 /// `cmp` and `eq` enforce `IntervalValue`'s integer-key check when either side is
-/// [`Dom::Interval`]
+/// [`Dom::Interval`] or [`Dom::Tuple`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dom {
     /// A tuple, whose domain is an interval but whose empty value converts to a record
