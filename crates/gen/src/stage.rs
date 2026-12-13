@@ -7239,7 +7239,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let e = match &b {
                     V::C(CV::Int(d)) if *d > 0 => format!("{x}.div_euclid({y})"),
                     V::C(CV::Int(-1)) => {
-                        format!("if {x} == i64::MIN {{ 0 }} else {{ {x}.wrapping_neg() }}")
+                        return Ok(self.runtime_int(
+                            cx,
+                            expr::RuntimeOp::NegQuotient(StageExpr::raw(x)),
+                            r,
+                        ));
                     }
                     V::C(CV::Int(d)) if *d < 0 => {
                         format!("{x}.div_euclid({d}i64) - (({x}.rem_euclid({d}i64) != 0) as i64)")

@@ -72,6 +72,8 @@ pub enum RuntimeOp {
     Construct(Collection, Option<StageExpr>),
     IsTuple(StageExpr, usize),
     ZeroQuotient(StageExpr, String),
+    /// Division by -1 on a path whose overflow check can be deferred
+    NegQuotient(StageExpr),
     ZeroRemainder(StageExpr, String),
     Iteration(usize, Option<StageExpr>),
     Effect(u64, StageExpr),
@@ -251,9 +253,10 @@ impl RuntimeOp {
                     add(x.deps());
                 }
             }
-            Self::ZeroQuotient(x, _) | Self::ZeroRemainder(x, _) | Self::IsTuple(x, _) => {
-                add(x.deps())
-            }
+            Self::NegQuotient(x)
+            | Self::ZeroQuotient(x, _)
+            | Self::ZeroRemainder(x, _)
+            | Self::IsTuple(x, _) => add(x.deps()),
             Self::Match { index, .. } => add(index.deps()),
             Self::BitMember { index, words } => {
                 if words.len() != 1 {
@@ -423,6 +426,9 @@ impl RuntimeOp {
                 None => format!("UH{table}[({code}) as usize]"),
                 Some(last) => format!("UH{table}[(({code}) as usize).min({last})]"),
             },
+            Self::NegQuotient(x) => {
+                format!("if {x} == i64::MIN {{ 0 }} else {{ {x}.wrapping_neg() }}")
+            }
             Self::ZeroQuotient(x, y) => format!(
                 "if {y} == 0 {{ 0 }} else {{ {x}.div_euclid({y}) - (({y} < 0 && {x}.rem_euclid({y}) != 0) as i64) }}"
             ),
@@ -695,7 +701,10 @@ impl RuntimeOp {
                     }
                 }
             }
-            Self::ZeroQuotient(x, _) | Self::ZeroRemainder(x, _) | Self::IsTuple(x, _) => rename(x),
+            Self::NegQuotient(x)
+            | Self::ZeroQuotient(x, _)
+            | Self::ZeroRemainder(x, _)
+            | Self::IsTuple(x, _) => rename(x),
             Self::Match { index, .. } => rename(index),
             Self::BitMember { index, words } => {
                 rename(index);

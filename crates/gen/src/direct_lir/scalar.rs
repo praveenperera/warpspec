@@ -333,6 +333,14 @@ impl Values {
             // the branch selected by a literal zero returns zero; its independent check
             // decides whether TLC actually evaluates the invalid operation
             RuntimeOp::ZeroQuotient(..) | RuntimeOp::ZeroRemainder(..) => Ok(Val::i64(0)),
+            RuntimeOp::NegQuotient(x) => {
+                let x = self.operand(x, Ty::Int(Int::I64))?;
+                Val::select(
+                    x.clone().eq(Val::i64(i64::MIN))?,
+                    Val::i64(0),
+                    x.wrapping_neg()?,
+                )
+            }
             RuntimeOp::Members(h) => {
                 Val::arena(ArenaFn::Members, vec![self.operand(h, super::U32)?])
             }
