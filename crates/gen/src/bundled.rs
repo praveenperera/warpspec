@@ -122,7 +122,7 @@ const REFUSED: &[(&str, &[&str])] = &[
     ("ShiViz", &["Host", "Clock"]),
     // TLC's Java orders the sequence by its own set enumeration, not by the definition's
     // CHOOSE over injective functions
-    ("SequencesExt", &["SetToSeq", "FoldLeft"]),
+    ("SequencesExt", &["SetToSeq"]),
     // TLC's Java returns a lazy KSubsetValue, whose behavior on infinite bases, large sets,
     // ToString thresholds, and argument errors differs from the TLA+ set-builder definition
     ("FiniteSetsExt", &["kSubset"]),
@@ -171,6 +171,7 @@ const JAVA_DEFINED: &[(&str, &[&str])] = &[
         &[
             "AllSubSeqs",
             "Contains",
+            "FoldLeft",
             "FoldLeftDomain",
             "FoldRight",
             "FoldRightDomain",
@@ -554,7 +555,7 @@ const OVERRIDE_ERROR: &str = "is implemented by TLC in Java";
 
 /// The refused operators taking operator arguments whose Java the evaluator computes, with
 /// its own applications of those arguments
-pub const OPERATOR_ARGUMENTS: &[&str] = &["VectorClocks!CausalOrder", "SequencesExt!FoldLeft"];
+pub const OPERATOR_ARGUMENTS: &[&str] = &["VectorClocks!CausalOrder"];
 
 /// The staging error for a call of refused operator `op` (`Module!Op`) the evaluator does not
 /// compute on these arguments, for the reason `why`
@@ -755,22 +756,39 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
 /// rather than dispatching through Java overrides (e.g. `IOUtils!IOEnv` evaluates its
 /// unenumerable `CHOOSE` instead of reading the host environment), so the generator must
 /// refuse rather than evaluate the Java override there
-pub fn refuse_let_nullary_overrides(m: &mut Module) {
+pub(crate) fn lower_let_overrides(m: &mut Module, uses: &Uses) {
     for d in &mut m.defs {
-        if d.params.is_empty()
+        // a LET cannot capture the recursive helpers loaded after a LOCAL INSTANCE.
+        // Elsewhere keep the definition, which can also fold runtime-length sequences
+        let (module, name) = m
+            .origins
+            .get(&d.name)
+            .map_or((&m.name, &d.name), |(module, name)| (module, name));
+        let body = if module == "SequencesExt"
+            && name == "FoldLeft"
+            && uses.java_modules.contains(module)
+            && !matches!(&d.body, Ast::Apply(op, _) if op == MODIFIED_JAVA)
+        {
+            let mut args = vec![Ast::Str("SequencesExt!FoldLeft".into())];
+            args.extend(d.params.iter().cloned().map(Ast::Ident));
+            Ast::Apply(JAVA_OVERRIDE.into(), args)
+        } else if d.params.is_empty()
             && let Ast::Apply(op, args) = &d.body
             && op == JAVA_OVERRIDE
             && let Some(Ast::Str(name)) = args.first()
         {
-            *d = Rc::new(Def {
-                name: d.name.clone(),
-                params: d.params.clone(),
-                op_arity: d.op_arity.clone(),
-                body: Ast::Apply(QUALIFIED_NATIVE.into(), vec![Ast::Str(name.clone())]),
-                in_recursive: d.in_recursive,
-                origin: d.origin.clone(),
-            });
-        }
+            Ast::Apply(QUALIFIED_NATIVE.into(), vec![Ast::Str(name.clone())])
+        } else {
+            continue;
+        };
+        *d = Rc::new(Def {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            op_arity: d.op_arity.clone(),
+            body,
+            in_recursive: d.in_recursive,
+            origin: d.origin.clone(),
+        });
     }
 }
 

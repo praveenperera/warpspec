@@ -991,7 +991,7 @@ fn expand_let_instances(
                 // bodies or host Java overrides
                 for g in &mut group {
                     bundled::refuse_qualified_natives(g, uses);
-                    bundled::refuse_let_nullary_overrides(g);
+                    bundled::lower_let_overrides(g, uses);
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());

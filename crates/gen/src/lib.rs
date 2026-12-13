@@ -781,7 +781,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     let purpose = match through {
         Through::View(_) => const_eval::TracePurpose::View,
         Through::Alias(_) => const_eval::TracePurpose::Alias {
-            known_order: !startup::search_makes_strings(&cfg, &g),
+            known_order: startup::trace_order_known(&cfg, &g),
         },
     };
     let mut steps = Vec::new();

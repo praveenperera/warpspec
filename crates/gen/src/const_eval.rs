@@ -283,6 +283,36 @@ pub enum TracePurpose {
     Alias { known_order: bool },
 }
 
+/// How a Java result adds strings to TLC's UniqueString table
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JavaStrings {
+    Text,
+    ProcessRecord,
+    Decoder,
+    UnknownOrder,
+}
+
+impl JavaStrings {
+    pub(crate) fn of(op: &str) -> Option<Self> {
+        Some(match op {
+            "SVG!SVGElemToString" | "Json!ToJson" | "Json!ToJsonArray" | "Json!ToJsonObject" => {
+                Self::Text
+            }
+            "IOUtils!Serialize"
+            | "IOUtils!Deserialize"
+            | "IOUtils!IOExec"
+            | "IOUtils!IOEnvExec"
+            | "IOUtils!IOExecTemplate"
+            | "IOUtils!IOEnvExecTemplate" => Self::ProcessRecord,
+            "CBOR!FromCBOR" | "CBOR!CBORDeserialize" => Self::Decoder,
+            "IOUtils!IOEnv" | "CSV!CSVRead" | "Json!JsonDeserialize" | "Json!ndJsonDeserialize" => {
+                Self::UnknownOrder
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// What a finished run tells its POSTCONDITIONs (TLC's `Tool.checkPostConditions`)
 #[derive(Clone, Debug)]
 pub struct Finished {
@@ -1247,9 +1277,6 @@ impl Builtins {
     /// lists values, interned as TLC interns each string value it makes (see `ToString`)
     fn json(&self, v: &CV, held: &HeldFields, write: JsonWriter) -> R<CV> {
         let s = self.printed(|p| write(v, Some(p), held))??.0;
-        if let Some(at) = self.made_at() {
-            self.order.intern(&s, at)?;
-        }
         Ok(CV::Str(s))
     }
 
@@ -1257,6 +1284,11 @@ impl Builtins {
     /// would intern a brand-new startup string into `self.order`.
     fn json_pure(&self, v: &CV, held: &HeldFields, write: JsonWriter) -> R<CV> {
         let s = self.printed(|p| write(v, Some(p), held))??.0;
+        self.pure_string(s)
+    }
+
+    /// A pure probe must not create or skip a rank needed by a later comparison
+    fn pure_string(&self, s: String) -> R<CV> {
         if matches!(
             self.made_at(),
             Some(crate::cv::MadeAt::Startup | crate::cv::MadeAt::Trace)
@@ -2530,8 +2562,28 @@ impl Builtins {
         fcns: &[bool],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
-        self.java_op(op, args, fcns, held)
-            .map(|r| r.map_err(|m| self.fail(m)))
+        let result = self.java_op(op, args, fcns, held)?;
+        Some(
+            result
+                .and_then(|v| {
+                    if let Some(at) = self.made_at() {
+                        match (JavaStrings::of(op), &v) {
+                            (Some(JavaStrings::Text), CV::Str(s)) => self.order.intern(s, at)?,
+                            (Some(JavaStrings::ProcessRecord), CV::Rec(_)) => {
+                                // the IOUtils constructor makes stdout before stderr
+                                for name in ["stdout", "stderr"] {
+                                    if let CV::Str(s) = v.field(name)? {
+                                        self.order.intern(&s, at)?;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(v)
+                })
+                .map_err(|m| self.fail(m)),
+        )
     }
 
     /// Pure subset of [`Builtins::java`] callable through [`PureBuiltins`]: evaluates only
@@ -2582,7 +2634,7 @@ impl Builtins {
                         "SVGElemToString of {e}, a function rather than a record"
                     )))
                 } else {
-                    self.svg_elem(e, held(0)).map(CV::Str)
+                    self.svg_elem(e, held(0)).and_then(|s| self.pure_string(s))
                 }
             }
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),

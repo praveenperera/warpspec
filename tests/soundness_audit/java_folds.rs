@@ -223,3 +223,39 @@ fn a_java_select_stops_at_the_first_match() {
         );
     }
 }
+
+/// A changing sequence length must not require a constant Java argument
+#[test]
+fn fold_left_reads_the_state_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [
+        json!({"q":[]}),
+        json!({"q":[0]}),
+        json!({"q":[0,1]}),
+        json!({"q":[0,1,2]}),
+    ];
+    crate::support::check_all_modes(
+        dir.path(),
+        "Fold",
+        r"---- MODULE Fold ----
+EXTENDS Naturals, Sequences, SequencesExt
+VARIABLE q
+Init == q = <<>>
+Next == /\ Len(q) < 3
+        /\ q' = Append(q, Len(q))
+Inv == FoldLeft(LAMBDA a, b : a + b, 0, q) < 3
+====
+",
+        BAG_CFG,
+        |at, code, v| {
+            crate::support::assert_report(at, code, v.clone(), &Tlc::Violated("Inv", &trace));
+            let counts = [&v["compiled_bfs"], &v["stopped_bfs"], &v["stats"]]
+                .into_iter()
+                .find(|s| s.is_object())
+                .unwrap();
+            for field in ["generated", "distinct", "depth"] {
+                assert_eq!(counts[field], 4, "{at}: {v}");
+            }
+        },
+    );
+}

@@ -572,3 +572,50 @@ Frame == LET cells == {SVGElem("g", ("z" :> ToString(i) @@ "a" :> ToString(x)), 
         }
     }
 }
+
+/// Java and TLA+ strings share one interning order across the printed trace
+#[test]
+fn alias_orders_svg_text_before_a_later_string() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Ord.tla"),
+        r#"---- MODULE Ord ----
+EXTENDS Naturals, TLC, SVG
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 1
+Al == [x |-> x, s |-> {SVGElemToString(SVGElem("g", <<>>, <<>>, "")), ToString([q |-> x])}]
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Ord.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+    )
+    .unwrap();
+    for backend in [harness::AUTO_COLD, "jit", "rustc", "interp"] {
+        let out = warpspec(&[
+            "check",
+            "Ord.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 2);
+        for x in 0..2 {
+            assert_eq!(
+                v["trace"][x]["tla"]["s"],
+                format!(r#"{{"<g></g>", "[q |-> {x}]"}}"#),
+                "{backend}: {v}"
+            );
+        }
+    }
+}
