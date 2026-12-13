@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre::{Context, Result, bail};
+use color_eyre::eyre::{Context, ContextCompat, Result, bail};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use super::tlc_suite::{self, Model, Run};
 use crate::fuzz::adapter::{generator_crashed, init_outside_encoding};
-use crate::tlc_cache::{ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
+use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
 use crate::util::{Waited, absolute, capture};
 
 /// Subpath of the `pstack` statechart corpus inside a `pstack` checkout
@@ -284,10 +284,48 @@ pub enum RunSummary {
         unreduced_symmetry_liveness: bool,
     },
     Timeout,
+    /// The oracle could not collect the evidence needed for a comparison
+    HarnessError {
+        detail: String,
+    },
     NoVerdict {
         exit: i32,
         detail: String,
     },
+}
+
+impl RunSummary {
+    /// The orbit search owns safety, counts and effects. Only a completed search or
+    /// temporal counterexample needs a second verdict over the full state graph
+    fn with_full_liveness(self, full: impl FnOnce() -> Self) -> Self {
+        let (distinct, generated, evidence) = match self {
+            Self::Done {
+                exit,
+                distinct,
+                generated,
+                evidence,
+                ..
+            } if exit == 0 || (exit == 13 && evidence.temporal_violation) => {
+                (distinct, generated, evidence)
+            }
+            other => return other,
+        };
+        let mut verdict = full();
+        if let Self::Done {
+            distinct: d,
+            generated: g,
+            evidence: e,
+            ..
+        } = &mut verdict
+        {
+            *d = distinct;
+            *g = generated;
+            let mut search = evidence;
+            search.temporal_violation = e.temporal_violation;
+            *e = search;
+        }
+        verdict
+    }
 }
 
 /// One model's side-by-side result
@@ -498,6 +536,9 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
     ) = (tlc, ws)
     else {
         return match (tlc, ws) {
+            (RunSummary::HarnessError { detail }, _) | (_, RunSummary::HarnessError { detail }) => {
+                (Status::HarnessError, detail.clone())
+            }
             (RunSummary::Done { .. }, RunSummary::NoVerdict { exit, detail }) => (
                 Status::Mismatch,
                 format!("invalid warpspec report, exit {exit}: {detail}"),
@@ -836,7 +877,7 @@ fn run_suite(
             .map(|sm| -> Result<ModelReport> {
                 let m = &sm.model;
                 let t0 = Instant::now();
-                let tlc = oracle.run(sm)?;
+                let tlc = oracle.run(sm, true);
                 let tlc_s = t0.elapsed().as_secs_f64();
 
                 let t1 = Instant::now();
@@ -851,54 +892,16 @@ fn run_suite(
                 )?;
                 let warpspec_s = t1.elapsed().as_secs_f64();
 
-                // When warpspec checked temporal PROPERTIES under SYMMETRY soundly over every
-                // state (`symmetry_liveness.mode == "unreduced"`), TLC's orbit-reduced liveness
-                // verdict is documented as unsound; verify the reduced distinct count against
-                // normal TLC and the liveness verdict against TLC with `nosymmetry=true`.
-                // Never fall back silently to the reduced oracle if the unreduced run times out
-                // or fails to produce a verdict.
                 let effective_tlc = if matches!(
                     ws,
                     RunSummary::Done {
                         unreduced_symmetry_liveness: true,
                         ..
                     }
-                ) && let RunSummary::Done {
-                    evidence: reduced,
-                    distinct: t_distinct,
-                    generated: t_generated,
-                    ..
-                } = &tlc
-                {
-                    match oracle.run_with_symmetry(sm, false)? {
-                        RunSummary::Done {
-                            exit,
-                            result,
-                            violation,
-                            error,
-                            trace,
-                            mut evidence,
-                            ..
-                        } => RunSummary::Done {
-                            actual_backend: None,
-                            cache_hit: None,
-                            evidence: {
-                                evidence.depth = reduced.depth;
-                                evidence
-                            },
-                            exit,
-                            distinct: *t_distinct,
-                            generated: *t_generated,
-                            result,
-                            violation,
-                            error,
-                            trace,
-                            unreduced_symmetry_liveness: false,
-                        },
-                        other => other,
-                    }
+                ) {
+                    tlc.with_full_liveness(|| oracle.run(sm, false))
                 } else {
-                    tlc.clone()
+                    tlc
                 };
 
                 let (status, detail) = opts.backend.compare(&effective_tlc, &ws);
@@ -969,10 +972,7 @@ fn run_warpspec(
         match capture(cmd.arg("--build-only"), Some(timeout))? {
             Waited::TimedOut => return Ok(RunSummary::Timeout),
             Waited::Done(c) if !c.status.success() => {
-                return Ok(RunSummary::NoVerdict {
-                    exit: c.status.code().unwrap_or(-1),
-                    detail: "cache warm-up failed".into(),
-                });
+                return Ok(parse_warpspec_run(c.status.code().unwrap_or(-1), &c.stdout));
             }
             Waited::Done(_) => {}
         }
@@ -1050,21 +1050,29 @@ struct TlcOracle<'a> {
 }
 
 impl TlcOracle<'_> {
-    fn run(&self, sm: &SuiteModel) -> Result<RunSummary> {
-        self.run_with_symmetry(sm, true)
+    fn run(&self, sm: &SuiteModel, with_symmetry: bool) -> RunSummary {
+        self.run_with_symmetry(sm, with_symmetry)
+            .unwrap_or_else(|e| RunSummary::HarnessError {
+                detail: format!("TLC oracle: {e:#}"),
+            })
     }
 
     /// The TLC run for `sm`: the suite's Java overrides on the classpath, the model's
     /// directories then the CommunityModules as `-DTLA-Library`, and only [`model_vars`]
     /// in its environment
-    fn invocation(&self, sm: &SuiteModel, with_symmetry: bool) -> OracleInvocation {
+    fn invocation(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<OracleInvocation> {
         let m = &sm.model;
-        let mut jvm: Vec<String> = JVM.iter().map(|a| (*a).to_owned()).collect();
+        let mut jvm = JVM
+            .into_iter()
+            .map(JvmArg::parse)
+            .collect::<Result<Vec<_>>>()?;
         if !with_symmetry {
-            jvm.push("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true".to_owned());
+            jvm.push(JvmArg::parse(
+                "-Dtlc2.tool.impl.ModelConfig.nosymmetry=true",
+            )?);
         }
         let name_hash = hex(&Sha256::digest(m.name.as_bytes()));
-        OracleInvocation {
+        Ok(OracleInvocation {
             java: "java".into(),
             jvm,
             library: sm
@@ -1092,14 +1100,14 @@ impl TlcOracle<'_> {
             dir: m.dir.clone(),
             spec: m.spec.clone(),
             env: ModelEnv::Exactly(model_vars(self.env)),
-        }
+        })
     }
 
     /// TLC's summary of `sm`, from the shared oracle cache when it holds this exact run.
     /// The cache keeps TLC's exit code and output rather than the parsed [`RunSummary`],
     /// so a fix to [`parse_tlc_run`] applies to stored runs too
     fn run_with_symmetry(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<RunSummary> {
-        let mut invocation = self.invocation(sm, with_symmetry);
+        let mut invocation = self.invocation(sm, with_symmetry)?;
         let prints = tempfile::NamedTempFile::new()?;
         invocation
             .tlc
@@ -1117,14 +1125,15 @@ impl TlcOracle<'_> {
                 if let RunSummary::Done { exit, evidence, .. } = &mut run {
                     evidence.prints = out
                         .prints
-                        .expect("print capture requested")
+                        .wrap_err("TLC print capture is missing")?
                         .lines()
                         .map(str::to_owned)
                         .collect();
-                    if *exit == 0
-                        && let Ok(cfg) =
-                            warpspec_syntax::cfg::parse_file(&sm.model.dir.join(&sm.model.cfg))
-                    {
+                    if *exit == 0 {
+                        let path = sm.model.dir.join(&sm.model.cfg);
+                        let cfg = warpspec_syntax::cfg::parse_file(&path).wrap_err_with(|| {
+                            format!("reading postconditions from {}", path.display())
+                        })?;
                         evidence.passed_posts = cfg
                             .postconditions
                             .iter()
@@ -1183,6 +1192,9 @@ fn write_tsv(path: &Path, report: &ConformanceReport) -> Result<()> {
                 distinct.map(|d| d.to_string()).unwrap_or_default(),
                 result.clone(),
             ),
+            RunSummary::HarnessError { .. } => {
+                ("harness_error".into(), String::new(), String::new())
+            }
             RunSummary::Timeout => ("timeout".into(), String::new(), String::new()),
             RunSummary::NoVerdict { exit, .. } => {
                 (format!("no_verdict:{exit}"), String::new(), String::new())
@@ -1311,6 +1323,7 @@ pub fn render_markdown(report: &ConformanceReport) -> String {
                 Some(d) => format!("{exit} / {d}"),
                 None => format!("{exit} / -"),
             },
+            RunSummary::HarnessError { .. } => "harness_error".into(),
             RunSummary::Timeout => "timeout".into(),
             RunSummary::NoVerdict { exit, .. } => format!("no_verdict:{exit}"),
         };
@@ -1402,6 +1415,124 @@ mod tests {
             error: error.into(),
             unreduced_symmetry_liveness: false,
         }
+    }
+
+    #[test]
+    fn symmetry_keeps_the_orbit_search_and_takes_only_full_liveness() {
+        let mut orbit = parse_tlc_run(
+            0,
+            "TLC2 Version 2.19\n4 states generated, 3 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 3.\nFinished in 00s\n",
+        );
+        let RunSummary::Done { evidence, .. } = &mut orbit else {
+            panic!("no orbit search")
+        };
+        evidence.prints.push("orbit".into());
+        let expected = orbit.clone().with_full_liveness(|| parse_tlc_run(13,
+            "TLC2 Version 2.19\nError: Temporal property Live was violated.\n9 states generated, 6 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 5.\nFinished in 00s\n"));
+        let ws = parse_warpspec_run(
+            13,
+            r#"{"exit_code":13,"result":"violation","cpu_backend":"jit","violation":{"property":"Live"},"stats":{"generated":4,"distinct":3,"depth":3},"prints":["orbit"]}"#,
+        );
+        assert_eq!(Backend::Jit.compare(&expected, &ws).0, Status::Pass);
+        assert_eq!(
+            orbit.with_full_liveness(|| RunSummary::Timeout),
+            RunSummary::Timeout
+        );
+        let safety = parse_tlc_run(
+            12,
+            "TLC2 Version 2.19\nError: Invariant Inv is violated by the initial state:\nx = 1\n\nFinished in 00s\n",
+        );
+        assert_eq!(
+            safety
+                .clone()
+                .with_full_liveness(|| panic!("safety already failed")),
+            safety
+        );
+    }
+
+    fn executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn fixture(dir: &Path) -> SuiteModel {
+        SuiteModel {
+            model: Model {
+                dir: dir.to_owned(),
+                name: "M".into(),
+                spec: "M".into(),
+                cfg: "M.cfg".into(),
+            },
+            lib: vec![],
+            aliases: vec![],
+        }
+    }
+
+    #[test]
+    fn warm_build_refusal_stays_a_refusal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("ws");
+        executable(
+            &bin,
+            r#"#!/bin/sh
+case "$*" in
+    *--build-only*) echo '{"exit_code":1,"result":"stopped","error":{"kind":"generation","message":"unsupported: RandomElement"}}'; exit 1 ;;
+    *) exit 2 ;;
+esac
+"#,
+        );
+        let ws = run_warpspec(
+            &bin,
+            None,
+            Backend::AutoWarm,
+            1,
+            Duration::from_secs(5),
+            &fixture(tmp.path()),
+            &[],
+        )
+        .unwrap();
+        let tlc = done(0, Some(3), Some(4), "", None, "");
+        assert_eq!(Backend::AutoWarm.compare(&tlc, &ws).0, Status::Refused);
+    }
+
+    #[test]
+    fn unreadable_evidence_fails_only_its_model() {
+        use crate::tlc_cache::CacheSettings;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        executable(
+            &dir.join("java"),
+            r#"#!/bin/sh
+while [ "$1" != "-userFile" ] && [ "$#" -gt 0 ]; do shift; done
+if [ -f bad-prints ]; then printf '\377' > "$2"; fi
+echo 'TLC2 Version 2.19'
+echo '4 states generated, 3 distinct states found, 0 states left on queue.'
+echo 'Finished in 00s'
+"#,
+        );
+        let oracle = TlcOracle {
+            jar: &dir.join("tools.jar"),
+            deps_jar: None,
+            community_modules_dir: None,
+            suite_root: None,
+            env: &[("PATH".into(), dir.display().to_string())],
+            cache: &TlcCache::new(CacheSettings::LiveOnly),
+            meta: dir,
+            timeout: Duration::from_secs(5),
+        };
+        let sm = fixture(dir);
+        let ws = done(0, Some(3), Some(4), "ok", None, "");
+        let check = || classify(&oracle.run(&sm, true), &ws);
+        fs::write(dir.join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        fs::write(dir.join("bad-prints"), "").unwrap();
+        assert_eq!(check().0, Status::HarnessError);
+        fs::remove_file(dir.join("bad-prints")).unwrap();
+        assert_eq!(check().0, Status::Pass);
+        fs::write(dir.join("M.cfg"), "POSTCONDITION (\n").unwrap();
+        let (status, detail) = check();
+        assert_eq!(status, Status::HarnessError);
+        assert!(detail.contains("reading postconditions"), "{detail}");
     }
 
     #[test]

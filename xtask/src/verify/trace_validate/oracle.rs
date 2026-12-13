@@ -35,7 +35,7 @@ use regex::Regex;
 use super::cfg::{Behavior, TlcCfg};
 use super::report::{Action, Closing, Lasso, SafetyTrace, Search, State, Step, Witness};
 use super::spec::{Clause, ClauseKind, SpecInfo};
-use crate::tlc_cache::{ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
+use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
 
 /// The wrapper module's name
@@ -269,7 +269,11 @@ impl Oracle {
             .map_err(|e| format!("resolving {}: {e}", model.dir().display()))?;
         let invocation = OracleInvocation {
             java: "java".into(),
-            jvm: vec!["-XX:+UseParallelGC".to_owned(), "-Xmx1g".to_owned()],
+            jvm: ["-XX:+UseParallelGC", "-Xmx1g"]
+                .into_iter()
+                .map(JvmArg::parse)
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?,
             library: std::iter::once(spec_dir)
                 .chain(self.library.iter().cloned())
                 .collect(),

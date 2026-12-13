@@ -47,7 +47,8 @@ answer before TLC starts. Without a cache location, a forced run uses no store.
 replaces a check. Set `WARPSPEC_TLC_NO_CACHE=1` to run TLC again and refresh stored
 results. The shared cache tracks embedded configs, all files beside the spec, Java
 overrides in library directories, and the dependencies listed in JAR manifests.
-The examples command puts trace explorer files in a temporary directory and records it as `<trace-dir>` in the log. Only the exact
+The examples command puts trace explorer files in a temporary directory and records
+it as `<trace-dir>` in the log. Only the exact
 `TLCGet("level")` call is eligible for reuse. Other calls can read JVM properties,
 the installation path, or the clock, so TLC runs again. The cache is also off if `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, or `JDK_JAVA_OPTIONS` is nonempty.
 
@@ -143,7 +144,12 @@ Reports show the request, the selected CPU engine and the cache result.
 A pass requires the requested execution mode and matching verdict, counts, depth,
 safety trace values, ordered prints and postcondition results where TLC reports them.
 A refusal, timeout, mismatch or missing verdict fails the run. Use `--no-fail` to
-write the same report without returning a nonzero status. TLC and warpspec both run with their environment cleared but for
+write the same report without returning a nonzero status. If the config or printed
+output cannot be read, that model gets a harness error and the suite continues.
+For temporal checks with symmetry, the reduced search provides the counts, safety
+trace and prints. The full search provides the liveness verdict.
+
+TLC and warpspec both run with their environment cleared but for
 `PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables, `CARGO_HOME`,
 `RUSTUP_HOME`, `WARPSPEC_NO_GPU=1` and the suite's own, so a spec that reads its environment
 (`IOEnv`) sees the same one under both checkers in a run. TLC's finished runs are

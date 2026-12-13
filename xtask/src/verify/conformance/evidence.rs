@@ -14,6 +14,7 @@ type State = BTreeMap<String, String>;
 /// Evidence from a completed search, in TLC order
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
+    pub(super) temporal_violation: bool,
     pub(super) depth: Option<u64>,
     states: Vec<State>,
     pub(super) prints: Vec<String>,
@@ -48,6 +49,10 @@ impl Evidence {
             None
         });
         Self {
+            temporal_violation: output.lines().any(|line| {
+                line.starts_with("Error: Temporal property ")
+                    || line.starts_with("Error: Temporal properties ")
+            }),
             depth: DEPTH
                 .captures_iter(output)
                 .last()
@@ -68,6 +73,7 @@ impl Evidence {
 
     pub(super) fn warpspec(report: &Value, stats: &Value) -> Result<Self, String> {
         let mut evidence = Self {
+            temporal_violation: !report["lasso_trace"].is_null(),
             depth: stats["depth"].as_u64(),
             ..Self::default()
         };

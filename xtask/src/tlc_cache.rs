@@ -215,13 +215,45 @@ pub enum ModelEnv {
     Exactly(Vec<(OsString, OsString)>),
 }
 
+/// A JVM option that cannot change file lookup or load code outside the keyed classpath
+#[derive(Clone, Debug)]
+pub struct JvmArg(String);
+
+impl JvmArg {
+    /// Accept only the memory, collector and TLC settings used by oracle runs
+    pub fn parse(arg: &str) -> Result<Self> {
+        let memory = arg
+            .strip_prefix("-Xmx")
+            .or_else(|| arg.strip_prefix("-Xss"))
+            .is_some_and(|size| {
+                let digits = size
+                    .strip_suffix(['k', 'K', 'm', 'M', 'g', 'G', 't', 'T'])
+                    .unwrap_or(size);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+        if memory
+            || matches!(
+                arg,
+                "-XX:+UseParallelGC"
+                    | "-XX:+UseSerialGC"
+                    | "-Dtlc2.tool.impl.Tool.cdot=true"
+                    | "-Dtlc2.tool.impl.ModelConfig.nosymmetry=true"
+            )
+        {
+            Ok(Self(arg.to_owned()))
+        } else {
+            bail!("an oracle run cannot pass JVM option {arg}")
+        }
+    }
+}
+
 /// One TLC oracle run: everything the `java` command is built from
 #[derive(Clone, Debug)]
 pub struct OracleInvocation {
     /// Java launcher used for both the version probe and the model
     pub java: PathBuf,
     /// JVM options, such as `-Xmx4g` and `-D` properties
-    pub jvm: Vec<String>,
+    pub jvm: Vec<JvmArg>,
     /// Directories passed as `-DTLA-Library`, searched in order after the spec's own;
     /// a relative one is relative to [`Self::dir`], as for the JVM
     pub library: Vec<PathBuf>,
@@ -299,25 +331,6 @@ impl OracleInvocation {
                 bail!("an oracle run cannot pass TLC {flag}");
             }
         }
-        for arg in &self.jvm {
-            if arg.starts_with("-DTLA-Library")
-                || ["-cp", "-classpath", "--class-path"].contains(&arg.as_str())
-                || ["--module-path", "-p"].contains(&arg.as_str())
-                || [
-                    "--class-path=",
-                    "--module-path=",
-                    "-Duser.dir=",
-                    "@",
-                    "-XX:VMOptionsFile=",
-                    "-javaagent:",
-                    "-Xbootclasspath/a:",
-                ]
-                .iter()
-                .any(|prefix| arg.starts_with(prefix))
-            {
-                bail!("an oracle run cannot pass JVM option {arg}");
-            }
-        }
         Ok(())
     }
 
@@ -333,7 +346,8 @@ impl OracleInvocation {
         if let ModelEnv::Exactly(vars) = &self.env {
             cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
         }
-        cmd.current_dir(&self.dir).args(&self.jvm);
+        cmd.current_dir(&self.dir)
+            .args(self.jvm.iter().map(|arg| &arg.0));
         if !self.library.is_empty() {
             let mut arg = OsString::from("-DTLA-Library=");
             arg.push(
@@ -764,7 +778,7 @@ impl TlcCache {
                 .as_bytes(),
         );
         for arg in &invocation.jvm {
-            key.field("jvm", arg.as_bytes());
+            key.field("jvm", arg.0.as_bytes());
         }
 
         // URLClassPath canonicalizes explicit entries before resolving their manifests
@@ -1361,7 +1375,10 @@ mod tests {
         fn invocation(&self) -> OracleInvocation {
             OracleInvocation {
                 java: "java".into(),
-                jvm: vec!["-Xmx1g".into(), "-Dtlc2.tool.impl.Tool.cdot=true".into()],
+                jvm: vec![
+                    JvmArg::parse("-Xmx1g").unwrap(),
+                    JvmArg::parse("-Dtlc2.tool.impl.Tool.cdot=true").unwrap(),
+                ],
                 library: vec![self.path("lib")],
                 classpath: vec![
                     self.path("tools/tla2tools.jar"),
@@ -1542,7 +1559,7 @@ mod tests {
         differs("the worker count", key(&cache, &inv));
         let mut inv = fx.invocation();
         inv.jvm
-            .push("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true".into());
+            .push(JvmArg::parse("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true").unwrap());
         differs("a -D property", key(&cache, &inv));
         let mut inv = fx.invocation();
         inv.env = ModelEnv::Exactly(vec![("PATH".into(), "/bin".into())]);
@@ -1670,10 +1687,15 @@ mod tests {
             "-Xbootclasspath/a:b",
             "--module-path",
             "--module-path=x",
+            "-Xbootclasspath:b",
+            "-agentpath:x",
+            "-agentlib:x",
+            "--patch-module",
+            "--patch-module=foo",
+            "-Djava.class.path=/x",
+            "-Xmx1g @args",
         ] {
-            let mut inv = fx.invocation();
-            inv.jvm.push(jvm.into());
-            assert!(inv.command().is_err(), "{jvm} was taken");
+            assert!(JvmArg::parse(jvm).is_err(), "{jvm} was taken");
         }
     }
 

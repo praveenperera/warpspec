@@ -22,7 +22,9 @@ use crate::bench::host::{
 };
 use crate::bench::tlamc::{self, TlamcRun};
 use crate::scan::Manifest;
-use crate::tlc_cache::{self, LiveRun, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache};
+use crate::tlc_cache::{
+    self, JvmArg, LiveRun, ModelEnv, OracleInvocation, Outcome, TlcArg, TlcCache,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum TlcCommand {
@@ -643,11 +645,11 @@ fn oracle_run(
     let spec = examples.join(&model.spec);
     let tools = root.join("tools");
     let mut jvm = vec![
-        "-XX:+UseParallelGC".to_owned(),
-        format!("-Xmx{}", args.heap),
+        JvmArg::parse("-XX:+UseParallelGC")?,
+        JvmArg::parse(&format!("-Xmx{}", args.heap))?,
     ];
     if model.action_composition {
-        jvm.push("-Dtlc2.tool.impl.Tool.cdot=true".to_owned());
+        jvm.push(JvmArg::parse("-Dtlc2.tool.impl.Tool.cdot=true")?);
     }
     let invocation = OracleInvocation {
         java: "java".into(),

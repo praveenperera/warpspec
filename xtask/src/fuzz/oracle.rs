@@ -230,7 +230,7 @@ pub struct Tlc {
 impl Tlc {
     /// Checks `<dir>/<module>.tla` under `<dir>/<module>.cfg`
     pub fn check(&self, dir: &Path, module: &str, mode: TlcMode) -> Result<Run> {
-        use crate::tlc_cache::{ModelEnv, OracleInvocation, Outcome as Answer, TlcArg};
+        use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome as Answer, TlcArg};
         let mut tlc: Vec<_> = TlcArg::flags(["-workers", "1", "-noGenerateSpecTE"]).collect();
         tlc.extend([
             TlcArg::Metadir(format!("tlc-states-{}", std::process::id()).into()),
@@ -244,8 +244,9 @@ impl Tlc {
         let invocation = OracleInvocation {
             java: self.java.clone(),
             jvm: ["-XX:+UseSerialGC", "-Xss4m", "-Xmx1g"]
-                .map(String::from)
-                .into(),
+                .into_iter()
+                .map(JvmArg::parse)
+                .collect::<Result<_>>()?,
             classpath: vec![self.jar.clone()],
             library: Vec::new(),
             tlc,
