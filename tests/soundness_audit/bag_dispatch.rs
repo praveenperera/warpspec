@@ -131,12 +131,6 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
             for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
                 let at = format!("{name} on {backend} {flags:?}");
                 let (code, report) = check(&tla, &conf, backend, &flags);
-                // the interpreter declines errors in possibly lazy function bodies.
-                // the compiler proves the outer constructor eager and TLC wraps its error
-                if wrapped && backend == "interp" {
-                    assert_report(&at, code, report, &Tlc::Refused);
-                    continue;
-                }
                 let expected = if wrapped {
                     Tlc::Successor(75, "next_evaluation", &trace)
                 } else if flags.is_empty() {
