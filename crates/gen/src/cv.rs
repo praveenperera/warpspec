@@ -1756,7 +1756,7 @@ impl CV {
                 // compare with it without stopping; this pass allocates nothing, where
                 // `stops_eq` builds each member's graph, so a set of many tuples tested over
                 // and over stays as cheap as the copy each test already makes
-                if xs.iter().all(|m| same_flat_shape(m, self)) {
+                if xs.iter().all(|m| flat_comparable(m, self)) {
                     return Ok(found);
                 }
                 let stops = xs.iter().filter(|x| stops_eq(x, self, ord)).count();
@@ -1996,21 +1996,25 @@ impl CV {
     }
 }
 
-/// Whether `a` and `b` are scalars of one kind, or tuples or records whose parts are, field
-/// for field and position for position: TLC compares two such values part by part without
-/// meeting two it cannot compare. False for anything else, which callers test fully
-fn same_flat_shape(a: &CV, b: &CV) -> bool {
+/// Whether structural equality agrees with TLC in either direction without building
+/// function graphs. A mismatch of record domains or tuple lengths ends the comparison
+/// before any values. Otherwise every pair must compare safely in any evaluation order
+pub(crate) fn flat_comparable(a: &CV, b: &CV) -> bool {
     match (a, b) {
-        (CV::Bool(_), CV::Bool(_)) | (CV::Int(_), CV::Int(_)) | (CV::Str(_), CV::Str(_)) => true,
+        (
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_),
+            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_),
+        ) => clash(top_cv(a), top_cv(b)) != Some(Clash::Error),
         (CV::Tup(xs), CV::Tup(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_flat_shape(x, y))
+            xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| flat_comparable(x, y))
         }
         (CV::Rec(xs), CV::Rec(ys)) => {
-            xs.len() == ys.len()
-                && xs
+            xs.len() != ys.len()
+                || xs.iter().zip(ys).any(|((m, _), (n, _))| m != n)
+                || xs
                     .iter()
                     .zip(ys)
-                    .all(|((m, x), (n, y))| m == n && same_flat_shape(x, y))
+                    .all(|((_, x), (_, y))| flat_comparable(x, y))
         }
         _ => false,
     }

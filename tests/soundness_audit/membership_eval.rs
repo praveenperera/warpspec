@@ -567,3 +567,16 @@ fn membership_in_a_constant_set_of_one_shape_matches_tlc() {
         assert_verdict(what, &r20_model(extra, inv), R20_CFG, &[], want);
     }
 }
+
+/// TLC compares an untyped model value with a string but stops on a typed one,
+/// even when the pair occurs inside a tuple in a record
+#[test]
+fn nested_model_values_keep_their_comparison_kind() {
+    for (atom, want) in [
+        ("u", Verdict::Ok(1, 2)),
+        ("a_A", Verdict::ErrorTrace(75, "x", &["0"])),
+    ] {
+        let inv = format!(r#"[key |-> <<{atom}>>] \notin {{[key |-> <<"nil">>]}}"#);
+        assert_verdict(atom, &spec(&inv), CFG, &[], want);
+    }
+}

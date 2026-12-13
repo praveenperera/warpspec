@@ -1395,7 +1395,7 @@ pub struct Cx {
     /// Values of lazily bound expressions, definitions and calls with constant arguments
     /// already staged on this branch, so each is staged once (call by need); copy-on-write so
     /// `Cx::clone` stays O(1) across branch forks
-    pub memo: Option<Rc<HashMap<String, Memo>>>,
+    pub memo: BranchMemo,
     /// The values, with their record field order, of the arguments of expression calls the
     /// startup and `ALIAS` evaluation has already read, by the argument and its frame, so a
     /// draw or effect in one runs once however often the body reads it (TLC's `LazyValue`)
@@ -1818,7 +1818,7 @@ impl Cx {
     }
 
     pub fn memo_get(&self, key: &str) -> Option<&Memo> {
-        self.memo.as_ref().and_then(|m| m.get(key))
+        self.memo.as_ref()?.get(key).map(Rc::as_ref)
     }
 
     pub fn memo_len(&self) -> usize {
@@ -1826,7 +1826,7 @@ impl Cx {
     }
 
     pub fn memo_insert(&mut self, key: String, val: Memo) {
-        Rc::make_mut(self.memo.get_or_insert_with(Default::default)).insert(key, val);
+        Rc::make_mut(self.memo.get_or_insert_with(Default::default)).insert(key, Rc::new(val));
     }
 
     pub fn memo_clear(&mut self) {
@@ -1834,28 +1834,15 @@ impl Cx {
     }
 
     pub fn memo_retain(&mut self, keep: impl Fn(&String, &Memo) -> bool) {
-        if let Some(m) = self.memo.as_mut() {
-            if m.iter().all(|(k, v)| keep(k, v)) {
-                return;
-            }
-            let filtered: HashMap<String, Memo> = m
-                .iter()
-                .filter(|(k, v)| keep(k, v))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            self.memo = (!filtered.is_empty()).then(|| Rc::new(filtered));
-        }
+        self.memo = self.memo_filtered(keep);
     }
 
-    pub fn memo_filtered(
-        &self,
-        keep: impl Fn(&String, &Memo) -> bool,
-    ) -> Option<Rc<HashMap<String, Memo>>> {
+    pub fn memo_filtered(&self, keep: impl Fn(&String, &Memo) -> bool) -> BranchMemo {
         let m = self.memo.as_ref()?;
         if m.iter().all(|(k, v)| keep(k, v)) {
             return Some(m.clone());
         }
-        let filtered: HashMap<String, Memo> = m
+        let filtered: HashMap<_, _> = m
             .iter()
             .filter(|(k, v)| keep(k, v))
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -2226,6 +2213,9 @@ pub enum CheckOwner {
     /// The liveness state atom of this index, which runs its checks on its own
     Atom(usize),
 }
+
+/// Branches share immutable entries even after a write separates their lookup tables
+pub(crate) type BranchMemo = Option<Rc<HashMap<String, Rc<Memo>>>>;
 
 /// A staged value with what staging it did that a reuse must repeat
 #[derive(Clone, Debug)]
@@ -6370,6 +6360,9 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
 
 /// `cv_tlc_eq` in the form of `<<>>` the caller chose
 fn tlc_eq_as(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
+    if crate::cv::flat_comparable(x, y) {
+        return Ok(x == y);
+    }
     if let Some(e) = crate::cv::interval_tlc_eq(x, y)? {
         return Ok(e);
     }

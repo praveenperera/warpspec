@@ -995,3 +995,29 @@ Next == Recv \/ Step
     );
     assert_eq!(counts(&v_jit), counts(&v_auto), "jit vs auto: {v_jit}");
 }
+
+/// A LET that reads the successor belongs to its branch. Reusing the first
+/// branch's record in the second would hide TLC's counterexample at x = 2
+#[test]
+fn sibling_actions_read_their_own_primed_record() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == LET Read == [key |-> <<x'>>]
+        IN \/ /\ x' = 1
+              /\ Read = [key |-> <<1>>]
+           \/ /\ x' = 2
+              /\ Read = [key |-> <<2>>]
+Inv == x # 2
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for backend in BACKENDS {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], backend) {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(crate::support::stopped_counts(&v), (3, 3, 2), "{at}: {v}");
+            assert_eq!(trace_of(&v, "x"), [json!(0), json!(2)], "{at}: {v}");
+        }
+    }
+}
