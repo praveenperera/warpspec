@@ -7,6 +7,9 @@ use std::process::Command;
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 
+// exercise fixture loading, tier selection and storage modes when the harness changes
+const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_guard"];
+
 const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/shadow",
@@ -51,10 +54,31 @@ const RULES: &[(&str, &[&str])] = &[
     ("src/interp", &["tier0_values"]),
     ("src/symmetry", &["symmetry_liveness"]),
     ("src/", &["startup_checks", "exit_codes"]),
-    ("tests/support/", &["unfiltered_guard"]),
-    ("tests/soundness_audit/support.rs", &["unfiltered_guard"]),
+    ("tests/support/", SHARED_TESTS),
+    ("tests/soundness_audit/support.rs", SHARED_TESTS),
     ("tests/soundness_audit.rs", &["unfiltered_guard"]),
-    ("tests/specs/", &["tier0_values"]),
+    (
+        "tests/specs/",
+        &[
+            "effect_order",
+            "lazy_sets",
+            "first_stop",
+            "emitted_stop",
+            "tier0_race",
+        ],
+    ),
+    (
+        "specs/regress/",
+        &[
+            "first_failure",
+            "stop_counts",
+            "successor_order",
+            "liveness_atoms",
+            "primed_split",
+            "symmetry_liveness",
+            "view_liveness",
+        ],
+    ),
     ("specs/", &["first_failure"]),
     ("build.rs", &["startup"]),
     ("Cargo.", &["startup"]),
@@ -239,6 +263,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn fixtures_and_shared_helpers_select_their_consumers() {
+        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
+        for (path, module) in [
+            ("tests/specs/tlc/LaterFalse.tla", "emitted_stop"),
+            ("specs/regress/SplitPrime.cfg", "primed_split"),
+            ("tests/support/harness.rs", "symmetry_storage"),
+            ("tests/soundness_audit/support.rs", "let_effects"),
+        ] {
+            let selected = inventory.select([Change::Present(path)]).unwrap();
+            assert!(selected.contains(module), "{path}: {selected:?}");
+        }
     }
 
     #[test]

@@ -227,6 +227,10 @@ Run the affected tests only after the selector succeeds. CI always runs the fast
 checks for evaluation errors, trace values, state counts and repeated effects.
 The nightly workflow runs all 18 shards and the TLC differential campaigns.
 
+To enforce CI before merging, add `ci-required` as a required status check in
+the GitHub ruleset for `master`. Enable the merge queue in the ruleset to run
+the same checks on merge groups. The workflow alone does not change these settings.
+
 ## Publishing to crates.io
 
 `cargo xtask publish` publishes, in `cargo xtask publish-order`'s order, every crate version
