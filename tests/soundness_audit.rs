@@ -373,6 +373,9 @@ mod gen_error_class;
 #[path = "soundness_audit/let_instance_java.rs"]
 mod let_instance_java;
 
+#[path = "soundness_audit/let_instance_params.rs"]
+mod let_instance_params;
+
 #[path = "soundness_audit/isfiniteset_order.rs"]
 mod isfiniteset_order;
 

@@ -59,7 +59,7 @@ fn walk(a: &Ast, user: &dyn Fn(&str) -> bool, bound: &mut Vec<String>) -> Ast {
         }
         Ast::LetInstance(inst, body) => {
             let n = bound.len();
-            bound.extend(inst.params.iter().cloned());
+            bound.extend(inst.params.iter().map(|(name, _)| name.clone()));
             let subs = inst
                 .subs
                 .iter()

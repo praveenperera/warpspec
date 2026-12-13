@@ -199,7 +199,7 @@ impl Rewrite {
             }
             Ast::LetInstance(inst, body) => {
                 let n = bound.len();
-                bound.extend(inst.params.iter().cloned());
+                bound.extend(inst.params.iter().map(|(name, _)| name.clone()));
                 let subs = inst
                     .subs
                     .iter()
@@ -731,16 +731,16 @@ fn rename_ast_for_let_instances(
         Ast::LetInstance(inst, body) => {
             let mark = renames.len();
             let mut new_params = Vec::with_capacity(inst.params.len());
-            for p in &inst.params {
+            for (p, arity) in &inst.params {
                 if shadows.contains(p) {
                     let f = fresh_shadow_name(p, next_id);
                     renames.push((p.clone(), f.clone()));
-                    new_params.push(f);
+                    new_params.push((f, *arity));
                 } else {
                     if lookup_rename(renames, p).is_some() {
                         renames.push((p.clone(), p.clone()));
                     }
-                    new_params.push(p.clone());
+                    new_params.push((p.clone(), *arity));
                 }
             }
             let mut new_subs: Vec<(String, Ast)> = inst

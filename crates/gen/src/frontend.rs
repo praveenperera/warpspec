@@ -557,12 +557,6 @@ fn load(
             ));
         }
     };
-    let params: HashMap<String, Vec<String>> = m
-        .instances
-        .iter()
-        .filter(|i| !i.params.is_empty())
-        .map(|i| (i.name.clone(), i.params.clone()))
-        .collect();
     if uses.java_modules.contains(name) {
         bundled::lower_overrides(&mut m);
     }
@@ -639,31 +633,27 @@ fn load(
         // its name with one of M's, and each module reads its own
         let renamed = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new()).renamed;
         // a parameter that names a variable of M is that variable's substitution
-        let ps = match params.get(&inst.name) {
-            Some(ps) => match pinst::variable_params(&inst, ps, &group) {
-                Ok((with_vars, ps)) => {
-                    inst = with_vars;
-                    Some(ps)
-                }
+        if !inst.params.is_empty() {
+            match pinst::variable_params(&inst, &group) {
+                Ok(with_vars) => inst = with_vars,
                 Err(e) => {
                     meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
                     skipped.push(inst.module.clone());
                     continue;
                 }
-            },
-            None => None,
-        };
-        let own = ps.as_deref().unwrap_or(&[]);
+            }
+        }
         uses.identity.extend(
             inst.subs
                 .iter()
                 .filter(|(x, e)| matches!(e, Ast::Ident(y) if y == x))
                 .map(|(x, _)| (m.name.clone(), x.clone())),
         );
-        let expanded = match &ps {
-            Some(ps) => pinst::expand(&inst, ps, &group),
-            None => pinst::check_group(&inst, &group)
-                .and_then(|()| warpspec_syntax::lower::expand(&inst, &group)),
+        let expanded = if inst.params.is_empty() {
+            pinst::check_group(&inst, &group)
+                .and_then(|()| warpspec_syntax::lower::expand(&inst, &group))
+        } else {
+            pinst::expand(&inst, &group)
         };
         match expanded {
             Ok(mut x) => {
@@ -728,7 +718,7 @@ fn load(
                     let origin = group
                         .iter()
                         .find(|g| g.defs.iter().any(|gd| gd.name == inner));
-                    let leading = own.len()
+                    let leading = inst.params.len()
                         + origin
                             .and_then(|g| {
                                 uses.instance_params
@@ -756,7 +746,7 @@ fn load(
                 }
                 // the standard modules' operators, which no expansion copies, are the
                 // instance's too
-                if !prefix.is_empty() && ps.is_none() {
+                if !prefix.is_empty() && inst.params.is_empty() {
                     for (module, d) in standard_reached(sources, &inst.module) {
                         let name = format!("{prefix}{}", d.name);
                         if x.defs.iter().all(|e| e.name != name) {
@@ -1002,10 +992,10 @@ fn expand_let_instances(
                     pinst::check_group(&inst, &group)
                         .and_then(|()| warpspec_syntax::lower::expand(&inst, &group))
                 } else {
-                    match pinst::variable_params(&inst, &inst.params, &group) {
-                        Ok((with_vars, ps)) => {
+                    match pinst::variable_params(&inst, &group) {
+                        Ok(with_vars) => {
                             inst = with_vars;
-                            pinst::expand(&inst, &ps, &group)
+                            pinst::expand(&inst, &group)
                         }
                         Err(e) => Err(e),
                     }

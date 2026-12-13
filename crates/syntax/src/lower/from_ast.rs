@@ -366,8 +366,11 @@ fn lower_in(
     for a in &mut out.assumes {
         a.expr = resolve_symbols(&a.expr, &user);
     }
-    for (_, e) in out.instances.iter_mut().flat_map(|i| &mut i.subs) {
-        *e = resolve_symbols(e, &user);
+    for inst in &mut out.instances {
+        let user = |n: &str| scope.contains(n) || inst.params.iter().any(|(p, _)| p == n);
+        for (_, e) in &mut inst.subs {
+            *e = resolve_symbols(e, &user);
+        }
     }
     wanted.extend(lowerer.wanted);
     Ok(out)
@@ -421,7 +424,10 @@ impl Lowerer<'_> {
                 DefKind::Instance { params, instance } => {
                     let instance = self.instance(
                         def.name.name.to_string(),
-                        params.iter().map(instance_param_name).collect(),
+                        params
+                            .iter()
+                            .map(|p| (instance_param_name(p), p.arity))
+                            .collect(),
                         instance,
                         def.local,
                     )?;
@@ -530,7 +536,7 @@ impl Lowerer<'_> {
     fn instance(
         &mut self,
         name: String,
-        params: Vec<String>,
+        params: Vec<(String, usize)>,
         instance: &ast::Instance,
         local: bool,
     ) -> R<Instance> {
@@ -928,7 +934,10 @@ impl Lowerer<'_> {
                         if !cur_defs.is_empty() {
                             chunks.push(Chunk::Defs(std::mem::take(&mut cur_defs)));
                         }
-                        let ps: Vec<String> = params.iter().map(instance_param_name).collect();
+                        let ps = params
+                            .iter()
+                            .map(|p| (instance_param_name(p), p.arity))
+                            .collect();
                         let inst = self.instance(def.name.name.to_string(), ps, instance, false)?;
                         chunks.push(Chunk::Inst(inst));
                     }

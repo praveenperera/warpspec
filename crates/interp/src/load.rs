@@ -1165,7 +1165,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         } else if group.iter().any(|g| !g.variables.is_empty()) {
             Err(format!("INSTANCE {} declares variables", inst.module))
         } else {
-            lower::pinst::expand(&inst, &inst.params, &group)
+            lower::pinst::expand(&inst, &group)
         };
         match expanded {
             Ok(x) => {
@@ -1387,7 +1387,7 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 } else if has_vars {
                     Err(format!("INSTANCE {} declares variables", inst.module))
                 } else {
-                    lower::pinst::expand(&inst, &inst.params, group)
+                    lower::pinst::expand(&inst, group)
                 };
                 match expanded {
                     Ok(x)
@@ -5394,7 +5394,7 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     })
 }
 
-/// Replaces the body of any `LET` `INSTANCE` `WITH` substitution (`LetDef::inst_sub`) that
+/// Only nullary substitutions share a LET cache. Refuse a cached substitution that
 /// can reach an effect, register read, or local operator call with [`Expr::Unsupported`]:
 /// TLC builds a separate `SubstInNode` per instantiated definition rather than sharing one
 /// `LET` cache across `I!D` and `I!E`, so sharing an effectful substitution would diverge
@@ -5438,7 +5438,7 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
     }
     if let Expr::Let(g, _) = e {
         for d in &mut g.defs {
-            if d.inst_sub && reaches_effect(&d.body, effectful) {
+            if d.inst_sub && d.params.is_empty() && reaches_effect(&d.body, effectful) {
                 d.body =
                     Expr::Unsupported("an effectful WITH substitution in a LET INSTANCE".into());
             }
