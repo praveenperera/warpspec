@@ -287,7 +287,8 @@ pub struct Module {
     pub defs: Vec<Rc<Def>>,
     /// Source positions of appended INSTANCE copies, indexed by definition
     pub instance_order: Vec<Option<(usize, usize)>>,
-
+    /// A parameter-free instance whose independent startup pass can draw before this module
+    pub independent_draws: bool,
     /// The ASSUMEs, in order
     pub assumes: Vec<Assume>,
     /// Where the right-hand side of each operator definition written in this module is, by
@@ -636,6 +637,18 @@ impl Module {
         copies: &[Rc<Def>],
         prefix: &str,
     ) {
+        // ModuleNode.processConstantDefns also processes parameter-free modules in
+        // module-table order. A bare instance reuses their values; a named one does not
+        fn draws(a: &Ast) -> bool {
+            matches!(a, Ast::Ident(n) | Ast::Apply(n, _) if n.rsplit('!').next() == Some("RandomElement"))
+                || children(a).into_iter().any(draws)
+        }
+        self.independent_draws |= group.iter().any(|m| {
+            m.independent_draws
+                || (m.constants.is_empty()
+                    && m.variables.is_empty()
+                    && m.defs.iter().any(|d| draws(&d.body)))
+        });
         if self.instance_order.is_empty() {
             let positions: HashMap<_, _> = self
                 .decls

@@ -1551,6 +1551,17 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
                 features,
             };
         }
+        4 => {
+            features.insert("instance_draw_order");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "---- MODULE Picks ----\nCONSTANT K\nL == RandomElement(1..K)\n====\nVARIABLE x\nB == RandomElement(1..1000)\nI == INSTANCE Picks WITH K <- 1000\nC == RandomElement(1..1000)\nInit == x = <<B, I!L, C>>\nNext == UNCHANGED x\nInv == x = <<B, I!L, C>>\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n".into(),
+                features,
+            };
+        }
         _ => "",
     };
     let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars{fairness}{extra}");
@@ -1752,6 +1763,7 @@ mod tests {
                     "numeric_spec_constant",
                     "startup_draw_replay",
                     "fingerprint_product_bound",
+                    "instance_draw_order",
                     "labeled_box",
                     "nested_box",
                     "box_not_dia",

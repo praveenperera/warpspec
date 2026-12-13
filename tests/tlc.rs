@@ -7867,7 +7867,14 @@ fn startup_simulation_reports_the_first_completed_component() {
             ],
             13,
             |text| {
-                assert!(text.contains("STARTMSG 2212:0"), "{text}");
+                for frame in [
+                    "STARTMSG 2212:0",
+                    "STARTMSG 2269:0",
+                    "Computed 1 initial states...",
+                    "STARTMSG 2190:0",
+                ] {
+                    assert!(text.contains(frame), "{text}");
+                }
                 assert_eq!(text.matches("STARTMSG 2209:0").count(), 2, "{text}");
                 assert!(
                     text.contains(&format!("The number of states generated: {}", last + 1)),
@@ -7978,4 +7985,133 @@ fn startup_picked_simulation_seed_does_not_forbid_randomization() {
             assert!(text.contains("The number of states generated: 3"), "{text}");
         },
     );
+}
+
+#[test]
+fn startup_init_distinguishes_constant_and_constructed_sets() {
+    for (init, state, frame) in [
+        (
+            "S == [1..4 -> 1..2]\nInit == x = S",
+            "x = [1..4 -> 1..2]",
+            "    The error call stack is empty.",
+        ),
+        (
+            "Init == x = [a : 1..4, b : 1..3]",
+            "x = [a: 1..4, b: 1..3]",
+            "0) line 4, col 13 to line 4, col 32 of module M",
+        ),
+    ] {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\n{init}\nNext == UNCHANGED x\n====\n"
+        );
+        startup_case(
+            &module,
+            "INIT Init\nNEXT Next\n",
+            &["-tool", "-maxSetSize", "11", "M"],
+            75,
+            |text| {
+                assert!(
+                    text.contains("STARTMSG 2102:1")
+                        && text.contains(state)
+                        && text.contains(frame),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("STARTMSG 2147:1"),
+                    init.starts_with("Init"),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("STARTMSG 2103:1"),
+                    init.starts_with("S "),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("1 states generated, 0 distinct states found"),
+                    "{text}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn startup_init_stack_follows_nested_predicates() {
+    for (vars, body, last) in [
+        (
+            "x, y, z",
+            "x = 0 /\\ (y = 0 /\\ z = 0)",
+            "4. Line 4, column 28 to line 4, column 32 in M",
+        ),
+        (
+            "x, y",
+            "\\E v \\in {0}: x = v /\\ y = 0",
+            "3. Line 4, column 32 to line 4, column 36 in M",
+        ),
+    ] {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE {vars}\nInit == {body}\nNext == UNCHANGED <<{vars}>>\nSpec == Init /\\ (1 + 1) /\\ [][Next]_<<{vars}>>\n====\n"
+        );
+        startup_case(
+            &module,
+            "SPECIFICATION Spec\n",
+            &["-tool", "M"],
+            75,
+            |text| {
+                assert!(
+                    text.contains("STARTMSG 2247:0")
+                        && text.contains("STARTMSG 2103:1")
+                        && text.contains(last),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("Progress(1)")
+                        && text.contains("0 states generated, 0 distinct states found"),
+                    "{text}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn startup_simulation_does_not_report_only_one_of_two_violations() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("M.tla"), "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nP == <>(x = 3)\nQ == <>(x = 2)\n====\n").unwrap();
+    std::fs::write(
+        dir.path().join("M.cfg"),
+        "INIT Init\nNEXT Next\nPROPERTY P\nPROPERTY Q\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let args = [
+        "-tool",
+        "-workers",
+        "1",
+        "-simulate",
+        "num=1",
+        "-depth",
+        "1",
+        "-seed",
+        "1",
+        "M",
+    ];
+    if let Some(cp) = tlc_with_community_modules() {
+        let out = tlc_from(&cp, dir.path(), &dir.path().join("meta"), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(13), "{text}");
+        assert!(
+            text.contains("Temporal properties P and Q were violated.")
+                && text.contains("The number of states generated: 2"),
+            "{text}"
+        );
+    }
+    for backend in ["interp", "auto", "jit", "rustc"] {
+        let out = tlc_on(backend, dir.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("multiple temporal properties"),
+            "{backend}: {text}"
+        );
+    }
 }

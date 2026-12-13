@@ -1800,6 +1800,17 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 run.temporal_checks
             ),
         ));
+        if let Some(init) = run.initial {
+            out.push(Msg::new(
+                2269,
+                Class::Info,
+                format!("Computed {} initial states...", init.generated),
+            ));
+            out.push(init_done(
+                InitTotals::counted_once(init.distinct),
+                clock.finished,
+            ));
+        }
     }
     if searched && dfid {
         // TLC's depth-first search announces Init only once it is done
@@ -1936,16 +1947,23 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             report::describe(verdict),
         )),
         Verdict::Error(EvalError::Init(reason)) if draft.init_diagnostic.is_some() => {
-            use warpspec_interp::InitDiagnostic;
+            use warpspec_interp::{FingerprintSource, InitDiagnostic};
             match draft.init_diagnostic.as_ref().unwrap() {
                 InitDiagnostic::Fingerprint { state, source } => {
                     out.push(Msg::new(2102, Class::Error, format!("{reason}.\nWhile working on the initial state:\n{state}\n")));
-                    out.push(Msg::new(2147, Class::Error, format!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) {source}\n\nReason:\n{reason}.")));
+                    match source {
+                        FingerprintSource::Expression(location) => out.push(Msg::new(
+                            2147, Class::Error, format!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) {location}\n\nReason:\n{reason}."),
+                        )),
+                        FingerprintSource::Constant => out.push(Msg::new(
+                            2103, Class::Error, "The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n    The error call stack is empty.\n",
+                        )),
+                    }
                 }
-                InitDiagnostic::Predicate { message, stack, nested, prints } => {
+                InitDiagnostic::Predicate { message, stack, nested, .. } => {
                     let emit = |out: &mut Lines| {
-                        for args in prints {
-                            out.push(Line::Output(args.iter().map(|v|warpspec_host::rt::ppr(v)).collect::<Vec<_>>().join("  ")));
+                        for line in report::init_prints(draft) {
+                            out.push(Line::Output(line));
                         }
                     };
                     emit(out);
@@ -1957,7 +1975,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                     }
                     out.push(msg);
                     emit(out);
-                    let stack = stack.iter().enumerate().map(|(i,s)|format!("{i}. {s}")).collect::<Vec<_>>().join("\n");
+                    let stack = stack.iter().enumerate()
+                        .map(|(i, s)| format!("{i}. {s}"))
+                        .collect::<Vec<_>>().join("\n");
                     out.push(Msg::new(2103, Class::Error, format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{stack}\n\n")));
                 }
             }
@@ -2062,7 +2082,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 / 60.0;
             let per_minute = |n: u64| (n as f64 / minutes) as u64;
             out.push(bfs_progress(
-                s.depth,
+                s.depth.max(u64::from(draft.init_diagnostic.is_some())),
                 s.generated,
                 s.distinct,
                 s.queue,

@@ -58,7 +58,7 @@ pub use diag::{
     DumpOption, DumpReport,
 };
 pub use java::EffectPolicy;
-pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};
+pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;

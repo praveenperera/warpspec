@@ -933,9 +933,10 @@ pub(super) fn check_all(g: &Graph, checks: &[LiveCheck], fair: &[(bool, u32, u32
 /// as graph states when there is one;
 /// `graph_ram` is the bytes of the graph in memory, not in files
 pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_ram: u64, mem: &Mem) -> Result<Outcome> {
-    check_product(g,c,fair,graph_ram,mem,false)
+    check_product(g, c, fair, graph_ram, mem, false)
 }
 
+/// A simulated behavior selects the first component Tarjan completes, as LiveCheck does
 pub(super) fn check_product(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_ram: u64, mem: &Mem, behavior: bool) -> Result<Outcome> {
     let (property, nodes, accept) = *c;
     let p = build(g, nodes, graph_ram, mem)?;

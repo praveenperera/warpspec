@@ -740,6 +740,10 @@ impl EffectBuiltins {
         self.0.borrow().skipped_prints()
     }
 
+    pub(crate) fn seeded(&self) -> bool {
+        matches!(self.0.borrow().config.seed, Seed::Given(_))
+    }
+
     pub fn redrawing(&self) -> bool {
         self.0.borrow().redrawing()
     }

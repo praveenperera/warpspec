@@ -816,6 +816,40 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         }
     }
 
+    fn init_source(&self, e: &Expr) -> Option<&crate::load::InitSource> {
+        use crate::load::InitSource;
+        fn find<'a>(root: &Expr, source: &'a InitSource, e: &Expr) -> Option<&'a InitSource> {
+            if std::ptr::eq(root, e) {
+                return Some(source);
+            }
+            let parts = match root {
+                Expr::And(xs) | Expr::Or(xs) => xs.as_slice(),
+                Expr::Quant(_, _, body) => std::slice::from_ref(body.as_ref()),
+                _ => return None,
+            };
+            parts
+                .iter()
+                .zip(&source.parts)
+                .find_map(|(x, s)| find(x, s.as_ref()?, e))
+        }
+        let prog = self.m.prog;
+        let root = prog.init.as_ref()?;
+        let parts = match root {
+            Expr::And(xs) if prog.init_sources.len() > 1 => xs.as_slice(),
+            _ => std::slice::from_ref(root),
+        };
+        parts
+            .iter()
+            .zip(&prog.init_sources)
+            .find_map(|(part, source)| {
+                let body = match part {
+                    Expr::Call(id, _) => &prog.ops[*id as usize].body,
+                    _ => part,
+                };
+                find(body, source, e)
+            })
+    }
+
     fn guard(
         &mut self,
         e: &'p Expr,
@@ -828,39 +862,30 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             let value = self.m.eval(e, env, &cx)?;
             if self.init
                 && !matches!(value, Value::Bool(_))
-                && let Some(root) = self.m.prog.init.as_ref()
+                && let Some(source) = self.init_source(e)
             {
-                let sources = &self.m.prog.init_sources;
-                let parts = match root {
-                    Expr::And(xs) if sources.len() > 1 => xs.as_slice(),
-                    _ => std::slice::from_ref(root),
+                let assigned = !self.next.is_empty() && self.next.iter().all(Option::is_some);
+                let nested = assigned || !source.literal;
+                let message = if nested {
+                    format!(
+                        "In computing initial states, TLC expected a boolean expression,\nbut instead found {value}.\n{}",
+                        source.text
+                    )
+                } else {
+                    format!(
+                        "The init state relation is not a boolean expression.\n{}",
+                        source.text
+                    )
                 };
-                if let Some(i) = parts.iter().position(|p| std::ptr::eq(p, e))
-                    && let Some(source) = sources.get(i)
-                {
-                    let assigned = !self.next.is_empty() && self.next.iter().all(Option::is_some);
-                    let nested = assigned || !source.literal;
-                    let message = if nested {
-                        format!(
-                            "In computing initial states, TLC expected a boolean expression,\nbut instead found {value}.\n{}",
-                            source.text
-                        )
-                    } else {
-                        format!(
-                            "The init state relation is not a boolean expression.\n{}",
-                            source.text
-                        )
-                    };
-                    self.m
-                        .init_diagnostic
-                        .replace(Some(crate::check::InitDiagnostic::Predicate {
-                            message: message.clone(),
-                            stack: Vec::new(),
-                            nested,
-                            prints: Vec::new(),
-                        }));
-                    return Err(Fault::eval(message));
-                }
+                self.m
+                    .init_diagnostic
+                    .replace(Some(crate::check::InitDiagnostic::Predicate {
+                        message: message.clone(),
+                        stack: Vec::new(),
+                        nested,
+                        prints: Vec::new(),
+                    }));
+                return Err(Fault::eval(message));
             }
             value.as_bool()?
         };
@@ -1031,18 +1056,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             && r.is_err()
             && let Some(crate::check::InitDiagnostic::Predicate { stack, .. }) =
                 self.m.init_diagnostic.borrow_mut().as_mut()
-            && let Some(root) = self.m.prog.init.as_ref()
+            && let Some(source) = self.init_source(e)
         {
-            let sources = &self.m.prog.init_sources;
-            let parts = match root {
-                Expr::And(xs) if sources.len() > 1 => xs.as_slice(),
-                _ => std::slice::from_ref(root),
-            };
-            if let Some(i) = parts.iter().position(|p| std::ptr::eq(p, e))
-                && let Some(source) = sources.get(i)
-            {
-                stack.splice(0..0, source.stack.iter().cloned());
-            }
+            stack.insert(0, source.position.clone());
         }
         if r.is_err() && self.failed_in.is_none() {
             self.failed_in = Some(act.name.clone());

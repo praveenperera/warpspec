@@ -332,7 +332,32 @@ impl Draft {
     }
 }
 
+/// Lines emitted by one pass over the failing initial predicate
+pub(crate) fn init_prints(draft: &Draft) -> impl Iterator<Item = String> + Clone + '_ {
+    let prints = match &draft.init_diagnostic {
+        Some(warpspec_interp::InitDiagnostic::Predicate { prints, .. }) => prints.as_slice(),
+        _ => &[],
+    };
+    prints.iter().map(|args| {
+        args.iter()
+            .map(|v| warpspec_host::rt::ppr(v))
+            .collect::<Vec<_>>()
+            .join("  ")
+    })
+}
+
 impl Report {
+    /// Prints from Init and its CallStackTool replay, in addition to ordinary output
+    fn check_prints(&self) -> impl Iterator<Item = String> + '_ {
+        let init = init_prints(&self.draft);
+        self.draft
+            .prints
+            .iter()
+            .cloned()
+            .chain(init.clone())
+            .chain(init)
+    }
+
     /// TLC's exit code for this report, which depends on how it searched; simulation exits 151
     /// on a constant cfg POSTCONDITION
     pub fn exit_code(&self) -> u8 {
@@ -535,7 +560,7 @@ impl Report {
                 .iter()
                 .chain(&self.draft.pcal_warnings)
                 .collect::<Vec<_>>(),
-            "prints": self.draft.prints,
+            "prints": self.check_prints().collect::<Vec<_>>(),
             "gpu_ineligible": self.draft.gpu_ineligible,
             "model": self.draft.model_summary,
             "cache": self.draft.cache.as_ref().map(|c| json!({ "key": c.key, "inputs_hit": c.inputs_hit, "hit": c.hit, "dir": c.dir.as_ref().map(|d| d.display().to_string()) })),
@@ -654,7 +679,7 @@ impl Report {
         }
         // TLC prints these as it evaluates the ASSUMEs and constants and explores states,
         // before its result
-        for line in &self.draft.prints {
+        for line in self.check_prints() {
             println!("{line}");
         }
         for line in &self.draft.runner_log {

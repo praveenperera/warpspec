@@ -53,6 +53,8 @@ pub struct SimOptions {
 pub struct SimStats {
     /// Temporal branches checked on each behavior
     pub temporal_checks: usize,
+    /// Generated and retained initial states when simulation reached the walk
+    pub initial: Option<(u64, u64)>,
     pub traces_completed: u64,
     pub states_generated: u64,
     pub max_depth_reached: u64,
@@ -171,6 +173,16 @@ fn run_inner<'a>(
         )),
     })?;
     let temporal_checks = temporal.as_ref().map_or(0, |plan| plan.checks.len());
+    if temporal.as_ref().is_some_and(|plan| {
+        plan.checks
+            .windows(2)
+            .any(|w| w[0].property != w[1].property)
+    }) {
+        return Err(Stop::Unsupported(
+            "simulation with multiple temporal properties needs TLC’s joint violation report"
+                .into(),
+        ));
+    }
     if temporal.is_some() && (prog.view.is_some() || prog.symmetry.is_some() || prog.uses_trace) {
         return Err(Stop::Unsupported(
             "simulated liveness with VIEW, SYMMETRY or Trace".into(),
@@ -362,6 +374,7 @@ fn run_inner<'a>(
         ));
     }
 
+    let initial = Some((states_generated, init_states.len() as u64));
     let trace_range = match sim.replay {
         Some(id) => {
             if id >= sim.traces {
@@ -519,7 +532,8 @@ fn run_inner<'a>(
                                 keep_call_stack: KeepCallStack::Kept,
                             },
                             stats: SimStats {
- temporal_checks,
+                                temporal_checks,
+                                initial,
                                 traces_completed,
                                 states_generated,
                                 max_depth_reached,
@@ -555,6 +569,7 @@ fn run_inner<'a>(
                     verdict,
                     stats: SimStats {
                         temporal_checks,
+                        initial,
                         traces_completed,
                         states_generated,
                         max_depth_reached,
@@ -582,6 +597,7 @@ fn run_inner<'a>(
                         verdict: Verdict::Deadlock,
                         stats: SimStats {
                             temporal_checks,
+                            initial,
                             traces_completed,
                             states_generated,
                             max_depth_reached,
@@ -627,6 +643,7 @@ fn run_inner<'a>(
                     verdict: Verdict::LivenessViolated { property, lasso },
                     stats: SimStats {
                         temporal_checks,
+                        initial,
                         traces_completed,
                         states_generated,
                         max_depth_reached: max_depth_reached.max(steps_taken),
@@ -676,6 +693,7 @@ fn run_inner<'a>(
         verdict: Verdict::Passed,
         stats: SimStats {
             temporal_checks,
+            initial,
             traces_completed,
             states_generated,
             max_depth_reached,

@@ -1001,6 +1001,9 @@ fn startup_plan<'g>(
     let mut used: Option<BTreeSet<&str>> = None;
     let mut writes = None;
     for m in of {
+        if m.independent_draws && g.builtins.seeded() {
+            return Err("seeded RandomElement in a parameter-free INSTANCE needs TLC’s module-table startup order".into());
+        }
         let mut subs = Vec::new();
         for c in &m.constants {
             let first = modules.iter().find(|x| x.constants.contains(c));

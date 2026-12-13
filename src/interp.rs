@@ -1055,6 +1055,13 @@ fn run(
             plan: sim_plan.clone(),
             run: Some(crate::outcome::SimRun {
                 temporal_checks: r.stats.temporal_checks as u64,
+                initial: r
+                    .stats
+                    .initial
+                    .map(|(generated, distinct)| crate::outcome::InitTotals {
+                        generated,
+                        distinct,
+                    }),
                 traces_completed: r.stats.traces_completed,
                 states_generated: r.stats.states_generated,
                 max_depth_reached: r.stats.max_depth_reached,

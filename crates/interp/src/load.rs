@@ -70,8 +70,18 @@ pub(crate) struct SpecLoc {
 #[derive(Clone, Debug)]
 pub(crate) struct InitSource {
     pub text: String,
-    pub stack: Vec<String>,
+    pub position: String,
+    pub parts: Vec<Option<InitSource>>,
     pub literal: bool,
+}
+
+/// Origin of a set that TLC fingerprints only when Init emits its state
+#[derive(Clone, Debug, PartialEq)]
+pub enum FingerprintSource {
+    /// A definition already evaluated before CallStackTool replay
+    Constant,
+    /// An expression evaluated during replay
+    Expression(String),
 }
 
 /// One action/predicate/variable entry inside `TLCGet("spec")`.
@@ -112,7 +122,7 @@ pub struct Program {
     /// TLC reports once it has checked `spec_checks`
     pub(crate) init: Option<Expr>,
     pub(crate) init_sources: Vec<InitSource>,
-    pub(crate) fingerprint_source: Option<String>,
+    pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
@@ -2353,6 +2363,11 @@ impl<'a> Loader<'a> {
             if m.name == POSSIBLE_MODULE {
                 continue;
             }
+            if seeded && m.independent_draws {
+                return Err(unsupported(
+                    "seeded RandomElement in a parameter-free INSTANCE needs TLC’s module-table startup order",
+                ));
+            }
             let subs: Vec<&Substitution> = copies
                 .iter()
                 .filter(|c| {
@@ -3258,6 +3273,9 @@ impl<'a> Loader<'a> {
             }
             (None, Some(i), Some(n)) => {
                 let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
+                if let Some((_, d)) = self.def_named(i.as_str()) {
+                    init_sources.extend(self.init_source(&d.body));
+                }
                 spec_init_names = Some(vec![i.name.clone()]);
                 spec_next_name = Some(n.name.clone());
                 // TLC refuses a constant INIT or NEXT, by SANY's level, which the compiled tree
@@ -3310,7 +3328,10 @@ impl<'a> Loader<'a> {
             let Ast::Bin("=", _, rhs) = &def.body else {
                 return None;
             };
-            self.locate(rhs)
+            match &**rhs {
+                Ast::Ident(_) => Some(FingerprintSource::Constant),
+                _ => self.locate(rhs).map(FingerprintSource::Expression),
+            }
         });
         let cfg_has_init = cfg.specification.is_some() || cfg.init.is_some();
         let (init, next) = if self.var_names.is_empty() {
@@ -4008,12 +4029,16 @@ impl<'a> Loader<'a> {
     }
 
     fn init_source(&self, a: &Ast) -> Option<InitSource> {
+        self.init_node(a, true)
+    }
+
+    fn init_node(&self, a: &Ast, resolve: bool) -> Option<InitSource> {
         let text = match a {
             Ast::Num(n) => n.to_string(),
             _ => self.locate(a)?,
         };
         let target = match a {
-            Ast::Ident(n) => &self.def_named(n)?.1.body,
+            Ast::Ident(n) if resolve => &self.def_named(n)?.1.body,
             _ => a,
         };
         let position = |target: &Ast| {
@@ -4031,13 +4056,15 @@ impl<'a> Loader<'a> {
             );
             Some(stack)
         };
-        let mut stack = vec![position(target)?];
-        if let Ast::And(xs) = target {
-            stack.extend(xs.iter().filter_map(position));
-        }
+        let parts = match target {
+            Ast::And(xs) | Ast::Or(xs) => xs.iter().map(|x| self.init_node(x, false)).collect(),
+            Ast::Quant(_, _, body) => vec![self.init_node(body, false)],
+            _ => Vec::new(),
+        };
         Some(InitSource {
             text,
-            stack,
+            position: position(target)?,
+            parts,
             literal: matches!(a, Ast::Num(_) | Ast::Str(_)),
         })
     }

@@ -282,3 +282,76 @@ fn selections_are_not_computed_at_startup_and_theorems_stay_module_scoped() {
         assert_eq!(v["prints"], serde_json::json!(["\"foo\""]), "{b}: {v}");
     }
 }
+
+/// With seed 1 TLC processes Lib before M, including its LOCAL draw. A named
+/// instance draws again at its declaration, while a bare one reuses Lib's value
+#[test]
+fn parameter_free_instance_draws_require_module_order() {
+    use crate::support::{tlc, write_module};
+    for (local, instance, value) in [
+        ("LOCAL H == RandomElement(1..1000)", "INSTANCE Lib", "L"),
+        ("", "I == INSTANCE Lib", "I!L"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_module(
+            dir.path(),
+            "Lib",
+            &format!("EXTENDS Naturals, TLC\n{local}\nL == RandomElement(1..1000)"),
+        );
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nB == RandomElement(1..1000)\n{instance}\nC == RandomElement(1..1000)\nInit == x = <<B, {value}, C>>\nNext == x' = x\nInv == x = <<0>>\n====\n"
+        );
+        write_spec(
+            dir.path(),
+            "M",
+            &module,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, text) = tlc(dir.path(), backend, &["-seed", "1", "M"]);
+            assert_eq!(code, Some(1), "{backend}: {text}");
+            assert!(
+                text.contains("parameter-free INSTANCE"),
+                "{backend}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_boolean_init_keeps_prints_in_check_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "M",
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == PrintT(\"hello\") /\\ x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_x /\\ (1 + 1)\n====\n",
+        "SPECIFICATION Spec\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for as_json in [true, false] {
+            let mut args = vec![
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+            ];
+            if as_json {
+                args.push("--json");
+            }
+            let out = run(&args);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+            if as_json {
+                assert_eq!(
+                    json(&out)["prints"],
+                    serde_json::json!(["\"hello\"", "\"hello\""]),
+                    "{text}"
+                );
+            } else {
+                assert_eq!(text.matches("\"hello\"").count(), 2, "{text}");
+            }
+        }
+    }
+}

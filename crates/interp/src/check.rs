@@ -266,7 +266,10 @@ pub enum InitDiagnostic {
         prints: Vec<Vec<String>>,
     },
     /// An initial value failed to fingerprint after Init produced the state
-    Fingerprint { state: String, source: String },
+    Fingerprint {
+        state: String,
+        source: crate::load::FingerprintSource,
+    },
 }
 
 /// The totals TLC closes with after an error checking an initial state. TLC prints the
@@ -4630,7 +4633,16 @@ impl<'m, 'p> Search<'m, 'p> {
                                     .join(r" \X ")
                             ),
                             value::Lazy::FunSet(d, c) => format!("[{d} -> {c}]"),
-                            _ => t[0].to_string(),
+                            value::Lazy::RecSet(fields) => format!(
+                                "[{}]",
+                                fields
+                                    .iter()
+                                    .map(|(k, v)| format!("{}: {v}", k.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            value::Lazy::Subset(base) => format!("SUBSET {base}"),
+                            _ => unreachable!(),
                         };
                         let state = format!("{} = {shown}", self.prog.vars[0]);
                         self.m
