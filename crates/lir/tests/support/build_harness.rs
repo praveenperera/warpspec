@@ -54,7 +54,8 @@ pub fn compile_and_run_rust(src_path: &Path, exe_path: &Path) -> String {
 }
 
 #[cfg(unix)]
-pub fn run_c_host_bfs(m: &warpspec_lir::ir::Module, d: Dialect, dir: &Path, tag: &str) -> String {
+/// Emits a model with the host definitions for its target dialect
+pub fn host_source(m: &warpspec_lir::ir::Module, d: Dialect) -> String {
     let code = emit(m, d).expect("emit C-family");
     let lir_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let host_dir = lir_dir.join("tests/host");
@@ -82,9 +83,16 @@ pub fn run_c_host_bfs(m: &warpspec_lir::ir::Module, d: Dialect, dir: &Path, tag:
             host_dir.join("cuda_prelude.h").display()
         ),
     };
+    format!("{head}{code}")
+}
+
+#[cfg(unix)]
+pub fn run_c_host_bfs(m: &warpspec_lir::ir::Module, d: Dialect, dir: &Path, tag: &str) -> String {
+    let head = host_source(m, d);
+    let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let init: Vec<String> = m.meta.init.iter().map(|w| format!("{w}ull")).collect();
     let tu = format!(
-        "{head}{code}\n#define WS_NINIT {}ull\n#define WS_INIT_GENERATED {}ull\nstatic const unsigned long long ws_init_words[] = {{{}}};\n#include \"{}\"\n",
+        "{head}\n#define WS_NINIT {}ull\n#define WS_INIT_GENERATED {}ull\nstatic const unsigned long long ws_init_words[] = {{{}}};\n#include \"{}\"\n",
         m.meta.init.len() as u64 / m.meta.words,
         m.meta.init_generated,
         init.join(", "),

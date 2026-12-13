@@ -1930,6 +1930,42 @@ pub struct StagedPlace {
 }
 
 impl StagedPlace {
+    /// Captures each index before a read and a later assignment through the same place
+    fn bind_indices(self, b: &mut BlockBuilder<'_, '_>) -> BuildResult<Self> {
+        fn project(
+            b: &mut BlockBuilder<'_, '_>,
+            root: StagedPlace,
+            path: Place,
+            owner: ValOwner,
+        ) -> BuildResult<StagedPlace> {
+            match path {
+                Place::Local(_) => Ok(root),
+                Place::Field(base, field) => project(b, root, *base, owner)?.field(field),
+                Place::Index(base, index) => {
+                    let base = project(b, root, *base, owner)?;
+                    let index = b.let_val(
+                        "ws_index",
+                        StagedVal {
+                            expr: *index,
+                            owner,
+                        },
+                    )?;
+                    base.index(index.get())
+                }
+            }
+        }
+        b.state.check_place(&self)?;
+        let local = self.place.root();
+        let root = StagedLocal {
+            fn_id: self.fn_id,
+            local,
+            name: self.root_name,
+            ty: b.state.locals[local.0 as usize].ty.clone(),
+            shared: self.shared,
+        };
+        project(b, root.place(), self.place, self.index_owner)
+    }
+
     pub fn ty(&self) -> &Ty {
         &self.ty
     }
@@ -4242,7 +4278,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 });
             }
         }
-        let r = self.once(hint, fallible)?;
+        let r = self.let_val(hint, fallible)?.get();
         self.guard(r.clone().field(1)?, on_fail)?;
         r.field(0)
     }

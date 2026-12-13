@@ -14,7 +14,7 @@
 //! Every word count, width, offset and literal shift is checked against the carrier and
 //! refused with [`BuildError`] instead of being masked or truncated
 
-use super::{BlockBuilder, BuildError, BuildResult, StagedVal, all_pure};
+use super::{BlockBuilder, BuildError, BuildResult, StagedVal, all_pure, lit_int};
 use crate::ir::{Int, Intrinsic, Ty};
 
 /// The low `width` bits set, all of them from 64 up
@@ -606,6 +606,9 @@ impl Carrier {
     ) -> BuildResult<StagedVal> {
         let bits = bits.into();
         Self::check_int("carrier mask_dyn", &bits, Int::U32)?;
+        if lit_int(&bits.expr).is_some_and(|n| n >= i128::from(self.room())) {
+            return self.mask(self.room());
+        }
         if self.big() {
             let ones = StagedVal::fill(StagedVal::u64(u64::MAX), u64::from(self.n));
             let shifted = self.shl_dyn(b, ones, bits)?;
