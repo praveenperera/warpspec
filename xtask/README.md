@@ -326,13 +326,16 @@ the next test from any selected shard. Each worker reuses its own temporary
 home and cache under `~/.cache/tla-gpu/audit-shards` until the run ends.
 Workers share Cargo's package downloads and the installed toolchain. The
 next run removes abandoned caches when no other run is active.
-The default worker count is the number of
-available CPUs. Use fewer workers on shared hosts or when memory is limited.
+The worker count defaults to the number of available CPUs and cannot exceed
+256. Each worker uses one Cargo build job. Use fewer workers on shared hosts
+or when memory is limited. Allow extra time for the first model builds on
+large machines. This run does not verify GPU toolchains in your usual home.
 
 Each test has 300 seconds by default. A timeout stops its process group.
 An empty shard, ignored test, incorrect test count, timeout or test failure
-makes the command fail. The JSON contains `soundness_audit` for the release
-record and `shards` for diagnostics. Each shard reports the sum of test times
+makes the command fail. The JSON contains `shards` for diagnostics. Only builds
+from a known, clean Git checkout without `--bin` include `soundness_audit`
+for the release record. Each shard reports the sum of test times
 in `duration_s`. The failed count includes timeouts. Each failure includes
 the last 8 KiB of output. The terminal shows the full failure output.
 The report identifies the checkout at startup (`null` if Git data is unavailable)

@@ -9,11 +9,13 @@ Complete the TLC comparisons and hardware checks. Put the results in `evidence.j
 as described in [Release records](../xtask/README.md#release-records). Record each
 of the 18 audit shards once, including its passed and failed test counts.
 
-For a local or cloud run, use the [audit runner](../xtask/README.md#run-soundness-audit-shards):
+On a fresh checkout, fetch the pinned test inputs. Then use the
+[audit runner](../xtask/README.md#run-soundness-audit-shards) locally or in the cloud:
 
 ```bash
+scripts/fetch_test_corpus.sh
 cargo xtask audit-shards 1/18 2/18 --workers 4 --json-out local.json
-cargo xtask audit-shards --all --workers 60 --json-out audit.json
+cargo xtask audit-shards --all --workers 60 --test-timeout-secs 900 --json-out audit.json
 ```
 
 Use reports from clean checkouts of the release commit. Check that

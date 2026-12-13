@@ -250,9 +250,11 @@ fn join_reader(handle: ReadHandle) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+pub(crate) const GROUP_CAPACITY: usize = 256;
+
 /// The process groups of the limited children running now, 0 for a free slot. A child in
 /// its own group misses the terminal's Ctrl-C, so the signal handler kills these groups
-static GROUPS: [AtomicI32; 256] = [const { AtomicI32::new(0) }; 256];
+static GROUPS: [AtomicI32; GROUP_CAPACITY] = [const { AtomicI32::new(0) }; GROUP_CAPACITY];
 
 /// A child's process group, registered for the signal handler until dropped
 struct Group(Option<usize>);

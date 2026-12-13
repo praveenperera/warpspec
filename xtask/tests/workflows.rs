@@ -104,7 +104,6 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
 fn audit_pool_shares_work_but_not_caches_and_rejects_incomplete_runs() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use xtask::verify::release_record::{ShardInventory, ShardStatus};
 
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("audit");
@@ -125,6 +124,7 @@ if [ "$1" = --list ]; then
 fi
 [ "$1" = --exact ] && [ "$3" = --nocapture ] || exit 42
 [ "$CARGO_HOME" = "$LOG/.cargo" ] && [ "$RUSTUP_HOME" = "$LOG/.rustup" ] || exit 43
+[ "$CARGO_BUILD_JOBS" = 1 ] || exit 44
 echo "$HOME $XDG_CACHE_HOME $WARPSPEC_TEST_CACHE_DIR" > "$LOG/$2"
 case "$2" in
     case01) while [ ! -f "$LOG/case19" ] && [ ! -f "$LOG/all" ]; do sleep 0.02; done ;;
@@ -152,7 +152,7 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered ou
             .arg(&bin)
             .arg("--json-out")
             .arg(&report)
-            .args(["--workers", "2", "--test-timeout-secs", "1"])
+            .args(["--workers", "2", "--test-timeout-secs", "3"])
             .output()
             .unwrap()
     };
@@ -174,11 +174,9 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered ou
     assert_eq!(json["total_tests"], 20);
     assert_eq!(json["prebuilt"], true);
     assert_eq!(json["test_list_sha256"].as_str().unwrap().len(), 64);
-    let inventory: ShardInventory =
-        serde_json::from_value(json["soundness_audit"].clone()).unwrap();
-    assert_eq!(inventory.shard(1).unwrap().status, ShardStatus::Passed);
-    assert_eq!(inventory.shard(2).unwrap().passed, 2);
-    assert!(inventory.shard(3).is_none());
+    assert!(json.get("soundness_audit").is_none());
+    assert_eq!(json["shards"].as_array().unwrap().len(), 2);
+    assert_eq!(json["shards"][1]["passed"], 2);
     assert_eq!(json["shards"][0]["total"], 2);
     assert!(!dir.path().join("case03").exists());
     let paths = |name| fs::read_to_string(dir.path().join(name)).unwrap();

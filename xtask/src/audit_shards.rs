@@ -146,8 +146,8 @@ struct Failure {
     test: String,
     exit_code: Option<i32>,
     timed_out: bool,
-    #[serde(serialize_with = "serialize_tail")]
-    output_tail: String,
+    #[serde(rename = "output_tail", serialize_with = "serialize_tail")]
+    output: String,
 }
 
 #[derive(Serialize)]
@@ -202,7 +202,8 @@ struct ReportFile {
     prebuilt: bool,
     total_tests: usize,
     test_list_sha256: String,
-    soundness_audit: ShardInventory,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soundness_audit: Option<ShardInventory>,
     shards: Vec<Summary>,
 }
 
@@ -210,6 +211,19 @@ struct ReportFile {
 struct Checkout {
     commit_sha: CommitSha,
     dirty: bool,
+}
+
+fn evidence(
+    checkout: Option<&Checkout>,
+    prebuilt: bool,
+    results: Vec<ShardResult>,
+) -> Result<Option<ShardInventory>> {
+    if prebuilt || !matches!(checkout, Some(Checkout { dirty: false, .. })) {
+        return Ok(None);
+    }
+    ShardInventory::audit(results)
+        .map(Some)
+        .map_err(Report::msg)
 }
 
 fn checkout(root: &Path) -> Option<Checkout> {
@@ -281,6 +295,8 @@ impl Suite<'_> {
         let mut cmd = Command::new(self.bin);
         cmd.current_dir(self.root)
             .args(["--exact", test, "--nocapture"])
+            // the pool already supplies parallelism across cold model builds
+            .env("CARGO_BUILD_JOBS", "1")
             .env_remove("WARPSPEC_CACHE_DIR")
             .env("HOME", home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -304,7 +320,7 @@ impl Suite<'_> {
             test: test.into(),
             exit_code,
             timed_out,
-            output_tail: output,
+            output,
         }))
     }
 }
@@ -372,6 +388,7 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
         .workers
         .unwrap_or_else(|| thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
         .get()
+        .min(util::GROUP_CAPACITY)
         .min(total);
     eprintln!(
         "{total} tests across {} shards, {workers} workers",
@@ -409,7 +426,7 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
                     test: test.into(),
                     exit_code: None,
                     timed_out: false,
-                    output_tail: format!("{err:?}"),
+                    output: format!("{err:?}"),
                 })
             });
             let label = if let Some(failure) = failure {
@@ -443,17 +460,17 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
         for f in &s.failures {
             eprintln!(
                 "{} {}: exit {:?}, timed out: {}\n{}",
-                s.shard, f.test, f.exit_code, f.timed_out, f.output_tail
+                s.shard, f.test, f.exit_code, f.timed_out, f.output
             );
         }
     }
     if let Some(path) = opts.json_out {
         let report = ReportFile {
+            soundness_audit: evidence(checkout.as_ref(), prebuilt, results)?,
             checkout,
             prebuilt,
             total_tests: names.len(),
             test_list_sha256: format!("{:x}", Sha256::digest(names.join("\n"))),
-            soundness_audit: ShardInventory::audit(results).map_err(Report::msg)?,
             shards: summaries.into_values().collect(),
         };
         fs::write(path, serde_json::to_vec_pretty(&report)?)?;
@@ -464,6 +481,38 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_counts_require_a_clean_source_build() {
+        let mut checkout = Checkout {
+            commit_sha: "a".repeat(40).parse().unwrap(),
+            dirty: false,
+        };
+        let results = || {
+            vec![ShardResult {
+                index: 1,
+                passed: 7,
+                failed: 0,
+                status: ShardStatus::Passed,
+            }]
+        };
+        let counts = evidence(Some(&checkout), false, results())
+            .unwrap()
+            .unwrap();
+        assert_eq!(counts.shard(1).unwrap().passed, 7);
+        assert!(evidence(None, false, results()).unwrap().is_none());
+        assert!(
+            evidence(Some(&checkout), true, results())
+                .unwrap()
+                .is_none()
+        );
+        checkout.dirty = true;
+        assert!(
+            evidence(Some(&checkout), false, results())
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn matches_ci_sorted_strided_slices() {
