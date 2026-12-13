@@ -766,6 +766,8 @@ pub(crate) struct Machine<'p> {
     /// Whether the check wrote a file or started a process, which an evaluation after it
     /// would read past
     pub changed_world: Cell<bool>,
+    /// State writes wait until the checker knows whether TLC would reconstruct a trace
+    pub(crate) pending_writes: RefCell<BudgetedVec<crate::java::PendingWrite>>,
     /// The base seed chosen for this run, used to derive deterministic per-state RNG streams
     /// when `Randomization` runs in `Next` (matching TLC's state-keyed trace recovery)
     run_seed: u64,
@@ -980,6 +982,7 @@ impl<'p> Machine<'p> {
             trace_prefix: RefCell::new(None),
             read_stateless: Cell::new(false),
             changed_world: Cell::new(false),
+            pending_writes: RefCell::new(BudgetedVec::new()),
             run_seed,
             rng: Cell::new(run_seed),
             draws: Cell::new(Draws::None),

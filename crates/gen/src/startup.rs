@@ -1480,12 +1480,11 @@ pub(crate) fn reach_effects(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) 
     })
 }
 
-/// The generator leaves register writes to the caller because a numeric write can fail
-/// before the checker exists and must then run again on each use
+/// Definitions TLC can try before the checker exists, including register writes
 pub(crate) struct PerUse<'g, 'a> {
     g: &'g Gen<'a>,
     levels: level::DefLevels<'g, 'a>,
-    sets: HashMap<String, bool>,
+    volatile: HashMap<String, bool>,
 }
 
 impl<'g, 'a> PerUse<'g, 'a> {
@@ -1493,7 +1492,7 @@ impl<'g, 'a> PerUse<'g, 'a> {
         PerUse {
             g,
             levels: level::Levels(g).walk(level::LevelSemantics::TlcBound),
-            sets: HashMap::new(),
+            volatile: HashMap::new(),
         }
     }
 
@@ -1503,8 +1502,8 @@ impl<'g, 'a> PerUse<'g, 'a> {
         if level != Level::Constant {
             return Retention::PerUse;
         }
-        let eligible = !reaches_act(n, self.g, &mut self.sets, |m| {
-            standard_override(m).is_some_and(|id| id.per_use() || id == Id::TlcSet)
+        let eligible = !reaches_act(n, self.g, &mut self.volatile, |m| {
+            standard_override(m).is_some_and(Id::per_use)
         });
         let recursive = self
             .g
@@ -1539,7 +1538,8 @@ fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) {
 /// constant level once at startup and keeps its value; only those reaching such an operator
 /// are evaluated here, as the others have the same value whenever they are computed, and a
 /// read among them must come before a later definition's write to the same file. One that
-/// reaches a variable or `TLCGet` is above constant level, and TLC computes it at
+/// reaches a variable or `TLCGet` is above constant level. TLC retries a failed numeric
+/// `TLCSet` at each use and retains a successful named setting. It evaluates state definitions at
 /// each use
 pub(crate) fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
     let mut seen = HashMap::new();

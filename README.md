@@ -65,7 +65,7 @@ Module-scoped config values apply when the Java operator has a different paramet
 
 The interpreter treats operations that depend on model names, the current trace, or the run as state dependent. It also tracks random draws separately from register access. This limits when the interpreter can reuse a value or defer its evaluation.
 
-For ordered file writes in `Init`, `Next`, and invariants, use `--cpu-backend interp` with exact storage. The interpreter supports `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, and `CBORSerialize`. A call to `TLCSet("exit", TRUE)` finishes the current initial states or the current parent’s successors. The JSON field `stats.queue` gives the number of states left.
+For ordered file writes in `Init`, `Next`, and invariants, use `--cpu-backend interp` with exact storage. The interpreter supports `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, and `CBORSerialize`. A call to `TLCSet("exit", TRUE)` finishes the current initial states or the current parent’s successors. The JSON field `stats.queue` gives the number of states left. The interpreter holds runtime file writes until the search passes. It refuses a trace that can repeat those writes, a file read after a pending write, or a liveness check on a stopped graph.
 
 ## Commands
 

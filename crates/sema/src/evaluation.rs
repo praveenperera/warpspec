@@ -62,13 +62,7 @@ impl JavaOverride {
 
     /// Whether evaluating a constant needs its position in TLC's startup order
     pub fn ordered(self) -> bool {
-        matches!(
-            self.operator().effect,
-            OverrideEffect::Read
-                | OverrideEffect::Write
-                | OverrideEffect::Process
-                | OverrideEffect::Random
-        )
+        !self.pure() && !self.per_use()
     }
 
     /// Whether the result can be reused solely on the basis of arguments and state

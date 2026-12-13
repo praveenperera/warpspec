@@ -898,6 +898,13 @@ pub(crate) fn fallback(
             stop_compiled(report, after, stop)
         }
         _ => {
+            if let Some(reason) = tried.tier0.as_ref().and_then(|t| t.reason.as_ref()) {
+                crate::check::note_to(
+                    report,
+                    opts,
+                    format!("The interpreter also declined this check because of {reason}"),
+                );
+            }
             report.tier0 = tried.tier0.map(|t| Tier0 {
                 outcome: Outcome::Refused,
                 ..t

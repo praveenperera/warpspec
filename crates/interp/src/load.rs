@@ -5141,8 +5141,7 @@ fn has_effects(e: &Expr) -> bool {
 
 /// Whether `bi` is an operator with an effect [`op_effects`] looks for
 fn is_effect_bi(bi: &Bi) -> bool {
-    bi.effect_source()
-        .is_some_and(|id| !id.pure() && !id.per_use())
+    bi.effect_source().is_some_and(|id| id.ordered())
 }
 
 /// Which operators may print, set TLC's registers, read or write a file, start a process or

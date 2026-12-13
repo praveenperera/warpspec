@@ -10105,6 +10105,23 @@ fn startup_and_runtime_writes_share_one_interpreter_run() {
     );
     write("Effects.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     let spec = dir.path().join("Effects.tla");
+    for backend in ["jit", "rustc"] {
+        let out = warpspec(&[
+            "check",
+            spec.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(json(&out)["result"], "stopped");
+        assert!(!dir.path().join("late.json").exists());
+        assert!(!dir.path().join("out.json").exists());
+    }
     // file names resolve against the directory warpspec runs in, as against TLC's
     let check = || {
         let out = tier0(&[
