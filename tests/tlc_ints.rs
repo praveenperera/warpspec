@@ -13,7 +13,7 @@ mod harness;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use harness::{cache_dir, json, repo, run, stdout};
+use harness::{AUTO_COLD, cache_dir, json, repo, run, stdout};
 
 const DIR: &str = "tests/specs/tlc_ints";
 
@@ -559,4 +559,36 @@ fn the_errors_are_tlcs() {
             }
         }
     });
+}
+
+#[test]
+fn wide_sequence_in_an_arena_keeps_full_width_counters() {
+    for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        let out = run(&[
+            "check",
+            &format!("{DIR}/WideLift.tla"),
+            &format!("{DIR}/WideLift.cfg"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--tlc-ints",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        let counts = [&v["stopped_bfs"], &v["compiled_bfs"]]
+            .into_iter()
+            .find(|s| !s.is_null())
+            .unwrap_or_else(|| panic!("{backend}: {v}"));
+        for key in ["generated", "distinct", "depth"] {
+            assert_eq!(counts[key], 3, "{backend}: {v}");
+        }
+        let states = v["trace"].as_array().unwrap();
+        assert_eq!(states.len(), 3);
+        for (i, state) in states.iter().enumerate() {
+            assert_eq!(state["vars"]["x"], i * 1024, "{backend}: {v}");
+        }
+        assert_eq!(states[2]["vars"]["log"][1]["e"], 1024, "{backend}: {v}");
+    }
 }

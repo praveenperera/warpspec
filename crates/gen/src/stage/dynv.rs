@@ -582,23 +582,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
             }
             V::Set(u, ws) => {
-                let tab = self.h_table(u)?;
-                let mut pushes = String::new();
-                for (c, (code, may)) in ws.iter().enumerate() {
-                    if *may == 0 {
-                        continue;
-                    }
-                    pushes.push_str(&format!(
-                        "let mut b = ({code}) & {may:#x}u64; while b != 0 {{ let i = b.trailing_zeros() as usize; b &= b - 1; m.push(UH{tab}[{} + i]); }} ",
-                        64 * c
-                    ));
-                }
-                self.h_call(
-                    cx,
-                    "u32",
-                    "set_of",
-                    &format!("&{{ let mut m: Vec<u32> = Vec::new(); {pushes}m }}"),
-                )
+                let table = self.h_table(u)?;
+                let words = ws
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, may))| *may != 0)
+                    .map(|(i, (code, may))| (64 * i, StageExpr::raw(code.clone()), *may))
+                    .collect();
+                self.construct(cx, Collection::PackedSet { table, words })
             }
             V::Elems(xs) => {
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;

@@ -43,6 +43,25 @@ impl Values {
         let run = |b: &mut BlockBuilder<'_, '_>| {
             let buf = b.let_val("buf", Val::arena(A::VecNew, vec![])?)?;
             let ctor = match c {
+                Collection::PackedSet { table, words } => {
+                    for (base, code, mask) in words {
+                        let universe = b.const_val(&format!("UH{table}"))?;
+                        let bits =
+                            b.let_val("bits", self.operand(code, U64)?.bit_and(Val::u64(*mask))?)?;
+                        // visit members in universe order, including after wholly absent words
+                        b.while_loop(bits.get().ne(Val::u64(0))?, |b| {
+                            let bit = Val::intrinsic(Intrinsic::TrailingZeros, vec![bits.get()])?
+                                .cast(Int::U64)?;
+                            let index = Val::u64(*base as u64).wrapping_add(bit)?;
+                            b.arena_stmt(A::VecPush, vec![buf.get(), universe.index(index)?])?;
+                            b.assign_local(
+                                &bits,
+                                bits.get().bit_and(bits.get().wrapping_sub(Val::u64(1))?)?,
+                            )
+                        })?;
+                    }
+                    A::SetOfVec
+                }
                 Collection::Set(xs) | Collection::Seq(xs, _) => {
                     let len = if let Collection::Seq(_, Some(n)) = c {
                         Some(b.once("len", self.operand(n, U64)?)?)

@@ -912,7 +912,17 @@ fn compile_staged(
     }
     for (n, t) in &mut types {
         t.close(int_bits, args.seq_words, args.set_cap, n, &mut notes)
-            .map_err(e)?;
+            .map_err(|why| match t {
+                Ty::Seq {
+                    elem, cap: None, ..
+                } if elem.width().is_ok_and(|bits| bits >= 64) => {
+                    eyre!(WideSequence {
+                        variable: n.clone(),
+                        why
+                    })
+                }
+                _ => e(why),
+            })?;
         // after `close`, so the slack an open side gets still counts from the invariant's
         // bound rather than from past it
         t.widen(int_bits, reach, &mut notes);
@@ -3067,6 +3077,24 @@ impl std::fmt::Display for Promoted {
 
 impl std::error::Error for Promoted {}
 
+/// An open sequence whose elements leave no space for its length
+#[derive(Debug)]
+struct WideSequence {
+    variable: String,
+    why: String,
+}
+
+impl std::fmt::Display for WideSequence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for WideSequence {}
+
+/// The most variables typed as interned handles one after another
+const MAX_DYN: usize = 64;
+
 /// Generates the model, under `--tlc-ints` with the widest room for open-sided integers that
 /// stages
 pub(crate) fn generate(args: &Args) -> Result<(Model, Report)> {
@@ -3081,6 +3109,18 @@ pub(crate) fn generate(args: &Args) -> Result<(Model, Report)> {
         Err(e) if !format!("{e:#}").contains(EVAL_ERROR) => e,
         out => return out,
     };
+    // when an arena is already required, try moving the wide sequence there
+    // before shrinking every open integer in the model
+    if !args.dyn_vars.is_empty()
+        && args.dyn_vars.len() < MAX_DYN
+        && let Some(seq) = full.downcast_ref::<WideSequence>()
+    {
+        let mut wide = args.clone();
+        wide.dyn_vars.insert(seq.variable.clone(), seq.why.clone());
+        if let Ok(out) = generate_leaves(&wide) {
+            return Ok(out);
+        }
+    }
     let with = |int_bits| Args {
         int_bits,
         ..args.clone()
@@ -3270,8 +3310,6 @@ fn intern_until_generated(
     args: &Args,
     oversize: &mut Option<Oversize>,
 ) -> Result<(Model, Report, String)> {
-    /// The most variables typed as interned handles one after another
-    const MAX_DYN: usize = 64;
     let limits = args.code_limits();
     let mut args = args.clone();
     const_eval::begin_generation();

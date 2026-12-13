@@ -1258,8 +1258,17 @@ Con == Len(q) < 2"#,
 
 #[test]
 fn packed_updates_from_interned_members() {
-    let spec =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress/Unlift.tla");
+    check_set_trace("Unlift");
+}
+
+#[test]
+fn packed_set_members_to_interned_sequence() {
+    check_set_trace("Lift");
+}
+
+fn check_set_trace(name: &str) {
+    let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../specs/regress/{name}.tla"));
     let (model, _) = stage_model([
         "gen".into(),
         spec.clone(),
@@ -1269,8 +1278,22 @@ fn packed_updates_from_interned_members() {
     .unwrap();
     let raw = lower(&model).unwrap();
     let optimized = warpspec_lir::opt::optimize(&raw);
-    compare_backends("Unlift", &raw, &optimized);
+    compare_backends(name, &raw, &optimized);
     let run = |m: &Module| {
+        // arena handles require a host table on all three GPU paths
+        for dialect in [Dialect::Cuda, Dialect::Msl] {
+            let blocker = warpspec_lir::lower_module(m.clone(), name, dialect).unwrap_err();
+            assert!(
+                blocker.reason.contains("interned-value arena"),
+                "{blocker:?}"
+            );
+        }
+        let target = warpspec_ptx::Target::new(89).unwrap();
+        let blocker = warpspec_ptx::emit(m, target).unwrap_err();
+        assert!(
+            blocker.reason.contains("interned-value arena"),
+            "{blocker:?}"
+        );
         let it = Interp::new(m).unwrap();
         let mut host = CorpusHost {
             events: Events::default(),

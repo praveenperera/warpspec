@@ -51,6 +51,10 @@ pub enum ExprKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Collection {
     Set(Vec<StageExpr>),
+    PackedSet {
+        table: usize,
+        words: Vec<(usize, StageExpr, u64)>,
+    },
     Seq(Vec<StageExpr>, Option<StageExpr>),
     Record(Vec<(StageExpr, StageExpr)>),
     Function(Vec<(StageExpr, StageExpr)>),
@@ -59,6 +63,7 @@ impl Collection {
     fn entries(&self) -> Vec<&StageExpr> {
         match self {
             Self::Set(xs) => xs.iter().collect(),
+            Self::PackedSet { words, .. } => words.iter().map(|(_, x, _)| x).collect(),
             Self::Seq(xs, n) => xs.iter().chain(n).collect(),
             Self::Record(xs) | Self::Function(xs) => xs.iter().flat_map(|(a, b)| [a, b]).collect(),
         }
@@ -393,6 +398,15 @@ impl RuntimeOp {
                 };
                 let (name, args) = match c {
                     Collection::Set(xs) => ("set_of", format!("&[{}]", list(xs))),
+                    Collection::PackedSet { table, words } => {
+                        let pushes: String = words.iter().map(|(base, code, mask)| format!(
+                            "let mut b = ({code}) & {mask:#x}u64; while b != 0 {{ let i = b.trailing_zeros() as usize; b &= b - 1; m.push(UH{table}[{base} + i]); }} "
+                        )).collect();
+                        (
+                            "set_of",
+                            format!("&{{ let mut m: Vec<u32> = Vec::new(); {pushes}m }}"),
+                        )
+                    }
                     Collection::Seq(xs, None) => ("seq_of", format!("&[{}]", list(xs))),
                     Collection::Seq(xs, Some(n)) => ("seq_of", format!("&[{}][..{n}]", list(xs))),
                     Collection::Record(xs) => ("rec_of", format!("&[{}]", pairs(xs))),
@@ -617,6 +631,9 @@ impl RuntimeOp {
                 }
                 match c {
                     Collection::Set(xs) => xs.iter_mut().for_each(rename),
+                    Collection::PackedSet { words, .. } => {
+                        words.iter_mut().for_each(|(_, x, _)| rename(x))
+                    }
                     Collection::Seq(xs, n) => xs.iter_mut().chain(n).for_each(rename),
                     Collection::Record(xs) | Collection::Function(xs) => {
                         for (x, y) in xs {
