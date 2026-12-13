@@ -91,3 +91,13 @@ fn strong_fairness_prunes_the_cycle_weak_fairness_keeps() {
     assert_eq!(strong.verdict, Verdict::Holds);
     assert_eq!(strong.totals.distinct, weak.totals.distinct);
 }
+
+#[test]
+fn nested_range_quantifiers_stop_before_the_fault() {
+    let out = check("live_range");
+    assert_eq!(out.verdict, Verdict::Holds);
+    assert_eq!(
+        (out.totals.distinct, out.totals.gen_all, out.totals.depth),
+        (2, 3, 2)
+    );
+}

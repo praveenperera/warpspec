@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The JIT and GPU backends now support large integer ranges with variable bounds in liveness properties. They stop at the first witness, counterexample, or evaluation error.
+
 ## [0.4.0] - 2026-12-11
 
 warpspec is now in beta. This release supports more TLA+ specs, reduces memory use on large searches, and lets you check GPU compatibility on a machine without a GPU.

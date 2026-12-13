@@ -846,9 +846,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     /// A temp for `expr` that no other staging reuses, as each runtime call is its own
-    pub(crate) fn fresh(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
-        self.fresh_expr(cx, ty, crate::stage::StageExpr::raw(expr))
-    }
     pub(crate) fn fresh_expr(
         &self,
         cx: &mut Cx,

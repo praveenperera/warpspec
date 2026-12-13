@@ -1758,3 +1758,31 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
     assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
 }
+
+#[test]
+fn nested_range_step_matches_the_interpreter() {
+    let m = warpspec_gen::fixtures::module("live_range");
+    for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
+        let gpu = warpspec_lir::lower_module(m.clone(), "live_range", dialect).unwrap();
+        assert_eq!(gpu.live_off, None);
+        assert!(gpu.meta.liveness.is_some());
+    }
+    let interp = Interp::new(&m).unwrap();
+    let p = crate::live::module(&m, Target::new(89).unwrap()).unwrap();
+    let mut mc = Machine::new(&p);
+    let bits = mc.mem.buffer(1);
+    let ctl = mc.mem.buffer(crate::live::R_WORDS as u64);
+    for (s, t) in [(0, 1), (1, 0)] {
+        let mut args = [state(&[s]), state(&[t]), Value::Bool(true), state(&[0])];
+        assert_eq!(
+            interp.call("live_step", &mut args, None).unwrap(),
+            Value::Int(Int::U32, 0)
+        );
+        assert_eq!(args[3], state(&[1]));
+        mc.mem.zero(bits, 1);
+        mc.mem.zero(ctl, crate::live::R_WORDS as u64);
+        assert_eq!(mc.call("lv_step", &[bits, ctl, 0, 1, s, t]), Ok(None));
+        assert_eq!(mc.mem.words(bits, 1), [1]);
+    }
+    assembles(&p, "live-range");
+}

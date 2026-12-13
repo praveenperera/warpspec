@@ -327,7 +327,7 @@ impl Values {
         use crate::stage::expr::RuntimeOp;
         use warpspec_lir::ir::ArenaFn;
         match op {
-            RuntimeOp::Recur { .. } | RuntimeOp::Witness { .. } => {
+            RuntimeOp::QuantRange { .. } | RuntimeOp::Recur { .. } | RuntimeOp::Witness { .. } => {
                 self.loop_value(b, op, state, next)
             }
             // the branch selected by a literal zero returns zero; its independent check
