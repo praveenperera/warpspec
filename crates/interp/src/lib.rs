@@ -63,7 +63,7 @@ pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, 
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
-pub use warpspec_value::draw::StartupDraw;
+pub use warpspec_value::draw::DrawRecord;
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
 /// deep enough for recursive definitions, or as deep as the address-space limit in `limits`

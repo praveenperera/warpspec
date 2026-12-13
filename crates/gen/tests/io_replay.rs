@@ -265,7 +265,7 @@ fn a_run_without_effects_says_when_it_needed_one() {
 #[test]
 fn startup_draws_require_the_same_calls_in_order() {
     use serde_json::{Value, json};
-    use warpspec_value::draw::{DrawCall, Input, StartupDraw};
+    use warpspec_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
     use warpspec_value::{Budget, Lazy, Value as Tla};
 
     let dir = tempfile::tempdir().unwrap();
@@ -290,6 +290,13 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
     let draw = |lo, hi, result: &str| StartupDraw {
         call: DrawCall::RandomElement(input(Tla::Lazy(Lazy::Interval(lo, hi).into()))),
         result: result.to_owned(),
+    };
+    let record = |draws: &[StartupDraw]| {
+        let mut recorder = DrawRecorder::default();
+        for draw in draws {
+            recorder.push(draw.clone());
+        }
+        json!(recorder.finish())
     };
     let low = draw(1, 3, "2");
     let high = draw(8, 10, "9");
@@ -331,7 +338,7 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
                 .output()
                 .unwrap()
         };
-        let out = eval(json!([low, high]));
+        let out = eval(record(&[low.clone(), high.clone()]));
         assert!(out.status.success(), "{}", text(&out));
         let v: Value = serde_json::from_str(&read(dir, "out.json")).unwrap();
         if flag == "--eval-postcondition" {
@@ -343,11 +350,12 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
         }
         std::fs::remove_file(dir.join("out.json")).unwrap();
         for bad in [
-            json!([high, low]),
-            json!([draw(1, 4, "2"), high]),
-            json!([other, high]),
-            json!([low]),
-            json!([low, high, high]),
+            record(&[high.clone(), low.clone()]),
+            record(&[draw(1, 4, "2"), high.clone()]),
+            record(&[other.clone(), high.clone()]),
+            record(std::slice::from_ref(&low)),
+            record(&[low.clone(), high.clone(), high.clone()]),
+            json!({"inputs": [], "draws": [{"call":{"RandomElement": 0},"result":"2"}]}),
             json!([["RandomElement", "2"], ["RandomElement", "9"]]),
         ] {
             let out = eval(bad.clone());

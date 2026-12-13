@@ -2026,7 +2026,7 @@ impl Builtins {
         }
         let interner = Interner::default();
         let budget = Budget::OUTSIDE_EVAL;
-        let identity = call.identity(|v| Input::new(&v.to_value(&interner, budget)?, budget));
+        let identity = call.try_map(|v| Input::new(&v.to_value(&interner, budget)?, budget));
         match identity {
             Ok(inputs) if draw.call == inputs => {
                 let draw = draws.pop_front().expect("matched the front draw");

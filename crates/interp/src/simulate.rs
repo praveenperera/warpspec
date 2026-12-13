@@ -78,7 +78,7 @@ pub struct SimReport {
     /// Choices an independent run may make differently
     pub draws: Draws,
     /// Complete startup draw stream or the reason it cannot be replayed
-    pub startup_draws: Result<Vec<crate::StartupDraw>, String>,
+    pub startup_draws: Result<crate::DrawRecord, String>,
 }
 
 /// SplitMix64 output mixer, identical to `crates/host/src/simulate.rs`.

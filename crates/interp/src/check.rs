@@ -530,7 +530,7 @@ pub struct Report {
     /// Additional messages from TLC's replay of an initial-state error
     pub init_diagnostic: Option<InitDiagnostic>,
     /// Complete startup draw stream or the reason it cannot be replayed
-    pub startup_draws: Result<Vec<crate::StartupDraw>, String>,
+    pub startup_draws: Result<crate::DrawRecord, String>,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set

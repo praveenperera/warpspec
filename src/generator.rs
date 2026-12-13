@@ -1235,7 +1235,7 @@ pub struct AfterCheck {
     /// parsed once as the check reads it
     pub assumed_io: Option<serde_json::Value>,
     /// A completed interpreter startup, including an empty sequence if it drew nothing
-    pub startup_draws: Option<Vec<warpspec_interp::StartupDraw>>,
+    pub startup_draws: Option<warpspec_interp::DrawRecord>,
     /// How the model the check ran holds the sets its variables store, which the evaluations
     /// read a printed state through; None where no generation settled them, as for tier 0
     pub stored_sets: Option<StoredSets>,

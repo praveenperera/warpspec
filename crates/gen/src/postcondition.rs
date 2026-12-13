@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use warpspec_value::draw::StartupDraw;
+use warpspec_value::draw::{DrawRecord, StartupDraw};
 
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde_json::{Value, json};
@@ -139,9 +139,11 @@ pub(crate) fn replay_startup<'a>(
     };
     if let Some(draws) = req.get("startup_draws") {
         let models = alias::model_values(g);
-        let draws: Vec<StartupDraw> =
-            serde_json::from_value(draws.clone()).wrap_err(DrawReplayError)?;
+        let draws: DrawRecord = serde::Deserialize::deserialize(draws).wrap_err(DrawReplayError)?;
         let values = draws
+            .resolve()
+            .map_err(|m| eyre!(m))
+            .wrap_err(DrawReplayError)?
             .into_iter()
             .map(|StartupDraw { call, result }| {
                 alias::parse_value_with_bound(&result, &models, g.builtins.value_vec_bound())
