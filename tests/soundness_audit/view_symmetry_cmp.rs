@@ -907,8 +907,7 @@ fn symmetry_lir_uses_values_not_handle_order() {
     let module = warpspec_lir::lower(&std::fs::read_to_string(output).unwrap()).unwrap();
     for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
         let blocker = warpspec_lir::lower_module(module.clone(), "queue", dialect)
-            .err()
-            .expect("CPU-only arena");
+            .expect_err("CPU-only arena");
         assert!(blocker.reason.contains("arena"), "{blocker:?}");
     }
     let it = Interp::new(&module).unwrap();
