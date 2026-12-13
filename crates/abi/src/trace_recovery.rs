@@ -15,9 +15,10 @@
 //! This module decides that once for every engine: the interpreter, the compiled breadth-first
 //! search and `--continue` under exact, `--compact` and `--spill` storage, the Cranelift JIT,
 //! the LIR interpreter and the GPU trace adapters. [`plan_trace_recovery`] gives what TLC's
-//! recovery takes for a failure ([`RecoveryPlan`]), [`decide_recovery_outcome`] gives the
-//! outcome from what an engine observed ([`TraceRecoveryOutcome`]), and [`trace_emission`] and
-//! [`gate_continue_emission`] give what may be printed, only once that outcome is known.
+//! recovery takes for a failure ([`RecoveryPlan`]), [`decide_recovery`] gives the outcome from
+//! what an engine observed ([`DecidedRecovery`], [`TraceRecoveryOutcome`]), and
+//! [`trace_emission`] and [`gate_continue_emission`] give what may be printed, only from a
+//! decided recovery, so what is shown cannot rest on other evidence than what was decided.
 //!
 //! What TLC's recovery takes never depends on how the trace is shown: [`recovery_requirements`]
 //! takes no [`TraceDisplayPolicy`], so `--no-trace` and `--trace-limit` cannot skip or weaken
@@ -26,16 +27,29 @@
 //! recovery failure or hides one.
 //!
 //! The rules follow the TLC 2026.11.28 bytecode (`tools/tla2tools.jar`, `javap -c -p`):
-//! `TLCTrace.printTrace(TLCState, TLCState, TLCStateInfo[])` prints an initial last state as it
-//! holds it and recovers any other by fingerprint (`TraceApp.getState(long, TLCState)`), then
-//! rebuilds the failing successor with `TraceApp.getState(TLCState, TLCState)`;
-//! `ConcurrentTLCTrace.getTrace` recovers the states before it, resetting
-//! `RandomEnumerableValues` first, and on a state no action gives again prints EC 2123 and
-//! EC 2128 and calls `System.exit(1)`; `Tool.getState(long, TLCState)` matches by
-//! `TLCState.fingerPrint` and `Tool.getState(TLCState, TLCState)` by `Object.equals`, both over
-//! `Tool.actions` in order with `getNextStates(Action, TLCState)`, which applies no
-//! constraint. `DFIDWorker.printErrorTrace` prints its `stateStack`, and `SimulationWorker`
-//! prints the behavior it holds (`getTrace(TLCState)`)
+//! - `TLCTrace.printTrace(TLCState, TLCState, TLCStateInfo[])` prints an initial last state as
+//!   it holds it; any other it recovers by fingerprint (`TraceApp.getState(long, TLCState)`),
+//!   after `ConcurrentTLCTrace.getTrace` recovered the states before it. Then it rebuilds the
+//!   failing successor with `TraceApp.getState(TLCState, TLCState)`
+//! - `ConcurrentTLCTrace.getTrace` resets `RandomEnumerableValues` first, and on a state no
+//!   action gives again prints EC 2123 and EC 2128 and calls `System.exit(1)` before printing
+//!   any state; `printTrace` does the same for the last state, after the states before it, and
+//!   for a successor rebuilt from a reached state, but never checks the successor it rebuilds
+//!   from an initial state
+//! - `Tool.getState(long, TLCState)` matches by `TLCState.fingerPrint` and
+//!   `Tool.getState(TLCState, TLCState)` by `Object.equals`, both over `Tool.actions` in order
+//!   with `getNextStates(Action, TLCState)`, which applies no constraint
+//! - `ModelChecker.printTraceAndStop` reports anything `printTrace` throws as EC 1000, so the
+//!   verdict stands; under `-continue` an invariant or `[][A]_v` conjunct that raises is traced
+//!   twice, by `ModelChecker.doNextEvalFailed`, which rethrows, then by `doNextFailed` from
+//!   `Worker.run`, as `AbstractChecker.setErrState` never latches under `continuation`
+//! - `Worker.addElement` checks a successor's CONSTRAINT and ACTION_CONSTRAINT inside the try
+//!   block whose handler hands the successor to `doNextFailed`, so an error there is traced to
+//!   that successor
+//! - `DFIDWorker.printErrorTrace` prints its `stateStack`, `SimulationWorker` the behavior it
+//!   holds (`getTrace(TLCState)`), and `LiveWorker.printTrace` recovers a liveness
+//!   counterexample by fingerprint (`ITool.getState(long, TLCStateInfo)`, EC 2117) in every
+//!   mode, a simulation's too (`LiveCheck.checkTrace`)
 
 use crate::check_order::CheckMode;
 
@@ -86,11 +100,21 @@ pub enum FinalActionRebuild {
 /// Whether TLC's search ends at the failure or goes on past it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SearchContinuation {
-    /// The failure ends the search, and TLC prints its trace after the search stopped
+    /// The failure ends the search, and TLC prints its trace as the search stops
     Ending,
     /// Under `-continue`, TLC prints the failure's trace as it meets it and searches on, so the
     /// recovery and its effects happen in the middle of the search
     Continuing,
+}
+
+/// How many times TLC recovers and prints the trace to one failure
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecoveryPasses {
+    /// Once
+    Once,
+    /// Twice, as `-continue` traces an invariant or `[][A]_v` conjunct that raised: the second
+    /// pass runs after the first one's `TLCSet` writes, so it can meet something else
+    Twice,
 }
 
 /// Whether evaluation done to recover or show a trace has effects TLC's run shows
@@ -190,31 +214,15 @@ pub enum EvalErrorSite {
     /// Checking an initial state as Init gave it: an invariant, a CONSTRAINT or a `PROPERTY`'s
     /// initial predicate raised on it, and TLC prints that state as it holds it
     InitialState,
-    /// Computing the successors of a state, or a CONSTRAINT or ACTION_CONSTRAINT on one: the
-    /// trace ends in the state being expanded
+    /// Generating the successors of a state with Next (`Tool.getNextStates` in `Worker.run`):
+    /// the trace ends in the state being expanded
     Expansion(ExpandedState),
-    /// Checking a successor, kept, seen or pruned alike: an invariant or `[][A]_v` conjunct
-    /// raised on it, and the trace ends in that successor
-    Successor(ExpandedState),
-}
-
-/// The failure a counterexample trace leads to
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TraceFailure {
-    /// A state with no successor the constraints keep, while the cfg checks deadlock
-    Deadlock(ExpandedState),
-    /// An invariant, or a `PROPERTY`'s initial predicate, that is false
-    Invariant(InvariantSite),
-    /// A `[][A]_v` conjunct of the `PROPERTY` false on a step from the expanded state to a
-    /// successor, kept, seen or pruned alike
-    ActionProperty(ExpandedState),
-    /// An evaluation error that stopped the run
-    EvalError(EvalErrorSite),
-    /// A temporal property violated by a behavior, whose states TLC's liveness checker
-    /// recovers by fingerprint from its behavior graph in every mode, a simulation's too
-    /// (`LiveCheck.checkTrace`): `LiveWorker.printTrace` calls `ITool.getState(long,
-    /// TLCStateInfo)` for each
-    Liveness,
+    /// The CONSTRAINT or ACTION_CONSTRAINT on a successor raised, or the successor leaves a
+    /// variable unassigned (`Worker.addElement`): the trace ends in that successor
+    SuccessorConstraint(ExpandedState),
+    /// An invariant or `[][A]_v` conjunct raised on a successor, kept, seen or pruned alike:
+    /// the trace ends in that successor, and `-continue` traces it twice
+    SuccessorCheck(ExpandedState),
 }
 
 /// Where a false invariant was found
@@ -227,9 +235,41 @@ pub enum InvariantSite {
     Successor(ExpandedState),
 }
 
+/// The failure a counterexample trace leads to
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TraceFailure {
+    /// A state with no successor the constraints keep, while the cfg checks deadlock
+    Deadlock(ExpandedState),
+    /// An invariant that is false
+    Invariant(InvariantSite),
+    /// A `PROPERTY`'s initial predicate false on an initial state as Init gave it
+    InitialProperty,
+    /// A `[][A]_v` conjunct of the `PROPERTY` false on a step from the expanded state to a
+    /// successor, kept, seen or pruned alike
+    ActionProperty(ExpandedState),
+    /// An evaluation error that stopped the run
+    EvalError(EvalErrorSite),
+    /// A temporal property violated by a behavior, whose states TLC's liveness checker
+    /// recovers by fingerprint from its behavior graph in every mode
+    Liveness,
+}
+
+/// The shape of the trace TLC prints for a failure
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TraceShape {
+    /// One initial state, failing as Init gave it, which TLC prints as it holds it
+    InitialCheck,
+    /// A path ending in the state whose expansion met the failure
+    Expanded(ExpandedState),
+    /// A path ending in a failing successor of its last expanded state
+    Successor(ExpandedState),
+    /// A behavior the liveness checker found, every state of it recovered by fingerprint
+    Behavior,
+}
+
 impl TraceFailure {
-    /// Every failure, for callers that cover each one
-    pub const ALL: [TraceFailure; 13] = {
+    /// Every failure, each once, for callers that cover each one
+    pub const ALL: [TraceFailure; 16] = {
         use ExpandedState::{Initial, Reached};
         [
             Self::Deadlock(Initial),
@@ -237,25 +277,49 @@ impl TraceFailure {
             Self::Invariant(InvariantSite::InitialState),
             Self::Invariant(InvariantSite::Successor(Initial)),
             Self::Invariant(InvariantSite::Successor(Reached)),
+            Self::InitialProperty,
             Self::ActionProperty(Initial),
             Self::ActionProperty(Reached),
             Self::EvalError(EvalErrorSite::InitialState),
             Self::EvalError(EvalErrorSite::Expansion(Initial)),
             Self::EvalError(EvalErrorSite::Expansion(Reached)),
-            Self::EvalError(EvalErrorSite::Successor(Initial)),
-            Self::EvalError(EvalErrorSite::Successor(Reached)),
+            Self::EvalError(EvalErrorSite::SuccessorConstraint(Initial)),
+            Self::EvalError(EvalErrorSite::SuccessorConstraint(Reached)),
+            Self::EvalError(EvalErrorSite::SuccessorCheck(Initial)),
+            Self::EvalError(EvalErrorSite::SuccessorCheck(Reached)),
             Self::Liveness,
         ]
     };
 
+    /// The shape of the trace TLC prints for this failure
+    pub const fn shape(self) -> TraceShape {
+        match self {
+            Self::Invariant(InvariantSite::InitialState)
+            | Self::InitialProperty
+            | Self::EvalError(EvalErrorSite::InitialState) => TraceShape::InitialCheck,
+            Self::Deadlock(at) | Self::EvalError(EvalErrorSite::Expansion(at)) => {
+                TraceShape::Expanded(at)
+            }
+            Self::Invariant(InvariantSite::Successor(from))
+            | Self::ActionProperty(from)
+            | Self::EvalError(
+                EvalErrorSite::SuccessorConstraint(from) | EvalErrorSite::SuccessorCheck(from),
+            ) => TraceShape::Successor(from),
+            Self::Liveness => TraceShape::Behavior,
+        }
+    }
+
     /// Whether TLC's `-continue` searches on past this failure: only a false invariant or a
-    /// false `[][A]_v` conjunct, which `Worker.doNextCheckInvariants` and
-    /// `doNextCheckImplied` print and pass over under `TLCGlobals.continuation`. A deadlock,
-    /// an evaluation error or a liveness violation ends the run
+    /// false `[][A]_v` conjunct, which `ModelChecker$DoInitFunctor.addElement` and
+    /// `Worker.doNextCheckInvariants` and `doNextCheckImplied` print and pass over under
+    /// `TLCGlobals.continuation`. A false initial predicate (EC 2108, thrown without reading
+    /// it), a deadlock, an evaluation error or a liveness violation ends the run
     pub const fn continues_under_continue(self) -> bool {
         match self {
             Self::Invariant(_) | Self::ActionProperty(_) => true,
-            Self::Deadlock(_) | Self::EvalError(_) | Self::Liveness => false,
+            Self::Deadlock(_) | Self::InitialProperty | Self::EvalError(_) | Self::Liveness => {
+                false
+            }
         }
     }
 }
@@ -273,7 +337,7 @@ pub struct RecoveryContext {
     pub features: SpecFeatures,
     /// The failure the trace leads to
     pub failure: TraceFailure,
-    /// How the trace is shown
+    /// How the trace is shown, read only once the recovery is decided ([`trace_emission`])
     pub display: TraceDisplayPolicy,
 }
 
@@ -316,17 +380,63 @@ pub enum PrunedTwinRisk {
 }
 
 /// What TLC's recovery of a trace takes, which depends only on TLC's mode, the failure and the
-/// spec's features: never on the display, warpspec's storage, or how its engine holds states
+/// spec's features: never on the display, warpspec's storage, or how its engine holds states.
+/// Only [`recovery_requirements`] makes one, so its parts always agree
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RecoveryRequirements {
+    shape: TraceShape,
+    tlc_states: StateSource,
+    last_state: bool,
+    final_action: FinalActionRebuild,
+    pruned_twins: PrunedTwinRisk,
+    continuation: SearchContinuation,
+    passes: RecoveryPasses,
+}
+
+impl RecoveryRequirements {
+    /// The shape of the trace TLC prints
+    pub const fn shape(self) -> TraceShape {
+        self.shape
+    }
+
     /// How TLC comes by the trace's states up to its last expanded state
-    pub tlc_states: StateSource,
+    pub const fn tlc_states(self) -> StateSource {
+        self.tlc_states
+    }
+
     /// Whether TLC rebuilds the final step to the failing successor
-    pub final_action: FinalActionRebuild,
+    pub const fn final_action(self) -> FinalActionRebuild {
+        self.final_action
+    }
+
     /// Whether a pruned successor can match a fingerprint first
-    pub pruned_twins: PrunedTwinRisk,
+    pub const fn pruned_twins(self) -> PrunedTwinRisk {
+        self.pruned_twins
+    }
+
     /// Whether the search ends at the failure or goes on past it
-    pub continuation: SearchContinuation,
+    pub const fn continuation(self) -> SearchContinuation {
+        self.continuation
+    }
+
+    /// How many times TLC recovers and prints the trace
+    pub const fn passes(self) -> RecoveryPasses {
+        self.passes
+    }
+
+    /// Whether TLC takes `phase` in each pass
+    pub const fn takes(self, phase: RecoveryPhase) -> bool {
+        match phase {
+            RecoveryPhase::PrefixRecovery => {
+                matches!(self.tlc_states, StateSource::RecoveredFromFingerprint)
+            }
+            RecoveryPhase::LastStateRecovery => self.last_state,
+            RecoveryPhase::FinalActionRebuild => {
+                matches!(self.final_action, FinalActionRebuild::RebuildFromParent)
+            }
+            RecoveryPhase::EnginePathRebuild | RecoveryPhase::Formatting => false,
+        }
+    }
 }
 
 /// What TLC's recovery of a trace to `failure` takes in `mode` with `features`. The display
@@ -336,65 +446,73 @@ pub const fn recovery_requirements(
     failure: TraceFailure,
     features: SpecFeatures,
 ) -> RecoveryRequirements {
-    use ExpandedState::{Initial, Reached};
-    use FinalActionRebuild::{NotNeeded, RebuildFromParent};
-    use StateSource::{HeldState, RecoveredFromFingerprint};
-
-    // the trace's shape: whether its last expanded state is initial, and whether a failing
-    // successor follows it; `None` for a failure TLC meets checking an initial state
-    let shape = match failure {
-        TraceFailure::Invariant(InvariantSite::InitialState)
-        | TraceFailure::EvalError(EvalErrorSite::InitialState) => None,
-        TraceFailure::Deadlock(at) | TraceFailure::EvalError(EvalErrorSite::Expansion(at)) => {
-            Some((at, NotNeeded))
-        }
-        TraceFailure::Invariant(InvariantSite::Successor(from))
-        | TraceFailure::ActionProperty(from)
-        | TraceFailure::EvalError(EvalErrorSite::Successor(from)) => {
-            Some((from, RebuildFromParent))
-        }
-        TraceFailure::Liveness => Some((Reached, NotNeeded)),
-    };
-    let (tlc_states, final_action) = match (failure, mode, shape) {
-        // the liveness checker's graph holds fingerprints only, whatever the search mode
-        (TraceFailure::Liveness, _, _) => (RecoveredFromFingerprint, NotNeeded),
+    let shape = failure.shape();
+    let fingerprint_mode = matches!(mode, CheckMode::Bfs | CheckMode::Continue);
+    // (states before the last expanded one, the last expanded one, the final successor)
+    let (prefix, last_state, final_step) = match shape {
         // `DoInitFunctor.addElement` prints the state Init gave
-        (_, _, None) => (HeldState, NotNeeded),
-        // `DFIDWorker.printErrorTrace` prints its `stateStack`, `SimulationWorker` the behavior
-        // it holds, and conformance the log it matched; none regenerates a step
-        (
-            _,
-            CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform,
-            _,
-        ) => (HeldState, NotNeeded),
-        // `TLCTrace.printTrace` prints an initial last state as it holds it, then rebuilds the
-        // failing successor from it
-        (_, CheckMode::Bfs | CheckMode::Continue, Some((Initial, last))) => (HeldState, last),
-        (_, CheckMode::Bfs | CheckMode::Continue, Some((Reached, last))) => {
-            (RecoveredFromFingerprint, last)
+        TraceShape::InitialCheck => (false, false, false),
+        // the liveness checker's graph holds fingerprints only, whatever the search mode, and
+        // `LiveWorker.printTrace` recovers the whole behavior in one walk
+        TraceShape::Behavior => (true, false, false),
+        // `DFIDWorker.printErrorTrace` prints its `stateStack`, `SimulationWorker` the
+        // behavior it holds, and conformance the log it matched, none regenerating a step;
+        // `TLCTrace.printTrace` prints an initial last state as it holds it
+        TraceShape::Expanded(at) => {
+            let reached = fingerprint_mode && matches!(at, ExpandedState::Reached);
+            (reached, reached, false)
         }
+        TraceShape::Successor(from) => {
+            let reached = fingerprint_mode && matches!(from, ExpandedState::Reached);
+            (reached, reached, fingerprint_mode)
+        }
+    };
+    let tlc_states = if prefix {
+        StateSource::RecoveredFromFingerprint
+    } else {
+        StateSource::HeldState
+    };
+    let final_action = if final_step {
+        FinalActionRebuild::RebuildFromParent
+    } else {
+        FinalActionRebuild::NotNeeded
     };
     // the final step matches by equality, so only fingerprint recovery can meet a twin
-    let pruned_twins = match tlc_states {
-        RecoveredFromFingerprint if features.fingerprints_alias() && features.prunes() => {
-            PrunedTwinRisk::Present
+    let pruned_twins = if prefix && features.fingerprints_alias() && features.prunes() {
+        PrunedTwinRisk::Present
+    } else {
+        PrunedTwinRisk::Absent
+    };
+    let passes = match (mode, failure) {
+        (CheckMode::Continue, TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(_))) => {
+            RecoveryPasses::Twice
         }
-        RecoveredFromFingerprint | HeldState => PrunedTwinRisk::Absent,
+        _ => RecoveryPasses::Once,
     };
     RecoveryRequirements {
+        shape,
         tlc_states,
+        last_state,
         final_action,
         pruned_twins,
         continuation: continuation_of(mode, failure),
+        passes,
     }
 }
 
-/// One phase of recovering and showing a trace
+/// One phase of recovering and showing a trace. Where TLC's recovery fails decides what it
+/// printed before failing: nothing in the states before the last expanded one, those states
+/// in the last expanded one, and the whole path in the final step
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecoveryPhase {
-    /// TLC recovers the trace's states up to its last expanded state by fingerprint
-    FingerprintRecovery,
-    /// TLC rebuilds the final step to the failing successor from its parent
+    /// TLC recovers the states before the trace's last expanded state by fingerprint
+    /// (`ConcurrentTLCTrace.getTrace`), or a liveness behavior's states
+    /// (`LiveWorker.printTrace`)
+    PrefixRecovery,
+    /// TLC recovers the last expanded state by fingerprint from the state before it
+    /// (`TLCTrace.printTrace`)
+    LastStateRecovery,
+    /// TLC rebuilds the final step to the failing successor from its parent by equality
     FinalActionRebuild,
     /// warpspec's engine regenerates its own path from parent fingerprints
     EnginePathRebuild,
@@ -404,12 +522,28 @@ pub enum RecoveryPhase {
 
 impl RecoveryPhase {
     /// Every phase, in the order a run takes them
-    pub const ALL: [RecoveryPhase; 4] = [
+    pub const ALL: [RecoveryPhase; 5] = [
         Self::EnginePathRebuild,
-        Self::FingerprintRecovery,
+        Self::PrefixRecovery,
+        Self::LastStateRecovery,
         Self::FinalActionRebuild,
         Self::Formatting,
     ];
+
+    /// TLC's own phases, in the order TLC takes them in each pass
+    pub const TLC: [RecoveryPhase; 3] = [
+        Self::PrefixRecovery,
+        Self::LastStateRecovery,
+        Self::FinalActionRebuild,
+    ];
+
+    /// Whether TLC matches this phase's states by fingerprint, where a pruned twin can match
+    pub const fn matches_by_fingerprint(self) -> bool {
+        match self {
+            Self::PrefixRecovery | Self::LastStateRecovery => true,
+            Self::FinalActionRebuild | Self::EnginePathRebuild | Self::Formatting => false,
+        }
+    }
 }
 
 /// What TLC's recovery of a trace takes and what each phase may do, for one failure
@@ -443,16 +577,22 @@ impl RecoveryPlan {
         self.requirements.continuation
     }
 
+    /// How many times TLC recovers and prints the trace
+    pub const fn passes(&self) -> RecoveryPasses {
+        self.requirements.passes
+    }
+
     /// Whether the run takes `phase`, and if so whether its effects are TLC's. TLC's own
-    /// phases run Next again with TLC-visible effects where TLC runs them, warpspec's never
-    /// have any: an engine that names its path's steps as it replays TLC's recovery takes
-    /// the effects as TLC's phase, never as its own rebuild's
+    /// phases run Next again with TLC-visible effects where TLC runs them, once per pass, and
+    /// under `-continue` in the middle of the search; warpspec's never have any. An engine
+    /// that names its path's steps as it replays TLC's recovery takes the effects as TLC's
+    /// phase, never as its own rebuild's
     pub const fn effects(&self, phase: RecoveryPhase) -> Option<RecoveryVisibility> {
         if self.performs(phase) {
             Some(match phase {
-                RecoveryPhase::FingerprintRecovery | RecoveryPhase::FinalActionRebuild => {
-                    RecoveryVisibility::TlcVisibleEffects
-                }
+                RecoveryPhase::PrefixRecovery
+                | RecoveryPhase::LastStateRecovery
+                | RecoveryPhase::FinalActionRebuild => RecoveryVisibility::TlcVisibleEffects,
                 RecoveryPhase::EnginePathRebuild | RecoveryPhase::Formatting => {
                     RecoveryVisibility::DiagnosticOnly
                 }
@@ -465,14 +605,9 @@ impl RecoveryPlan {
     /// Whether the run takes `phase` at all
     pub const fn performs(&self, phase: RecoveryPhase) -> bool {
         match phase {
-            RecoveryPhase::FingerprintRecovery => matches!(
-                self.requirements.tlc_states,
-                StateSource::RecoveredFromFingerprint
-            ),
-            RecoveryPhase::FinalActionRebuild => matches!(
-                self.requirements.final_action,
-                FinalActionRebuild::RebuildFromParent
-            ),
+            RecoveryPhase::PrefixRecovery
+            | RecoveryPhase::LastStateRecovery
+            | RecoveryPhase::FinalActionRebuild => self.requirements.takes(phase),
             RecoveryPhase::EnginePathRebuild => matches!(
                 self.context.engine_states,
                 StateSource::RecoveredFromFingerprint
@@ -481,27 +616,30 @@ impl RecoveryPlan {
         }
     }
 
-    /// Whether an engine must give evidence of what TLC meets in `phase` before the run may
-    /// report its verdict: each of TLC's phases the plan performs, whatever the display
-    pub const fn evidence_required(&self, phase: RecoveryPhase) -> bool {
-        match phase {
-            RecoveryPhase::FingerprintRecovery | RecoveryPhase::FinalActionRebuild => {
-                self.performs(phase)
-            }
-            RecoveryPhase::EnginePathRebuild | RecoveryPhase::Formatting => false,
-        }
+    /// Whether TLC takes any phase that evaluates Next again
+    pub const fn tlc_evaluates(&self) -> bool {
+        self.requirements.takes(RecoveryPhase::PrefixRecovery)
+            || self.requirements.takes(RecoveryPhase::LastStateRecovery)
+            || self.requirements.takes(RecoveryPhase::FinalActionRebuild)
     }
 
-    /// Whether `failure` can happen in `phase` under this plan: a pruned twin only where TLC
+    /// Whether an engine must give evidence of what TLC meets in `phase`, in each pass, before
+    /// the run may report its verdict: each of TLC's phases the plan takes, whatever the
+    /// display
+    pub const fn evidence_required(&self, phase: RecoveryPhase) -> bool {
+        self.requirements.takes(phase)
+    }
+
+    /// Whether `kind` can happen in `phase` under this plan: a pruned twin only where TLC
     /// matches by fingerprint, under the feature that aliases fingerprints, with a constraint
     /// that prunes
-    pub const fn admits(&self, phase: RecoveryPhase, failure: RecoveryFailureKind) -> bool {
+    pub const fn admits(&self, phase: RecoveryPhase, kind: RecoveryFailureKind) -> bool {
         if !self.evidence_required(phase) {
             return false;
         }
         let f = self.context.features;
-        let twin_phase = matches!(phase, RecoveryPhase::FingerprintRecovery);
-        match failure {
+        let twin_phase = phase.matches_by_fingerprint();
+        match kind {
             RecoveryFailureKind::NoMatchingTransition
             | RecoveryFailureKind::EvalFault
             | RecoveryFailureKind::TooManyNextStates
@@ -518,11 +656,31 @@ impl RecoveryPlan {
         }
         match uncertainty {
             Uncertainty::PrunedTwin => {
-                matches!(phase, RecoveryPhase::FingerprintRecovery)
+                phase.matches_by_fingerprint()
                     && matches!(self.requirements.pruned_twins, PrunedTwinRisk::Present)
             }
             Uncertainty::MaxSetSize | Uncertainty::EncodingLimit | Uncertainty::RaisedClass => true,
         }
+    }
+
+    /// Whether warpspec models what TLC prints and does when its recovery fails this way: not
+    /// for a liveness behavior, whose recovery `LiveWorker` reports its own way, not for a
+    /// failure in a two-pass recovery, and not for a successor rebuilt from an initial state
+    /// that no action gives again, which `TLCTrace.printTrace` never checks
+    pub const fn models_failure(&self, failure: RecoveryFailure) -> bool {
+        if matches!(self.requirements.shape, TraceShape::Behavior)
+            || matches!(self.requirements.passes, RecoveryPasses::Twice)
+        {
+            return false;
+        }
+        !matches!(
+            (self.requirements.shape, failure.phase, failure.kind),
+            (
+                TraceShape::Successor(ExpandedState::Initial),
+                RecoveryPhase::FinalActionRebuild,
+                RecoveryFailureKind::NoMatchingTransition
+            )
+        )
     }
 }
 
@@ -531,8 +689,6 @@ impl RecoveryPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecoveryFailureKind {
     /// No action gives the state again: TLC prints EC 2123 and EC 2128 and exits 1
-    /// (`ConcurrentTLCTrace.getTrace`, `TLCTrace.printTrace`), or its liveness checker
-    /// throws EC 2117 (`Tool.getState(long, TLCStateInfo)`)
     NoMatchingTransition,
     /// Under VIEW, a successor a CONSTRAINT or ACTION_CONSTRAINT pruned fingerprints alike
     /// before the state the search found, and TLC's recovery, which applies no constraint,
@@ -542,22 +698,24 @@ pub enum RecoveryFailureKind {
     /// the search found, and TLC prints that twin instead and goes on from it
     PrunedSymmetryTwin,
     /// Generating a successor, or fingerprinting one under VIEW, raises an error TLC raises
-    /// too, which ends TLC's printing of the trace
+    /// too, which `ModelChecker.printTraceAndStop` reports as EC 1000, ending the trace
     EvalFault,
     /// An action reached generates more successors than TLC's `StateVec` cap (`-maxSetSize`),
-    /// and TLC throws `Too many possible next states`
+    /// and TLC throws `Too many possible next states`, ending the trace
     TooManyNextStates,
     /// An earlier action in TLC's split of Next (`Tool.getActions`) gives the same state, so
-    /// TLC names that action for the step
+    /// TLC names that action for the step and goes on
     ActionSplitAmbiguous,
 }
 
 /// What a recovery failure does to TLC's printing of the trace
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TlcRecoveryEffect {
-    /// TLC stops printing the trace there with an error
+    /// TLC stops printing the trace there with an error, and skips its postconditions and
+    /// `-dumpTrace`
     EndsTrace,
-    /// TLC prints another state or action and goes on recovering from what it found
+    /// TLC prints another state or action and goes on recovering from what it found, with
+    /// no error
     PrintsOther,
 }
 
@@ -582,6 +740,26 @@ impl RecoveryFailureKind {
                 TlcRecoveryEffect::PrintsOther
             }
         }
+    }
+}
+
+/// A recovery failure and the phase TLC met it in, which decides what TLC printed before it.
+/// Only [`decide_recovery`] makes one, in a phase the plan takes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RecoveryFailure {
+    phase: RecoveryPhase,
+    kind: RecoveryFailureKind,
+}
+
+impl RecoveryFailure {
+    /// The phase TLC met the failure in, one of [`RecoveryPhase::TLC`]
+    pub const fn phase(self) -> RecoveryPhase {
+        self.phase
+    }
+
+    /// How TLC's recovery failed
+    pub const fn kind(self) -> RecoveryFailureKind {
+        self.kind
     }
 }
 
@@ -628,6 +806,15 @@ pub enum UnresolvedRecoveryReason {
     /// TLC's recovery fails this way in the middle of a `-continue` search, where warpspec
     /// cannot show what TLC's search and output do after it
     FailsWhileContinuing(RecoveryFailureKind),
+    /// TLC's recovery fails this way where warpspec does not model what TLC prints and does
+    /// ([`RecoveryPlan::models_failure`])
+    UnmodeledFailure(RecoveryFailure),
+    /// TLC prints other states or actions than the search found, and the engine does not hold
+    /// the ones TLC prints
+    NotTlcStates,
+    /// TLC's recovery runs Next again, and the engine did not run its prints, `TLCSet` writes
+    /// and random draws where TLC does
+    EffectsNotReplayed,
     /// The engine's evidence for this phase contradicts the plan: evidence for a phase TLC
     /// does not take, a failure the plan's features rule out, evidence with no path behind it,
     /// or none for a phase it needs
@@ -642,7 +829,7 @@ pub enum TraceRecoveryOutcome {
     Succeeded,
     /// TLC's recovery fails this way, which the engine reproduces exactly: the failure that
     /// ends TLC's printing of the trace where there is one, else the first in TLC's order
-    FailedLikeTlc(RecoveryFailureKind),
+    FailedLikeTlc(RecoveryFailure),
     /// warpspec cannot show what TLC's recovery meets, and the run stops with no verdict
     Unresolved(UnresolvedRecoveryReason),
 }
@@ -656,11 +843,11 @@ impl TraceRecoveryOutcome {
         }
     }
 
-    /// Whether TLC skips its postconditions and `-dumpTrace` files, which it does once its
-    /// trace printing failed, whatever warpspec shows
+    /// Whether TLC skips its postconditions and `-dumpTrace` files, which it does only where
+    /// its trace printing ended with an error, whatever warpspec shows
     pub const fn skips_postconditions(self) -> bool {
         match self {
-            Self::FailedLikeTlc(_) => true,
+            Self::FailedLikeTlc(f) => matches!(f.kind.tlc_effect(), TlcRecoveryEffect::EndsTrace),
             Self::Succeeded | Self::Unresolved(_) => false,
         }
     }
@@ -669,8 +856,11 @@ impl TraceRecoveryOutcome {
 /// What warpspec's engine has of its own path to the failure
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PathEvidence {
-    /// The path's states are at hand
-    Available,
+    /// The states the search found
+    SearchStates,
+    /// The states and actions TLC's recovery prints, where it prints others than the search
+    /// found, and the search's own where it does not
+    TlcRecoveredStates,
     /// Rebuilding the path for display passed `--trace-limit`. Evidence the engine gathered
     /// apart from the display still counts, and none gathered leaves the run unresolved
     OverTraceLimit,
@@ -682,12 +872,21 @@ pub enum PathEvidence {
 
 impl PathEvidence {
     /// Every kind of path evidence, for callers that cover each one
-    pub const ALL: [PathEvidence; 4] = [
-        Self::Available,
+    pub const ALL: [PathEvidence; 5] = [
+        Self::SearchStates,
+        Self::TlcRecoveredStates,
         Self::OverTraceLimit,
         Self::NotGathered,
         Self::Diverged,
     ];
+
+    /// Whether the engine has a path its evidence can rest on
+    const fn at_hand(self) -> bool {
+        match self {
+            Self::SearchStates | Self::TlcRecoveredStates | Self::OverTraceLimit => true,
+            Self::NotGathered | Self::Diverged => false,
+        }
+    }
 }
 
 /// What an engine found TLC meets in one of TLC's recovery phases
@@ -705,6 +904,51 @@ pub enum StepEvidence {
     Undetermined(Uncertainty),
 }
 
+/// What an engine found TLC meets in one pass of its recovery
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PassEvidence {
+    /// Recovering the states before the last expanded one, or a liveness behavior
+    pub prefix: StepEvidence,
+    /// Recovering the last expanded state
+    pub last_state: StepEvidence,
+    /// Rebuilding the final step
+    pub final_step: StepEvidence,
+}
+
+impl PassEvidence {
+    /// A pass the engine holds TLC never takes
+    pub const NOT_REQUIRED: PassEvidence = PassEvidence {
+        prefix: StepEvidence::NotRequired,
+        last_state: StepEvidence::NotRequired,
+        final_step: StepEvidence::NotRequired,
+    };
+
+    /// The evidence for one of TLC's phases
+    const fn get(self, phase: RecoveryPhase) -> StepEvidence {
+        match phase {
+            RecoveryPhase::PrefixRecovery => self.prefix,
+            RecoveryPhase::LastStateRecovery => self.last_state,
+            RecoveryPhase::FinalActionRebuild => self.final_step,
+            RecoveryPhase::EnginePathRebuild | RecoveryPhase::Formatting => {
+                StepEvidence::NotRequired
+            }
+        }
+    }
+}
+
+/// Whether the effects of TLC's recovery happened as TLC's do
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EffectEvidence {
+    /// The actions TLC regenerates print nothing, write no register and draw nothing
+    NoEffects,
+    /// The engine ran them once per pass where TLC does: as the search stops, or under
+    /// `-continue` at the failure in the middle of the search, before anything later reads
+    /// them
+    ReplayedAsTlc,
+    /// The engine did not run them where TLC does
+    NotReplayed,
+}
+
 /// What an engine observed about a trace's recovery. Evidence after a failure that ends TLC's
 /// printing of the trace is never read, since TLC never gets there; evidence after one where
 /// TLC goes on follows the states TLC recovered there, not the search's
@@ -712,15 +956,144 @@ pub enum StepEvidence {
 pub struct RecoveryObservation {
     /// What the engine has of its own path
     pub path: PathEvidence,
-    /// What TLC meets recovering the states up to the last expanded one by fingerprint
-    pub fingerprint_steps: StepEvidence,
-    /// What TLC meets rebuilding the final step from its parent
-    pub final_step: StepEvidence,
+    /// Whether the recovery's effects happened as TLC's
+    pub effects: EffectEvidence,
+    /// What TLC meets in its first pass
+    pub first: PassEvidence,
+    /// What TLC meets in its second pass, [`PassEvidence::NOT_REQUIRED`] where it takes one
+    pub second: PassEvidence,
 }
 
-/// The outcome of TLC's recovery of the trace `plan` describes, from what an engine observed.
-/// It reads no display policy, so the same evidence gives the same outcome under `--no-trace`
+/// A recovery outcome together with the plan and path it was decided from, which only
+/// [`decide_recovery`] makes, so what is printed follows the evidence that was decided
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DecidedRecovery {
+    plan: RecoveryPlan,
+    path: PathEvidence,
+    outcome: TraceRecoveryOutcome,
+}
+
+impl DecidedRecovery {
+    /// The plan the outcome was decided under
+    pub const fn plan(&self) -> RecoveryPlan {
+        self.plan
+    }
+
+    /// The engine's path the outcome rests on
+    pub const fn path(&self) -> PathEvidence {
+        self.path
+    }
+
+    /// The outcome
+    pub const fn outcome(&self) -> TraceRecoveryOutcome {
+        self.outcome
+    }
+}
+
+/// What one pass of TLC's recovery met
+#[derive(Clone, Copy)]
+struct PassFindings {
+    /// The failure that ended TLC's printing of the trace
+    ended: Option<RecoveryFailure>,
+    /// The first failure after which TLC printed another state or action and went on
+    other: Option<RecoveryFailure>,
+}
+
+/// Reads one pass of evidence in TLC's order; `taken` is whether TLC takes the pass at all
+const fn read_pass(
+    plan: &RecoveryPlan,
+    pass: PassEvidence,
+    taken: bool,
+    path: PathEvidence,
+) -> Result<PassFindings, UnresolvedRecoveryReason> {
+    use UnresolvedRecoveryReason as Why;
+    let mut found = PassFindings {
+        ended: None,
+        other: None,
+    };
+    let mut i = 0;
+    while i < RecoveryPhase::TLC.len() {
+        let phase = RecoveryPhase::TLC[i];
+        i += 1;
+        let evidence = pass.get(phase);
+        if !(taken && plan.evidence_required(phase)) {
+            match evidence {
+                StepEvidence::NotRequired => continue,
+                StepEvidence::NotGathered
+                | StepEvidence::Clean
+                | StepEvidence::FailsLikeTlc(_)
+                | StepEvidence::Undetermined(_) => return Err(Why::PlanDisagreement(phase)),
+            }
+        }
+        match evidence {
+            StepEvidence::NotRequired => return Err(Why::PlanDisagreement(phase)),
+            StepEvidence::NotGathered => {
+                return Err(match path {
+                    PathEvidence::OverTraceLimit => Why::OverTraceLimit,
+                    PathEvidence::Diverged => Why::EnginePathDiverged,
+                    PathEvidence::SearchStates
+                    | PathEvidence::TlcRecoveredStates
+                    | PathEvidence::NotGathered => Why::EvidenceNotGathered(phase),
+                });
+            }
+            // evidence for a phase TLC takes rests on a path the engine has, whatever part of
+            // it the display was cut to
+            StepEvidence::Clean | StepEvidence::FailsLikeTlc(_) | StepEvidence::Undetermined(_)
+                if !path.at_hand() =>
+            {
+                return Err(Why::PlanDisagreement(phase));
+            }
+            StepEvidence::Clean => {}
+            StepEvidence::Undetermined(u) => {
+                return Err(if plan.admits_uncertainty(phase, u) {
+                    Why::Uncertain(phase, u)
+                } else {
+                    Why::PlanDisagreement(phase)
+                });
+            }
+            StepEvidence::FailsLikeTlc(kind) => {
+                if !plan.admits(phase, kind) {
+                    return Err(Why::PlanDisagreement(phase));
+                }
+                if matches!(plan.continuation(), SearchContinuation::Continuing) {
+                    return Err(Why::FailsWhileContinuing(kind));
+                }
+                let failure = RecoveryFailure { phase, kind };
+                if !plan.models_failure(failure) {
+                    return Err(Why::UnmodeledFailure(failure));
+                }
+                match kind.tlc_effect() {
+                    TlcRecoveryEffect::EndsTrace => {
+                        found.ended = Some(failure);
+                        return Ok(found);
+                    }
+                    TlcRecoveryEffect::PrintsOther => {
+                        if found.other.is_none() {
+                            found.other = Some(failure);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Decides TLC's recovery of the trace `plan` describes from what an engine observed. It
+/// reads no display policy, so the same evidence gives the same outcome under `--no-trace`
 /// and `--trace-limit`; and a phase TLC takes needs evidence whatever is shown
+pub const fn decide_recovery(
+    plan: &RecoveryPlan,
+    observation: RecoveryObservation,
+) -> DecidedRecovery {
+    DecidedRecovery {
+        plan: *plan,
+        path: observation.path,
+        outcome: decide_recovery_outcome(plan, observation),
+    }
+}
+
+/// The outcome of [`decide_recovery`] alone, for a caller that prints nothing from it
 pub const fn decide_recovery_outcome(
     plan: &RecoveryPlan,
     observation: RecoveryObservation,
@@ -734,80 +1107,25 @@ pub const fn decide_recovery_outcome(
     {
         return Unresolved(Why::PlanDisagreement(RecoveryPhase::EnginePathRebuild));
     }
-    // TLC recovers the states before the final step first, and stops at a failure there
-    // before it rebuilds the final step
-    let phases = [
-        (
-            RecoveryPhase::FingerprintRecovery,
-            observation.fingerprint_steps,
-        ),
-        (RecoveryPhase::FinalActionRebuild, observation.final_step),
-    ];
-    let mut first_other: Option<RecoveryFailureKind> = None;
-    let mut i = 0;
-    while i < phases.len() {
-        let (phase, evidence) = phases[i];
-        i += 1;
-        if !plan.evidence_required(phase) {
-            match evidence {
-                StepEvidence::NotRequired => continue,
-                StepEvidence::NotGathered
-                | StepEvidence::Clean
-                | StepEvidence::FailsLikeTlc(_)
-                | StepEvidence::Undetermined(_) => return Unresolved(Why::PlanDisagreement(phase)),
-            }
-        }
-        // evidence for a phase TLC takes rests on a path the engine has, whatever part of it
-        // the display was cut to
-        let path_at_hand = matches!(
-            observation.path,
-            PathEvidence::Available | PathEvidence::OverTraceLimit
-        );
-        match evidence {
-            StepEvidence::NotRequired => return Unresolved(Why::PlanDisagreement(phase)),
-            StepEvidence::NotGathered => {
-                return Unresolved(match observation.path {
-                    PathEvidence::OverTraceLimit => Why::OverTraceLimit,
-                    PathEvidence::Diverged => Why::EnginePathDiverged,
-                    PathEvidence::Available | PathEvidence::NotGathered => {
-                        Why::EvidenceNotGathered(phase)
-                    }
-                });
-            }
-            StepEvidence::Clean | StepEvidence::FailsLikeTlc(_) | StepEvidence::Undetermined(_)
-                if !path_at_hand =>
-            {
-                return Unresolved(Why::PlanDisagreement(phase));
-            }
-            StepEvidence::Clean => {}
-            StepEvidence::Undetermined(u) => {
-                return Unresolved(if plan.admits_uncertainty(phase, u) {
-                    Why::Uncertain(phase, u)
-                } else {
-                    Why::PlanDisagreement(phase)
-                });
-            }
-            StepEvidence::FailsLikeTlc(kind) => {
-                if !plan.admits(phase, kind) {
-                    return Unresolved(Why::PlanDisagreement(phase));
-                }
-                if matches!(plan.continuation(), SearchContinuation::Continuing) {
-                    return Unresolved(Why::FailsWhileContinuing(kind));
-                }
-                match kind.tlc_effect() {
-                    TlcRecoveryEffect::EndsTrace => return FailedLikeTlc(kind),
-                    TlcRecoveryEffect::PrintsOther => {
-                        if first_other.is_none() {
-                            first_other = Some(kind);
-                        }
-                    }
-                }
-            }
-        }
+    let first = match read_pass(plan, observation.first, true, observation.path) {
+        Ok(found) => found,
+        Err(why) => return Unresolved(why),
+    };
+    // `models_failure` refuses any failure in a two-pass recovery, so a second pass read
+    // here follows a clean first one and needs no state from it
+    let twice = matches!(plan.passes(), RecoveryPasses::Twice);
+    if let Err(why) = read_pass(plan, observation.second, twice, observation.path) {
+        return Unresolved(why);
     }
-    match first_other {
-        Some(kind) => FailedLikeTlc(kind),
-        None => Succeeded,
+    if plan.tlc_evaluates() && matches!(observation.effects, EffectEvidence::NotReplayed) {
+        return Unresolved(Why::EffectsNotReplayed);
+    }
+    if first.other.is_some() && !matches!(observation.path, PathEvidence::TlcRecoveredStates) {
+        return Unresolved(Why::NotTlcStates);
+    }
+    match (first.ended, first.other) {
+        (Some(failure), _) | (None, Some(failure)) => FailedLikeTlc(failure),
+        (None, None) => Succeeded,
     }
 }
 
@@ -830,30 +1148,40 @@ pub enum TraceEmission {
     /// Print a notice that the trace passed `--trace-limit`; the verdict stands, since the
     /// recovery outcome was settled without the display
     LimitNotice,
-    /// Print the trace
-    Print(TraceExtent),
+    /// Print the trace, once for each of TLC's passes
+    Print {
+        /// How much of it
+        extent: TraceExtent,
+        /// How many times
+        passes: RecoveryPasses,
+    },
 }
 
-/// What to print for a trace whose recovery came to `outcome`, shown under `display` from the
-/// engine's `path`. An unresolved outcome stops the run under every display, and a display
-/// that needs a path the engine does not have stops it too
-pub const fn trace_emission(
-    outcome: TraceRecoveryOutcome,
-    display: TraceDisplayPolicy,
-    path: PathEvidence,
-) -> TraceEmission {
+/// What to print for a decided recovery, under the display its plan was made with and from
+/// the path it was decided on. An unresolved outcome stops the run under every display, and
+/// a display that needs a path the engine does not have stops it too
+pub const fn trace_emission(decided: &DecidedRecovery) -> TraceEmission {
     use UnresolvedRecoveryReason as Why;
-    if let TraceRecoveryOutcome::Unresolved(why) = outcome {
+    if let TraceRecoveryOutcome::Unresolved(why) = decided.outcome {
         return TraceEmission::StopUnresolved(why);
     }
-    match (display, path) {
+    let passes = decided.plan.passes();
+    match (decided.plan.context.display, decided.path) {
         (TraceDisplayPolicy::Omitted, _) => TraceEmission::Suppressed,
-        (TraceDisplayPolicy::Full, PathEvidence::Available) => {
-            TraceEmission::Print(TraceExtent::Full)
-        }
-        (TraceDisplayPolicy::Truncated, PathEvidence::Available) => {
-            TraceEmission::Print(TraceExtent::UpToLimit)
-        }
+        (
+            TraceDisplayPolicy::Full,
+            PathEvidence::SearchStates | PathEvidence::TlcRecoveredStates,
+        ) => TraceEmission::Print {
+            extent: TraceExtent::Full,
+            passes,
+        },
+        (
+            TraceDisplayPolicy::Truncated,
+            PathEvidence::SearchStates | PathEvidence::TlcRecoveredStates,
+        ) => TraceEmission::Print {
+            extent: TraceExtent::UpToLimit,
+            passes,
+        },
         (TraceDisplayPolicy::Truncated, PathEvidence::OverTraceLimit) => TraceEmission::LimitNotice,
         // with no limit there is none to pass
         (TraceDisplayPolicy::Full, PathEvidence::OverTraceLimit) => {
@@ -873,24 +1201,26 @@ pub const fn trace_emission(
 /// Whether a `--continue` run may print the traces it gathered
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContinueGate {
-    /// Every outcome is settled, so each trace may be printed
+    /// Every outcome is settled, so each trace may be printed, at its place among the run's
+    /// output in TLC's order where the run prints TLC's output
     EmitAll,
-    /// The outcome at `index` is unresolved, so no trace may be printed and the run stops
+    /// The recovery at `index` is unresolved, so no trace may be printed and the run stops
     /// with no verdict
     StopBeforeEmitting {
-        /// The first unresolved outcome's place among those given
+        /// The first unresolved recovery's place among those given
         index: usize,
         /// Why it is unresolved
         reason: UnresolvedRecoveryReason,
     },
 }
 
-/// Gates a `--continue` run's traces on all of their recovery outcomes, so none is printed
-/// before the run is known to be settled
-pub const fn gate_continue_emission(outcomes: &[TraceRecoveryOutcome]) -> ContinueGate {
+/// Gates a `--continue` run's traces on all of their decided recoveries, so none is printed
+/// before the run is known to be settled. TLC prints each as it meets it, so a run that
+/// prints TLC's output holds all of it back until the gate opens
+pub const fn gate_continue_emission(decided: &[DecidedRecovery]) -> ContinueGate {
     let mut index = 0;
-    while index < outcomes.len() {
-        if let TraceRecoveryOutcome::Unresolved(reason) = outcomes[index] {
+    while index < decided.len() {
+        if let TraceRecoveryOutcome::Unresolved(reason) = decided[index].outcome {
             return ContinueGate::StopBeforeEmitting { index, reason };
         }
         index += 1;
@@ -948,7 +1278,7 @@ pub const fn render_trace(
     format: DiagnosticFormatOutcome,
 ) -> RenderedTrace {
     let text = match emission {
-        TraceEmission::Print(_) => Some(format.text()),
+        TraceEmission::Print { .. } => Some(format.text()),
         TraceEmission::StopUnresolved(_)
         | TraceEmission::Suppressed
         | TraceEmission::LimitNotice => None,
@@ -963,20 +1293,36 @@ mod tests {
     use super::*;
     use ExpandedState::{Initial, Reached};
     use RecoveryFailureKind as K;
-    use TraceRecoveryOutcome::{FailedLikeTlc, Succeeded, Unresolved};
+    use RecoveryPhase::{
+        FinalActionRebuild as Final, LastStateRecovery as Last, PrefixRecovery as Prefix,
+    };
+    use StepEvidence::{Clean, FailsLikeTlc, NotGathered, NotRequired, Undetermined};
+    use TraceRecoveryOutcome::{Succeeded, Unresolved};
     use UnresolvedRecoveryReason as Why;
 
-    const SYM_CONSTRAINT: SpecFeatures = SpecFeatures {
-        symmetry: true,
+    const NONE: SpecFeatures = SpecFeatures {
+        symmetry: false,
         view: false,
-        constraint: true,
+        constraint: false,
         action_constraint: false,
     };
 
+    const SYM_CONSTRAINT: SpecFeatures = SpecFeatures {
+        symmetry: true,
+        constraint: true,
+        ..NONE
+    };
+
     const VIEW_ACTION_CONSTRAINT: SpecFeatures = SpecFeatures {
-        symmetry: false,
         view: true,
-        constraint: false,
+        action_constraint: true,
+        ..NONE
+    };
+
+    const ALL_FEATURES: SpecFeatures = SpecFeatures {
+        symmetry: true,
+        view: true,
+        constraint: true,
         action_constraint: true,
     };
 
@@ -986,6 +1332,8 @@ mod tests {
         CheckMode::Dfid,
         CheckMode::Simulate,
     ];
+
+    const SUCC_REACHED: TraceFailure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
 
     fn ctx(
         mode: CheckMode,
@@ -1021,234 +1369,158 @@ mod tests {
         ))
     }
 
-    fn obs(
-        path: PathEvidence,
-        fingerprint_steps: StepEvidence,
+    fn pass(
+        prefix: StepEvidence,
+        last_state: StepEvidence,
         final_step: StepEvidence,
-    ) -> RecoveryObservation {
-        RecoveryObservation {
-            path,
-            fingerprint_steps,
+    ) -> PassEvidence {
+        PassEvidence {
+            prefix,
+            last_state,
             final_step,
         }
     }
 
-    /// Evidence an engine gives for `plan` where TLC recovers everything cleanly
-    fn clean_for(plan: &RecoveryPlan) -> RecoveryObservation {
-        let ev = |phase| {
+    /// `ev` in each phase `plan` takes, nothing in the others
+    fn pass_of(plan: &RecoveryPlan, ev: StepEvidence) -> PassEvidence {
+        let at = |phase| {
             if plan.evidence_required(phase) {
-                StepEvidence::Clean
+                ev
             } else {
-                StepEvidence::NotRequired
+                NotRequired
             }
         };
-        obs(
-            PathEvidence::Available,
-            ev(RecoveryPhase::FingerprintRecovery),
-            ev(RecoveryPhase::FinalActionRebuild),
-        )
+        pass(at(Prefix), at(Last), at(Final))
+    }
+
+    /// A one-pass observation on `path` with effects replayed
+    fn seen(path: PathEvidence, first: PassEvidence) -> RecoveryObservation {
+        RecoveryObservation {
+            path,
+            effects: EffectEvidence::ReplayedAsTlc,
+            first,
+            second: PassEvidence::NOT_REQUIRED,
+        }
+    }
+
+    /// What an engine gives for `plan` where TLC recovers everything cleanly
+    fn clean_for(plan: &RecoveryPlan) -> RecoveryObservation {
+        let second = match plan.passes() {
+            RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
+            RecoveryPasses::Twice => pass_of(plan, Clean),
+        };
+        RecoveryObservation {
+            second,
+            ..seen(PathEvidence::SearchStates, pass_of(plan, Clean))
+        }
+    }
+
+    fn failed(phase: RecoveryPhase, kind: RecoveryFailureKind) -> TraceRecoveryOutcome {
+        TraceRecoveryOutcome::FailedLikeTlc(RecoveryFailure { phase, kind })
+    }
+
+    fn shown(display: TraceDisplayPolicy, passes: RecoveryPasses) -> TraceEmission {
+        match display {
+            TraceDisplayPolicy::Full => TraceEmission::Print {
+                extent: TraceExtent::Full,
+                passes,
+            },
+            TraceDisplayPolicy::Truncated => TraceEmission::Print {
+                extent: TraceExtent::UpToLimit,
+                passes,
+            },
+            TraceDisplayPolicy::Omitted => TraceEmission::Suppressed,
+        }
     }
 
     #[test]
-    fn failure_list_covers_every_shape_once() {
-        let mut distinct: Vec<TraceFailure> = Vec::new();
-        for f in TraceFailure::ALL {
-            assert!(!distinct.contains(&f), "{f:?} listed twice");
-            distinct.push(f);
+    fn trace_failure_all_lists_every_value_once() {
+        // an exhaustive count per variant, so a new variant or site cannot be left out of ALL
+        fn values(f: TraceFailure) -> usize {
+            match f {
+                TraceFailure::Deadlock(_) | TraceFailure::ActionProperty(_) => 2,
+                TraceFailure::Invariant(_) => 3,
+                TraceFailure::InitialProperty | TraceFailure::Liveness => 1,
+                TraceFailure::EvalError(_) => 7,
+            }
         }
-        // each variant appears
-        assert!(distinct.contains(&TraceFailure::Liveness));
-        assert!(distinct.contains(&TraceFailure::EvalError(EvalErrorSite::InitialState)));
-        assert!(distinct.contains(&TraceFailure::Deadlock(Initial)));
-        assert!(distinct.contains(&TraceFailure::ActionProperty(Reached)));
+        let mut seen: Vec<TraceFailure> = Vec::new();
+        for f in TraceFailure::ALL {
+            assert!(!seen.contains(&f), "{f:?} listed twice");
+            seen.push(f);
+            let same = TraceFailure::ALL
+                .iter()
+                .filter(|g| core::mem::discriminant(*g) == core::mem::discriminant(&f))
+                .count();
+            assert_eq!(same, values(f), "{f:?}");
+        }
+        assert_eq!(seen.len(), 16);
     }
 
     #[test]
     fn requirements_follow_tlc_per_mode_and_failure() {
         use FinalActionRebuild::{NotNeeded, RebuildFromParent};
+        use RecoveryPasses::{Once, Twice};
         use SearchContinuation::{Continuing, Ending};
-        use StateSource::{HeldState, RecoveredFromFingerprint};
-        let none = SpecFeatures::default();
-        let succ = |from| TraceFailure::Invariant(InvariantSite::Successor(from));
-        let cases: &[(
-            CheckMode,
-            TraceFailure,
-            StateSource,
-            FinalActionRebuild,
-            SearchContinuation,
-        )] = &[
+        use StateSource::{HeldState as Held, RecoveredFromFingerprint as Fp};
+        use TraceFailure as F;
+        let inv = |from| F::Invariant(InvariantSite::Successor(from));
+        let err = F::EvalError;
+        #[rustfmt::skip]
+        let cases: &[(CheckMode, TraceFailure, StateSource, bool, FinalActionRebuild, SearchContinuation, RecoveryPasses)] = &[
             // breadth first: every reached state by fingerprint, a failing successor rebuilt
-            (
-                CheckMode::Bfs,
-                succ(Reached),
-                RecoveredFromFingerprint,
-                RebuildFromParent,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                succ(Initial),
-                HeldState,
-                RebuildFromParent,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::Deadlock(Reached),
-                RecoveredFromFingerprint,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::Deadlock(Initial),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::ActionProperty(Reached),
-                RecoveredFromFingerprint,
-                RebuildFromParent,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::EvalError(EvalErrorSite::Expansion(Reached)),
-                RecoveredFromFingerprint,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::EvalError(EvalErrorSite::Successor(Reached)),
-                RecoveredFromFingerprint,
-                RebuildFromParent,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::EvalError(EvalErrorSite::InitialState),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::Invariant(InvariantSite::InitialState),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Bfs,
-                TraceFailure::Liveness,
-                RecoveredFromFingerprint,
-                NotNeeded,
-                Ending,
-            ),
+            (CheckMode::Bfs, inv(Reached), Fp, true, RebuildFromParent, Ending, Once),
+            (CheckMode::Bfs, inv(Initial), Held, false, RebuildFromParent, Ending, Once),
+            (CheckMode::Bfs, F::Deadlock(Reached), Fp, true, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, F::Deadlock(Initial), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, F::ActionProperty(Reached), Fp, true, RebuildFromParent, Ending, Once),
+            (CheckMode::Bfs, err(EvalErrorSite::Expansion(Reached)), Fp, true, NotNeeded, Ending, Once),
+            // a constraint's error is traced to the successor (`Worker.addElement`)
+            (CheckMode::Bfs, err(EvalErrorSite::SuccessorConstraint(Reached)), Fp, true, RebuildFromParent, Ending, Once),
+            (CheckMode::Bfs, err(EvalErrorSite::SuccessorConstraint(Initial)), Held, false, RebuildFromParent, Ending, Once),
+            (CheckMode::Bfs, err(EvalErrorSite::SuccessorCheck(Reached)), Fp, true, RebuildFromParent, Ending, Once),
+            (CheckMode::Bfs, err(EvalErrorSite::InitialState), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, F::Invariant(InvariantSite::InitialState), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, F::InitialProperty, Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, F::Liveness, Fp, false, NotNeeded, Ending, Once),
             // -continue goes on past a false invariant or [][A]_v conjunct only
-            (
-                CheckMode::Continue,
-                succ(Reached),
-                RecoveredFromFingerprint,
-                RebuildFromParent,
-                Continuing,
-            ),
-            (
-                CheckMode::Continue,
-                TraceFailure::Invariant(InvariantSite::InitialState),
-                HeldState,
-                NotNeeded,
-                Continuing,
-            ),
-            (
-                CheckMode::Continue,
-                TraceFailure::ActionProperty(Reached),
-                RecoveredFromFingerprint,
-                RebuildFromParent,
-                Continuing,
-            ),
-            (
-                CheckMode::Continue,
-                TraceFailure::Deadlock(Reached),
-                RecoveredFromFingerprint,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Continue,
-                TraceFailure::EvalError(EvalErrorSite::Successor(Reached)),
-                RecoveredFromFingerprint,
-                RebuildFromParent,
-                Ending,
-            ),
-            (
-                CheckMode::Continue,
-                TraceFailure::Liveness,
-                RecoveredFromFingerprint,
-                NotNeeded,
-                Ending,
-            ),
+            (CheckMode::Continue, inv(Reached), Fp, true, RebuildFromParent, Continuing, Once),
+            (CheckMode::Continue, F::Invariant(InvariantSite::InitialState), Held, false, NotNeeded, Continuing, Once),
+            (CheckMode::Continue, F::InitialProperty, Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Continue, F::ActionProperty(Reached), Fp, true, RebuildFromParent, Continuing, Once),
+            (CheckMode::Continue, F::Deadlock(Reached), Fp, true, NotNeeded, Ending, Once),
+            // and traces an invariant's or [][A]_v conjunct's error twice
+            (CheckMode::Continue, err(EvalErrorSite::SuccessorCheck(Reached)), Fp, true, RebuildFromParent, Ending, Twice),
+            (CheckMode::Continue, err(EvalErrorSite::SuccessorCheck(Initial)), Held, false, RebuildFromParent, Ending, Twice),
+            (CheckMode::Continue, err(EvalErrorSite::SuccessorConstraint(Reached)), Fp, true, RebuildFromParent, Ending, Once),
+            (CheckMode::Continue, F::Liveness, Fp, false, NotNeeded, Ending, Once),
             // depth first and simulation print the states they hold
-            (CheckMode::Dfid, succ(Reached), HeldState, NotNeeded, Ending),
-            (
-                CheckMode::Dfid,
-                TraceFailure::Deadlock(Reached),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Dfid,
-                TraceFailure::Liveness,
-                RecoveredFromFingerprint,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Simulate,
-                TraceFailure::ActionProperty(Reached),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Simulate,
-                TraceFailure::EvalError(EvalErrorSite::Expansion(Reached)),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Simulate,
-                TraceFailure::Liveness,
-                RecoveredFromFingerprint,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Generate,
-                succ(Reached),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
-            (
-                CheckMode::Conform,
-                succ(Reached),
-                HeldState,
-                NotNeeded,
-                Ending,
-            ),
+            (CheckMode::Dfid, inv(Reached), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Dfid, F::Deadlock(Reached), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Dfid, F::Liveness, Fp, false, NotNeeded, Ending, Once),
+            (CheckMode::Simulate, F::ActionProperty(Reached), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Simulate, err(EvalErrorSite::SuccessorConstraint(Reached)), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Simulate, F::Liveness, Fp, false, NotNeeded, Ending, Once),
+            (CheckMode::Generate, inv(Reached), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Conform, inv(Reached), Held, false, NotNeeded, Ending, Once),
         ];
-        for &(mode, failure, states, last, cont) in cases {
-            let r = recovery_requirements(mode, failure, none);
+        for &(mode, failure, states, last, rebuild, cont, passes) in cases {
+            let r = recovery_requirements(mode, failure, NONE);
             assert_eq!(
-                (r.tlc_states, r.final_action, r.continuation, r.pruned_twins),
-                (states, last, cont, PrunedTwinRisk::Absent),
+                (
+                    r.tlc_states(),
+                    r.takes(Last),
+                    r.final_action(),
+                    r.continuation(),
+                    r.passes(),
+                    r.pruned_twins()
+                ),
+                (states, last, rebuild, cont, passes, PrunedTwinRisk::Absent),
                 "{mode:?} {failure:?}"
+            );
+            assert_eq!(r.shape(), failure.shape());
+            assert!(
+                !r.takes(RecoveryPhase::EnginePathRebuild) && !r.takes(RecoveryPhase::Formatting)
             );
         }
     }
@@ -1259,6 +1531,7 @@ mod tests {
             for failure in TraceFailure::ALL {
                 for features in SpecFeatures::ALL {
                     let want = recovery_requirements(mode, failure, features);
+                    let base = plan_for(mode, features, failure, TraceDisplayPolicy::Full);
                     for storage in StorageMode::ALL {
                         for engine in StateSource::ALL {
                             for display in TraceDisplayPolicy::ALL {
@@ -1266,18 +1539,19 @@ mod tests {
                                 let plan = plan_trace_recovery(&c);
                                 assert_eq!(plan.requirements(), want);
                                 assert_eq!(plan.continuation(), c.continuation());
-                                for phase in [
-                                    RecoveryPhase::FingerprintRecovery,
-                                    RecoveryPhase::FinalActionRebuild,
-                                ] {
+                                for phase in RecoveryPhase::TLC {
                                     // what TLC's phases need never weakens with the display
-                                    let base =
-                                        plan_for(mode, features, failure, TraceDisplayPolicy::Full);
                                     assert_eq!(
                                         plan.evidence_required(phase),
                                         base.evidence_required(phase)
                                     );
                                     assert_eq!(plan.effects(phase), base.effects(phase));
+                                    for kind in RecoveryFailureKind::ALL {
+                                        assert_eq!(
+                                            plan.admits(phase, kind),
+                                            base.admits(phase, kind)
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1289,15 +1563,14 @@ mod tests {
 
     #[test]
     fn pruned_twin_risk_needs_aliasing_pruning_and_fingerprint_recovery() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
         for features in SpecFeatures::ALL {
             for mode in CheckMode::ALL {
-                let r = recovery_requirements(mode, failure, features);
+                let r = recovery_requirements(mode, SUCC_REACHED, features);
                 let want = features.fingerprints_alias()
                     && features.prunes()
                     && matches!(mode, CheckMode::Bfs | CheckMode::Continue);
                 assert_eq!(
-                    r.pruned_twins == PrunedTwinRisk::Present,
+                    r.pruned_twins() == PrunedTwinRisk::Present,
                     want,
                     "{mode:?} {features:?}"
                 );
@@ -1306,32 +1579,29 @@ mod tests {
         // an initial last state is held, so nothing matches by fingerprint
         let held = TraceFailure::Invariant(InvariantSite::Successor(Initial));
         assert_eq!(
-            recovery_requirements(CheckMode::Bfs, held, SYM_CONSTRAINT).pruned_twins,
+            recovery_requirements(CheckMode::Bfs, held, SYM_CONSTRAINT).pruned_twins(),
             PrunedTwinRisk::Absent
         );
     }
 
     #[test]
     fn effects_separate_tlc_recovery_from_diagnostics() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
         for storage in StorageMode::ALL {
             for display in TraceDisplayPolicy::ALL {
                 let held = plan_trace_recovery(&ctx(
                     CheckMode::Bfs,
                     storage,
                     StateSource::HeldState,
-                    SpecFeatures::default(),
-                    failure,
+                    NONE,
+                    SUCC_REACHED,
                     display,
                 ));
-                assert_eq!(
-                    held.effects(RecoveryPhase::FingerprintRecovery),
-                    Some(RecoveryVisibility::TlcVisibleEffects)
-                );
-                assert_eq!(
-                    held.effects(RecoveryPhase::FinalActionRebuild),
-                    Some(RecoveryVisibility::TlcVisibleEffects)
-                );
+                for phase in RecoveryPhase::TLC {
+                    assert_eq!(
+                        held.effects(phase),
+                        Some(RecoveryVisibility::TlcVisibleEffects)
+                    );
+                }
                 assert_eq!(held.effects(RecoveryPhase::EnginePathRebuild), None);
                 assert_eq!(
                     held.effects(RecoveryPhase::Formatting),
@@ -1342,8 +1612,8 @@ mod tests {
                     CheckMode::Bfs,
                     storage,
                     StateSource::RecoveredFromFingerprint,
-                    SpecFeatures::default(),
-                    failure,
+                    NONE,
+                    SUCC_REACHED,
                     display,
                 ));
                 assert_eq!(
@@ -1357,12 +1627,14 @@ mod tests {
             CheckMode::Dfid,
             StorageMode::Compact,
             StateSource::RecoveredFromFingerprint,
-            SpecFeatures::default(),
-            failure,
+            NONE,
+            SUCC_REACHED,
             TraceDisplayPolicy::Full,
         ));
-        assert_eq!(dfid.effects(RecoveryPhase::FingerprintRecovery), None);
-        assert_eq!(dfid.effects(RecoveryPhase::FinalActionRebuild), None);
+        for phase in RecoveryPhase::TLC {
+            assert_eq!(dfid.effects(phase), None);
+        }
+        assert!(!dfid.tlc_evaluates());
         assert_eq!(
             dfid.effects(RecoveryPhase::EnginePathRebuild),
             Some(RecoveryVisibility::DiagnosticOnly)
@@ -1380,7 +1652,7 @@ mod tests {
 
     #[test]
     fn clean_evidence_succeeds_in_every_mode_storage_and_display() {
-        for mode in SEARCH_MODES {
+        for mode in CheckMode::ALL {
             for failure in TraceFailure::ALL {
                 for features in SpecFeatures::ALL {
                     for storage in StorageMode::ALL {
@@ -1389,22 +1661,10 @@ mod tests {
                                 let plan = plan_trace_recovery(&ctx(
                                     mode, storage, engine, features, failure, display,
                                 ));
-                                let o = clean_for(&plan);
-                                assert_eq!(
-                                    decide_recovery_outcome(&plan, o),
-                                    Succeeded,
-                                    "{mode:?} {failure:?}"
-                                );
-                                let want = match display {
-                                    TraceDisplayPolicy::Full => {
-                                        TraceEmission::Print(TraceExtent::Full)
-                                    }
-                                    TraceDisplayPolicy::Truncated => {
-                                        TraceEmission::Print(TraceExtent::UpToLimit)
-                                    }
-                                    TraceDisplayPolicy::Omitted => TraceEmission::Suppressed,
-                                };
-                                assert_eq!(trace_emission(Succeeded, display, o.path), want);
+                                let d = decide_recovery(&plan, clean_for(&plan));
+                                assert_eq!(d.outcome(), Succeeded, "{mode:?} {failure:?}");
+                                assert_eq!(d.path(), PathEvidence::SearchStates);
+                                assert_eq!(trace_emission(&d), shown(display, plan.passes()));
                             }
                         }
                     }
@@ -1416,70 +1676,61 @@ mod tests {
     #[test]
     fn no_trace_never_skips_recovery_evidence() {
         // an engine that skips its trace search under --no-trace has no evidence, and a
-        // breadth-first failure past Init must stop, whatever the storage
+        // breadth-first failure past Init must stop, whatever the storage and display
         for storage in StorageMode::ALL {
-            for mode in [CheckMode::Bfs, CheckMode::Continue] {
-                for failure in [
-                    TraceFailure::Deadlock(Reached),
-                    TraceFailure::Invariant(InvariantSite::Successor(Reached)),
-                    TraceFailure::ActionProperty(Reached),
-                    TraceFailure::EvalError(EvalErrorSite::Expansion(Reached)),
-                    TraceFailure::Liveness,
-                ] {
-                    let plan = plan_trace_recovery(&ctx(
-                        mode,
-                        storage,
-                        StateSource::RecoveredFromFingerprint,
-                        SpecFeatures::default(),
-                        failure,
-                        TraceDisplayPolicy::Omitted,
-                    ));
-                    let skipped = obs(
-                        PathEvidence::NotGathered,
-                        StepEvidence::NotGathered,
-                        if plan.evidence_required(RecoveryPhase::FinalActionRebuild) {
-                            StepEvidence::NotGathered
-                        } else {
-                            StepEvidence::NotRequired
-                        },
-                    );
-                    let out = decide_recovery_outcome(&plan, skipped);
-                    assert_eq!(
-                        out,
-                        Unresolved(Why::EvidenceNotGathered(RecoveryPhase::FingerprintRecovery)),
-                        "{mode:?} {failure:?}"
-                    );
-                    for display in TraceDisplayPolicy::ALL {
+            for display in TraceDisplayPolicy::ALL {
+                for mode in [CheckMode::Bfs, CheckMode::Continue] {
+                    for failure in TraceFailure::ALL {
+                        let plan = plan_trace_recovery(&ctx(
+                            mode,
+                            storage,
+                            StateSource::RecoveredFromFingerprint,
+                            NONE,
+                            failure,
+                            display,
+                        ));
+                        if !plan.tlc_evaluates() {
+                            continue;
+                        }
+                        let skipped = seen(PathEvidence::NotGathered, pass_of(&plan, NotGathered));
+                        let d = decide_recovery(&plan, skipped);
+                        let phase = RecoveryPhase::TLC
+                            .into_iter()
+                            .find(|&p| plan.evidence_required(p))
+                            .unwrap();
                         assert_eq!(
-                            trace_emission(out, display, skipped.path),
-                            TraceEmission::StopUnresolved(Why::EvidenceNotGathered(
-                                RecoveryPhase::FingerprintRecovery
-                            ))
+                            d.outcome(),
+                            Unresolved(Why::EvidenceNotGathered(phase)),
+                            "{mode:?} {failure:?}"
+                        );
+                        assert_eq!(
+                            trace_emission(&d),
+                            TraceEmission::StopUnresolved(Why::EvidenceNotGathered(phase))
                         );
                     }
                 }
             }
         }
         // where TLC holds the states, --no-trace needs no evidence and prints nothing
+        let skipped = seen(PathEvidence::NotGathered, PassEvidence::NOT_REQUIRED);
         let held = plan_for(
             CheckMode::Dfid,
-            SpecFeatures::default(),
+            NONE,
             TraceFailure::Deadlock(Reached),
             TraceDisplayPolicy::Omitted,
         );
-        let skipped = obs(
-            PathEvidence::NotGathered,
-            StepEvidence::NotRequired,
-            StepEvidence::NotRequired,
-        );
-        assert_eq!(decide_recovery_outcome(&held, skipped), Succeeded);
-        assert_eq!(
-            trace_emission(Succeeded, TraceDisplayPolicy::Omitted, skipped.path),
-            TraceEmission::Suppressed
-        );
+        let d = decide_recovery(&held, skipped);
+        assert_eq!(d.outcome(), Succeeded);
+        assert_eq!(trace_emission(&d), TraceEmission::Suppressed);
         // the same run with a trace to show needs the path it skipped
+        let full = plan_for(
+            CheckMode::Dfid,
+            NONE,
+            TraceFailure::Deadlock(Reached),
+            TraceDisplayPolicy::Full,
+        );
         assert_eq!(
-            trace_emission(Succeeded, TraceDisplayPolicy::Full, skipped.path),
+            trace_emission(&decide_recovery(&full, skipped)),
             TraceEmission::StopUnresolved(Why::EvidenceNotGathered(
                 RecoveryPhase::EnginePathRebuild
             ))
@@ -1488,124 +1739,108 @@ mod tests {
 
     #[test]
     fn trace_limit_never_skips_recovery_evidence() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
         for storage in StorageMode::ALL {
             let plan = plan_trace_recovery(&ctx(
                 CheckMode::Bfs,
                 storage,
                 StateSource::RecoveredFromFingerprint,
-                SpecFeatures::default(),
-                failure,
+                NONE,
+                SUCC_REACHED,
                 TraceDisplayPolicy::Truncated,
             ));
-            let over = obs(
-                PathEvidence::OverTraceLimit,
-                StepEvidence::NotGathered,
-                StepEvidence::NotGathered,
-            );
+            let over = seen(PathEvidence::OverTraceLimit, pass_of(&plan, NotGathered));
+            let d = decide_recovery(&plan, over);
+            assert_eq!(d.outcome(), Unresolved(Why::OverTraceLimit));
             assert_eq!(
-                decide_recovery_outcome(&plan, over),
-                Unresolved(Why::OverTraceLimit)
-            );
-            assert_eq!(
-                trace_emission(
-                    Unresolved(Why::OverTraceLimit),
-                    TraceDisplayPolicy::Truncated,
-                    over.path
-                ),
+                trace_emission(&d),
                 TraceEmission::StopUnresolved(Why::OverTraceLimit)
             );
             // evidence gathered apart from a display cut at the limit: the verdict stands with a notice
-            let shown = obs(
-                PathEvidence::OverTraceLimit,
-                StepEvidence::Clean,
-                StepEvidence::Clean,
+            let d = decide_recovery(
+                &plan,
+                seen(PathEvidence::OverTraceLimit, pass_of(&plan, Clean)),
             );
-            assert_eq!(decide_recovery_outcome(&plan, shown), Succeeded);
-            assert_eq!(
-                trace_emission(Succeeded, TraceDisplayPolicy::Truncated, shown.path),
-                TraceEmission::LimitNotice
-            );
+            assert_eq!(d.outcome(), Succeeded);
+            assert_eq!(trace_emission(&d), TraceEmission::LimitNotice);
             // a TLC failure found that way stands too, and TLC still skips its postconditions
-            let failed = obs(
-                PathEvidence::OverTraceLimit,
-                StepEvidence::Clean,
-                StepEvidence::FailsLikeTlc(K::TooManyNextStates),
+            let d = decide_recovery(
+                &plan,
+                seen(
+                    PathEvidence::OverTraceLimit,
+                    pass(Clean, Clean, FailsLikeTlc(K::TooManyNextStates)),
+                ),
             );
-            let out = decide_recovery_outcome(&plan, failed);
-            assert_eq!(out, FailedLikeTlc(K::TooManyNextStates));
-            assert!(out.skips_postconditions());
-            assert_eq!(
-                trace_emission(out, TraceDisplayPolicy::Truncated, failed.path),
-                TraceEmission::LimitNotice
-            );
+            assert_eq!(d.outcome(), failed(Final, K::TooManyNextStates));
+            assert!(d.outcome().skips_postconditions());
+            assert_eq!(trace_emission(&d), TraceEmission::LimitNotice);
             // evidence with no path behind it contradicts the plan
-            let baseless = obs(
-                PathEvidence::NotGathered,
-                StepEvidence::Clean,
-                StepEvidence::Clean,
+            let d = decide_recovery(
+                &plan,
+                seen(PathEvidence::NotGathered, pass_of(&plan, Clean)),
             );
-            assert_eq!(
-                decide_recovery_outcome(&plan, baseless),
-                Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
-            );
+            assert_eq!(d.outcome(), Unresolved(Why::PlanDisagreement(Prefix)));
         }
         // a held-state mode settles without its path, so a display past the limit only notes it
+        let over = seen(PathEvidence::OverTraceLimit, PassEvidence::NOT_REQUIRED);
         let held = plan_for(
             CheckMode::Simulate,
-            SpecFeatures::default(),
-            failure,
+            NONE,
+            SUCC_REACHED,
             TraceDisplayPolicy::Truncated,
         );
-        let over = obs(
-            PathEvidence::OverTraceLimit,
-            StepEvidence::NotRequired,
-            StepEvidence::NotRequired,
-        );
-        assert_eq!(decide_recovery_outcome(&held, over), Succeeded);
-        assert_eq!(
-            trace_emission(Succeeded, TraceDisplayPolicy::Truncated, over.path),
-            TraceEmission::LimitNotice
-        );
+        let d = decide_recovery(&held, over);
+        assert_eq!(d.outcome(), Succeeded);
+        assert_eq!(trace_emission(&d), TraceEmission::LimitNotice);
         // with no limit, a path over one contradicts the display
+        let full = plan_for(
+            CheckMode::Simulate,
+            NONE,
+            SUCC_REACHED,
+            TraceDisplayPolicy::Full,
+        );
         assert_eq!(
-            trace_emission(Succeeded, TraceDisplayPolicy::Full, over.path),
+            trace_emission(&decide_recovery(&full, over)),
             TraceEmission::StopUnresolved(Why::PlanDisagreement(RecoveryPhase::EnginePathRebuild))
         );
     }
 
     #[test]
     fn pruned_symmetry_twin_across_continue_no_trace_and_trace_limit() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
-        let twin = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::PrunedSymmetryTwin),
-            StepEvidence::Clean,
-        );
+        let twin = pass(FailsLikeTlc(K::PrunedSymmetryTwin), Clean, Clean);
         for storage in StorageMode::ALL {
             for display in TraceDisplayPolicy::ALL {
                 for engine in StateSource::ALL {
-                    // ending search: TLC prints the twin, which the engine reproduces
+                    // ending search: TLC prints the twin and goes on, which an engine holding
+                    // TLC's recovered states reproduces
                     let bfs = plan_trace_recovery(&ctx(
                         CheckMode::Bfs,
                         storage,
                         engine,
                         SYM_CONSTRAINT,
-                        failure,
+                        SUCC_REACHED,
                         display,
                     ));
-                    assert_eq!(bfs.requirements().pruned_twins, PrunedTwinRisk::Present);
-                    let out = decide_recovery_outcome(&bfs, twin);
-                    assert_eq!(out, FailedLikeTlc(K::PrunedSymmetryTwin));
-                    assert!(out.skips_postconditions());
+                    assert_eq!(bfs.requirements().pruned_twins(), PrunedTwinRisk::Present);
+                    let d = decide_recovery(&bfs, seen(PathEvidence::TlcRecoveredStates, twin));
+                    assert_eq!(d.outcome(), failed(Prefix, K::PrunedSymmetryTwin));
+                    // TLC raises nothing there, so its postconditions run
+                    assert!(!d.outcome().skips_postconditions());
+                    assert_eq!(trace_emission(&d), shown(display, RecoveryPasses::Once));
+                    // the twin on the last state too
+                    let d = decide_recovery(
+                        &bfs,
+                        seen(
+                            PathEvidence::TlcRecoveredStates,
+                            pass(Clean, FailsLikeTlc(K::PrunedSymmetryTwin), Clean),
+                        ),
+                    );
+                    assert_eq!(d.outcome(), failed(Last, K::PrunedSymmetryTwin));
+                    // an engine holding only the search's states cannot print TLC's
+                    let d = decide_recovery(&bfs, seen(PathEvidence::SearchStates, twin));
+                    assert_eq!(d.outcome(), Unresolved(Why::NotTlcStates));
                     assert_eq!(
-                        trace_emission(out, display, twin.path),
-                        match display {
-                            TraceDisplayPolicy::Full => TraceEmission::Print(TraceExtent::Full),
-                            TraceDisplayPolicy::Truncated =>
-                                TraceEmission::Print(TraceExtent::UpToLimit),
-                            TraceDisplayPolicy::Omitted => TraceEmission::Suppressed,
-                        }
+                        trace_emission(&d),
+                        TraceEmission::StopUnresolved(Why::NotTlcStates)
                     );
 
                     // -continue: TLC meets it in the middle of the search
@@ -1614,34 +1849,30 @@ mod tests {
                         storage,
                         engine,
                         SYM_CONSTRAINT,
-                        failure,
+                        SUCC_REACHED,
                         display,
                     ));
-                    let out = decide_recovery_outcome(&cont, twin);
+                    let d = decide_recovery(&cont, seen(PathEvidence::TlcRecoveredStates, twin));
                     assert_eq!(
-                        out,
+                        d.outcome(),
                         Unresolved(Why::FailsWhileContinuing(K::PrunedSymmetryTwin))
                     );
                     assert_eq!(
-                        trace_emission(out, display, twin.path),
+                        trace_emission(&d),
                         TraceEmission::StopUnresolved(Why::FailsWhileContinuing(
                             K::PrunedSymmetryTwin
                         ))
                     );
 
                     // an engine that cannot tell stops in either mode, whatever the display
-                    let unsure = obs(
-                        PathEvidence::Available,
-                        StepEvidence::Undetermined(Uncertainty::PrunedTwin),
-                        StepEvidence::Clean,
+                    let unsure = seen(
+                        PathEvidence::SearchStates,
+                        pass(Undetermined(Uncertainty::PrunedTwin), Clean, Clean),
                     );
                     for plan in [bfs, cont] {
                         assert_eq!(
                             decide_recovery_outcome(&plan, unsure),
-                            Unresolved(Why::Uncertain(
-                                RecoveryPhase::FingerprintRecovery,
-                                Uncertainty::PrunedTwin
-                            ))
+                            Unresolved(Why::Uncertain(Prefix, Uncertainty::PrunedTwin))
                         );
                     }
                 }
@@ -1650,337 +1881,538 @@ mod tests {
         // no CONSTRAINT prunes, so no twin can exist and claiming one contradicts the plan
         let unpruned = SpecFeatures {
             symmetry: true,
-            ..SpecFeatures::default()
+            ..NONE
         };
-        let plan = plan_for(CheckMode::Bfs, unpruned, failure, TraceDisplayPolicy::Full);
-        assert_eq!(
-            decide_recovery_outcome(&plan, twin),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
-        );
-        let unsure = obs(
-            PathEvidence::Available,
-            StepEvidence::Undetermined(Uncertainty::PrunedTwin),
-            StepEvidence::Clean,
-        );
-        assert_eq!(
-            decide_recovery_outcome(&plan, unsure),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
-        );
-        // the final step matches by equality, so a twin there contradicts the plan too
-        let late = obs(
-            PathEvidence::Available,
-            StepEvidence::Clean,
-            StepEvidence::FailsLikeTlc(K::PrunedSymmetryTwin),
-        );
         let plan = plan_for(
             CheckMode::Bfs,
-            SYM_CONSTRAINT,
-            failure,
+            unpruned,
+            SUCC_REACHED,
             TraceDisplayPolicy::Full,
         );
         assert_eq!(
+            decide_recovery_outcome(&plan, seen(PathEvidence::TlcRecoveredStates, twin)),
+            Unresolved(Why::PlanDisagreement(Prefix))
+        );
+        let unsure = seen(
+            PathEvidence::SearchStates,
+            pass(Undetermined(Uncertainty::PrunedTwin), Clean, Clean),
+        );
+        assert_eq!(
+            decide_recovery_outcome(&plan, unsure),
+            Unresolved(Why::PlanDisagreement(Prefix))
+        );
+        // the final step matches by equality, so a twin there contradicts the plan too
+        let plan = plan_for(
+            CheckMode::Bfs,
+            SYM_CONSTRAINT,
+            SUCC_REACHED,
+            TraceDisplayPolicy::Full,
+        );
+        let late = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(Clean, Clean, FailsLikeTlc(K::PrunedSymmetryTwin)),
+        );
+        assert_eq!(
             decide_recovery_outcome(&plan, late),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FinalActionRebuild))
+            Unresolved(Why::PlanDisagreement(Final))
         );
     }
 
     #[test]
     fn view_and_action_constraint_admit_a_pruned_view_match() {
-        let failure = TraceFailure::Deadlock(Reached);
+        let deadlock = TraceFailure::Deadlock(Reached);
         let plan = plan_for(
             CheckMode::Bfs,
             VIEW_ACTION_CONSTRAINT,
-            failure,
+            deadlock,
             TraceDisplayPolicy::Full,
         );
-        assert_eq!(plan.requirements().pruned_twins, PrunedTwinRisk::Present);
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::PrunedByConstraint),
-            StepEvidence::NotRequired,
+        assert_eq!(plan.requirements().pruned_twins(), PrunedTwinRisk::Present);
+        let o = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(FailsLikeTlc(K::PrunedByConstraint), Clean, NotRequired),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            FailedLikeTlc(K::PrunedByConstraint)
+            failed(Prefix, K::PrunedByConstraint)
         );
         // a symmetry twin needs SYMMETRY, which this cfg lacks
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::PrunedSymmetryTwin),
-            StepEvidence::NotRequired,
+        let o = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(FailsLikeTlc(K::PrunedSymmetryTwin), Clean, NotRequired),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
+            Unresolved(Why::PlanDisagreement(Prefix))
         );
         // and a pruned view match needs VIEW
         let plan = plan_for(
             CheckMode::Bfs,
             SYM_CONSTRAINT,
-            failure,
+            deadlock,
             TraceDisplayPolicy::Full,
         );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::PrunedByConstraint),
-            StepEvidence::NotRequired,
+        let o = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(FailsLikeTlc(K::PrunedByConstraint), Clean, NotRequired),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
+            Unresolved(Why::PlanDisagreement(Prefix))
         );
     }
 
     #[test]
     fn failures_that_end_tlc_printing_decide_over_later_evidence() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
         let plan = plan_for(
             CheckMode::Bfs,
             SYM_CONSTRAINT,
-            failure,
+            SUCC_REACHED,
             TraceDisplayPolicy::Full,
         );
-        // TLC exits at the earlier step and never rebuilds the final one
+        // TLC exits in the earlier phase and never reaches the later ones
         for later in [
-            StepEvidence::NotGathered,
-            StepEvidence::Undetermined(Uncertainty::MaxSetSize),
-            StepEvidence::FailsLikeTlc(K::EvalFault),
+            NotGathered,
+            Undetermined(Uncertainty::MaxSetSize),
+            FailsLikeTlc(K::EvalFault),
         ] {
-            let o = obs(
-                PathEvidence::Available,
-                StepEvidence::FailsLikeTlc(K::NoMatchingTransition),
-                later,
+            let o = seen(
+                PathEvidence::SearchStates,
+                pass(FailsLikeTlc(K::NoMatchingTransition), later, later),
             );
             assert_eq!(
                 decide_recovery_outcome(&plan, o),
-                FailedLikeTlc(K::NoMatchingTransition)
+                failed(Prefix, K::NoMatchingTransition)
+            );
+            let o = seen(
+                PathEvidence::SearchStates,
+                pass(Clean, FailsLikeTlc(K::NoMatchingTransition), later),
+            );
+            assert_eq!(
+                decide_recovery_outcome(&plan, o),
+                failed(Last, K::NoMatchingTransition)
             );
         }
-        // TLC goes on past a twin, so the final step still needs evidence and an ending failure there decides
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::PrunedSymmetryTwin),
-            StepEvidence::FailsLikeTlc(K::TooManyNextStates),
+        // TLC goes on past a twin, so the later phases still need evidence and an ending failure there decides
+        let o = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(
+                FailsLikeTlc(K::PrunedSymmetryTwin),
+                Clean,
+                FailsLikeTlc(K::TooManyNextStates),
+            ),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            FailedLikeTlc(K::TooManyNextStates)
+            failed(Final, K::TooManyNextStates)
         );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::PrunedSymmetryTwin),
-            StepEvidence::NotGathered,
-        );
-        assert_eq!(
-            decide_recovery_outcome(&plan, o),
-            Unresolved(Why::EvidenceNotGathered(RecoveryPhase::FinalActionRebuild))
-        );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::PrunedSymmetryTwin),
-            StepEvidence::FailsLikeTlc(K::ActionSplitAmbiguous),
+        // the twin printed before it still needs TLC's states
+        let o = seen(
+            PathEvidence::SearchStates,
+            pass(
+                FailsLikeTlc(K::PrunedSymmetryTwin),
+                Clean,
+                FailsLikeTlc(K::TooManyNextStates),
+            ),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            FailedLikeTlc(K::PrunedSymmetryTwin)
+            Unresolved(Why::NotTlcStates)
         );
-        // an earlier step TLC cannot be shown to pass leaves the final one moot
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::Undetermined(Uncertainty::RaisedClass),
-            StepEvidence::FailsLikeTlc(K::EvalFault),
+        let o = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(FailsLikeTlc(K::PrunedSymmetryTwin), Clean, NotGathered),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::Uncertain(
-                RecoveryPhase::FingerprintRecovery,
-                Uncertainty::RaisedClass
-            ))
+            Unresolved(Why::EvidenceNotGathered(Final))
+        );
+        let o = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(
+                FailsLikeTlc(K::PrunedSymmetryTwin),
+                Clean,
+                FailsLikeTlc(K::ActionSplitAmbiguous),
+            ),
+        );
+        assert_eq!(
+            decide_recovery_outcome(&plan, o),
+            failed(Prefix, K::PrunedSymmetryTwin)
+        );
+        // an earlier phase TLC cannot be shown to pass leaves the later ones moot
+        let o = seen(
+            PathEvidence::SearchStates,
+            pass(
+                Undetermined(Uncertainty::RaisedClass),
+                Clean,
+                FailsLikeTlc(K::EvalFault),
+            ),
+        );
+        assert_eq!(
+            decide_recovery_outcome(&plan, o),
+            Unresolved(Why::Uncertain(Prefix, Uncertainty::RaisedClass))
         );
     }
 
     #[test]
     fn sibling_failures_take_their_own_phases() {
-        let none = SpecFeatures::default();
+        let full = TraceDisplayPolicy::Full;
+        let at = PathEvidence::SearchStates;
         // deadlock: every state by fingerprint, no final rebuild
-        let plan = plan_for(
-            CheckMode::Bfs,
-            none,
-            TraceFailure::Deadlock(Reached),
-            TraceDisplayPolicy::Full,
-        );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::NoMatchingTransition),
-            StepEvidence::NotRequired,
+        let plan = plan_for(CheckMode::Bfs, NONE, TraceFailure::Deadlock(Reached), full);
+        let o = seen(
+            at,
+            pass(Clean, FailsLikeTlc(K::NoMatchingTransition), NotRequired),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            FailedLikeTlc(K::NoMatchingTransition)
+            failed(Last, K::NoMatchingTransition)
         );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::Clean,
-            StepEvidence::Clean,
-        );
+        let o = seen(at, pass(Clean, Clean, Clean));
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FinalActionRebuild))
+            Unresolved(Why::PlanDisagreement(Final))
         );
         // deadlock on an initial state: TLC holds it and recovers nothing
-        let plan = plan_for(
-            CheckMode::Bfs,
-            none,
-            TraceFailure::Deadlock(Initial),
-            TraceDisplayPolicy::Full,
+        let plan = plan_for(CheckMode::Bfs, NONE, TraceFailure::Deadlock(Initial), full);
+        assert_eq!(
+            decide_recovery_outcome(&plan, seen(at, PassEvidence::NOT_REQUIRED)),
+            Succeeded
         );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::NotRequired,
-            StepEvidence::NotRequired,
-        );
-        assert_eq!(decide_recovery_outcome(&plan, o), Succeeded);
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::FailsLikeTlc(K::NoMatchingTransition),
-            StepEvidence::NotRequired,
+        let o = seen(
+            at,
+            pass(
+                FailsLikeTlc(K::NoMatchingTransition),
+                NotRequired,
+                NotRequired,
+            ),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
+            Unresolved(Why::PlanDisagreement(Prefix))
         );
-        // invariant on a successor of an initial state: only the final step is rebuilt
+        // a constraint's error on a successor ends the trace in that successor, rebuilt from its parent
         let plan = plan_for(
             CheckMode::Bfs,
-            none,
+            NONE,
+            TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(Reached)),
+            full,
+        );
+        let o = seen(at, pass(Clean, Clean, NotRequired));
+        assert_eq!(
+            decide_recovery_outcome(&plan, o),
+            Unresolved(Why::PlanDisagreement(Final))
+        );
+        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(K::EvalFault)));
+        assert_eq!(
+            decide_recovery_outcome(&plan, o),
+            failed(Final, K::EvalFault)
+        );
+        // a successor of an initial state: only the final step is rebuilt, and TLC never
+        // checks whether it found it, so a miss there is not modeled
+        let plan = plan_for(
+            CheckMode::Bfs,
+            NONE,
             TraceFailure::Invariant(InvariantSite::Successor(Initial)),
-            TraceDisplayPolicy::Full,
+            full,
         );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::NotRequired,
-            StepEvidence::FailsLikeTlc(K::ActionSplitAmbiguous),
+        let o = seen(
+            at,
+            pass(
+                NotRequired,
+                NotRequired,
+                FailsLikeTlc(K::NoMatchingTransition),
+            ),
         );
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            FailedLikeTlc(K::ActionSplitAmbiguous)
+            Unresolved(Why::UnmodeledFailure(RecoveryFailure {
+                phase: Final,
+                kind: K::NoMatchingTransition
+            }))
+        );
+        let o = seen(
+            at,
+            pass(NotRequired, NotRequired, FailsLikeTlc(K::EvalFault)),
+        );
+        assert_eq!(
+            decide_recovery_outcome(&plan, o),
+            failed(Final, K::EvalFault)
+        );
+        // from a reached state the miss exits as TLC's does
+        let plan = plan_for(CheckMode::Bfs, NONE, SUCC_REACHED, full);
+        let o = seen(
+            at,
+            pass(Clean, Clean, FailsLikeTlc(K::NoMatchingTransition)),
+        );
+        assert_eq!(
+            decide_recovery_outcome(&plan, o),
+            failed(Final, K::NoMatchingTransition)
         );
         // a false [][A]_v conjunct under -continue fails while TLC searches on
         let plan = plan_for(
             CheckMode::Continue,
-            none,
+            NONE,
             TraceFailure::ActionProperty(Reached),
-            TraceDisplayPolicy::Full,
+            full,
         );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::Clean,
-            StepEvidence::FailsLikeTlc(K::EvalFault),
-        );
+        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(K::EvalFault)));
         assert_eq!(
             decide_recovery_outcome(&plan, o),
             Unresolved(Why::FailsWhileContinuing(K::EvalFault))
         );
-        // an evaluation error ends a -continue search, so its trace fails as an ending one
-        let plan = plan_for(
-            CheckMode::Continue,
-            none,
-            TraceFailure::EvalError(EvalErrorSite::Successor(Reached)),
-            TraceDisplayPolicy::Full,
-        );
-        assert_eq!(plan.continuation(), SearchContinuation::Ending);
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::Clean,
-            StepEvidence::FailsLikeTlc(K::EvalFault),
+        // a false initial predicate ends a -continue search, unlike a false invariant there
+        assert_eq!(
+            plan_for(
+                CheckMode::Continue,
+                NONE,
+                TraceFailure::InitialProperty,
+                full
+            )
+            .continuation(),
+            SearchContinuation::Ending
         );
         assert_eq!(
-            decide_recovery_outcome(&plan, o),
-            FailedLikeTlc(K::EvalFault)
+            plan_for(
+                CheckMode::Continue,
+                NONE,
+                TraceFailure::Invariant(InvariantSite::InitialState),
+                full
+            )
+            .continuation(),
+            SearchContinuation::Continuing
         );
-        // a liveness trace is recovered by fingerprint even where the search holds states
+        // a constraint's error ends a -continue search, so its trace fails as an ending one
+        let plan = plan_for(
+            CheckMode::Continue,
+            NONE,
+            TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(Reached)),
+            full,
+        );
+        assert_eq!(plan.continuation(), SearchContinuation::Ending);
+        let o = seen(at, pass(Clean, Clean, FailsLikeTlc(K::EvalFault)));
+        assert_eq!(
+            decide_recovery_outcome(&plan, o),
+            failed(Final, K::EvalFault)
+        );
+        // a liveness trace is recovered by fingerprint even where the search holds states, and
+        // a failure there is not modeled
         for mode in SEARCH_MODES {
             let plan = plan_for(
                 mode,
-                none,
+                NONE,
                 TraceFailure::Liveness,
                 TraceDisplayPolicy::Omitted,
             );
-            let o = obs(
-                PathEvidence::Available,
-                StepEvidence::Undetermined(Uncertainty::MaxSetSize),
-                StepEvidence::NotRequired,
+            let o = seen(
+                at,
+                pass(
+                    Undetermined(Uncertainty::MaxSetSize),
+                    NotRequired,
+                    NotRequired,
+                ),
             );
             assert_eq!(
                 decide_recovery_outcome(&plan, o),
-                Unresolved(Why::Uncertain(
-                    RecoveryPhase::FingerprintRecovery,
-                    Uncertainty::MaxSetSize
-                )),
+                Unresolved(Why::Uncertain(Prefix, Uncertainty::MaxSetSize)),
+                "{mode:?}"
+            );
+            let o = seen(
+                at,
+                pass(
+                    FailsLikeTlc(K::NoMatchingTransition),
+                    NotRequired,
+                    NotRequired,
+                ),
+            );
+            assert_eq!(
+                decide_recovery_outcome(&plan, o),
+                Unresolved(Why::UnmodeledFailure(RecoveryFailure {
+                    phase: Prefix,
+                    kind: K::NoMatchingTransition
+                })),
                 "{mode:?}"
             );
         }
-        // an invariant on an initial state is printed as held in every mode
+        // a failure on an initial state is printed as held in every mode
         for mode in SEARCH_MODES {
-            let plan = plan_for(
-                mode,
-                SYM_CONSTRAINT,
+            for failure in [
                 TraceFailure::Invariant(InvariantSite::InitialState),
-                TraceDisplayPolicy::Full,
-            );
-            let o = obs(
-                PathEvidence::Available,
-                StepEvidence::NotRequired,
-                StepEvidence::NotRequired,
-            );
-            assert_eq!(decide_recovery_outcome(&plan, o), Succeeded, "{mode:?}");
-        }
-    }
-
-    #[test]
-    fn every_recovery_failure_ends_or_stops_by_continuation() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
-        let all = SpecFeatures {
-            symmetry: true,
-            view: true,
-            constraint: true,
-            action_constraint: true,
-        };
-        for kind in RecoveryFailureKind::ALL {
-            let o = obs(
-                PathEvidence::Available,
-                StepEvidence::FailsLikeTlc(kind),
-                StepEvidence::Clean,
-            );
-            for display in TraceDisplayPolicy::ALL {
-                let ending = plan_for(CheckMode::Bfs, all, failure, display);
-                assert_eq!(decide_recovery_outcome(&ending, o), FailedLikeTlc(kind));
-                let cont = plan_for(CheckMode::Continue, all, failure, display);
+                TraceFailure::InitialProperty,
+                TraceFailure::EvalError(EvalErrorSite::InitialState),
+            ] {
+                let plan = plan_for(mode, SYM_CONSTRAINT, failure, full);
+                assert!(!plan.tlc_evaluates());
                 assert_eq!(
-                    decide_recovery_outcome(&cont, o),
-                    Unresolved(Why::FailsWhileContinuing(kind))
+                    decide_recovery_outcome(&plan, seen(at, PassEvidence::NOT_REQUIRED)),
+                    Succeeded,
+                    "{mode:?} {failure:?}"
                 );
             }
         }
     }
 
     #[test]
-    fn engine_path_evidence_must_match_the_engine() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
-        let diverged = obs(
-            PathEvidence::Diverged,
-            StepEvidence::NotGathered,
-            StepEvidence::NotGathered,
+    fn continue_traces_a_raising_check_twice() {
+        for from in ExpandedState::ALL {
+            let failure = TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(from));
+            let plan = plan_for(CheckMode::Continue, NONE, failure, TraceDisplayPolicy::Full);
+            assert_eq!(plan.passes(), RecoveryPasses::Twice);
+            let first = pass_of(&plan, Clean);
+            let phase = RecoveryPhase::TLC
+                .into_iter()
+                .find(|&p| plan.evidence_required(p))
+                .unwrap();
+            // both passes clean: TLC prints the trace twice
+            let both = RecoveryObservation {
+                second: first,
+                ..seen(PathEvidence::SearchStates, first)
+            };
+            let d = decide_recovery(&plan, both);
+            assert_eq!(d.outcome(), Succeeded);
+            assert_eq!(
+                trace_emission(&d),
+                TraceEmission::Print {
+                    extent: TraceExtent::Full,
+                    passes: RecoveryPasses::Twice
+                }
+            );
+            // the second pass needs its own evidence
+            let one = seen(PathEvidence::SearchStates, first);
+            assert_eq!(
+                decide_recovery_outcome(&plan, one),
+                Unresolved(Why::PlanDisagreement(phase))
+            );
+            let unread = RecoveryObservation {
+                second: pass_of(&plan, NotGathered),
+                ..one
+            };
+            assert_eq!(
+                decide_recovery_outcome(&plan, unread),
+                Unresolved(Why::EvidenceNotGathered(phase))
+            );
+            // a failure in either pass is not modeled
+            let fails = pass_of(&plan, FailsLikeTlc(K::EvalFault));
+            let o = RecoveryObservation {
+                second: first,
+                ..seen(PathEvidence::SearchStates, fails)
+            };
+            assert_eq!(
+                decide_recovery_outcome(&plan, o),
+                Unresolved(Why::UnmodeledFailure(RecoveryFailure {
+                    phase,
+                    kind: K::EvalFault
+                }))
+            );
+            let o = RecoveryObservation {
+                second: fails,
+                ..one
+            };
+            assert_eq!(
+                decide_recovery_outcome(&plan, o),
+                Unresolved(Why::UnmodeledFailure(RecoveryFailure {
+                    phase,
+                    kind: K::EvalFault
+                }))
+            );
+            // without -continue the same error is traced once, so a second pass contradicts the plan
+            let bfs = plan_for(CheckMode::Bfs, NONE, failure, TraceDisplayPolicy::Full);
+            assert_eq!(bfs.passes(), RecoveryPasses::Once);
+            assert_eq!(
+                decide_recovery_outcome(&bfs, both),
+                Unresolved(Why::PlanDisagreement(phase))
+            );
+            assert_eq!(decide_recovery_outcome(&bfs, one), Succeeded);
+        }
+    }
+
+    #[test]
+    fn recovery_effects_must_happen_where_tlc_runs_them() {
+        for (mode, failure) in [
+            (CheckMode::Bfs, SUCC_REACHED),
+            (CheckMode::Continue, SUCC_REACHED),
+            (CheckMode::Bfs, TraceFailure::Liveness),
+        ] {
+            for display in TraceDisplayPolicy::ALL {
+                let plan = plan_for(mode, NONE, failure, display);
+                let clean = clean_for(&plan);
+                let muted = RecoveryObservation {
+                    effects: EffectEvidence::NotReplayed,
+                    ..clean
+                };
+                assert_eq!(
+                    decide_recovery_outcome(&plan, muted),
+                    Unresolved(Why::EffectsNotReplayed),
+                    "{mode:?} {failure:?}"
+                );
+                let pure = RecoveryObservation {
+                    effects: EffectEvidence::NoEffects,
+                    ..clean
+                };
+                assert_eq!(decide_recovery_outcome(&plan, pure), Succeeded);
+            }
+        }
+        // where TLC regenerates nothing there are no effects to replay
+        let held = plan_for(
+            CheckMode::Dfid,
+            NONE,
+            SUCC_REACHED,
+            TraceDisplayPolicy::Full,
         );
+        let muted = RecoveryObservation {
+            effects: EffectEvidence::NotReplayed,
+            ..seen(PathEvidence::SearchStates, PassEvidence::NOT_REQUIRED)
+        };
+        assert_eq!(decide_recovery_outcome(&held, muted), Succeeded);
+    }
+
+    #[test]
+    fn every_recovery_failure_ends_or_stops_by_continuation() {
+        for kind in RecoveryFailureKind::ALL {
+            let o = seen(
+                PathEvidence::TlcRecoveredStates,
+                pass(Clean, FailsLikeTlc(kind), Clean),
+            );
+            for display in TraceDisplayPolicy::ALL {
+                let ending = plan_for(CheckMode::Bfs, ALL_FEATURES, SUCC_REACHED, display);
+                let out = decide_recovery_outcome(&ending, o);
+                assert_eq!(out, failed(Last, kind));
+                // only a failure that ends TLC's printing skips its postconditions
+                assert_eq!(
+                    out.skips_postconditions(),
+                    kind.tlc_effect() == TlcRecoveryEffect::EndsTrace
+                );
+                let cont = plan_for(CheckMode::Continue, ALL_FEATURES, SUCC_REACHED, display);
+                assert_eq!(
+                    decide_recovery_outcome(&cont, o),
+                    Unresolved(Why::FailsWhileContinuing(kind))
+                );
+            }
+        }
+        for kind in [K::NoMatchingTransition, K::EvalFault, K::TooManyNextStates] {
+            assert_eq!(kind.tlc_effect(), TlcRecoveryEffect::EndsTrace);
+        }
+        for kind in [
+            K::PrunedByConstraint,
+            K::PrunedSymmetryTwin,
+            K::ActionSplitAmbiguous,
+        ] {
+            assert_eq!(kind.tlc_effect(), TlcRecoveryEffect::PrintsOther);
+        }
+    }
+
+    #[test]
+    fn engine_path_evidence_must_match_the_engine() {
         for storage in StorageMode::ALL {
             let rebuilt = plan_trace_recovery(&ctx(
                 CheckMode::Bfs,
                 storage,
                 StateSource::RecoveredFromFingerprint,
-                SpecFeatures::default(),
-                failure,
+                NONE,
+                SUCC_REACHED,
                 TraceDisplayPolicy::Full,
             ));
+            let diverged = seen(PathEvidence::Diverged, pass_of(&rebuilt, NotGathered));
             assert_eq!(
                 decide_recovery_outcome(&rebuilt, diverged),
                 Unresolved(Why::EnginePathDiverged)
@@ -1989,8 +2421,8 @@ mod tests {
                 CheckMode::Bfs,
                 storage,
                 StateSource::HeldState,
-                SpecFeatures::default(),
-                failure,
+                NONE,
+                SUCC_REACHED,
                 TraceDisplayPolicy::Full,
             ));
             assert_eq!(
@@ -1999,29 +2431,28 @@ mod tests {
             );
         }
         // a depth-first engine whose own rebuild diverged has no trace to print
-        let dfid = plan_trace_recovery(&ctx(
-            CheckMode::Dfid,
-            StorageMode::Spill,
-            StateSource::RecoveredFromFingerprint,
-            SpecFeatures::default(),
-            failure,
-            TraceDisplayPolicy::Full,
-        ));
-        let o = obs(
-            PathEvidence::Diverged,
-            StepEvidence::NotRequired,
-            StepEvidence::NotRequired,
-        );
-        let out = decide_recovery_outcome(&dfid, o);
-        assert_eq!(out, Succeeded);
-        assert_eq!(
-            trace_emission(out, TraceDisplayPolicy::Full, o.path),
-            TraceEmission::StopUnresolved(Why::EnginePathDiverged)
-        );
-        assert_eq!(
-            trace_emission(out, TraceDisplayPolicy::Omitted, o.path),
-            TraceEmission::Suppressed
-        );
+        for (display, want) in [
+            (
+                TraceDisplayPolicy::Full,
+                TraceEmission::StopUnresolved(Why::EnginePathDiverged),
+            ),
+            (TraceDisplayPolicy::Omitted, TraceEmission::Suppressed),
+        ] {
+            let dfid = plan_trace_recovery(&ctx(
+                CheckMode::Dfid,
+                StorageMode::Spill,
+                StateSource::RecoveredFromFingerprint,
+                NONE,
+                SUCC_REACHED,
+                display,
+            ));
+            let d = decide_recovery(
+                &dfid,
+                seen(PathEvidence::Diverged, PassEvidence::NOT_REQUIRED),
+            );
+            assert_eq!(d.outcome(), Succeeded);
+            assert_eq!(trace_emission(&d), want);
+        }
     }
 
     #[test]
@@ -2033,98 +2464,90 @@ mod tests {
             TraceDisplayPolicy::Full,
         );
         for ev in [
-            StepEvidence::NotGathered,
-            StepEvidence::Clean,
-            StepEvidence::FailsLikeTlc(K::EvalFault),
-            StepEvidence::Undetermined(Uncertainty::EncodingLimit),
+            NotGathered,
+            Clean,
+            FailsLikeTlc(K::EvalFault),
+            Undetermined(Uncertainty::EncodingLimit),
         ] {
-            let o = obs(PathEvidence::Available, ev, StepEvidence::NotRequired);
-            assert_eq!(
-                decide_recovery_outcome(&plan, o),
-                Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
-            );
-            let o = obs(PathEvidence::Available, StepEvidence::NotRequired, ev);
-            assert_eq!(
-                decide_recovery_outcome(&plan, o),
-                Unresolved(Why::PlanDisagreement(RecoveryPhase::FinalActionRebuild))
-            );
+            for (phase, p) in [
+                (Prefix, pass(ev, NotRequired, NotRequired)),
+                (Last, pass(NotRequired, ev, NotRequired)),
+                (Final, pass(NotRequired, NotRequired, ev)),
+            ] {
+                assert_eq!(
+                    decide_recovery_outcome(&plan, seen(PathEvidence::SearchStates, p)),
+                    Unresolved(Why::PlanDisagreement(phase))
+                );
+            }
         }
         // and claiming a needed phase is not needed does too
         let plan = plan_for(
             CheckMode::Bfs,
-            SpecFeatures::default(),
+            NONE,
             TraceFailure::ActionProperty(Reached),
             TraceDisplayPolicy::Full,
         );
-        let o = obs(
-            PathEvidence::Available,
-            StepEvidence::NotRequired,
-            StepEvidence::Clean,
-        );
+        let o = seen(PathEvidence::SearchStates, pass(Clean, NotRequired, Clean));
         assert_eq!(
             decide_recovery_outcome(&plan, o),
-            Unresolved(Why::PlanDisagreement(RecoveryPhase::FingerprintRecovery))
+            Unresolved(Why::PlanDisagreement(Last))
         );
     }
 
     #[test]
     fn unresolved_outcomes_stop_under_every_display() {
-        let reasons = [
-            Why::EvidenceNotGathered(RecoveryPhase::FinalActionRebuild),
-            Why::OverTraceLimit,
-            Why::EnginePathDiverged,
-            Why::Uncertain(
-                RecoveryPhase::FingerprintRecovery,
-                Uncertainty::EncodingLimit,
-            ),
-            Why::FailsWhileContinuing(K::NoMatchingTransition),
-            Why::PlanDisagreement(RecoveryPhase::Formatting),
-        ];
-        for why in reasons {
-            for display in TraceDisplayPolicy::ALL {
-                for path in PathEvidence::ALL {
-                    let e = trace_emission(Unresolved(why), display, path);
-                    assert_eq!(e, TraceEmission::StopUnresolved(why));
-                    for format in [
-                        DiagnosticFormatOutcome::Formatted,
-                        DiagnosticFormatOutcome::Unprintable,
-                    ] {
-                        assert_eq!(
-                            render_trace(e, format),
-                            RenderedTrace {
-                                emission: e,
-                                text: None
-                            }
-                        );
+        for display in TraceDisplayPolicy::ALL {
+            for path in PathEvidence::ALL {
+                let plan = plan_for(CheckMode::Bfs, NONE, SUCC_REACHED, display);
+                let first = match path {
+                    PathEvidence::SearchStates
+                    | PathEvidence::TlcRecoveredStates
+                    | PathEvidence::OverTraceLimit => {
+                        pass(Clean, Undetermined(Uncertainty::EncodingLimit), Clean)
                     }
+                    PathEvidence::NotGathered | PathEvidence::Diverged => {
+                        pass_of(&plan, NotGathered)
+                    }
+                };
+                let d = decide_recovery(&plan, seen(path, first));
+                let TraceRecoveryOutcome::Unresolved(why) = d.outcome() else {
+                    panic!("{path:?} settled");
+                };
+                assert!(!d.outcome().settled() && !d.outcome().skips_postconditions());
+                let e = trace_emission(&d);
+                assert_eq!(e, TraceEmission::StopUnresolved(why));
+                for format in [
+                    DiagnosticFormatOutcome::Formatted,
+                    DiagnosticFormatOutcome::Unprintable,
+                ] {
+                    assert_eq!(
+                        render_trace(e, format),
+                        RenderedTrace {
+                            emission: e,
+                            text: None
+                        }
+                    );
                 }
             }
-            assert!(!Unresolved(why).settled());
-            assert!(!Unresolved(why).skips_postconditions());
         }
         assert!(Succeeded.settled() && !Succeeded.skips_postconditions());
     }
 
     #[test]
     fn unprintable_formatting_never_stands_for_a_recovery_outcome() {
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
-        let plan = plan_for(
-            CheckMode::Bfs,
-            SpecFeatures::default(),
-            failure,
-            TraceDisplayPolicy::Full,
+        let plan = plan_for(CheckMode::Bfs, NONE, SUCC_REACHED, TraceDisplayPolicy::Full);
+        let fails = seen(
+            PathEvidence::SearchStates,
+            pass(Clean, Clean, FailsLikeTlc(K::EvalFault)),
         );
-        let clean = clean_for(&plan);
-        let failed = obs(
-            PathEvidence::Available,
-            StepEvidence::Clean,
-            StepEvidence::FailsLikeTlc(K::EvalFault),
-        );
-        for (o, want) in [(clean, Succeeded), (failed, FailedLikeTlc(K::EvalFault))] {
-            let out = decide_recovery_outcome(&plan, o);
-            assert_eq!(out, want);
-            let e = trace_emission(out, TraceDisplayPolicy::Full, o.path);
-            assert_eq!(e, TraceEmission::Print(TraceExtent::Full));
+        for (o, want) in [
+            (clean_for(&plan), Succeeded),
+            (fails, failed(Final, K::EvalFault)),
+        ] {
+            let d = decide_recovery(&plan, o);
+            assert_eq!(d.outcome(), want);
+            let e = trace_emission(&d);
+            assert_eq!(e, shown(TraceDisplayPolicy::Full, RecoveryPasses::Once));
             // a fallback marks the text and changes nothing else
             assert_eq!(
                 render_trace(e, DiagnosticFormatOutcome::Formatted),
@@ -2141,16 +2564,6 @@ mod tests {
                 }
             );
         }
-        // a recovery failure prints with TLC's text when every value formats
-        let e = trace_emission(
-            FailedLikeTlc(K::NoMatchingTransition),
-            TraceDisplayPolicy::Truncated,
-            PathEvidence::Available,
-        );
-        assert_eq!(
-            render_trace(e, DiagnosticFormatOutcome::Formatted).text,
-            Some(TraceText::Tlc)
-        );
         // nothing printed carries no text, a fallback included
         for e in [TraceEmission::Suppressed, TraceEmission::LimitNotice] {
             assert_eq!(
@@ -2163,43 +2576,39 @@ mod tests {
     #[test]
     fn continue_gate_withholds_every_trace_until_all_settle() {
         assert_eq!(gate_continue_emission(&[]), ContinueGate::EmitAll);
-        assert_eq!(
-            gate_continue_emission(&[Succeeded, FailedLikeTlc(K::PrunedSymmetryTwin), Succeeded]),
-            ContinueGate::EmitAll
-        );
+        // a --continue run with a clean false invariant, a clean false [][A]_v conjunct and a
+        // twin on another false invariant: the twin stops the run before any trace prints,
+        // under every display and storage
         let twin = Why::FailsWhileContinuing(K::PrunedSymmetryTwin);
-        assert_eq!(
-            gate_continue_emission(&[Succeeded, Unresolved(twin), Unresolved(Why::OverTraceLimit)]),
-            ContinueGate::StopBeforeEmitting {
-                index: 1,
-                reason: twin
-            }
-        );
-
-        // a --continue run with a clean false invariant and a twin on another: the twin stops
-        // the run before the clean one prints, under every display and storage
-        let failure = TraceFailure::Invariant(InvariantSite::Successor(Reached));
         for storage in StorageMode::ALL {
             for display in TraceDisplayPolicy::ALL {
-                let plan = plan_trace_recovery(&ctx(
-                    CheckMode::Continue,
-                    storage,
-                    StateSource::RecoveredFromFingerprint,
-                    SYM_CONSTRAINT,
-                    failure,
-                    display,
-                ));
-                let first = decide_recovery_outcome(&plan, clean_for(&plan));
-                let second = decide_recovery_outcome(
-                    &plan,
-                    obs(
-                        PathEvidence::Available,
-                        StepEvidence::FailsLikeTlc(K::PrunedSymmetryTwin),
-                        StepEvidence::Clean,
+                let plan = |failure| {
+                    plan_trace_recovery(&ctx(
+                        CheckMode::Continue,
+                        storage,
+                        StateSource::RecoveredFromFingerprint,
+                        SYM_CONSTRAINT,
+                        failure,
+                        display,
+                    ))
+                };
+                let inv = plan(SUCC_REACHED);
+                let act = plan(TraceFailure::ActionProperty(Reached));
+                let clean_inv = decide_recovery(&inv, clean_for(&inv));
+                let clean_act = decide_recovery(&act, clean_for(&act));
+                let twinned = decide_recovery(
+                    &inv,
+                    seen(
+                        PathEvidence::TlcRecoveredStates,
+                        pass(FailsLikeTlc(K::PrunedSymmetryTwin), Clean, Clean),
                     ),
                 );
                 assert_eq!(
-                    gate_continue_emission(&[first, second]),
+                    gate_continue_emission(&[clean_inv, clean_act]),
+                    ContinueGate::EmitAll
+                );
+                assert_eq!(
+                    gate_continue_emission(&[clean_inv, twinned, clean_act]),
                     ContinueGate::StopBeforeEmitting {
                         index: 1,
                         reason: twin
