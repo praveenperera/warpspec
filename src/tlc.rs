@@ -1128,7 +1128,12 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             verdict: Stop::new(StopKind::Usage, e).into(),
         },
     };
-    let report = unordered_stops(report, inv.continue_search);
+    let report = Report {
+        verdict: report
+            .verdict
+            .for_tlc(report.draft.mode, inv.continue_search),
+        ..report
+    };
     let clock = Clock {
         started,
         finished: SystemTime::now(),
@@ -1200,44 +1205,6 @@ impl Prints {
                 Line::Msg(_) => true,
             })
             .collect()
-    }
-}
-
-/// `report`, or under `-continue` a stop when the search's order cannot settle which failure
-/// TLC stops at, rather than a guess that could give another exit code, or what TLC's totals
-/// are there, rather than the whole search's
-fn unordered_stops(report: Report, continue_search: bool) -> Report {
-    let Verdict::Violations { found, .. } = &report.verdict else {
-        return report;
-    };
-    if !continue_search {
-        return report;
-    }
-    if let Some(why) = found.unordered().or_else(|| found.tlc_totals().err()) {
-        return Report {
-            verdict: Stop::new(StopKind::Capacity, why)
-                .with_hint(
-                    "give the search the memory to hold its fingerprints, or run without -continue",
-                )
-                .into(),
-            ..report
-        };
-    }
-    // the exit of an invariant's error -continue stops at reads classes a run may not tell
-    let unsettled = (report.draft.mode == Mode::Exhaustive)
-        .then(|| found.tlc_stop().and_then(|f| f.failure.unsettled_exit()))
-        .flatten();
-    match unsettled {
-        Some(why) => Report {
-            verdict: Stop::new(
-                StopKind::Runner,
-                format!("cannot give the code TLC's -continue exits with: {why}"),
-            )
-            .with_hint("check this spec with WARPSPEC_CPU_BACKEND=interp, or with TLC")
-            .into(),
-            ..report
-        },
-        None => report,
     }
 }
 
@@ -2108,7 +2075,7 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
         return Some(at);
     }
     // -continue stops at its first error, so its totals are the ones there, which
-    // `unordered_stops` made sure the runner gave
+    // `Verdict::for_tlc` made sure the runner gave
     if let Verdict::Violations { found, .. } = verdict
         && let Ok(Some(at)) = found.tlc_totals()
     {

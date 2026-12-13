@@ -1661,7 +1661,7 @@ pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) 
 /// a level reports the lowest code it saw, which is TLC's first only where the model fails
 /// with one code and no pruned state is checked
 pub(crate) fn settles_first_failure<P: Spec>(checks: trace::PrunedChecks) -> bool {
-    !P::meta().inv_one_code || (checks == trace::PrunedChecks::Checked && P::meta().pruned_checks)
+    warpspec_abi::check_order::invariant_needs_order(P::meta().inv_one_code, checks == trace::PrunedChecks::Checked && P::meta().pruned_checks)
 }
 
 /// What the trace step needs to place TLC's replay where an invariant raised on a kept

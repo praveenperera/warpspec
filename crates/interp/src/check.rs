@@ -289,8 +289,7 @@ enum Raised {
     /// A standard module's error, such as `x \div 0`, which those operations never raise as a
     /// `FingerprintException`, as their operands are values already
     Module,
-    /// A standard module's integer overflow (`Fault::Overflow`), which only `--tlc-ints`
-    /// reports as a module error on a step
+    /// A standard module's integer overflow (`Fault::Overflow`), a module error on a step
     Overflow,
     /// A false `Assert`, which TLC raises with its own code (exit 14), and never as a
     /// `FingerprintException` either
@@ -366,8 +365,7 @@ pub enum NextCause {
     /// A standard-module `EvalException` inside an action composition `A \cdot B` (TLC's exit
     /// 255), traced up to the state it was expanding
     Composed,
-    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers, which only
-    /// `--tlc-ints` reports with TLC's exit code
+    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers (exit 255)
     Overflow,
     /// A false Assert evaluating Next (exit 14), traced up to the state it was expanding
     Assert,
@@ -386,8 +384,7 @@ pub enum NextCause {
     /// A standard-module `EvalException` evaluating a CONSTRAINT or ACTION_CONSTRAINT on a
     /// successor (exit 255), traced up to that successor
     ConstraintModule(Pruner),
-    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers, which only
-    /// `--tlc-ints` reports with TLC's exit code
+    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers (exit 255)
     ConstraintOverflow(Pruner),
 }
 
@@ -399,21 +396,20 @@ pub enum Pruner {
 }
 
 impl NextCause {
-    /// Whether a false Assert raised it, which TLC exits 14 for rather than 75
-    pub fn assert(self) -> bool {
-        matches!(self, Self::Assert | Self::ConstraintAssert(_))
-    }
-
-    /// Whether a standard-module `EvalException` raised it, which TLC exits 255 for
-    pub fn module(self) -> bool {
-        matches!(
-            self,
+    /// The exception class TLC records for the step, independent of the encoding width
+    pub fn raised(self) -> RaisedKind {
+        match self {
+            Self::Assert | Self::ConstraintAssert(_) => RaisedKind::Assert,
             Self::Module
-                | Self::Composed
-                | Self::Overflow
-                | Self::ConstraintModule(_)
-                | Self::ConstraintOverflow(_)
-        )
+            | Self::Composed
+            | Self::Overflow
+            | Self::ConstraintModule(_)
+            | Self::ConstraintOverflow(_) => RaisedKind::Module,
+            Self::Eval
+            | Self::Incomplete
+            | Self::ConstraintEval(_)
+            | Self::ConstraintNotBoolean(_) => RaisedKind::Core,
+        }
     }
 
     /// Whether leaving TLC's 32-bit integers raised it
@@ -6153,7 +6149,7 @@ impl<'m, 'p> Search<'m, 'p> {
             ),
             Head::Next(a, cause) => {
                 let with = a.map(|a| format!(" with action {a}")).unwrap_or_default();
-                if cause.assert() {
+                if cause.raised() == RaisedKind::Assert {
                     (
                         "assert",
                         a,

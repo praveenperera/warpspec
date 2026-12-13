@@ -747,7 +747,7 @@ impl RunOutput {
     /// Parses this runner's structured JSON output into a typed [`crate::outcome::RunnerOutcome`]
     /// without scanning stderr for verdicts
     pub fn parse_outcome(&self) -> crate::outcome::RunnerOutcome {
-        crate::outcome::parse_typed_runner(self.success, &self.stdout, &self.stderr)
+        crate::outcome::parse_runner(self.success, &self.stdout, &self.stderr)
     }
 }
 

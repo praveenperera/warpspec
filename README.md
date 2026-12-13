@@ -69,6 +69,8 @@ warpspec cache status                                # inspect or clean the mode
 warpspec upgrade                                     # update to the latest release
 ```
 
+If the search cannot identify the first failure in TLC’s order, it stops with an error instead of reporting a different failure.
+
 See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, plus [docs/pcal.md](docs/pcal.md) and [docs/conform.md](docs/conform.md).
 
 ## Limits

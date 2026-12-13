@@ -332,26 +332,13 @@ impl Report {
     /// TLC's exit code for this report, which depends on how it searched; simulation exits 151
     /// on a constant cfg POSTCONDITION
     pub fn exit_code(&self) -> u8 {
-        if self.draft.mode == Mode::Simulate
-            && self
-                .draft
-                .postcondition
-                .as_ref()
-                .and_then(|p| p.constant_error())
-                .is_some()
-        {
-            return 151;
-        }
-        self.verdict.exit_code(self.draft.mode)
+        self.verdict
+            .report_exit(self.draft.mode, self.draft.postcondition.as_ref())
     }
 
     pub fn to_json(&self) -> Value {
-        // a --continue run reports its first failure as the default run reports its only one
-        let primary = match &self.verdict {
-            Verdict::Violations { found, .. } => Some(found.primary().failure.verdict()),
-            _ => None,
-        };
-        let verdict = primary.as_ref().unwrap_or(&self.verdict);
+        let reported = self.verdict.reported();
+        let verdict = reported.as_ref();
         let (violation, error) = match verdict {
             Verdict::Passed(_)
             | Verdict::Simulated

@@ -356,6 +356,16 @@ pub enum PossibleBefore {
     Search,
 }
 
+impl From<Mode> for CheckMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Exhaustive => Self::Bfs,
+            Mode::Dfid => Self::Dfid,
+            Mode::Simulate => Self::Simulate,
+        }
+    }
+}
+
 impl EvalError {
     /// TLC's exit code for this error in a check of `mode`. A breadth-first check exits with
     /// the error's own code: 75 for its core evaluator's, 255 for a standard module's and 14
@@ -363,7 +373,7 @@ impl EvalError {
     /// successor, and 13 for one in a `[][A]_v` conjunct, which they check with liveness;
     /// simulation exits 255 for an error computing the initial states too
     pub fn exit_code(&self, mode: Mode) -> u8 {
-        let bfs = mode == Mode::Exhaustive;
+        let check_mode = mode.into();
         // TLC's exit for an error raised computing an initial state or its fingerprint, which
         // simulation raises as its generic error
         let initial = match mode {
@@ -391,27 +401,16 @@ impl EvalError {
                 raised,
                 keep_call_stack,
                 ..
-            } => match (bfs, keep_call_stack, raised) {
-                (true, KeepCallStack::Cleared, _) => DoNextError::Next.recorded_exit(raised.kind()),
-                (true, KeepCallStack::Kept, Raised::Assert) => 14,
-                (true, KeepCallStack::Kept, Raised::Error | Raised::Undefined) => 75,
-                (true, KeepCallStack::Kept, Raised::Module) | (false, ..) => 255,
-                (true, KeepCallStack::Kept, Raised::Unknown) => 1,
-            },
+            } => DoNextError::Next
+                .repeated_exit(check_mode, *keep_call_stack, raised.kind())
+                .unwrap_or_else(|| StopKind::Runner.exit_code()),
             Self::ActionProperty {
                 raised,
                 keep_call_stack,
                 ..
-            } => match (bfs, keep_call_stack, raised) {
-                (true, KeepCallStack::Cleared, _) => {
-                    DoNextError::ActionProperty.recorded_exit(raised.kind())
-                }
-                (true, KeepCallStack::Kept, Raised::Assert) => 14,
-                (true, KeepCallStack::Kept, Raised::Error | Raised::Undefined) => 75,
-                (true, KeepCallStack::Kept, Raised::Module) => 255,
-                (true, KeepCallStack::Kept, Raised::Unknown) => 1,
-                (false, ..) => 13,
-            },
+            } => DoNextError::ActionProperty
+                .repeated_exit(check_mode, *keep_call_stack, raised.kind())
+                .unwrap_or_else(|| StopKind::Runner.exit_code()),
             Self::LivenessAtom { raised, .. } => match raised {
                 Some(Raised::Assert) => 14,
                 Some(Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown)
@@ -614,23 +613,35 @@ impl InvariantReplay {
     }
 
     /// Parses the runner's `replay` record, which a run that never replayed lacks
-    pub fn of_runner(v: Option<&Value>) -> Self {
+    fn of_runner(v: Option<&Value>) -> Result<Self, Stop> {
         let Some(v) = v else {
-            return Self::unreplayed();
+            return Ok(Self::unreplayed());
         };
-        let unparsed = || Self::Unknown(format!("the runner's replay record does not parse: {v}"));
-        match v["outcome"].as_str() {
+        let unparsed = || Err(protocol_error("invalid replay record"));
+        if v.get("kind").is_some() && v["outcome"] != "raised"
+            || v.get("check").is_some()
+                && !matches!(v["outcome"].as_str(), Some("raised" | "violated"))
+        {
+            return unparsed();
+        }
+        Ok(match v["outcome"].as_str() {
             Some("quiet") => Self::Quiet,
             Some("skipped") => Self::Skipped,
             Some("violated") => match v["check"].as_str().and_then(ViolatedCheck::from_wire) {
                 Some(check) => Self::Violated(check),
-                None => unparsed(),
+                None => return unparsed(),
             },
             Some("raised") => {
                 let Some(check) = v["check"].as_str().and_then(ReplayCheck::from_wire) else {
                     return unparsed();
                 };
                 let kind = v["kind"].as_str().and_then(RaisedKind::from_wire);
+                if (!v["kind"].is_null() && kind.is_none())
+                    || (!v["state"].is_null() && !v["state"].is_object())
+                    || (!v["name"].is_null() && !v["name"].is_string())
+                {
+                    return unparsed();
+                }
                 let state = v.get("state").filter(|s| s.is_object());
                 match (kind, v["name"].as_str(), state) {
                     // a compiled model raises the same fault for a standard module's error
@@ -657,14 +668,9 @@ impl InvariantReplay {
                     },
                 }
             }
-            Some("unknown") => Self::Unknown(
-                v["why"]
-                    .as_str()
-                    .unwrap_or("the run does not say why")
-                    .to_string(),
-            ),
-            _ => unparsed(),
-        }
+            Some("unknown") => Self::Unknown(required_name(v, "why")?),
+            _ => return unparsed(),
+        })
     }
 
     /// What it met, with the class of an error where the run or the generator told it
@@ -810,14 +816,7 @@ pub enum Raised {
 impl Raised {
     /// The runner's name for it
     fn parse(name: &str) -> Option<Self> {
-        match name {
-            "assert" => Some(Self::Assert),
-            "error" => Some(Self::Error),
-            "module" => Some(Self::Module),
-            "undefined" => Some(Self::Undefined),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
-        }
+        RaisedKind::from_wire(name).map(Self::of_kind)
     }
 
     /// Parses a required `raised` string field on `obj`, returning a runner stop on missing,
@@ -1121,16 +1120,17 @@ impl Failure {
 
     /// Which failure outranks which for the exit code, as one level's errors rank when the
     /// search stops at the first: lower first
-    fn rank(&self) -> u8 {
+    fn rank(&self) -> warpspec_abi::check_order::ReportRank {
+        use warpspec_abi::check_order::ReportRank;
         match self {
-            Self::Invariant(_) => 0,
-            Self::Evaluation { .. } | Self::PrunedEvaluation { .. } => 1,
+            Self::Invariant(_) => ReportRank::Violation,
+            Self::Evaluation { .. } | Self::PrunedEvaluation { .. } => ReportRank::Evaluation,
             Self::EncodingOverflow(_)
             | Self::Next { .. }
             | Self::Composed { .. }
             | Self::Incomplete { .. }
-            | Self::Init(_) => 2,
-            Self::Deadlock => 3,
+            | Self::Init(_) => ReportRank::Generation,
+            Self::Deadlock => ReportRank::Deadlock,
         }
     }
 }
@@ -1441,6 +1441,76 @@ impl std::fmt::Display for Stop {
 }
 
 impl Verdict {
+    /// The invariant whose evaluation stopped TLC and the replay that determines its
+    /// exit. A continued search can report a different failure first in its JSON
+    pub fn stopping_replay(&self) -> Option<(&str, &InvariantReplay)> {
+        match self {
+            Self::Error(EvalError::Invariant { name, replay }) => Some((name, replay)),
+            Self::Violations { found, .. } => {
+                let stop = found.tlc_stop()?;
+                if !matches!(stop.placed, Some(Placed::Stop(_))) {
+                    return None;
+                }
+                match &stop.failure {
+                    Failure::Evaluation {
+                        name,
+                        on: EvaluatedOn::Later(raised),
+                    } => Some((name, &raised.replay)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The public exit after the postcondition pass. A constant simulation postcondition
+    /// is a configuration error, except when the runner did not give a result
+    pub fn report_exit(
+        &self,
+        mode: Mode,
+        post: Option<&crate::postcondition::PostconditionReport>,
+    ) -> u8 {
+        if mode == Mode::Simulate
+            && !matches!(self, Self::Stopped(_) | Self::EncodingLimit(_))
+            && post.is_some_and(|p| p.constant_error().is_some())
+        {
+            return 151;
+        }
+        self.exit_code(mode)
+    }
+
+    /// The failure described by a continued search's public violation and error fields
+    pub fn reported(&self) -> std::borrow::Cow<'_, Self> {
+        match self {
+            Self::Violations { found, .. } => {
+                std::borrow::Cow::Owned(found.primary().failure.verdict())
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// Resolve the order and exit of TLC's continued search before rendering any messages
+    pub fn for_tlc(self, mode: Mode, continuing: bool) -> Self {
+        if continuing && let Self::Violations { found, .. } = &self {
+            if let Some(why) = found.unordered().or_else(|| found.tlc_totals().err()) {
+                return Stop::new(StopKind::Capacity, why)
+                    .with_hint("give the search the memory to hold its fingerprints, or run without -continue")
+                    .into();
+            }
+            if mode == Mode::Exhaustive
+                && let Some(why) = found.tlc_stop().and_then(|f| f.failure.unsettled_exit())
+            {
+                return Stop::new(
+                    StopKind::Runner,
+                    format!("cannot give the code TLC's -continue exits with: {why}"),
+                )
+                .with_hint("check this spec with WARPSPEC_CPU_BACKEND=interp, or with TLC")
+                .into();
+            }
+        }
+        self
+    }
+
     /// Whether the search stopped on an error computing a successor that TLC raises too, or a
     /// `--continue` search found only such errors; an overflow its trace names no site for is
     /// counted, as a model whose Next is only TLC's error has no other
@@ -1860,16 +1930,27 @@ impl BfsTotals {
 impl BfsTotals {
     /// The runner's `stopped_bfs` object
     fn of(v: &Value) -> Option<Self> {
+        let init = match (v.get("init"), v.get("init_generated")) {
+            (None | Some(Value::Null), None | Some(Value::Null)) => None,
+            (None, Some(_)) => return None,
+            (Some(n), generated) => {
+                let distinct = n.as_u64()?;
+                Some(InitTotals {
+                    distinct,
+                    generated: match generated {
+                        None => distinct,
+                        Some(g) => g.as_u64()?,
+                    },
+                })
+            }
+        };
         let u = |k: &str| v.get(k).and_then(Value::as_u64);
         Some(Self {
             depth: u("depth")?,
             generated: u("generated")?,
             distinct: u("distinct")?,
             queue: u("queue")?,
-            init: u("init").map(|distinct| InitTotals {
-                distinct,
-                generated: u("init_generated").unwrap_or(distinct),
-            }),
+            init,
         })
     }
 }
@@ -2090,14 +2171,14 @@ fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
                                             replay: InvariantReplay::Skipped,
                                         })
                                     }
-                                    Ok(KeepCallStack::Kept) => {
-                                        Verdict::Error(EvalError::Invariant {
-                                            name,
-                                            replay: InvariantReplay::of_runner(
-                                                raw.and_then(|r| r.get("replay")),
-                                            ),
-                                        })
-                                    }
+                                    Ok(KeepCallStack::Kept) => match InvariantReplay::of_runner(
+                                        raw.and_then(|r| r.get("replay")),
+                                    ) {
+                                        Ok(replay) => {
+                                            Verdict::Error(EvalError::Invariant { name, replay })
+                                        }
+                                        Err(stop) => stop.into(),
+                                    },
                                     Err(stop) => stop.into(),
                                 },
                             }
@@ -2301,21 +2382,22 @@ pub(crate) fn gpu_capacity_invalidates_verdict(
     meta: &warpspec_lir::meta::ModelMeta,
     stop: &warpspec_lir::meta::Stop,
 ) -> bool {
-    use warpspec_abi::{
-        ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
-    };
+    level_evidence(meta, Some(stop)).incomplete()
+}
 
-    let cap = stop.err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL | ERR_SET_FULL);
-    if cap == 0 || stop.init.is_some() {
-        return false;
+pub(crate) fn level_evidence(
+    meta: &warpspec_lir::meta::ModelMeta,
+    stop: Option<&warpspec_lir::meta::Stop>,
+) -> warpspec_abi::check_order::LevelEvidence {
+    warpspec_abi::check_order::LevelEvidence {
+        errors: stop.map_or(0, |s| s.err),
+        initial: stop.is_some_and(|s| s.init.is_some()),
+        reduced: meta.symmetry || meta.view,
+        ambiguous_invariant: warpspec_abi::check_order::invariant_needs_order(
+            meta.inv_one_code,
+            meta.pruned.codes().is_some(),
+        ),
     }
-    if stop.err & (ERR_DEADLOCK | ERR_ENCODING) != 0 {
-        return true;
-    }
-    if stop.err & ERR_INVARIANT != 0 {
-        return meta.symmetry || meta.view || !meta.inv_one_code || meta.pruned.codes().is_some();
-    }
-    false
 }
 
 /// Builds the typed `runner_stop` JSON value for a GPU search/simulation stop from `(meta, stop)`.
@@ -2324,8 +2406,8 @@ pub fn gpu_stop_value(
     stop: &warpspec_lir::meta::Stop,
 ) -> Value {
     use warpspec_abi::{
-        CheckerCauseKind, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, InvFailureKind, RaisedOn,
-        SPEC_ERRORS, StopReason,
+        CheckerCauseKind, ERR_ENCODING, ERR_INVARIANT, InvFailureKind, RaisedOn, SPEC_ERRORS,
+        StopReason,
     };
     use warpspec_lir::meta::{ERR_INIT_VIEW, InvFailure};
 
@@ -2351,7 +2433,7 @@ pub fn gpu_stop_value(
             "level_overflow": false,
         });
     }
-    if stop.err & ERR_DEADLOCK != 0 {
+    if warpspec_abi::check_order::level_cause(stop.err) == Some(CheckerCauseKind::Deadlock) {
         return serde_json::json!({
             "kind": StopReason::CheckerStop.as_wire(),
             "cause": { "kind": CheckerCauseKind::Deadlock.as_wire() },
@@ -2478,283 +2560,364 @@ pub fn gpu_level_failures(
     out
 }
 
-/// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
-/// stderr for verdict classification.
-pub fn parse_typed_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
-    parse_runner(success, stdout, stderr)
+/// A runner sends one terminal record. Build-only never launches a runner. A process
+/// failure or malformed record is a Stop, never a partially decoded success
+enum RunnerEnding {
+    Checked(Stats),
+    Simulated,
+    Paused(Stats, String),
+    Continued(Stats, Violations),
+    Property {
+        kind: String,
+        property: String,
+    },
+    Temporal {
+        property: String,
+        lasso: Lasso,
+    },
+    Evaluation(EvalError),
+    Checker {
+        verdict: Verdict,
+        level_overflow: bool,
+    },
 }
 
-/// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
-/// stderr for verdict classification.
+fn protocol_error(detail: &str) -> Stop {
+    Stop::new(StopKind::Runner, format!("invalid runner output: {detail}"))
+}
+
+fn required_name(v: &Value, field: &str) -> Result<String, Stop> {
+    v.get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| protocol_error(field))
+}
+
+impl RunnerEnding {
+    fn decode(
+        success: bool,
+        v: &Value,
+        stop: Option<&Value>,
+        stats: Option<Stats>,
+        simulation: Option<&SimRun>,
+    ) -> Result<Self, Stop> {
+        let bad = || protocol_error("inconsistent status, counts or exit");
+        let status = v
+            .get("status")
+            .map(|s| s.as_str().ok_or_else(bad))
+            .transpose()?;
+        if let Some(stop) = stop {
+            if success
+                || status.is_some()
+                || [
+                    "violations",
+                    "property",
+                    "atom",
+                    "kind",
+                    "lasso",
+                    "counterexample",
+                    "init_error",
+                    "raised",
+                ]
+                .iter()
+                .any(|k| v.get(k).is_some())
+            {
+                return Err(bad());
+            }
+            let (verdict, level_overflow) = classify_runner_stop(stop, Some(v));
+            if v.get("replay").is_some()
+                && !matches!(verdict, Verdict::Error(EvalError::Invariant { .. }))
+            {
+                return Err(bad());
+            }
+            return Ok(Self::Checker {
+                verdict,
+                level_overflow,
+            });
+        }
+        if success {
+            // ordinary BFS and simulation summaries have no status tag
+            if !matches!(status, None | Some("ok"))
+                || [
+                    "violation",
+                    "trace",
+                    "property",
+                    "kind",
+                    "lasso",
+                    "counterexample",
+                    "raised",
+                    "init_error",
+                    "stopped_bfs",
+                    "stopped_bfs_unknown",
+                    "replay",
+                    "trace_rebuild",
+                    "keep_call_stack",
+                    "atom",
+                ]
+                .iter()
+                .any(|k| v.get(k).is_some())
+                || v.get("violations")
+                    .is_some_and(|a| !a.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(bad());
+            }
+            return match (stats, simulation) {
+                (Some(s), None) => Ok(Self::Checked(s)),
+                (None, Some(s)) if s.failing_trace.is_none() => Ok(Self::Simulated),
+                _ => Err(bad()),
+            };
+        }
+        if stats.is_none() && simulation.is_none()
+            || v.get("replay").is_some()
+            || v.get("trace_rebuild").is_some()
+            || (status != Some("init_atom_error") && v.get("atom").is_some())
+            || (status != Some("property_error") && v.get("keep_call_stack").is_some())
+        {
+            return Err(bad());
+        }
+        let kind = v
+            .get("kind")
+            .map(|k| k.as_str().ok_or_else(bad))
+            .transpose()?;
+        if status != Some("liveness_violated")
+            && (v.get("lasso").is_some() || v.get("counterexample").is_some())
+            || status != Some("violations")
+                && (v.get("violations").is_some() || v.get("init_error").is_some())
+            || !matches!(status, Some("property_error" | "init_atom_error"))
+                && v.get("raised").is_some()
+        {
+            return Err(bad());
+        }
+        let property = || required_name(v, "property");
+        match (status, kind) {
+            (Some("paused"), None)
+                if v.get("property").is_none() && v.get("violation").is_none() =>
+            {
+                Ok(Self::Paused(
+                    stats.ok_or_else(bad)?,
+                    required_name(&v["checkpoint"], "dir")?,
+                ))
+            }
+            (Some("violations"), None) => Ok(Self::Continued(
+                stats.ok_or_else(bad)?,
+                continued(v).ok_or_else(bad)?,
+            )),
+            (Some("liveness_violated"), Some("temporal")) => {
+                let lasso = &v["lasso"];
+                Ok(Self::Temporal {
+                    property: property()?,
+                    lasso: Lasso {
+                        stem: lasso["stem"].as_u64().ok_or_else(bad)?,
+                        cycle: lasso["cycle"].as_u64().ok_or_else(bad)?,
+                    },
+                })
+            }
+            (Some("safety_temporal_violated"), Some(k @ "safety_temporal"))
+            | (Some("property_violated"), Some(k @ ("initial" | "action"))) => Ok(Self::Property {
+                kind: k.to_owned(),
+                property: property()?,
+            }),
+            (Some("init_atom_error"), k) => Ok(Self::Evaluation(EvalError::InitTemporal {
+                atom: required_name(v, "atom")?,
+                reported: match k {
+                    Some("invariant") => Some(InitReported::Invariant(property()?)),
+                    Some("initial") => Some(InitReported::Property(property()?)),
+                    None if v.get("property").is_none() => None,
+                    _ => return Err(bad()),
+                },
+                raised: Raised::optional_field(v, "init_atom_error")?,
+            })),
+            (Some("property_error"), Some("atom")) => {
+                Ok(Self::Evaluation(EvalError::LivenessAtom {
+                    atom: property()?,
+                    raised: Some(Raised::required_field(v, "property_error")?),
+                }))
+            }
+            (Some("property_error"), Some("action")) => {
+                Ok(Self::Evaluation(EvalError::ActionProperty {
+                    property: property()?,
+                    raised: Raised::required_field(v, "property_error")?,
+                    keep_call_stack: keep_call_stack_of(Some(v))?,
+                }))
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// Decode one protocol record. Stderr supplies diagnostics and trace text, never a verdict
 pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
-    let mut raw = stdout
+    let mut records = stdout
         .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with('{'))
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("print: "));
+    let mut raw = records
+        .next()
         .and_then(|l| serde_json::from_str::<Value>(l).ok());
-    // Always extract internal `runner_stop` before evaluating success or status so it can
-    // never leak into public JSON or be bypassed by a contradictory exit 0 / status payload.
-    let runner_stop = raw
+    let stop = raw
         .as_mut()
         .and_then(Value::as_object_mut)
         .and_then(|o| o.remove("runner_stop"));
-    if raw
-        .as_ref()
-        .and_then(Value::as_object)
-        .is_some_and(serde_json::Map::is_empty)
-    {
-        raw = None;
-    }
-    let init_generated = raw
-        .as_ref()
-        .and_then(|v| v.get("init_generated"))
-        .and_then(Value::as_u64);
-    let simulation = raw.as_ref().and_then(simulation_of);
-    let prints = runner_prints(stdout);
-
-    if runner_stop.is_some() && (success || raw.as_ref().is_some_and(|v| v.get("status").is_some()))
-    {
-        let log = strip_ansi(stderr).lines().map(str::to_string).collect();
-        return RunnerOutcome {
-            verdict: Stop::new(
-                StopKind::Runner,
-                "contradictory runner output: runner_stop alongside success or status summary",
-            )
-            .into(),
-            raw,
-            trace: None,
-            lasso_trace: None,
-            trace_text: None,
-            log,
-            simulation,
-            stopped_dfid: None,
-            stopped_bfs: None,
-            init_generated,
-            prints,
-            trace_rebuild: None,
-            level_overflow: false,
-        };
-    }
-
-    if success {
-        let log = strip_ansi(stderr).lines().map(str::to_string).collect();
-        let verdict = match (&simulation, raw.as_ref().and_then(stats_of)) {
-            (Some(_), _) => Verdict::Simulated,
-            (None, Some(stats)) => Verdict::Passed(stats),
-            (None, None) => Stop::new(
-                StopKind::Runner,
-                format!("the runner printed no summary: {}", stdout.trim()),
-            )
-            .into(),
-        };
-        return RunnerOutcome {
-            verdict,
-            raw,
-            trace: None,
-            lasso_trace: None,
-            trace_text: None,
-            log,
-            simulation,
-            stopped_dfid: None,
-            stopped_bfs: None,
-            init_generated,
-            prints,
-            trace_rebuild: None,
-            level_overflow: false,
-        };
-    }
-
-    // liveness and action/initial PROPERTY violations, and a --continue search that found
-    // failures, print a structured JSON summary with a non-"ok" status and exit 1 without an
-    // eyre report
-    if let Some(ref v) = raw
-        && let Some(status) = v.get("status").and_then(Value::as_str)
-        && status != "ok"
-    {
-        let lines: Vec<String> = strip_ansi(stderr).lines().map(str::to_string).collect();
-        if status == "violations" {
-            // the runner prints each failure's trace, or why it has none, after the search;
-            // the summary holds them all, so the log keeps only what came before
-            let end = lines
-                .iter()
-                .position(|l| {
-                    l.starts_with("Error: ") || l.starts_with("no counterexample trace for ")
-                })
-                .unwrap_or(lines.len());
-            return continued(v, raw.clone(), lines[..end].to_vec(), stats_of(v), prints);
+    let parsed = match raw.as_ref() {
+        Some(v) if v.is_object() && records.next().is_none() => {
+            decode_record(success, v, stop.as_ref(), stderr)
         }
-        let (log, trace_text) = split_trace_text(lines);
-        let prop = v
-            .get("property")
-            .and_then(Value::as_str)
-            .unwrap_or("PROPERTY")
-            .to_string();
-        let stats = stats_of(v);
-        let verdict = match status {
-            "liveness_violated" => {
-                let lasso = v.get("lasso").and_then(|l| {
-                    Some(Lasso {
-                        stem: l.get("stem")?.as_u64()?,
-                        cycle: l.get("cycle")?.as_u64()?,
+        None if !success => Err(Stop::new(
+            StopKind::Runner,
+            EyreReport::parse(stderr).message(),
+        )),
+        _ => Err(protocol_error("expected one summary")),
+    };
+    let mut out = parsed.unwrap_or_else(|stop| RunnerOutcome {
+        verdict: stop.into(),
+        raw: None,
+        trace: None,
+        lasso_trace: None,
+        trace_text: None,
+        log: EyreReport::parse(stderr).before,
+        simulation: None,
+        stopped_dfid: None,
+        stopped_bfs: None,
+        init_generated: None,
+        prints: Vec::new(),
+        trace_rebuild: None,
+        level_overflow: false,
+    });
+    out.raw = raw.filter(|v| !v.as_object().is_some_and(serde_json::Map::is_empty));
+    out.prints = runner_prints(stdout);
+    out
+}
+
+fn decode_record(
+    success: bool,
+    v: &Value,
+    stop: Option<&Value>,
+    stderr: &str,
+) -> Result<RunnerOutcome, Stop> {
+    let bad = || protocol_error("malformed runner counts or trace");
+    let init_generated = v
+        .get("init_generated")
+        .map(|n| n.as_u64().ok_or_else(bad))
+        .transpose()?;
+    let simulation = v
+        .get("simulation")
+        .map(|_| simulation_of(v).ok_or_else(bad))
+        .transpose()?;
+    let stats = ["generated_all", "distinct", "depth", "dfid"]
+        .iter()
+        .any(|k| v.get(k).is_some())
+        .then(|| stats_of(v).ok_or_else(bad))
+        .transpose()?;
+    if simulation.is_some() && stats.is_some()
+        || v.get("mode").is_some_and(|m| !m.is_string())
+        || v.get("violation").is_some_and(|v| !v.is_object())
+        || v.get("mode").and_then(Value::as_str) == Some("simulate") && simulation.is_none()
+        || v.get("trace").is_some_and(|t| !t.is_array())
+        || v.get("counterexample")
+            .is_some_and(|c| !c["stem"].is_array() || !c["cycle"].is_array())
+        || v.get("checkpoint")
+            .is_some_and(|c| required_name(c, "dir").is_err())
+    {
+        return Err(bad());
+    }
+    let mut stopped_bfs = match (v.get("stopped_bfs"), v.get("stopped_bfs_unknown")) {
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => Some(StopTotals::of(v).ok_or_else(bad)?),
+        _ => return Err(bad()),
+    };
+    let ending = RunnerEnding::decode(success, v, stop, stats.clone(), simulation.as_ref())?;
+    let mut trace = v.get("trace").cloned();
+    let mut stopped_dfid = None;
+    let mut level_overflow = false;
+    let mut trace_rebuild = None;
+    let lines = || {
+        strip_ansi(stderr)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (log, mut trace_text) = match &ending {
+        RunnerEnding::Checked(_) | RunnerEnding::Simulated => (lines(), None),
+        RunnerEnding::Continued(_, found) => {
+            trace = found.primary().trace.clone();
+            (
+                lines()
+                    .into_iter()
+                    .take_while(|l| {
+                        !l.starts_with("Error: ") && !l.starts_with("no counterexample trace for ")
                     })
-                });
-                Verdict::LivenessViolated {
-                    property: prop,
-                    lasso,
-                    stats: stats.map(Box::new),
-                }
-            }
-            "paused" => match (stats, v["checkpoint"]["dir"].as_str()) {
-                (Some(stats), Some(dir)) => Verdict::Paused {
-                    stats,
-                    checkpoint: dir.to_string(),
-                },
-                _ => Stop::new(
-                    StopKind::Runner,
-                    "the runner paused without naming its checkpoint",
-                )
-                .into(),
-            },
-            "safety_temporal_violated" => Verdict::PropertyViolated {
-                kind: "safety_temporal".to_string(),
-                property: prop,
-                stats: stats.map(Box::new),
-            },
-            "property_violated" => Verdict::PropertyViolated {
-                kind: v
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("property")
-                    .to_string(),
-                property: prop,
-                stats: stats.map(Box::new),
-            },
-            // a temporal atom raised on an initial state, and TLC's second pass over Init
-            // reported a false check with its state or none
-            "init_atom_error" => match Raised::optional_field(v, "init_atom_error") {
-                Ok(raised) => Verdict::Error(EvalError::InitTemporal {
-                    atom: v
-                        .get("atom")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?")
-                        .to_string(),
-                    reported: match v.get("kind").and_then(Value::as_str) {
-                        Some("invariant") => Some(InitReported::Invariant(prop)),
-                        Some("initial") => Some(InitReported::Property(prop)),
-                        _ => None,
-                    },
-                    raised,
-                }),
-                Err(stop) => stop.into(),
-            },
-            // evaluating a [][A]_v conjunct, or a liveness atom as the search expanded a
-            // state, raised an error, which TLC stops on with the behavior up to the step or
-            // the state
-            "property_error" => match (
-                Raised::required_field(v, "property_error"),
-                keep_call_stack_of(Some(v)),
-            ) {
-                (Ok(raised), Ok(keep_call_stack)) => match v.get("kind").and_then(Value::as_str) {
-                    Some("atom") => Verdict::Error(EvalError::LivenessAtom {
-                        atom: prop,
-                        raised: Some(raised),
-                    }),
-                    _ => Verdict::Error(EvalError::ActionProperty {
-                        property: prop,
-                        raised,
-                        keep_call_stack,
-                    }),
-                },
-                (Err(stop), _) | (_, Err(stop)) => stop.into(),
-            },
-            other => Stop::new(StopKind::Runner, format!("runner status: {other}")).into(),
-        };
-        let lasso_trace = v.get("counterexample").cloned();
-        // a [][A]_v property's trace is a safety trace through the step that violates it
-        let trace = v.get("trace").cloned();
-        // a search that placed the stop exactly (a mid-level action-property stop, or a step
-        // placed among the level's successors) gives TLC's totals at it, or why it cannot; an
-        // error verdict carries no totals otherwise, so TLC's closing ones come from the
-        // search's, its depth the level of the step that failed, where the behavior ends
-        let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
-        let stopped_bfs = match (&verdict, stats_of(v)) {
-            _ if v.get("stopped_bfs").is_some() || v.get("stopped_bfs_unknown").is_some() => {
-                StopTotals::of(v)
-            }
-            (Verdict::Error(_) | Verdict::EncodingLimit(_), Some(s)) => {
-                Some(StopTotals::Compiled(BfsTotals {
+                    .collect(),
+                None,
+            )
+        }
+        RunnerEnding::Checker { .. } => split_trace_text(EyreReport::parse(stderr).before),
+        _ => split_trace_text(lines()),
+    };
+    let verdict = match ending {
+        RunnerEnding::Checked(s) => Verdict::Passed(s),
+        RunnerEnding::Simulated => Verdict::Simulated,
+        RunnerEnding::Paused(stats, checkpoint) => Verdict::Paused { stats, checkpoint },
+        RunnerEnding::Continued(stats, found) => Verdict::Violations {
+            found,
+            stats,
+            after: AfterContinue::Held,
+        },
+        RunnerEnding::Property { kind, property } => Verdict::PropertyViolated {
+            kind,
+            property,
+            stats: stats.map(Box::new),
+        },
+        RunnerEnding::Temporal { property, lasso } => Verdict::LivenessViolated {
+            property,
+            lasso: Some(lasso),
+            stats: stats.map(Box::new),
+        },
+        RunnerEnding::Evaluation(e) => {
+            if stopped_bfs.is_none()
+                && let Some(s) = stats
+            {
+                let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
+                stopped_bfs = Some(StopTotals::Compiled(BfsTotals {
                     depth: s.depth.max(steps),
                     generated: s.generated,
                     distinct: s.distinct,
                     queue: 0,
                     init: Some(s.search.init),
-                }))
+                }));
             }
-            _ => None,
-        };
-        return RunnerOutcome {
-            verdict,
-            raw,
-            trace,
-            lasso_trace,
-            trace_text,
-            log,
-            simulation,
-            stopped_dfid: None,
-            stopped_bfs,
-            init_generated,
-            prints,
-            trace_rebuild: None,
-            level_overflow: false,
-        };
-    }
-
-    let report = EyreReport::parse(stderr);
-    let (verdict, level_overflow) = if let Some(stop) = runner_stop.as_ref() {
-        classify_runner_stop(stop, raw.as_ref())
-    } else {
-        (Stop::new(StopKind::Runner, report.message()).into(), false)
-    };
-    let (log, trace_text) = split_trace_text(report.before);
-    // a level can fail more than one way, so the error the runner reports can come with a
-    // trace that leads to another failure
-    let (trace, trace_text) = match &verdict {
-        Verdict::Error(_) | Verdict::EncodingLimit(_) if !traces_error(raw.as_ref(), &verdict) => {
-            (None, None)
+            Verdict::Error(e)
         }
-        _ => (
-            raw.as_ref().and_then(|v| v.get("trace").cloned()),
-            trace_text,
-        ),
+        RunnerEnding::Checker {
+            verdict,
+            level_overflow: overflow,
+        } => {
+            level_overflow = overflow;
+            stopped_dfid = stats.filter(|s| s.dfid.is_some());
+            trace_rebuild = trace_rebuild_of(Some(v))?;
+            if matches!(verdict, Verdict::Error(_) | Verdict::EncodingLimit(_))
+                && !traces_error(Some(v), &verdict)
+            {
+                trace = None;
+                trace_text = None;
+            }
+            verdict
+        }
     };
-    let stopped_dfid = raw.as_ref().and_then(stats_of).filter(|s| s.dfid.is_some());
-    let stopped_bfs = raw.as_ref().and_then(StopTotals::of);
-    let (verdict, trace_rebuild) = match trace_rebuild_of(raw.as_ref()) {
-        Ok(tr) => (verdict, tr),
-        Err(stop) => (
-            if matches!(verdict, Verdict::Stopped(_)) {
-                verdict
-            } else {
-                stop.into()
-            },
-            None,
-        ),
-    };
-    RunnerOutcome {
+    Ok(RunnerOutcome {
         verdict,
-        raw,
+        raw: None,
         trace,
-        lasso_trace: None,
+        lasso_trace: v.get("counterexample").cloned(),
         trace_text,
         log,
         simulation,
         stopped_dfid,
         stopped_bfs,
         init_generated,
-        prints,
+        prints: Vec::new(),
         trace_rebuild,
         level_overflow,
-    }
+    })
 }
 
 /// Whether TLC's liveness step on the stopped state left its replay to run, as the runner's
@@ -2994,89 +3157,68 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
     }
 }
 
-/// The outcome of a `--continue` run whose summary `v` lists the failures it found
-fn continued(
-    v: &Value,
-    raw: Option<Value>,
-    log: Vec<String>,
-    stats: Option<Stats>,
-    prints: Vec<String>,
-) -> RunnerOutcome {
-    let bad = |m: String, prints: Vec<String>| RunnerOutcome {
-        verdict: Stop::new(StopKind::Runner, m).into(),
-        raw: raw.clone(),
-        trace: None,
-        lasso_trace: None,
-        trace_text: None,
-        log: log.clone(),
-        simulation: None,
-        stopped_dfid: None,
-        stopped_bfs: None,
-        init_generated: v.get("init_generated").and_then(Value::as_u64),
-        prints,
-        trace_rebuild: None,
-        level_overflow: false,
-    };
-    let Some(stats) = stats else {
-        return bad(
-            "the runner's --continue summary has no totals".to_string(),
-            prints,
-        );
-    };
-    let Some(list) = v.get("violations").and_then(Value::as_array) else {
-        return bad(
-            "the runner's --continue summary lists no violations".to_string(),
-            prints,
-        );
-    };
-    let found: Option<Vec<Found>> = list.iter().map(found_of).collect();
-    // a later branch of Init that raised once the initial states were checked, which the
-    // search meets after every one of them
-    let init = v.get("init_error").and_then(Value::as_str).map(|m| Found {
-        failure: Failure::Init(m.to_string()),
-        states: 0,
-        depth: 0,
-        trace: None,
-        trace_text: None,
-        trace_error: None,
-        first: Some((0, u64::MAX, 0)),
-        pruned_state: None,
-        placed: None,
-    });
-    let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
-    let Some(found) = found.and_then(Violations::new) else {
-        return bad(
-            format!(
-                "the runner's --continue violations do not parse: {}",
-                Value::Array(list.clone())
-            ),
-            prints,
-        );
-    };
-    let trace = found.primary().trace.clone();
-    RunnerOutcome {
-        verdict: Verdict::Violations {
-            found,
-            stats,
-            after: AfterContinue::Held,
-        },
-        raw,
-        trace,
-        lasso_trace: None,
-        trace_text: None,
-        log,
-        simulation: None,
-        stopped_dfid: None,
-        stopped_bfs: None,
-        init_generated: v.get("init_generated").and_then(Value::as_u64),
-        prints,
-        trace_rebuild: None,
-        level_overflow: false,
+/// All failures must parse, with either a single placed stop or no placement at all
+fn continued(v: &Value) -> Option<Violations> {
+    let list = v.get("violations")?.as_array()?;
+    let mut found = list.iter().map(found_of).collect::<Option<Vec<_>>>()?;
+    if found.iter().any(|f| f.placed.is_some())
+        && (found.iter().any(|f| f.placed.is_none())
+            || found
+                .iter()
+                .filter(|f| matches!(f.placed, Some(Placed::Stop(_))))
+                .count()
+                != 1
+            || v.get("init_error").is_some())
+    {
+        return None;
     }
+    if let Some(message) = v.get("init_error") {
+        found.push(Found {
+            failure: Failure::Init(message.as_str()?.to_owned()),
+            states: 0,
+            depth: 0,
+            trace: None,
+            trace_text: None,
+            trace_error: None,
+            first: Some((0, u64::MAX, 0)),
+            pruned_state: None,
+            placed: None,
+        });
+    }
+    Violations::new(found)
 }
 
 /// One failure of a `--continue` summary
 fn found_of(v: &Value) -> Option<Found> {
+    let placed = match v.get("tlc_cutoff") {
+        Some(_) => Some(Placed::of(v)?),
+        None => None,
+    };
+    if matches!(placed, Some(Placed::Stop(_))) != v.get("stopped_bfs").is_some()
+        || v.get("name")
+            .is_some_and(|n| !n.is_null() && n.as_str().is_none_or(|s| s.trim().is_empty()))
+        || v.get("raised_on")
+            .is_some_and(|r| r != "pruned" || v["kind"] != "evaluation")
+        || v.get("trace")
+            .is_some_and(|t| !t.is_null() && !t.is_array())
+        || ["text", "trace_error"]
+            .iter()
+            .any(|k| v.get(k).is_some_and(|t| !t.is_null() && !t.is_string()))
+        || ["pruned_state", "stop_state"]
+            .iter()
+            .any(|k| v.get(k).is_some_and(|s| !s.is_object()))
+    {
+        return None;
+    }
+    let first = match v.get("first") {
+        None => None,
+        Some(place) => {
+            let [level, parent, slot] = place.as_array()?.as_slice() else {
+                return None;
+            };
+            Some((level.as_u64()?, parent.as_u64()?, slot.as_u64()?))
+        }
+    };
     let depth = v.get("depth")?.as_u64()?;
     let name = v.get("name").and_then(Value::as_str).map(str::to_string);
     let failure = match (v.get("kind")?.as_str()?, name) {
@@ -3098,7 +3240,7 @@ fn found_of(v: &Value) -> Option<Found> {
             on: EvaluatedOn::Later(ContinuedRaise {
                 own: None,
                 state: v.get("stop_state").filter(|s| s.is_object()).cloned(),
-                replay: InvariantReplay::of_runner(v.get("replay")),
+                replay: InvariantReplay::of_runner(v.get("replay")).ok()?,
             }),
         },
         // the trace of a failure computing a successor tells an error TLC raises from an
@@ -3132,12 +3274,9 @@ fn found_of(v: &Value) -> Option<Found> {
         trace: v.get("trace").filter(|t| t.is_array()).cloned(),
         trace_text: text("text").map(|t| t.trim_end().to_string()),
         trace_error: text("trace_error"),
-        first: v.get("first").and_then(|f| {
-            let at = |i: usize| f.get(i).and_then(Value::as_u64);
-            Some((at(0)?, at(1)?, at(2)?))
-        }),
+        first,
         pruned_state: v.get("pruned_state").filter(|p| p.is_object()).cloned(),
-        placed: Placed::of(v),
+        placed,
     })
 }
 
@@ -3169,6 +3308,13 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
 }
 
 fn stats_of(v: &Value) -> Option<Stats> {
+    if v.get("widest_level").is_some_and(|n| !n.is_u64())
+        || ["distinct_per_s", "generated_per_s"]
+            .iter()
+            .any(|k| v.get(k).is_some_and(|n| !n.is_number()))
+    {
+        return None;
+    }
     let u = |k: &str| v.get(k).and_then(Value::as_u64);
     let f = |k: &str| v.get(k).and_then(Value::as_f64);
     let generated = u("generated_all")?;
@@ -3207,6 +3353,13 @@ fn stats_of(v: &Value) -> Option<Stats> {
 /// A simulation's counts from the runner's JSON, which only a simulation writes
 fn simulation_of(v: &Value) -> Option<SimRun> {
     let s = v.get("simulation")?;
+    if s.get("failing_trace")
+        .is_some_and(|n| !n.is_null() && !n.is_u64())
+        || s.get("states_per_s").is_some_and(|n| !n.is_number())
+    {
+        return None;
+    }
+
     let u = |k: &str| s.get(k).and_then(Value::as_u64);
     let f = |k: &str| s.get(k).and_then(Value::as_f64);
     Some(SimRun {
@@ -3311,10 +3464,98 @@ pub(crate) const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer fille
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_consistent_terminal_records_can_give_a_verdict() {
+        use serde_json::json;
+        let counts = json!({"init":1, "generated_all":2, "distinct":1, "depth":1, "seconds":0.1});
+        let decode = |success, fields: Value| {
+            let mut v = counts.clone();
+            v.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            parse_runner(success, &v.to_string(), "").verdict
+        };
+        assert!(matches!(
+            decode(true, json!({})),
+            Verdict::Passed(Stats { generated: 2, .. })
+        ));
+        assert!(
+            matches!(decode(false, json!({"status":"paused","checkpoint":{"dir":"save"}})), Verdict::Paused { checkpoint, .. } if checkpoint == "save")
+        );
+        for (success, fields) in [
+            (true, json!({"status":"paused","checkpoint":{"dir":"save"}})),
+            (
+                true,
+                json!({"status":"property_violated","property":"P","kind":"action"}),
+            ),
+            (true, json!({"status":null})),
+            (true, json!({"status":"ok","violations":[{}]})),
+            (true, json!({"simulation":{}})),
+            (true, json!({"init_generated":false})),
+            (false, json!({"status":"ok"})),
+            (
+                false,
+                json!({"status":"property_violated","kind":"initial"}),
+            ),
+            (
+                false,
+                json!({"status":"property_error","kind":"other","property":"P","raised":"module"}),
+            ),
+            (
+                false,
+                json!({"status":"init_atom_error","kind":"initial","atom":"A"}),
+            ),
+            (
+                false,
+                json!({"status":"liveness_violated","kind":"temporal","property":"P","lasso":{"stem":0}}),
+            ),
+            (false, json!({"status":"paused","checkpoint":{"dir":""}})),
+            (
+                false,
+                json!({"status":"violations","violations":[{"kind":"deadlock","states":1,"depth":1,"tlc_cutoff":"stop"}]}),
+            ),
+            (
+                false,
+                json!({"runner_stop":{"kind":"init_view_error"},"stopped_bfs":{}}),
+            ),
+        ] {
+            let verdict = decode(success, fields.clone());
+            assert!(
+                matches!(
+                    verdict,
+                    Verdict::Stopped(Stop {
+                        kind: StopKind::Runner,
+                        ..
+                    })
+                ),
+                "{fields}: {verdict:?}"
+            );
+        }
+        let duplicate = format!("{counts}\n{counts}");
+        assert!(matches!(
+            parse_runner(true, &duplicate, "").verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::Runner,
+                ..
+            })
+        ));
+    }
+
     use super::*;
 
     #[test]
     fn stop_totals_write_init_generated_once_init_is_done() {
+        let initial = serde_json::json!({"depth": 1, "generated": 1, "distinct": 1, "queue": 1, "init": null});
+        assert_eq!(
+            BfsTotals::of(&initial),
+            Some(BfsTotals {
+                depth: 1,
+                generated: 1,
+                distinct: 1,
+                queue: 1,
+                init: None
+            })
+        );
         let at = |init| BfsTotals {
             depth: 1,
             generated: 3,
@@ -3339,7 +3580,7 @@ mod tests {
         let hostile =
             "Error: \n   0: checker error: deadlock, frontier overflow, -state replay limit\n";
         let inv_stop = r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":4,"level_overflow":true}}"#;
-        let out = parse_typed_runner(false, inv_stop, hostile);
+        let out = parse_runner(false, inv_stop, hostile);
         assert!(
             matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved"),
             "{:?}",
@@ -3351,15 +3592,15 @@ mod tests {
 
         // When runner_stop appears alongside trace/violation fields, only runner_stop is stripped
         let with_trace = r#"{"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1}],"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":0,"level_overflow":false}}"#;
-        let out = parse_typed_runner(false, with_trace, "");
+        let out = parse_runner(false, with_trace, "");
         assert!(
             out.raw
                 .as_ref()
                 .is_some_and(|v| v.get("runner_stop").is_none() && v.get("trace").is_some())
         );
 
-        // Without runner_stop, parse_typed_runner NEVER parses stderr strings into verdicts
-        let crashed = parse_typed_runner(false, "", hostile);
+        // Without runner_stop, parse_runner never parses stderr strings into verdicts
+        let crashed = parse_runner(false, "", hostile);
         assert!(matches!(
             crashed.verdict,
             Verdict::Stopped(Stop {
@@ -3371,7 +3612,7 @@ mod tests {
 
         // RecountLimit
         let recount = r#"{"runner_stop":{"kind":"recount_limit","message":"past replay limit","ambiguous":false}}"#;
-        let out = parse_typed_runner(false, recount, "");
+        let out = parse_runner(false, recount, "");
         assert!(matches!(
             out.verdict,
             Verdict::Stopped(Stop {
@@ -3389,7 +3630,7 @@ mod tests {
             ("capacity_candidate_overflow", FRONTIER_HINT),
         ] {
             let stdout = format!(r#"{{"runner_stop":{{"kind":"{wire}","message":"full"}}}}"#);
-            let out = parse_typed_runner(false, &stdout, "");
+            let out = parse_runner(false, &stdout, "");
             let Verdict::Stopped(stop) = out.verdict else {
                 panic!("{wire}: {:?}", out.verdict);
             };
@@ -3401,28 +3642,28 @@ mod tests {
         let init_atom =
             r#"{"runner_stop":{"kind":"liveness_atom_error","atom":"P: init","initial":true}}"#;
         assert!(matches!(
-            parse_typed_runner(false, init_atom, "").verdict,
+            parse_runner(false, init_atom, "").verdict,
             Verdict::Error(EvalError::InitAtom(ref a)) if a == "P: init"
         ));
         let search_atom =
             r#"{"runner_stop":{"kind":"liveness_atom_error","atom":"P: step","initial":false}}"#;
         assert!(matches!(
-            parse_typed_runner(false, search_atom, "").verdict,
+            parse_runner(false, search_atom, "").verdict,
             Verdict::Error(EvalError::LivenessAtom { ref atom, raised: None }) if atom == "P: step"
         ));
         let atom_ovf = r#"{"runner_stop":{"kind":"liveness_atom_overflow","atom":"P: [A]_v"}}"#;
         assert!(matches!(
-            parse_typed_runner(false, atom_ovf, "").verdict,
+            parse_runner(false, atom_ovf, "").verdict,
             Verdict::EncodingLimit(OverflowSite::LivenessAtom(ref a)) if a == "P: [A]_v"
         ));
 
         // InitViewError & InitEvalError
         assert!(matches!(
-            parse_typed_runner(false, r#"{"runner_stop":{"kind":"init_view_error"}}"#, "").verdict,
+            parse_runner(false, r#"{"runner_stop":{"kind":"init_view_error"}}"#, "").verdict,
             Verdict::Error(EvalError::InitView)
         ));
         assert!(matches!(
-            parse_typed_runner(
+            parse_runner(
                 false,
                 r#"{"runner_stop":{"kind":"init_eval_error","message":"Evaluating Init failed: boom"}}"#,
                 ""
@@ -3434,7 +3675,7 @@ mod tests {
         // Pruned invariant evaluation error
         let pruned_inv = r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"eval_error","name":"Inv","raised_on":"pruned"},"other_errors":0,"level_overflow":false}}"#;
         assert!(matches!(
-            parse_typed_runner(false, pruned_inv, "").verdict,
+            parse_runner(false, pruned_inv, "").verdict,
             Verdict::Error(EvalError::PrunedInvariant { ref name, cause: PrunedCause::Eval, .. }) if name == "Inv"
         ));
 
@@ -3461,7 +3702,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_typed_runner(false, bad, "").verdict,
+                    parse_runner(false, bad, "").verdict,
                     Verdict::Stopped(Stop {
                         kind: StopKind::Runner,
                         ..
@@ -3473,7 +3714,7 @@ mod tests {
 
         // Contradictory runner_stop alongside success=true or non-ok status fails closed as Runner
         let mixed_ok = r#"{"init":1,"distinct":1,"generated_all":1,"depth":1,"seconds":0.01,"runner_stop":{"kind":"init_view_error"}}"#;
-        let out = parse_typed_runner(true, mixed_ok, "");
+        let out = parse_runner(true, mixed_ok, "");
         assert!(matches!(
             out.verdict,
             Verdict::Stopped(Stop {
@@ -3488,7 +3729,7 @@ mod tests {
         );
 
         let mixed_status = r#"{"status":"liveness_violated","property":"P","runner_stop":{"kind":"init_view_error"}}"#;
-        let out = parse_typed_runner(false, mixed_status, "");
+        let out = parse_runner(false, mixed_status, "");
         assert!(matches!(
             out.verdict,
             Verdict::Stopped(Stop {
@@ -3503,7 +3744,7 @@ mod tests {
         );
 
         let mixed_ok_status = r#"{"status":"ok","runner_stop":{"kind":"init_view_error"}}"#;
-        let out = parse_typed_runner(false, mixed_ok_status, "");
+        let out = parse_runner(false, mixed_ok_status, "");
         assert!(matches!(
             out.verdict,
             Verdict::Stopped(Stop {
@@ -3518,7 +3759,7 @@ mod tests {
             r#"{{"runner_stop":{{"kind":"checker_bits","errors":{},"invariant":"Inv","level_overflow":true}}}}"#,
             warpspec_abi::ERR_DEADLOCK | warpspec_abi::ERR_ENCODING | warpspec_abi::ERR_TABLE_FULL
         );
-        let out = parse_typed_runner(false, &bits, "");
+        let out = parse_runner(false, &bits, "");
         assert!(matches!(
             out.verdict,
             Verdict::Stopped(Stop {
@@ -3535,7 +3776,7 @@ mod tests {
         let stdout = format!(
             r#"{{"runner_stop":{{"kind":"recount_limit","message":"{msg}","ambiguous":false}}}}"#
         );
-        let out = parse_typed_runner(false, &stdout, "");
+        let out = parse_runner(false, &stdout, "");
         let Verdict::Stopped(stop) = out.verdict else {
             panic!("a stop: {:?}", out.verdict)
         };
@@ -3621,7 +3862,8 @@ mod tests {
     /// x = 2, whose invariant TLC's replay of the step meets first
     #[test]
     fn an_invariant_error_on_a_successor_exits_as_tlcs_replay_says() {
-        let runner = |replay: Value| InvariantReplay::of_runner(Some(&replay));
+        let runner =
+            |replay: Value| InvariantReplay::of_runner(Some(&replay)).expect("valid replay");
         let raised = |kind: RaisedKind| InvariantReplay::Raised {
             check: ReplayCheck::Invariant,
             kind,
@@ -3713,10 +3955,18 @@ mod tests {
             runner(serde_json::json!({"outcome": "violated", "check": "action_property"})),
             InvariantReplay::Violated(ViolatedCheck::ActionProperty)
         );
-        assert!(matches!(
-            runner(serde_json::json!({"outcome": "violated", "check": "next"})),
-            InvariantReplay::Unknown(_)
-        ));
+        for malformed in [
+            serde_json::json!({"outcome":"violated","check":"next"}),
+            serde_json::json!({"outcome":"raised","check":"next","kind":"bogus"}),
+            serde_json::json!({"outcome":"quiet","check":"invariant"}),
+        ] {
+            assert_eq!(
+                InvariantReplay::of_runner(Some(&malformed))
+                    .unwrap_err()
+                    .kind,
+                StopKind::Runner
+            );
+        }
         // a compiled model's evaluation error computing a successor may be a module's
         assert!(matches!(
             runner(serde_json::json!({"outcome": "raised", "check": "next", "kind": "error"})),
@@ -4051,7 +4301,7 @@ mod tests {
     #[test]
     fn frontier_overflow_hints_at_the_flag() {
         let stdout = r#"{"runner_stop":{"kind":"capacity_frontier_overflow","message":"frontier overflow: 20000000 > 16777216"}}"#;
-        let Verdict::Stopped(stop) = parse_typed_runner(false, stdout, "").verdict else {
+        let Verdict::Stopped(stop) = parse_runner(false, stdout, "").verdict else {
             panic!("a stop")
         };
         assert_eq!(stop.kind, StopKind::Capacity);
@@ -4063,7 +4313,7 @@ mod tests {
         );
         let full_out =
             r#"{"runner_stop":{"kind":"capacity_frontier_full","message":"frontier full"}}"#;
-        let Verdict::Stopped(full) = parse_typed_runner(false, full_out, "").verdict else {
+        let Verdict::Stopped(full) = parse_runner(false, full_out, "").verdict else {
             panic!("a stop")
         };
         assert!(
@@ -4073,7 +4323,7 @@ mod tests {
         );
         let cand = r#"{"runner_stop":{"kind":"capacity_candidate_overflow","message":"candidate overflow: 9 > 8"}}"#;
         assert!(matches!(
-            parse_typed_runner(false, cand, "").verdict,
+            parse_runner(false, cand, "").verdict,
             Verdict::Stopped(Stop {
                 kind: StopKind::Capacity,
                 ..
@@ -4088,7 +4338,7 @@ mod tests {
                 r#"{{"runner_stop":{{"kind":"checker_bits","errors":{err},"invariant":"{inv}","level_overflow":{}}}}}"#,
                 err & warpspec_abi::ERR_ENCODING != 0
             );
-            parse_typed_runner(false, &stdout, "").verdict
+            parse_runner(false, &stdout, "").verdict
         };
         assert!(matches!(
             bits(warpspec_abi::ERR_DEADLOCK | warpspec_abi::ERR_ENCODING, ""),
@@ -4144,7 +4394,7 @@ mod tests {
         assert!(
             matches!(bits(warpspec_abi::ERR_INVARIANT | warpspec_abi::ERR_TABLE_FULL, "NonZero"), Verdict::Violated { ref property } if property == "NonZero")
         );
-        let full = parse_typed_runner(
+        let full = parse_runner(
             false,
             r#"{"runner_stop":{"kind":"capacity_compact_set_full","message":"compact set full at depth 3"}}"#,
             "",

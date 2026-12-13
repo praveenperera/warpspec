@@ -1254,3 +1254,54 @@ After == PrintT(<<\"POST-AFTER-FAILED-TRACE\", TLCGet(\"level\")>>)
         assert_eq!(v["postcondition"], Value::Null, "{mode}: {v}");
     }
 }
+
+/// TLC 2026.11.28 reports EC 2178 at depth one. Only a constraint has a generated
+/// successor to count and print when the arithmetic fails
+#[test]
+fn step_integer_overflow_keeps_the_module_exit_counts_and_trace() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, init, next, constraint, expected) in [
+        ("OverflowNext", 2147483647, "x + 1", "", vec![2147483647]),
+        (
+            "OverflowConstraint",
+            0,
+            "2147483647",
+            "CONSTRAINT C",
+            vec![0, 2147483647],
+        ),
+        (
+            "OverflowAction",
+            2147483647,
+            "x",
+            "ACTION_CONSTRAINT A",
+            vec![2147483647, 2147483647],
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = {init}\nNext == x' = {next}\nC == x + 1 > 0\nA == x' + 1 > 0\n====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\n{constraint}\n");
+        for backend in BACKENDS {
+            let spill = dir.path().join(format!("spill-{name}-{backend}"));
+            for extra in [
+                &[][..],
+                &["--compact", "64"],
+                &[
+                    "--compact",
+                    "64",
+                    "--spill",
+                    arg(&spill),
+                    "--spill-ram",
+                    "0",
+                ],
+            ] {
+                let (exit, v) = check_with(dir.path(), name, &tla, &cfg, backend, extra);
+                let at = format!("{name} {backend} {extra:?}: {v}");
+                assert_eq!(exit, Some(255), "{at}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                assert_eq!(stopped(&v), json!([expected.len(), 1, 0, 1]), "{at}");
+                assert_eq!(xs(&v), expected, "{at}");
+            }
+        }
+    }
+}

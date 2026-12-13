@@ -1078,38 +1078,33 @@ fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
 /// unsettled class (`Raised::Unknown`, core exit 75 vs standard-module exit 255) after any
 /// bounded tier-0 recheck could not settle it: warpspec never guesses TLC's exit code
 fn unsettled_error_class(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
-    if draft.mode != Mode::Exhaustive {
-        return None;
-    }
-    let what = match verdict {
+    use warpspec_abi::check_order::DoNextError;
+    let reported = verdict.reported();
+    let what = match reported.as_ref() {
         Verdict::Error(EvalError::Next {
             action,
-            raised: crate::outcome::Raised::Unknown,
-            keep_call_stack: crate::outcome::KeepCallStack::Kept,
+            raised,
+            keep_call_stack,
             ..
-        }) => match action {
-            Some(a) => format!("evaluating action {a}"),
-            None => "computing a successor".to_string(),
-        },
-        Verdict::Error(EvalError::ActionProperty {
-            property,
-            raised: crate::outcome::Raised::Unknown,
-            keep_call_stack: crate::outcome::KeepCallStack::Kept,
-            ..
-        }) => format!("evaluating action property {property}"),
-        Verdict::Violations { found, .. }
-            if matches!(
-                found.primary().failure,
-                Failure::Next {
-                    raised: crate::outcome::Raised::Unknown,
-                    ..
-                }
-            ) =>
+        }) if DoNextError::Next
+            .repeated_exit(draft.mode.into(), *keep_call_stack, raised.kind())
+            .is_none() =>
         {
-            match found.primary().failure.name() {
+            match action {
                 Some(a) => format!("evaluating action {a}"),
                 None => "computing a successor".to_string(),
             }
+        }
+        Verdict::Error(EvalError::ActionProperty {
+            property,
+            raised,
+            keep_call_stack,
+            ..
+        }) if DoNextError::ActionProperty
+            .repeated_exit(draft.mode.into(), *keep_call_stack, raised.kind())
+            .is_none() =>
+        {
+            format!("evaluating action property {property}")
         }
         _ => return None,
     };
@@ -3425,7 +3420,7 @@ mod tests {
             replay: Some(0),
             view: false,
             level_overflow: false,
-            settles: crate::cuda::Settles::Gpu,
+            settles: crate::cuda::Settles::Proven,
         };
         let mut report = Draft::new(None);
         let v =

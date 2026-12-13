@@ -566,16 +566,17 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
             FallbackTrigger::NextErrorClass,
         )),
         // a replay the generator can classify is settled after the search
-        Verdict::Error(EvalError::Invariant {
-            replay: InvariantReplay::Unknown(why),
-            ..
-        }) if mode == Mode::Exhaustive => Some((
-            format!(
-                "the compiled pipeline cannot tell what TLC's replay of the step an invariant \
-                 failed to evaluate on raises, which gives TLC's exit: {why}"
-            ),
-            FallbackTrigger::InvariantReplay,
-        )),
+        _ if mode == Mode::Exhaustive => {
+            let (_, replay) = v.stopping_replay()?;
+            let why = match replay {
+                InvariantReplay::Unknown(why) | InvariantReplay::Unclassed { why, .. } => why,
+                _ => return None,
+            };
+            Some((
+                format!("the compiled pipeline cannot determine TLC's replay exit: {why}"),
+                FallbackTrigger::InvariantReplay,
+            ))
+        }
         _ => None,
     }
 }
@@ -594,16 +595,13 @@ fn same_error(trigger: FallbackTrigger, v: &Verdict, found: &Verdict) -> bool {
             Verdict::Error(EvalError::ActionProperty { property: p, .. }),
             Verdict::Error(EvalError::ActionProperty { property: q, .. }),
         ) => p == q,
-        (
-            FallbackTrigger::InvariantReplay,
-            Verdict::Error(EvalError::Invariant { name: n, .. }),
-            Verdict::Error(EvalError::Invariant { name: m, .. }),
-        ) => n == m,
+        (FallbackTrigger::InvariantReplay, _, _) => {
+            matches!((v.stopping_replay(), found.stopping_replay()), (Some((n, _)), Some((m, _))) if n == m)
+        }
         (
             FallbackTrigger::GeneratorRefused
             | FallbackTrigger::EncodingOverflow
-            | FallbackTrigger::NextErrorClass
-            | FallbackTrigger::InvariantReplay,
+            | FallbackTrigger::NextErrorClass,
             _,
             _,
         ) => false,
@@ -1031,12 +1029,7 @@ fn run(
         }
         let v = match r.verdict {
             warpspec_interp::Verdict::Passed => Verdict::Simulated,
-            other => verdict(
-                other,
-                &warpspec_interp::Stats::default(),
-                opts.generator.ints,
-                opts.no_trace,
-            ),
+            other => verdict(other, &warpspec_interp::Stats::default(), opts.no_trace),
         };
         *after = after_check(
             opts,
@@ -1166,18 +1159,21 @@ fn run(
         | warpspec_interp::Verdict::LivenessError { .. }
         | warpspec_interp::Verdict::SpecError { .. }
         | warpspec_interp::Verdict::Continued(_) => false,
-        // without --tlc-ints the compiled pipeline reports an overflow as another error
         // the compiled runners trace an incomplete successor only up to the state it came
         // from, where TLC and the interpreter trace the successor too
         warpspec_interp::Verdict::NextError {
             cause: warpspec_interp::NextCause::Incomplete,
             ..
         } => false,
+        // without --tlc-ints, hand 32-bit overflows to the compiled pipeline (which reports
+        // them as module errors, exit 255, or an encoding overflow if a narrower layout stops
+        // first)
         warpspec_interp::Verdict::NextError { cause, .. } if cause.constraint() => {
             cause.overflow() && opts.generator.ints != Ints::Tlc
         }
         warpspec_interp::Verdict::NextError { cause, .. } => {
-            !cause.module() || (cause.overflow() && opts.generator.ints != Ints::Tlc)
+            cause.raised() != RaisedKind::Module
+                || (cause.overflow() && opts.generator.ints != Ints::Tlc)
         }
         warpspec_interp::Verdict::InitError {
             at: warpspec_interp::InitStep::Incomplete,
@@ -1203,13 +1199,7 @@ fn run(
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
-        let exit = verdict(
-            r.verdict.clone(),
-            &r.stats,
-            opts.generator.ints,
-            opts.no_trace,
-        )
-        .exit_code(report.mode);
+        let exit = verdict(r.verdict.clone(), &r.stats, opts.no_trace).exit_code(report.mode);
         let totals = stopped(&r.verdict, &r.stats);
         // When tier 0 drew from an unseeded RandomElement, its error may depend on that draw,
         // whereas the compiled pipeline draws independently and both outcomes are valid TLC runs
@@ -1338,7 +1328,7 @@ fn run(
         }
     }
     report.possible_registers = r.possible;
-    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
+    let v = verdict(r.verdict, &r.stats, opts.no_trace);
     // Only pass final numeric registers when BFS completed cleanly with no trace recovery
     // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
     let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
@@ -1359,13 +1349,8 @@ fn run(
     Ok(Some(v))
 }
 
-/// The report's verdict for the interpreter's, under the check's `ints`
-fn verdict(
-    v: warpspec_interp::Verdict,
-    s: &warpspec_interp::Stats,
-    ints: Ints,
-    no_trace: bool,
-) -> Verdict {
+/// The report's verdict for the interpreter's
+fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, no_trace: bool) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
         V::Passed => Verdict::Passed(stats(s)),
@@ -1410,9 +1395,6 @@ fn verdict(
             name: invariant,
             replay: InvariantReplay::of_outcome(replay),
         }),
-        // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
-        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error; an
-        // overflow is TLC's 255 only under --tlc-ints, as the compiled pipeline reports it
         // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT (exit 75)
         V::NextError {
             action,
@@ -1424,6 +1406,10 @@ fn verdict(
             cause: warpspec_interp::NextCause::Composed,
             ..
         } => Verdict::Error(EvalError::Composed { action }),
+        // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
+        // EvalException (including `\div` by 0 in Next or VIEW and 32-bit integer overflow,
+        // which both TLC and the compiled pipeline emit as a module error regardless of
+        // `--tlc-ints`), and 75 for another error
         V::NextError {
             action,
             cause,
@@ -1431,13 +1417,7 @@ fn verdict(
             ..
         } => Verdict::Error(EvalError::Next {
             action,
-            raised: if cause.assert() {
-                Raised::Assert
-            } else if cause.module() && (ints == Ints::Tlc || !cause.overflow()) {
-                Raised::Module
-            } else {
-                Raised::Error
-            },
+            raised: Raised::of_kind(cause.raised()),
             stage: match cause.pruner() {
                 None => CheckStage::Next,
                 Some(warpspec_interp::Pruner::Constraint) => CheckStage::Constraint,
@@ -1482,13 +1462,7 @@ fn verdict(
             property,
             // both TLC and the compiled pipeline emit 32-bit arithmetic overflow in a
             // `[][A]_v` property as a module error (exit 255) regardless of `--tlc-ints`
-            raised: if cause.assert() {
-                Raised::Assert
-            } else if cause.module() {
-                Raised::Module
-            } else {
-                Raised::Error
-            },
+            raised: Raised::of_kind(cause.raised()),
             keep_call_stack,
         }),
         V::TemporalError { property, failure } => Verdict::Error(EvalError::Temporal {
@@ -1584,13 +1558,7 @@ fn verdict(
                                 };
                                 crate::outcome::Failure::Next {
                                     action,
-                                    raised: if cause.assert() {
-                                        Raised::Assert
-                                    } else if cause.module() {
-                                        Raised::Module
-                                    } else {
-                                        Raised::Error
-                                    },
+                                    raised: Raised::of_kind(cause.raised()),
                                     stage,
                                 }
                             }

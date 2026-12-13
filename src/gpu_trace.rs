@@ -117,7 +117,11 @@ pub fn settled_by_trace(meta: &ModelMeta, verdict: &Verdict) -> bool {
 /// evaluation error. The lowest is that first one where the model fails with one code only
 /// and checks no pruned state
 pub fn first_failure_unsettled(meta: &ModelMeta, verdict: &Verdict) -> bool {
-    invariant_failure(verdict) && (!meta.inv_one_code || meta.pruned.codes().is_some())
+    invariant_failure(verdict)
+        && warpspec_abi::check_order::invariant_needs_order(
+            meta.inv_one_code,
+            meta.pruned.codes().is_some(),
+        )
 }
 
 /// Whether `verdict` is an invariant's error on a successor whose exit TLC's replay of the

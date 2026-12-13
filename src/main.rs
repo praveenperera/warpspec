@@ -1287,7 +1287,7 @@ mod tests {
             replay: Some(0),
             view: false,
             level_overflow: false,
-            settles: crate::cuda::Settles::Gpu,
+            settles: crate::cuda::Settles::Proven,
         };
         let refused = Stop::new(
             StopKind::Usage,

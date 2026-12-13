@@ -1310,24 +1310,14 @@ pub fn stage(
     // a level that failed more than one way goes to the CPU runner, which replays it in TLC's
     // order: an overflow beside the invariant its level failed may be an error TLC raises,
     // which every layout raises, rather than a value a wider layout holds
-    let overflow_unsettled = ran
-        .stop
-        .as_ref()
-        .is_some_and(|stop| crate::outcome::gpu_capacity_invalidates_verdict(&model.meta, stop));
-    // and so does an invariant's error whose exit TLC's replay of the step decides
-    let ambiguous = crate::cuda::same_level(&verdict, level_overflow)
-        || gpu_trace::replay_unsettled(&verdict, opts.simulate.is_some())
-        || ran
-            .stop
-            .as_ref()
-            .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop));
-    let settles = if overflow_unsettled {
-        crate::cuda::Settles::CpuAfterOverflow
-    } else if ambiguous || gpu_trace::first_failure_unsettled(&model.meta, &verdict) {
-        crate::cuda::Settles::Cpu
-    } else {
-        crate::cuda::Settles::Gpu
-    };
+    let settles = crate::cuda::settlement(
+        &model.meta,
+        ran.stop.as_ref(),
+        &verdict,
+        level_overflow,
+        opts.simulate.is_some(),
+    );
+    let ambiguous = settles.requires_order();
     // the CPU runner, rerun for the trace, settles the failure among those the GPU's last
     // level found, in TLC's order; the report keeps Metal as the backend that ran the search
     let to_cpu_trace = |verdict: Verdict| {
@@ -1604,7 +1594,7 @@ fn simulate(
                         view: model.meta.view,
                         // a simulation stops at its behavior's first failure
                         level_overflow: false,
-                        settles: crate::cuda::Settles::Gpu,
+                        settles: crate::cuda::Settles::Proven,
                     }));
                 }
                 note_to(

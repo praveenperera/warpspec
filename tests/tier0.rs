@@ -2306,3 +2306,85 @@ fn an_incomplete_initial_state_exits_255_with_partial_state_and_no_totals() {
         );
     }
 }
+
+/// Default-mode (`Ints::Default`, without `--tlc-ints`) cold CPU checking of 32-bit integer
+/// overflow in `Next`, `CONSTRAINT`, and `ACTION_CONSTRAINT` agrees with the compiled pipeline
+/// on TLC's exit 255 (`EvalError::Next { raised: Raised::Module, .. }`) instead of aborting
+/// with `StopKind::Runner` disagreement
+#[test]
+fn default_cold_cpu_32bit_overflow_in_next_and_constraints_exits_255() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "NextAddOvf",
+            "---- MODULE NextAddOvf ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 2147483647\nNext == x' = x + 1\n====\n",
+            "INIT Init\nNEXT Next\n",
+            1usize,
+            false,
+        ),
+        (
+            "NextMulOvf",
+            "---- MODULE NextMulOvf ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 1073741824\nNext == x' = x * 2\n====\n",
+            "INIT Init\nNEXT Next\n",
+            1usize,
+            false,
+        ),
+        (
+            "NextNegOvf",
+            "---- MODULE NextNegOvf ----\nEXTENDS Integers\nVARIABLE x\nInit == x = -2147483647 - 1\nNext == x' = -x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            1usize,
+            false,
+        ),
+        (
+            "ConstraintOvf",
+            "---- MODULE ConstraintOvf ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 2147483647\nC == (x + 1) > 0\n====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+            2usize,
+            true,
+        ),
+        (
+            "ActionConstraintOvf",
+            "---- MODULE ActionConstraintOvf ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 2147483647\nNext == x' = x\nAC == (x' + 1) > 0\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n",
+            2usize,
+            true,
+        ),
+    ];
+
+    for (name, tla, cfg, want_trace_len, want_pruned) in cases {
+        let spec_path = dir.path().join(format!("{name}.tla"));
+        let cfg_path = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(&spec_path, tla).expect("write spec");
+        std::fs::write(&cfg_path, cfg).expect("write cfg");
+        let spec = spec_path.to_str().unwrap();
+        let cfg = cfg_path.to_str().unwrap();
+
+        for backend in ["auto", "interp", "jit"] {
+            let out = tier0(&[
+                "check",
+                spec,
+                cfg,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--cpu-backend",
+                backend,
+            ])
+            .output()
+            .expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{name} {backend}: {v}");
+            assert_eq!(out.status.code(), Some(255), "{at}");
+            assert_eq!(v["exit_code"], 255, "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            assert_eq!(v["error"]["action"], "Next", "{at}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), want_trace_len, "{at}");
+            if want_pruned {
+                assert_eq!(trace[1]["pruned"], true, "{at}");
+            }
+        }
+    }
+}

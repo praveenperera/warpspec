@@ -1465,17 +1465,12 @@ pub(crate) const SPEC_ERRORS: u64 = ERR_DEADLOCK | ERR_INVARIANT | ERR_ENCODING;
 /// Authoritative unordered level precedence: `Deadlock` > `Invariant` > `Overflow`.
 #[inline]
 pub(crate) fn rank_safety_cause<P: Spec>(err: u64, inv: u32) -> Result<Option<Cause>> {
-    Ok(if err & ERR_DEADLOCK != 0 {
-        Some(Cause::Deadlock)
-    } else if err & ERR_INVARIANT != 0 {
-        Some(Cause::Invariant {
-            code: inv,
-            failure: parse_inv_failure::<P>(inv)?,
-        })
-    } else if err & ERR_ENCODING != 0 {
-        Some(Cause::Overflow)
-    } else {
-        None
+    use warpspec_abi::CheckerCauseKind;
+    Ok(match warpspec_abi::check_order::level_cause(err) {
+        Some(CheckerCauseKind::Deadlock) => Some(Cause::Deadlock),
+        Some(CheckerCauseKind::Invariant) => Some(Cause::Invariant { code: inv, failure: parse_inv_failure::<P>(inv)? }),
+        Some(CheckerCauseKind::EncodingOverflow) => Some(Cause::Overflow),
+        None => None,
     })
 }
 
@@ -1602,10 +1597,7 @@ pub(crate) fn settle_level_stop<P: Spec>(
             found.stop.check::<P>(err, inv).map_err(|e| with_replay(e, found.stop, found.replay))
         }
         StopReplay::TooLarge => {
-            let ambiguous_kind =
-                (err & SPEC_ERRORS).count_ones() > 1 || (err & ERR_TABLE_FULL != 0);
-            let ambiguous_inv = (err & ERR_INVARIANT != 0) && multi_inv;
-            Err(RecountLimit::new(ambiguous_kind || ambiguous_inv).into())
+            Err(RecountLimit::new(warpspec_abi::check_order::recount_ambiguous(err, multi_inv)).into())
         }
         StopReplay::NoFailure => {
             crate::progress::stopped(None);
@@ -1848,47 +1840,7 @@ pub(crate) const fn deadlock_on_simulation(n: u32, kept_empty: bool, deadlock: b
     (n == 0 || kept_empty) && deadlock
 }
 
-/// One kind of failure accumulated under `--continue`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ContinueFailure {
-    /// A state whose `invariants_hold` code is this nonzero code.
-    Invariant(u32),
-    /// A state with a successor outside the state encoding or raising an evaluation error.
-    Overflow,
-    /// A state with no successor when deadlock checking is enabled.
-    Deadlock,
-}
-
-/// Whether TLC's `-continue` stops at a failure of this kind (any except a false invariant).
-#[inline(always)]
-pub(crate) fn is_continue_fatal(f: ContinueFailure) -> bool {
-    match f {
-        ContinueFailure::Invariant(code) => is_fatal_invariant(code),
-        ContinueFailure::Overflow | ContinueFailure::Deadlock => true,
-    }
-}
-
-/// Report and exit-code precedence rank for `--continue`:
-/// false invariants in cfg order < invariant eval errors < invariant encoding overflows <
-/// successor encoding overflow < deadlock.
-#[inline(always)]
-pub(crate) fn rank_continue(f: ContinueFailure) -> (u8, u32) {
-    match f {
-        ContinueFailure::Invariant(code) => {
-            let index = code & warpspec_abi::INV_CODE_MASK;
-            let class = if code & warpspec_abi::INV_OVERFLOW != 0 {
-                2
-            } else if code & warpspec_abi::INV_EVAL_ERROR != 0 {
-                1
-            } else {
-                0
-            };
-            (class, index)
-        }
-        ContinueFailure::Overflow => (3, 0),
-        ContinueFailure::Deadlock => (4, 0),
-    }
-}
+pub(crate) use warpspec_abi::check_order::{ContinueFailure, is_continue_fatal, rank_continue};
 
 // ---------------------------------------------------------------------------
 // Unified TLC stop-totals accounting

@@ -924,14 +924,7 @@ fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> Option<Ac
     crate::generated::action_fail::<P>(s, t, bits)
 }
 
-/// A state's successor that is not kept and fails: a pruned one whose check failed, at its
-/// place among the successors TLC generates and with its code, or the first that failed to
-/// evaluate
-#[derive(Clone, Copy)]
-enum Other {
-    Pruned(u64, u32),
-    Failed(u64),
-}
+use warpspec_abi::check_order::OtherSuccessor as Other;
 
 /// A state's failing successors that are not kept, in the order TLC generates them
 struct Others<'a> {
@@ -943,17 +936,12 @@ impl Others<'_> {
     /// The next of them TLC generates before its `g`th successor; a pruned slot reports its
     /// codes before a slot too wide to count reports its failure
     fn before(&mut self, g: u64) -> Option<Other> {
-        match (self.pruned.first().copied(), self.failed) {
-            (Some((at, code)), f) if at < g && f.is_none_or(|f| at <= f) => {
-                self.pruned = &self.pruned[1..];
-                Some(Other::Pruned(at, code))
-            }
-            (_, Some(f)) if f < g => {
-                self.failed = None;
-                Some(Other::Failed(f))
-            }
-            _ => None,
+        let event = Other::before(g, self.pruned.first().copied(), self.failed)?;
+        match event {
+            Other::Pruned(..) => self.pruned = &self.pruned[1..],
+            Other::Failed(_) => self.failed = None,
         }
+        Some(event)
     }
 }
 
