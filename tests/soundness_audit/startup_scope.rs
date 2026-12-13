@@ -338,6 +338,28 @@ Inv == x = 0 /\ C = 5"#;
     }
 }
 
+/// The invariant is a startup value even when a substitution inside it is not
+#[test]
+fn constant_invariants_keep_their_startup_register_reads() {
+    for (decl, name) in [("CONSTANT C", "C"), ("F == 0", "F")] {
+        let cfg = format!("CONSTANT {name} <- D\n{INV_CFG}");
+        for (expected, exit) in [(0, 0), (5, 151)] {
+            let body = format!(
+                "{decl}\nD == TLCGetOrDefault(\"s:k\", 0)\nASSUME TLCSet(\"s:k\", 5)\nInv == {name} = {expected}"
+            );
+            for backend in BACKENDS.into_iter().chain(["interp"]) {
+                let v = register_case(backend, &body, &cfg, exit);
+                if exit == 0 {
+                    assert_eq!(counts(&v), (1, 2, 1), "{v}");
+                } else {
+                    assert_eq!(v["error"]["kind"], "config", "{v}");
+                    assert!(v["trace"].is_null() && v["stats"].is_null(), "{v}");
+                }
+            }
+        }
+    }
+}
+
 /// A replacement runs its body even if its own slot has already stored a draw
 #[test]
 fn the_last_replacement_draw_is_kept() {
@@ -372,6 +394,72 @@ fn the_last_replacement_draw_is_kept() {
                 "{text}"
             );
         }
+    }
+}
+
+/// TLC stores the target at a substitution, but not a dependency whose slot is later
+#[test]
+fn startup_keeps_only_the_selected_definition() {
+    use crate::support::write_module;
+    for (defs, subst, expected) in [
+        (
+            "EXTENDS Ext, Naturals\nCONSTANT C\nVARIABLE x\nASSUME PrintT(G)",
+            "C <- G",
+            "749170",
+        ),
+        (
+            "EXTENDS TLC, Naturals\nVARIABLE x\nF == 1\nA == RandomElement(1..1000000)\nG == A\nASSUME PrintT(<<A, G>>)",
+            "F <- G",
+            "<<749170, 730700>>",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_module(
+            dir.path(),
+            "Ext",
+            "EXTENDS TLC, Naturals\nG == RandomElement(1..1000000)",
+        );
+        let tla = format!("---- MODULE M ----\n{defs}\nInit == x = 0\nNext == UNCHANGED x\n====\n");
+        write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            &format!("CONSTANT {subst}\n{NO_INV_CFG}"),
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, text) = tlc(dir.path(), backend, &["-seed", "7", "M"]);
+            assert_eq!(code, Some(0), "{backend}: {text}");
+            assert!(
+                text.lines().any(|line| line == expected),
+                "{backend}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 1 distinct states found, 0 states left on queue."
+                ),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_substituted_draw_in_a_constant_invariant_runs_before_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = register_spec("CONSTANT C\nD == RandomElement(1..1000000)\nInv == C = 730700");
+    write_spec(
+        dir.path(),
+        "M",
+        &tla,
+        &format!("CONSTANT C <- D\n{INV_CFG}"),
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, text) = tlc(dir.path(), backend, &["-seed", "7", "M"]);
+        assert_eq!(code, Some(151), "{backend}: {text}");
+        assert!(
+            text.contains("The invariant of Inv is equal to FALSE"),
+            "{text}"
+        );
     }
 }
 

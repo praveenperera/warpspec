@@ -617,7 +617,14 @@ fn shaped<'a>(
             Some(_) => leaf(cx).map(Shaped::plain),
             // a replacement reruns only its own body, not the definitions it reads
             None if g.startup.iter().any(|s| s == n) => {
-                // one the pass reaches first through this use is evaluated here, once
+                // a reference before the definition's slot belongs to this caller alone
+                if in_startup
+                    && g.startup_pending.borrow().contains(n)
+                    && !g.subst.contains_key(n)
+                    && let Some(body) = global_body(g, n)
+                {
+                    return g.nested(n, || shaped(g, cx, &None, body, d, true));
+                }
                 let first = if in_startup {
                     eval_one_startup(g, n, DefinitionSlot::Own)
                 } else {

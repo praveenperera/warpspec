@@ -18276,9 +18276,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// The value of `n`, which the cfg substitutes by `r`
     fn substituted_ident(&self, cx: &mut Cx, n: &str, r: &str) -> R<V> {
-        // a substitution observes current registers, not a pre-checker default or dropped write
+        // startup evaluates the substituted body in the enclosing definition's frame
+        // later register accesses must also observe the caller's current checker
         if let Some(d) = self.defs.get(r).filter(|d| d.params.is_empty())
-            && crate::startup::accesses_register(r, self)
+            && !self.consts.contains_key(r)
+            && !self.subst.contains_key(r)
+            && (self.read_builtins(|b| b.before_checker())
+                || crate::startup::accesses_register(r, self))
         {
             return self.ev(cx, &None, &d.body);
         }

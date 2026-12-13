@@ -450,8 +450,8 @@ fn compile_staged(
             let on_behaviors = |n: &&String| {
                 startup
                     .binding(&g, n)
-                    .constant_body()
-                    .is_none_or(|b| !matches!(startup_value(&g, b), Startup::Value(CV::Bool(true))))
+                    .value(&g)
+                    .is_none_or(|v| !matches!(v, Startup::Value(CV::Bool(true))))
             };
             if stateless && cfg.properties.iter().any(|n| on_behaviors(&n)) {
                 return Err(missing_init());
@@ -572,8 +572,8 @@ fn compile_staged(
     let mut on_steps = cfg.invariants.iter().any(|n| {
         startup
             .binding(&g, n)
-            .constant_body()
-            .is_none_or(|b| !matches!(startup_value(&g, b), Startup::Value(CV::Bool(true))))
+            .value(&g)
+            .is_none_or(|v| !matches!(v, Startup::Value(CV::Bool(true))))
     });
     for n in &cfg.properties {
         let d = cfg_def_written(&g, &cfg_written, n).ok_or_else(|| undefined("PROPERTY", n))?;

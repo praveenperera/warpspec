@@ -1119,7 +1119,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupKind::Substitute { constant, by, op } => {
-                match m.compute_startup(*op, DefinitionSlot::Own) {
+                match m.compute_startup(*op, DefinitionSlot::Replacement) {
                     Ok(()) => Ok(()),
                     Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
                     Err(f) => Err(Stop::Unsupported(format!(

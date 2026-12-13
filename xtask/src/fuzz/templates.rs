@@ -1655,6 +1655,29 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
 /// on it with its core EvalException before it reads any register
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
+    let slot = rng.below(30);
+    if slot < 3 {
+        let (feature, defs, invariants) = match slot {
+            0 => (
+                "pending_dependency",
+                "F == 1\nA == PrintT(\"A\")\nG == A",
+                vec![],
+            ),
+            1 => ("repeated_target", "G == PrintT(\"A\")\nF == 1", vec![]),
+            _ => (
+                "substituted_invariant",
+                "E == INSTANCE TLCExt\nG == E!TLCGetOrDefault(1, 0)\nF == 0\nASSUME TLCSet(1, 1)\nInv == F = 1",
+                vec!["Inv".to_string()],
+            ),
+        };
+        features.insert(feature);
+        let body = format!("VARIABLE x\n{defs}\nInit == x = 0\nNext == UNCHANGED x\n");
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&["F <- G".into()], &invariants, "", false),
+            features,
+        };
+    }
     if rng.chance(1, 16) {
         // reusing D's startup value instead of running C leaves 2 in the register
         let (key, feature) = *rng.pick(&[
@@ -2739,6 +2762,9 @@ mod tests {
                     "post_register",
                     "startup_default",
                     "substituted_default",
+                    "pending_dependency",
+                    "repeated_target",
+                    "substituted_invariant",
                     "numeric_init_branches",
                     "named_init_branches",
                     "numeric_substitution",

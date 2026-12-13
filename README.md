@@ -69,7 +69,7 @@ A parameterized `INSTANCE` can take operators as arguments. For example, `P(k, F
 
 Module-scoped config values apply when the Java operator has a different parameter count and TLC keeps the source definition. For example, `CONSTANT factorial = [Combinatorics] 7` assigns the function value itself. The `SequencesExt` replacement operators use Java string rules for strings and the module definitions for other sequences.
 
-With a configuration such as `F <- G`, the interpreter evaluates the replacement in the startup position of `F`. If `G` comes first, its body runs twice during startup. A direct read of `G` uses the last result. Each use of `F` evaluates the body of `G` again. For example, a print in that body can appear at startup and again during the search.
+With `F <- G`, a constant definition `G` runs in the startup position of `F`. If `G` comes first, its body runs twice during startup. A direct read of `G` uses the last result. A definition that `G` reads before its own position still runs at that position. Each use of `F` evaluates the body of `G` again. For example, a print in that body can appear at startup and again during the search.
 
 The interpreter treats operations that depend on model names, the current trace, or the run as state dependent. It also tracks random draws separately from register access. This limits when the interpreter can reuse a value or defer its evaluation.
 

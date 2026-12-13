@@ -66,8 +66,8 @@ pub(crate) fn check_invariants(
                 "the INVARIANT {n} takes arguments, and TLC requires one that takes none"
             )));
         }
-        if let Some(body) = startup.binding(g, n).constant_body() {
-            constant_value(g, "invariant", n, body)?;
+        if let Some(value) = startup.binding(g, n).value(g) {
+            constant_value("invariant", n, value)?;
             continue;
         }
         let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
@@ -109,11 +109,8 @@ pub(crate) fn check_init_next(
         }
         let val_target = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
         let given = |x: &str| cfg.constants.iter().any(|(c, _)| c == x);
-        let constant = given(val_target)
-            || startup
-                .binding(g, n)
-                .constant_body()
-                .is_some_and(|body| matches!(startup_value(g, body), Startup::Value(_)));
+        let constant =
+            given(val_target) || matches!(startup.binding(g, n).value(g), Some(Startup::Value(_)));
         if constant {
             return Err(config_error(format!(
                 "The {kind} {n} cannot be a constant."
@@ -161,8 +158,8 @@ pub(crate) fn check_specification(
     {
         return Err(config_error(format!("The value of {s} is equal to {v}")));
     }
-    if let Some(body) = startup.binding(g, s).constant_body() {
-        match startup_value(g, body) {
+    if let Some(value) = startup.binding(g, s).value(g) {
+        match value {
             Startup::Value(v) => {
                 return Err(config_error(format!("The value of {s} is equal to {v}")));
             }
@@ -239,8 +236,7 @@ pub(crate) fn check_constraints(
                     "TLC requires {what} not to take any argument, but one was given: {n}"
                 )));
             }
-            if let Some(body) = startup.binding(g, n).constant_body()
-                && let Startup::Value(c) = startup_value(g, body)
+            if let Some(Startup::Value(c)) = startup.binding(g, n).value(g)
                 && c != CV::Bool(true)
             {
                 return Err(has(&c));
@@ -602,7 +598,7 @@ pub(crate) fn spec_inits<'a>(
                             && (levels.get(r) == Some(&Level::Constant)
                                 || !above_constant(g, &d.body)) =>
                     {
-                        match startup_value(g, &d.body) {
+                        match definition_value(g, n, &d.body) {
                             Startup::Value(v) => Some(v),
                             _ => None,
                         }
@@ -720,7 +716,7 @@ pub(crate) enum StartupBinding<'a> {
     /// Built-in constant supplied via `<-`, stored directly as a value in `defns`
     Builtin(&'a Ast),
     /// Direct, unsubstituted constant-level definition TLC computes once at startup
-    ConstantDef(&'a Ast),
+    ConstantDef(&'a Def),
     /// Definition supplied via `<-` (`Other <- K`), stored as `K`'s `OpDefNode` and evaluated
     /// on states or behaviors rather than treated as a startup cfg value
     SubstitutedDef,
@@ -729,11 +725,26 @@ pub(crate) enum StartupBinding<'a> {
     StateDef,
 }
 
-impl<'a> StartupBinding<'a> {
-    /// The body TLC evaluates as a startup constant value, if any
-    pub(crate) fn constant_body(self) -> Option<&'a Ast> {
+/// The cfg reads a completed fold without repeating its body after checker creation
+fn definition_value(g: &Gen, n: &str, body: &Ast) -> Startup {
+    if let Some(value) = g.memo.borrow().get(n) {
+        return Startup::Value(value.clone());
+    }
+    if matches!(
+        g.startup_done.borrow().get(n),
+        Some(alias::StartupDef::Retry)
+    ) {
+        return Startup::Unknown;
+    }
+    startup_value(g, body)
+}
+
+impl StartupBinding<'_> {
+    /// The startup value of a cfg binding, absent for per-use definitions
+    pub(crate) fn value(self, g: &Gen) -> Option<Startup> {
         match self {
-            Self::Builtin(body) | Self::ConstantDef(body) => Some(body),
+            Self::Builtin(body) => Some(startup_value(g, body)),
+            Self::ConstantDef(d) => Some(definition_value(g, &d.name, &d.body)),
             Self::SubstitutedDef | Self::StateDef => None,
         }
     }
@@ -762,7 +773,7 @@ impl StartupScope<'_> {
         // TLC leaves a numeral or string literal a definition, which it evaluates on states
         let literal = matches!(d.body, Ast::Num(_) | Ast::Str(_));
         if !literal && d.params.is_empty() && level::Levels(g).name_bound(n) == Level::Constant {
-            StartupBinding::ConstantDef(&d.body)
+            StartupBinding::ConstantDef(d)
         } else {
             StartupBinding::StateDef
         }
@@ -803,8 +814,8 @@ pub(crate) fn check_properties<'c>(
         }
         // TLC checks at startup only a direct constant definition or built-in substitution;
         // a declared constant or a definition supplied via `<-` is checked on states
-        if let Some(body) = startup.binding(g, n).constant_body() {
-            if constant_value(g, "property", n, body)? {
+        if let Some(value) = startup.binding(g, n).value(g) {
+            if constant_value("property", n, value)? {
                 startup_true.insert(n.as_str());
             }
             continue;
@@ -830,15 +841,15 @@ pub(crate) fn check_properties<'c>(
             }
             // TLC computes each constant-level definition with no `<-` once, at startup, a
             // numeral or string too, and the walk reads that value
-            let body = match startup.binding(g, m) {
+            let value = match startup.binding(g, m) {
                 StartupBinding::StateDef if !startup.held.contains(m) => g
                     .defs
                     .get(m)
                     .filter(|d| d.params.is_empty() && matches!(d.body, Ast::Num(_) | Ast::Str(_)))
-                    .map(|d| &d.body),
-                b => b.constant_body(),
+                    .map(|d| startup_value(g, &d.body)),
+                b => b.value(g),
             }?;
-            match startup_value(g, body) {
+            match value {
                 Startup::Value(c) => Some(c),
                 _ => None,
             }
@@ -875,8 +886,8 @@ pub(crate) fn check_properties<'c>(
 /// Refuses the constant-level INVARIANT or PROPERTY `n` whose value TLC computed at startup
 /// and found not TRUE ("The invariant of Inv is equal to FALSE"), or failed to compute; true
 /// where it is TRUE
-pub(crate) fn constant_value(g: &Gen, what: &str, n: &str, body: &Ast) -> Result<bool> {
-    match startup_value(g, body) {
+fn constant_value(what: &str, n: &str, value: Startup) -> Result<bool> {
+    match value {
         Startup::Value(CV::Bool(true)) => Ok(true),
         // TLC holds any constant value in place of the definition and refuses one that is not
         // TRUE, a value that is no Boolean too
@@ -929,12 +940,21 @@ pub(crate) fn run_startup<'a>(
         .filter(|(_, d)| d.params.is_empty())
         .map(|(n, _)| n.clone())
         .collect();
-    let evaluate = |n: &str, slot: Option<DefinitionSlot>| {
+    let evaluate = |step: StartupStep<'_>| {
+        let (n, slot) = match step {
+            StartupStep::Substitute { by } => (by, DefinitionSlot::Replacement),
+            StartupStep::Define { name, slot, .. } => (name, slot),
+        };
+        // a slot stores only its target. Dependencies later in the walk stay pending
+        g.startup_pending.borrow_mut().remove(n);
+        if matches!(step, StartupStep::Define { compute: false, .. }) {
+            return Ok(());
+        }
         g.builtins.set_startup(true);
-        g.builtins.set_substituting(slot.is_none());
-        let shaped = slot.is_some_and(|slot| {
-            alias::eval_one_startup(g, n, slot).is_some() || g.startup_done.borrow().contains_key(n)
-        });
+        g.builtins
+            .set_substituting(matches!(step, StartupStep::Substitute { .. }));
+        let shaped = alias::eval_one_startup(g, n, slot).is_some()
+            || g.startup_done.borrow().contains_key(n);
         let evaluated = if shaped {
             matches!(
                 g.startup_done.borrow().get(n),
@@ -953,29 +973,11 @@ pub(crate) fn run_startup<'a>(
         g.builtins.set_startup(false);
         check_startup_writes(g, n, evaluated)
     };
-    let run = |steps: &[StartupStep<'_>]| -> Result<()> {
-        for step in steps {
-            let (n, compute, slot) = match *step {
-                StartupStep::Substitute { by } => (by, true, None),
-                StartupStep::Define {
-                    name,
-                    compute,
-                    slot,
-                } => (name, compute, Some(slot)),
-            };
-            // TLC keeps the value of the definition it computes here from now on
-            g.startup_pending.borrow_mut().remove(n);
-            if compute {
-                evaluate(n, slot)?;
-            }
-        }
-        Ok(())
-    };
-    run(&ext)?;
+    ext.into_iter().try_for_each(evaluate)?;
     if !option_scopes.is_empty() {
         run_option_startup(g, option_scopes, opt_gens)?;
     }
-    run(&root)?;
+    root.into_iter().try_for_each(evaluate)?;
     g.startup_pending.borrow_mut().clear();
     g.builtins.check_draw_order().map_err(|m| eyre!(m))?;
     Ok(per_use)
