@@ -1429,7 +1429,6 @@ fn run(
         return Ok(Some(verdict(
             r.verdict,
             &r.stats,
-            opts.generator.ints,
             opts.no_trace,
         )));
     }

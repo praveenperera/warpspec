@@ -1608,7 +1608,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        Effect, EvalError, GenFailure, GenMeta, OverflowAt, Verdict, confirmed_refusal,
+        Effect, EvalError, GenFailure, GenMeta, Ints, OverflowAt, Verdict, confirmed_refusal,
         generator_failure, hex, init_overflow, lowering_hash, matches_running_exe,
     };
 
