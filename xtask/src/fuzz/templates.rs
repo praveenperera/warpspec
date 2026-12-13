@@ -321,6 +321,17 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         );
         names.push(name);
     }
+    if class == KeyClass::Int
+        && !features.contains("domain_drop")
+        && features.contains("override_merge")
+    {
+        features.insert("domain_gap");
+        let _ = writeln!(
+            body,
+            "Gap == /\\ f' = [k \\in DOMAIN f \\ {{1}} |-> f[k]] /\\ UNCHANGED n"
+        );
+        names.push("Gap".into());
+    }
     let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
     let _ = writeln!(
         body,
@@ -373,6 +384,15 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         }
     }
     let mut cfg_invs = vec!["TypeOK".to_string()];
+    if class == KeyClass::Int
+        && keys.len() == 2
+        && !features.contains("domain_drop")
+        && !features.contains("domain_gap")
+    {
+        features.insert("sequence_domain");
+        let _ = writeln!(body, "Length == Len(f) = Cardinality(DOMAIN f)");
+        cfg_invs.push("Length".into());
+    }
     let bag_case = match rng.below(16) {
         0 => Some((
             "nested_bags",
@@ -1884,6 +1904,8 @@ mod tests {
             "tuple_ne",
             "record_ne",
             "domain_drop",
+            "domain_gap",
+            "sequence_domain",
             "nested_bags",
             "bare_bags",
             "bag_lookup",

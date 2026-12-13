@@ -227,6 +227,9 @@ const MIN_UNBOUNDED_SEQ: usize = 8;
 /// the variable as a sequence
 pub const SEQ_TAG: &str = "[seq]";
 
+/// A stored function can have a domain other than 1..n
+pub const MAP_TAG: &str = "[map]";
+
 /// Where a value is stored, which bounds how wide a sequence there may grow
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {
@@ -799,25 +802,33 @@ impl Ty {
                 &shaped
             }
         };
+        // an empty function has no initial images, so Next must supply their type below
+        let needs_map = extra.contains_key(&format!("{path}{MAP_TAG}"))
+            && !promote.stay.contains(&Widening::Map(path.into()))
+            && vals.iter().any(|v| match v {
+                CV::Tup(xs) => !xs.is_empty(),
+                CV::Fun(kv) => !kv.is_empty(),
+                _ => false,
+            });
         let Some(first) = vals.first() else {
             return Err(format!("{path}: Init gives it no value"));
         };
         if matches!(first, CV::Fun(_) | CV::Tup(_))
-            && !promote.stay.contains(path)
+            && !promote.stay.contains(&Widening::Enum(path.into()))
             && more(path).iter().any(|v| v.graph().is_none())
         {
             // Next stores a value that is no function, such as `NULL`, where Init gives
             // functions: an enum of every value, which widens like any other
-            promote.made.insert(path.to_string());
+            promote.made.insert(Widening::Enum(path.into()));
             return Ok(atoms(path, vals.to_vec()));
         }
         Ok(match first {
             CV::Int(_) if vals.iter().all(|v| matches!(v, CV::Int(_))) => {
                 let stored = more(path);
-                if !promote.stay.contains(path) && stored.iter().any(|v| !matches!(v, CV::Int(_))) {
+                if !promote.stay.contains(&Widening::Enum(path.into())) && stored.iter().any(|v| !matches!(v, CV::Int(_))) {
                     // Next stores values of other kinds too, such as a string standing for
                     // no value: an enum of every value, which widens like any other
-                    promote.made.insert(path.to_string());
+                    promote.made.insert(Widening::Enum(path.into()));
                     return Ok(atoms(path, vals.to_vec()));
                 }
                 let ints = || vals.iter().map(|v| v.as_int().unwrap());
@@ -863,7 +874,7 @@ impl Ty {
             // its elements' type widens from what Next appends, and its length is bounded by
             // an invariant or CONSTRAINT, or else by what one word holds
             CV::Tup(_)
-                if vals.iter().all(|v| matches!(v, CV::Tup(_)))
+                if !needs_map && vals.iter().all(|v| matches!(v, CV::Tup(_)))
                     && (vals.iter().any(|v| !matches!(v, CV::Tup(x) if !x.is_empty() && x.len() == first_len(vals)))
                         || !more(&format!("{path}{SEQ_TAG}")).is_empty()) =>
             {
@@ -900,7 +911,11 @@ impl Ty {
                 // its values share one inferred type, so a value any key gets widens them all
                 let graphs: Vec<Vec<(CV, CV)>> = vals.iter().map(|v| v.graph().ok_or_else(|| format!("{path}: mixed initial values"))).collect::<R<_>>()?;
                 let dom: Vec<CV> = graphs[0].iter().map(|(k, _)| k.clone()).collect();
-                if graphs.iter().any(|g| !g.iter().map(|(k, _)| k).eq(dom.iter())) {
+                let varying = graphs.iter().any(|g| !g.iter().map(|(k, _)| k).eq(dom.iter()));
+                if needs_map && (!varying || vals.iter().all(|v| matches!(v, CV::Tup(_)))) {
+                    promote.made.insert(Widening::Map(path.into()));
+                }
+                if needs_map || varying {
                     // domains that differ between initial states, as a bag's or a zero-based
                     // sequence's do: a map over every key Init gives, widened by the keys Next
                     // stores, its values sharing one inferred type
@@ -2141,14 +2156,22 @@ impl Layout {
     }
 }
 
-/// Which integer leaves `Ty::infer` types as an enum of the other kinds of values Next
-/// stores there, by path such as `r.val` or `f[_]`
+/// A change of representation that can make other operations impossible to stage
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Widening {
+    /// A leaf also assigned values of other kinds
+    Enum(String),
+    /// A tuple or sequence assigned a function with a runtime domain
+    Map(String),
+}
+
+/// Representation changes by inferred path such as `r.val` or `f[_]`
 #[derive(Clone, Debug, Default)]
 pub struct Promotion {
-    /// Leaves that stay integers, storing another kind there stopping the run as an overflow
-    pub stay: BTreeSet<String>,
-    /// Leaves typed as such an enum
-    pub made: BTreeSet<String>,
+    /// Changes that failed to generate, leaving the original runtime checks in force
+    pub stay: BTreeSet<Widening>,
+    /// Changes made in this pass
+    pub made: BTreeSet<Widening>,
     /// Inferred universes, by tag, held to the integer room Init gives them (see `cv::IntRoom`)
     pub held: BTreeSet<String>,
 }

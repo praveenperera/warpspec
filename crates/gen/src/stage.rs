@@ -4591,6 +4591,14 @@ fn set_key(ws: &[(String, u64)]) -> String {
         .join(",")
 }
 
+/// Start with Init keys and widen from map stores without including unused sequence slots
+fn want_map(path: &str) {
+    want(
+        &Univ::tagged(vec![], format!("{path}{}", crate::ty::MAP_TAG)),
+        &CV::Bool(true),
+    );
+}
+
 /// The tag under which a stored value whose shape an inferred type at `path` lacks is filed
 /// (`WIDEN`), so `Ty::infer` types that path from Init's values and those shapes together
 pub fn shape_tag(path: &str) -> String {
@@ -4602,6 +4610,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// variable `path`, whose domain differs from the type's: a tuple of another length or a
     /// record with other fields, which Init's values did not show
     pub fn want_shape(&self, path: &str, t: &Ty, lay: &Lay, v: &V) {
+        // a runtime domain can lose an interior key even when Init gives only tuples
+        if matches!(t, Ty::Fun(_) | Ty::Seq { .. }) && matches!(v, V::Map { .. }) {
+            want_map(path);
+            return;
+        }
         type SubField<'t> = (String, &'t Ty, Option<&'t Lay>);
         let (keys, sub): (Vec<CV>, Vec<SubField<'_>>) = match t {
             Ty::Rec(fs) => {
@@ -4644,6 +4657,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ty::Seq { elem, .. } => {
                 if let Some(g) = graph(v) {
+                    if !g
+                        .iter()
+                        .enumerate()
+                        .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1))
+                    {
+                        want_map(path);
+                    }
                     for (_, x) in &g {
                         self.want_shape(&format!("{path}[_]"), elem, lay, x);
                     }
