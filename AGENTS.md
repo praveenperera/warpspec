@@ -56,7 +56,7 @@ place left open somewhere else.
 
 ## Before a release
 
-- Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/6` for
+- Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/18` for
   each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse.

@@ -209,6 +209,22 @@ are counted but do not fail the check (`--verbose` lists them). Blockers left fo
 rename and fold sit in `KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The check also
 fails when a listed blocker is gone, so the list only shrinks.
 
+## Select soundness tests
+
+```bash
+python3 scripts/ci_tests.py fast-audit
+cargo xtask select-audit --base origin/master > modules.txt
+python3 scripts/ci_tests.py affected-audit modules.txt
+```
+
+The selector compares the base commit with HEAD, including both paths of renames.
+It prints sorted, distinct module names. It checks every mapping against the Rust
+declarations in `tests/soundness_audit.rs`. An unknown source path or module stops
+the command. Documentation and automation changes can give an empty selection.
+Run the affected tests only after the selector succeeds. CI always runs the fast
+checks for evaluation errors, trace values, state counts and repeated effects.
+The nightly workflow runs all 18 shards and the TLC differential campaigns.
+
 ## Publishing to crates.io
 
 `cargo xtask publish` publishes, in `cargo xtask publish-order`'s order, every crate version
@@ -217,7 +233,7 @@ crates.io trusted publishing. Outside GitHub Actions (`GITHUB_ACTIONS` is not `t
 without `--dry-run` or `--allow-new` fails before it reads crates.io.
 
 `--allow-new` is only for a crate's first version, which trusted publishing can't create
-(`docs/releasing.md`). Run outside CI with a token, it publishes crates crates.io has never seen
+(`docs/releasing.md`). Before the workspace version bump, keep the new crate and its internal pins at the last published version. Run outside CI with a token, it publishes crates crates.io has never seen
 and skips versions crates.io already has. If any crate crates.io already has lacks this version,
 it fails naming those crates before publishing anything, since new versions of existing crates
 go up only from the release workflow. In CI, a crate crates.io has never seen fails the run
@@ -256,7 +272,7 @@ file. It hashes each archive in `--archives-dir` (every file except `SHA256SUMS.
 Parsing rejects a record that couldn't describe a real release. That covers malformed JSON, an
 unknown or missing field, a schema other than 1, a SHA or digest that isn't lowercase hex of
 full length, a malformed version or time, an archive name that is a path or a checksum file,
-an archive or workflow listed twice, and a repeated JSON key. It also covers `total_shards` 0,
+an archive or workflow listed twice, and a repeated JSON key. It also covers any `total_shards` other than 18,
 a shard index outside `1..=total_shards` or listed twice, a shard marked `passed` with failed
 tests, and an unfinished workflow run or an unknown conclusion, status or hardware check.
 
@@ -274,6 +290,10 @@ tests, and an unfinished workflow run or an unknown conclusion, status or hardwa
   or the directory holds an archive the record doesn't list. `SHA256SUMS.txt` and each archive's
   `.sha256`, when present, must list each archive exactly once with the hash of its bytes on
   disk, not the hash the record or the other checksum file claims
+
+Both tag and manual publication require `release-record.json` on the release.
+The workflow supplies `--archives-dir` and confirms each run against GitHub.
+See [Releasing](../docs/releasing.md) for the draft upload procedure.
 
 Flags can only make the policy stricter. `--report out.json` also writes the verdict and each
 violation, tagged with its `kind`, as JSON.

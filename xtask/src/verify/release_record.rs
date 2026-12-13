@@ -36,8 +36,8 @@ pub const SUMS_FILE: &str = "SHA256SUMS.txt";
 /// The suffix of the per-archive checksum file the release uploads beside each archive
 pub const SIDECAR_SUFFIX: &str = ".sha256";
 
-// scripts/ci_tests.py partitions the release audit into exactly six jobs
-const AUDIT_SHARDS: u32 = 6;
+// scripts/ci_tests.py partitions the release audit into exactly 18 jobs
+const AUDIT_SHARDS: u32 = 18;
 
 // serde's derived structs also accept positional arrays; require a map before
 // forwarding to the derived reader, preserving duplicate keys for it to reject
@@ -584,7 +584,7 @@ struct RawShardInventory {
     shards: Vec<ShardResult>,
 }
 
-/// The soundness-audit shards a run reported: six shards and at most one result
+/// The soundness-audit shards a run reported: 18 shards and at most one result
 /// per index in `1..=total_shards`, none of them `passed` with a failed test
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawShardInventory", into = "RawShardInventory")]
@@ -1807,15 +1807,10 @@ mod tests {
                 {"name": "FuzzTLA stock matrix", "run_id": 13, "attempt": 1, "head_sha": COMMIT, "conclusion": "success"}
             ],
             "soundness_audit": {
-                "total_shards": 6,
-                "shards": [
-                    {"index": 1, "passed": 40, "failed": 0, "status": "passed"},
-                    {"index": 2, "passed": 41, "failed": 0, "status": "passed"},
-                    {"index": 3, "passed": 39, "failed": 0, "status": "passed"},
-                    {"index": 4, "passed": 38, "failed": 0, "status": "passed"},
-                    {"index": 5, "passed": 37, "failed": 0, "status": "passed"},
-                    {"index": 6, "passed": 36, "failed": 0, "status": "passed"}
-                ]
+                "total_shards": AUDIT_SHARDS,
+                "shards": (1..=AUDIT_SHARDS).map(|index| json!({
+                    "index": index, "passed": 40, "failed": 0, "status": "passed"
+                })).collect::<Vec<_>>()
             },
             "comparisons": {
                 "tlc_suite": counts(300),
@@ -1996,7 +1991,7 @@ mod tests {
             [
                 Violation::ShardMissing {
                     index: 2,
-                    total_shards: NonZeroU32::new(6).unwrap()
+                    total_shards: NonZeroU32::new(AUDIT_SHARDS).unwrap()
                 },
                 Violation::ShardNotPassed {
                     index: 3,
@@ -2040,11 +2035,11 @@ mod tests {
             ),
             (
                 json!([shard(0), shard(1), shard(2)]),
-                "shard 0 is outside 1..=6",
+                "shard 0 is outside 1..=18",
             ),
             (
-                json!([shard(1), shard(2), shard(7)]),
-                "shard 7 is outside 1..=6",
+                json!([shard(1), shard(2), shard(19)]),
+                "shard 19 is outside 1..=18",
             ),
             (
                 json!([{"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
@@ -2070,7 +2065,7 @@ mod tests {
         let err = parse(&v).unwrap_err();
         assert!(err.contains("not total_shards 0"), "{err}");
         v["soundness_audit"] = json!({"total_shards":1, "shards":[shard(1)]});
-        assert!(parse(&v).unwrap_err().contains("needs 6 shards, not 1"));
+        assert!(parse(&v).unwrap_err().contains("needs 18 shards, not 1"));
     }
 
     #[test]

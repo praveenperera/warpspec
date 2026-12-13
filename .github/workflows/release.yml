@@ -47,9 +47,10 @@
 # archives, then pack and install the npm packages and run warpspec through them, and install
 # warpspec from the packaged crates, without uploading or publishing anything.
 #
-# Tag pushes also run all six soundness_audit shards (.github/workflows/soundness-audit.yml)
+# Tag pushes also run all 18 soundness_audit shards (.github/workflows/soundness-audit.yml)
 # beside the archive builds and gate publishing the GitHub release, npm and crates.io on them.
-# Pull requests and manual npm/crates republish runs skip soundness_audit.
+# Both publication paths require release-record.json on the draft or published release.
+# See docs/releasing.md for the handoff after archive upload.
 
 name: Release
 
@@ -83,6 +84,8 @@ on:
       - crates/**
       - xtask/src/package_smoke.rs
       - xtask/src/publish.rs
+      - xtask/src/verify/release_record.rs
+      - scripts/verify_release_runs.py
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:
@@ -104,6 +107,8 @@ jobs:
   # the crates and the npm packages must carry one version, and on a tag or a manual run,
   # the tag's
   check-versions:
+    outputs:
+      candidate: ${{ steps.commit.outputs.sha }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -111,6 +116,9 @@ jobs:
           # qualified, since checkout prefers a branch over a tag with the same name
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
+
+      - id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Check the versions
         env:
@@ -254,17 +262,16 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/archive"
           tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/archive"
-          for bin in "$RUNNER_TEMP/archive/warpspec"; do
-            newest="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)"
-            echo "$(basename "$bin"): newest glibc symbol $newest"
-            test "$(printf '%s\n2.28\n' "$newest" | sort -V | tail -n 1)" = 2.28
-            needed="$(objdump -p "$bin" | awk '$1 == "NEEDED" { print $2 }')"
-            echo "$needed"
-            if grep -Ev '^(libc|libm|libdl|libpthread|librt|libgcc_s|ld-linux-(x86-64|aarch64))\.so\.[0-9]+$' <<< "$needed"; then
-              echo "$bin links a library outside glibc" >&2
-              exit 1
-            fi
-          done
+          bin="$RUNNER_TEMP/archive/warpspec"
+          newest="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)"
+          echo "$(basename "$bin"): newest glibc symbol $newest"
+          test "$(printf '%s\n2.28\n' "$newest" | sort -V | tail -n 1)" = 2.28
+          needed="$(objdump -p "$bin" | awk '$1 == "NEEDED" { print $2 }')"
+          echo "$needed"
+          if grep -Ev '^(libc|libm|libdl|libpthread|librt|libgcc_s|ld-linux-(x86-64|aarch64))\.so\.[0-9]+$' <<< "$needed"; then
+            echo "$bin links a library outside glibc" >&2
+            exit 1
+          fi
 
       # Apple silicon kills an unsigned binary, so check the linker's ad-hoc signature
       # survived the strip, and that each binary links only system libraries
@@ -277,16 +284,15 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/archive"
           tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/archive"
-          for bin in "$RUNNER_TEMP/archive/warpspec"; do
-            if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
-              codesign --verify --strict "$bin"
-            fi
-            otool -L "$bin"
-            if otool -L "$bin" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
-              echo "$bin links a library outside the system" >&2
-              exit 1
-            fi
-          done
+          bin="$RUNNER_TEMP/archive/warpspec"
+          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
+            codesign --verify --strict "$bin"
+          fi
+          otool -L "$bin"
+          if otool -L "$bin" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "$bin links a library outside the system" >&2
+            exit 1
+          fi
 
       - name: Extract the archive
         if: runner.os == 'Windows'
@@ -304,14 +310,13 @@ jobs:
           vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
           dumpbin="$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | head -n 1 | tr -d '\r')"
           dumpbin="$(cygpath -u "$dumpbin")"
-          for bin in "$RUNNER_TEMP/archive/warpspec.exe"; do
-            deps="$("$dumpbin" -nologo -dependents "$bin" | tr -d '\r')"
-            echo "$deps"
-            if grep -iE '^[[:space:]]+(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' <<< "$deps"; then
-              echo "$bin links the MSVC runtime dynamically" >&2
-              exit 1
-            fi
-          done
+          bin="$RUNNER_TEMP/archive/warpspec.exe"
+          deps="$("$dumpbin" -nologo -dependents "$bin" | tr -d '\r')"
+          echo "$deps"
+          if grep -iE '^[[:space:]]+(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' <<< "$deps"; then
+            echo "$bin links the MSVC runtime dynamically" >&2
+            exit 1
+          fi
 
       # the archived binaries check the skill's example and a violating spec from a
       # directory outside the checkout, so a release never ships a warpspec that can't
@@ -406,40 +411,71 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     uses: ./.github/workflows/soundness-audit.yml
 
+  release-record:
+    needs: [check-versions, upload-assets, upload-install-script, soundness-audit]
+    if: >-
+      !cancelled() && needs.check-versions.result == 'success'
+      && (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && needs.upload-assets.result == 'success'
+           && needs.upload-install-script.result == 'success' && needs.soundness-audit.result == 'success'))
+    runs-on: ubuntu-24.04
+    permissions:
+      # GitHub restricts draft release assets to users with push access
+      contents: write
+      actions: read
+    outputs:
+      archives: ${{ steps.verify.outputs.archives }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      CANDIDATE: ${{ needs.check-versions.outputs.candidate }}
+    steps:
+      # use the workflow revision's policy even when republishing an older tag
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Download the record and release bytes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test "${TAG:0:1}" = v
+          dir="$RUNNER_TEMP/dist"
+          gh release download "$TAG" -p 'warpspec-*' -D "$dir"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            cat "$dir"/warpspec-*.sha256 > "$dir/SHA256SUMS.txt"
+          else
+            gh release download "$TAG" -p SHA256SUMS.txt -D "$dir"
+          fi
+          gh release download "$TAG" -p release-record.json -D "$RUNNER_TEMP"
+
+      - name: Verify release record and archive bytes
+        id: verify
+        run: |
+          record="$RUNNER_TEMP/release-record.json"
+          cargo xtask verify release-record verify "$record" --version "${TAG#v}" \
+            --commit "$CANDIDATE" --archives-dir "$RUNNER_TEMP/dist"
+          archives=$(jq -ce 'INDEX(.archives[]; .filename)' "$record")
+          echo "archives=$archives" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm GitHub run results and tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/verify_release_runs.py "$RUNNER_TEMP/release-record.json"
+
   publish-release:
-    needs: [upload-assets, upload-install-script, soundness-audit]
+    needs: release-record
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.release-record.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      # one checksum file for the whole release, written before it is published so the
-      # latest release always has it
-      - name: Upload SHA256SUMS.txt
+      - name: Upload verified checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+          ARCHIVES: ${{ needs.release-record.outputs.archives }}
         run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/sums"
-          mkdir -p "$dir"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern 'warpspec-*.sha256' --dir "$dir"
-          cat "$dir"/warpspec-*.sha256 > "$RUNNER_TEMP/SHA256SUMS.txt"
-          cat "$RUNNER_TEMP/SHA256SUMS.txt"
-          # each target's archive exactly once as "<sha256>  <name>", as warpspec upgrade reads it,
-          # and nothing else
-          sums="$RUNNER_TEMP/SHA256SUMS.txt"
-          test "$(grep -c . "$sums")" = 5
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc; do
-            ext=tar.gz
-            if [ "$target" = x86_64-pc-windows-msvc ]; then ext=zip; fi
-            archive="warpspec-$GITHUB_REF_NAME-$target.$ext"
-            found="$(awk -v f="$archive" 'NF == 2 && ($2 == f || $2 == "*" f) && $1 ~ /^[0-9a-f]{64}$/' "$sums" | wc -l)"
-            if [ "$found" -ne 1 ]; then
-              echo "SHA256SUMS.txt lists $archive $found times" >&2
-              exit 1
-            fi
-          done
-          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/SHA256SUMS.txt" --clobber --repo "$GITHUB_REPOSITORY"
+          jq -er '.[] | "\(.sha256)  \(.filename)"' <<< "$ARCHIVES" > SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Publish draft release
         env:
@@ -458,10 +494,11 @@ jobs:
   # yet can't have one, so its first version goes up by hand (npm/README.md)
   npm-publish:
     name: Publish to npm
-    needs: [check-versions, publish-release]
+    needs: [check-versions, release-record, publish-release]
     # a manual run has no publish-release, while a failed build on a tag push must stop npm
     if: >-
       !cancelled() && needs.check-versions.result == 'success'
+      && needs.release-record.result == 'success'
       && (github.event_name == 'workflow_dispatch' || needs.publish-release.result == 'success')
     runs-on: ubuntu-24.04
     environment:
@@ -475,7 +512,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ needs.check-versions.outputs.candidate }}
           persist-credentials: false
 
       # no registry-url: its placeholder token in .npmrc would be sent with the npm view
@@ -493,6 +530,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal
 
       - name: Prepare the platform packages
+        env:
+          WARPSPEC_VERIFIED_ARCHIVES: ${{ needs.release-record.outputs.archives }}
         run: node npm/scripts/npm.mjs prepare "$TAG"
 
       - name: Publish
@@ -525,11 +564,12 @@ jobs:
   # (docs/releasing.md); until then the first step fails and names the missing crates
   crates-publish:
     name: Publish to crates.io
-    needs: [check-versions, publish-release, npm-publish]
+    needs: [check-versions, release-record, publish-release, npm-publish]
     # a manual run has no publish-release, while a failed build on a tag push must stop it
     if: >-
       !cancelled() && needs.check-versions.result == 'success'
       && needs.npm-publish.result == 'success'
+      && needs.release-record.result == 'success'
       && (github.event_name == 'workflow_dispatch' || needs.publish-release.result == 'success')
     runs-on: ubuntu-24.04
     environment:
@@ -543,7 +583,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ needs.check-versions.outputs.candidate }}
           persist-credentials: false
 
       - name: Install Rust toolchain

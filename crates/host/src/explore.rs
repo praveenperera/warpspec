@@ -1102,7 +1102,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
                 o["stopped_bfs"] = at.json();
                 return Ok(merged(o, &d));
             }
-            action_verdict::<P>(out, fail, &from, to, at, keep, behavior, !args.trace.no_trace)
+            action_verdict::<P>(out, fail, &from, to, at, keep, (!args.trace.no_trace).then_some(behavior))
                 .map(|out| merged(out, &d))
                 .map_err(|e| with_diag(e, d, None))
         }
@@ -1116,7 +1116,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
 }
 
 /// The run's JSON object for a step from `from` to `to` that fails a `[][A]_v` conjunct as
-/// `fail` says, the first failure TLC meets, with TLC's totals `at` it and, when `trace`,
+/// `fail` says, the first failure TLC meets, with TLC's totals `at` it and, when requested,
 /// its trace through `behavior`, which goes to stderr as TLC prints it and into the JSON
 fn action_verdict<P: Spec>(
     mut out: Value,
@@ -1125,8 +1125,7 @@ fn action_verdict<P: Spec>(
     to: StepTo<P::St>,
     at: AtStop,
     keep: KeepCallStack,
-    behavior: Result<Vec<P::St>>,
-    trace: bool,
+    behavior: Option<Result<Vec<P::St>>>,
 ) -> Result<Value> {
     let (status, head) = fail.verdict::<P>(|| match to {
         StepTo::Kept(t) => Fault::from_code(P::step_fault(from, &t)),
@@ -1140,7 +1139,7 @@ fn action_verdict<P: Spec>(
     if keep == KeepCallStack::Cleared {
         out["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
     }
-    if trace {
+    if let Some(behavior) = behavior {
         let target = trace::Target::Property(PropertyKind::Action, fail.property::<P>());
         let path = behavior.and_then(|mut states| match to {
             StepTo::Kept(t) => {

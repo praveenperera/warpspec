@@ -1,7 +1,7 @@
 # Pre-release soundness_audit suite, sharded across Linux runners by scripts/ci_tests.py.
 #
 # Kept out of pull requests and pushes to master so PR CI stays fast; called automatically
-# by release.yml on v* tags (gating publish-release, npm and crates.io) and runnable on
+# nightly and by release.yml on v* tags (gating publish-release, npm and crates.io) and runnable on
 # demand via workflow_dispatch before tagging a release.
 
 name: Soundness audit
@@ -83,5 +83,30 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          # shellcheck disable=SC2086 # an unsharded part has no shard
-          python3 scripts/ci_tests.py run "$PART" $SHARD
+          python3 scripts/ci_tests.py run "$PART" "$SHARD"
+          mkdir -p "$RUNNER_TEMP/results"
+          echo "$SHARD" > "$RUNNER_TEMP/results/${{ strategy.job-index }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-result-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+          overwrite: true
+
+  inventory:
+    needs: [plan, shards]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "${{ needs.plan.result }}" = success && test "${{ needs.shards.result }}" = success
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: audit-result-*
+          path: results
+          merge-multiple: true
+      - name: Require one successful result for each shard
+        run: |
+          seq -f '%.0f/18' 1 18 > expected
+          cat results/* | sort -n > actual
+          diff -u expected actual

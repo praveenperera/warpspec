@@ -24,6 +24,7 @@ warpspec-lir = { path = "../crates/lir" }
 warpspec-ptx = { path = "../crates/ptx" }
 warpspec-pcal = { path = "../crates/pcal" }
 warpspec-syntax = { path = "../crates/syntax" }
+syn = { version = "2", features = ["full"] }
 sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"

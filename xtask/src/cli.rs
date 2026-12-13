@@ -102,6 +102,12 @@ pub enum Cmd {
         #[arg(long)]
         keep: bool,
     },
+    /// Print affected soundness audit modules, one per line
+    SelectAudit {
+        /// Compare HEAD with this commit or ref
+        #[arg(long)]
+        base: String,
+    },
     /// Print the published crates in the order they go up to crates.io, one
     /// `<name> <version> <manifest>` line each
     PublishOrder,
@@ -832,6 +838,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::ScanFeatures(_) | Cmd::Fuzz(_) => unreachable!("handled before the root is needed"),
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,
+        Cmd::SelectAudit { base } => crate::audit::run(&root, &base)?,
         Cmd::PublishOrder => publish::print_order(&root)?,
         Cmd::Publish { dry_run, allow_new } => {
             let mode = if dry_run {

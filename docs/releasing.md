@@ -1,6 +1,37 @@
 # Releasing
 
-A version tag runs `.github/workflows/release.yml`. It builds the release archives, publishes the GitHub release, then npm (npm/README.md), then crates.io. This page covers crates.io.
+A version tag runs `.github/workflows/release.yml`. It builds the release archives, publishes the GitHub release, then npm (npm/README.md), then crates.io. Both tag pushes and manual registry runs require a verified release record.
+
+## Verify the candidate
+
+Run CI, Soundness audit and FuzzTLA stock matrix on the exact release commit.
+Complete the TLC comparisons and hardware checks. Put the results in `evidence.json`
+as described in [Release records](../xtask/README.md#release-records). Record each
+of the 18 audit shards once, including its passed and failed test counts.
+
+Push the version tag. Wait for all five archives and their checksum files on the
+draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
+
+```bash
+tag=v0.5.0
+sha=$(git rev-parse "refs/tags/$tag^{commit}")
+mkdir dist
+gh release download "$tag" -p 'warpspec-*' -D dist
+cargo xtask verify release-record generate --version "${tag#v}" --commit "$sha" \
+  --evidence evidence.json --archives-dir dist --out release-record.json
+cargo xtask verify release-record verify release-record.json --version "${tag#v}" \
+  --commit "$sha" --archives-dir dist
+gh release upload "$tag" release-record.json
+```
+
+Upload the record only after both commands succeed. If verification stopped because
+the draft lacked the record, use **Re-run failed jobs** after upload. A full rerun
+replaces the draft and requires a new record for the new archive bytes.
+
+The workflow checks the tag commit, version, archive sizes and SHA-256 hashes,
+shard results, and the latest attempt of each recorded GitHub run. A manual run
+uses the published tag and its assets, including the record and `SHA256SUMS.txt`.
+A missing record, changed archive, skipped shard or stale run stops publication.
 
 ## What goes to crates.io
 
@@ -29,15 +60,15 @@ Running the workflow by hand with an existing published tag publishes npm and cr
 
 Trusted publishing can only add versions to a crate that already exists, so each crate's first version is published by hand. Until then the job's "Check every crate exists on crates.io" step fails and names the crates crates.io doesn't have.
 
-1. Create a crates.io API token with the `publish-new` and `publish-update` scopes.
-2. From a clean checkout of the release tag, publish every crate in order:
+1. Create a crates.io API token with the `publish-new` scope.
+2. Use a clean commit that includes the new crate **before the version bump**.
+   Use the last published workspace version for the new crate and all internal pins.
 
    ```bash
-   git checkout vX.Y.Z
    CARGO_REGISTRY_TOKEN=<token> cargo xtask publish --allow-new
    ```
 
-   `--allow-new` lets it create crates. It runs `cargo publish --locked` for each crate in `cargo xtask publish-order`'s order, which waits until crates.io serves each one before publishing the next. If crates.io rate-limits new crates partway, run the same command again later. It skips what is already up.
+   Outside CI, `--allow-new` registers only new crates. If any existing crate lacks the workspace version, the command stops before it publishes anything. It runs `cargo publish --locked` for each crate in `cargo xtask publish-order`'s order, which waits until crates.io serves each one before publishing the next. If crates.io rate-limits new crates partway, run the same command again later. It skips what is already up.
 3. For each crate (`cargo xtask publish-order` lists them), open its settings on crates.io (`https://crates.io/crates/<name>/settings`) and add a GitHub trusted publisher:
    - Repository owner: `praveenperera`
    - Repository name: `warpspec`
@@ -46,4 +77,4 @@ Trusted publishing can only add versions to a crate that already exists, so each
 4. In this repository's settings, create a `crates-io` environment, the one the `crates-publish` job runs in. Add protection rules there if publishing should wait for an approval.
 5. Revoke the token from step 1.
 
-After that, tags publish to crates.io without a token. A new crate added to the workspace later goes through steps 1 to 3 on its own before the first tag that needs it, or the "Check every crate exists" step fails.
+After registration, bump the versions and pins together. The tag workflow publishes updates through trusted publishing. A new crate added to the workspace later goes through steps 1 to 3 on its own before the first tag that needs it, or the "Check every crate exists" step fails.

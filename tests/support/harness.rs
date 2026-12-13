@@ -100,7 +100,7 @@ fn guard_unfiltered_audit() {
                 "refusing to run the whole soundness_audit suite: it takes 40 minutes or more \
                  and runs only before a release. Pass a module or test filter \
                  (`cargo test --test soundness_audit <module>`), run one shard \
-                 (`scripts/ci_tests.py run soundness_audit K/6`), or set \
+                 (`scripts/ci_tests.py run soundness_audit K/18`), or set \
                  {FULL_SOUNDNESS_AUDIT}=1 for an intentional full run"
             )
         })

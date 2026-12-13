@@ -858,6 +858,8 @@ async function prepare(/** @type {string | undefined} */ tag) {
   if (!tag) die("prepare needs the release tag, such as v0.2.0");
   const version = parseVersion(tag);
   checkVersions(tag);
+  const verified = process.env.WARPSPEC_VERIFIED_ARCHIVES;
+  const archives = verified === undefined ? undefined : JSON.parse(verified);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "warpspec-npm-"));
   try {
     const packages = [];
@@ -875,6 +877,9 @@ async function prepare(/** @type {string | undefined} */ tag) {
         .map((l) => l.trim().split(/\s+/))
         .find(([, f]) => f === file || f === `*${file}`)?.[0];
       const actual = createHash("sha256").update(archive).digest("hex");
+      if (archives !== undefined && archives[file]?.sha256 !== actual) {
+        die(`release record mismatch for ${file}`);
+      }
       if (!expected || expected !== actual) {
         die(`checksum mismatch for ${file}: expected ${expected || "nothing"}, got ${actual}`);
       }

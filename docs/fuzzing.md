@@ -224,7 +224,7 @@ Each reproducer goes to `<out>/mismatches/<seed>-<index>-<check>-<field>/`. It h
 
 ### Nightly
 
-`.github/workflows/fuzztla-nightly.yml` runs at 2:17 AM CT, and on `workflow_dispatch` with the spec count, seed, parallelism and minimizer budget as inputs. It never runs on pull requests. It does the following:
+`.github/workflows/nightly-soundness.yml` calls `fuzztla-nightly.yml` nightly on master. You can also run the fuzz workflow on `workflow_dispatch` with the spec count, seed, parallelism and minimizer budget as inputs. It never runs on pull requests. It does the following:
 
 1. Builds TLC from source at a fixed tlaplus commit (`TLAPLUS_REV`, rev `faafd17`, the TLC of the first campaign), with an Apache Ant checked against its SHA-512. The v1.8.0 release jar is a rolling pre-release whose bytes change under the same URL, and a fetch by full commit SHA is checked by git.
 2. Builds warpspec in release mode.

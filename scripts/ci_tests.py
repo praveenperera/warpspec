@@ -22,6 +22,8 @@ SEPARATE_CLI.
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
   ci_tests.py matrix --soundness-only       only RELEASE_ONLY_SHARDED shards
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
+  ci_tests.py fast-audit                    runs fixed soundness regressions
+  ci_tests.py affected-audit FILE           runs the modules from select-audit
   ci_tests.py plan SUITE                    lists SUITE's shards and checks that they cover it
 """
 
@@ -37,10 +39,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in
 SHARDED = {"check": 4}
 
-# warpspec suites sharded for pre-release checks (release tags and manual runs), kept out of
+# warpspec suites sharded for pre-release checks (nightly, release tags and manual runs), kept out of
 # the default PR matrix (soundness_audit reached 38 to 46 minutes per shard on a hosted
 # runner when it ran in 3)
-RELEASE_ONLY_SHARDED = {"soundness_audit": 6}
+RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
 
 # all sharded warpspec suites, whether run on PRs or only before release
 ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
@@ -209,6 +211,8 @@ def run_shard(suite, shard, extra):
     names = listed(suite)
     mine = shards(names, n)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)
+    if not mine:
+        fail(f"empty shard {shard}")
     run_exact(suite, mine, len(names), extra)
 
 
@@ -220,9 +224,6 @@ def run_exact(suite, names, total, extra):
     print(f"+ cargo test --locked -p warpspec --test {suite} -- --exact <{len(names)} tests> "
           + " ".join(extra), file=sys.stderr, flush=True)
     env = dict(os.environ)
-    if suite == "soundness_audit":
-        # the harness refuses an unfiltered audit run; this one is a deliberate shard
-        env["WARPSPEC_FULL_SOUNDNESS_AUDIT"] = "1"
     proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
                             bufsize=1)
     summaries = []
@@ -239,6 +240,8 @@ def run_exact(suite, names, total, extra):
     if (ran, filtered) != (len(names), total - len(names)):
         fail(f"{suite} was given {len(names)} of {total} tests, but libtest ran {ran} and "
              f"filtered out {filtered}")
+    if suite == "soundness_audit" and ignored:
+        fail(f"{ignored} ignored soundness tests")
     if status != 0:
         sys.exit(status)
 
@@ -300,12 +303,38 @@ def plan(suite):
     print(f"{suite}: {len(names)} tests in {len(split)} shards, each in exactly one")
 
 
+FAST_AUDIT = {
+    "let_effects::an_invariants_let_prints_once_per_evaluation",
+    "tier0_values::a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found",
+    "tier0_values::tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written",
+}
+
+
+def audit(modules=None):
+    names = listed("soundness_audit")
+    if modules is None:
+        selected = FAST_AUDIT
+        missing = selected.difference(names)
+    else:
+        requested = set(Path(modules).read_text().splitlines())
+        selected = {n for n in names if n.partition("::")[0] in requested}
+        missing = requested - {n.partition("::")[0] for n in selected}
+    if missing:
+        fail(f"no audit tests for {sorted(missing)}")
+    if selected:
+        run_exact("soundness_audit", sorted(selected), len(names), [])
+
+
 def main(argv):
     args, extra = argv, []
     if "--" in argv:
         i = argv.index("--")
         args, extra = argv[:i], argv[i + 1:]
     match args:
+        case ["fast-audit"] if not extra:
+            audit()
+        case ["affected-audit", modules] if not extra:
+            audit(modules)
         case ["matrix"] if not extra:
             matrix()
         case ["matrix", "--include-soundness"] if not extra:
