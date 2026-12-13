@@ -5,7 +5,7 @@
 //! key is the SHA-256 of:
 //!
 //! - this store's schema version and the `java -version` text,
-//! - every JVM option and TLC option, in order (only the `-metadir` path is left out),
+//! - every JVM option and TLC option, in order (except temporary output paths),
 //! - each classpath jar and its transitive manifest class path, plus Java overrides,
 //!   services, standard resources and modules in classpath and library directories,
 //! - the config's file name and the bytes of every file TLC could load by that name (in
@@ -14,7 +14,8 @@
 //! - the environment the JVM gets: every variable when it is pinned
 //!   ([`ModelEnv::Exactly`]), else the variables that change JVM options or the locale.
 //!
-//! Paths themselves are not hashed, only what is in them, so the same model in another
+//! Models that name `TLCGet` also key the canonical TLC jar path, since they can read
+//! the installation directory. Otherwise only contents matter, so the same model in another
 //! checkout or on another machine hits the same entry; a served run's output still names
 //! the paths of the run that produced it. A run is never cached when a module, its config
 //! or a file beside it names an operator that runs a command, reads a file or writes one
@@ -23,8 +24,8 @@
 //! served run would skip the effect, and what it reads is outside the key. The
 //! CommunityModules that define those operators (`IOUtils`, `Json`, `CSV`, `CBOR`, `SVG`)
 //! do not count when their text is the one this checkout carries. Nor is a run cached when
-//! TLC cannot find its config in the places the key reads, JVM environment options can
-//! redirect lookup, or a model names `TLCGet`, which can reveal the installation path.
+//! TLC cannot find its config in the places the key reads or JVM environment options can
+//! redirect lookup.
 //! The TLC options that read or write other files (`-recover`, `-loadTrace`, `-dump`, `-dumpTrace`, `-userFile`) are
 //! refused, so a served run never leaves a file unwritten. The key is computed again after
 //! a live run, and a run whose inputs changed meanwhile is not stored. A key that cannot
@@ -67,7 +68,7 @@ use url::Url;
 use zip::ZipArchive;
 
 /// The entry format; a change to the key or the entry bumps it
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The variable naming the store's directory
 pub const DIR_VAR: &str = "WARPSPEC_TLC_CACHE_DIR";
@@ -85,14 +86,13 @@ const VERDICT_EXIT_CODES: [i32; 12] = [0, 10, 11, 12, 13, 14, 75, 76, 77, 150, 1
 /// locale variables (`LANG`, `LC_*`) are keyed too
 const JVM_OPTION_VARS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
-/// Operators and modules that reveal the installation, run a command or access files in any
+/// Operators and modules that run a command or access files in any
 /// environment: `IOExec`, `IOEnvExec` and their `Template` forms, every `*Serialize` and
 /// `*Deserialize` (`IOUtils`, `Json`, `CBOR`, `SVG`), the CSV readers and writers, and the
 /// trace modules in `tla2tools.jar` that read or write a trace file (`_TLCTracePlain` is
 /// named by `_TLCTrace`). A served run would skip the command or the write, and what they
 /// read is outside the key
-const OUTSIDE_EFFECTS: [&str; 15] = [
-    "TLCGet",
+const OUTSIDE_EFFECTS: [&str; 14] = [
     "IOExec",
     "IOEnvExec",
     "Serialize",
@@ -110,7 +110,8 @@ const OUTSIDE_EFFECTS: [&str; 15] = [
 ];
 
 /// TLC options that read or write a file the key does not hold, which an oracle run refuses
-const REFUSED_TLC_FLAGS: [&str; 7] = [
+const REFUSED_TLC_FLAGS: [&str; 8] = [
+    "-teSpecOutDir",
     "-config",
     "-metadir",
     "-recover",
@@ -242,6 +243,8 @@ pub enum TlcArg {
     Config(PathBuf),
     /// `-metadir` and TLC's state directory, whose path the key leaves out
     Metadir(PathBuf),
+    /// A disposable directory for trace explorer output, never a requested artifact
+    TraceScratch(PathBuf),
 }
 
 impl TlcArg {
@@ -329,6 +332,7 @@ impl OracleInvocation {
             match arg {
                 TlcArg::Flag(flag) => cmd.arg(flag),
                 TlcArg::Config(config) => cmd.arg("-config").arg(config),
+                TlcArg::TraceScratch(path) => cmd.arg("-teSpecOutDir").arg(path),
                 TlcArg::Metadir(metadir) => cmd.arg("-metadir").arg(metadir),
             };
         }
@@ -534,8 +538,7 @@ struct ClassDir {
     /// The files hashed, by path below the directory, with their identities when hashed
     files: Vec<(PathBuf, Stamp)>,
     digest: [u8; 32],
-    /// Whether one of its top-level modules reads the outside world, and which
-    reads_outside: Option<String>,
+    scope: Scope,
 }
 
 #[derive(Debug)]
@@ -695,7 +698,7 @@ impl TlcCache {
             }
         }
         let mut key = KeyHasher::default();
-        let mut reads_outside: Option<String> = None;
+        let mut scope = Scope::Portable;
         let inherited = invocation.env == ModelEnv::Inherited;
 
         key.field("schema", SCHEMA_VERSION.to_string().as_bytes());
@@ -716,8 +719,9 @@ impl TlcCache {
         }
         let tlc_jar = pending
             .last()
+            .cloned()
             .ok_or_else(|| eyre!("an oracle run's classpath is empty"))?;
-        let tlc_jar_sha256 = hex(&self.jar(tlc_jar)?.digest);
+        let tlc_jar_sha256 = hex(&self.jar(&tlc_jar)?.digest);
         // java searches a jar's manifest dependencies before the next classpath entry
         let mut visited = HashMap::new();
         while let Some(entry) = pending.pop() {
@@ -725,7 +729,7 @@ impl TlcCache {
                 Ok(meta) if meta.is_dir() => {
                     let dir = self.class_dir(&entry, inherited)?;
                     key.field("classdir", &dir.digest);
-                    reads_outside = reads_outside.or(dir.reads_outside);
+                    scope.include(dir.scope);
                 }
                 Ok(_) => {
                     let index = visited.len();
@@ -757,12 +761,13 @@ impl TlcCache {
             }
             let contents = self.class_dir(dir, inherited)?;
             key.field("library-contents", &contents.digest);
-            reads_outside = reads_outside.or(contents.reads_outside);
+            scope.include(contents.scope);
         }
 
         for arg in &invocation.tlc {
             match arg {
                 TlcArg::Flag(flag) => key.field("tlc", flag.as_bytes()),
+                TlcArg::TraceScratch(_) => key.field("trace-scratch", b""),
                 TlcArg::Metadir(_) => key.field("metadir", b""),
                 TlcArg::Config(config) => {
                     // handleParameters strips one .cfg before MonolithSpecExtractor.getConfig
@@ -795,7 +800,7 @@ impl TlcCache {
                         match fs::read(&path) {
                             Ok(bytes) => {
                                 // a config can bind a constant to `IOEnv` or a reader
-                                note_outside(&mut reads_outside, &path, &bytes, inherited);
+                                scope.scan(&path, &bytes, inherited);
                                 key.field("config-bytes", &bytes);
                                 found = true;
                             }
@@ -811,12 +816,10 @@ impl TlcCache {
                     if !found {
                         // TLC could still find it on the classpath, which the key does not
                         // search for configs
-                        reads_outside.get_or_insert_with(|| {
-                            format!(
-                                "config {} is in neither the run's directory nor its library",
-                                name.display()
-                            )
-                        });
+                        scope.include(Scope::Live(format!(
+                            "config {} is in neither the run's directory nor its library",
+                            name.display()
+                        )));
                     }
                 }
             }
@@ -826,12 +829,7 @@ impl TlcCache {
         key.field("dir", b"");
         for (name, bytes) in top_level(&invocation.dir)? {
             // every file here, not only modules, as a config or data file can name a reader
-            note_outside(
-                &mut reads_outside,
-                &invocation.dir.join(&name),
-                &bytes,
-                inherited,
-            );
+            scope.scan(&invocation.dir.join(&name), &bytes, inherited);
             key.file(&name, &bytes);
         }
 
@@ -863,13 +861,15 @@ impl TlcCache {
             }
         }
 
-        Ok(match reads_outside {
-            Some(why) => Keyed::Uncacheable(why),
-            None => Keyed::Cacheable(CacheKey {
-                hex: hex(&key.0.finalize()),
-                tlc_jar_sha256,
-            }),
-        })
+        match scope {
+            Scope::Live(why) => return Ok(Keyed::Uncacheable(why)),
+            Scope::Installation => key.field("install", tlc_jar.as_os_str().as_encoded_bytes()),
+            Scope::Portable => {}
+        }
+        Ok(Keyed::Cacheable(CacheKey {
+            hex: hex(&key.0.finalize()),
+            tlc_jar_sha256,
+        }))
     }
 
     fn java_identity(&self, env: &ModelEnv) -> Result<String> {
@@ -933,6 +933,16 @@ impl TlcCache {
         Ok(contents)
     }
 
+    /// Select the suite's Java search root once so a tree without overrides or
+    /// module resources does not need another walk for each model
+    pub(crate) fn suite_classpath<'a>(&self, root: &'a Path) -> Option<&'a Path> {
+        // on an unreadable tree keep the original search path and let keying fail live
+        match self.class_dir(root, false) {
+            Ok(dir) if dir.files.is_empty() => None,
+            _ => Some(root),
+        }
+    }
+
     fn class_dir(&self, dir: &Path, inherited: bool) -> Result<ClassDir> {
         // what java loads from a directory: classes, service and module resources, and
         // modules at its root
@@ -981,7 +991,7 @@ impl TlcCache {
         walk(dir, dir, &loaded, &mut Vec::new(), &mut files)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // the walk is cheap; reading every class again for each model is not
+        // verify the file identities before reusing a directory digest
         let memo_key = (dir.to_path_buf(), inherited);
         if let Some(seen) = self.memo().class_dirs.get(&memo_key)
             && seen.files == files
@@ -989,19 +999,19 @@ impl TlcCache {
             return Ok(seen.clone());
         }
         let mut key = KeyHasher::default();
-        let mut reads_outside = None;
+        let mut scope = Scope::Portable;
         for (rel, _) in &files {
             let path = dir.join(rel);
             let bytes = fs::read(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
             if rel.extension().is_some_and(|x| x == "tla") {
-                note_outside(&mut reads_outside, &path, &bytes, inherited);
+                scope.scan(&path, &bytes, inherited);
             }
             key.file(rel.as_os_str(), &bytes);
         }
         let seen = ClassDir {
             files,
             digest: key.0.finalize().into(),
-            reads_outside,
+            scope,
         };
         self.memo().class_dirs.insert(memo_key, seen.clone());
         Ok(seen)
@@ -1145,13 +1155,30 @@ fn outside_reader(text: &[u8], inherited: bool) -> Option<&'static str> {
         .or_else(|| (inherited && has(b"IOEnv")).then_some("IOEnv"))
 }
 
-/// Records in `why` the first file whose text uses what the key cannot hold
-fn note_outside(why: &mut Option<String>, module: &Path, text: &[u8], inherited: bool) {
-    if why.is_none()
-        && !is_effect_definition(module, text)
-        && let Some(op) = outside_reader(text, inherited)
-    {
-        *why = Some(format!("{} calls {op}", module.display()));
+/// Where a model's result can be reused
+#[derive(Clone, Debug)]
+enum Scope {
+    Portable,
+    Installation,
+    Live(String),
+}
+
+impl Scope {
+    fn include(&mut self, other: Self) {
+        if !matches!(self, Self::Live(_)) && !matches!(other, Self::Portable) {
+            *self = other;
+        }
+    }
+
+    fn scan(&mut self, module: &Path, text: &[u8], inherited: bool) {
+        if matches!(self, Self::Live(_)) || is_effect_definition(module, text) {
+            return;
+        }
+        if let Some(op) = outside_reader(text, inherited) {
+            *self = Self::Live(format!("{} calls {op}", module.display()));
+        } else if text.windows(b"TLCGet".len()).any(|w| w == b"TLCGet") {
+            *self = Self::Installation;
+        }
     }
 }
 
@@ -1790,12 +1817,34 @@ mod tests {
                 r#"Path == TLCGet("config").install"#,
             )
             .unwrap();
-            assert!(
-                matches!(cache.key(&fx.invocation()).unwrap(), Keyed::Uncacheable(why) if why.contains("TLCGet"))
-            );
             run_counted(&cache, &fx.invocation(), &calls, exited(0, "live"));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_ne!(key(&cache, &a.invocation()), key(&cache, &b.invocation()));
+        fs::write(
+            a.path("spec/Helper.tla"),
+            r#"Level == _TV_TLC!TLCGet("level")"#,
+        )
+        .unwrap();
+        run_counted(&cache, &a.invocation(), &calls, exited(0, "level"));
+        let hit = run_counted(&cache, &a.invocation(), &calls, exited(12, "wrong"));
+        assert_eq!(exited_output(&hit).stdout, "level");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn suite_classpath_excludes_only_roots_without_java_inputs() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let suite = fx.path("suite");
+        fs::create_dir_all(suite.join("model")).unwrap();
+        fs::write(suite.join("model/Spec.tla"), "model").unwrap();
+        assert_eq!(cache.suite_classpath(&suite), None);
+        fs::write(suite.join("model/Op.class"), "override").unwrap();
+        assert_eq!(cache.suite_classpath(&suite), Some(suite.as_path()));
+        fs::remove_file(suite.join("model/Op.class")).unwrap();
+        fs::write(suite.join("Shared.tla"), "shared").unwrap();
+        assert_eq!(cache.suite_classpath(&suite), Some(suite.as_path()));
     }
 
     #[test]

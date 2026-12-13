@@ -507,7 +507,7 @@ pub struct VerifyConformanceArgs {
     /// Keep only models whose name contains one of these substrings
     #[arg(long)]
     pub only: Vec<String>,
-    /// Bypass the TLC oracle cache (`target/conformance-tlc-cache`)
+    /// Run TLC again and refresh the shared oracle cache
     #[arg(long)]
     pub no_cache: bool,
     /// Directory where `summary.json`, `report.md`, and `models.tsv` are written (default: `results/conformance`)
@@ -717,7 +717,6 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 community_modules_dir: cm.is_dir().then_some(cm),
                 warpspec: trace_validate::warpspec_bin(&root, a.warpspec)?,
                 cache_dir: a.cache_dir.map(|d| util::absolute(&d)).transpose()?,
-                tlc_cache: root.join("target/conformance-tlc-cache"),
                 jobs: a.jobs,
                 threads: a.threads,
                 timeout: Duration::from_secs(a.timeout),

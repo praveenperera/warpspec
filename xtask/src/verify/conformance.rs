@@ -92,9 +92,6 @@ pub struct ConformanceOpts {
     pub community_modules_dir: Option<PathBuf>,
     pub warpspec: PathBuf,
     pub cache_dir: Option<PathBuf>,
-    /// Ignored: TLC runs go through the shared oracle cache ([`crate::tlc_cache`]), which
-    /// `WARPSPEC_TLC_CACHE_DIR` places
-    pub tlc_cache: PathBuf,
     pub jobs: usize,
     pub threads: usize,
     pub timeout: Duration,
@@ -749,7 +746,7 @@ fn run_suite(
         jar,
         deps_jar,
         community_modules_dir,
-        suite_root: &suite.root,
+        suite_root: cache.suite_classpath(&suite.root),
         env: &suite.env,
         cache,
         meta: &meta,
@@ -954,7 +951,7 @@ struct TlcOracle<'a> {
     jar: &'a Path,
     deps_jar: Option<&'a Path>,
     community_modules_dir: Option<&'a Path>,
-    suite_root: &'a Path,
+    suite_root: Option<&'a Path>,
     env: &'a [(String, String)],
     cache: &'a TlcCache,
     meta: &'a Path,
@@ -987,7 +984,7 @@ impl TlcOracle<'_> {
                 .collect(),
             classpath: std::iter::once(self.jar)
                 .chain(self.deps_jar)
-                .chain(std::iter::once(self.suite_root))
+                .chain(self.suite_root)
                 .map(Path::to_path_buf)
                 .collect(),
             tlc: TlcArg::flags(TLC_FLAGS)

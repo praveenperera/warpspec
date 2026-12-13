@@ -41,8 +41,9 @@ replaced an environment variable of the old scripts still reads that variable.
 replaces a check. Set `WARPSPEC_TLC_NO_CACHE=1` to run TLC again and refresh stored
 results. The shared cache tracks embedded configs, all files beside the spec, Java
 overrides in library directories, and the dependencies listed in JAR manifests.
-Models that name `TLCGet` can read the installation path and run without the cache.
-The same applies if `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, or `JDK_JAVA_OPTIONS` is nonempty.
+The examples command puts trace explorer files in a temporary directory. Models that
+name `TLCGet` can read the installation path, so they reuse results only with the same
+TLC installation. The cache is off if `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, or `JDK_JAVA_OPTIONS` is nonempty.
 
 ## Validating counterexamples against TLC
 
@@ -137,7 +138,7 @@ mismatch or harness error unless `--no-fail`. TLC and warpspec both run with the
 `PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables, `CARGO_HOME`,
 `RUSTUP_HOME`, `WARPSPEC_NO_GPU=1` and the suite's own, so a spec that reads its environment
 (`IOEnv`) sees the same one under both checkers in a run. TLC's finished runs are
-cached under `target/conformance-tlc-cache`, keyed by that environment among the model's
+stored in the shared oracle cache, keyed by that environment among the model's
 inputs, as TLC's exit code and output, which are parsed again on each run. The suites, each fetched at a pinned upstream revision into
 the gitignored `third_party/suites/` (shallow and sparse) and turned into models under
 `target/conformance-suites/`:

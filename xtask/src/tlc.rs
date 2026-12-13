@@ -638,6 +638,8 @@ fn oracle_run(
 ) -> Result<String> {
     let slug = oracle_slug(&model.cfg);
     let log = out.join(format!("{slug}-w1.log"));
+    // disabling trace exploration can change TLC's value order; redirect its files instead
+    let traces = tempfile::tempdir()?;
     let spec = examples.join(&model.spec);
     let tools = root.join("tools");
     let mut jvm = vec![
@@ -660,6 +662,7 @@ fn oracle_run(
         tlc: TlcArg::flags(["-workers", "1"])
             .chain([TlcArg::Config(examples.join(&model.cfg))])
             .chain(TlcArg::flags(["-cleanup"]))
+            .chain([TlcArg::TraceScratch(traces.path().to_owned())])
             .chain([TlcArg::Metadir(PathBuf::from(format!(
                 "/var/tmp/tlc-oracle/{slug}"
             )))])
@@ -772,12 +775,15 @@ mod tests {
             action_composition: false,
         };
         let log = root.join("spec-w1.log");
-        fs::write(
-            &log,
-            "13 states generated, 7 distinct states found, 0 states left on queue.\n",
-        )
-        .unwrap();
-        let result = oracle_run(&root, root.path(), root.path(), &model, &args, |_, _| {
+        let old = "Model checking completed. No error has been found.\n";
+        assert_eq!(OracleLog::classify(old), OracleLog::Finished);
+        fs::write(&log, old).unwrap();
+        let result = oracle_run(&root, root.path(), root.path(), &model, &args, |cmd, _| {
+            let mut args = cmd.get_args();
+            assert!(args.any(|arg| arg == "-teSpecOutDir"));
+            let traces = Path::new(args.next().unwrap());
+            assert_ne!(traces, root.path());
+            fs::write(traces.join("Spec_TTrace_123.tla"), "trace")?;
             Ok(LiveRun::Exited {
                 exit_code: Some(12),
                 stdout: "Error: Invariant Safe is violated.\n".into(),
