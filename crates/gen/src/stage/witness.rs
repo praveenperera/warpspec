@@ -51,10 +51,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     Gen<'a, B, C>
 {
     /// A fresh name for the cursor array the loops of one witness search step
-    pub fn loop_cursor(&self) -> Rc<str> {
+    pub fn loop_cursor(&self) -> usize {
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        format!("lc{n}").into()
+        n
     }
 
     /// A loop level of a fresh `\\E` binding, at the value in `cur`
@@ -91,7 +91,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let first = group.first().ok_or("an empty witness search")?;
         let cur = first
             .cursor
-            .clone()
             .ok_or("a loop level outside a witness search")?;
         // statements the checks and the guards need, which read the loop's values, go in its
         // body with the branches' own
@@ -104,7 +103,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if k == 0 {
                 "true".to_string()
             } else {
-                format!("fok{}", k - 1)
+                scalar::register(format!("fok{}", k - 1), scalar::Op::Reached(k - 1))
             }
         };
         let open_code = bv(open)?;

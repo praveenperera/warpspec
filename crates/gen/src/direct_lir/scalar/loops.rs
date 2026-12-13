@@ -1,6 +1,6 @@
 //! Scratch state for tail calls and ordered searches for a witness
 use super::super::{U64, array};
-use super::{BlockBuilder, R, StageExpr, Ty, Val, Values};
+use super::{Binding, BlockBuilder, R, StageExpr, Ty, Val, Values};
 use crate::stage::{
     Level, Stmt,
     expr::{ExprKind, RuntimeOp},
@@ -24,6 +24,7 @@ impl Values {
     ) -> R<Val> {
         match op {
             RuntimeOp::Recur {
+                source,
                 first,
                 body,
                 failures,
@@ -39,7 +40,8 @@ impl Values {
                     let it = b.let_val("iteration", Val::u64(0))?;
                     b.infinite_loop(|b| {
                         let mut vars = self.clone();
-                        vars.scratch = Some(scratch.get());
+                        vars.bindings
+                            .insert(Binding::Scratch(*source), scratch.get());
                         let vars = vars.extend(b, s, t, body)?;
                         for (failed, bit) in failures {
                             b.if_then(vars.operand(failed, Ty::Bool)?, |b| {
@@ -70,6 +72,7 @@ impl Values {
                 }
             }
             RuntimeOp::Witness {
+                cursor: id,
                 levels,
                 tests,
                 body,
@@ -79,7 +82,7 @@ impl Values {
                 let cursor = b.let_val("witness", Val::fill(Val::u64(0), depth))?;
                 b.expr_block(U64, |b, exit| {
                     let mut vars = self.clone();
-                    vars.cursor = Some(cursor.get());
+                    vars.bindings.insert(Binding::Witness(*id), cursor.get());
                     vars.reached.clear();
                     let search = Search {
                         levels,

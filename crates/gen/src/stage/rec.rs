@@ -643,9 +643,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         comps: &[Comp],
         lts: &[Lt],
         pack: bool,
-    ) -> R<Option<(Step, &'static str, Layout)>> {
+    ) -> R<Option<(Step, usize, Layout)>> {
         let (lay, at) = self.rec_layout(comps, lts)?;
-        let src = leak(format!("rl{}", self.fresh_n()));
+        let source = self.fresh_n();
+        let src = leak(super::scalar::Binding::Scratch(source).symbol());
         let outer = Outer::enter(cx);
         // a step that uses a runtime operator, such as TLCGet or Print, would run it once
         // rather than once per call, so it is staged with what it registered forgotten
@@ -676,7 +677,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 fails,
                 words,
             },
-            src,
+            source,
             lay,
         )))
     }

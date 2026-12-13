@@ -1,5 +1,6 @@
 //! Closed scalar vocabulary at the staging boundary, before model rendering
 use super::temp::{self, Temp};
+use std::{cell::RefCell, collections::HashMap};
 use warpspec_lir::ir::{BinOp, Int, Intrinsic};
 
 /// Operation on a packed sequence wider than two words
@@ -13,15 +14,53 @@ pub enum Wide {
     Convert(u32),
 }
 
+/// A loop binding identified by its producer, not by nesting depth
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Binding {
+    Family,
+    Witness(usize),
+    Scratch(usize),
+}
+
+thread_local! {
+    // scalar fragments can share a binding across several expressions in one staging
+    static SYMBOLS: RefCell<HashMap<String, Op>> = RefCell::default();
+}
+
+pub(super) fn reset() {
+    SYMBOLS.with_borrow_mut(HashMap::clear);
+}
+
+pub(super) fn register(name: String, op: Op) -> String {
+    SYMBOLS.with_borrow_mut(|symbols| {
+        if let Some(previous) = symbols.insert(name.clone(), op) {
+            assert_eq!(previous, op);
+        }
+    });
+    name
+}
+
+impl Binding {
+    pub(super) fn name(self) -> String {
+        match self {
+            Self::Family => "it".into(),
+            Self::Witness(id) => format!("lc{id}"),
+            Self::Scratch(id) => format!("rl{id}"),
+        }
+    }
+    pub(crate) fn symbol(self) -> String {
+        register(self.name(), Op::Local(self))
+    }
+}
+
 /// One postfix operation on staged scalar values
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     Temp(Temp),
-    Cursor,
+    Local(Binding),
     Array(usize),
     Fill(u64),
     Wide(u32, Wide),
-    Scratch,
     Reached(usize),
     Number(i128, Option<Int>),
     Bool(bool),
@@ -92,32 +131,27 @@ impl Operands<'_> {
             self.expect("]")?;
             return self.push(Op::Array(n));
         }
-        if self.rest.starts_with('w') {
-            let (name, rest) = self.rest.split_once('(').ok_or(())?;
-            let (width, op) = super::words::operation(name).ok_or(())?;
-            self.rest = rest;
-            self.expr(0, depth)?;
-            if !matches!(op, Wide::Not | Wide::Convert(_)) {
-                self.expect(",")?;
+        // only symbols supplied by scalar producers have a meaning here
+        let len = self
+            .rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if len != 0
+            && self.rest.as_bytes()[0].is_ascii_alphabetic()
+            && let Some(op) = SYMBOLS.with_borrow(|symbols| symbols.get(&self.rest[..len]).copied())
+        {
+            self.rest = &self.rest[len..];
+            if let Op::Wide(_, wide) = op {
+                self.expect("(")?;
                 self.expr(0, depth)?;
+                if !matches!(wide, Wide::Not | Wide::Convert(_)) {
+                    self.expect(",")?;
+                    self.expr(0, depth)?;
+                }
+                self.expect(")")?;
             }
-            self.expect(")")?;
-            return self.push(Op::Wide(width, op));
-        }
-        if self.take("it") {
-            return self.push(Op::Cursor);
-        }
-        for (prefix, op) in [
-            ("lc", Op::Cursor),
-            ("rl", Op::Scratch),
-            ("fok", Op::Reached(0)),
-        ] {
-            if self.take(prefix) {
-                let n = self.rest.bytes().take_while(u8::is_ascii_digit).count();
-                let k = self.rest[..n].parse().map_err(|_| ())?;
-                self.rest = &self.rest[n..];
-                return self.push(if prefix == "fok" { Op::Reached(k) } else { op });
-            }
+            return self.push(op);
         }
         if self.take("(") {
             self.expr(0, depth)?;
@@ -356,5 +390,34 @@ impl PartialOrd for Root {
 impl AsRef<str> for Root {
     fn as_ref(&self) -> &str {
         self.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_loop_operands_retain_their_owners() {
+        reset();
+        let owners = [
+            Binding::Family,
+            Binding::Witness(3),
+            Binding::Witness(5),
+            Binding::Scratch(7),
+            Binding::Scratch(8),
+        ];
+        let expr = owners.map(|id| format!("{}[0]", id.symbol())).join(" + ");
+        let ops = parse(&expr).unwrap();
+        reset();
+        assert!(parse(&expr).is_none());
+        let ids = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Local(id) => Some(*id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, owners);
     }
 }

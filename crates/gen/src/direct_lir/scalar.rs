@@ -4,7 +4,7 @@ mod loops;
 use crate::stage::{
     Stmt,
     expr::{ExprKind, StageExpr},
-    scalar::{Op, Root, Wide},
+    scalar::{Binding, Op, Root, Wide},
     temp::Temp,
 };
 use std::collections::HashMap;
@@ -16,8 +16,7 @@ use warpspec_lir::{
 #[derive(Clone, Default)]
 pub(super) struct Values {
     temps: HashMap<Temp, Val>,
-    cursor: Option<Val>,
-    scratch: Option<Val>,
+    bindings: HashMap<Binding, Val>,
     iterations: HashMap<usize, Val>,
     reached: Vec<Val>,
 }
@@ -188,11 +187,11 @@ impl Values {
                         )?,
                     }
                 }
-                Op::Cursor => self.cursor.clone().ok_or_else(|| unsupported("cursor"))?,
-                Op::Scratch => self
-                    .scratch
-                    .clone()
-                    .ok_or_else(|| unsupported("loop state"))?,
+                Op::Local(id) => self
+                    .bindings
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| unsupported("unbound loop state"))?,
                 Op::Reached(k) => self
                     .reached
                     .get(k)
@@ -597,7 +596,7 @@ impl Values {
 impl Values {
     pub(super) fn with_cursor(cursor: Option<Val>) -> Self {
         Self {
-            cursor,
+            bindings: cursor.into_iter().map(|v| (Binding::Family, v)).collect(),
             ..Self::default()
         }
     }
