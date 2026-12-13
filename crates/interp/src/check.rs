@@ -912,6 +912,14 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         Stop::MaybeEval(why) if m.drew.get() => Stop::Unsupported(why),
         e => e,
     })?;
+    if !m.pending_writes.borrow().is_empty() {
+        if !matches!(verdict, Verdict::Passed) {
+            return Err(Stop::Unsupported(
+                "runtime file writes with a trace that TLC may reconstruct".into(),
+            ));
+        }
+        m.commit_writes().map_err(stop)?;
+    }
     let regs = m
         .regs
         .borrow()
@@ -1448,6 +1456,11 @@ fn run_with<'a>(
         return Err(Stop::Limit(why));
     }
     let (mut verdict, trace) = r.map_err(stop)?;
+    if m.queue.get() == crate::eval::Queue::Finished && (s.live.is_some() || unreduced.is_some()) {
+        return Err(Stop::Unsupported(
+            "liveness on a graph stopped by TLCSet before the next dequeue".into(),
+        ));
+    }
     let cov_report = s.cov.take().map(crate::diag::CoverageTracker::finish);
     let dump_report = s
         .dump

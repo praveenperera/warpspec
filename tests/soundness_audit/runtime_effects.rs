@@ -93,6 +93,14 @@ A == {action}
         .replace("StopNow", r#"TLCSet("exit", TRUE)"#);
         let (tla, cfg) = write_spec(dir.path(), "Main", &spec, CFG);
         let (generated, distinct, queue, depth) = totals;
+        if queue > 0 {
+            for backend in ["jit", "rustc"] {
+                let (code, v) = check(&tla, &cfg, backend, &[]);
+                assert_eq!(code, Some(1), "{backend} {spec} {v}");
+                assert_eq!(v["result"], "stopped");
+                assert!(v["stats"].is_null());
+            }
+        }
         for backend in [AUTO_COLD, "interp"] {
             for extra in [vec![], vec!["--continue".into()]] {
                 let (code, v) = check(&tla, &cfg, backend, &extra);
@@ -210,5 +218,154 @@ Next == {next}
                 }
             }
         }
+    }
+}
+
+#[test]
+fn trace_recovery_never_commits_a_partial_file() {
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for extra in [vec![], vec!["--continue".into()]] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("log.csv");
+            fs::write(&file, "before\n").unwrap();
+            let spec = format!(
+                r#"---- MODULE Main ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+Init == x = 0 /\ CSVWrite("i%s", <<x>>, "{0}")
+Next == x < 3 /\ x' = x + 1 /\ CSVWrite("n%s", <<x'>>, "{0}")
+Inv == x # 2
+====
+"#,
+                file.display()
+            );
+            let (tla, cfg) = write_spec(
+                dir.path(),
+                "Main",
+                &spec,
+                "INIT Init NEXT Next INVARIANT Inv",
+            );
+            let (code, v) = check(&tla, &cfg, backend, &extra);
+            assert_eq!(code, Some(1), "{v}");
+            assert_eq!(v["result"], "stopped");
+            assert_eq!(fs::read(&file).unwrap(), b"before\n");
+        }
+    }
+}
+
+#[test]
+fn incomplete_liveness_graph_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "Main",
+        r#"---- MODULE Main ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == (x < 3 /\ x' = x + 1 /\ (x = 0 => TLCSet("exit", TRUE))) \/ (x = 3 /\ x' = 0)
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Prop == <>(x = 3)
+====
+"#,
+        "SPECIFICATION Spec PROPERTY Prop",
+    );
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["result"], "stopped");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("TLCSet"),
+            "{v}"
+        );
+    }
+}
+
+#[test]
+fn view_and_constraints_keep_duplicate_successor_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("log.csv");
+    let spec = format!(
+        r#"---- MODULE Main ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x, y
+L(t, v) == CSVWrite("%s%s", <<t, v>>, "{}")
+Init == x \in {{0,1}} /\ y = 0 /\ L("i", x)
+Next == \/ x < 3 /\ x' \in {{x+1, x+2}} /\ y' = y /\ L("n", x')
+        \/ x < 3 /\ x' = x /\ y' = 1 - y /\ L("s", x')
+Inv == L("v", x)
+C == L("c", x) /\ x < 4
+A == L("a", x') /\ TRUE
+View == x
+====
+"#,
+        file.display()
+    );
+    let (tla, cfg) = write_spec(dir.path(), "Main", &spec, &format!("{CFG} VIEW View"));
+    let expected = "i0 c0 v0 i1 c1 v1 n1 c1 a1 n2 c2 a2 v2 s0 c0 a0 n2 c2 a2 n3 c3 a3 v3 s1 c1 a1 n3 c3 a3 n4 c4 v4 s2 c2 a2"
+        .split_whitespace().map(|s|format!("\"{}\"{}\n",&s[..1],&s[1..])).collect::<String>();
+    for backend in [AUTO_COLD, "interp"] {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(counts(&v), (4, 11, 2));
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+        fs::remove_file(&file).unwrap();
+    }
+}
+
+#[test]
+fn cached_settings_do_not_change_the_checker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "Main",
+        r#"---- MODULE Main ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Stop == TLCSet("exit", TRUE)
+SetKey == TLCSet("s:k", 1)
+ASSUME Stop /\ TLCSet("s:k", 2) /\ SetKey /\ TLCGet("s:k") = 2
+Init == x \in {0,1}
+Next == x < 3 /\ x' \in {x+1,x+2}
+Inv == x < 5
+====
+"#,
+        "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
+    );
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(counts(&v), (5, 8, 3));
+        assert_eq!(v["stats"]["queue"], 0);
+    }
+}
+
+#[test]
+fn never_read_past_a_pending_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.json");
+    fs::write(&file, "[9]").unwrap();
+    let spec = format!(
+        r#"---- MODULE Main ----
+EXTENDS Naturals, Json
+VARIABLE x
+Init == x = 0 /\ JsonSerialize("{0}", <<x>>)
+Next == x' = x
+Inv == JsonDeserialize("{0}") = <<x>>
+====
+"#,
+        file.display()
+    );
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "Main",
+        &spec,
+        "INIT Init NEXT Next INVARIANT Inv",
+    );
+    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["result"], "stopped");
+        assert_eq!(fs::read(&file).unwrap(), b"[9]");
     }
 }

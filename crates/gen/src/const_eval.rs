@@ -1493,7 +1493,12 @@ impl Builtins {
         Ok(secs)
     }
 
-    /// Marks the evaluation of the definitions TLC computes before the ASSUMEs
+    /// Whether TLC has yet to create the checker that owns registers and the queue
+    pub fn before_checker(&self) -> bool {
+        self.startup
+    }
+
+    /// Marks evaluation of definitions before the ASSUMEs
     pub fn set_startup(&mut self, on: bool) {
         self.startup = on;
     }

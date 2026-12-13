@@ -20327,9 +20327,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 // a generated runner cannot interleave file writes with successor checks
                 use warpspec_sema::overrides::JavaOverride as Id;
-                if Id::qualified(op).is_some_and(Id::changes_files)
+                if let Some(id) = Id::qualified(op)
+                    && id.changes_files()
                     && !self.read_builtins(|b| b.performs_effects())
                 {
+                    if !id.runtime_writer() {
+                        return Err(format!("{op} is unsupported during search"));
+                    }
                     return Err(format!("{op} requires ordered interpreter evaluation"));
                 }
                 if crate::bundled::catches_argument_errors(op) {
@@ -21061,6 +21065,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ("TLCEval", [x]) => {
                 self.tlc_eval_within_bound(x)?;
                 Ok(x.clone())
+            }
+            // before the checker exists named updates have no destination, but return TRUE
+            ("TLCSet", [V::C(CV::Str(k)), V::C(_)])
+                if (k == "exit" || k.starts_with("s:"))
+                    && self.read_builtins(|b| b.before_checker()) =>
+            {
+                Ok(V::C(CV::Bool(true)))
             }
             // only the sequential checker can stop between dequeues
             ("TLCSet", [V::C(CV::Str(k)), v]) if k == "exit" => match v {
