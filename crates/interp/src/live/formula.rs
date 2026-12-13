@@ -1187,8 +1187,8 @@ impl<'m, 'p> Build<'m, 'p> {
         let m = self.host.m;
         let prog = m.prog;
         let (mut fair, mut assume) = (Vec::new(), Vec::new());
+        let mut tr = Translator::new(&self.host, &mut self.atoms);
         for item in liveness::setup(&prog.fairness, temporal) {
-            let mut tr = Translator::new(&self.host, &mut self.atoms);
             match item {
                 Setup::Assumption(f) => tr.fairness(f, &None, &mut fair, &mut assume)?,
                 Setup::Property(part) => {

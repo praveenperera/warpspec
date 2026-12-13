@@ -1765,14 +1765,6 @@ Prop == {prop}
                 "const_raise_under_box",
             ),
         },
-        27 => (
-            format!("[][x' = x]_vars /\\ <>(x = {hit})"),
-            "mixed_step_eventuality",
-        ),
-        28 => (
-            "<>(1 \\div 0 = 0)".to_string(),
-            "assumption_before_property",
-        ),
         24..=26 => match rng.below(3) {
             0 => (format!("L :: <>(x = {hit})"), "labeled_dia"),
             1 => (
@@ -1781,6 +1773,14 @@ Prop == {prop}
             ),
             _ => (format!("L :: ((x = 0) ~> (x = {hit}))"), "labeled_leads_to"),
         },
+        27 => (
+            format!("[][x' = x]_vars /\\ <>(x = {hit})"),
+            "mixed_step_eventuality",
+        ),
+        28 => (
+            "<>(1 \\div 0 = 0)".to_string(),
+            "assumption_before_property",
+        ),
         _ => {
             let (atom, atom_feat) = match rng.below(4) {
                 0 => ("1 = x % x", "atom_mod_zero"),

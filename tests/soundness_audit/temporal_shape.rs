@@ -1763,6 +1763,8 @@ fn configuration_then_assumptions_then_properties_precede_initial_states() {
             151,
             "action-level",
         ),
+        ("BareSquare", "[x' = x]_x", "", 151, "action-level"),
+        ("BareAngle", "<<x' = x>>_x", "", 151, "action-level"),
         (
             "SpecBeforeProp",
             "<>(1 \\div 0 = 0)",
@@ -1852,5 +1854,45 @@ fn mixed_action_and_eventuality_check_the_first_step_before_the_lasso() {
             .collect();
         assert_eq!(xs, [0, 1]);
         assert!(v["lasso_trace"].is_null());
+    }
+}
+
+#[test]
+fn fairness_does_not_renumber_property_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, cfg) = write_spec(
+        dir.path(),
+        "FairAtom",
+        "---- MODULE FairAtom ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nProp == []<>(<<0>>[x + 1] = 0)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&p),
+            arg(&cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        assert_eq!(
+            v["error"]["atom"], "Prop: state predicate 0",
+            "{backend}: {v}"
+        );
+        let totals = crate::support::stop_totals(&v);
+        assert_eq!(totals["generated"], 3, "{backend}: {v}");
+        assert_eq!(totals["distinct"], 3, "{backend}: {v}");
+        let xs: Vec<_> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().unwrap())
+            .collect();
+        assert_eq!(xs, [0, 1], "{backend}: {v}");
     }
 }
