@@ -29,19 +29,19 @@ use std::cell::RefCell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use ty::{Edge, Layout, Promotion, Reach, Ty};
+use ty::{Edge, Layout, Promotion, Reach, Ty, Widening};
 use warpspec_syntax::lower::{Ast, Def, Module, PathEl};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::gen_meta::{GenHint, InitCut};
 
 /// Generates the model. `extra` widens the universes inferred from Init, and `reach` the
 /// invariant integer bounds, by how far successors were staged to reach past them
-/// and `promoted` gets the integer leaves typed as enums of the other values Next stores
+/// and `promoted` records optional changes of representation
 pub(crate) fn compile(
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
-    promoted: &mut BTreeSet<String>,
+    promoted: &mut BTreeSet<Widening>,
 ) -> Result<(Model, Report)> {
     let mut seen = stage::Seen::default();
     for pass in 0.. {
@@ -72,7 +72,7 @@ pub(crate) fn compile(
                 "TLC orders the sets {pair} by their members, which are too many to list or held in two forms"
             );
         }
-        // an intermediate widening round, a promoted leaf, or a temporaries-cap retry discards
+        // an intermediate widening round, an enum promotion, or a temporaries-cap retry discards
         // this pass's result regardless, so skip settling `seen` until the round settles
         let will_widen = stage::WIDEN.with(|w| {
             w.borrow()
@@ -84,7 +84,8 @@ pub(crate) fn compile(
             && res
                 .as_ref()
                 .is_err_and(|e| format!("{e}").contains("temporaries"));
-        if will_widen || !promoted.is_empty() || will_retry_loops {
+        if will_widen || promoted.iter().any(|p| matches!(p, Widening::Enum(_))) || will_retry_loops
+        {
             return res;
         }
         // when nothing before Init finished read `seen`, `untracked` or `EMPTY_FORMS`,
@@ -215,7 +216,7 @@ fn compile_staged(
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
-    promoted: &mut BTreeSet<String>,
+    promoted: &mut BTreeSet<Widening>,
     staged: &Rc<RefCell<stage::Seen>>,
     init_seen: &mut Option<stage::Seen>,
 ) -> Result<(Model, Report)> {
@@ -763,7 +764,7 @@ fn compile_staged(
                     .cloned()
                     .unwrap_or_default();
                 let mut promote = Promotion {
-                    stay: args.int_leaves.clone(),
+                    stay: args.retained.clone(),
                     made: BTreeSet::new(),
                     held: args.held_rooms.clone(),
                 };
@@ -3016,11 +3017,10 @@ fn show(g: &Gen, cx: &mut Cx, v: &V) -> cv::R<V> {
     })
 }
 
-/// The generation rounds never stopped widening an inferred universe, with `leaves` the
-/// integer leaves typed as enums of the other values Next stores
+/// Inferred universes kept growing, with the representation changes made in the last pass
 #[derive(Debug)]
 struct StillWidening {
-    leaves: BTreeSet<String>,
+    leaves: BTreeSet<Widening>,
 }
 
 impl std::fmt::Display for StillWidening {
@@ -3031,11 +3031,10 @@ impl std::fmt::Display for StillWidening {
 
 impl std::error::Error for StillWidening {}
 
-/// Generation failed with `leaves`, integer leaves, typed as enums of the other values Next
-/// stores
+/// Generation failed after changing the representations of `leaves`
 #[derive(Debug)]
 struct Promoted {
-    leaves: BTreeSet<String>,
+    leaves: BTreeSet<Widening>,
     cause: color_eyre::eyre::Report,
 }
 
@@ -3443,28 +3442,21 @@ fn dyn_candidate(msg: &str) -> Option<(String, String)> {
     (!var.is_empty()).then(|| (var, format!("{path}: {why}")))
 }
 
-/// Generates the model. A leaf Init gives integers that Next also gives a model value or a
-/// string is typed as an enum of every value it stores, which only settles when Next's
-/// arithmetic on it does: a counter guarded by `x < 3` adds `x + 1` for every member, since
-/// staging does not see the guard. When the rounds never settle, or generation fails, say
-/// because Next also stores an integer of a range too wide to list there, every such leaf
-/// stays an integer, so storing a value of another kind there stops the run as an
-/// overflow. Then each is typed as an enum again where the model still generates, so only
-/// the leaves whose enum fails stay integers
+/// Tries wider representations, retaining the original checked encoding where a change
+/// prevents generation. An enum can grow without bound under arithmetic, and a runtime
+/// function can still require sequence operations such as Append. Retry each change
+/// independently so one such sequence does not prevent a different function losing keys
 fn generate_leaves(args: &Args) -> Result<(Model, Report)> {
     let first = match generate_rounds(args) {
         Err(e) => e,
         out => return out,
     };
     let (leaves, why) = if let Some(w) = first.downcast_ref::<StillWidening>() {
-        (
-            w.leaves.clone(),
-            "typing them as enums kept widening".to_string(),
-        )
+        (w.leaves.clone(), "inferred types kept widening".to_string())
     } else if let Some(p) = first.downcast_ref::<Promoted>() {
         (
             p.leaves.clone(),
-            format!("typing them as enums failed: {p}"),
+            format!("changing their representation failed: {p}"),
         )
     } else {
         return Err(first);
@@ -3472,14 +3464,14 @@ fn generate_leaves(args: &Args) -> Result<(Model, Report)> {
     if leaves.is_empty() {
         return Err(first);
     }
-    let with = |stay: &BTreeSet<String>| Args {
-        int_leaves: args.int_leaves.union(stay).cloned().collect(),
+    let with = |stay: &BTreeSet<Widening>| Args {
+        retained: args.retained.union(stay).cloned().collect(),
         ..args.clone()
     };
     let mut stay = leaves.clone();
     let mut out = match generate_rounds(&with(&stay)) {
         Ok(out) => out,
-        // the enum's own failure, which the leaves staying integers did not get past
+        // the original failure also occurs with the initial representations
         Err(e) => {
             return match first.downcast::<Promoted>() {
                 Ok(p) => Err(p.cause),
@@ -3495,9 +3487,14 @@ fn generate_leaves(args: &Args) -> Result<(Model, Report)> {
             out = o;
         }
     }
-    let names: Vec<&str> = stay.iter().map(String::as_str).collect();
+    let names: Vec<&str> = stay
+        .iter()
+        .map(|change| match change {
+            Widening::Enum(path) | Widening::Map(path) => path.as_str(),
+        })
+        .collect();
     out.1.notes.push(format!(
-        "{}: integer leaves that Next also stores other kinds of values into stay integers, so storing one stops the run as an overflow: {why}",
+        "{}: kept the original encoding, so a value outside it stops the run as an overflow: {why}",
         names.join(", ")
     ));
     Ok(out)

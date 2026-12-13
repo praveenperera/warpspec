@@ -259,11 +259,9 @@ pub(crate) struct Args {
     /// unless overridden) or `java` (only explicit `--jvm-property` values are set)
     #[arg(long = "jvm-profile", value_enum, default_value_t = JvmProfileArg::Native)]
     pub(crate) jvm_profile: JvmProfileArg,
-    /// Leaves Init gives integers, by path, that stay integers when Next also stores a value
-    /// of another kind there, so storing it stops the run as an overflow, rather than being
-    /// typed as an enum of every value; set for leaves whose enum fails (see `generate`)
+    /// Inferred types to retain after a wider representation failed to generate
     #[arg(skip)]
-    pub(crate) int_leaves: BTreeSet<String>,
+    pub(crate) retained: BTreeSet<ty::Widening>,
     /// Variables held as handles into the model's interned arena (`Ty::Dyn`), each with why
     /// no packed type holds it; set for variables whose packed type fails (see
     /// `generate_interned`)

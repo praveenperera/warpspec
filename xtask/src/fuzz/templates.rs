@@ -378,6 +378,15 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         }
     }
     let mut cfg_invs = vec!["TypeOK".to_string()];
+    if class == KeyClass::Int
+        && keys.len() == 2
+        && !features.contains("domain_drop")
+        && !features.contains("domain_gap")
+    {
+        features.insert("sequence_domain");
+        let _ = writeln!(body, "Length == Len(f) = Cardinality(DOMAIN f)");
+        cfg_invs.push("Length".into());
+    }
     let bag_case = match rng.below(16) {
         0 => Some((
             "nested_bags",
@@ -1642,6 +1651,7 @@ mod tests {
             "record_ne",
             "domain_drop",
             "domain_gap",
+            "sequence_domain",
             "nested_bags",
             "bare_bags",
             "bag_lookup",
