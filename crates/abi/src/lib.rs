@@ -23,12 +23,13 @@ pub mod stop;
 
 pub use check_order::{InitPropCheck, check_init_props};
 pub use effect_gate::{
-    EffectCount, EffectEvent, EffectGate, EffectGateError, EffectPermission, EmitPermit,
-    ExternalEffect, Finalizers, Handoff, LedgerStatus, LiveAuthority, LiveExecutionPhase,
-    LiveGrant, LiveOwner, LiveStartupEffect, Observation, OrderedReplay, PostconditionRun,
-    ReplayState, ReuseBlockedReason, RunEnding, SpeculativeEffect, SpeculativeLedger,
-    SpeculativeReuseProof, StartupCommitted, StartupDirective, StartupEffectSummary, StartupPhase,
-    StartupRecord, StartupStatus, can_reuse_speculative,
+    AfterSearch, CompletedLedger, EffectCount, EffectEvent, EffectGate, EffectGateError,
+    EffectPermission, EmitPermit, ExternalEffect, Finalizers, FirstOwner, Handoff, LiveAuthority,
+    LiveExecutionPhase, LiveGrant, LiveOwner, LiveStartupEffect, Observation, OrderedReplay,
+    PostconditionRun, Refused, ReplayState, ReuseBlockedReason, RunEnding, SearchEffects,
+    SpeculativeEffect, SpeculativeLedger, SpeculativeReuseProof, StartupCommitted,
+    StartupDirective, StartupEffectSummary, StartupOutcome, StartupPhase, StartupRecord,
+    StartupStatus, can_reuse_speculative,
 };
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
