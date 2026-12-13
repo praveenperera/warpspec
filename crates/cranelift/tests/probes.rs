@@ -372,3 +372,46 @@ fn overflowing_division_traps() {
         2
     ));
 }
+
+#[test]
+fn recursive_calls_keep_large_shared_rows_at_their_offsets() {
+    let mut m = ModuleBuilder::new();
+    let row = Ty::Array(Box::new(U), 600);
+    m.func("down", U, false, |f| {
+        let a = f.param("a", row.clone(), Pass::Ref)?;
+        let n = f.param("n", U, Pass::Value)?;
+        let mut b = f.body();
+        b.if_then(n.get().eq(V::u64(0))?, |b| {
+            b.ret(a.get().index(V::u64(599))?)
+        })?;
+        let next = n.get().wrapping_sub(V::u64(1))?;
+        let r = b.call("down", vec![A::local_ref(&a), A::value(next)])?;
+        b.ret(r.wrapping_add(a.get().index(n.get())?)?)
+    })
+    .unwrap();
+    m.func("row_sum", U, false, |f| {
+        let a = f.param(
+            "a",
+            Ty::Array(Box::new(Ty::Array(Box::new(row), 2)), 2),
+            Pass::Ref,
+        )?;
+        let i = f.param("i", U, Pass::Value)?;
+        let mut b = f.body();
+        let place = a.place().index(i.get())?.index(V::u64(1))?;
+        b.ret(b.call("down", vec![A::place(place), A::value(V::u64(3))])?)
+    })
+    .unwrap();
+    let jit = compile_functions(&m.finish().unwrap(), &["row_sum"]).unwrap();
+    let ptr = jit.ptr("row_sum").unwrap();
+    type Grid = [[[u64; 600]; 2]; 2];
+    // safety: the grid and index match the exported signature and the image stays live
+    let sum = unsafe { std::mem::transmute::<*const u8, extern "C" fn(&Grid, u64) -> u64>(ptr) };
+    let mut grid = [[[0; 600]; 2]; 2];
+    grid[0][1][599] = 5;
+    grid[1][1][599] = 7;
+    grid[1][1][2] = 13;
+    assert_eq!((sum(&grid, 0), sum(&grid, 1)), (5, 20));
+    let target = warpspec_cranelift::target_id().unwrap();
+    assert!(target.contains("enable_probestack = true"));
+    assert!(target.contains("probestack_strategy = \"inline\""));
+}

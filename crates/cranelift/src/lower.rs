@@ -1936,6 +1936,12 @@ impl<'a> Tr<'a, '_> {
             let ty = &f.locals[p.local.0 as usize].ty;
             let v = match arg {
                 Bound::Val(v) => v,
+                // shared places outlive the call and need no per-frame aggregate copy
+                Bound::Loc(Loc::Mem(m)) if p.pass == Pass::Ref && indirect(ty) => {
+                    let base = self.addr(&m);
+                    vals.push(self.b.ins().iadd_imm_s(base, i64::from(m.off)));
+                    continue;
+                }
                 Bound::Loc(loc) => self.read(&loc, ty)?,
             };
             vals.push(if register_type(ty).is_none() {

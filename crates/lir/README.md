@@ -21,3 +21,7 @@ functions. Small helpers and mutable references stay inline. A recursive cycle
 that requires inline calls throughout is rejected. PTX uses per-thread local
 memory for large arrays. Metal and CUDA C++ compare nested arrays and tuples
 in field order and preserve the evaluation order of operands.
+
+Cranelift passes shared arrays in memory by address and probes large stack
+frames inline. Recursion still consumes stack space on the host and device.
+Deep recursion can exceed the CUDA thread stack and fail the kernel launch.

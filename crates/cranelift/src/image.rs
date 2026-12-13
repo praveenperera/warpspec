@@ -620,6 +620,9 @@ fn make_host_isa() -> Result<Arc<dyn TargetIsa>, Error> {
     let mut flags = settings::builder();
     for (k, v) in [
         ("opt_level", "speed"),
+        // large frames must touch each guard page without an external probe symbol
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
         // the image reaches its own data PC-relatively, and nothing else
         ("is_pic", "false"),
         // nothing unwinds through the code (see the module's docs)
