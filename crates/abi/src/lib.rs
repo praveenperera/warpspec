@@ -45,15 +45,15 @@ pub use stop::{
     StopReason, TemporalFailureKind, UNSETTLED_DFID_ORDER, UNSETTLED_REPLAY,
 };
 pub use trace_recovery::{
-    ContinueGate, DecidedRecovery, DiagnosticFormatOutcome, EffectEvidence, EvalErrorSite,
-    ExpandedState, FinalActionRebuild, InvariantSite, PassEvidence, PathEvidence, PrunedTwinRisk,
-    RecoveryContext, RecoveryFailure, RecoveryFailureKind, RecoveryObservation, RecoveryPasses,
-    RecoveryPhase, RecoveryPlan, RecoveryRequirements, RecoveryVisibility, RenderedTrace,
-    SearchContinuation, SpecFeatures, StateSource, StepEvidence, StorageMode, TlcRecoveryEffect,
-    TraceDisplayPolicy, TraceEmission, TraceExtent, TraceFailure, TraceRecoveryOutcome, TraceShape,
-    TraceText, Uncertainty, UnresolvedRecoveryReason, continuation_of, decide_recovery,
-    decide_recovery_outcome, gate_continue_emission, plan_trace_recovery, recovery_requirements,
-    render_trace, trace_emission,
+    ContinueGate, DeadlockAfterError, DecidedRecovery, DiagnosticFormatOutcome, EffectEvidence,
+    EvalErrorSite, ExpandedState, FinalActionRebuild, InvariantSite, PassEvidence, PathEvidence,
+    PrunedTwinRisk, RecoveryContext, RecoveryFailure, RecoveryFailureKind, RecoveryObservation,
+    RecoveryPasses, RecoveryPhase, RecoveryPlan, RecoveryRequirements, RecoveryVisibility,
+    RenderedTrace, SearchContinuation, SecondTrace, SpecFeatures, StateSource, StepEvidence,
+    StorageMode, TlcRecoveryEffect, TraceDisplayPolicy, TraceEmission, TraceExtent, TraceFailure,
+    TraceRecoveryOutcome, TraceShape, TraceText, Uncertainty, UnresolvedRecoveryReason,
+    continuation_of, decide_recovery, decide_recovery_outcome, gate_continue_emission,
+    plan_trace_recovery, recovery_requirements, render_trace, trace_emission,
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).

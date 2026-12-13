@@ -30,22 +30,35 @@
 //! - `TLCTrace.printTrace(TLCState, TLCState, TLCStateInfo[])` prints an initial last state as
 //!   it holds it; any other it recovers by fingerprint (`TraceApp.getState(long, TLCState)`),
 //!   after `ConcurrentTLCTrace.getTrace` recovered the states before it. Then it rebuilds the
-//!   failing successor with `TraceApp.getState(TLCState, TLCState)`
-//! - `ConcurrentTLCTrace.getTrace` resets `RandomEnumerableValues` first, and on a state no
-//!   action gives again prints EC 2123 and EC 2128 and calls `System.exit(1)` before printing
-//!   any state; `printTrace` does the same for the last state, after the states before it, and
-//!   for a successor rebuilt from a reached state, but never checks the successor it rebuilds
-//!   from an initial state
+//!   failing successor with `TraceApp.getState(TLCState, TLCState)` from the last state the
+//!   search held, not from the one it recovered
+//! - `ConcurrentTLCTrace.getTrace` resets `RandomEnumerableValues` first. It reads the initial
+//!   state it recovers with no null check, so one Init does not give again raises a
+//!   `NullPointerException`; on a later state no action gives again it prints EC 2123 and EC
+//!   2128 and calls `System.exit(1)` before printing any state. `printTrace` exits the same way
+//!   for the last state, after the states before it, and for a successor rebuilt from a reached
+//!   state, but never checks the successor it rebuilds from an initial state. The phases after
+//!   `getTrace` draw from the worker's own random stream, which they advance
 //! - `Tool.getState(long, TLCState)` matches by `TLCState.fingerPrint` and
 //!   `Tool.getState(TLCState, TLCState)` by `Object.equals`, both over `Tool.actions` in order
 //!   with `getNextStates(Action, TLCState)`, which applies no constraint
 //! - `ModelChecker.printTraceAndStop` reports anything `printTrace` throws as EC 1000, so the
-//!   verdict stands; under `-continue` an invariant or `[][A]_v` conjunct that raises is traced
-//!   twice, by `ModelChecker.doNextEvalFailed`, which rethrows, then by `doNextFailed` from
-//!   `Worker.run`, as `AbstractChecker.setErrState` never latches under `continuation`
-//! - `Worker.addElement` checks a successor's CONSTRAINT and ACTION_CONSTRAINT inside the try
-//!   block whose handler hands the successor to `doNextFailed`, so an error there is traced to
-//!   that successor
+//!   verdict of an ending search stands. Under `-continue` a false invariant or `[][A]_v`
+//!   conjunct calls `printTrace` directly, and since `AbstractChecker.setErrState` never latches
+//!   under `continuation`, three failures are traced twice: an invariant or `[][A]_v` conjunct
+//!   that raises (`doNextEvalFailed`, which rethrows, then `doNextFailed`), a successor that
+//!   leaves a variable unassigned (EC 2109, then `doNextFailed` on the exception that follows),
+//!   and an expansion that raises before any successor reaches `Worker.addElement` while
+//!   deadlock is checked (`doNextFailed`, then `Worker.run`'s deadlock check, EC 2114)
+//! - `Worker.addElement` counts a successor, then checks whether it assigns every variable, its
+//!   CONSTRAINT and ACTION_CONSTRAINT and, fingerprinting it, its VIEW, all inside the try block
+//!   whose handler hands the successor to `doNextFailed`, so an error there is traced to that
+//!   successor
+//! - `printTrace` and `DoInitFunctor` evaluate ALIAS on each state they print, which is TLC's
+//!   evaluation, not a formatting matter, and is owned by whatever prints TLC's trace
+//! - Recovery runs before TLC replays `doNext` on the failing state (`ModelChecker.modelCheckImpl`),
+//!   so the registers it writes are the ones that replay reads: an engine composes this
+//!   contract with [`crate::check_order`]
 //! - `DFIDWorker.printErrorTrace` prints its `stateStack`, `SimulationWorker` the behavior it
 //!   holds (`getTrace(TLCState)`), and `LiveWorker.printTrace` recovers a liveness
 //!   counterexample by fingerprint (`ITool.getState(long, TLCStateInfo)`, EC 2117) in every
@@ -53,7 +66,9 @@
 
 use crate::check_order::CheckMode;
 
-/// How the fingerprint set of a warpspec search stores the states it has seen
+/// How the fingerprint set of a warpspec search stores the states it has seen. It is part of
+/// the context so every storage meets the same plan: nothing TLC's recovery takes depends on
+/// it, and how the engine comes by the trace's states is [`StateSource`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StorageMode {
     /// The exact set, holding each state
@@ -112,9 +127,38 @@ pub enum SearchContinuation {
 pub enum RecoveryPasses {
     /// Once
     Once,
-    /// Twice, as `-continue` traces an invariant or `[][A]_v` conjunct that raised: the second
-    /// pass runs after the first one's `TLCSet` writes, so it can meet something else
-    Twice,
+    /// Twice, as `-continue` does for some failures. The second pass runs after the first
+    /// one's `TLCSet` writes and random draws, so it can meet something else, and the error
+    /// code it records is the one TLC's run ends with
+    Twice(SecondTrace),
+}
+
+/// Why `-continue` traces a failure a second time, which decides the error it reports then
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SecondTrace {
+    /// `ModelChecker.doNextFailed` traces an invariant's or `[][A]_v` conjunct's error again,
+    /// under the code the exception carries
+    RaisedAgain,
+    /// `doNextFailed` traces the `InvariantViolatedException` that follows EC 2109, under EC
+    /// 1000 with no message
+    UnassignedAgain,
+    /// `Worker.run`'s deadlock check reports EC 2114 on the state whose expansion raised
+    Deadlock,
+}
+
+/// Whether `Worker.run`'s deadlock check runs on a state after its expansion raised
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeadlockAfterError {
+    /// Deadlock is not checked, or a successor reached `Worker.addElement` before the error
+    NotReported,
+    /// Deadlock is checked and no successor reached `Worker.addElement` before the error, so
+    /// the check sees nothing generated and reports a deadlock, which only `-continue` prints
+    Reported,
+}
+
+impl DeadlockAfterError {
+    /// Both values, for callers that cover each one
+    pub const ALL: [DeadlockAfterError; 2] = [Self::NotReported, Self::Reported];
 }
 
 /// Whether evaluation done to recover or show a trace has effects TLC's run shows
@@ -215,11 +259,15 @@ pub enum EvalErrorSite {
     /// initial predicate raised on it, and TLC prints that state as it holds it
     InitialState,
     /// Generating the successors of a state with Next (`Tool.getNextStates` in `Worker.run`):
-    /// the trace ends in the state being expanded
-    Expansion(ExpandedState),
-    /// The CONSTRAINT or ACTION_CONSTRAINT on a successor raised, or the successor leaves a
-    /// variable unassigned (`Worker.addElement`): the trace ends in that successor
+    /// the trace ends in the state being expanded, and `-continue` traces it again as a
+    /// deadlock where the deadlock check runs after the error
+    Expansion(ExpandedState, DeadlockAfterError),
+    /// The CONSTRAINT or ACTION_CONSTRAINT on a successor raised, or fingerprinting it under
+    /// VIEW did (`Worker.addElement`): the trace ends in that successor
     SuccessorConstraint(ExpandedState),
+    /// A successor leaves a variable unassigned (EC 2109, `Worker.addElement`): the trace ends
+    /// in that successor, and `-continue` traces it twice
+    SuccessorUnassigned(ExpandedState),
     /// An invariant or `[][A]_v` conjunct raised on a successor, kept, seen or pruned alike:
     /// the trace ends in that successor, and `-continue` traces it twice
     SuccessorCheck(ExpandedState),
@@ -238,7 +286,9 @@ pub enum InvariantSite {
 /// The failure a counterexample trace leads to
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TraceFailure {
-    /// A state with no successor the constraints keep, while the cfg checks deadlock
+    /// A state whose expansion generated no successor, while the cfg checks deadlock. TLC
+    /// counts a successor before it applies the constraints, so a state whose successors are
+    /// all pruned is no deadlock
     Deadlock(ExpandedState),
     /// An invariant that is false
     Invariant(InvariantSite),
@@ -269,7 +319,8 @@ pub enum TraceShape {
 
 impl TraceFailure {
     /// Every failure, each once, for callers that cover each one
-    pub const ALL: [TraceFailure; 16] = {
+    pub const ALL: [TraceFailure; 20] = {
+        use DeadlockAfterError::{NotReported, Reported};
         use ExpandedState::{Initial, Reached};
         [
             Self::Deadlock(Initial),
@@ -281,10 +332,14 @@ impl TraceFailure {
             Self::ActionProperty(Initial),
             Self::ActionProperty(Reached),
             Self::EvalError(EvalErrorSite::InitialState),
-            Self::EvalError(EvalErrorSite::Expansion(Initial)),
-            Self::EvalError(EvalErrorSite::Expansion(Reached)),
+            Self::EvalError(EvalErrorSite::Expansion(Initial, NotReported)),
+            Self::EvalError(EvalErrorSite::Expansion(Initial, Reported)),
+            Self::EvalError(EvalErrorSite::Expansion(Reached, NotReported)),
+            Self::EvalError(EvalErrorSite::Expansion(Reached, Reported)),
             Self::EvalError(EvalErrorSite::SuccessorConstraint(Initial)),
             Self::EvalError(EvalErrorSite::SuccessorConstraint(Reached)),
+            Self::EvalError(EvalErrorSite::SuccessorUnassigned(Initial)),
+            Self::EvalError(EvalErrorSite::SuccessorUnassigned(Reached)),
             Self::EvalError(EvalErrorSite::SuccessorCheck(Initial)),
             Self::EvalError(EvalErrorSite::SuccessorCheck(Reached)),
             Self::Liveness,
@@ -297,13 +352,15 @@ impl TraceFailure {
             Self::Invariant(InvariantSite::InitialState)
             | Self::InitialProperty
             | Self::EvalError(EvalErrorSite::InitialState) => TraceShape::InitialCheck,
-            Self::Deadlock(at) | Self::EvalError(EvalErrorSite::Expansion(at)) => {
+            Self::Deadlock(at) | Self::EvalError(EvalErrorSite::Expansion(at, _)) => {
                 TraceShape::Expanded(at)
             }
             Self::Invariant(InvariantSite::Successor(from))
             | Self::ActionProperty(from)
             | Self::EvalError(
-                EvalErrorSite::SuccessorConstraint(from) | EvalErrorSite::SuccessorCheck(from),
+                EvalErrorSite::SuccessorConstraint(from)
+                | EvalErrorSite::SuccessorUnassigned(from)
+                | EvalErrorSite::SuccessorCheck(from),
             ) => TraceShape::Successor(from),
             Self::Liveness => TraceShape::Behavior,
         }
@@ -483,10 +540,18 @@ pub const fn recovery_requirements(
     } else {
         PrunedTwinRisk::Absent
     };
+    // `setErrState` latches the first error unless the search continues
     let passes = match (mode, failure) {
         (CheckMode::Continue, TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(_))) => {
-            RecoveryPasses::Twice
+            RecoveryPasses::Twice(SecondTrace::RaisedAgain)
         }
+        (CheckMode::Continue, TraceFailure::EvalError(EvalErrorSite::SuccessorUnassigned(_))) => {
+            RecoveryPasses::Twice(SecondTrace::UnassignedAgain)
+        }
+        (
+            CheckMode::Continue,
+            TraceFailure::EvalError(EvalErrorSite::Expansion(_, DeadlockAfterError::Reported)),
+        ) => RecoveryPasses::Twice(SecondTrace::Deadlock),
         _ => RecoveryPasses::Once,
     };
     RecoveryRequirements {
@@ -516,7 +581,8 @@ pub enum RecoveryPhase {
     FinalActionRebuild,
     /// warpspec's engine regenerates its own path from parent fingerprints
     EnginePathRebuild,
-    /// warpspec formats the trace's values for display
+    /// warpspec formats the trace's values for display. Evaluating ALIAS on a printed state is
+    /// TLC's evaluation, not part of this phase
     Formatting,
 }
 
@@ -632,7 +698,7 @@ impl RecoveryPlan {
 
     /// Whether `kind` can happen in `phase` under this plan: a pruned twin only where TLC
     /// matches by fingerprint, under the feature that aliases fingerprints, with a constraint
-    /// that prunes
+    /// that prunes, and a miss on the initial state only where TLC recovers it
     pub const fn admits(&self, phase: RecoveryPhase, kind: RecoveryFailureKind) -> bool {
         if !self.evidence_required(phase) {
             return false;
@@ -640,6 +706,9 @@ impl RecoveryPlan {
         let f = self.context.features;
         let twin_phase = phase.matches_by_fingerprint();
         match kind {
+            RecoveryFailureKind::NoMatchingInitialState => {
+                matches!(phase, RecoveryPhase::PrefixRecovery)
+            }
             RecoveryFailureKind::NoMatchingTransition
             | RecoveryFailureKind::EvalFault
             | RecoveryFailureKind::TooManyNextStates
@@ -669,7 +738,7 @@ impl RecoveryPlan {
     /// that no action gives again, which `TLCTrace.printTrace` never checks
     pub const fn models_failure(&self, failure: RecoveryFailure) -> bool {
         if matches!(self.requirements.shape, TraceShape::Behavior)
-            || matches!(self.requirements.passes, RecoveryPasses::Twice)
+            || matches!(self.requirements.passes, RecoveryPasses::Twice(_))
         {
             return false;
         }
@@ -688,7 +757,11 @@ impl RecoveryPlan {
 /// TLC meets exactly
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecoveryFailureKind {
-    /// No action gives the state again: TLC prints EC 2123 and EC 2128 and exits 1
+    /// Init does not give the trace's initial state again: `ConcurrentTLCTrace.getTrace` reads
+    /// the missing state, and `ModelChecker.printTraceAndStop` reports the
+    /// `NullPointerException` as EC 1000 before any state is printed
+    NoMatchingInitialState,
+    /// No action gives a later state again: TLC prints EC 2123 and EC 2128 and exits 1
     NoMatchingTransition,
     /// Under VIEW, a successor a CONSTRAINT or ACTION_CONSTRAINT pruned fingerprints alike
     /// before the state the search found, and TLC's recovery, which applies no constraint,
@@ -711,8 +784,11 @@ pub enum RecoveryFailureKind {
 /// What a recovery failure does to TLC's printing of the trace
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TlcRecoveryEffect {
-    /// TLC stops printing the trace there with an error, and skips its postconditions and
-    /// `-dumpTrace`
+    /// TLC prints EC 2123 and EC 2128 and calls `System.exit(1)`, so the run exits 1 whatever
+    /// its verdict, with no postconditions and no `-dumpTrace`
+    ExitsRun,
+    /// TLC stops printing the trace there with EC 1000 and skips its postconditions and
+    /// `-dumpTrace`, and the verdict of an ending search stands
     EndsTrace,
     /// TLC prints another state or action and goes on recovering from what it found, with
     /// no error
@@ -721,7 +797,8 @@ pub enum TlcRecoveryEffect {
 
 impl RecoveryFailureKind {
     /// Every kind, for callers that cover each one
-    pub const ALL: [RecoveryFailureKind; 6] = [
+    pub const ALL: [RecoveryFailureKind; 7] = [
+        Self::NoMatchingInitialState,
         Self::NoMatchingTransition,
         Self::PrunedByConstraint,
         Self::PrunedSymmetryTwin,
@@ -733,7 +810,8 @@ impl RecoveryFailureKind {
     /// What this failure does to TLC's printing of the trace
     pub const fn tlc_effect(self) -> TlcRecoveryEffect {
         match self {
-            Self::NoMatchingTransition | Self::EvalFault | Self::TooManyNextStates => {
+            Self::NoMatchingTransition => TlcRecoveryEffect::ExitsRun,
+            Self::NoMatchingInitialState | Self::EvalFault | Self::TooManyNextStates => {
                 TlcRecoveryEffect::EndsTrace
             }
             Self::PrunedByConstraint | Self::PrunedSymmetryTwin | Self::ActionSplitAmbiguous => {
@@ -815,6 +893,10 @@ pub enum UnresolvedRecoveryReason {
     /// TLC's recovery runs Next again, and the engine did not run its prints, `TLCSet` writes
     /// and random draws where TLC does
     EffectsNotReplayed,
+    /// TLC's liveness checker recovers a behavior's states on another thread as it walks the
+    /// cycle (`LiveWorker.printTrace`), so the order of that recovery's effects is not fixed
+    /// and no engine can replay them as TLC's
+    EffectsUnordered,
     /// The engine's evidence for this phase contradicts the plan: evidence for a phase TLC
     /// does not take, a failure the plan's features rule out, evidence with no path behind it,
     /// or none for a phase it needs
@@ -835,7 +917,8 @@ pub enum TraceRecoveryOutcome {
 }
 
 impl TraceRecoveryOutcome {
-    /// Whether the run may report its verdict
+    /// Whether the outcome is known to match TLC's, so the run may report what TLC reports:
+    /// its verdict, or exit 1 where the recovery [`exits_run`](Self::exits_run)
     pub const fn settled(self) -> bool {
         match self {
             Self::Succeeded | Self::FailedLikeTlc(_) => true,
@@ -847,7 +930,18 @@ impl TraceRecoveryOutcome {
     /// its trace printing ended with an error, whatever warpspec shows
     pub const fn skips_postconditions(self) -> bool {
         match self {
-            Self::FailedLikeTlc(f) => matches!(f.kind.tlc_effect(), TlcRecoveryEffect::EndsTrace),
+            Self::FailedLikeTlc(f) => matches!(
+                f.kind.tlc_effect(),
+                TlcRecoveryEffect::ExitsRun | TlcRecoveryEffect::EndsTrace
+            ),
+            Self::Succeeded | Self::Unresolved(_) => false,
+        }
+    }
+
+    /// Whether TLC exits 1 in the recovery, which replaces the run's verdict
+    pub const fn exits_run(self) -> bool {
+        match self {
+            Self::FailedLikeTlc(f) => matches!(f.kind.tlc_effect(), TlcRecoveryEffect::ExitsRun),
             Self::Succeeded | Self::Unresolved(_) => false,
         }
     }
@@ -911,7 +1005,8 @@ pub struct PassEvidence {
     pub prefix: StepEvidence,
     /// Recovering the last expanded state
     pub last_state: StepEvidence,
-    /// Rebuilding the final step
+    /// Rebuilding the final step, which TLC does from the last state the search held, even
+    /// where it printed another state for it
     pub final_step: StepEvidence,
 }
 
@@ -943,15 +1038,18 @@ pub enum EffectEvidence {
     NoEffects,
     /// The engine ran them once per pass where TLC does: as the search stops, or under
     /// `-continue` at the failure in the middle of the search, before anything later reads
-    /// them
+    /// them. Random draws follow TLC's streams: the states before the last expanded one from
+    /// the stream `getTrace` resets, and the later phases from the stream the worker holds,
+    /// which they advance for the rest of a `-continue` search
     ReplayedAsTlc,
     /// The engine did not run them where TLC does
     NotReplayed,
 }
 
 /// What an engine observed about a trace's recovery. Evidence after a failure that ends TLC's
-/// printing of the trace is never read, since TLC never gets there; evidence after one where
-/// TLC goes on follows the states TLC recovered there, not the search's
+/// printing of the trace is never read, since TLC never gets there. After one where TLC goes
+/// on, the evidence for the last expanded state follows the states TLC recovered before it,
+/// and the final step's starts from the state the search held, as TLC's does
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RecoveryObservation {
     /// What the engine has of its own path
@@ -1063,7 +1161,7 @@ const fn read_pass(
                     return Err(Why::UnmodeledFailure(failure));
                 }
                 match kind.tlc_effect() {
-                    TlcRecoveryEffect::EndsTrace => {
+                    TlcRecoveryEffect::ExitsRun | TlcRecoveryEffect::EndsTrace => {
                         found.ended = Some(failure);
                         return Ok(found);
                     }
@@ -1081,7 +1179,9 @@ const fn read_pass(
 
 /// Decides TLC's recovery of the trace `plan` describes from what an engine observed. It
 /// reads no display policy, so the same evidence gives the same outcome under `--no-trace`
-/// and `--trace-limit`; and a phase TLC takes needs evidence whatever is shown
+/// and `--trace-limit`, and a phase TLC takes needs evidence whatever is shown. An engine
+/// whose display rebuild stopped at `--trace-limit` may hold less of TLC's states, which can
+/// leave the outcome unresolved, never settle it
 pub const fn decide_recovery(
     plan: &RecoveryPlan,
     observation: RecoveryObservation,
@@ -1113,9 +1213,14 @@ pub const fn decide_recovery_outcome(
     };
     // `models_failure` refuses any failure in a two-pass recovery, so a second pass read
     // here follows a clean first one and needs no state from it
-    let twice = matches!(plan.passes(), RecoveryPasses::Twice);
+    let twice = matches!(plan.passes(), RecoveryPasses::Twice(_));
     if let Err(why) = read_pass(plan, observation.second, twice, observation.path) {
         return Unresolved(why);
+    }
+    if matches!(plan.requirements.shape, TraceShape::Behavior)
+        && !matches!(observation.effects, EffectEvidence::NoEffects)
+    {
+        return Unresolved(Why::EffectsUnordered);
     }
     if plan.tlc_evaluates() && matches!(observation.effects, EffectEvidence::NotReplayed) {
         return Unresolved(Why::EffectsNotReplayed);
@@ -1201,26 +1306,27 @@ pub const fn trace_emission(decided: &DecidedRecovery) -> TraceEmission {
 /// Whether a `--continue` run may print the traces it gathered
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContinueGate {
-    /// Every outcome is settled, so each trace may be printed, at its place among the run's
-    /// output in TLC's order where the run prints TLC's output
+    /// Every emission is decided and none stops the run, so each trace may be printed, at its
+    /// place among the run's output in TLC's order where the run prints TLC's output
     EmitAll,
-    /// The recovery at `index` is unresolved, so no trace may be printed and the run stops
+    /// The emission at `index` stops the run, so no trace may be printed and the run stops
     /// with no verdict
     StopBeforeEmitting {
-        /// The first unresolved recovery's place among those given
+        /// The first stopping emission's place among those given
         index: usize,
-        /// Why it is unresolved
+        /// Why it stops the run
         reason: UnresolvedRecoveryReason,
     },
 }
 
-/// Gates a `--continue` run's traces on all of their decided recoveries, so none is printed
-/// before the run is known to be settled. TLC prints each as it meets it, so a run that
-/// prints TLC's output holds all of it back until the gate opens
+/// Gates a `--continue` run's traces on the emissions of all of their decided recoveries
+/// ([`trace_emission`]), so none is printed before the run is known to be settled, whether an
+/// outcome or the display stops it. TLC prints each as it meets it, so a run that prints
+/// TLC's output holds all of it back until the gate opens
 pub const fn gate_continue_emission(decided: &[DecidedRecovery]) -> ContinueGate {
     let mut index = 0;
     while index < decided.len() {
-        if let TraceRecoveryOutcome::Unresolved(reason) = decided[index].outcome {
+        if let TraceEmission::StopUnresolved(reason) = trace_emission(&decided[index]) {
             return ContinueGate::StopBeforeEmitting { index, reason };
         }
         index += 1;
@@ -1407,10 +1513,18 @@ mod tests {
     fn clean_for(plan: &RecoveryPlan) -> RecoveryObservation {
         let second = match plan.passes() {
             RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
-            RecoveryPasses::Twice => pass_of(plan, Clean),
+            RecoveryPasses::Twice(_) => pass_of(plan, Clean),
+        };
+        // a liveness recovery's effects have no fixed order, so only an effect-free one settles
+        let effects = match plan.requirements().shape() {
+            TraceShape::Behavior => EffectEvidence::NoEffects,
+            TraceShape::InitialCheck | TraceShape::Expanded(_) | TraceShape::Successor(_) => {
+                EffectEvidence::ReplayedAsTlc
+            }
         };
         RecoveryObservation {
             second,
+            effects,
             ..seen(PathEvidence::SearchStates, pass_of(plan, Clean))
         }
     }
@@ -1441,7 +1555,7 @@ mod tests {
                 TraceFailure::Deadlock(_) | TraceFailure::ActionProperty(_) => 2,
                 TraceFailure::Invariant(_) => 3,
                 TraceFailure::InitialProperty | TraceFailure::Liveness => 1,
-                TraceFailure::EvalError(_) => 7,
+                TraceFailure::EvalError(_) => 11,
             }
         }
         let mut seen: Vec<TraceFailure> = Vec::new();
@@ -1454,13 +1568,15 @@ mod tests {
                 .count();
             assert_eq!(same, values(f), "{f:?}");
         }
-        assert_eq!(seen.len(), 16);
+        assert_eq!(seen.len(), 20);
     }
 
     #[test]
     fn requirements_follow_tlc_per_mode_and_failure() {
+        use DeadlockAfterError::{NotReported, Reported};
         use FinalActionRebuild::{NotNeeded, RebuildFromParent};
-        use RecoveryPasses::{Once, Twice};
+        use RecoveryPasses::Once;
+        let twice = RecoveryPasses::Twice;
         use SearchContinuation::{Continuing, Ending};
         use StateSource::{HeldState as Held, RecoveredFromFingerprint as Fp};
         use TraceFailure as F;
@@ -1474,7 +1590,11 @@ mod tests {
             (CheckMode::Bfs, F::Deadlock(Reached), Fp, true, NotNeeded, Ending, Once),
             (CheckMode::Bfs, F::Deadlock(Initial), Held, false, NotNeeded, Ending, Once),
             (CheckMode::Bfs, F::ActionProperty(Reached), Fp, true, RebuildFromParent, Ending, Once),
-            (CheckMode::Bfs, err(EvalErrorSite::Expansion(Reached)), Fp, true, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, err(EvalErrorSite::Expansion(Reached, NotReported)), Fp, true, NotNeeded, Ending, Once),
+            // the deadlock check after an error prints nothing once the error latched
+            (CheckMode::Bfs, err(EvalErrorSite::Expansion(Reached, Reported)), Fp, true, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, err(EvalErrorSite::Expansion(Initial, Reported)), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Bfs, err(EvalErrorSite::SuccessorUnassigned(Reached)), Fp, true, RebuildFromParent, Ending, Once),
             // a constraint's error is traced to the successor (`Worker.addElement`)
             (CheckMode::Bfs, err(EvalErrorSite::SuccessorConstraint(Reached)), Fp, true, RebuildFromParent, Ending, Once),
             (CheckMode::Bfs, err(EvalErrorSite::SuccessorConstraint(Initial)), Held, false, RebuildFromParent, Ending, Once),
@@ -1489,9 +1609,15 @@ mod tests {
             (CheckMode::Continue, F::InitialProperty, Held, false, NotNeeded, Ending, Once),
             (CheckMode::Continue, F::ActionProperty(Reached), Fp, true, RebuildFromParent, Continuing, Once),
             (CheckMode::Continue, F::Deadlock(Reached), Fp, true, NotNeeded, Ending, Once),
-            // and traces an invariant's or [][A]_v conjunct's error twice
-            (CheckMode::Continue, err(EvalErrorSite::SuccessorCheck(Reached)), Fp, true, RebuildFromParent, Ending, Twice),
-            (CheckMode::Continue, err(EvalErrorSite::SuccessorCheck(Initial)), Held, false, RebuildFromParent, Ending, Twice),
+            // and traces an invariant's or [][A]_v conjunct's error, an unassigned variable and
+            // an expansion error before any successor twice, since no error latches
+            (CheckMode::Continue, err(EvalErrorSite::SuccessorCheck(Reached)), Fp, true, RebuildFromParent, Ending, twice(SecondTrace::RaisedAgain)),
+            (CheckMode::Continue, err(EvalErrorSite::SuccessorCheck(Initial)), Held, false, RebuildFromParent, Ending, twice(SecondTrace::RaisedAgain)),
+            (CheckMode::Continue, err(EvalErrorSite::SuccessorUnassigned(Reached)), Fp, true, RebuildFromParent, Ending, twice(SecondTrace::UnassignedAgain)),
+            (CheckMode::Continue, err(EvalErrorSite::SuccessorUnassigned(Initial)), Held, false, RebuildFromParent, Ending, twice(SecondTrace::UnassignedAgain)),
+            (CheckMode::Continue, err(EvalErrorSite::Expansion(Reached, Reported)), Fp, true, NotNeeded, Ending, twice(SecondTrace::Deadlock)),
+            (CheckMode::Continue, err(EvalErrorSite::Expansion(Initial, Reported)), Held, false, NotNeeded, Ending, twice(SecondTrace::Deadlock)),
+            (CheckMode::Continue, err(EvalErrorSite::Expansion(Reached, NotReported)), Fp, true, NotNeeded, Ending, Once),
             (CheckMode::Continue, err(EvalErrorSite::SuccessorConstraint(Reached)), Fp, true, RebuildFromParent, Ending, Once),
             (CheckMode::Continue, F::Liveness, Fp, false, NotNeeded, Ending, Once),
             // depth first and simulation print the states they hold
@@ -1500,6 +1626,7 @@ mod tests {
             (CheckMode::Dfid, F::Liveness, Fp, false, NotNeeded, Ending, Once),
             (CheckMode::Simulate, F::ActionProperty(Reached), Held, false, NotNeeded, Ending, Once),
             (CheckMode::Simulate, err(EvalErrorSite::SuccessorConstraint(Reached)), Held, false, NotNeeded, Ending, Once),
+            (CheckMode::Dfid, err(EvalErrorSite::Expansion(Reached, Reported)), Held, false, NotNeeded, Ending, Once),
             (CheckMode::Simulate, F::Liveness, Fp, false, NotNeeded, Ending, Once),
             (CheckMode::Generate, inv(Reached), Held, false, NotNeeded, Ending, Once),
             (CheckMode::Conform, inv(Reached), Held, false, NotNeeded, Ending, Once),
@@ -1522,6 +1649,29 @@ mod tests {
             assert!(
                 !r.takes(RecoveryPhase::EnginePathRebuild) && !r.takes(RecoveryPhase::Formatting)
             );
+            // the spec's features change only whether a pruned twin can match
+            for features in SpecFeatures::ALL {
+                let f = recovery_requirements(mode, failure, features);
+                assert_eq!(
+                    (
+                        f.shape(),
+                        f.tlc_states(),
+                        f.takes(Last),
+                        f.final_action(),
+                        f.continuation(),
+                        f.passes()
+                    ),
+                    (
+                        r.shape(),
+                        r.tlc_states(),
+                        r.takes(Last),
+                        r.final_action(),
+                        r.continuation(),
+                        r.passes()
+                    ),
+                    "{mode:?} {failure:?} {features:?}"
+                );
+            }
         }
     }
 
@@ -1970,6 +2120,31 @@ mod tests {
             SUCC_REACHED,
             TraceDisplayPolicy::Full,
         );
+        // TLC rebuilds the final step from the state the search held, so after printing a
+        // twin for the last state it can still miss the failing successor and exit 1
+        let o = seen(
+            PathEvidence::TlcRecoveredStates,
+            pass(
+                Clean,
+                FailsLikeTlc(K::PrunedSymmetryTwin),
+                FailsLikeTlc(K::NoMatchingTransition),
+            ),
+        );
+        let out = decide_recovery_outcome(&plan, o);
+        assert_eq!(out, failed(Final, K::NoMatchingTransition));
+        assert!(out.exits_run() && out.skips_postconditions());
+        // a miss on Init's state ends the trace with EC 1000 and the verdict stands
+        let o = seen(
+            PathEvidence::SearchStates,
+            pass(
+                FailsLikeTlc(K::NoMatchingInitialState),
+                NotGathered,
+                NotGathered,
+            ),
+        );
+        let out = decide_recovery_outcome(&plan, o);
+        assert_eq!(out, failed(Prefix, K::NoMatchingInitialState));
+        assert!(out.settled() && !out.exits_run() && out.skips_postconditions());
         // TLC exits in the earlier phase and never reaches the later ones
         for later in [
             NotGathered,
@@ -2253,11 +2428,42 @@ mod tests {
     }
 
     #[test]
-    fn continue_traces_a_raising_check_twice() {
-        for from in ExpandedState::ALL {
-            let failure = TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(from));
+    fn continue_traces_unlatched_errors_twice() {
+        let sites = ExpandedState::ALL.into_iter().flat_map(|from| {
+            [
+                (
+                    EvalErrorSite::SuccessorCheck(from),
+                    SecondTrace::RaisedAgain,
+                ),
+                (
+                    EvalErrorSite::SuccessorUnassigned(from),
+                    SecondTrace::UnassignedAgain,
+                ),
+                (
+                    EvalErrorSite::Expansion(from, DeadlockAfterError::Reported),
+                    SecondTrace::Deadlock,
+                ),
+            ]
+        });
+        for (site, second) in sites {
+            let failure = TraceFailure::EvalError(site);
             let plan = plan_for(CheckMode::Continue, NONE, failure, TraceDisplayPolicy::Full);
-            assert_eq!(plan.passes(), RecoveryPasses::Twice);
+            assert_eq!(plan.passes(), RecoveryPasses::Twice(second));
+            assert_eq!(plan.continuation(), SearchContinuation::Ending);
+            // an initial parent or expanded state is held, so only a rebuilt step remains
+            if !plan.tlc_evaluates() {
+                let held = seen(PathEvidence::SearchStates, PassEvidence::NOT_REQUIRED);
+                let d = decide_recovery(&plan, held);
+                assert_eq!(d.outcome(), Succeeded, "{site:?}");
+                assert_eq!(
+                    trace_emission(&d),
+                    TraceEmission::Print {
+                        extent: TraceExtent::Full,
+                        passes: RecoveryPasses::Twice(second)
+                    }
+                );
+                continue;
+            }
             let first = pass_of(&plan, Clean);
             let phase = RecoveryPhase::TLC
                 .into_iter()
@@ -2274,7 +2480,7 @@ mod tests {
                 trace_emission(&d),
                 TraceEmission::Print {
                     extent: TraceExtent::Full,
-                    passes: RecoveryPasses::Twice
+                    passes: RecoveryPasses::Twice(second)
                 }
             );
             // the second pass needs its own evidence
@@ -2331,7 +2537,6 @@ mod tests {
         for (mode, failure) in [
             (CheckMode::Bfs, SUCC_REACHED),
             (CheckMode::Continue, SUCC_REACHED),
-            (CheckMode::Bfs, TraceFailure::Liveness),
         ] {
             for display in TraceDisplayPolicy::ALL {
                 let plan = plan_for(mode, NONE, failure, display);
@@ -2350,6 +2555,20 @@ mod tests {
                     ..clean
                 };
                 assert_eq!(decide_recovery_outcome(&plan, pure), Succeeded);
+            }
+        }
+        // a liveness recovery's effects have no fixed order in TLC, so only none settle it
+        for mode in SEARCH_MODES {
+            let plan = plan_for(mode, NONE, TraceFailure::Liveness, TraceDisplayPolicy::Full);
+            let clean = clean_for(&plan);
+            assert_eq!(decide_recovery_outcome(&plan, clean), Succeeded);
+            for effects in [EffectEvidence::ReplayedAsTlc, EffectEvidence::NotReplayed] {
+                let o = RecoveryObservation { effects, ..clean };
+                assert_eq!(
+                    decide_recovery_outcome(&plan, o),
+                    Unresolved(Why::EffectsUnordered),
+                    "{mode:?} {effects:?}"
+                );
             }
         }
         // where TLC regenerates nothing there are no effects to replay
@@ -2371,17 +2590,20 @@ mod tests {
         for kind in RecoveryFailureKind::ALL {
             let o = seen(
                 PathEvidence::TlcRecoveredStates,
-                pass(Clean, FailsLikeTlc(kind), Clean),
+                pass(FailsLikeTlc(kind), Clean, Clean),
             );
             for display in TraceDisplayPolicy::ALL {
                 let ending = plan_for(CheckMode::Bfs, ALL_FEATURES, SUCC_REACHED, display);
                 let out = decide_recovery_outcome(&ending, o);
-                assert_eq!(out, failed(Last, kind));
-                // only a failure that ends TLC's printing skips its postconditions
+                assert_eq!(out, failed(Prefix, kind));
+                assert!(out.settled());
+                // only a failure that ends TLC's printing skips its postconditions, and only a
+                // miss past the initial state exits 1
                 assert_eq!(
                     out.skips_postconditions(),
-                    kind.tlc_effect() == TlcRecoveryEffect::EndsTrace
+                    kind.tlc_effect() != TlcRecoveryEffect::PrintsOther
                 );
+                assert_eq!(out.exits_run(), kind == K::NoMatchingTransition);
                 let cont = plan_for(CheckMode::Continue, ALL_FEATURES, SUCC_REACHED, display);
                 assert_eq!(
                     decide_recovery_outcome(&cont, o),
@@ -2389,8 +2611,33 @@ mod tests {
                 );
             }
         }
-        for kind in [K::NoMatchingTransition, K::EvalFault, K::TooManyNextStates] {
+        assert_eq!(
+            K::NoMatchingTransition.tlc_effect(),
+            TlcRecoveryEffect::ExitsRun
+        );
+        for kind in [
+            K::NoMatchingInitialState,
+            K::EvalFault,
+            K::TooManyNextStates,
+        ] {
             assert_eq!(kind.tlc_effect(), TlcRecoveryEffect::EndsTrace);
+        }
+        // TLC recovers the initial state only with the states before the last expanded one
+        let plan = plan_for(CheckMode::Bfs, NONE, SUCC_REACHED, TraceDisplayPolicy::Full);
+        for (phase, p) in [
+            (
+                Last,
+                pass(Clean, FailsLikeTlc(K::NoMatchingInitialState), Clean),
+            ),
+            (
+                Final,
+                pass(Clean, Clean, FailsLikeTlc(K::NoMatchingInitialState)),
+            ),
+        ] {
+            assert_eq!(
+                decide_recovery_outcome(&plan, seen(PathEvidence::SearchStates, p)),
+                Unresolved(Why::PlanDisagreement(phase))
+            );
         }
         for kind in [
             K::PrunedByConstraint,
@@ -2616,5 +2863,28 @@ mod tests {
                 );
             }
         }
+        // a settled recovery whose trace cannot be shown stops the gate too: a false invariant
+        // on an initial state needs no recovery, but the engine's own rebuild diverged
+        let held_inv = plan_trace_recovery(&ctx(
+            CheckMode::Continue,
+            StorageMode::Compact,
+            StateSource::RecoveredFromFingerprint,
+            NONE,
+            TraceFailure::Invariant(InvariantSite::InitialState),
+            TraceDisplayPolicy::Full,
+        ));
+        let diverged = decide_recovery(
+            &held_inv,
+            seen(PathEvidence::Diverged, PassEvidence::NOT_REQUIRED),
+        );
+        assert_eq!(diverged.outcome(), Succeeded);
+        let clean = decide_recovery(&held_inv, clean_for(&held_inv));
+        assert_eq!(
+            gate_continue_emission(&[clean, diverged]),
+            ContinueGate::StopBeforeEmitting {
+                index: 1,
+                reason: Why::EnginePathDiverged
+            }
+        );
     }
 }
