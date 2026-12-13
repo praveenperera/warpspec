@@ -1402,8 +1402,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// Fails, and sets `over_cap`, where a conjunction has forked into more branches or more
     /// staged statements than the active cap allows, or where staging has passed `MAX_TEMPS`
     pub(super) fn within_cap(&self, brs: &[Cx]) -> R<()> {
+        let stmts = if brs.first().is_some_and(|b| b.init) {
+            0
+        } else {
+            brs.iter().map(|b| b.stmts.len()).sum()
+        };
+        self.check_branch_totals(brs.len(), stmts)
+    }
+
+    /// Check cumulative counts without rescanning earlier actions after each split
+    pub(super) fn check_branch_totals(&self, branches: usize, stmts: usize) -> R<()> {
         let step_fallback = self.branch_cap.get() < usize::MAX;
-        if brs.len() > self.branch_cap.get() {
+        if branches > self.branch_cap.get() {
             self.over_cap.set(true);
             return Err(format!(
                 "a conjunction forks into over {} branches",
@@ -1413,23 +1423,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if self.over_temps() {
             return Err(self.over_temps_err());
         }
-        if brs.first().is_some_and(|b| b.init) {
-            return Ok(());
-        }
-        let stmts: usize = brs.iter().map(|b| b.stmts.len()).sum();
         if stmts > self.branch_stmt_cap.get() {
             if step_fallback {
                 self.over_cap.set(true);
                 return Err(format!(
                     "a conjunction forks into over {} staged statements across {} branches",
                     self.branch_stmt_cap.get(),
-                    brs.len()
+                    branches
                 ));
             }
             return Err(format!(
                 "staged code passed {} temporaries across {} branches: runtime set operations unroll per element",
                 self.branch_stmt_cap.get(),
-                brs.len()
+                branches
             ));
         }
         Ok(())

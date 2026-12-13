@@ -334,3 +334,80 @@ Inv == x = 0
         }
     }
 }
+
+#[test]
+fn operator_arguments_and_startup_failure_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let spec = r#"---- MODULE M ----
+VARIABLE x
+Init == x = 0
+K(i) == i
+Do(F(_)) == x' = F(1)
+Next == Do(K)
+Inv == x = 0
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    write_spec(d, "M", spec, cfg);
+    let want = [
+        "State 2: <Do(<Operator K>)",
+        "x = 1",
+        "2 states generated, 2 distinct states found",
+    ];
+    java(d, &[], 12, &want);
+    for b in ENGINES {
+        let (code, text) = tlc(d, b, &["M"]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        for s in want {
+            assert!(text.contains(s), "{b}: {text}");
+        }
+    }
+    let bad = spec.replace("Next == Do(K)", "ASSUME FALSE\nNext == x \\/ Do(K)");
+    write_spec(d, "M", &bad, cfg);
+    java(d, &[], 255, &["ClassCastException"]);
+    for b in ENGINES {
+        let (code, text) = tlc(d, b, &["M"]);
+        assert_eq!(code, Some(255), "{b}: {text}");
+        assert!(
+            text.contains("ClassCastException") && !text.contains("Assumption "),
+            "{b}: {text}"
+        );
+    }
+}
+
+#[test]
+fn eager_argument_reads_state_before_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for arg in ["<<0, x>>[1]", "[a |-> 0, b |-> x].a"] {
+        let spec = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+K == 0
+Arg == {arg}
+Step(p) == x' = 1 \/ x' = 1 \div x
+Next == Step(K)
+Inv == x = 0
+====
+"#
+        );
+        write_spec(
+            d,
+            "M",
+            &spec,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT K <- Arg\n",
+        );
+        java(d, &["-dfid", "2"], 255, &["State 1:", "x = 0"]);
+        for b in [AUTO_COLD, "jit", "rustc"] {
+            let (code, text) = tlc(d, b, &["-dfid", "2", "M"]);
+            assert_eq!(code, Some(255), "{b}: {text}");
+            assert!(
+                text.contains("x = 0") && !text.contains("State 2:"),
+                "{b}: {text}"
+            );
+        }
+    }
+}

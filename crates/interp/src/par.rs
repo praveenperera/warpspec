@@ -21,7 +21,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::action::{FannedState, Label, Sink, Succ, Window, WindowEnd, enumerate_named};
+use crate::action::{
+    FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
+};
 use crate::check::{
     Limits, NextCause, Pruner, check_view_symmetry_order, min_orbit, permutations_of,
 };
@@ -1214,7 +1216,7 @@ fn skip_value(r: &mut WireReader<'_>) {
 #[derive(Clone, Debug)]
 pub(crate) struct WireLabel {
     pub name: String,
-    pub args: Option<(Range<usize>, usize)>, // (byte range in ParentResult::buf, arg count)
+    pub args: Option<LabelArgs<(Range<usize>, usize), String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1306,9 +1308,11 @@ pub(crate) struct LiveStateResult {
 }
 
 fn encode_label(buf: &mut Vec<u8>, l: &Label, base_ranked: usize, fresh: &mut bool) -> WireLabel {
-    let args = l.args.as_ref().map(|a| {
-        let r = encode_state(buf, a, base_ranked, fresh);
-        (r, a.len())
+    let args = l.args.as_ref().map(|a| match a {
+        LabelArgs::Values(a) => {
+            LabelArgs::Values((encode_state(buf, a, base_ranked, fresh), a.len()))
+        }
+        LabelArgs::WithOperator(s) => LabelArgs::WithOperator(s.to_string()),
     });
     WireLabel {
         name: l.name.to_string(),
@@ -1324,14 +1328,15 @@ pub(crate) fn decode_label(
     budget: Budget<'_>,
 ) -> R<Label> {
     let args = match &l.args {
-        Some((range, n)) => Some(decode_state(
+        Some(LabelArgs::WithOperator(s)) => Some(LabelArgs::WithOperator(Rc::from(s.as_str()))),
+        Some(LabelArgs::Values((range, n))) => Some(LabelArgs::Values(decode_state(
             &buf[range.clone()],
             None,
             *n,
             atoms,
             interner,
             budget,
-        )?),
+        )?)),
         None => None,
     };
     Ok(Label {

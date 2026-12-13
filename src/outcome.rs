@@ -1672,6 +1672,7 @@ impl EyreReport {
 /// tail is the message, as display text
 pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> Verdict {
     let msg = match &meta.failure {
+        Some(GenFailure::ActionSplit(m)) => return Verdict::Error(EvalError::Spec(m.clone())),
         Some(GenFailure::Spec(m)) => return Stop::new(StopKind::Spec, m.clone()).into(),
         Some(GenFailure::Config(m)) => return Stop::new(StopKind::Config, m.clone()).into(),
         Some(GenFailure::TooBig { numeral, in_cfg }) => {

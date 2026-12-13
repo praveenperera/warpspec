@@ -427,6 +427,8 @@ impl TemporalFailure {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenFailure {
+    /// TLC fails while constructing the action list before checking assumptions, exit 255
+    ActionSplit(String),
     /// SANY rejects the spec, or a module it needs cannot be read: TLC's exit 150
     Spec(String),
     /// The cfg does not parse, or names what the spec does not define: TLC's exit 151

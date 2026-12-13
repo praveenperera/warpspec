@@ -1007,6 +1007,15 @@ impl StartupFail {
     }
 }
 
+fn split_failure(m: &Machine<'_>) -> Result<Option<String>, Stop> {
+    use crate::action::split::SplitFailure;
+    match m.next_actions() {
+        Ok(_) => Ok(None),
+        Err(SplitFailure::Startup(message)) => Ok(Some(message)),
+        Err(SplitFailure::Refused(f)) => Err(stop(f)),
+    }
+}
+
 /// Runs TLC's startup sequence (constant definitions, cfg substitutions, constant checks, and
 /// `ASSUME`s) on `m`; returns `Ok(Some(fail))` when a spec-processing error or `ASSUME`
 /// fails, or `Ok(None)` when all startup checks pass.
@@ -1099,6 +1108,9 @@ pub(crate) fn run_startup<'a>(
     }
     constant_checks(m, prog, CheckKind::Constraint)?;
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
+    if let Some(message) = split_failure(m)? {
+        return Ok(Some(StartupFail::SpecError { message }));
+    }
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
@@ -1122,7 +1134,6 @@ pub(crate) fn run_startup<'a>(
         };
         return Ok(Some(StartupFail::Assumption { message }));
     }
-    m.next_actions().map_err(stop)?;
     Ok(None)
 }
 
@@ -1366,6 +1377,20 @@ fn run_with<'a>(
         .map(|p| UnderSymmetry {
             tableau: p.tableau_props.clone(),
         });
+    if let Some(message) = split_failure(m)? {
+        return Ok((
+            Verdict::SpecError { message },
+            Stats::default(),
+            None,
+            None,
+            None,
+            prog.dump
+                .as_ref()
+                .map(crate::diag::empty_dump)
+                .transpose()
+                .map_err(stop)?,
+        ));
+    }
     // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
     // TLCGet("distinct") starts at 0
     m.diameter.set(Some(1));
@@ -1434,7 +1459,6 @@ fn run_with<'a>(
         Some(p) if !perms.is_empty() => (None, Some(p)),
         p => (p.map(|p| Recorder::new(p, prog.view.is_some())), None),
     };
-    m.next_actions().map_err(stop)?;
     let cov = prog
         .coverage
         .then(|| crate::diag::CoverageTracker::new(&crate::diag::next_action_names(m)));

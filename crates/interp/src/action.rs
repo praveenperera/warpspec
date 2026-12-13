@@ -21,12 +21,19 @@ use crate::list::List;
 use crate::load::AfterAssigned;
 use crate::value::{self, Value};
 
+/// TLC prints operator arguments as part of the call but they are not state values
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LabelArgs<T, S> {
+    Values(T),
+    WithOperator(S),
+}
+
 /// The action a successor comes from, as TLC splits Next into actions: the innermost
 /// operator applied to constant arguments, with those arguments
 #[derive(Clone, Debug)]
 pub(crate) struct Act {
     pub name: Rc<str>,
-    args: Option<List<Value>>,
+    args: Option<LabelArgs<List<Value>, Rc<str>>>,
     /// Index in the ordered startup split
     split: u64,
 }
@@ -36,13 +43,16 @@ pub(crate) struct Act {
 #[derive(Clone, Debug)]
 pub(crate) struct Label {
     pub name: Rc<str>,
-    pub args: Option<List<Value>>,
+    pub args: Option<LabelArgs<List<Value>, Rc<str>>>,
 }
 
 impl Label {
     /// The application, `Send(p1, <<0, 1>>)`, when the operator has parameters
     pub fn call(&self) -> Option<String> {
-        let args = self.args.as_ref()?;
+        let args = match self.args.as_ref()? {
+            LabelArgs::Values(xs) => xs,
+            LabelArgs::WithOperator(s) => return Some(format!("{}({s})", self.name)),
+        };
         let shown: Vec<String> = args.iter().map(ToString::to_string).collect();
         Some(format!("{}({})", self.name, shown.join(", ")))
     }
@@ -342,14 +352,20 @@ pub(crate) fn enumerate_named<'p>(
         in_compose: false,
         outer_level: m.level.get(),
     };
-    let walk = m.next_actions().and_then(|actions| {
-        for action in actions {
-            if !e.go(action.pred, &action.env, None, &action.act)? {
-                break;
+    let walk = m
+        .next_actions()
+        .map_err(|e| match e {
+            split::SplitFailure::Refused(f) => f,
+            split::SplitFailure::Startup(m) => Fault::unsupported(m),
+        })
+        .and_then(|actions| {
+            for action in actions {
+                if !e.go(action.pred, &action.env, None, &action.act)? {
+                    break;
+                }
             }
-        }
-        Ok(())
-    });
+            Ok(())
+        });
     match walk {
         Ok(_) => Ok(e.extra_generated),
         Err(fault) => Err(NextFault {

@@ -1,6 +1,6 @@
 //! Pair split sites with their resolved expressions while the machine borrows the program
 
-use super::Act;
+use super::{Act, LabelArgs};
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Env, LetFrom, Machine, Members, bind_slots, let_frame, lookup, push,
@@ -141,7 +141,6 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                 // startup defers pure definitions until first use, so an empty memo does not mean TLC unfolds the call
                 if op.kept
                     && op.params.is_empty()
-                    && !matches!(d.body, Ast::Num(_) | Ast::Str(_))
                     && !src.replacements.contains_key(n)
                     && self.m.call_global(*id, &[], &None, &Ctx::CONSTANT).is_ok()
                 {
@@ -276,8 +275,16 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
     }
 }
 
+pub(crate) enum SplitFailure {
+    Startup(String),
+    Refused(Fault),
+}
+
 impl<'p> Machine<'p> {
-    pub(crate) fn next_actions(&self) -> R<&[Planned<'p>]> {
+    pub(crate) fn next_actions(&self) -> std::result::Result<&[Planned<'p>], SplitFailure> {
+        if self.prog.vars.is_empty() {
+            return Ok(self.actions.get_or_init(Vec::new));
+        }
         if let Some(actions) = self.actions.get() {
             return Ok(actions);
         }
@@ -296,29 +303,49 @@ impl<'p> Machine<'p> {
                 let n = src.replacements.get(&d.name).unwrap_or(&d.name);
                 (body(d, src.substituted.contains(n)), Some(src.display(n)))
             }
-            _ => return Ok(&[]),
+            _ => return Ok(self.actions.get_or_init(Vec::new)),
         };
         let mut host = Host { m: self, sites };
         let actions = actions::split(&mut host, root, &None, name).map_err(|e| match e {
-            actions::SplitError::Refused(actions::Refusal::Host(f)) => f,
-            _ => Fault::unsupported(format!("splitting Next into TLC actions: {e:?}")),
+            actions::SplitError::Throws(t) => {
+                SplitFailure::Startup(t.message(|f| f.message().to_string()))
+            }
+            actions::SplitError::Refused(actions::Refusal::Host(f)) => SplitFailure::Refused(f),
+            _ => SplitFailure::Refused(Fault::unsupported(format!(
+                "splitting Next into TLC actions: {e:?}"
+            ))),
         })?;
         let plan = actions
             .into_iter()
             .enumerate()
             .map(|(i, a)| {
-                let args = a
-                    .name_args()
-                    .filter(|xs| !xs.is_empty())
-                    .and_then(|xs| {
-                        xs.iter()
-                            .map(|v| match v {
-                                Arg::Val(v) => Some(v.clone()),
-                                _ => None,
-                            })
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .map(Into::into);
+                let args = a.name_args().filter(|xs| !xs.is_empty()).map(|xs| {
+                    let values = xs
+                        .iter()
+                        .map(|v| match v {
+                            Arg::Val(v) => Some(v.clone()),
+                            Arg::Op(_) => None,
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(values) = values {
+                        return LabelArgs::Values(values.into());
+                    }
+                    let shown = xs
+                        .iter()
+                        .map(|v| {
+                            let name = match v {
+                                Arg::Val(v) => return v.to_string(),
+                                Arg::Op(Closure::Global(id)) => {
+                                    src.display(&self.prog.ops[*id as usize].name)
+                                }
+                                Arg::Op(Closure::Lambda(..)) => "LAMBDA".into(),
+                                Arg::Op(Closure::Let(d, _)) => src.display(&d.name),
+                            };
+                            format!("<Operator {name}>")
+                        })
+                        .collect::<Vec<_>>();
+                    LabelArgs::WithOperator(Rc::from(shown.join(", ")))
+                });
                 let act = Act {
                     name: Rc::from(a.name.as_deref().unwrap_or("Next")),
                     args,
@@ -334,7 +361,8 @@ impl<'p> Machine<'p> {
                     act,
                 })
             })
-            .collect::<R<Vec<_>>>()?;
+            .collect::<R<Vec<_>>>()
+            .map_err(SplitFailure::Refused)?;
         Ok(self.actions.get_or_init(|| plan))
     }
 }
