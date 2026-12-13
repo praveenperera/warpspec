@@ -620,7 +620,10 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
 fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
     let scalar = |t: Top| matches!(t, Top::Int | Top::Bool | Top::Str | Top::Model(_));
     match (x, e) {
-        (V::C(c), _) => cv_tlc_eq(c, e, ord).is_ok() && cv_tlc_eq(e, c, ord).is_ok(),
+        (V::C(c), _) => {
+            crate::cv::flat_comparable(c, e)
+                || cv_tlc_eq(c, e, ord).is_ok() && cv_tlc_eq(e, c, ord).is_ok()
+        }
         (V::Rec(fs), CV::Rec(gs)) if fs.len() == gs.len() => {
             // TLC compares the names first, and the values only of records of one shape
             fs.iter().zip(gs).any(|((a, _), (b, _))| a != b)
