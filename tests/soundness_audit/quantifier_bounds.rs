@@ -320,6 +320,12 @@ fn large_set_searches_match_tlc() {
             (2, 3, 2),
         ),
         (
+            "QuantMaps",
+            include_str!("../specs/QuantMaps.tla"),
+            include_str!("../specs/QuantMaps.cfg"),
+            (1, 2, 1),
+        ),
+        (
             "QuantShapes",
             include_str!("../specs/QuantShapes.tla"),
             include_str!("../specs/QuantShapes.cfg"),
@@ -353,5 +359,28 @@ TypeOK == s \subseteq 1..10
 ",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
         &Tlc::Refused,
+    );
+}
+
+#[test]
+fn a_function_added_to_a_packed_set_breaks_the_invariant() {
+    assert_set_search(
+        r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE s
+Init == s = {[x \in 0..1 |-> x]}
+Next == s' = s \cup {[x \in 0..1 |-> 3-x]}
+TypeOK == s \subseteq [0..1 -> 0..3]
+Inv == \A f \in s : f[0] < f[1]
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n",
+        &Tlc::Violated(
+            "Inv",
+            &[
+                serde_json::json!({"s":[{"0":0,"1":1}]}),
+                serde_json::json!({"s":[{"0":0,"1":1},{"0":3,"1":2}]}),
+            ],
+        ),
     );
 }

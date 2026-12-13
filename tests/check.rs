@@ -4672,6 +4672,7 @@ mod metal {
         for (spec, want) in [
             ("tests/specs/QuantPacked.tla", (2, 3, 2)),
             ("tests/specs/QuantShapes.tla", (1, 2, 1)),
+            ("tests/specs/QuantMaps.tla", (1, 2, 1)),
         ] {
             let out = run(&["check", spec, "--gpu", "--json"]);
             let v = json(&out);

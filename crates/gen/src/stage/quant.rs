@@ -287,7 +287,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ));
         }
         // keep the code table outside the search so each cursor needs only one load
-        let ty = Ty::elem_of(values)?;
+        let ty = Ty::quant_member_type(values)?;
         if let Ty::Enum(u) = &ty {
             return Ok(V::E(u.clone(), index.into()));
         }
