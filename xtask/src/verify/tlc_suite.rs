@@ -13,9 +13,13 @@
 //!
 //! Both reports are parsed strictly before they are compared. TLC's needs its banner and its
 //! final `Finished in` report, and on a pass its generated and distinct state counts. warpspec's
-//! needs a JSON report whose `exit_code` is the process's exit status, and on a pass an `ok`
-//! result with its generated, distinct and depth counts. A report that fails either check is
-//! no verdict at all, never a match.
+//! needs a JSON report whose `exit_code` is the process's exit status, whose `result` is a
+//! verdict an exhaustive check gives (`ok`, `violation`, `deadlock`, `error` or `stopped`)
+//! with an exit code that verdict can have, and on a pass its generated, distinct and depth
+//! counts. warpspec's counts are tier 0's `stopped_bfs`, TLC's own totals where a failure
+//! stopped the search, else its `stats`; a compiled runner's `compiled_bfs` is not always
+//! TLC's and is never compared. A report that fails either check is no verdict at all, never
+//! a match.
 //!
 //! Each model gets one class, its terminal outcome:
 //!
@@ -370,8 +374,8 @@ fn counts(run: &Run) -> [(&'static str, Option<u64>); 3] {
 
 /// Why two runs that both exited `exit` disagree on their counts, if they do. On a pass
 /// warpspec must report every count TLC reports; on a violation or error, warpspec's report
-/// may leave the search's counts out (an invariant violation's has no `stats`), so only the
-/// counts both report are compared
+/// may have no totals TLC's are (no `stopped_bfs` where only a compiled runner counted the
+/// stop), so only the counts both report are compared
 fn count_mismatch(exit: i32, tlc: &Run, ws: &Run) -> Option<String> {
     let both = match exit {
         0 => "both pass".to_string(),
@@ -455,13 +459,17 @@ fn tlc_done(
 struct WarpspecReport {
     result: String,
     exit_code: i32,
-    stats: Option<WarpspecStats>,
+    stats: Option<WarpspecCounts>,
+    /// Tier 0's totals where a failure stopped the search, which are TLC's own at the failure
+    /// and so take the place of `stats` as TLC's closing totals do. `compiled_bfs`, a compiled
+    /// runner's totals, is not always TLC's and is never read
+    stopped_bfs: Option<WarpspecCounts>,
     error: Option<WarpspecError>,
 }
 
-/// A report's `stats`, which carries every count whenever it is present
+/// A report's `stats` or `stopped_bfs`, which carries every count whenever it is present
 #[derive(Deserialize)]
-struct WarpspecStats {
+struct WarpspecCounts {
     distinct: u64,
     generated: u64,
     depth: u64,
@@ -473,9 +481,59 @@ struct WarpspecError {
     message: Option<String>,
 }
 
+/// The `result` of a `warpspec check` report, as `Verdict::label` names it. `built`,
+/// `paused` and a simulation's `ok` are no verdict of an exhaustive check, so they are not
+/// among them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarpspecResult {
+    Ok,
+    Violation,
+    Deadlock,
+    Error,
+    Stopped,
+}
+
+impl WarpspecResult {
+    const ALL: [Self; 5] = [
+        Self::Ok,
+        Self::Violation,
+        Self::Deadlock,
+        Self::Error,
+        Self::Stopped,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Violation => "violation",
+            Self::Deadlock => "deadlock",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.label() == label)
+    }
+
+    /// The exit codes an exhaustive check gives a verdict of this kind (`Verdict::exit_code`):
+    /// a POSTCONDITION's 10 and TLC's 12 and 13 for a violation; for an error, TLC's code for
+    /// what raised it, or warpspec's refusal exit 1 where the class of an invariant's error is
+    /// unsettled; for a stop, 150 for a spec and 151 for a cfg TLC rejects too, else 1
+    fn exits(self) -> &'static [i32] {
+        match self {
+            Self::Ok => &[0],
+            Self::Violation => &[10, 12, 13, 255],
+            Self::Deadlock => &[11],
+            Self::Error => &[1, 10, 12, 13, 14, 75, 76, 77, 151, 255],
+            Self::Stopped => &[1, 150, 151],
+        }
+    }
+}
+
 /// warpspec's run from its exit status and `--json` report: the last line that is a JSON
-/// object, which must name the process's exit code and, on a pass, an `ok` result with its
-/// counts; any other report is no verdict
+/// object, which must name the process's exit code and a result that exit can have, and on a
+/// pass its counts; any other report is no verdict
 pub fn warpspec_run(exit: i32, report: &str) -> Run {
     let no_verdict = |detail: String| Run::NoVerdict {
         exit,
@@ -498,26 +556,30 @@ pub fn warpspec_run(exit: i32, report: &str) -> Run {
             r.exit_code
         ));
     }
-    if exit == 0 && r.result != "ok" {
-        return no_verdict(format!("exited 0 with result {:?}", r.result));
-    }
-    let stats = match (exit, r.stats) {
-        (_, Some(s)) => Some(s),
-        (0, None) => return no_verdict("passed without its stats".into()),
-        (_, None) => None,
+    let Some(result) = WarpspecResult::parse(&r.result) else {
+        return no_verdict(format!("unknown result {:?}", r.result));
     };
+    if !result.exits().contains(&exit) {
+        return no_verdict(format!("result {:?} with exit {exit}", r.result));
+    }
+    if result == WarpspecResult::Ok && r.stats.is_none() {
+        return no_verdict("passed without its stats".into());
+    }
+    // the totals TLC closes with: tier 0's at the failure that stopped the search, else the
+    // search's own
+    let counts = r.stopped_bfs.or(r.stats);
     let (kind, message) = r.error.map(|e| (e.kind, e.message)).unwrap_or((None, None));
     let error = message
         .map(|m| clip(m.lines().next().unwrap_or_default(), 160).to_string())
         .unwrap_or_default();
     Run::Done {
         exit,
-        distinct: stats.as_ref().map(|s| s.distinct),
-        generated: stats.as_ref().map(|s| s.generated),
-        depth: stats.as_ref().map(|s| s.depth),
+        distinct: counts.as_ref().map(|c| c.distinct),
+        generated: counts.as_ref().map(|c| c.generated),
+        depth: counts.as_ref().map(|c| c.depth),
         result: match kind {
-            Some(k) => format!("{}:{k}", r.result),
-            None => r.result,
+            Some(k) => format!("{}:{k}", result.label()),
+            None => result.label().to_string(),
         },
         error,
     }
@@ -1931,6 +1993,13 @@ mod tests {
     /// warpspec's report on that violation
     const WS_LIVE: &str = "{\"result\":\"violation\",\"exit_code\":13,\"stats\":{\"distinct\":6,\"generated\":12,\"depth\":4,\"init\":1,\"widest_level\":2,\"seconds\":0.0,\"distinct_per_s\":0.0,\"generated_per_s\":0.0},\"violation\":{\"kind\":\"liveness\",\"property\":\"Live\"},\"error\":null}\n";
 
+    /// TLC's report on an invariant violation, stopped mid-level with states left on the queue
+    const TLC_INV: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nStarting... (2026-12-03 22:38:43)\nError: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 1\n\nState 3: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 2\n\n7 states generated, 4 distinct states found, 2 states left on queue.\nThe depth of the complete state graph search is 3.\nFinished in 00s at (2026-12-03 22:38:43)\n";
+
+    /// warpspec's report on that violation: no `stats`, tier 0's totals at the failure in
+    /// `stopped_bfs`, and a compiled runner's own totals beside them
+    const WS_INV: &str = "{\"result\":\"violation\",\"exit_code\":12,\"stats\":null,\"stopped_bfs\":{\"depth\":3,\"generated\":7,\"distinct\":4,\"queue\":2,\"init\":1,\"init_generated\":1},\"compiled_bfs\":{\"depth\":2,\"generated\":5,\"distinct\":3,\"queue\":1,\"init\":1,\"init_generated\":1},\"violation\":{\"property\":\"Inv\"},\"trace\":[{},{},{}],\"error\":null}\n";
+
     /// The gate over one model `M`, recorded as `was`, from the two checkers' raw reports
     fn gate_reports(was: &str, tlc: Run, ws: Run) -> (Class, Gate) {
         let baseline = parse_baseline(&format!(
@@ -2140,6 +2209,134 @@ mod tests {
             g.failures[0].contains("a baseline mismatch now times out"),
             "{g:?}"
         );
+    }
+
+    #[test]
+    fn a_failure_compares_tier_zeros_stopped_counts() {
+        let tlc = tlc_run(12, TLC_INV);
+        let ws = warpspec_run(12, WS_INV);
+        // the counts are tier 0's, not the compiled runner's, which differ from TLC's here
+        assert_eq!(
+            ws,
+            Run::Done {
+                exit: 12,
+                distinct: Some(4),
+                generated: Some(7),
+                depth: Some(3),
+                result: "violation".into(),
+                error: String::new(),
+            }
+        );
+        assert_eq!(
+            gate_reports("match", tlc.clone(), ws),
+            (Class::Match, Gate::default())
+        );
+        // with no tier 0 totals, a compiled runner's leave nothing to compare
+        let compiled_only = WS_INV.replace("\"stopped_bfs\":{", "\"stopped_bfs\":null,\"was\":{");
+        assert!(matches!(
+            warpspec_run(12, &compiled_only),
+            Run::Done {
+                distinct: None,
+                generated: None,
+                depth: None,
+                ..
+            }
+        ));
+        for (what, from, to) in [
+            ("generated", "\"generated\":7,", "\"generated\":8,"),
+            ("distinct", "\"distinct\":4,", "\"distinct\":5,"),
+            ("depth", "\"depth\":3,", "\"depth\":4,"),
+        ] {
+            assert!(WS_INV.contains(from), "{from}");
+            let (class, g) = gate_reports(
+                "match",
+                tlc.clone(),
+                warpspec_run(12, &WS_INV.replacen(from, to, 1)),
+            );
+            assert_eq!(class, Class::Mismatch, "changed stopped {what}");
+            assert_eq!(g.failures.len(), 1, "changed stopped {what}: {g:?}");
+        }
+        // a deadlock's stopped totals are compared the same way
+        let tlc_dead = tlc_run(
+            11,
+            &TLC_INV.replace(
+                "Error: Invariant Inv is violated.",
+                "Error: Deadlock reached.",
+            ),
+        );
+        let ws_dead = |generated: u64| {
+            warpspec_run(
+                11,
+                &WS_INV
+                    .replace("\"result\":\"violation\"", "\"result\":\"deadlock\"")
+                    .replace("\"exit_code\":12", "\"exit_code\":11")
+                    .replacen(
+                        "\"generated\":7,",
+                        &format!("\"generated\":{generated},"),
+                        1,
+                    ),
+            )
+        };
+        assert_eq!(classify(&tlc_dead, &ws_dead(7)).0, Class::Match);
+        assert_eq!(classify(&tlc_dead, &ws_dead(6)).0, Class::Mismatch);
+    }
+
+    #[test]
+    fn a_result_its_exit_code_cannot_have_is_no_verdict() {
+        let report = |result: &str, exit: i32| {
+            format!(
+                "{{\"result\":\"{result}\",\"exit_code\":{exit},\"stats\":{{\"distinct\":3,\"generated\":4,\"depth\":3}},\"error\":null}}\n"
+            )
+        };
+        // every result with an exit code it can have is a verdict
+        for (result, exit) in [
+            ("ok", 0),
+            ("violation", 10),
+            ("violation", 12),
+            ("violation", 13),
+            ("deadlock", 11),
+            ("error", 75),
+            ("error", 14),
+            ("stopped", 1),
+            ("stopped", 150),
+            ("stopped", 151),
+        ] {
+            assert!(
+                matches!(warpspec_run(exit, &report(result, exit)), Run::Done { exit: e, .. } if e == exit),
+                "{result} with exit {exit}"
+            );
+        }
+        let tlc_live = tlc_run(13, TLC_LIVE);
+        for (result, exit) in [
+            ("not_a_verdict", 13),
+            ("", 13),
+            ("OK", 0),
+            ("ok", 13),
+            ("ok", 1),
+            ("violation", 0),
+            ("violation", 11),
+            ("violation", 1),
+            ("deadlock", 12),
+            ("deadlock", 0),
+            ("error", 0),
+            ("error", 11),
+            ("stopped", 0),
+            ("stopped", 13),
+            ("built", 0),
+            ("paused", 3),
+        ] {
+            let ws = warpspec_run(exit, &report(result, exit));
+            assert!(
+                matches!(ws, Run::NoVerdict { .. }),
+                "{result:?} with exit {exit}: {ws:?}"
+            );
+            // whatever TLC found, the model fails the gate
+            for tlc in [tlc_live.clone(), tlc_run(0, TLC_PASS)] {
+                let (class, g) = gate_reports("match", tlc, ws.clone());
+                assert_eq!(class, Class::HarnessError, "{result:?} with exit {exit}");
+                assert_eq!(g.failures.len(), 1, "{result:?} with exit {exit}: {g:?}");
+            }
+        }
     }
 
     #[test]

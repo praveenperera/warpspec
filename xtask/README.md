@@ -83,12 +83,23 @@ own tests run `\cdot` (without the CommunityModules, SANY rejects a model that e
 such as `Functions` or `CSV`). `--fetch` checks out
 only that directory into the gitignored `third_party/tlaplus` (about 18 MB); `--test-model`
 (or `TLC_TEST_MODEL`) points at another checkout. Each model is a cfg and the spec it names
-by its stem. A model is a `match` (the same exit code, and the same distinct states when
-both pass), `expected_unsupported` (warpspec refused it at generation, exit 1
-`stopped:generation`, or stopped on its own encoding's limit, exit 1
-`stopped:encoding_overflow`), a `mismatch` (anything else), a `timeout` (`--timeout` seconds, 120 by default, for either checker) or a
-`harness_error` (TLC printed no `TLC2 Version` banner or no `Finished in` report, as when
-the JVM cannot load it, so there is no verdict). `--jobs` (2) models run at once, each
+by its stem. Both reports are parsed strictly. TLC's needs its `TLC2 Version` banner and
+its `Finished in` report, and on a pass its generated and distinct state counts. warpspec's
+needs a JSON report whose `exit_code` is the process's exit status, whose `result` is `ok`,
+`violation`, `deadlock`, `error` or `stopped` with an exit code that result can have, and
+on a pass its generated, distinct and depth counts. warpspec's counts are tier 0's
+`stopped_bfs` (TLC's totals where a failure stopped the search), else its `stats`; a
+compiled runner's `compiled_bfs` is never compared. Each model gets exactly one class. It
+is a `match` when the exit codes agree and so do the counts: on a pass, every count TLC
+reports (generated and distinct states, and the search depth); on a violation or error,
+each count both report. It is `expected_unsupported` when warpspec refused it at
+generation (exit 1 `stopped:generation`) or stopped on its own encoding's limit (exit 1
+`stopped:encoding_overflow`), a `mismatch` for anything else, a `timeout` (`--timeout`
+seconds, 120 by default, for either checker), or a `harness_error` when either report is
+missing or malformed, as when the JVM cannot load TLC, so there is no verdict. The summary
+counts the compared models as matches plus mismatches, with refusals, timeouts, harness
+errors and skipped models (cfgs with no spec, models `--only` leaves out) apart.
+`--jobs` (2) models run at once, each
 warpspec run with `--threads` (4) workers and TLC with one, so the machine stays usable. TLC
 runs with `-seed 0 -fp 0`, and its verdicts (and timeouts, tagged with their timeout
 duration) are cached under `target/tlc-suite-cache` (override with `--tlc-cache` or
@@ -106,12 +117,15 @@ anything the suite fails when that pin, the `TLAPLUS_REV` xtask is built with, a
 tlaplus/tlaplus git checkout; `tla2tools.jar`'s manifest `X-Git-Revision` is required to
 match `TLAPLUS_REV` lazily whenever TLC is needed), and, on a run without `--only`, when the suite has models the baseline lacks or the baseline
 lists models the suite lacks. It writes `results/tlc-suite/tlc-suite.tsv` (model, class,
-both exits, both distinct counts, detail) and exits nonzero on a regression against the
-baseline: a mismatch the baseline does not list, a baseline match that is now unsupported or
-a mismatch, or any harness error. A match that now times out is reported without failing.
-`--update-baseline` rewrites the baseline from the run and pins it to `TLAPLUS_REV`, keeping
-each model's note and, where the model now times out, its earlier finished class; it
-refuses a run with a harness error, and only a full run can move the pin.
+both exits, both distinct, generated and depth counts, detail) and exits nonzero on a
+regression against the baseline: any harness error, a mismatch the baseline does not list,
+a baseline match that is now anything else (a timeout or a refusal included), or a baseline
+mismatch that now times out, which leaves it unresolved rather than fixed. Each failure
+stands until the baseline row is edited to record it. A baseline that lists a model twice
+is refused. `--update-baseline` rewrites the baseline from the run and pins it to
+`TLAPLUS_REV`, keeping each model's note and, where the model now times out, its earlier
+finished class, so a slow run never records a timeout over a verdict; it refuses a run with
+a harness error, and only a full run can move the pin.
 `results/tlc-suite/README.md` gives the counts and what each mismatch is.
 
 ## Conformance suites
