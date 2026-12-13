@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ci_tests import RELEASE_ONLY_SHARDED
 
 WORKFLOWS = {
     "CI": ".github/workflows/ci.yml",
@@ -24,7 +25,8 @@ def github(path):
 def verify_shards(run_id, attempt):
     path = f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
     jobs = github(path)["jobs"]
-    remaining = {f"test (soundness_audit {i}/18)" for i in range(1, 19)}
+    count = RELEASE_ONLY_SHARDED["soundness_audit"]
+    remaining = {f"test (soundness_audit {i}/{count})" for i in range(1, count + 1)}
     for job in jobs:
         name = job["name"]
         if not name.startswith("test (soundness_audit "):

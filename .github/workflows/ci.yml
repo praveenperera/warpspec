@@ -83,6 +83,9 @@ jobs:
           python3 scripts/check_internal_ids.py --self-test
           python3 scripts/check_internal_ids.py
 
+      - name: Check release run verification
+        run: python3 -m unittest discover -s scripts -p '*verify_release_runs*'
+
       - name: Check PR commits and title for internal IDs
         if: github.event_name == 'pull_request'
         env:

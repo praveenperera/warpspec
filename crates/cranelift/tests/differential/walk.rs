@@ -3,6 +3,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write;
 
+type Fault = (u32, Option<u32>, u64, Vec<u64>);
+
 #[derive(Default)]
 pub struct Row {
     pub hash: u64,
@@ -13,7 +15,7 @@ pub struct Row {
     pub overflows: u64,
     pub pruned: Vec<u32>,
     pub trace: Vec<(u32, Vec<u64>)>,
-    pub fault: Option<(u32, u32, u64, Vec<u64>)>,
+    pub fault: Option<Fault>,
     pub atoms: Vec<(u32, Vec<u64>)>,
 }
 

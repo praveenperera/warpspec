@@ -34,7 +34,8 @@
  * module's operator raised. Version 16 lets live_atom_fault and overflow_fault flag
  * WS_FAULT_UNDEFINED and appends live_safety_sinks, each safety-temporal check's accepting sink.
  * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. A runner
- * reads all eighteen versions. Version 18 adds tlc_action_ids for trace recovery.
+ * reads all nineteen versions. Version 18 adds tlc_action_ids for trace recovery.
+ * Version 19 keeps that layout and marks the generator contract with fixed native import IDs.
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H

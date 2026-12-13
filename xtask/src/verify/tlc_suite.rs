@@ -241,6 +241,20 @@ pub struct Observed {
     prints: Vec<String>,
 }
 
+// TLC's user file has one line per print, while the report wraps long values
+// with indented continuation lines. Keep print boundaries and quoted spaces
+fn print_tokens(lines: &[String]) -> impl Iterator<Item = &str> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:\\.|[^"\\])*"|\w+|\S"#).expect("valid print token pattern")
+    });
+    lines.iter().flat_map(|line| {
+        (!line.starts_with(' '))
+            .then_some("\n")
+            .into_iter()
+            .chain(TOKEN.find_iter(line).map(|m| m.as_str()))
+    })
+}
+
 impl Observed {
     fn difference(&self, other: &Self) -> Option<String> {
         if self.property.is_some() && self.property != other.property {
@@ -256,7 +270,8 @@ impl Observed {
                 other.states.len()
             ));
         }
-        if self.prints != other.prints {
+        if self.prints != other.prints && print_tokens(&self.prints).ne(print_tokens(&other.prints))
+        {
             return Some("printed output differs in value or order".into());
         }
         None
@@ -2204,6 +2219,28 @@ mod tests {
         r.warpspec = ws;
         r.detail = detail;
         (class, gate(&[r], &baseline.models))
+    }
+
+    #[test]
+    fn wrapped_prints_keep_strings_and_print_boundaries() {
+        let text = "a  b".repeat(25);
+        let tlc = Observed {
+            prints: vec![format!(r#"[a |-> 1..30, b |-> "{text}"]"#), "42".into()],
+            ..Observed::default()
+        };
+        let mut ws = Observed {
+            prints: vec![
+                "[ a |-> 1..30,".into(),
+                format!(r#"  b |-> "{text}" ]"#),
+                "42".into(),
+            ],
+            ..Observed::default()
+        };
+        assert_eq!(tlc.difference(&ws), None);
+        ws.prints[1] = ws.prints[1].replace("a  b", "a b");
+        assert!(tlc.difference(&ws).is_some());
+        ws.prints = vec![format!("{}  42", tlc.prints[0])];
+        assert!(tlc.difference(&ws).is_some());
     }
 
     #[test]

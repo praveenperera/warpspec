@@ -233,7 +233,7 @@ fn jit_graph(module: &Module) -> String {
                 fault,
                 site,
                 it,
-            } => (slot, fault.unwrap(), site, it),
+            } => (slot, fault, site, it),
             FirstFailure::Pruned { .. } => unreachable!("no pruned code requested"),
         });
         if let Some(live) = &live {

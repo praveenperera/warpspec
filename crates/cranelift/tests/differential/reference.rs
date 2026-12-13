@@ -33,7 +33,7 @@ fn probe(s: &[u64], init: bool) -> Row {
     trace::successors(s, |k, t| row.trace.push((k, t.to_vec())));
     trace::overflows(s, false, |k, fault, site, it| {
         row.fault
-            .get_or_insert_with(|| (k, fault, site, it.to_vec()));
+            .get_or_insert_with(|| (k, Some(fault), site, it.to_vec()));
     });
     if live::ON {
         let mut bits = vec![0; live::STATE_ATOMS.div_ceil(64).max(1)];
