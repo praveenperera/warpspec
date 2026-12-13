@@ -140,6 +140,11 @@ fn walk(direct: &Module, legacy: &Module, slots: usize) -> (usize, usize, usize)
                 panic!("missing legacy atoms")
             };
             assert_eq!(l.tables, r.tables);
+            let empty = state(&vec![0; l.state_words() as usize]);
+            same("live_init", vec![s.clone(), empty.clone()]);
+            if direct.meta.view {
+                same("live_tableau", vec![s.clone(), empty]);
+            }
             for init in [false, true] {
                 same(
                     "live_state",
@@ -417,6 +422,23 @@ Changes == [][x' # x]_x",
         ),
         (2, 0, 0)
     );
+}
+
+#[test]
+fn view_with_temporal_checks() {
+    let (m, r) = stage(
+        r"VARIABLE x
+Init == x = FALSE
+Next == x' = ~x
+Key == x
+Starts == ~x
+Progress == []<>x
+OK == ~x",
+        "VIEW Key\nPROPERTY Starts Progress\nINVARIANT OK",
+        &[],
+    );
+    assert!(m.view.is_some() && !m.live.inits.is_empty());
+    assert_eq!(compare_staged(&m, &r), (2, 1, 0));
 }
 
 #[test]
@@ -779,7 +801,10 @@ fn compare_corpus() {
         "{} pairs: {compared} matched, {staging} not staged, {unsupported} direct refusals, {bridge} bridge refusals",
         specs.len()
     );
-    assert!(compared > 100);
+    assert!(
+        compared >= 414,
+        "regression coverage fell to {compared} pairs"
+    );
 }
 
 struct CorpusHost {

@@ -1869,7 +1869,7 @@ fn compile_staged(
             // a family slot's guards over a loop level hold for some iterations only, so
             // they leave the enabled mask for the builder
             if !p.family.is_empty() {
-                let (dep, pre): (Vec<String>, Vec<String>) =
+                let (dep, pre): (Vec<_>, Vec<_>) =
                     std::mem::take(&mut p.pre).into_iter().partition(|c| {
                         let reads = p.stmts.reads([c.as_str()]);
                         p.family.iter().any(|l| reads.temp(&l.cur))
@@ -1879,6 +1879,7 @@ fn compile_staged(
             }
             slots.push(Slot {
                 label: format!("{} (error before a later guard)", b.label.join(" ")),
+                copies: stage::Mult::Const(1),
                 cx: p,
                 writes: Vec::new(),
                 early_probes: Vec::new(),
@@ -1897,6 +1898,7 @@ fn compile_staged(
                 p.probe = true;
                 slots.push(Slot {
                     label: format!("{} (effects before a false guard)", p.label.join(" ")),
+                    copies: stage::Mult::Const(1),
                     cx: p,
                     writes: Vec::new(),
                     early_probes: Vec::new(),
@@ -2056,8 +2058,8 @@ fn compile_staged(
                         break;
                     }
                     Ok(stage::Cond::Rt(c)) => {
-                        g.check(&mut b, c.clone(), stage::Kind::Constrained);
-                        b.conds.push(c);
+                        g.check(&mut b, c.to_string(), stage::Kind::Constrained);
+                        b.conds.push(c.to_string());
                     }
                     // the step's values are known here, so an error TLC raises on them can be
                     // found while staging; it stops the run where the ones before it hold
@@ -2207,8 +2209,9 @@ fn compile_staged(
         }
         slots.push(Slot {
             label,
+            copies: stage::Mult::of(&b.mult).map_err(|m| eyre!(m))?,
             cx: b,
-            writes,
+            writes: crate::model::staged_writes(writes),
             early_probes,
             pruned,
             shown,
@@ -2775,8 +2778,8 @@ fn stage_constraint<'a>(
                 break;
             }
             Ok(stage::Cond::Rt(c)) => {
-                cx.conds.push(c.clone());
-                parts.push(c);
+                cx.conds.push(c.to_string());
+                parts.push(c.to_string());
             }
             // the successor's values are known here, so an error TLC raises on them can be
             // found while staging; it still stops the run only where the conjuncts before it hold
@@ -2846,7 +2849,7 @@ fn stage_rt_constraint<
         match stage::bool_cond(&v).map_err(e)? {
             stage::Cond::Const(true) => {}
             stage::Cond::Const(false) => parts.push("false".to_string()),
-            stage::Cond::Rt(c) => parts.push(c),
+            stage::Cond::Rt(c) => parts.push(c.to_string()),
         }
         if matches!(acc, V::C(CV::Bool(false))) {
             break;

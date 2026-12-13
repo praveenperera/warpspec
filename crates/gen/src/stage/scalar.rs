@@ -20,7 +20,7 @@ pub enum Op {
 }
 
 type R<T> = Result<T, ()>;
-pub(crate) fn parse(s: &str) -> Option<Box<[Op]>> {
+pub(super) fn parse(s: &str) -> Option<Box<[Op]>> {
     let mut input = Operands {
         rest: s,
         ops: vec![],
@@ -223,5 +223,65 @@ impl Operands<'_> {
             self.push(Op::Binary(op))?;
         }
         Ok(())
+    }
+}
+
+/// A scalar root shared by the Rust emitter and the typed backend
+///
+/// A spelling outside the scalar vocabulary
+/// remains available to the Rust emitter but has no executable instruction stream
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Root(std::rc::Rc<RootData>);
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RootData {
+    code: String,
+    ops: Option<Box<[Op]>>,
+}
+
+impl From<String> for Root {
+    fn from(code: String) -> Self {
+        let ops = parse(&code);
+        Self(std::rc::Rc::new(RootData { code, ops }))
+    }
+}
+impl From<&str> for Root {
+    fn from(code: &str) -> Self {
+        code.to_owned().into()
+    }
+}
+impl Root {
+    /// Original spelling for byte-stable Rust emission
+    pub fn as_str(&self) -> &str {
+        &self.0.code
+    }
+    pub(crate) fn ops(&self) -> Option<&[Op]> {
+        self.0.ops.as_deref()
+    }
+}
+impl std::ops::Deref for Root {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl std::fmt::Display for Root {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl Ord for Root {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+impl PartialOrd for Root {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl AsRef<str> for Root {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }

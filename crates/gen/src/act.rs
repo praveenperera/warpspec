@@ -2239,7 +2239,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let extra: Vec<&str> = b.pre[base.pre.len()..]
                 .iter()
                 .chain(&b.post[base.post.len()..])
-                .map(String::as_str)
+                .map(|c| c.as_str())
                 .collect();
             let g = if extra.is_empty() {
                 "true".to_string()

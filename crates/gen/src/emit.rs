@@ -7,7 +7,9 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{CheckStage, Kind, Raise, SparseHelpers, StageExpr, Stmt, TlcOrder, V};
+use crate::stage::{
+    CheckStage, Cond, Kind, Raise, Root, SparseHelpers, StageExpr, Stmt, TlcOrder, V,
+};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -146,11 +148,14 @@ impl Reads {
     }
 }
 
-fn conj(xs: &[String]) -> String {
+fn conj(xs: &[impl AsRef<str>]) -> String {
     if xs.is_empty() {
         "true".into()
     } else {
-        xs.join(" && ")
+        xs.iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join(" && ")
     }
 }
 
@@ -164,18 +169,30 @@ enum Body {
     Fault,
 }
 
-/// The `FAULT_*` constant for a check of `kind` that stops the run, the one its site in
-/// `site_of(kind.stopping())` stands for
-fn fault_code(kind: Kind) -> &'static str {
+/// The fault a stopping check records in either backend
+pub(crate) fn fault_cause(kind: Kind) -> warpspec_abi::FaultCause {
+    use warpspec_abi::FaultCause;
     match kind.stopping() {
-        Kind::Assert => "FAULT_ASSERT",
-        Kind::Error(Raise::Core) => "FAULT_EVAL",
-        Kind::Error(Raise::Module) => "FAULT_EVAL | FAULT_MODULE",
-        Kind::Error(Raise::Undefined) => "FAULT_EVAL | FAULT_UNDEFINED",
-        Kind::Error(Raise::Unknown) => "FAULT_EVAL | FAULT_UNKNOWN",
+        Kind::Assert => FaultCause::AssertFalse,
+        Kind::Error(Raise::Core) => FaultCause::EvalError,
+        Kind::Error(Raise::Module) => FaultCause::ModuleError,
+        Kind::Error(Raise::Undefined) => FaultCause::UndefinedIdent,
+        Kind::Error(Raise::Unknown) => FaultCause::UnknownError,
         Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
-            "FAULT_OVERFLOW"
+            FaultCause::EncodingLimit
         }
+    }
+}
+
+fn fault_code(kind: Kind) -> &'static str {
+    use warpspec_abi::FaultCause;
+    match fault_cause(kind) {
+        FaultCause::AssertFalse => "FAULT_ASSERT",
+        FaultCause::EvalError => "FAULT_EVAL",
+        FaultCause::ModuleError => "FAULT_EVAL | FAULT_MODULE",
+        FaultCause::UndefinedIdent => "FAULT_EVAL | FAULT_UNDEFINED",
+        FaultCause::UnknownError => "FAULT_EVAL | FAULT_UNKNOWN",
+        FaultCause::EncodingLimit => "FAULT_OVERFLOW",
     }
 }
 
@@ -252,8 +269,8 @@ impl<'s> Lossy<'s> {
             let mut roots: Vec<&str> = Vec::new();
             for i in &p.invs {
                 roots.push(i.holds.code());
-                roots.extend(i.errors.iter().map(String::as_str));
-                roots.extend(i.overflows.iter().map(String::as_str));
+                roots.extend(i.errors.iter().map(Root::as_str));
+                roots.extend(i.overflows.iter().map(Root::as_str));
             }
             for (h, oks) in &p.actions {
                 roots.push(h.code());
@@ -326,26 +343,21 @@ fn reached_by(
 /// CONSTRAINT on the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`;
 /// fingerprinting's checks are Next's, as TLC fingerprints a successor again rebuilding a
 /// trace, where it evaluates neither constraint
-#[derive(Clone, Copy)]
-pub(crate) enum FaultStage {
-    Next,
-    Constraint,
-    ActionConstraint,
-}
+pub(crate) use warpspec_abi::FaultStage;
 
 /// A check that stops the run where it fails: its condition, kind, the site it leaves in
 /// `t[0]`, and where it runs
-pub(crate) type Stop = (String, Kind, u64, FaultStage);
+pub(crate) type Stop = (Cond, Kind, u64, FaultStage);
 
 /// Checks in TLC evaluation order, shared by both model backends
 pub(crate) struct SlotChecks {
     pub stops_next: Vec<Stop>,
-    pub cons: Vec<String>,
+    pub cons: Vec<Cond>,
     pub pre_constraint: Vec<Stop>,
     pub stops_action: Vec<Stop>,
-    pub action_cons: Vec<String>,
+    pub action_cons: Vec<Cond>,
     pub stops_fp: Vec<Stop>,
-    pub fp_cons: Vec<String>,
+    pub fp_cons: Vec<Cond>,
     pub ovf: Vec<Stop>,
     pub rt_constraint: bool,
 }
@@ -391,7 +403,7 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
             CheckStage::ActionConstraint => FaultStage::ActionConstraint,
             CheckStage::Next | CheckStage::Fingerprint | CheckStage::Packing => FaultStage::Next,
         };
-        (format!("({c})"), *k, check_site(sl, i, *k), stage)
+        (c.clone(), *k, check_site(sl, i, *k), stage)
     };
     let pick_stops = |range: std::ops::Range<usize>| -> Vec<usize> {
         range
@@ -416,7 +428,7 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
                     shown: Option<&HashSet<Temp>>| {
         let mut out = Vec::new();
         for i in stops {
-            let mut reads = lossy.reach(&[&stop_of(i).0]);
+            let mut reads = lossy.reach(&[stop_of(i).0.code()]);
             if let Some(shown) = shown.filter(|_| sl.cx.checks[i].1.raises()) {
                 reads.extend(shown.iter().copied());
             }
@@ -434,10 +446,10 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
         .filter(|&i| sl.cx.checks[i].1.raises() || sl.cx.checks[i].1.overflows())
         .map(stop_of)
         .collect();
-    let pick_prunes = |range: std::ops::Range<usize>| -> Vec<String> {
+    let pick_prunes = |range: std::ops::Range<usize>| -> Vec<Cond> {
         range
             .filter(|&i| sl.cx.checks[i].1.prunes() && !err_at_ix.contains(&i))
-            .map(|i| format!("({})", sl.cx.checks[i].0))
+            .map(|i| sl.cx.checks[i].0.clone())
             .collect()
     };
     let cons = pick_prunes(next.clone());
@@ -461,7 +473,7 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
         }
         lossy.take(from, &reads)
     };
-    let cons_refs: Vec<&str> = cons.iter().map(String::as_str).collect();
+    let cons_refs: Vec<&str> = cons.iter().map(Cond::code).collect();
     let pre_cons = before_prune(
         &mut lossy,
         next.clone(),
@@ -488,7 +500,7 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
         pick_stops(action),
         Some(&shown_roots),
     );
-    let action_refs: Vec<&str> = action_cons.iter().map(String::as_str).collect();
+    let action_refs: Vec<&str> = action_cons.iter().map(Cond::code).collect();
     let pre_action = before_prune(
         &mut lossy,
         to_action.clone(),
@@ -503,7 +515,7 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
     let pre_fp: Vec<usize> = if rt_constraint {
         Vec::new()
     } else {
-        let fp_refs: Vec<&str> = fp_cons.iter().map(String::as_str).collect();
+        let fp_refs: Vec<&str> = fp_cons.iter().map(Cond::code).collect();
         let raises = fp.clone().any(|i| sl.cx.checks[i].1.raises());
         before_prune(&mut lossy, to_action, &fp_refs, !fp_cons.is_empty(), raises)
     };
@@ -550,14 +562,14 @@ impl SlotChecks {
         let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
         let mut roots: Vec<&str> = Vec::new();
         roots.extend(post.iter().map(|s| s.as_str()));
-        roots.extend(stops_next.iter().map(|(s, _, _, _)| s.as_str()));
-        roots.extend(cons.iter().map(|s| s.as_str()));
-        roots.extend(stops_action.iter().map(|(s, _, _, _)| s.as_str()));
-        roots.extend(action_cons.iter().map(|s| s.as_str()));
-        roots.extend(stops_fp.iter().map(|(s, _, _, _)| s.as_str()));
-        roots.extend(fp_cons.iter().map(|s| s.as_str()));
-        roots.extend(ovf.iter().map(|(s, _, _, _)| s.as_str()));
-        roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.as_str()));
+        roots.extend(stops_next.iter().map(|(s, _, _, _)| s.code()));
+        roots.extend(cons.iter().map(Cond::code));
+        roots.extend(stops_action.iter().map(|(s, _, _, _)| s.code()));
+        roots.extend(action_cons.iter().map(Cond::code));
+        roots.extend(stops_fp.iter().map(|(s, _, _, _)| s.code()));
+        roots.extend(fp_cons.iter().map(Cond::code));
+        roots.extend(ovf.iter().map(|(s, _, _, _)| s.code()));
+        roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.code()));
         if let Some(c) = &sl.constraint {
             roots.extend(c.checks.iter().map(|(s, _)| s.code()));
             roots.push(c.holds.code());
@@ -596,8 +608,8 @@ impl SlotChecks {
 fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let sl = &m.slots[k];
     let plan = slot_checks(m, sl);
-    let k = crate::stage::Mult::of(&sl.cx.mult).expect("branch count is an integer");
-    let stmts = plan.statements(m, sl, &k);
+    let k = &sl.copies;
+    let stmts = plan.statements(m, sl, k);
     let SlotChecks {
         stops_next,
         cons,
@@ -741,7 +753,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
                 };
                 writeln!(
                     o,
-                    "{ind}    if !{c} {{ break 'b {}{flag}; }}",
+                    "{ind}    if !({c}) {{ break 'b {}{flag}; }}",
                     fault_code(*k)
                 )
                 .unwrap();
@@ -755,10 +767,14 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             let c = if raised(run[0].1) {
                 format!(
                     "({})",
-                    conj(&run.iter().map(|(c, _, _, _)| c.clone()).collect::<Vec<_>>())
+                    conj(
+                        &run.iter()
+                            .map(|(c, _, _, _)| format!("({c})"))
+                            .collect::<Vec<_>>()
+                    )
                 )
             } else {
-                run[0].0.clone()
+                format!("({})", run[0].0)
             };
             let shift = warpspec_abi::COUNT_SHIFT;
             writeln!(
@@ -768,7 +784,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             .unwrap();
         }
     };
-    let prune = |o: &mut String, xs: &[String]| {
+    let prune = |o: &mut String, xs: &[Cond]| {
+        let xs: Vec<_> = xs.iter().map(|c| format!("({c})")).collect();
         if !xs.is_empty() {
             let shift = warpspec_abi::COUNT_SHIFT;
             let r = if fault {
@@ -776,7 +793,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             } else {
                 format!("({kc} << {shift}) | CONSTRAINED")
             };
-            writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
+            writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(&xs)).unwrap();
         }
     };
     stop(&mut o, &stops_next);
@@ -791,12 +808,12 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             .iter()
             .map(|(c, k)| {
                 let site = crate::stage::generated_site_of(k.stopping());
-                (format!("({c})"), *k, site, FaultStage::Constraint)
+                (c.clone(), *k, site, FaultStage::Constraint)
             })
             .collect();
         stop(&mut o, &checks);
         if !c.holds.is_true() {
-            prune(&mut o, &[format!("({})", c.holds)]);
+            prune(&mut o, std::slice::from_ref(&c.holds));
         }
     }
     stop(&mut o, &stops_action);
@@ -896,8 +913,8 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
     let mut roots: Vec<String> = trunc.clone();
     for i in &p.invs {
         roots.push(i.holds.to_string());
-        roots.extend(i.errors.iter().cloned());
-        roots.extend(i.overflows.iter().cloned());
+        roots.extend(i.errors.iter().map(ToString::to_string));
+        roots.extend(i.overflows.iter().map(ToString::to_string));
     }
     for (h, oks) in &p.actions {
         roots.push(h.to_string());

@@ -494,7 +494,7 @@ The library function `warpspec_gen::direct_lir::lower` builds a LIR module from 
 | State width | State arrays have no fixed word limit. Tests cover 1 through 19 words and a separate 18-word model with 513 slots. |
 | Interned values | Arena seeds, scalar calls, and existential and universal loops with staged Boolean predicates |
 | Checks | Invariants, state and action constraints, views, whole and factored packed symmetry groups, and infallible state and step atoms with temporal tables |
-| Scalar expressions | State reads and runtime operations have typed nodes. The stager converts scalar fragments to postfix operations over temporary tokens, literals, casts, arithmetic, bit operations, inclusive enum ranges, comparisons, projections and conditionals. Opaque blocks remain Rust-only. |
+| Scalar expressions | State reads and runtime operations have typed nodes. The stager stores guards, checks, writes, copy factors and temporal predicates as typed roots. It converts scalar fragments to postfix operations over temporary tokens, literals, casts, arithmetic, bit operations, inclusive enum ranges, comparisons, projections and conditionals. Opaque blocks remain Rust-only. |
 
 As with `warpspec_lir::lower`, a module that omits checks on pruned successors carries `pruned_checks` without `pruned_lowered`. Search backends refuse it. The direct path does not supply pruned trace decoders. It also does not cover pruned initial failures, host effects, family cursors, fallible temporal atoms, sparse or arena symmetry, lazy arena sets, other arena folds, array-carrier sequence helpers, or arbitrary raw statement blocks.
 

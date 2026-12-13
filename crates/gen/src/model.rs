@@ -29,16 +29,17 @@ pub struct EarlyProbe {
     /// Loop levels entered before this error (`1..=slot.cx.family.len()`)
     pub family_len: usize,
     /// Guards evaluated before this error (from `pre[..np]` and `post[..nq]`)
-    pub guards: Vec<String>,
+    pub guards: Vec<stage::Root>,
     /// Checks `(cond, kind, check_ix)` that stop the run at this point
     pub checks: Vec<(stage::Cond, stage::Kind, usize)>,
 }
 
 /// One unrolled action instance
 pub struct Slot {
+    pub(crate) copies: stage::Mult,
     pub label: String,
     pub cx: Cx,
-    pub writes: Vec<(usize, u32, u32, String)>,
+    pub writes: Vec<(usize, u32, u32, stage::Root)>,
     /// Error checks inside a live family slot that precede a later guard or inner loop level
     pub early_probes: Vec<EarlyProbe>,
     /// What TLC still checks on the successor when CONSTRAINT or ACTION_CONSTRAINT prunes it;
@@ -217,7 +218,7 @@ pub struct ViewCode {
     pub name: String,
     pub stmts: Vec<stage::Stmt>,
     pub ok: stage::Cond,
-    pub writes: Vec<(usize, u32, u32, String)>,
+    pub writes: Vec<(usize, u32, u32, stage::Root)>,
     pub words: usize,
     /// whether the view packs into one word whose top bit is free, so `fmix` over it is a
     /// bijection that never gives 0, as for a one-word state
@@ -241,9 +242,9 @@ pub struct Invariant {
     pub name: String,
     pub holds: stage::Cond,
     /// errors TLC raises too, such as a failed Assert
-    pub errors: Vec<String>,
+    pub errors: Vec<stage::Root>,
     /// values outside the state encoding, which TLC would have evaluated
-    pub overflows: Vec<String>,
+    pub overflows: Vec<stage::Root>,
 }
 
 /// The error and overflow checks of one invariant, raised in `checks` in the order TLC
@@ -252,7 +253,7 @@ pub struct Invariant {
 /// TLC wherever it is reached, which TLC never makes, is left out
 pub(crate) fn invariant_checks(
     checks: &[(stage::Cond, stage::Kind)],
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<stage::Root>, Vec<stage::Root>) {
     let (mut errors, mut overflows) = (Vec::<String>::new(), Vec::new());
     for (c, k) in checks {
         match k {
@@ -264,7 +265,10 @@ pub(crate) fn invariant_checks(
             break;
         }
     }
-    (errors, overflows)
+    (
+        errors.into_iter().map(Into::into).collect(),
+        overflows.into_iter().map(Into::into).collect(),
+    )
 }
 
 /// What a bound on a state path bounds
@@ -1313,7 +1317,7 @@ pub(crate) fn view_code<'a>(
             } else {
                 ok.join(" && ").into()
             },
-            writes,
+            writes: staged_writes(writes),
             words,
             one_word,
             lay,
@@ -1353,4 +1357,13 @@ pub(crate) fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> O
         }
         _ => None,
     }
+}
+
+pub(crate) fn staged_writes(
+    writes: Vec<(usize, u32, u32, String)>,
+) -> Vec<(usize, u32, u32, stage::Root)> {
+    writes
+        .into_iter()
+        .map(|(word, off, width, code)| (word, off, width, code.into()))
+        .collect()
 }

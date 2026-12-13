@@ -390,26 +390,41 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if guard.is_some() {
             self.mark_guarded()
         }
-        let expr = match warpspec_lir::ir::ArenaFn::from_name(f) {
-            Some(op) if op.fallible() => StageExpr::runtime(expr::RuntimeOp::Call {
-                op,
-                args: args.into_iter().map(StageExpr::raw).collect(),
-                guard,
-            }),
-            _ => {
-                let unread = match ty {
-                    "u32" => "gm::boolean(arena(), false)",
-                    "bool" => "false",
-                    _ => "Default::default()",
-                };
-                StageExpr::raw(expr::arena_call(
-                    f,
-                    &args.join(", "),
-                    guard.as_ref(),
-                    unread,
-                ))
-            }
-        };
+        let expr =
+            match warpspec_lir::ir::ArenaFn::from_name(f) {
+                Some(op) if op.fallible() => {
+                    use warpspec_lir::ir::Ty as Output;
+                    debug_assert_eq!(
+                        op.sig().1.tuple().and_then(|fields| fields.first()).map(
+                            |field| match field {
+                                Output::Bool => "bool",
+                                Output::Int(i) => i.rust_name(),
+                                _ => "aggregate",
+                            }
+                        ),
+                        Some(ty),
+                        "{op:?}"
+                    );
+                    StageExpr::runtime(expr::RuntimeOp::Call {
+                        op,
+                        args: args.into_iter().map(StageExpr::raw).collect(),
+                        guard,
+                    })
+                }
+                _ => {
+                    let unread = match ty {
+                        "u32" => "gm::boolean(arena(), false)",
+                        "bool" => "false",
+                        _ => "Default::default()",
+                    };
+                    StageExpr::raw(expr::arena_call(
+                        f,
+                        &args.join(", "),
+                        guard.as_ref(),
+                        unread,
+                    ))
+                }
+            };
         self.bind_expr(cx, &format!("({ty}, bool)"), expr)
     }
 
@@ -1527,7 +1542,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 let mut g = V::C(CV::Bool(true));
                 for c in b.pre.iter().chain(&b.post) {
-                    g = self.and(sub, g, V::B(c.clone()))?;
+                    g = self.and(sub, g, V::B(c.to_string()))?;
                 }
                 let open = self.not(sub, acc.clone())?;
                 for (c, k) in self.witness_checks(sub, &b, &g, &open)? {
