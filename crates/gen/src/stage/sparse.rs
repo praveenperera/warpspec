@@ -872,14 +872,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             guards.push(bv(g)?);
         }
         self.sparse.borrow_mut().build.insert((cap, l));
-        let r = self.t(
+        let code = format!(
+            "sp_build_{cap}_{l}([{}], [{}])",
+            keys.join(", "),
+            guards.join(", ")
+        );
+        let op = expr::RuntimeOp::SparseBuild {
+            cap,
+            keys: keys.into_iter().map(str::to_owned).collect(),
+            guards,
+        };
+        let r = self.bind_expr(
             cx,
             &format!("([u64; {cap}], u64, bool)"),
-            format!(
-                "sp_build_{cap}_{l}([{}], [{}])",
-                keys.join(", "),
-                guards.join(", ")
-            ),
+            StageExpr::runtime(op, code),
         );
         if l > cap {
             self.check(cx, format!("!{r}.2"), kind);
@@ -915,10 +921,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             gs.push(bv(k)?);
         }
         self.sparse.borrow_mut().keep.insert(cap);
-        let r = self.t(
+        let code = format!("sp_keep_{cap}([{}], [{}])", ks.join(", "), gs.join(", "));
+        let op = expr::RuntimeOp::SparseKeep {
+            keys: ks.clone(),
+            guards: gs,
+        };
+        let r = self.bind_expr(
             cx,
             &format!("([u64; {cap}], u64)"),
-            format!("sp_keep_{cap}([{}], [{}])", ks.join(", "), gs.join(", ")),
+            StageExpr::runtime(op, code),
         );
         let n = self.t(cx, "u64", format!("{r}.1"));
         let out = (0..cap)
@@ -1615,11 +1626,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if p.width == 0 {
                 return "0u64".to_string();
             }
-            let c = self.t(
-                cx,
-                "u64",
-                format!("({src}[{}] >> {}) & {:#x}", p.w, p.off, mask(p.width)),
-            );
+            let c = self.read_leaf(cx, src, p);
             self.reads.borrow_mut().insert(c.clone(), (src, p.id));
             c
         };

@@ -183,7 +183,7 @@ fn fault_code(kind: Kind) -> &'static str {
 /// inside an action composition, a module's included, is its general error, which no other
 /// error of Next is, and one it raises past building the successor is on a successor it
 /// counted
-fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
+pub(crate) fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
     match k.stopping() {
         Kind::Error(_)
             if sl.cx.composed_from.is_some_and(|c| c <= i)
@@ -327,7 +327,7 @@ fn reached_by(
 /// fingerprinting's checks are Next's, as TLC fingerprints a successor again rebuilding a
 /// trace, where it evaluates neither constraint
 #[derive(Clone, Copy)]
-enum FaultStage {
+pub(crate) enum FaultStage {
     Next,
     Constraint,
     ActionConstraint,
@@ -335,12 +335,21 @@ enum FaultStage {
 
 /// A check that stops the run where it fails: its condition, kind, the site it leaves in
 /// `t[0]`, and where it runs
-type Stop = (String, Kind, u64, FaultStage);
+pub(crate) type Stop = (String, Kind, u64, FaultStage);
 
-/// The body of one slot's builder, a labeled block yielding what `body` says; `t` starts as a
-/// copy of `s`
-fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
-    let sl = &m.slots[k];
+/// Checks in TLC evaluation order, shared by both model backends
+pub(crate) struct SlotChecks {
+    pub stops_next: Vec<Stop>,
+    pub cons: Vec<String>,
+    pub pre_constraint: Vec<Stop>,
+    pub stops_action: Vec<Stop>,
+    pub action_cons: Vec<String>,
+    pub stops_fp: Vec<Stop>,
+    pub fp_cons: Vec<String>,
+    pub ovf: Vec<Stop>,
+    pub rt_constraint: bool,
+}
+pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
     // Next's checks, then the ACTION_CONSTRAINT's, which TLC evaluates only on a successor the
     // CONSTRAINT keeps, then fingerprinting's, which TLC evaluates only on one both keep, then
     // packing checks
@@ -511,58 +520,108 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         })
         .map(|(i, _)| stop_of(i))
         .collect();
-    let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
-    let mut roots: Vec<&str> = Vec::new();
-    roots.extend(post.iter().map(|s| s.as_str()));
-    roots.extend(stops_next.iter().map(|(s, _, _, _)| s.as_str()));
-    roots.extend(cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_action.iter().map(|(s, _, _, _)| s.as_str()));
-    roots.extend(action_cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_fp.iter().map(|(s, _, _, _)| s.as_str()));
-    roots.extend(fp_cons.iter().map(|s| s.as_str()));
-    roots.extend(ovf.iter().map(|(s, _, _, _)| s.as_str()));
-    roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.as_str()));
-    if let Some(c) = &sl.constraint {
-        roots.extend(c.checks.iter().map(|(s, _)| s.code()));
-        roots.push(c.holds.code());
+    SlotChecks {
+        stops_next,
+        cons,
+        pre_constraint,
+        stops_action,
+        action_cons,
+        stops_fp,
+        fp_cons,
+        ovf,
+        rt_constraint,
     }
-    roots.extend(sl.writes.iter().map(|w| w.3.as_str()));
-    // the result is (branch count << 2) | outcome; the count is how many times TLC
-    // generates this successor, 0 for one past MULT_MAX
+}
+
+impl SlotChecks {
+    /// Bind exactly the operands the slot evaluates, in staging order
+    pub(crate) fn statements(&self, m: &Model, sl: &Slot, k: &crate::stage::Mult) -> Vec<Stmt> {
+        let SlotChecks {
+            stops_next,
+            cons,
+            pre_constraint,
+            stops_action,
+            action_cons,
+            stops_fp,
+            fp_cons,
+            ovf,
+            ..
+        } = self;
+        let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
+        let mut roots: Vec<&str> = Vec::new();
+        roots.extend(post.iter().map(|s| s.as_str()));
+        roots.extend(stops_next.iter().map(|(s, _, _, _)| s.as_str()));
+        roots.extend(cons.iter().map(|s| s.as_str()));
+        roots.extend(stops_action.iter().map(|(s, _, _, _)| s.as_str()));
+        roots.extend(action_cons.iter().map(|s| s.as_str()));
+        roots.extend(stops_fp.iter().map(|(s, _, _, _)| s.as_str()));
+        roots.extend(fp_cons.iter().map(|s| s.as_str()));
+        roots.extend(ovf.iter().map(|(s, _, _, _)| s.as_str()));
+        roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.as_str()));
+        if let Some(c) = &sl.constraint {
+            roots.extend(c.checks.iter().map(|(s, _)| s.code()));
+            roots.push(c.holds.code());
+        }
+        roots.extend(sl.writes.iter().map(|w| w.3.as_str()));
+        // the result is (branch count << 2) | outcome; the count is how many times TLC
+        // generates this successor, 0 for one past MULT_MAX
+        roots.extend(k.roots().iter().map(|s| s.as_str()));
+        // a model that runs TLC's runtime operators builds every slot, so the slot checks its own
+        // guards, after the effects TLC evaluates before them
+        let rt = m.rt.is_some();
+        let pre: Vec<String> = if rt {
+            sl.cx.pre.iter().map(|c| format!("({c})")).collect()
+        } else {
+            Vec::new()
+        };
+        roots.extend(pre.iter().map(|s| s.as_str()));
+        roots.extend(sl.cx.effects.run().iter().map(|s| s.as_str()));
+        let fam: Vec<String> = sl
+            .cx
+            .family
+            .iter()
+            .map(|l| format!("{} {} {}", l.cur, l.has, l.next))
+            .collect();
+        roots.extend(fam.iter().map(|s| s.as_str()));
+        for ep in &sl.early_probes {
+            roots.extend(ep.guards.iter().map(|s| s.as_str()));
+            roots.extend(ep.checks.iter().map(|(c, _, _)| c.code()));
+        }
+        needed(&sl.cx.stmts, &roots)
+    }
+}
+
+/// The body of one slot's builder, a labeled block yielding what `body` says; `t` starts as a
+/// copy of `s`
+fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
+    let sl = &m.slots[k];
+    let plan = slot_checks(m, sl);
     let k = crate::stage::Mult::of(&sl.cx.mult).expect("branch count is an integer");
-    let kc = if sl.cx.mult.is_empty() {
-        "1".to_string()
-    } else {
-        "k".to_string()
-    };
-    roots.extend(k.roots().iter().map(|s| s.as_str()));
-    // a model that runs TLC's runtime operators builds every slot, so the slot checks its own
-    // guards, after the effects TLC evaluates before them
-    let rt = m.rt.is_some();
-    let pre: Vec<String> = if rt {
+    let stmts = plan.statements(m, sl, &k);
+    let SlotChecks {
+        stops_next,
+        cons,
+        pre_constraint,
+        stops_action,
+        action_cons,
+        stops_fp,
+        fp_cons,
+        ovf,
+        rt_constraint,
+    } = plan;
+    let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
+    let kc = if sl.cx.mult.is_empty() { "1" } else { "k" };
+    let pre: Vec<String> = if m.rt.is_some() {
         sl.cx.pre.iter().map(|c| format!("({c})")).collect()
     } else {
         Vec::new()
     };
-    roots.extend(pre.iter().map(|s| s.as_str()));
-    roots.extend(sl.cx.effects.run().iter().map(|s| s.as_str()));
-    let fam: Vec<String> = sl
-        .cx
-        .family
-        .iter()
-        .map(|l| format!("{} {} {}", l.cur, l.has, l.next))
-        .collect();
-    roots.extend(fam.iter().map(|s| s.as_str()));
-    for ep in &sl.early_probes {
-        roots.extend(ep.guards.iter().map(|s| s.as_str()));
-        roots.extend(ep.checks.iter().map(|(c, _, _)| c.code()));
-    }
     let fault = body == Body::Fault;
     // what a block that builds no successor and stops no run yields
     let none = if fault { "0" } else { "DISABLED" };
     let mut o = String::new();
     writeln!(o, "'b: {{").unwrap();
-    for s in needed(&sl.cx.stmts, &roots) {
+    for s in stmts {
         writeln!(o, "{ind}    {s}").unwrap();
     }
     if !pre.is_empty() {

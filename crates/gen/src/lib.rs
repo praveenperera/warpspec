@@ -18,6 +18,7 @@ mod cfg;
 mod compile;
 mod const_eval;
 mod cv;
+pub mod direct_lir;
 mod emit;
 mod explain;
 mod fp64;

@@ -1507,6 +1507,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "warpspec-abi",
+ "warpspec-cranelift",
  "warpspec-intern",
  "warpspec-lir",
  "warpspec-modules",

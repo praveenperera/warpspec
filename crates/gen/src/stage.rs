@@ -6462,6 +6462,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     pub fn t(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
+        self.bind_expr(cx, ty, StageExpr::raw(expr))
+    }
+
+    fn read_leaf(&self, cx: &mut Cx, src: &'static str, p: &Pos) -> String {
+        let expr = if src == "s" {
+            StageExpr::read(expr::StateSource::Current, p)
+        } else if src == "t" {
+            StageExpr::read(expr::StateSource::Next, p)
+        } else {
+            StageExpr::raw(format!(
+                "({src}[{}] >> {}) & {:#x}",
+                p.w,
+                p.off,
+                mask(p.width)
+            ))
+        };
+        self.bind_expr(cx, "u64", expr)
+    }
+
+    fn bind_expr(&self, cx: &mut Cx, ty: &str, expr: StageExpr) -> String {
         let key = format!("{ty}={expr}");
         if let Some(v) = cx.cse.get(&key) {
             return v.clone();
@@ -6469,7 +6489,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let n = self.tmp.get();
         self.tmp.set(n + 1);
         let name = Temp(n).to_string();
-        cx.stmts.push(Stmt::pure(Temp(n), ty, StageExpr::raw(expr)));
+        cx.stmts.push(Stmt::pure(Temp(n), ty, expr));
         cx.cse.insert(key, name.clone());
         name
     }
@@ -12019,11 +12039,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             .collect();
                         format!("(match {c} >> 6 {{ {} _ => 0u64 }})", arms.join(" "))
                     };
-                    return Ok(B(self.t(
-                        cx,
-                        "bool",
-                        format!("({word} >> ({c} & 63)) & 1 != 0"),
-                    )));
+                    let code = format!("({word} >> ({c} & 63)) & 1 != 0");
+                    let op = expr::RuntimeOp::BitMember {
+                        index: c.clone(),
+                        words: ws.clone(),
+                    };
+                    return Ok(B(self.bind_expr(cx, "bool", StageExpr::runtime(op, code))));
                 }
                 if holds_map(x) {
                     return self.map_in_bits(cx, x, u, ws);
@@ -16921,11 +16942,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if p.width == 0 {
                     return self.decode(cx, t, "0u64");
                 }
-                let raw = self.t(
-                    cx,
-                    "u64",
-                    format!("({src}[{}] >> {}) & {:#x}", p.w, p.off, mask(p.width)),
-                );
+                let raw = self.read_leaf(cx, src, p);
                 let v = self.decode(cx, t, &raw)?;
                 if let V::I(c) | V::B(c) | V::E(_, c) | V::Seq(_, c, _) = &v {
                     self.reads.borrow_mut().insert(c.clone(), (src, p.id));
@@ -16953,11 +16970,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Lay::Set(u, ps) => {
                 let mut ws = Vec::new();
                 for p in ps {
-                    let c = self.t(
-                        cx,
-                        "u64",
-                        format!("({src}[{}] >> {}) & {:#x}", p.w, p.off, mask(p.width)),
-                    );
+                    let c = self.read_leaf(cx, src, p);
                     self.reads.borrow_mut().insert(c.clone(), (src, p.id));
                     ws.push((c, mask(p.width)));
                 }
