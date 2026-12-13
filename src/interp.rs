@@ -22,6 +22,7 @@
 //! compiled runners tell a standard module's error apart too, so the two agree on its exit
 
 use std::time::{Duration, Instant};
+use warpspec_abi::check_order::ReplayCheck;
 use warpspec_abi::effect_gate::{FirstOwner, SpeculativeRun};
 
 use serde::Serialize;
@@ -34,9 +35,9 @@ use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
-    BfsTotals, CheckStage, ContinuedRaise, EvalError, EvaluatedOn, InitTotals, InvariantReplay,
-    KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals,
-    Verdict,
+    BfsTotals, CheckStage, ContinuedRaise, EvalError, EvaluatedOn, Failure, InitTotals,
+    InvariantReplay, KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind,
+    StopTotals, Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::runtime;
@@ -554,6 +555,24 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
             ),
             FallbackTrigger::InvariantReplay,
         )),
+        Verdict::Violations { found, .. } if mode == Mode::Exhaustive => {
+            let Failure::Evaluation {
+                on:
+                    EvaluatedOn::Later(ContinuedRaise {
+                        replay:
+                            InvariantReplay::Unclassed {
+                                check: ReplayCheck::Next,
+                                why,
+                            },
+                        ..
+                    }),
+                ..
+            } = &found.tlc_stop()?.failure
+            else {
+                return None;
+            };
+            Some((why.clone(), FallbackTrigger::InvariantReplay))
+        }
         _ => None,
     }
 }
@@ -577,6 +596,20 @@ fn same_error(trigger: FallbackTrigger, v: &Verdict, found: &Verdict) -> bool {
             Verdict::Error(EvalError::Invariant { name: n, .. }),
             Verdict::Error(EvalError::Invariant { name: m, .. }),
         ) => n == m,
+        (
+            FallbackTrigger::InvariantReplay,
+            Verdict::Violations {
+                found: compiled, ..
+            },
+            Verdict::Violations { found, .. },
+        ) => matches!(
+            (compiled.tlc_stop(), found.tlc_stop()),
+            (Some(a), Some(b)) if a.depth == b.depth && matches!(
+                (&a.failure, &b.failure),
+                (Failure::Evaluation { name: n, on: EvaluatedOn::Later(_) },
+                 Failure::Evaluation { name: m, on: EvaluatedOn::Later(_) }) if n == m
+            )
+        ),
         (
             FallbackTrigger::GeneratorRefused
             | FallbackTrigger::EncodingOverflow
