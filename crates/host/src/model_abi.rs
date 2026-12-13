@@ -53,7 +53,8 @@
 //! `live_safety_sinks`, each safety-temporal check's accepting sink. Version 17 appends
 //! `fingerprint_hi`, a second hash of the words `fingerprint` hashes, which `--fp128` pairs
 //! with it; an older model with its own `fingerprint` runs no `--fp128`. Version 18 appends
-//! `tlc_action_ids`, the ordered TLC action index for each generated slot
+//! `tlc_action_ids`, the ordered TLC action index for each generated slot. Version 19
+//! extends the runtime table with the effects TLC repeats during recovery
 //!
 //! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
 //! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
@@ -494,6 +495,14 @@ pub struct ModelRuntime {
     pub one_worker: bool,
     /// Version 12: the model prints with Print or PrintT, so one worker checks in TLC's order
     pub prints: bool,
+    /// Version 19: the following recovery fields are available
+    pub recovery_known: bool,
+    /// Init depends on the registers present before it runs
+    pub init_reads: bool,
+    /// Number of startup seeds before Init's own effects
+    pub seeds: usize,
+    /// Inclusive Next effect boundary by slot, empty for an effect-free Next
+    pub recovery_through: U32Slice,
 }
 
 type InitFn = unsafe extern "C" fn(*mut c_void, EmitState, *mut c_void) -> u32;
@@ -933,7 +942,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         ensure!(vt.runtime.is_aligned(), "the runtime table's pointer is misaligned");
         // a table before version 12 ends before `prints`, so only its own bytes are read,
         // and a non-register-writing runtime library is conservatively treated as printing
-        let len = if version < 12 { std::mem::offset_of!(ModelRuntime, prints) } else { size_of::<ModelRuntime>() };
+        let len = if version < 12 { std::mem::offset_of!(ModelRuntime, prints) } else if version < 19 { std::mem::offset_of!(ModelRuntime, recovery_known) } else { size_of::<ModelRuntime>() };
         let mut r = std::mem::MaybeUninit::<ModelRuntime>::zeroed();
         // SAFETY: the caller's contract, now that the version names this layout and its length
         let r = unsafe {
@@ -945,7 +954,15 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         // SAFETY: the ABI's install contract; the hooks are a static
         unsafe { install(vt.ctx, &crate::rt::HOOKS) };
         let prints = if version >= 12 { r.prints } else { !r.one_worker };
-        Some((start, r.one_worker, prints))
+        let recovery = if r.recovery_known {
+            let cuts = r.recovery_through;
+            ensure!(cuts.len == 0 || cuts.len == m.n_slots && cuts.len == ids.len(), "recovery effects need one TLC action per slot");
+            // SAFETY: the versioned runtime table owns the slice for the library lifetime
+            let cuts = unsafe { items(cuts.ptr, cuts.len, "recovery_through")? };
+            ensure!(cuts.is_sorted() && cuts.windows(2).zip(ids.windows(2)).all(|(c, a)| a[0] != a[1] || c[0] == c[1]), "inconsistent TLC action effect boundaries");
+            Some(crate::rt::RecoveryEffects { seeds: r.seeds, init_reads: r.init_reads, through: Vec::leak(cuts.to_vec()) })
+        } else { None };
+        Some((start, crate::rt::RuntimeMeta { one_worker: r.one_worker, prints, recovery, start: dynamic_start }))
     };
     let (pruned, init_pruned) = if vt.pruned.is_null() {
         (None, &[][..])
@@ -999,7 +1016,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let meta: &'static SpecMeta = Box::leak(Box::new(SpecMeta {
         name,
         code,
-        runtime: runtime.map(|(_, one_worker, prints)| crate::rt::RuntimeMeta { one_worker, prints, start: dynamic_start }),
+        runtime: runtime.map(|(_, meta)| meta),
         check_deadlock: m.check_deadlock,
         symmetry: m.has_symmetry,
         init_generated: m.init_generated,
@@ -1037,7 +1054,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         overflow_fault,
         action_fault,
         module_faults,
-        rt_start: runtime.map(|(start, _, _)| start),
+        rt_start: runtime.map(|(start, _)| start),
         pruned,
         intern,
         overflow_site,
@@ -2934,7 +2951,7 @@ mod tests {
         unsafe extern "C" fn noop_rt_start(_: *mut c_void) {}
         let rt_prints = |version: u32, one_worker: bool, prints: bool| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
-            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker, prints }));
+            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker, prints, recovery_known: false, init_reads: false, seeds: 0, recovery_through: u32s(&[]) }));
             unsafe {
                 (*vt).abi_version = version;
                 (*vt).runtime = rt;
@@ -3180,9 +3197,9 @@ mod tests {
             n_invariants: invs.len(),
             liveness: std::ptr::null(),
         };
-        let run_case = |overflow_next: Option<OverflowNextFn>| {
+        let run_case = |abi_version, ids, overflow_next: Option<OverflowNextFn>| {
             let vt = ModelVTable {
-                abi_version: ABI_VERSION,
+                abi_version,
                 ctx: std::ptr::null_mut(),
                 meta: &meta,
                 init: Some(init),
@@ -3212,7 +3229,7 @@ mod tests {
                 init_constraint_error: str_ref(""),
                 live_safety_sinks: u32s(&[]),
                 fingerprint_hi: None,
-                tlc_action_ids: u32s(&[]),
+                tlc_action_ids: u32s(ids),
             };
             unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
             let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };
@@ -3222,8 +3239,10 @@ mod tests {
             stopped.rebuild
         };
 
-        assert_eq!(run_case(Some(overflow_next::<0>)), Some(crate::generated::TraceRebuild::Raised(crate::generated::Raised::Assert)));
-        assert_eq!(run_case(Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
-        assert_eq!(run_case(None), Some(crate::generated::TraceRebuild::Unknown));
+        assert_eq!(run_case(14, &[0, 1, 2], Some(overflow_next::<0>)), Some(crate::generated::TraceRebuild::Raised(crate::generated::Raised::Assert)));
+        assert_eq!(run_case(14, &[0, 1, 2], Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
+        assert_eq!(run_case(14, &[], None), Some(crate::generated::TraceRebuild::Unknown));
+        assert_eq!(run_case(ABI_VERSION, &[], Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
+        assert_eq!(run_case(ABI_VERSION, &[0, 1, 2], Some(overflow_next::<2>)), None);
     }
 }

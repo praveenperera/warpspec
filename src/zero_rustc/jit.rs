@@ -575,6 +575,12 @@ fn install_ready(ready: Ready) -> Result<()> {
                 start: Some(rt_start),
                 one_worker: rt.one_worker,
                 prints: rt.prints,
+                recovery_known: rt.recovery.is_some(),
+                seeds: rt.recovery.as_ref().map_or(0, |r| r.seeds),
+                init_reads: rt.recovery.as_ref().is_some_and(|r| r.init_reads),
+                recovery_through: leak_u32s(
+                    rt.recovery.as_ref().map_or(&[], |r| r.through.as_slice()),
+                ),
             })),
             None => std::ptr::null(),
         },

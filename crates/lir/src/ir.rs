@@ -887,6 +887,17 @@ pub struct Const {
     pub value: ConstVal,
 }
 
+/// The part of the runtime that TLC evaluates while recovering traces
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryEffects {
+    /// Number of startup register seeds before Init's own recorded operations
+    pub seeds: usize,
+    /// Init reads a register, so its recorded values need the original register state
+    pub init_reads: bool,
+    /// Last visible effect number through each slot's TLC action, empty for a pure Next
+    pub through: Vec<u32>,
+}
+
 /// What the host needs besides the code
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
@@ -956,6 +967,9 @@ pub struct Meta {
     /// Whether the model prints with Print or PrintT, so one worker checks in TLC's order
     #[serde(default)]
     pub prints: bool,
+    /// Effects evaluated again when TLC recovers a behavior
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryEffects>,
     /// Whether the functions and liveness atoms are [`crate::opt::optimize`]d already
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
     #[serde(default)]

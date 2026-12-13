@@ -1680,6 +1680,7 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
 /// read there
 pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) -> T) -> T {
     let writes = writes_registers::<P>();
+    let after_search = writes.then(crate::rt::snapshot);
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     // the search that stopped left the level at its last, which an initial state's invariant
     // would read as its own
@@ -1689,6 +1690,7 @@ pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) 
         crate::rt::replay_from_init();
     }
     let r = f(if writes { 1 } else { threads });
+    if let Some(regs) = after_search { crate::rt::restore(&regs); }
     crate::rt::mute(was);
     r
 }
@@ -1801,7 +1803,7 @@ pub(crate) fn traced<P: Spec>(
         _ => None,
     };
     {
-        use warpspec_abi::trace_recovery::TraceEmission;
+        use warpspec_abi::trace_recovery::{TraceEmission, RecoveryPhase, Uncertainty, UnresolvedRecoveryReason};
         let budget = trace::recovery_limit::<P>(t.trace_limit);
         let limit = if t.no_trace { budget } else { t.trace_limit };
         let found = if let Some(path) = settled_path {
@@ -1839,25 +1841,26 @@ pub(crate) fn traced<P: Spec>(
                 if let (Cause::Overflow, true, Some(last)) = (&stop.cause, replay.deadlock, p.states.last()) {
                     stop.then_deadlocked = trace::raised_before_any_successor::<P>(last, p.states.len());
                 }
-                match trace::bfs_emission::<P>(&p, inv, t, checks, stop.rebuild, replay.storage, retry || t.trace_limit == 0) {
-                    TraceEmission::StopUnresolved(reason) if stop.rebuild != Some(TraceRebuild::Unknown) => {
-                        let message = match reason {
-                            warpspec_abi::trace_recovery::UnresolvedRecoveryReason::EffectsNotReplayed =>
-                                "the compiled search cannot replay TLC’s trace recovery effects".to_string(),
-                            _ => format!("cannot verify TLC’s trace recovery ({reason:?})"),
-                        };
-                        return Err(crate::HostStop::trace_recovery(message).into());
+                match trace::bfs_emission::<P>(&p, inv, t, checks, &mut stop.rebuild, replay.storage, retry || t.trace_limit == 0) {
+                    TraceEmission::StopUnresolved(reason) if stop.rebuild != Some(TraceRebuild::Unknown)
+                        || !matches!(reason, UnresolvedRecoveryReason::Uncertain(RecoveryPhase::FinalActionRebuild, Uncertainty::RaisedClass)) => {
+                        return Err(crate::HostStop::unresolved_recovery(reason).into());
                     }
-                    TraceEmission::StopUnresolved(_) if t.no_trace || retry || t.trace_limit == 0 => {
-                        // the CLI compares the path even when the user hides the trace
-                        let mut rendered = trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)?;
-                        stop.verification_trace = Some(rendered.json["trace"].take());
+                    TraceEmission::StopUnresolved(_) => {
+                        let trace::RenderOutcome::Rendered(mut rendered) = trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)? else {
+                            return Err(crate::HostStop::trace_recovery("cannot verify an unprintable trace").into());
+                        };
+                        if t.no_trace || retry || t.trace_limit == 0 {
+                            stop.verification_trace = Some(rendered.json["trace"].take());
+                        } else {
+                            stop.trace = Some(rendered);
+                        }
                     }
                     TraceEmission::Suppressed => {}
                     TraceEmission::LimitNotice => {
                         eprintln!("no counterexample trace: the trace search passed --trace-limit ({})", t.trace_limit)
                     }
-                    _ => stop.trace = Some(trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)?),
+                    TraceEmission::Print { .. } => stop.trace = trace::render::<P>(&p, inv, checks).map_err(trace::unsupported)?.display(),
                 }
             }
             Err(e) => {
@@ -2310,6 +2313,18 @@ macro_rules! __runtime_meta {
         Some($crate::rt::RuntimeMeta {
             one_worker: $name::RT_ONE_WORKER,
             prints: $name::RT_PRINTS,
+            recovery: {
+                #[allow(dead_code)]
+                const RT_RECOVERY: Option<(usize, bool, &[u32])> = None;
+                {
+                    #[allow(unused_imports)]
+                    use $name::*;
+                    match RT_RECOVERY {
+                        Some((seeds, init_reads, through)) => Some($crate::rt::RecoveryEffects { seeds, init_reads, through }),
+                        None => None,
+                    }
+                }
+            },
             start: || {
                 $name::rt_start();
             },

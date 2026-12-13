@@ -53,9 +53,6 @@ struct Seen<St> {
     states: u64,
     /// The least depth of one, counting an initial state as 1 as TLC counts a trace's states
     depth: u64,
-    /// The greatest depth of one: past 1, TLC's -continue recovers its trace through Init
-    /// and Next as it meets it, running their runtime operators again
-    deepest: u64,
     /// Where the search first met one
     first: Met,
     /// Whether the first one met was an initial, kept or pruned state, `Unknown` where the
@@ -188,7 +185,8 @@ impl<St> Default for Found<St> {
 
 impl<St: Copy + AsRef<[u64]>> Found<St> {
     fn note(&mut self, f: Failure, depth: u64, at: Met, origin: RaisedOn, pruned: Option<(St, u32)>) {
-        self.add(f, Seen { states: 1, depth, deepest: depth, first: at, origin, pruned });
+        crate::rt::PrintLog::mark(f);
+        self.add(f, Seen { states: 1, depth, first: at, origin, pruned });
     }
 
     fn merge(&mut self, other: Found<St>) {
@@ -211,7 +209,6 @@ impl<St: Copy + AsRef<[u64]>> Found<St> {
                 let s = s.get_mut();
                 s.states += o.states;
                 s.depth = s.depth.min(o.depth);
-                s.deepest = s.deepest.max(o.deepest);
                 s.take_first(o.first, o.origin, o.pruned);
             }
         }
@@ -535,7 +532,10 @@ impl<P: Spec> Part<P> {
 /// compact set and the spill tier, noting failures there as here
 pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs, deadlock: bool) -> Result<Value> {
     let start = Instant::now();
-    let (tot, mut found, extra, end) = search::<P>(inline, threads, sizing, deadlock)?;
+    let printing = P::meta().runtime.is_some_and(|r| !r.one_worker && r.recovery.is_some_and(|fx| fx.active()));
+    let (result, log) = crate::rt::PrintLog::collect(printing, || search::<P>(inline, threads, sizing, deadlock));
+    let (tot, mut found, extra, end) = result?;
+    let mut walks = BTreeMap::new();
     let sites = std::mem::take(&mut found.sites);
     let most = found.most;
     // under VIEW or SYMMETRY, TLC recovering a trace may meet a state the CONSTRAINT pruned,
@@ -546,18 +546,10 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let spilled = extra["auto"]["spilled"] == json!(true);
     let storage = if spilled { StorageMode::Spill } else { StorageMode::Exact };
     let mut shown = BTreeMap::new();
-    let mut recovery_gate = ContinueGate::EmitAll;
+    let mut observations = BTreeMap::new();
     if !found.failures.is_empty() {
-        let uncertain = found.most > t.max_set_size
-            || unsure_recovery
-            || found.failures.contains_key(&Failure::Overflow)
-            || crate::generated::writes_registers::<P>();
-        // a representative cannot prove recovery of a second state with a different path
-        if uncertain && found.failures.iter().any(|(f, s)| !fatal(*f) && s.states > 1) {
-            return Err(crate::HostStop::trace_recovery("cannot verify every trace TLC recovers for repeated failures during --continue").into());
-        }
         let targets: Vec<_> = found.failures.iter().map(|(&f, s)| failure_target(f, s.origin)).collect();
-        let decisions = crate::generated::exploring_again::<P, _>(threads, |n| -> Result<_> {
+        crate::generated::exploring_again::<P, _>(threads, |n| -> Result<_> {
             let budget = trace::recovery_limit::<P>(t.trace_limit);
             let limit = if t.no_trace { budget } else { t.trace_limit };
             let paths = trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, n, limit);
@@ -573,43 +565,36 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
             } else {
                 trace::reconstruct_all::<P>(&missing, PrunedChecks::Checked, n, budget)
             }.into_iter();
-            let mut decisions = Vec::with_capacity(targets.len());
             for (&f, path) in found.failures.keys().zip(paths) {
                 let inv = match f {
                     Failure::Invariant(c) => Some(parse_inv_failure::<P>(c)?),
                     _ => None,
                 };
-                let (p, limited) = match path {
-                    Ok(p) => (p, false),
-                    Err(e) if limited(&e) => {
-                        (retries.next().expect("one result per missing target").map_err(trace::unsupported)?, true)
+                let limited = path.as_ref().is_err_and(limited);
+                let path = if limited { retries.next().expect("one result per missing target") } else { path };
+                let p = match path {
+                    Ok(p) => p,
+                    Err(e) => {
+                        observations.insert(f, (Err(trace::unsupported(e)), found.failures[&f].states));
+                        continue;
                     }
-                    Err(e) => return Err(trace::unsupported(e).into()),
                 };
-                let decision = trace::decide::<P>(&p, inv, t, trace::SearchRecovery::Continue(storage));
-                decisions.push(decision);
+                let (decision, lines) = crate::rt::PrintLog::collect(printing, || {
+                    trace::decide::<P>(&p, inv, t, trace::SearchRecovery::Continue(storage))
+                });
+                walks.insert(f, lines);
+                observations.insert(f, (Ok(decision), found.failures[&f].states));
                 if !t.no_trace {
                     shown.insert(f, if limited { Err(color_eyre::Report::new(trace::SearchFailure::Limit(limit))) } else { Ok(p) });
                 }
             }
-            Ok(decisions)
+            Ok(())
         })?;
-        recovery_gate = gate_continue_emission(&decisions);
     }
     let kinds = kinds::<P>(found)?;
-    // TLC prints a trace at each failure, and fails recovering one through a state an action
-    // of which generates more than -maxSetSize successors, which stops -continue with an error
-    // of its own there; the search does not tell which action generated them or where TLC
-    // meets that state against its stop
-    if !kinds.is_empty() && most > t.max_set_size {
-        return Err(color_eyre::Report::new(crate::HostStop::unsettled(format!(
-            "the --continue search cannot tell where TLC's -continue stops: a state has {most} successors, more than -maxSetSize ({}), and TLC fails recovering any counterexample trace through an action of it that generates that many, which stops -continue with an error of its own",
-            t.max_set_size
-        ))));
-    }
     let mut candidates = Vec::new();
-    let (mut violations, printed): (Vec<Value>, Vec<(Option<String>, Printed)>) =
-        report::<P>(&kinds, threads, shown, &mut candidates)?.into_iter().map(|r| (r.v, (r.stderr, r.printed))).unzip();
+    let (mut violations, printed): (Vec<Value>, Vec<Option<String>>) =
+        report::<P>(&kinds, threads, shown, &mut candidates)?.into_iter().map(|r| (r.v, r.stderr)).unzip();
     // where TLC's -continue meets each kind against its stop
     let mut reached = vec![Reached::Before; kinds.len()];
     // TLC's -continue stops at its first error, and its totals are the ones there; a spilled
@@ -623,9 +608,8 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
         false => None,
     };
     let mut encoding_overflow = false;
-    if let Some(stop) = placed
-        && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
-    {
+    let cutoff = placed.as_ref().filter(|stop| observations.contains_key(&stop.failure));
+    if let Some(stop) = cutoff {
         encoding_overflow = stop.encoding_overflow;
         for (i, (k, v)) in kinds.iter().zip(violations.iter_mut()).enumerate() {
             let placed = if k.failures.iter().any(|(f, _)| *f == stop.failure) {
@@ -648,7 +632,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
                 if stop.deadlock_after_raise {
                     v["stop_deadlock"] = json!(true);
                 }
-                reached[i] = Reached::Stop { traced: stop.traced };
+                reached[i] = Reached::Stop;
                 "stop"
             } else if k.failures.iter().any(|(f, _)| stop.before.contains(f)) {
                 if !t.no_trace && stop.traced_before.contains(&i) {
@@ -675,11 +659,22 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     // known to stand; when the search stopped on a narrow-encoding overflow (not a TLC error),
     // the CLI discards this narrow run's violations and traces to widen or report the overflow
     if !encoding_overflow {
-        if let ContinueGate::StopBeforeEmitting { reason, .. } = recovery_gate {
-            return Err(crate::HostStop::trace_recovery(format!("cannot verify TLC’s trace recovery during --continue ({reason:?})")).into());
+        // the exhaustive search can meet failures after TLC has already stopped
+        if let Some(stop) = cutoff {
+            observations.retain(|f, _| *f == stop.failure || stop.before.contains(f));
         }
-        unsettled_print::<P>(&kinds, &reached, &printed, unsure_recovery)?;
-        for text in printed.into_iter().filter_map(|(text, _)| text) {
+        walks.retain(|f, _| observations.contains_key(f));
+        let uncertain = printing || most > t.max_set_size || unsure_recovery
+            || observations.contains_key(&Failure::Overflow) || meta.runtime.is_some_and(|r| r.one_worker && r.recovery.is_none_or(|fx| fx.active()));
+        if uncertain && observations.iter().any(|(f, (_, states))| !fatal(*f) && cutoff.map_or(*states > 1, |stop| stop.before.repeated(f))) {
+            return Err(crate::HostStop::trace_recovery("cannot verify every trace TLC recovers for repeated failures during --continue").into());
+        }
+        let decisions: Vec<_> = observations.into_values().map(|(decision, _)| decision).collect::<Result<_, _>>()?;
+        if let ContinueGate::StopBeforeEmitting { reason, .. } = gate_continue_emission(&decisions) {
+            return Err(crate::HostStop::unresolved_recovery(reason).into());
+        }
+        log.emit(walks);
+        for text in printed.into_iter().zip(&reached).filter_map(|(text, at)| (*at != Reached::After).then_some(text).flatten()) {
             eprint!("{text}");
         }
     }
@@ -704,50 +699,10 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
 enum Reached {
     /// Before its stop, or where no stop is placed
     Before,
-    /// At its stop, where the ordered replay found the trace TLC prints there among the
-    /// kind's checked traces (`traced`)
-    Stop { traced: bool },
+    /// At its stop
+    Stop,
     /// Past its stop, which TLC never meets
     After,
-}
-
-/// What the search shows of how TLC prints a kind's traces as it meets them
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Printed {
-    /// TLC prints the trace to the kind's one failing state as the search found it
-    /// ([`trace::decide`])
-    AsFound,
-    /// Only one representative of several failing states was checked
-    Unchecked,
-}
-
-/// An error where what TLC's -continue does at a failure it meets, `reached` before its
-/// stop or at it, hangs on what the search does not record. TLC prints each failure's trace
-/// as it meets it, recovering every state past the first from its fingerprint by running Init
-/// and Next again: where the search cannot tell that the recovery finds the trace it found
-/// (`printed`), TLC may fail it, which stops -continue with an error of its own, or print
-/// another, and where the recovery may meet a pruned state (`unsure_recovery`), every trace
-/// TLC meets must be checked; and where the model writes TLC's registers, the recovery's
-/// writes are TLC's as it searches on, past a false invariant it goes on from, which the
-/// search never made
-fn unsettled_print<P: Spec>(kinds: &[Kind<P::St>], reached: &[Reached], printed: &[(Option<String>, Printed)], unsure_recovery: bool) -> Result<()> {
-    for ((k, &reached), &(_, printed)) in kinds.iter().zip(reached).zip(printed) {
-        if reached == Reached::After {
-            continue;
-        }
-        let checked = printed == Printed::AsFound || reached == (Reached::Stop { traced: true });
-        if unsure_recovery && !checked {
-            return Err(color_eyre::Report::new(crate::HostStop::unsettled(
-                "the --continue search cannot tell whether TLC's -continue prints every trace it meets as found: under VIEW or SYMMETRY, TLC recovering a trace's states from their fingerprints may meet a state the CONSTRAINT pruned, and fail or print another, and the search checked no trace to some failure TLC meets",
-            )));
-        }
-        if crate::generated::writes_registers::<P>() && k.seen.deepest > 1 && k.failures.iter().any(|&(f, _)| !fatal(f)) {
-            return Err(color_eyre::Report::new(crate::HostStop::unsettled(
-                "the --continue search cannot tell what TLC's -continue does past a false invariant: TLC recovers its trace by running Init and Next again as it meets it, and keeps the registers they write there as it searches on",
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Where TLC's -continue stops, with one worker: the first failure of a kind it stops at, met
@@ -893,7 +848,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, cap: u64, 
                         "the --continue search cannot tell where TLC's -continue stops: TLC prints the trace to a successor an invariant failed to evaluate on by rebuilding the whole of the successor's action, which may meet an error building another successor or pass -maxSetSize and stop -continue with that error instead; the model does not say how TLC splits Next into actions",
                     )));
                 }
-                before.extend(step.nonfatal_invs.iter().map(|&c| Failure::Invariant(c)));
+                before.merge(&step.nonfatal_invs, |&c| Failure::Invariant(c));
                 let t = step.totals_at_stop(depth, generated, known, (cur.len() - p - 1) as u64);
                 let totals = json!({"depth": t.depth, "generated": t.generated, "distinct": t.distinct, "queue": t.queue, "init": init, "init_generated": P::meta().init_generated});
                 // the state whose invariant raised, which TLC's -continue records the error's
@@ -922,7 +877,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, cap: u64, 
             }
         }
         generated += step.gen_all;
-        before.extend(step.nonfatal_invs.iter().map(|&c| Failure::Invariant(c)));
+        before.merge(&step.nonfatal_invs, |&c| Failure::Invariant(c));
         cur = step.next;
         depth += 1;
     }
@@ -1547,7 +1502,6 @@ fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
                 k.failures.push((f, seen.origin));
                 k.seen.states += seen.states;
                 k.seen.depth = k.seen.depth.min(seen.depth);
-                k.seen.deepest = k.seen.deepest.max(seen.deepest);
                 k.seen.take_first(seen.first, seen.origin, seen.pruned);
             }
             None => kinds.push(Kind { inv, failures: vec![(f, seen.origin)], seen }),
@@ -1623,8 +1577,6 @@ struct Reported {
     v: Value,
     /// Its trace as TLC prints a counterexample, or why it has none
     stderr: Option<String>,
-    /// What the search shows of how TLC prints the kind's traces
-    printed: Printed,
 }
 
 /// Each kind of failure as the report lists it, with its trace when `t` asks for one
@@ -1660,19 +1612,12 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMap<Fa
         }
         // a trace TLC recovers as the search found it, ending at a value warpspec cannot
         // print, so there is none to show
-        let mut unprintable = false;
         let mut stderr = None;
         match path.map(|p| p.and_then(|p| {
-            let r = match trace::render::<P>(&p, k.inv, PrunedChecks::Checked) {
-                Ok(r) => r,
-                Err(e) => {
-                    unprintable = e.downcast_ref::<trace::Unprintable>().is_some();
-                    return Err(e);
-                }
-            };
+            let r = trace::render::<P>(&p, k.inv, PrunedChecks::Checked)?;
             // a state path alone cannot prove the register history of a model that writes
             // registers as it runs; one that only prints or reads leaves none to prove
-            if P::meta().runtime.as_ref().is_none_or(|r| !r.one_worker) && !p.states.is_empty()
+            if matches!(r, trace::RenderOutcome::Rendered(_)) && P::meta().runtime.as_ref().is_none_or(|r| !r.one_worker) && !p.states.is_empty()
                 && replay_checks(p.target, k.inv)
             {
                 let action = match (p.target, p.states.last()) {
@@ -1689,7 +1634,12 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMap<Fa
             }
             Ok(r)
         })) {
-            Some(Ok(r)) => {
+            Some(Ok(trace::RenderOutcome::Unprintable(e))) => {
+                stderr = Some(format!("no counterexample trace: {e}\n"));
+                v["trace_error"] = json!(e.to_string());
+                v["trace_unprintable"] = json!(true);
+            }
+            Some(Ok(trace::RenderOutcome::Rendered(r))) => {
                 stderr = Some(r.text.clone());
                 // what the trace leads to, which tells a false Assert computing a successor
                 // from an overflow
@@ -1697,14 +1647,11 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMap<Fa
                 v["trace"] = r.json["trace"].clone();
                 v["text"] = json!(r.text);
             }
-            Some(Err(e)) if !unprintable && !matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) => return Err(trace::unsupported(e).into()),
+            Some(Err(e)) if !matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) => return Err(trace::unsupported(e).into()),
             Some(Err(e)) => {
                 let what = name.map_or_else(|| kind.replace('_', " "), |n| format!("{kind} {n}"));
                 stderr = Some(format!("no counterexample trace for {what}: {e}\n"));
                 v["trace_error"] = json!(e.to_string());
-                if unprintable {
-                    v["trace_unprintable"] = json!(true);
-                }
             }
             None => {}
         }
@@ -1718,8 +1665,7 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMap<Fa
             v["violation"] = f.violation();
         }
 
-        let printed = if k.seen.states > 1 { Printed::Unchecked } else { Printed::AsFound };
-        out.push(Reported { v, stderr, printed });
+        out.push(Reported { v, stderr });
     }
 
     Ok(out)

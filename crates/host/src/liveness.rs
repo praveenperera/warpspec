@@ -1154,7 +1154,8 @@ fn atom_raised<P: Spec>(raised: AtomRaised<P::St>, src: u32, g: Rec, tot: &Total
             .and_then(|b| b.ok_or_else(|| eyre!("no path in the graph leads to state {src}")))
             .and_then(|b| trace::path_through::<P>(trace::Target::Atom(name), b, None));
         match path.and_then(|p| render_step_failure::<P>(&head, &p)) {
-            Ok(r) => {
+            Ok(trace::RenderOutcome::Unprintable(e)) => eprintln!("no counterexample trace: {e}"),
+            Ok(trace::RenderOutcome::Rendered(r)) => {
                 *text = Some(r.text);
                 out["trace"] = r.json;
             }
@@ -2003,7 +2004,8 @@ fn explore<P: Spec>(
             if let Some(text) = text {
                 // the trace goes to stderr as TLC prints it and into the JSON
                 match step_path::<P>(&g, fail.property::<P>(), from, to, mem).and_then(|b| render_step_failure::<P>(&head, &b)) {
-                    Ok(r) => {
+                    Ok(trace::RenderOutcome::Unprintable(e)) => eprintln!("no counterexample trace: {e}"),
+                    Ok(trace::RenderOutcome::Rendered(r)) => {
                         *text = Some(r.text);
                         out["trace"] = r.json;
                     }

@@ -94,7 +94,7 @@ fn prints_keep_tlc_order_while_the_table_grows() {
 
 /// TLC stops at the state x = 499, y = 3 with exit 12, having printed everything up to that
 /// state's invariant and nothing of a later state: the Assert on x = 600 never runs. TLC
-/// prints Fan of x = 499 twice more while it rebuilds the trace, which warpspec leaves out
+/// prints Fan of x = 499 twice more for the trace and counterexample walks
 #[test]
 fn a_violation_mid_growth_prints_nothing_after_it() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -108,7 +108,8 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
         .iter()
         .position(|p| p == "<<\"inv\", 499, 3>>")
         .expect("the violating state's print");
-    let want = &all[..=end];
+    let mut want = all[..=end].to_vec();
+    want.extend([r#"<<"fan", 499>>"#; 2].map(str::to_owned));
     for b in BACKENDS {
         for extra in [&[][..], &["--slots", "1048576"][..]] {
             let (code, v) = check(dir.path(), "PrintLevelStop", &tla, b, extra);
@@ -124,7 +125,7 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
             assert_eq!(trace[1]["x"], 499, "{b} {extra:?}: {v}");
             assert_eq!(trace[1]["y"], 3, "{b} {extra:?}: {v}");
             let got = prints(&v);
-            let first = got.iter().zip(want).position(|(g, w)| g != w);
+            let first = got.iter().zip(&want).position(|(g, w)| g != w);
             assert_eq!(
                 (got.len(), first),
                 (want.len(), None),
@@ -566,7 +567,9 @@ fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
                 "<<\"inv\", 1, 0>>",
                 "<<\"inv\", 2, 0>>",
                 "<<\"fan\", 1>>",
-                "<<\"inv\", 1, 1>>"
+                "<<\"inv\", 1, 1>>",
+                "<<\"fan\", 1>>",
+                "<<\"fan\", 1>>"
             ],
             "{b}: {v}"
         );

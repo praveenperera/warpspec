@@ -1905,7 +1905,7 @@ use crate::trace::FpSet;
 /// Items in the order a search first met them, each once, as TLC reports the failures it
 /// goes on past
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FirstMet<T>(Vec<T>);
+pub(crate) struct FirstMet<T>(Vec<(T, bool)>);
 
 impl<T> Default for FirstMet<T> {
     fn default() -> Self {
@@ -1916,24 +1916,38 @@ impl<T> Default for FirstMet<T> {
 impl<T: PartialEq> FirstMet<T> {
     /// Adds `t` unless it was met before, and says whether it was new
     pub(crate) fn insert(&mut self, t: T) -> bool {
-        let new = !self.0.contains(&t);
-        if new {
-            self.0.push(t);
+        if let Some((_, repeated)) = self.0.iter_mut().find(|(x, _)| *x == t) {
+            *repeated = true;
+            return false;
         }
-        new
+        self.0.push((t, false));
+        true
     }
 
     pub(crate) fn contains(&self, t: &T) -> bool {
-        self.0.contains(t)
+        self.position(t).is_some()
+    }
+
+    pub(crate) fn repeated(&self, t: &T) -> bool {
+        self.0.iter().any(|(x, repeated)| x == t && *repeated)
     }
 
     /// Where `t` was first met among the others, if it was
     pub(crate) fn position(&self, t: &T) -> Option<usize> {
-        self.0.iter().position(|x| x == t)
+        self.iter().position(|x| x == t)
     }
 
-    pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
-        self.0.iter()
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|(x, _)| x)
+    }
+
+    /// Preserve repeats within a level as well as across levels
+    pub(crate) fn merge<U: PartialEq>(&mut self, level: &FirstMet<U>, map: impl Fn(&U) -> T) {
+        for (value, repeated) in &level.0 {
+            if self.insert(map(value)) && *repeated {
+                self.insert(map(value));
+            }
+        }
     }
 }
 

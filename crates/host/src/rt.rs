@@ -28,6 +28,17 @@ use std::io::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
+/// Runtime operations visible when TLC recovers a behavior
+#[derive(Clone, Copy, Debug)]
+pub struct RecoveryEffects {
+    /// Number of register seeds recorded before Init
+    pub seeds: usize,
+    /// Whether Init reads registers instead of producing fixed values
+    pub init_reads: bool,
+    /// Last effect number through each slot's action, empty for a pure Next
+    pub through: &'static [u32],
+}
+
 /// What a driver reads about a model that runs TLC's runtime operators
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeMeta {
@@ -35,6 +46,8 @@ pub struct RuntimeMeta {
     pub one_worker: bool,
     /// The model prints with Print or PrintT, so one worker checks in TLC's order
     pub prints: bool,
+    /// Absent when an older model cannot separate recovery effects from checks
+    pub recovery: Option<RecoveryEffects>,
     /// Replays what Init printed and set, which the generator evaluated
     pub start: fn(),
 }
@@ -108,9 +121,19 @@ pub enum Mute {
     All,
 }
 
+#[derive(Clone, Copy)]
+enum ActionReplay {
+    Search,
+    Through(u32),
+    Unplaced,
+}
+
 thread_local! {
     /// The level this thread expands at, when it differs from the others'
     static THREAD_LEVEL: Cell<Option<i64>> = const { Cell::new(None) };
+    /// Only Next's effects through the action that supplies the trace step are visible
+    static RECOVERY_CUT: Cell<ActionReplay> = const { Cell::new(ActionReplay::Search) };
+    static RECOVERY_LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// The effects already done while expanding the current state
     static DONE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// The register reads already made while expanding the current state, by number
@@ -290,6 +313,17 @@ pub fn fx_at(fx: u64, i: u64) -> u64 {
 /// Whether effect `fx` happens now: 0 always does, another only the first time while
 /// expanding one state
 fn fresh(fx: u64) -> bool {
+    match RECOVERY_CUT.get() {
+        // Rust and LIR mix the effect id with an iteration. The result no longer
+        // identifies the action, so it cannot prove whether TLC reaches this effect
+        ActionReplay::Through(_) if fx & (1 << 63) != 0 => {
+            RECOVERY_CUT.set(ActionReplay::Unplaced);
+            return false;
+        }
+        ActionReplay::Through(cut) if fx == 0 || fx > u64::from(cut) => return false,
+        ActionReplay::Unplaced => return false,
+        ActionReplay::Search | ActionReplay::Through(_) => {}
+    }
     fx == 0
         || DONE.with(|d| {
             let mut d = d.borrow_mut();
@@ -540,8 +574,65 @@ pub fn pr_end(_tok: u64, _on: bool) -> u64 {
     TOK
 }
 
+/// A continued search runs on one worker, which can differ from the reporting thread
+#[derive(Default)]
+pub(crate) struct PrintLog {
+    lines: Vec<String>,
+    marks: Vec<(usize, warpspec_abi::check_order::ContinueFailure)>,
+}
+
+static PRINT_LOG: Mutex<Option<PrintLog>> = Mutex::new(None);
+static COLLECTING: AtomicBool = AtomicBool::new(false);
+
+impl PrintLog {
+    pub(crate) fn collect<T>(enabled: bool, run: impl FnOnce() -> T) -> (T, Self) {
+        if !enabled { return (run(), Self::default()); }
+        struct Capture;
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                COLLECTING.store(false, Ordering::Release);
+                PRINT_LOG.lock().unwrap().take();
+            }
+        }
+        *PRINT_LOG.lock().unwrap() = Some(Self::default());
+        let capture = Capture;
+        COLLECTING.store(true, Ordering::Release);
+        let result = run();
+        let log = PRINT_LOG.lock().unwrap().take().unwrap();
+        drop(capture);
+        (result, log)
+    }
+
+    pub(crate) fn mark(failure: warpspec_abi::check_order::ContinueFailure) {
+        if COLLECTING.load(Ordering::Acquire) && let Some(log) = PRINT_LOG.lock().unwrap().as_mut() {
+            log.marks.push((log.lines.len(), failure));
+        }
+    }
+
+    /// Insert each verified walk at the failure, before the search prints again
+    pub(crate) fn emit(self, mut walks: BTreeMap<warpspec_abi::check_order::ContinueFailure, Self>) {
+        let mut lines = self.lines.into_iter();
+        let mut previous = 0;
+        for (position, failure) in self.marks {
+            for line in lines.by_ref().take(position - previous) { print_line(&line); }
+            previous = position;
+            if let Some(walk) = walks.remove(&failure) {
+                for line in walk.lines { print_line(&line); }
+            }
+        }
+        for line in lines { print_line(&line); }
+    }
+}
+
 /// Writes one print's text to stdout, each of its lines as `print: <line>`, in one write
 fn print_line(text: &str) {
+    if RECOVERY_LINES.with_borrow_mut(|lines| lines.as_mut().is_some_and(|lines| { lines.push(text.to_owned()); true })) {
+        return;
+    }
+    if COLLECTING.load(Ordering::Acquire) && let Some(log) = PRINT_LOG.lock().unwrap().as_mut() {
+        log.lines.push(text.to_owned());
+        return;
+    }
     let mut out = String::new();
     for l in text.split('\n') {
         out.push_str("print: ");
@@ -552,6 +643,72 @@ fn print_line(text: &str) {
     // a closed stdout loses the line, as it would lose TLC's
     let _ = stdout.write_all(out.as_bytes());
     let _ = stdout.flush();
+}
+
+impl RecoveryEffects {
+    /// Operations of Init itself, excluding ASSUMEs and initial-state checks
+    fn init(self) -> Vec<Effect> {
+        INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).iter().skip(self.seeds)
+            .filter(|(fx, _)| fx & CHECK_EFFECT == 0).map(|(_, e)| e.clone()).collect()
+    }
+
+    pub(crate) fn active(self) -> bool {
+        !self.through.is_empty() || !self.init().is_empty()
+    }
+
+    pub(crate) fn recover_init(self) -> bool {
+        if self.init_reads {
+            // Init was evaluated against the ASSUME seeds, not its own final writes
+            let seeds = INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+                .take(self.seeds).filter_map(|(_, e)| match e {
+                    Effect::Set(i, value) => Some((*i, *value)),
+                    Effect::Print(_) => None,
+                }).collect();
+            if snapshot() != seeds { return false; }
+        }
+        for e in self.init() {
+            start_effect(e);
+        }
+        true
+    }
+
+    pub(crate) fn recover_action(self, slot: u32, level: u64, run: impl FnOnce()) -> bool {
+        let Some(&cut) = self.through.get(slot as usize) else { return false };
+        struct Restore(ActionReplay, Mute);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RECOVERY_CUT.set(self.0);
+                mute(self.1);
+            }
+        }
+        let _restore = Restore(RECOVERY_CUT.replace(ActionReplay::Through(cut)), mute(Mute::Off));
+        expand_begin();
+        at_level(level, run);
+        !matches!(RECOVERY_CUT.get(), ActionReplay::Unplaced)
+    }
+}
+
+/// Commit the entire recovery together, never a partial pass or a diagnostic walk
+pub(crate) fn recover(run: impl FnOnce() -> bool) -> bool {
+    struct Recovery {
+        before: Option<BTreeMap<i64, i64>>,
+        was: Mute,
+    }
+    impl Drop for Recovery {
+        fn drop(&mut self) {
+            RECOVERY_LINES.take();
+            mute(self.was);
+            if let Some(before) = &self.before { restore(before); }
+        }
+    }
+    let mut recovery = Recovery { before: Some(snapshot()), was: mute(Mute::Off) };
+    RECOVERY_LINES.replace(Some(Vec::new()));
+    if !run() { return false; }
+    let lines = RECOVERY_LINES.take().expect("recovery captures prints");
+    recovery.before = None;
+    drop(recovery);
+    for line in lines { print_line(&line); }
+    true
 }
 
 /// The runtime as C function pointers, in the order of the model ABI's `ws_runtime`

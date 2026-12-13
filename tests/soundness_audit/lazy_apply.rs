@@ -915,6 +915,7 @@ fn print_formats_its_first_argument_after_evaluating_its_second() {
     let name = "PrintArgumentOrder";
     let tla = module(name, one, r"Print({f, f}, [f EXCEPT ![m] = 1][{}] = 0)");
     check_all_modes_printing(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(v["prints"], json!([]), "{at}: {v}");
         assert_eq!(code, Some(76), "{at}: {v}");
         assert_eq!(v["result"], "error", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");

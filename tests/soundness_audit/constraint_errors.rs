@@ -41,10 +41,9 @@ fn a_constraint_error_on_the_first_initial_state_stops_init() {
         assert_eq!(code, Some(75), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
         let message = v["error"]["message"].as_str().expect("a message");
-        assert!(
-            message.starts_with("Error: Evaluating Init failed: ")
-                && message.contains("division by zero"),
-            "{b}: {message}"
+        assert_eq!(
+            message, r"Error: Evaluating Init failed: The second argument of \div is 0.",
+            "{b}"
         );
     }
 }

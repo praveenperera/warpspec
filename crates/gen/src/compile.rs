@@ -1719,6 +1719,8 @@ fn compile_staged(
     // in it: Next is staged again, from the same runtime state, while a read it staged
     // assumed another representation than its own writes then gave
     let reads_before_next = g.rt.reads();
+    let before_next = g.rt.last_effect();
+    let mut action_effects = BTreeMap::new();
     let rt_snap = g.rt.snap();
     let fn_snap = g.snap_fn_norms();
     let mut brs;
@@ -1727,6 +1729,7 @@ fn compile_staged(
         g.view_flat_deps.borrow_mut().clear();
         g.view_flat_flow.borrow_mut().clear();
         g.branch_work.set(0);
+        action_effects.clear();
         brs = if no_next {
             // TLC's TLC_STATES_AND_NO_NEXT_ACTION, raised on the first state it would explore
             let mut b = cx.clone();
@@ -1746,6 +1749,7 @@ fn compile_staged(
                 start.after_live = after_live;
                 start.label.extend(start.act.name.clone());
                 let staged = g.enumerate(action.pred, &action.env, start).map_err(e)?;
+                action_effects.insert(action.act.id, u32::try_from(g.rt.last_effect())?);
                 after_live |= staged.iter().any(|b| !b.dead && b.failed.is_none());
                 statements =
                     statements.saturating_add(staged.iter().map(|b| b.stmts.len()).sum::<usize>());
@@ -1768,6 +1772,10 @@ fn compile_staged(
         g.rt.restore(&rt_snap);
         g.restore_fn_norms(fn_snap.clone());
     }
+    // subsequent staging includes action constraints, which recovery never checks
+    let next_effects = g.rt.last_effect() != before_next;
+    // a check can change the register a read-only Next sees during recovery
+    let action_reads = g.rt.reads() > reads_before_next;
     // under VIEW, close the inductive flatness proof for state variables whose enumeration
     // relied on `view_flat_vars`: any variable that any live Next branch leaves unflat (or
     // whose flatness flowed from one) cannot be guaranteed normalized in TLC
@@ -2558,13 +2566,26 @@ fn compile_staged(
 
     let ops = g.rt.ops();
     // a model that reads the registers as it runs starts from what the ASSUMEs set
-    if !ops.is_empty() {
-        start.splice(0..0, g.rt.seeded().into_iter().map(|x| (0, x)));
-    }
+    let seeds = if ops.is_empty() {
+        Vec::new()
+    } else {
+        g.rt.seeded()
+    };
+    let recovery = warpspec_lir::ir::RecoveryEffects {
+        seeds: seeds.len(),
+        init_reads,
+        through: if next_effects || (action_reads && g.rt.writes()) {
+            slots.iter().map(|s| action_effects[&s.cx.act.id]).collect()
+        } else {
+            Vec::new()
+        },
+    };
+    start.splice(0..0, seeds.into_iter().map(|x| (0, x)));
     let rt = (!ops.is_empty() || !start.is_empty()).then(|| rt::RtModel {
         start,
         one_worker: g.rt.writes(),
         prints: g.rt.prints(),
+        recovery,
         ops: ops.clone(),
         constraint: rt_constraint,
         invariants: invariant_effects,

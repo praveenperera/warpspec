@@ -7,6 +7,7 @@ pub(super) fn start(out: &mut ModuleBuilder, r: &RtModel) -> R<()> {
     out.meta_mut().runtime = true;
     out.meta_mut().one_worker = r.one_worker;
     out.meta_mut().prints = r.prints;
+    out.meta_mut().recovery = Some(r.recovery.clone());
     out.add_bool_const("RT_ONE_WORKER", r.one_worker)?;
     out.add_bool_const("RT_PRINTS", r.prints)?;
     out.func("rt_start", U64, false, |f| {

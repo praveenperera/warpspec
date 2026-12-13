@@ -319,7 +319,7 @@ fn picked_lazy_function_evaluates_domains_once_trace_and_tool() {
     let dir = tempfile::tempdir().expect("a temp dir");
     write_picked(dir.path(), &TUPLE_REGISTER);
 
-    // confirm the register-domain successor value in the trace is 1 (not 2) on every backend
+    // the search finds 1, but TLC rebuilds 2 and can print only the initial state
     // and that `warpspec tlc -tool` passes the `Inv == x <= 1` check too
     let trace_body = r"EXTENDS Integers, Sequences, TLC
 VARIABLE x
@@ -355,6 +355,19 @@ Inv == x = 0";
             .map(|s| s["vars"]["x"].as_i64().expect("x value"))
             .collect();
         assert_eq!(trace, vec![0, 1], "{backend}: {v}");
+        let (code, text) = tlc(dir.path(), backend, &["TupleRegisterTrace"]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("2 states generated, 2 distinct states found, 0 states left on queue."),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("x = "))
+                .collect::<Vec<_>>(),
+            ["x = 0"],
+            "{text}"
+        );
     }
     for backend in BACKENDS {
         let (code, text) = tlc(dir.path(), backend, &["-tool", TUPLE_REGISTER.name]);

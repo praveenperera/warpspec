@@ -5197,3 +5197,30 @@ Next == Step(1) \/ Step(2)",
         }
     }
 }
+
+#[test]
+fn recovery_effects_end_at_the_tlc_action_boundary() {
+    for (next, expected) in [("x' = 1", &[][..]), (r"A \/ B", &[1, 2][..])] {
+        let body = format!(
+            r"EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+A == PrintT(x) /\ x' = 1
+B == PrintT(x + 1) /\ x' = 2
+Next == {next}
+Inv == PrintT(x)
+C == PrintT(x')"
+        );
+        let (model, _) = compile_model(
+            "recovery-effects",
+            &[("Main", &body)],
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT C\n",
+        )
+        .unwrap();
+        let runtime = model.rt.as_ref().unwrap();
+        assert!(runtime.prints);
+        assert_eq!(runtime.recovery.through, expected);
+        let module = crate::direct_lir::lower(&model).unwrap();
+        assert_eq!(module.meta.recovery.unwrap().through, expected);
+    }
+}

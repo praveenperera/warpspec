@@ -343,11 +343,17 @@ pub struct Recover {
 }
 
 impl Recover {
-    /// Whether TLC surely recovers the step under its `StateVec` cap of `cap` successors an
-    /// action, which the step stays under when Next as a whole does, and meets no error
-    /// building one
-    pub fn clean(self, cap: u64) -> bool {
-        self.found && !self.failed && self.generated <= cap
+    /// What the compiled walk proves about the action TLC rebuilt
+    fn evidence(self, cap: u64) -> StepEvidence {
+        if self.failed {
+            StepEvidence::Undetermined(tr::Uncertainty::RaisedClass)
+        } else if self.generated > cap {
+            StepEvidence::Undetermined(tr::Uncertainty::MaxSetSize)
+        } else if !self.found {
+            StepEvidence::Undetermined(tr::Uncertainty::PrunedTwin)
+        } else {
+            StepEvidence::Clean
+        }
     }
 }
 
@@ -395,15 +401,15 @@ impl Reach {
 /// `from`'s TLC level `level`, from the registers `regs` its expansion started with, printing
 /// nothing and leaving the registers as they were
 pub(crate) fn rebuilds_last_step<P: Spec>(from: &P::St, regs: &ExpandFrom, level: u64, k: u32, cap: u64) -> bool {
-    crate::rt::at_level(level, || action_fits::<P>(from, regs, k, cap))
+    crate::rt::at_level(level, || action_fits::<P>(from, regs, k, cap)) == StepEvidence::Clean
 }
 
-fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> bool {
+fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> StepEvidence {
     let names = P::meta().slot_names;
     match regs.again(|| P::next_overflow_action(from, PrunedChecks::Checked)) {
         NextOverflow::None => {}
         NextOverflow::Action(OverflowAction::Slot { slot, .. }) if Reach::in_model(P::meta(), slot, k) == Reach::Skipped => {}
-        NextOverflow::Action(_) | NextOverflow::Unknown => return false,
+        NextOverflow::Action(_) | NextOverflow::Unknown => return StepEvidence::Undetermined(tr::Uncertainty::RaisedClass),
     }
     #[derive(Default)]
     struct Count {
@@ -426,7 +432,7 @@ fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> bo
     let mut count = Count::default();
     regs.again(|| P::successors(from, false, &mut count));
     if count.generated <= cap {
-        return true;
+        return StepEvidence::Clean;
     }
     // the kept successors of each name TLC may build, more than any one of its actions of
     // that name generates
@@ -445,7 +451,8 @@ fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> bo
     // `Tool.getNextStates` runs no constraint, so the pruned copies, whose action the count
     // does not say, enter the `StateVec` too
     let pruned = count.generated.saturating_sub(count.failed).saturating_sub(count.kept);
-    most.saturating_add(pruned) <= cap
+    if most.saturating_add(pruned) <= cap { StepEvidence::Clean }
+    else { StepEvidence::Undetermined(tr::Uncertainty::MaxSetSize) }
 }
 
 /// Whether TLC surely recovers the initial state `first` as the search found it. TLC finds it
@@ -476,22 +483,24 @@ fn init_found<P: Spec>(first: &P::St) -> bool {
 }
 
 /// Check the action that built the held successor, independent of prefix recovery
-fn final_action<P: Spec>(p: &Path<P::St>, cap: u64, overflow: Option<OverflowAction>) -> bool {
+fn final_action<P: Spec>(p: &Path<P::St>, cap: u64, overflow: Option<OverflowAction>) -> StepEvidence {
     let regs = ExpandFrom::now::<P>();
+    let check = |from: &P::St, level, slot| crate::rt::at_level(level, || action_fits::<P>(from, &regs, slot, cap));
+    let missing = StepEvidence::NotGathered;
     match (&p.pruned, p.target) {
         (Some(PrunedEnd::Successor { slot, .. }), _) => {
-            p.states.last().is_some_and(|from| rebuilds_last_step::<P>(from, &regs, p.states.len() as u64, *slot, cap))
+            p.states.last().map_or(missing, |from| check(from, p.states.len() as u64, *slot))
         }
         (None, Target::Overflow) => match (p.states.last(), overflow) {
             (Some(from), Some(OverflowAction::Slot { slot, stage, .. })) if stage.is_pruning() =>
-                rebuilds_last_step::<P>(from, &regs, p.states.len() as u64, slot, cap),
-            _ => false,
+                check(from, p.states.len() as u64, slot),
+            _ => missing,
         },
-        (Some(PrunedEnd::Init(_)), _) | (None, Target::Deadlock | Target::Atom(_)) => false,
+        (Some(PrunedEnd::Init(_)), _) | (None, Target::Deadlock | Target::Atom(_)) => missing,
         (None, Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_) | Target::Property(..)) => {
             match (p.states.len(), p.slots.last()) {
-                (n, Some(&k)) if n >= 2 => rebuilds_last_step::<P>(&p.states[n - 2], &regs, (n - 1) as u64, k, cap),
-                _ => false,
+                (n, Some(&k)) if n >= 2 => check(&p.states[n - 2], (n - 1) as u64, k),
+                _ => missing,
             }
         }
     }
@@ -524,7 +533,7 @@ fn path_overflow<P: Spec>(p: &Path<P::St>, checks: PrunedChecks) -> Option<Overf
 }
 
 /// An encoding limit has a diagnostic path, not a counterexample TLC rebuilds
-pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, checks: PrunedChecks, rebuild: Option<TraceRebuild>, storage: tr::StorageMode, limited: bool) -> tr::TraceEmission {
+pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, checks: PrunedChecks, rebuild: &mut Option<TraceRebuild>, storage: tr::StorageMode, limited: bool) -> tr::TraceEmission {
     let overflow = path_overflow::<P>(p, checks);
     if matches!(overflow, Some(OverflowAction::Slot { fault: Fault::Overflow, .. })) || matches!(inv, Some(InvFailure::Overflow(_))) {
         return if t.no_trace {
@@ -535,7 +544,16 @@ pub(crate) fn bfs_emission<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t:
             tr::TraceEmission::Print { extent: tr::TraceExtent::Full, passes: tr::RecoveryPasses::Once }
         };
     }
-    let decision = decide_path::<P>(p, inv, t, SearchRecovery::Bfs(rebuild, storage), overflow);
+    let decision = decide_path::<P>(p, inv, t, SearchRecovery::Bfs(*rebuild, storage), overflow);
+    if decision.outcome().exits_run() {
+        return tr::TraceEmission::StopUnresolved(tr::UnresolvedRecoveryReason::NotTlcStates);
+    }
+    if let tr::TraceRecoveryOutcome::FailedLikeTlc(failure) = decision.outcome()
+        && failure.phase() == RecoveryPhase::FinalActionRebuild
+        && failure.kind() == RecoveryFailureKind::EvalFault
+    {
+        rebuild.get_or_insert(TraceRebuild::Raised(crate::generated::Raised::Error));
+    }
     decision.emission_for(decision.plan().context().display, limited)
 }
 
@@ -588,12 +606,16 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
         display: if t.no_trace { tr::TraceDisplayPolicy::Omitted } else { tr::TraceDisplayPolicy::Truncated },
     });
     let mut pass = tr::PassEvidence::NOT_REQUIRED;
-    let checked = |ok| if ok { StepEvidence::Clean } else { StepEvidence::NotGathered };
+
     if plan.performs(RecoveryPhase::PrefixRecovery)
         && let Some((last, prefix)) = p.fingerprint_steps().split_last()
     {
-        pass.prefix = checked(p.states.first().is_some_and(init_found::<P>) && prefix.iter().all(|r| r.clean(t.max_set_size)));
-        pass.last_state = checked(last.clean(t.max_set_size));
+        pass.prefix = if p.states.first().is_some_and(init_found::<P>) {
+            prefix.iter().map(|r| r.evidence(t.max_set_size)).find(|&e| e != StepEvidence::Clean).unwrap_or(StepEvidence::Clean)
+        } else {
+            StepEvidence::Undetermined(tr::Uncertainty::PrunedTwin)
+        };
+        pass.last_state = last.evidence(t.max_set_size);
     }
     if plan.performs(RecoveryPhase::FinalActionRebuild) {
         pass.final_step = match search {
@@ -601,21 +623,144 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
             SearchRecovery::Bfs(Some(TraceRebuild::TooManyNextStates), _) => {
                 StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates)
             }
-            SearchRecovery::Bfs(Some(_), _) => StepEvidence::NotGathered,
-            SearchRecovery::Bfs(None, _) | SearchRecovery::Continue(_) => checked(final_action::<P>(p, t.max_set_size, overflow)),
+            SearchRecovery::Bfs(Some(TraceRebuild::Unknown), _) => StepEvidence::Undetermined(tr::Uncertainty::RaisedClass),
+            SearchRecovery::Bfs(None, _) | SearchRecovery::Continue(_) => {
+                final_action::<P>(p, t.max_set_size, overflow)
+            }
         };
     }
-    // a deterministic model with no runtime effects repeats exactly the same walk
-    let effects = if plan.evaluates_effects() && meta.runtime.is_some_and(|r| r.one_worker || r.prints) {
-        tr::EffectEvidence::NotReplayed
-    } else {
-        tr::EffectEvidence::NoEffects
-    };
-    let second = match plan.passes() {
+    let mut second = match plan.passes() {
         tr::RecoveryPasses::Once => tr::PassEvidence::NOT_REQUIRED,
         tr::RecoveryPasses::Twice(_) => pass,
     };
-    tr::decide_recovery(&plan, tr::RecoveryObservation { path: tr::PathEvidence::SearchStates, effects, first: pass, second })
+    let decide = |first, second, effects| tr::decide_recovery(&plan, tr::RecoveryObservation {
+        path: tr::PathEvidence::SearchStates, effects, first, second,
+    });
+    let effects = match meta.runtime {
+        Some(runtime) if plan.evaluates_effects() => match runtime.recovery {
+            Some(fx) if !fx.active() => tr::EffectEvidence::NoEffects,
+            // continued violations need their effects before the search advances
+            Some(fx) if (mode == CheckMode::Bfs || !runtime.one_worker) && crate::rt::recover(|| {
+                replay::<P>(&plan, p, overflow, fx, &mut pass, &mut second)
+                    && decide(pass, second, tr::EffectEvidence::ReplayedAsTlc).outcome().settled()
+            }) => tr::EffectEvidence::ReplayedAsTlc,
+            None if !runtime.one_worker && !runtime.prints && !crate::rt::init_prints() => tr::EffectEvidence::NoEffects,
+            _ => tr::EffectEvidence::NotReplayed,
+        },
+        _ => tr::EffectEvidence::NoEffects,
+    };
+    decide(pass, second, effects)
+}
+
+/// The model keeps building slots after a fault. TLC stops at the first one
+#[derive(Default)]
+struct UntilFault {
+    raised: bool,
+}
+
+impl<St> GenSink<St> for UntilFault {
+    fn generated(&mut self) {}
+    fn emit(&mut self, _: &St) {}
+    fn pruned(&mut self, _: u32) {}
+    fn overflow(&mut self) {
+        self.raised = true;
+        crate::rt::halt();
+    }
+}
+
+/// Replay only TLC's walks, from the registers the previous walk left behind
+fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> bool {
+    use tr::RecoveryVisibility::TlcVisibleEffects;
+    let visible = |phase| plan.effects(phase) == Some(TlcVisibleEffects);
+    let prefix = p.fingerprint_steps().len();
+    let walk = |pass: &mut tr::PassEvidence, counterexample: Option<tr::CounterexampleRecovery>| {
+        if (counterexample.is_some() || visible(RecoveryPhase::PrefixRecovery)) && !fx.recover_init() {
+            return false;
+        }
+        if fx.through.is_empty() { return true; }
+        for (i, (&slot, pair)) in p.slots.iter().zip(p.states.windows(2)).enumerate() {
+            let phase = match (i + 1).cmp(&prefix) {
+                std::cmp::Ordering::Less => RecoveryPhase::PrefixRecovery,
+                std::cmp::Ordering::Equal => RecoveryPhase::LastStateRecovery,
+                std::cmp::Ordering::Greater => RecoveryPhase::FinalActionRebuild,
+            };
+            if counterexample.is_none() && !visible(phase) { continue; }
+            if phase == RecoveryPhase::FinalActionRebuild
+                && let StepEvidence::FailsLikeTlc(kind) = pass.final_step
+            {
+                // the sink cannot attribute pruned copies to an action or identify the
+                // precise cap crossing, and mutable registers can move the fault
+                if kind != RecoveryFailureKind::EvalFault || P::meta().pruned_checks
+                    || crate::generated::writes_registers::<P>() { return false; }
+                let mut sink = UntilFault::default();
+                return fx.recover_action(slot, i as u64 + 1, || {
+                    P::successors(&pair[0], false, &mut sink);
+                }) && sink.raised;
+            }
+            let mut matched = None;
+            if !fx.recover_action(slot, i as u64 + 1, || {
+                P::traced_successors(&pair[0], &mut |k, t| {
+                    if matched.is_none() && t.as_ref() == pair[1].as_ref() {
+                        matched = Some(P::meta().action_key(k));
+                    }
+                });
+            }) { return false; }
+            let action = P::meta().action_key(slot);
+            if matched != Some(action) {
+                if phase == RecoveryPhase::FinalActionRebuild && matched.is_none()
+                    && pass.final_step == StepEvidence::Clean
+                    && P::meta().tlc_action_ids.last().is_some_and(|&id| action == crate::generated::ActionKey::Index(id))
+                    && !P::meta().pruned_checks && counterexample.is_none() {
+                    pass.final_step = StepEvidence::FailsLikeTlc(plan.exhausted_actions(phase));
+                    return true;
+                }
+                return false;
+            }
+        }
+        // even a pruned tail is rebuilt for the postcondition counterexample
+        if visible(RecoveryPhase::FinalActionRebuild) {
+            let slot = match (&p.pruned, &overflow) {
+                (Some(PrunedEnd::Successor { slot, .. }), _) | (_, Some(OverflowAction::Slot { slot, .. })) => Some(*slot),
+                _ => None,
+            };
+            if let Some(slot) = slot && let Some(last) = p.states.last() {
+                if pass.final_step != StepEvidence::Clean || crate::generated::writes_registers::<P>() { return false; }
+                return fx.recover_action(slot, p.states.len() as u64, || {
+                    P::traced_successors(last, &mut |_, _| {});
+                });
+            }
+        }
+        true
+    };
+    let known_fault = matches!(first.final_step, StepEvidence::FailsLikeTlc(_));
+    if !walk(first, None) { return false; }
+    // a failure generating the action also occurs during the counterexample walk;
+    // a null successor fails later, in the printer, before that walk
+    if !known_fault && matches!(first.final_step, StepEvidence::FailsLikeTlc(_)) { return true; }
+    if matches!(plan.passes(), tr::RecoveryPasses::Twice(_)) && !walk(second, None) { return false; }
+    plan.counterexample(p.pruned.is_some()).is_none_or(|walk_kind| walk(&mut *first, Some(walk_kind)))
+}
+
+/// Whether the verified behavior has a printable representation
+#[derive(Debug)]
+pub enum RenderOutcome<T = Rendered> {
+    /// The complete trace
+    Rendered(T),
+    /// A pruned value has no printable representation
+    Unprintable(Unprintable),
+}
+
+impl RenderOutcome {
+    /// Omit an unavailable display without discarding the search result
+    pub(crate) fn display(self) -> Option<Rendered> {
+        match self {
+            Self::Rendered(r) => Some(r),
+            Self::Unprintable(e) => {
+                eprintln!("no counterexample trace: {e}");
+                None
+            }
+        }
+    }
 }
 
 /// A variable of the pruned successor a trace ends at that warpspec cannot print, which
@@ -1928,19 +2073,17 @@ enum Shown<'a, St> {
         it: &'a [u64],
     },
     Init(usize),
-    /// The successor Next built whose CONSTRAINT or ACTION_CONSTRAINT check raised an error,
-    /// decoded as the run met it, one value per variable
-    Raised(&'a [Val]),
+    /// A displayable successor outside the state encoding, one value per variable
+    Decoded(Vec<Val>),
 }
 
 impl<St> Shown<'_, St> {
     fn decode<P: Spec<St = St>>(&self, i: usize) -> Result<Val> {
         match *self {
-            Shown::Raised(vals) => vals.get(i).cloned().ok_or_else(|| eyre!("the successor has no variable {i}")),
+            Shown::Decoded(ref vals) => vals.get(i).cloned().ok_or_else(|| eyre!("the successor has no variable {i}")),
             Shown::Kept(s) => P::decode_var(s, i),
             // the generator leaves a value it cannot print undecoded, so its decoder visits nothing
-            Shown::Pruned { from, slot, it } => P::decode_pruned_var(from, slot, it, i)
-                .wrap_err_with(|| Unprintable { var: P::meta().var_names[i] }),
+            Shown::Pruned { from, slot, it } => P::decode_pruned_var(from, slot, it, i),
             Shown::Init(j) => P::decode_init_pruned_var(j, i),
         }
     }
@@ -1954,7 +2097,7 @@ impl<St> Shown<'_, St> {
                 P::fmt_pruned_var(from, slot, it, i, out)
             }
             Shown::Init(j) => P::fmt_init_pruned_var(j, i, out),
-            Shown::Raised(_) => {
+            Shown::Decoded(_) => {
                 self.decode::<P>(i)?.write_tla(out);
                 Ok(())
             }
@@ -2109,7 +2252,7 @@ pub fn behavior_fault<P: Spec>(states: &[P::St], checks: PrunedChecks) -> Option
 type ShownStep<'a, St> = (Shown<'a, St>, Option<u32>);
 
 /// Each state `path` shows with the slot into it, the pruned one it ends in included
-fn shown_of<P: Spec>(path: &Path<P::St>) -> Result<Vec<ShownStep<'_, P::St>>> {
+fn shown_of<P: Spec>(path: &Path<P::St>) -> Result<RenderOutcome<Vec<ShownStep<'_, P::St>>>> {
     let mut shown: Vec<ShownStep<P::St>> = path
         .states
         .iter()
@@ -2122,36 +2265,36 @@ fn shown_of<P: Spec>(path: &Path<P::St>) -> Result<Vec<ShownStep<'_, P::St>>> {
                 .states
                 .last()
                 .ok_or_else(|| eyre!("a pruned successor with no state before it"))?;
-            shown.push((
-                Shown::Pruned {
-                    from,
-                    slot: *slot,
-                    it,
-                },
-                Some(*slot),
-            ));
+            let mut values = Vec::new();
+            for (i, &var) in P::meta().var_names.iter().enumerate() {
+                let Ok(value) = P::decode_pruned_var(from, *slot, it, i) else {
+                    return Ok(RenderOutcome::Unprintable(Unprintable { var }));
+                };
+                values.push(value);
+            }
+            shown.push((Shown::Decoded(values), Some(*slot)));
         }
         Some(PrunedEnd::Init(j)) => shown.push((Shown::Init(*j), None)),
         None => {}
     }
-    Ok(shown)
+    Ok(RenderOutcome::Rendered(shown))
 }
 
 /// `path` as TLC prints a counterexample, and as JSON; `inv` is the failure the run reported
 /// for an invariant target. An overflow's trace names the action that overflowed from its
 /// last state, and appends the generated successor when a CONSTRAINT or ACTION_CONSTRAINT
 /// check failed on it (matching TLC's BFS and DFID traces)
-pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks) -> Result<Rendered> {
+pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks) -> Result<RenderOutcome> {
     render_with::<P>(path, inv, checks, true)
 }
 
 /// As [`render`], for `--simulate`: TLC's simulator does not append a successor whose
 /// CONSTRAINT or ACTION_CONSTRAINT check failed, ending its trace at the source state
-pub fn render_simulation<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks) -> Result<Rendered> {
+pub fn render_simulation<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks) -> Result<RenderOutcome> {
     render_with::<P>(path, inv, checks, false)
 }
 
-fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks, include_pruning_successor: bool) -> Result<Rendered> {
+fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks, include_pruning_successor: bool) -> Result<RenderOutcome> {
     crate::progress::pause();
     // an overflow's site, raised class, and check stage, when the model names them
     let mut site = None;
@@ -2202,9 +2345,12 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
     };
     // TLC words a false invariant or initial-state property on an initial state apart
     let lone_initial = matches!(inv, Some(InvFailure::Violated(_))) || matches!(path.target, Target::Property(PropertyKind::Initial, _));
-    let mut shown = shown_of::<P>(path)?;
-    if let Some((vals, slot)) = &raised {
-        shown.push((Shown::Raised(vals), Some(*slot)));
+    let mut shown = match shown_of::<P>(path)? {
+        RenderOutcome::Rendered(s) => s,
+        RenderOutcome::Unprintable(e) => return Ok(RenderOutcome::Unprintable(e)),
+    };
+    if let Some((vals, slot)) = raised {
+        shown.push((Shown::Decoded(vals), Some(slot)));
     }
     let n = shown.len();
     // TLC reports an initial state's error evaluating an invariant as one computing the
@@ -2240,7 +2386,7 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
     if let Some(st) = stage {
         violation["stage"] = json!(st.as_str());
     }
-    Ok(Rendered { text, json: json!({"violation": violation, "trace": steps}) })
+    Ok(RenderOutcome::Rendered(Rendered { text, json: json!({"violation": violation, "trace": steps}) }))
 }
 
 /// A liveness counterexample: a behavior that runs from an initial state through `stem` into
@@ -2452,17 +2598,21 @@ pub fn render_safety_temporal<P: Spec>(property: &str, states: &[P::St]) -> Resu
 
 /// `path`, a behavior from an initial state whose last step violates the `[][A]_v` PROPERTY
 /// `property`, as TLC prints it, and its states as a safety trace's JSON
-pub fn render_action<P: Spec>(property: &str, path: &Path<P::St>) -> Result<Rendered> {
+pub fn render_action<P: Spec>(property: &str, path: &Path<P::St>) -> Result<RenderOutcome> {
     render_step_failure::<P>(&format!("Error: Action property {property} is violated."), path)
 }
 
 /// `path` as TLC prints the behavior up to a step that failed an action property, the
 /// trace's message `head` first; a step to a successor CONSTRAINT prunes ends in that state
-pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Rendered> {
+pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<RenderOutcome> {
     crate::progress::pause();
     let mut text = format!("{head}\nError: The behavior up to this point is:\n");
     let mut steps = Vec::new();
-    for (i, (s, slot)) in shown_of::<P>(path)?.iter().enumerate() {
+    let shown = match shown_of::<P>(path)? {
+        RenderOutcome::Rendered(s) => s,
+        RenderOutcome::Unprintable(e) => return Ok(RenderOutcome::Unprintable(e)),
+    };
+    for (i, (s, slot)) in shown.iter().enumerate() {
         let action = action::<P>(*slot);
         text.push_str(&format!("State {}: <{action}>\n", i + 1));
         text.push_str(&s.text::<P>()?);
@@ -2470,7 +2620,7 @@ pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Re
         steps.push(step_json::<P>(s, i + 1, action, *slot)?);
     }
 
-    Ok(Rendered { text, json: Value::Array(steps) })
+    Ok(RenderOutcome::Rendered(Rendered { text, json: Value::Array(steps) }))
 }
 
 /// An initial state a check fails on
@@ -2831,7 +2981,7 @@ pub(crate) mod tests {
             Want::Invariant(n) => Some(InvFailure::Violated(P::meta().invariant_names.iter().find(|x| **x == n).unwrap())),
             Want::Deadlock | Want::Overflow => None,
         };
-        let r = render::<P>(&path, inv, PrunedChecks::Checked).unwrap();
+        let r = render::<P>(&path, inv, PrunedChecks::Checked).unwrap().display().unwrap();
         assert_eq!(r.json["trace"].as_array().unwrap().len(), path.states.len());
         assert!(r.text.contains(&format!("State {}: <", path.states.len())));
         path
@@ -2841,7 +2991,7 @@ pub(crate) mod tests {
     fn diehard() {
         let p = check::<trace_diehard::Params>(Want::Invariant("NotSolved"), "examples/diehard_diehard-w1.log", true);
         assert_eq!(p.states.len(), 7);
-        let r = render::<trace_diehard::Params>(&p, Some(InvFailure::Violated("NotSolved")), PrunedChecks::Checked).unwrap();
+        let r = render::<trace_diehard::Params>(&p, Some(InvFailure::Violated("NotSolved")), PrunedChecks::Checked).unwrap().display().unwrap();
         assert!(r.text.starts_with(
             "Error: Invariant NotSolved is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ big = 0\n/\\ small = 0\n\nState 2: <FillBigJug>\n/\\ big = 5\n"
         ));
@@ -2873,7 +3023,7 @@ pub(crate) mod tests {
     #[test]
     fn deadlock() {
         let p = check::<trace_deadlock::Params>(Want::Deadlock, "regress/trace_deadlock-w1.log", true);
-        let r = render::<trace_deadlock::Params>(&p, None, PrunedChecks::Checked).unwrap();
+        let r = render::<trace_deadlock::Params>(&p, None, PrunedChecks::Checked).unwrap().display().unwrap();
         assert!(r.text.starts_with("Error: Deadlock reached.\nError: The behavior up to this point is:\n"));
         assert_eq!(r.json["violation"], json!({"kind": "deadlock", "name": null}));
         assert_eq!(r.json["trace"][2]["action"], json!("Acquire"));
@@ -3010,7 +3160,7 @@ pub(crate) mod tests {
         assert_eq!(P::meta().slot_names[*slot as usize], "Up(2)");
         assert!(path.states.iter().all(|s| P::invariants_hold(s) == 0));
 
-        let r = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap();
+        let r = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap().display().unwrap();
         let steps = r.json["trace"].as_array().unwrap();
         let tlc = tlc_trace("regress/trace_pruned-w1.log");
         assert_eq!(steps.len(), 3);
@@ -3047,7 +3197,7 @@ pub(crate) mod tests {
             reconstruct::<P>(Target::Invariant(1), PrunedChecks::Checked, 1, 1 << 20).unwrap();
         assert!(path.states.is_empty());
         assert_eq!(path.pruned, Some(PrunedEnd::Init(0)));
-        let r = render::<P>(&path, Some(InvFailure::Violated("Low")), PrunedChecks::Checked).unwrap();
+        let r = render::<P>(&path, Some(InvFailure::Violated("Low")), PrunedChecks::Checked).unwrap().display().unwrap();
         let log = std::fs::read_to_string(format!(
             "{}/../../results/tlc/regress/trace_pruned_init-w1.log",
             env!("CARGO_MANIFEST_DIR")
@@ -3080,7 +3230,7 @@ pub(crate) mod tests {
             );
         };
         assert_eq!(P::meta().slot_names[slot as usize], "Jump");
-        let r = render::<P>(&checked, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap();
+        let r = render::<P>(&checked, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap().display().unwrap();
         assert!(r.text.ends_with("State 2: <Jump>\nx = 3\n\n"), "{}", r.text);
 
         let unchecked =
@@ -3106,11 +3256,8 @@ pub(crate) mod tests {
             "{:?}",
             path.pruned
         );
-        let e = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap_err();
-        assert!(
-            format!("{e:#}").contains("the pruned successor's vals cannot be printed"),
-            "{e:#}"
-        );
+        let outcome = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap();
+        assert!(matches!(outcome, RenderOutcome::Unprintable(Unprintable { var: "vals" })));
     }
 
     #[test]
@@ -3143,7 +3290,7 @@ pub(crate) mod tests {
         type P = trace_overflow::Params;
         let p = check::<P>(Want::Overflow, "regress/trace_overflow-w1.log", true);
         assert_eq!(p.states.len(), 3);
-        let r = render::<P>(&p, None, PrunedChecks::Checked).unwrap();
+        let r = render::<P>(&p, None, PrunedChecks::Checked).unwrap().display().unwrap();
         assert!(r.text.starts_with("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", r.text);
         assert!(r.text.ends_with("State 3: <Inc>\nx = 2\n\n"), "{}", r.text);
         assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}));

@@ -170,18 +170,18 @@ fn tier_0_refuses_a_trace_tlc_fails_to_rebuild() {
             "TraceMaxSetPlain {b}: {text}"
         );
     }
-    // Compiled search splits `x' \in {1, 2}` into two same-named slots, which cannot be told
-    // apart from separate same-named disjuncts using slot names alone, so it refuses instead
-    // of guessing whether TLC fails rebuilding the last step
+    // both slots belong to one action, so its error ends the trace after Init
     for b in BACKENDS {
         let (code, text) = tlc(d, b, &["TraceSameAction"]);
-        assert_eq!(code, Some(1), "TraceSameAction {b}: {text}");
+        assert_eq!(code, Some(12), "TraceSameAction {b}: {text}");
         assert!(
-            text.contains(
-                "whether TLC fails rebuilding the counterexample's last step is not known"
-            ) && !text.contains("State 1:")
-                && !text.contains("State 2:"),
-            "TraceSameAction {b}: {text}"
+            text.contains("State 1:")
+                && text.contains("x = 0")
+                && !text.contains("State 2:")
+                && text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ),
+            "{b}: {text}"
         );
     }
     let interp_cases: [(&str, &[&str]); 2] = [
@@ -426,11 +426,9 @@ fn a_continued_stop_s_trace_past_the_trace_limit_stops_the_run() {
 /// TLC splits the inline disjuncts of `x' = 1 \/ x' = x \div 0` into two actions as it does
 /// `A \/ B`, so -continue prints both states of the trace to the false invariant and goes on
 /// to the division by zero: TLC 2026.11.28 exits 255 with 2 generated, 2 distinct and 1 left
-/// on the queue. A compiled model names both successors `Next`, as it would those of one
-/// `\E`, whose rebuild TLC's print fails on, so `jit` and `rustc` refuse, and the default
-/// check hands the refusal to tier 0, which knows TLC's actions
+/// on the queue. Both slots have the same name but distinct TLC action indices
 #[test]
-fn the_default_check_hands_an_action_split_it_cannot_tell_to_tier_0() {
+fn inline_disjuncts_recover_as_separate_actions() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let name = "ContinueInlineDisjunct";
@@ -442,11 +440,7 @@ fn the_default_check_hands_an_action_split_it_cannot_tell_to_tier_0() {
     );
     for b in CONTINUE {
         let (code, text) = tlc(d, b, &["-continue", name]);
-        if matches!(b, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{b}: {text}");
-            assert!(!text.contains("State 2:"), "{b}: {text}");
-            continue;
-        }
+
         assert_eq!(code, Some(255), "{b}: {text}");
         assert!(
             text.contains("Error: Invariant Inv is violated.")
@@ -749,7 +743,11 @@ fn continue_checks_every_trace_tlc_recovers_past_a_pruned_state() {
                     assert_eq!(v["result"], "stopped", "{name} {flags:?} on {b}: {v}");
                     assert!(v["trace"].is_null(), "{name} {flags:?} on {b}: {v}");
                     if matches!(b, "jit" | "rustc") {
-                        assert_eq!(v["runner"]["trace_rebuild"], "recover_unknown", "{b}: {v}");
+                        assert_eq!(
+                            v["runner"]["trace_recovery"],
+                            serde_json::json!({"phase":"PrefixRecovery","uncertainty":"PrunedTwin"}),
+                            "{b}: {v}"
+                        );
                     }
                 }
             }
@@ -770,14 +768,9 @@ fn continue_checks_every_trace_tlc_recovers_past_a_pruned_state() {
 /// TLC's -continue prints the trace to a successor an invariant failed to evaluate on by
 /// rebuilding the successor's action, here the first disjunct of `x' = 1 \/ x' = x \div 0`,
 /// then raises the second's division by zero as it goes on: TLC 2026.11.28 exits 255 with 2
-/// generated, 2 distinct and none left on the queue. A compiled model names both disjuncts
-/// `Next`, so its search cannot tell that the rebuild stops before the error, and once gave
-/// the invariant's error under `--no-trace`; it now refuses, and the default check hands the
-/// refusal to tier 0. Without -continue, TLC raises the same division by zero whether it
-/// meets it rebuilding the trace or replaying the state, and every backend exits 255 with
-/// 2 generated and 2 distinct, as TLC does
+/// generated, 2 distinct and none left on the queue. Only the first action is rebuilt
 #[test]
-fn a_raised_invariant_s_rebuild_the_model_cannot_place_is_refused() {
+fn a_raised_invariant_rebuilds_only_its_own_action() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let name = "ContinueInlineRaise";
@@ -796,11 +789,7 @@ fn a_raised_invariant_s_rebuild_the_model_cannot_place_is_refused() {
         for flags in [&["--continue"][..], &["--continue", "--no-trace"]] {
             let extra: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
             let (code, v) = check(&p, &c, b, &extra);
-            if compiled {
-                assert_eq!(code, Some(1), "{flags:?} on {b}: {v}");
-                assert_eq!(v["result"], "stopped", "{flags:?} on {b}: {v}");
-                continue;
-            }
+
             assert_eq!(code, Some(255), "{flags:?} on {b}: {v}");
         }
         let (code, v) = check(&p, &c, b, &[]);
@@ -820,13 +809,11 @@ fn a_raised_invariant_s_rebuild_the_model_cannot_place_is_refused() {
             "{b}: {v}"
         );
         let (code, text) = tlc(d, b, &["-continue", name]);
-        if compiled {
-            assert_eq!(code, Some(1), "{b}: {text}");
-            continue;
-        }
+
         assert_eq!(code, Some(255), "{b}: {text}");
         assert!(
             text.contains("Error: Evaluating invariant Inv failed.")
+                && text.contains("State 2: <Next>\nx = 1")
                 && text.contains(
                     "2 states generated, 2 distinct states found, 0 states left on queue."
                 ),
@@ -872,15 +859,9 @@ fn continue_checks_a_deadlock_s_trace_recovery() {
     }
 }
 
-/// Checking that TLC rebuilds a trace's last step runs Next again, which must print nothing
-/// and read the level of the state it expands. TLC 2026.11.28 (`-workers 1 -continue`) finds
-/// Inv false on `x = 2` and Late on `x = 3`, and exits 0 with 4 generated and 4 distinct; Next
-/// divides by zero only at `x = 1` past level 2, which the rebuild once read as the level the
-/// last trace search left, refusing. Next's prints come once each, at their own level, as the
-/// search made them; the prints TLC makes recovering the trace are not repeated
-/// (`docs/cli.md`)
+/// TLC recovers the trace before expanding x = 2, at the original levels
 #[test]
-fn the_last_step_s_rebuild_reads_its_level_and_prints_nothing() {
+fn the_last_step_s_rebuild_reads_its_level_and_repeats_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nINVARIANT Late\nCHECK_DEADLOCK FALSE\n";
@@ -923,6 +904,8 @@ fn the_last_step_s_rebuild_reads_its_level_and_prints_nothing() {
         assert_eq!(
             printed,
             [
+                "<<\"next\", 0, 1>>",
+                "<<\"next\", 1, 2>>",
                 "<<\"next\", 0, 1>>",
                 "<<\"next\", 1, 2>>",
                 "<<\"next\", 2, 3>>"
@@ -1000,9 +983,9 @@ fn assert_two_states(text: &str) {
 }
 
 /// TLC prints both states because the division in Next belongs to a later action.
-/// A startup draw prevents an independent interpreter walk from confirming the trace
+/// The action indices suffice even when startup draws prevent an independent walk
 #[test]
-fn confirming_an_invariant_error_requires_a_repeatable_walk() {
+fn exact_actions_need_no_second_startup_draw() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     for (name, startup) in [
@@ -1024,26 +1007,16 @@ fn confirming_an_invariant_error_requires_a_repeatable_walk() {
         };
         for &b in backends {
             let (code, text) = tlc(d, b, &[name]);
-            if startup.is_empty() {
-                assert_eq!(code, Some(255), "{b}: {text}");
-                assert!(
-                    text.contains("Error: Evaluating invariant Inv failed."),
-                    "{b}: {text}"
-                );
-                assert_two_states(&text);
-            } else {
-                assert_eq!(code, Some(1), "{b}: {text}");
-                assert!(
-                    text.contains(
-                        "whether TLC fails rebuilding the counterexample's last step is not known"
-                    ) && !text.contains("State 1:")
-                        && !text.contains("states left on queue"),
-                    "{b}: {text}"
-                );
-            }
+            assert_eq!(code, Some(255), "{b}: {text}");
+            assert!(
+                text.contains("Error: Evaluating invariant Inv failed."),
+                "{b}: {text}"
+            );
+            assert_two_states(&text);
         }
     }
 }
+
 fn java_tlc(dir: &std::path::Path, name: &str, continued: bool, exit: i32) -> Option<String> {
     let jar = crate::harness::repo().join("tools/tla2tools.jar");
     if !jar.is_file() {
@@ -1219,7 +1192,7 @@ fn hidden_continued_traces_keep_the_violation_and_totals() {
 }
 
 #[test]
-fn verification_needs_an_eligible_interpreter_even_when_hidden() {
+fn hidden_traces_use_exact_actions_in_every_store() {
     let dir = tempfile::tempdir().unwrap();
     let name = "VerifyReplay";
     let (p, c) = write_spec(
@@ -1244,13 +1217,18 @@ fn verification_needs_an_eligible_interpreter_even_when_hidden() {
                 v["trace"].is_null() && v["runner"].get("verification_trace").is_none(),
                 "{v}"
             );
-            if storage.is_empty() {
-                assert_eq!(code, Some(255), "{flags:?}: {v}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{v}");
-            } else {
-                assert_eq!(code, Some(1), "{flags:?}: {v}");
-                assert_eq!(v["runner"]["trace_rebuild"], "unknown", "{v}");
-            }
+            assert_eq!(code, Some(255), "{flags:?}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+            let totals = ["stats", "stopped_bfs", "compiled_bfs"]
+                .into_iter()
+                .map(|key| &v[key])
+                .find(|v| !v.is_null())
+                .expect("stop totals");
+            assert_eq!(
+                (&totals["generated"], &totals["distinct"]),
+                (&2.into(), &2.into()),
+                "{v}"
+            );
         }
     }
 }
@@ -1297,19 +1275,14 @@ Inv == x # 2
             let mut flags = vec!["--threads".into(), "1".into()];
             flags.extend(display.iter().map(|s| s.to_string()));
             let (code, v) = check(&p, &c, backend, &flags);
-            if matches!(backend, "jit" | "rustc") {
-                assert_eq!(code, Some(1), "{backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{backend}: {v}");
-                assert!(
-                    v.to_string().contains("trace recovery effects"),
-                    "{backend}: {v}"
-                );
-            } else {
-                assert_eq!(code, Some(12), "{backend}: {v}");
-                assert_eq!(v["prints"], serde_json::json!(stopped), "{v}");
-                assert_eq!(v["stopped_bfs"]["generated"], 3, "{v}");
-                assert_eq!(v["stopped_bfs"]["distinct"], 3, "{v}");
-            }
+            assert_eq!(code, Some(12), "{backend}: {v}");
+            assert_eq!(v["prints"], serde_json::json!(stopped), "{v}");
+            let totals = v["stopped_bfs"]
+                .as_object()
+                .or_else(|| v["compiled_bfs"].as_object())
+                .expect("search totals");
+            assert_eq!(totals["generated"], 3, "{v}");
+            assert_eq!(totals["distinct"], 3, "{v}");
         }
     }
     if let Some(text) = java_tlc(dir.path(), name, true, 0) {
@@ -1405,4 +1378,109 @@ Inv == x # 2
     let (exit, text) = tlc(dir.path(), "interp", &[name]);
     assert_eq!(exit, Some(12), "{text}");
     verify(&text);
+}
+
+#[test]
+fn recovery_repeats_init_and_next_through_a_pruned_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, c) = write_spec(
+        dir.path(),
+        "PrunedPrint",
+        r#"---- MODULE PrunedPrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == PrintT("init") /\ x = 0
+Next == PrintT(<<"next", x>>) /\ x' = x + 1
+Inv == x # 2
+Keep == x < 2
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        let pass = [r#""init""#, r#"<<"next", 0>>"#, r#"<<"next", 1>>"#];
+        assert_eq!(v["prints"], serde_json::json!(pass.repeat(3)), "{v}");
+        assert_eq!(v["compiled_bfs"]["generated"], 3, "{v}");
+        assert_eq!(v["compiled_bfs"]["distinct"], 2, "{v}");
+        assert_eq!(v["trace"][2]["vars"]["x"], 2, "{v}");
+    }
+}
+
+/// A check writes the register after each successor. TLC uses the last value when
+/// it tries to recover x = 1, so the worker cannot reproduce the first transition
+#[test]
+fn a_check_write_changes_the_path_of_a_read_only_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, c) = write_spec(
+        dir.path(),
+        "CheckWrite",
+        r"---- MODULE CheckWrite ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == x = 0
+Next == x' = x + 1 + TLCGet(1)
+Count == TLCSet(1, TLCGet(1) + 1)
+Small == x < 3
+====
+",
+        "INIT Init\nNEXT Next\nACTION_CONSTRAINT Count\nINVARIANT Small\n",
+    );
+    if let Some(text) = java_tlc(dir.path(), "CheckWrite", false, 1) {
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("State 1:")).count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("State 2:"), "{text}");
+    }
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
+        assert_eq!(
+            v["runner"]["trace_recovery"]["reason"], "EffectsNotReplayed",
+            "{v}"
+        );
+    }
+}
+
+/// TLC stops both recovery walks at the Assert, before the fourth print
+#[test]
+fn recovery_never_prints_past_a_raised_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, c) = write_spec(
+        dir.path(),
+        "PrintFault",
+        r#"---- MODULE PrintFault ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \in {1,2,3,4} /\ PrintT(<<"slot", x'>>) /\ Assert(x' # 3, "b")
+Inv == x # 1
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let expected = [1, 1, 2, 3, 1, 2, 3].map(|i| format!(r#"<<"slot", {i}>>"#));
+    if let Some(text) = java_tlc(dir.path(), "PrintFault", false, 12) {
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("<<"))
+                .collect::<Vec<_>>(),
+            expected,
+            "{text}"
+        );
+    }
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(expected), "{v}");
+        assert_eq!(v["runner"]["trace_rebuild"], "assert", "{v}");
+        assert_eq!(v["compiled_bfs"]["generated"], 2, "{v}");
+        assert_eq!(v["compiled_bfs"]["distinct"], 2, "{v}");
+    }
 }

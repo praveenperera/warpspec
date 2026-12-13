@@ -328,8 +328,8 @@ fn a_table_short_of_room_keeps_tlcs_print_order() {
 }
 
 /// Next's first disjunct fails on x = 1 and its second prints: TLC 2026.11.28, with one worker
-/// or four, prints only `<<"later", 0>>`, as the worker expanding x = 1 stops at the failure
-/// before the later disjunct runs. `LaterError` raises an Assert there (exit 14); `LaterInv`
+/// or four, repeats `<<"later", 0>>` for each recovery walk, but never prints x = 1
+/// because the later action is not reached. `LaterError` raises an Assert there (exit 14); `LaterInv`
 /// reaches x = 7, which violates `Inv` (exit 12), and `LaterPruned` reaches it past the
 /// CONSTRAINT, where TLC still checks `Inv` (exit 12)
 const LATER_DISJUNCT: [(&str, &str, &str, i32); 3] = [
@@ -382,7 +382,12 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
                 if want == 12 {
                     assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
                 }
-                assert_eq!(prints(&v), ["<<\"later\", 0>>"], "{at}: {v}");
+                let walks = if want == 14 { 1 } else { 2 };
+                assert_eq!(
+                    prints(&v),
+                    vec![r#"<<"later", 0>>"#; 1 + walks],
+                    "{at}: {v}"
+                );
             }
         }
     }

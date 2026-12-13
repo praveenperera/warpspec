@@ -926,7 +926,8 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
             End::PrunedInit(j) => Ok(trace::pruned_init(target, j)),
         };
         match path.and_then(|p| trace::render::<P>(&p, inv, trace::PrunedChecks::Checked)) {
-            Ok(r) => stop.trace = Some(r),
+            Ok(trace::RenderOutcome::Unprintable(e)) => eprintln!("no counterexample trace: {e}"),
+            Ok(trace::RenderOutcome::Rendered(r)) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),
         }
     }

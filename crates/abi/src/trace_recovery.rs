@@ -760,6 +760,24 @@ impl RecoveryPlan {
         self.requirements.takes(phase)
     }
 
+    /// The failure after exhausting every action without finding the held successor
+    ///
+    /// TLCTrace passes a missing successor of an initial state to the printer, which
+    /// raises a NullPointerException (EC 1000) instead of taking the exit-1 path
+    pub const fn exhausted_actions(&self, phase: RecoveryPhase) -> RecoveryFailureKind {
+        if matches!(
+            (self.requirements.shape, phase),
+            (
+                TraceShape::Successor(ExpandedState::Initial),
+                RecoveryPhase::FinalActionRebuild
+            )
+        ) {
+            RecoveryFailureKind::EvalFault
+        } else {
+            RecoveryFailureKind::NoMatchingTransition
+        }
+    }
+
     /// Whether `kind` can happen in `phase` under this plan: a pruned twin only where TLC
     /// matches by fingerprint, under the feature that aliases fingerprints, with a constraint
     /// that prunes, and a miss on the initial state only where TLC recovers it
@@ -806,14 +824,11 @@ impl RecoveryPlan {
         {
             return false;
         }
-        !matches!(
-            (self.requirements.shape, failure.phase, failure.kind),
-            (
-                TraceShape::Successor(ExpandedState::Initial),
-                RecoveryPhase::FinalActionRebuild,
+        !matches!(failure.kind, RecoveryFailureKind::NoMatchingTransition)
+            || matches!(
+                self.exhausted_actions(failure.phase),
                 RecoveryFailureKind::NoMatchingTransition
             )
-        )
     }
 }
 
@@ -834,7 +849,7 @@ pub enum RecoveryFailureKind {
     /// Under SYMMETRY, a pruned successor in the same symmetry class comes before the state
     /// the search found, and TLC prints that twin instead and goes on from it
     PrunedSymmetryTwin,
-    /// Generating a successor, or fingerprinting one under VIEW, raises an error TLC raises
+    /// Generating, fingerprinting or printing a successor raises an error TLC raises
     /// too, which `ModelChecker.printTraceAndStop` reports as EC 1000, ending the trace
     EvalFault,
     /// An action reached generates more successors than TLC's `StateVec` cap (`-maxSetSize`),
@@ -2380,7 +2395,7 @@ mod tests {
             failed(Final, K::EvalFault)
         );
         // a successor of an initial state: only the final step is rebuilt, and TLC never
-        // checks whether it found it, so a miss there is not modeled
+        // checks whether it found it, so only the printer fault is modeled
         let plan = plan_for(
             CheckMode::Bfs,
             NONE,
@@ -2410,8 +2425,10 @@ mod tests {
             decide_recovery_outcome(&plan, o),
             failed(Final, K::EvalFault)
         );
+        assert_eq!(plan.exhausted_actions(Final), K::EvalFault);
         // from a reached state the miss exits as TLC's does
         let plan = plan_for(CheckMode::Bfs, NONE, SUCC_REACHED, full);
+        assert_eq!(plan.exhausted_actions(Final), K::NoMatchingTransition);
         let o = seen(
             at,
             pass(Clean, Clean, FailsLikeTlc(K::NoMatchingTransition)),

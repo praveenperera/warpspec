@@ -194,6 +194,7 @@ pub struct Runtime {
     prints: Cell<bool>,
     /// The last effect number given out; 0 names no effect
     fx: Cell<u64>,
+    last_effect: Cell<u64>,
     /// The registers the ASSUMEs set, as the model sets them when a run starts
     seeded: RefCell<Vec<Start>>,
     /// The registers the ASSUMEs set to a value other than an integer, with its text, which
@@ -267,6 +268,11 @@ impl Runtime {
         self.calls.borrow_mut().pop();
     }
 
+    /// Last staged print or register write, excluding reads
+    pub(crate) fn last_effect(&self) -> u64 {
+        self.last_effect.get()
+    }
+
     fn next_fx(&self) -> u64 {
         self.fx.set(self.fx.get() + 1);
         self.fx.get()
@@ -323,6 +329,7 @@ impl Runtime {
             writes: self.writes.get(),
             prints: self.prints.get(),
             fx: self.fx.get(),
+            last_effect: self.last_effect.get(),
             reads: self.reads.get(),
             sets: self.sets.get(),
             uses: self.uses.get(),
@@ -337,6 +344,7 @@ impl Runtime {
         self.writes.set(snap.writes);
         self.prints.set(snap.prints);
         self.fx.set(snap.fx);
+        self.last_effect.set(snap.last_effect);
         self.reads.set(snap.reads);
         self.sets.set(snap.sets);
         self.uses.set(snap.uses);
@@ -369,6 +377,7 @@ pub struct RuntimeSnap {
     writes: bool,
     prints: bool,
     fx: u64,
+    last_effect: u64,
     reads: u64,
     sets: u64,
     uses: u64,
@@ -404,6 +413,8 @@ pub struct RtModel {
     /// The model prints with Print or PrintT as it searches, so one worker checks in TLC's
     /// order; Init's prints alone are `start`'s
     pub prints: bool,
+    /// Operations TLC repeats during trace recovery
+    pub recovery: warpspec_lir::ir::RecoveryEffects,
     /// The operators the model runs
     pub ops: Vec<RtOp>,
     /// The residual CONSTRAINT, when it or an invariant runs an operator here, staged on the
@@ -710,7 +721,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
         };
         if let Some(on) = self.effect_guard(cx)? {
-            let fx = self.fx_id(cx);
+            let fx = self.effect_id(cx);
             let t = self.host(
                 cx,
                 HostFn::RegSet,
@@ -773,7 +784,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let Some(on) = self.effect_guard(cx)? else {
             return Ok(());
         };
-        let fx = self.fx_id(cx);
+        let fx = self.effect_id(cx);
         let tok = self.host(cx, HostFn::PrBegin, [on.into(), fx]);
         let mut o = Out {
             tok,
@@ -809,6 +820,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
         }
         Ok(fires)
+    }
+
+    fn effect_id(&self, cx: &Cx) -> StageExpr {
+        let fx = self.fx_id(cx);
+        self.rt.last_effect.set(self.rt.fx.get());
+        fx
     }
 
     /// The code of the number the runtime knows an effect in Next by, so a branch that shares
@@ -855,6 +872,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             .iter()
             .map(String::as_str)
             .chain(cx.pre.iter().chain(&cx.post).map(|c| c.as_str()))
+            // an argument that raises never reaches the enclosing print or write
+            .chain(
+                cx.checks
+                    .iter()
+                    .skip(cx.check_floor)
+                    .filter(|(_, k)| k.raises())
+                    .map(|(ok, _)| ok.code()),
+            )
         {
             match c {
                 "true" => {}

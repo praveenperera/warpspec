@@ -1151,6 +1151,12 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
 fn rt_items(o: &mut String, r: &crate::rt::RtModel) {
     writeln!(
         o,
+        "pub const RT_RECOVERY: Option<(usize, bool, &[u32])> = Some(({}, {}, &{:?}));",
+        r.recovery.seeds, r.recovery.init_reads, r.recovery.through
+    )
+    .unwrap();
+    writeln!(
+        o,
         "/// Whether the search runs on one worker, as a model that writes TLC's registers must\npub const RT_ONE_WORKER: bool = {};\n",
         r.one_worker
     )

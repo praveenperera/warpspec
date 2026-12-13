@@ -460,7 +460,7 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
 }
 
 #[test]
-fn ambiguous_slots_stop_before_printing_the_last_step() {
+fn same_action_fault_stops_before_printing_the_last_step() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     for (name, tla, cfg) in [
@@ -477,16 +477,24 @@ fn ambiguous_slots_stop_before_printing_the_last_step() {
     ] {
         for b in BACKENDS {
             let (code, v) = check(d, name, tla, cfg, b);
-            assert_eq!(code, Some(1), "{b} {name}: {v}");
-            assert_eq!(v["result"], "stopped", "{b} {name}: {v}");
-            assert_eq!(v["runner"]["trace_rebuild"], "unknown", "{b} {name}: {v}");
+            assert_eq!(code, Some(12), "{b} {name}: {v}");
+            assert_eq!(v["violation"]["property"], "I", "{b} {name}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b} {name}: {v}");
+            assert_eq!(v["runner"]["trace_rebuild"], "assert", "{b} {name}: {v}");
             assert_eq!(v["postcondition"], Value::Null, "{b} {name}: {v}");
 
             let dump = d.join(format!("{name}.{b}.trace.json"));
             let _ = std::fs::remove_file(&dump);
             let (code, text) = crate::support::tlc(d, b, &["-dumpTrace", "json", arg(&dump), name]);
-            assert_eq!(code, Some(1), "{b} {name}: {text}");
-            assert!(!dump.exists(), "{b} {name}: dump written despite refusal");
+            assert_eq!(code, Some(12), "{b} {name}: {text}");
+            assert!(
+                text.contains("State 1:") && text.contains("x = 0"),
+                "{text}"
+            );
+            assert!(
+                !dump.exists(),
+                "{b} {name}: dump written after a failed rebuild"
+            );
             assert!(
                 !text.contains("State 2:")
                     && !text.contains("[P |->")
@@ -678,17 +686,16 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
     }
     // x = 2 fails CONSTRAINT, then x = 3 fails in Next of the same action: TLC hits x = 3's
     // Next Assert during trace rebuild, truncating to x = 0 and skipping POSTCONDITION. The
-    // compiled model splits `x' \in {1, 2, 3}` into three same-named slots, which is
-    // indistinguishable from separate same-named disjuncts using slot names alone, so the
-    // runner refuses instead of guessing whether TLC truncates the trace or runs POSTCONDITION
+    // three slots share one TLC action
     let mixed_cfg = "INIT Init\nNEXT NextWithThird\nINVARIANT Inv\nCONSTRAINT C\n_POSSIBLE P\nPOSTCONDITION Post\n";
     let mixed_src = spec("RebuildPruneThenNext");
     for b in BACKENDS {
         let (code, v) = check(d, "RebuildPruneThenNext", &mixed_src, mixed_cfg, b);
-        assert_eq!(code, Some(1), "{b} RebuildPruneThenNext: {v}");
-        assert_eq!(v["result"], "stopped", "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
         assert_eq!(
-            v["runner"]["trace_rebuild"], "unknown",
+            v["runner"]["trace_rebuild"], "assert",
             "{b} RebuildPruneThenNext: {v}"
         );
         assert_eq!(
@@ -697,7 +704,11 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
             "{b} RebuildPruneThenNext: {v}"
         );
         let (code, text) = crate::support::tlc(d, b, &["RebuildPruneThenNext"]);
-        assert_eq!(code, Some(1), "{b} RebuildPruneThenNext tlc: {text}");
+        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext tlc: {text}");
+        assert!(
+            text.contains("State 1:") && text.contains("x = 0"),
+            "{text}"
+        );
         assert!(
             !text.contains("State 2") && !text.contains("REBUILD-POST"),
             "{b} RebuildPruneThenNext tlc: {text}"

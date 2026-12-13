@@ -34,7 +34,8 @@
  * module's operator raised. Version 16 lets live_atom_fault and overflow_fault flag
  * WS_FAULT_UNDEFINED and appends live_safety_sinks, each safety-temporal check's accepting sink.
  * Version 17 appends fingerprint_hi, a second hash --fp128 pairs with fingerprint. A runner
- * reads all eighteen versions. Version 18 adds tlc_action_ids for trace recovery.
+ * reads all nineteen versions. Version 18 adds tlc_action_ids for trace recovery.
+ * Version 19 separates the runtime operations of Init and Next from those of checks.
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -43,7 +44,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 18u
+#define WS_ABI_VERSION 19u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -203,6 +204,12 @@ typedef struct {
     /* version 12: the model prints with Print or PrintT as it searches, so one worker checks
        in TLC's order; Init's prints alone, which start records, leave it false */
     bool prints;
+    /* version 19: startup seeds precede Init, Next effect ids are positive and
+       increase in action order; check effects are zero or above the last cut */
+    bool recovery_known;
+    bool init_reads;
+    size_t seeds;
+    ws_u32_slice recovery_through; /* one inclusive cut per slot, empty for pure Next */
 } ws_model_runtime;
 
 /* version 5: what a model that checks the states CONSTRAINT or ACTION_CONSTRAINT prunes gives */

@@ -1136,7 +1136,8 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
             summary["property"] = json!(property);
             if traced {
                 match failure_path::<P>(Target::Property(kind, property), f.states, f.end, &f.regs).and_then(|p| trace::render::<P>(&p, None, trace::PrunedChecks::Checked)) {
-                    Ok(r) => {
+                    Ok(trace::RenderOutcome::Unprintable(e)) => eprintln!("no counterexample trace: {e}"),
+                    Ok(trace::RenderOutcome::Rendered(r)) => {
                         eprint!("{}", r.text);
                         summary["violation"] = r.json["violation"].clone();
                         summary["trace"] = r.json["trace"].clone();
@@ -1167,7 +1168,8 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
                     head.push_str("\nThe first argument of Assert evaluated to FALSE.");
                 }
                 match failure_path::<P>(Target::Property(PropertyKind::Action, property), f.states, f.end, &f.regs).and_then(|p| trace::render_step_failure::<P>(&head, &p)) {
-                    Ok(r) => {
+                    Ok(trace::RenderOutcome::Unprintable(e)) => eprintln!("no counterexample trace: {e}"),
+                    Ok(trace::RenderOutcome::Rendered(r)) => {
                         eprint!("{}", r.text);
                         summary["trace"] = r.json;
                     }
@@ -1221,7 +1223,7 @@ fn stopped<P: Spec>(safety: crate::init_order::Safety, initial: bool, states: Ve
     };
     let trace = match target.filter(|_| traced) {
         Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render_simulation::<P>(&p, inv, trace::PrunedChecks::Checked)) {
-            Ok(r) => Some(r),
+            Ok(r) => r.display(),
             Err(e) => {
                 eprintln!("no counterexample trace: {e}");
                 None

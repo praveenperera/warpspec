@@ -386,6 +386,7 @@ fn buf_len(n: u64, words: usize) -> Result<usize> {
 #[derive(Debug)]
 pub(crate) struct HostStop {
     pub reason: warpspec_abi::StopReason,
+    recovery: Option<warpspec_abi::UnresolvedRecoveryReason>,
     pub message: String,
     pub hint: Option<&'static str>,
     pub atom: Option<String>,
@@ -397,6 +398,7 @@ pub(crate) struct HostStop {
 impl HostStop {
     pub(crate) fn checker_bits(err: u64, inv: &str, message: String) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::CheckerBits,
             message,
             hint: None,
@@ -409,6 +411,7 @@ impl HostStop {
 
     pub(crate) fn capacity(kind: warpspec_abi::CapacityKind, message: impl Into<String>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::Capacity(kind),
             message: message.into(),
             hint: None,
@@ -421,6 +424,7 @@ impl HostStop {
 
     pub(crate) fn liveness_atom_error(atom: impl Into<String>, initial: bool, message: impl Into<String>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::LivenessAtomError,
             message: message.into(),
             hint: None,
@@ -433,6 +437,7 @@ impl HostStop {
 
     pub(crate) fn liveness_atom_overflow(atom: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::LivenessAtomOverflow,
             message: message.into(),
             hint: None,
@@ -445,6 +450,7 @@ impl HostStop {
 
     pub(crate) fn init_eval_error(raw: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::InitEvalError,
             message: message.into(),
             hint: None,
@@ -457,6 +463,7 @@ impl HostStop {
 
     pub(crate) fn usage(message: impl Into<String>, hint: Option<&'static str>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::Usage,
             message: message.into(),
             hint,
@@ -471,6 +478,7 @@ impl HostStop {
     /// into actions or whether it prints a counterexample as the search found it
     pub(crate) fn unsettled(message: impl Into<String>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::Unsettled,
             message: message.into(),
             hint: None,
@@ -481,8 +489,13 @@ impl HostStop {
         }
     }
 
+    pub(crate) fn unresolved_recovery(reason: warpspec_abi::UnresolvedRecoveryReason) -> Self {
+        Self { recovery: Some(reason), ..Self::trace_recovery(format!("cannot verify TLC’s trace recovery ({reason:?})")) }
+    }
+
     pub(crate) fn trace_recovery(message: impl Into<String>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::TraceRecovery,
             message: message.into(),
             hint: None,
@@ -495,6 +508,7 @@ impl HostStop {
 
     pub(crate) fn need_skip_liveness(message: impl Into<String>) -> Self {
         Self {
+            recovery: None,
             reason: warpspec_abi::StopReason::NeedSkipLiveness,
             message: message.into(),
             hint: None,
@@ -1247,6 +1261,13 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                     o.insert("runner_stop".into(), stop_json);
                 }
                 println!("{out}");
+            } else if let Some(reason) = e.downcast_ref::<HostStop>().and_then(|h| h.recovery) {
+                let detail = match reason {
+                    warpspec_abi::UnresolvedRecoveryReason::Uncertain(phase, why) =>
+                        json!({"phase": format!("{phase:?}"), "uncertainty": format!("{why:?}")}),
+                    other => json!({"reason": format!("{other:?}")}),
+                };
+                println!("{}", json!({"trace_recovery": detail, "runner_stop": stop_json}));
             } else if e.downcast_ref::<generated::RecountLimit>().is_none()
                 && let Some(at) = progress::last_level()
             {

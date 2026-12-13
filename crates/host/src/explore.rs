@@ -1132,8 +1132,8 @@ fn action_verdict<P: Spec>(
         }
         if !display.no_trace && path.len() as u64 > display.trace_limit {
             eprintln!("no counterexample trace: the trace search passed --trace-limit ({})", display.trace_limit);
-        } else if !display.no_trace {
-            let rendered = trace::render_step_failure::<P>(&head, &path).map_err(trace::unsupported)?;
+        } else if !display.no_trace
+            && let Some(rendered) = trace::render_step_failure::<P>(&head, &path).map_err(trace::unsupported)?.display() {
             eprint!("{}", rendered.text);
             out["trace"] = rendered.json;
         }
@@ -1544,6 +1544,21 @@ mod tests {
     use crate::checkpoint::CheckpointArgs;
     use crate::generated::{AutoArgs, CpuBfs, Models, TraceArgs, with_spec_64};
     use crate::spill::SpillArgs;
+
+    #[test]
+    fn copies_pruned_across_actions_can_hide_a_cap_failure() {
+        type P = crate::generated::trace_diehard::Params;
+        let successor = Succ { slot: 0, at: 0, mult: 2, before_failure: 2, t: (), fp: (), inv: 0 };
+        let state = Expanded {
+            fp: (), gen_all: 4, gen_in: 2, failed: 0, failed_gen: None, pruned_err: 0,
+            pruned_inv: 0, dead: false, first: 0, len: 1, pruned_first: 0, pruned_len: 0,
+        };
+        let successors = [successor];
+        let rebuild = |cap| rebuild_cap(P::meta(), &successors, &state, Some(0), cap);
+        assert_eq!(rebuild(1), Rebuild::TooManyNextStates);
+        assert_eq!(rebuild(3), Rebuild::Unknown);
+        assert_eq!(rebuild(4), Rebuild::Clean);
+    }
 
     fn run_model(model: &str, threads: usize, diag: &DiagArgs) -> Value {
         let args = GenArgs {
