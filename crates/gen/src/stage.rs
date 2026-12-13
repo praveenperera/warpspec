@@ -20413,6 +20413,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 use warpspec_sema::overrides::JavaOverride as Id;
                 if let Some(id) = Id::qualified(op)
                     && id.changes_files()
+                    && id.operator().effect == warpspec_sema::overrides::OverrideEffect::Write
                     && !self.read_builtins(|b| b.performs_effects())
                 {
                     if !id.runtime_writer() {
