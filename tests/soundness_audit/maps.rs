@@ -501,3 +501,83 @@ fn an_empty_merge_is_a_function() {
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
     }
 }
+
+const HOLES: &str = r"---- MODULE Holes ----
+EXTENDS Naturals, TLC
+VARIABLE f
+Init == f = <<7>>
+Next == \/ /\ DOMAIN f = {1}
+           /\ f' = (2 :> 8) @@ f
+        \/ /\ DOMAIN f = {1, 2}
+           /\ f' = [i \in DOMAIN f \ {1} |-> f[i]]
+        \/ UNCHANGED f
+Prefix == 1 \in DOMAIN f
+====
+";
+
+/// TLC keeps key 2 when key 1 disappears, even though both earlier states are tuples
+#[test]
+fn an_inferred_tuple_can_lose_its_first_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "Holes",
+        HOLES,
+        "INIT Init\nNEXT Next\nINVARIANT Prefix\n",
+    );
+    let safe = dir.path().join("Safe.cfg");
+    std::fs::write(&safe, "INIT Init\nNEXT Next\n").unwrap();
+    let spill = dir.path().join("spill");
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let mut modes = vec![vec![]];
+        if backend != "interp" {
+            modes.push(vec!["--compact", "64"]);
+            modes.push(vec!["--compact", "16", "--spill", arg(&spill)]);
+        }
+        for mode in modes {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ];
+            args.extend(mode);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+            assert_eq!(v["violation"]["property"], "Prefix", "{args:?}: {v}");
+            let s = v["stopped_bfs"]
+                .as_object()
+                .or_else(|| v["compiled_bfs"].as_object())
+                .expect("search totals");
+            assert_eq!(
+                json!([s["generated"], s["distinct"], s["depth"]]),
+                json!([4, 3, 3]),
+                "{args:?}: {v}"
+            );
+            assert_eq!(
+                trace(&v),
+                [json!({"f":[7]}), json!({"f":[7,8]}), json!({"f":{"2":8}})],
+                "{args:?}: {v}"
+            );
+        }
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&safe),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (3, 6, 3), "{backend}: {v}");
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+    }
+}

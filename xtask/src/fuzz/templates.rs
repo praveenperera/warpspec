@@ -315,6 +315,17 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         );
         names.push(name);
     }
+    if class == KeyClass::Int
+        && !features.contains("domain_drop")
+        && features.contains("override_merge")
+    {
+        features.insert("domain_gap");
+        let _ = writeln!(
+            body,
+            "Gap == /\\ f' = [k \\in DOMAIN f \\ {{1}} |-> f[k]] /\\ UNCHANGED n"
+        );
+        names.push("Gap".into());
+    }
     let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
     let _ = writeln!(
         body,
@@ -1630,6 +1641,7 @@ mod tests {
             "tuple_ne",
             "record_ne",
             "domain_drop",
+            "domain_gap",
             "nested_bags",
             "bare_bags",
             "bag_lookup",

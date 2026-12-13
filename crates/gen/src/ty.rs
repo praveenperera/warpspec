@@ -227,6 +227,9 @@ const MIN_UNBOUNDED_SEQ: usize = 8;
 /// the variable as a sequence
 pub const SEQ_TAG: &str = "[seq]";
 
+/// A stored function can have a domain other than 1..n
+pub const MAP_TAG: &str = "[map]";
+
 /// Where a value is stored, which bounds how wide a sequence there may grow
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {
@@ -799,6 +802,13 @@ impl Ty {
                 &shaped
             }
         };
+        // an empty function has no initial images, so Next must supply their type below
+        let needs_map = extra.contains_key(&format!("{path}{MAP_TAG}"))
+            && vals.iter().any(|v| match v {
+                CV::Tup(xs) => !xs.is_empty(),
+                CV::Fun(kv) => !kv.is_empty(),
+                _ => false,
+            });
         let Some(first) = vals.first() else {
             return Err(format!("{path}: Init gives it no value"));
         };
@@ -863,7 +873,7 @@ impl Ty {
             // its elements' type widens from what Next appends, and its length is bounded by
             // an invariant or CONSTRAINT, or else by what one word holds
             CV::Tup(_)
-                if vals.iter().all(|v| matches!(v, CV::Tup(_)))
+                if !needs_map && vals.iter().all(|v| matches!(v, CV::Tup(_)))
                     && (vals.iter().any(|v| !matches!(v, CV::Tup(x) if !x.is_empty() && x.len() == first_len(vals)))
                         || !more(&format!("{path}{SEQ_TAG}")).is_empty()) =>
             {
@@ -900,7 +910,7 @@ impl Ty {
                 // its values share one inferred type, so a value any key gets widens them all
                 let graphs: Vec<Vec<(CV, CV)>> = vals.iter().map(|v| v.graph().ok_or_else(|| format!("{path}: mixed initial values"))).collect::<R<_>>()?;
                 let dom: Vec<CV> = graphs[0].iter().map(|(k, _)| k.clone()).collect();
-                if graphs.iter().any(|g| !g.iter().map(|(k, _)| k).eq(dom.iter())) {
+                if needs_map || graphs.iter().any(|g| !g.iter().map(|(k, _)| k).eq(dom.iter())) {
                     // domains that differ between initial states, as a bag's or a zero-based
                     // sequence's do: a map over every key Init gives, widened by the keys Next
                     // stores, its values sharing one inferred type
