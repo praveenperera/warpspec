@@ -1,6 +1,6 @@
-//! Scratch state for tail calls and ordered searches for a witness
+//! Scratch state for range quantifiers, tail calls and ordered witness searches
 use super::super::{U64, array};
-use super::{Binding, BlockBuilder, R, StageExpr, Ty, Val, Values};
+use super::{Binding, BlockBuilder, Int, R, StageExpr, Ty, Val, Values};
 use crate::stage::{
     Level, Stmt,
     expr::{ExprKind, RuntimeOp},
@@ -23,6 +23,54 @@ impl Values {
         t: Option<Val>,
     ) -> R<Val> {
         match op {
+            RuntimeOp::QuantRange {
+                forall,
+                lo,
+                hi,
+                guard,
+                elem,
+                body,
+                checks,
+                predicate,
+            } => {
+                let init = Val::u64(u64::from(*forall));
+                let run = |b: &mut BlockBuilder<'_, '_>| {
+                    let int = Ty::Int(Int::I64);
+                    let it = b.let_val("item", self.operand(lo, int.clone())?)?;
+                    let end = b.let_val("end", self.operand(hi, int)?)?;
+                    let result = b.let_val("quant", init.clone())?;
+                    b.infinite_loop(|b| {
+                        b.if_then(it.get().gt(end.get())?, |b| b.break_loop())?;
+                        let mut vars = self.clone();
+                        vars.temps.insert(*elem, it.get());
+                        let vars = vars.extend(b, s, t, body)?;
+                        for (code, ok) in (2u64..).zip(checks) {
+                            b.if_then(vars.operand(ok, Ty::Bool)?.eq(Val::bool(false))?, |b| {
+                                b.assign_local(&result, Val::u64(code))?;
+                                b.break_loop()
+                            })?;
+                        }
+                        if let Some(value) = predicate {
+                            b.if_then(
+                                vars.operand(value, Ty::Bool)?.ne(Val::bool(*forall))?,
+                                |b| {
+                                    b.assign_local(&result, Val::u64(u64::from(!*forall)))?;
+                                    b.break_loop()
+                                },
+                            )?;
+                        }
+                        // stop before incrementing the largest signed integer
+                        b.if_then(it.get().eq(end.get())?, |b| b.break_loop())?;
+                        b.assign_local(&it, it.get().wrapping_add(Val::i64(1))?)
+                    })?;
+                    Ok(result.get())
+                };
+                if let Some(g) = guard {
+                    b.if_val(U64, self.operand(g, Ty::Bool)?, run, |_| Ok(init.clone()))
+                } else {
+                    run(b)
+                }
+            }
             RuntimeOp::Recur {
                 source,
                 first,

@@ -1781,6 +1781,10 @@ Prop == {prop}
             "<>(1 \\div 0 = 0)".to_string(),
             "assumption_before_property",
         ),
+        29 => (
+            r"[][\E i \in 1..(x' + 300) : i = 1 \/ 1 \div (i - 2) = 0]_x".to_string(),
+            "step_range_quantifier",
+        ),
         _ => {
             let (atom, atom_feat) = match rng.below(4) {
                 0 => ("1 = x % x", "atom_mod_zero"),
@@ -2064,6 +2068,7 @@ mod tests {
                     "inv_seq_oob",
                     "nested_if_temporal",
                     "step_recursion_both_arms",
+                    "step_range_quantifier",
                     "leads_to_atom",
                     "wf_in_property",
                     "sf_in_property",

@@ -1258,6 +1258,52 @@ fn a_shared_predicate_keeps_its_checks_in_every_atom() {
     }
 }
 
+/// TLC stops on a failed bound or an error before a later witness
+#[test]
+fn range_faults_precede_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, action) in [
+        ("RangeFault", r"\E i \in 0..(n' + 300) : 1 \div i = 1"),
+        ("BoundFault", r"\A i \in (1 \div n)..(n' + 300) : FALSE"),
+        ("BoundOverflow", r"\E i \in 0..(2147483647 + n') : TRUE"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----
+EXTENDS Integers
+VARIABLE n
+Init == n = 0
+Next == n' = 1 - n
+P == [][{action}]_n
+====
+"
+        );
+        let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\nPROPERTY P\n");
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--tlc-ints",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(255), "{name} {b}: {v}");
+            assert_eq!(v["error"]["kind"], "action_property_evaluation", "{v}");
+            assert_eq!(crate::support::stopped_counts(&v), (2, 2, 2), "{v}");
+            let trace: Vec<_> = v["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["vars"]["n"].as_i64().unwrap())
+                .collect();
+            assert_eq!(trace, [0, 1], "{v}");
+        }
+    }
+}
+
 /// Liveness step atoms (`<<A>>_v`, `[A]_v`, `[][A]_v`) evaluate `A` as one Boolean
 /// left-to-right, matching TLC (`LNAction.eval`, `Tool.isValid`): short-circuiting past
 /// errors in unreachable disjuncts and `\E` witnesses (including runtime ranges > 256),
@@ -1277,6 +1323,13 @@ fn step_atoms_preserve_tlc_left_to_right_error_order() {
         pass_counts: Option<(u64, u64, u64)>,
     }
     let cases = [
+        Case {
+            name: "LiveRange",
+            tla: include_str!("../../crates/ptx/fixtures/LiveRange.tla"),
+            cfg: include_str!("../../crates/ptx/fixtures/LiveRange.cfg"),
+            exit: 0,
+            pass_counts: Some((2, 3, 2)),
+        },
         Case {
             name: "StepRangeDisjunct",
             tla: "---- MODULE StepRangeDisjunct ----

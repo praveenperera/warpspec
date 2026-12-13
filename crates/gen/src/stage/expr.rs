@@ -13,6 +13,7 @@
 //! both their dependencies and their Rust spelling from those operands.
 
 use super::temp::{self, Temp};
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
@@ -74,6 +75,18 @@ pub enum RuntimeOp {
     ZeroRemainder(StageExpr, String),
     Iteration(usize, Option<StageExpr>),
     Effect(u64, StageExpr),
+    /// Results 0 and 1 are Boolean, subsequent codes identify the first failed check
+    QuantRange {
+        forall: bool,
+        lo: StageExpr,
+        hi: StageExpr,
+        guard: Option<StageExpr>,
+        elem: Temp,
+        body: Vec<super::Stmt>,
+        checks: Vec<StageExpr>,
+        /// A staging error leaves only a failing check
+        predicate: Option<StageExpr>,
+    },
     Recur {
         source: usize,
         id: usize,
@@ -165,6 +178,30 @@ impl RuntimeOp {
             Self::Host(_, xs) => {
                 for x in xs {
                     add(x.deps());
+                }
+            }
+            Self::QuantRange {
+                lo,
+                hi,
+                guard,
+                elem,
+                body,
+                checks,
+                predicate,
+                ..
+            } => {
+                for x in guard.iter().chain([lo, hi]) {
+                    add(x.deps());
+                }
+                let locals: HashSet<_> =
+                    body.iter().map(super::Stmt::name).chain([*elem]).collect();
+                for t in body
+                    .iter()
+                    .flat_map(super::Stmt::deps)
+                    .chain(checks.iter().chain(predicate).flat_map(StageExpr::deps))
+                    .filter(|t| !locals.contains(t))
+                {
+                    add(&[*t]);
                 }
             }
             Self::Recur {
@@ -284,6 +321,36 @@ impl RuntimeOp {
                 body,
                 tests,
             ),
+            Self::QuantRange {
+                forall,
+                lo,
+                hi,
+                guard,
+                elem,
+                body,
+                checks,
+                predicate,
+            } => {
+                let init = u64::from(*forall);
+                let hit = 1 - init;
+                let mut step = super::Stmt::join_rendered(body);
+                for (code, ok) in (2u64..).zip(checks) {
+                    step.push_str(&format!(" if !({ok}) {{ qr = {code}u64; break; }}"));
+                }
+                if let Some(value) = predicate {
+                    step.push_str(&format!(
+                        " if ({value}) != {forall} {{ qr = {hit}u64; break; }}"
+                    ));
+                }
+                let run = format!(
+                    "let mut {elem}: i64 = {lo}; let end: i64 = {hi}; loop {{ if {elem} > end {{ break; }} {step} if {elem} == end {{ break; }} {elem} = {elem}.wrapping_add(1); }}"
+                );
+                let run = match guard {
+                    Some(g) => format!("if {g} {{ {run} }}"),
+                    None => run,
+                };
+                format!("{{ let mut qr: u64 = {init}u64; {run} qr }}")
+            }
             Self::Recur {
                 source: src,
                 id,
@@ -551,6 +618,31 @@ impl RuntimeOp {
             | Self::JavaNot(x)
             | Self::Lookup { code: x, .. } => rename(x),
             Self::Host(_, xs) => xs.iter_mut().for_each(rename),
+            Self::QuantRange {
+                lo,
+                hi,
+                guard,
+                elem,
+                body,
+                checks,
+                predicate,
+                ..
+            } => {
+                rename(lo);
+                rename(hi);
+                guard
+                    .iter_mut()
+                    .chain(checks)
+                    .chain(predicate)
+                    .for_each(rename);
+                // only captured temps trigger a rename, but any mapped local must
+                // keep the same name at its definition and at each use
+                *elem = f(*elem).unwrap_or(*elem);
+                for st in body {
+                    st.name = f(st.name).unwrap_or(st.name);
+                    rename(&mut st.expr);
+                }
+            }
             Self::Recur {
                 first,
                 body,

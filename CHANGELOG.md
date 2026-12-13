@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The JIT and GPU backends now support large integer ranges with variable bounds in liveness properties. They stop at the first witness, counterexample, or evaluation error.
+
 ## [0.4.1] - 2026-12-12
 
 - `warpspec check` and `warpspec tlc` now show progress during long interpreter searches, including parallel searches and output redirected to a file. If the generator refuses the model, the progress report explains why the interpreter continues.

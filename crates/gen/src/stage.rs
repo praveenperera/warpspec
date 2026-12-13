@@ -25346,6 +25346,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Ok(None);
         };
         let mut probe = cx.clone();
+        // keep bound checks separate so a failed bound cannot start a long search
+        let before_bounds = cx.checks.len();
+        probe.check_floor = before_bounds;
         let lo = self.ev(&mut probe, env, lo_ast)?;
         let hi = self.ev(&mut probe, env, hi_ast)?;
         if is_const(&lo) && is_const(&hi) {
@@ -25357,17 +25360,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if i128::from(bhi) - i128::from(alo) < LIVE_UNROLL as i128 {
             return Ok(None);
         }
+        probe.check_floor = cx.check_floor;
         *cx = probe;
         let lo_code = int_arg(&lo, IntArg::Cast)?;
         let hi_code = int_arg(&hi, IntArg::Cast)?;
-        let open = self.conds_guard(cx);
+        let mut open = self.conds_guard(cx);
+        for ix in before_bounds..cx.checks.len() {
+            let (ok, kind) = &cx.checks[ix];
+            if *kind != Kind::Constrained && !ok.is_true() {
+                let guard = match open {
+                    Some(g) => format!("{g} && ({ok})"),
+                    None => ok.code().to_owned(),
+                };
+                open = Some(self.t(cx, "bool", guard));
+            }
+        }
         if open.is_some() {
             self.mark_guarded();
         }
         let id = self.tmp.get();
         self.tmp.set(id + 1);
-        let it = format!("qi{id}");
-        let end = format!("qe{id}");
+        let elem = Temp(id);
+        let it = elem.to_string();
         self.ibounds.borrow_mut().insert(it.clone(), (alo, bhi));
         let mut sub = cx.clone();
         sub.stmts = Stmts::default();
@@ -25409,38 +25423,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .into_iter()
             .filter(|(ok, k)| *k != Kind::Constrained && !ok.is_true())
             .collect();
-        let init_r = if forall { 1u64 } else { 0u64 };
-        let mut loop_body = format!(
-            "let mut {it}: i64 = {lo_code}; let {end}: i64 = {hi_code}; loop {{ if {it} > {end} {{ break; }} "
-        );
-        loop_body.push_str(&Stmt::join_rendered(&sub.stmts));
-        for (k, (ok, _)) in sub_checks.iter().enumerate() {
-            let code = k as u64 + 2;
-            loop_body.push_str(&format!(" if !({ok}) {{ qr = {code}u64; break; }}"));
-        }
-        if let Some(v) = rv {
-            match (forall, v) {
-                (false, V::C(CV::Bool(true))) => loop_body.push_str(" qr = 1u64; break;"),
-                (false, V::C(CV::Bool(false))) => {}
-                (false, V::B(c)) => loop_body.push_str(&format!(" if {c} {{ qr = 1u64; break; }}")),
-                (true, V::C(CV::Bool(false))) => loop_body.push_str(" qr = 0u64; break;"),
-                (true, V::C(CV::Bool(true))) => {}
-                (true, V::B(c)) => {
-                    loop_body.push_str(&format!(" if !({c}) {{ qr = 0u64; break; }}"))
-                }
-                _ => unreachable!("expect_bool checked above"),
-            }
-        }
-        loop_body.push_str(&format!(
-            " if {it} == {end} {{ break; }} {it} = {it}.wrapping_add(1); }}"
-        ));
-        let block = match open {
-            Some(g) => format!("{{ let mut qr: u64 = {init_r}u64; if {g} {{ {loop_body} }} qr }}"),
-            None => format!("{{ let mut qr: u64 = {init_r}u64; {loop_body} qr }}"),
+        let op = expr::RuntimeOp::QuantRange {
+            forall,
+            lo: StageExpr::raw(lo_code),
+            hi: StageExpr::raw(hi_code),
+            guard: open.map(StageExpr::raw),
+            elem,
+            body: sub.stmts.into_vec(),
+            checks: sub_checks
+                .iter()
+                .map(|(ok, _)| StageExpr::raw(ok.code()))
+                .collect(),
+            predicate: rv.as_ref().map(bv).transpose()?.map(StageExpr::raw),
         };
-        let res = self.fresh(cx, "u64", block);
-        for (k, (_, kind)) in sub_checks.into_iter().enumerate() {
-            let code = k as u64 + 2;
+        let res = self.fresh_expr(cx, "u64", StageExpr::runtime(op));
+        for (code, (_, kind)) in (2u64..).zip(sub_checks) {
             self.check(cx, format!("{res} != {code}u64"), kind);
         }
         Ok(Some(V::B(self.t(cx, "bool", format!("{res} == 1u64")))))
