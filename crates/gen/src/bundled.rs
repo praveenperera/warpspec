@@ -19,6 +19,9 @@ pub const BAG_COUNT: &str = "!bag-count";
 /// Validate every input bag before evaluating `BagCardinality` or `(+)`
 pub const CHECK_BAGS: &str = "!check-bags";
 
+/// A sequence fold whose Java override requires a tuple before it calls the operator
+pub const CHECK_FOLD: &str = "!check-sequence-fold";
+
 /// The name a natively computed operator's body is rewritten to call where a named instance
 /// reads it, which the evaluator's native operators do not reach
 pub const QUALIFIED_NATIVE: &str = "!qualified-native";
@@ -691,6 +694,23 @@ pub fn lower_overrides(m: &mut Module) {
             && let Some(body) = bag_body(d)
         {
             body
+        } else if m.name == "SequencesExt"
+            && matches!(
+                d.name.as_str(),
+                "FoldLeft" | "FoldLeftDomain" | "FoldRight" | "FoldRightDomain"
+            )
+            && let [_, first, second] = d.params.as_slice()
+        {
+            // pass both arguments in evaluation order, then identify the sequence
+            Ast::Apply(
+                CHECK_FOLD.into(),
+                vec![
+                    Ast::Ident(first.clone()),
+                    Ast::Ident(second.clone()),
+                    Ast::Bool(matches!(d.name.as_str(), "FoldLeft" | "FoldLeftDomain")),
+                    d.body.clone(),
+                ],
+            )
         } else if refused(&m.name, &d.name) {
             let op = format!("{}!{}", m.name, d.name);
             // an operator parameter is no value, so the call stays refused, but for the
@@ -751,7 +771,8 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
     }
 }
 
-/// Rewrites any 0-arity `JAVA_OVERRIDE` body in `m` to `QUALIFIED_NATIVE` for a `LET`-scoped
+/// Binds FoldLeft without its module helpers and rewrites any 0-arity
+/// `JAVA_OVERRIDE` body in `m` to `QUALIFIED_NATIVE` for a `LET`-scoped
 /// `INSTANCE`: TLC's `LetInKind` binds 0-arity `LET` definitions to their pure TLA+ bodies
 /// rather than dispatching through Java overrides (e.g. `IOUtils!IOEnv` evaluates its
 /// unenumerable `CHOOSE` instead of reading the host environment), so the generator must

@@ -222,6 +222,8 @@ impl WsMode {
 pub struct Tlc {
     pub java: PathBuf,
     pub jar: PathBuf,
+    /// Additional Java overrides for the CommunityModules template
+    pub community: Option<PathBuf>,
     pub timeout: Duration,
 }
 
@@ -231,7 +233,9 @@ impl Tlc {
         let meta = dir.join(format!("tlc-states-{}", std::process::id()));
         let mut cmd = Command::new(&self.java);
         cmd.args(["-XX:+UseSerialGC", "-Xss4m", "-Xmx1g", "-cp"])
-            .arg(&self.jar)
+            .arg(std::env::join_paths(
+                std::iter::once(&self.jar).chain(&self.community),
+            )?)
             .args([
                 "tlc2.TLC",
                 "-workers",

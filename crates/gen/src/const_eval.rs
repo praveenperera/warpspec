@@ -286,18 +286,23 @@ pub enum TracePurpose {
 /// How a Java result adds strings to TLC's UniqueString table
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JavaStrings {
+    /// A single string returned by the method
     Text,
+    /// A string for each child before its parent
+    Svg,
+    /// Standard output and error in constructor order
     ProcessRecord,
+    /// The decoder interns as it reads the input
     Decoder,
+    /// External input whose construction order is not available
     UnknownOrder,
 }
 
 impl JavaStrings {
     pub(crate) fn of(op: &str) -> Option<Self> {
         Some(match op {
-            "SVG!SVGElemToString" | "Json!ToJson" | "Json!ToJsonArray" | "Json!ToJsonObject" => {
-                Self::Text
-            }
+            "SVG!SVGElemToString" => Self::Svg,
+            "Json!ToJson" | "Json!ToJsonArray" | "Json!ToJsonObject" => Self::Text,
             "IOUtils!Serialize"
             | "IOUtils!Deserialize"
             | "IOUtils!IOExec"
@@ -2634,7 +2639,7 @@ impl Builtins {
                         "SVGElemToString of {e}, a function rather than a record"
                     )))
                 } else {
-                    self.svg_elem(e, held(0)).and_then(|s| self.pure_string(s))
+                    self.svg_elem(e, held(0), true).map(CV::Str)
                 }
             }
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
@@ -2793,7 +2798,7 @@ impl Builtins {
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
-            ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0)).map(CV::Str),
+            ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0), false).map(CV::Str),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
             ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
@@ -4070,7 +4075,7 @@ impl Builtins {
     /// SVG's SVGElemToString of element `e`, held as `held`: the element's tag with its
     /// attributes, its inner text with `<<` and `>>` escaped, then its children, the
     /// attributes and a record of children in the order TLC holds them (`held_order`)
-    fn svg_elem(&self, e: &CV, held: &HeldFields) -> R<String> {
+    fn svg_elem(&self, e: &CV, held: &HeldFields, pure: bool) -> R<String> {
         let bad = |m: String| eval_error(format!("SVGElemToString: {m}"));
         let CV::Rec(_) = e else {
             return Err(bad(format!("an SVG element must be a record, not {e}")));
@@ -4125,9 +4130,16 @@ impl Builtins {
             v => return Err(bad(format!("the children {v} are not a tuple or function"))),
         };
         for (c, h) in &children {
-            out.push_str(&self.svg_elem(c, h)?);
+            out.push_str(&self.svg_elem(c, h, pure)?);
         }
         let _ = write!(out, "</{name}>");
+        // Java constructs a StringValue on every return, including nested elements
+        if let Some(at) = self.made_at() {
+            if pure && at != crate::cv::MadeAt::AfterSearch && self.order.rank(&out).is_none() {
+                return Err(PURE_EFFECT_REFUSAL.to_string());
+            }
+            self.order.intern(&out, at)?;
+        }
         Ok(out)
     }
 

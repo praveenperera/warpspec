@@ -670,6 +670,7 @@ pub fn oracles(
         tlc: Tlc {
             java: java.to_path_buf(),
             jar,
+            community: None,
             timeout,
         },
         warpspec: Warpspec {
@@ -1116,7 +1117,7 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         Some(c) => c.clone(),
         None => out.join("warpspec-cache"),
     };
-    let oracles = oracles(
+    let mut oracles = oracles(
         root,
         a.warpspec.as_deref(),
         a.tla2tools.as_deref(),
@@ -1124,6 +1125,13 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         cache,
         a.timeout,
     )?;
+    if a.template == Template::Community {
+        let jar = oracles.tlc.jar.with_file_name("CommunityModules-deps.jar");
+        if !jar.is_file() {
+            bail!("the community template needs {}", jar.display());
+        }
+        oracles.tlc.community = Some(jar);
+    }
     let indexes: Vec<u64> = if a.only.is_empty() {
         (a.first..a.first + a.count).collect()
     } else {
@@ -1288,6 +1296,7 @@ fn summarize(
         "mismatches": mismatches,
         "warpspec": oracles.warpspec.bin.path(),
         "tla2tools": oracles.tlc.jar,
+        "community_modules": oracles.tlc.community,
         "seconds": elapsed.as_secs_f64().round(),
     })
 }

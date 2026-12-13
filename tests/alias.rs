@@ -585,7 +585,10 @@ VARIABLE x
 Init == x = 0
 Next == x' = x + 1
 Inv == x < 1
-Al == [x |-> x, s |-> {SVGElemToString(SVGElem("g", <<>>, <<>>, "")), ToString([q |-> x])}]
+C == SVGElem("b", <<>>, <<>>, "")
+Al == [x |-> x, p |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
+       t |-> ToString(x * 3 + 40 + 2),
+       s |-> {SVGElemToString(C), ToString(x * 3 + 40 + 2)}]
 ====
 "#,
     )
@@ -613,7 +616,7 @@ Al == [x |-> x, s |-> {SVGElemToString(SVGElem("g", <<>>, <<>>, "")), ToString([
         for x in 0..2 {
             assert_eq!(
                 v["trace"][x]["tla"]["s"],
-                format!(r#"{{"<g></g>", "[q |-> {x}]"}}"#),
+                format!(r#"{{"<b></b>", "{}"}}"#, x * 3 + 42),
                 "{backend}: {v}"
             );
         }

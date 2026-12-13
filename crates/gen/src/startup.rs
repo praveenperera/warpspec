@@ -1254,6 +1254,7 @@ fn makes_strings(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     string_source(n, g, seen, false)
 }
 
+/// Tracks either all sources of new strings or only those of unknown interning order
 fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_only: bool) -> bool {
     if let Some(&r) = seen.get(n) {
         return r;
