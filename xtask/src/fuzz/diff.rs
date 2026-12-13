@@ -604,6 +604,9 @@ pub struct DiffArgs {
 /// `cargo xtask fuzz minimize`
 #[derive(Debug, Args)]
 pub struct MinimizeArgs {
+    /// Load the pinned CommunityModules jar for a module-overrides reproducer
+    #[arg(long)]
+    pub community: bool,
     /// The module; TLC needs its file name to be its module name
     pub module: PathBuf,
     /// Its cfg (default: the .cfg beside it)
@@ -1322,7 +1325,7 @@ pub fn minimize_files(root: &Path, a: &MinimizeArgs) -> Result<()> {
     // the candidates and warpspec's cache go in a directory of this run's own, so nothing
     // already in `out` is reused or removed
     let scratch = fresh_dir(&out, ".minimize")?;
-    let oracles = oracles(
+    let mut oracles = oracles(
         root,
         a.warpspec.as_deref(),
         a.tla2tools.as_deref(),
@@ -1330,6 +1333,9 @@ pub fn minimize_files(root: &Path, a: &MinimizeArgs) -> Result<()> {
         scratch.join("warpspec-cache"),
         a.timeout,
     )?;
+    if a.community {
+        oracles.tlc.community = Some(crate::verify::suites::community_jar(root)?);
+    }
     let work = scratch.join("work");
     write_case(&work, &module, &tla, &cfg)?;
     write_siblings(&work, &siblings)?;

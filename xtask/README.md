@@ -167,7 +167,7 @@ CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversaria
 with TLC and with warpspec's BFS, `--threads`, `--compact`, `--compact` with `--spill`, `--continue` and
 `--dfid`, and checks its Cranelift JIT and C CPU backends against its rustc runner. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`
-shrinks any module and cfg on which a check fails. The `module-overrides` family downloads the pinned CommunityModules jar for TLC. The command needs `java`, `tla2tools.jar`
+shrinks any module and cfg on which a check fails. The `module-overrides` family downloads the pinned CommunityModules jar for TLC. Use `fuzz minimize --community` to run a saved case with the same jar. The command needs `java`, `tla2tools.jar`
 (`--tla2tools` or `TLA2TOOLS_JAR`) and a release `warpspec` (`--warpspec` or
 `WARPSPEC_BIN`). `xtask/tests/fuzz_diff.rs` holds the TLC-backed tests, which PR CI leaves
 out and `.github/workflows/fuzztla-nightly.yml` runs each night before a 300-spec campaign.
