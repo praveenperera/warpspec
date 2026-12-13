@@ -1019,7 +1019,12 @@ fn symmetry_simulation_refuses_temporal_traces() {
             ],
             &[],
         );
-        assert_report(backend, code, v, &Tlc::Refused);
+        let want = if backend == "interp" {
+            Tlc::Refused
+        } else {
+            Tlc::Stopped("runner")
+        };
+        assert_report(backend, code, v, &want);
     }
 }
 

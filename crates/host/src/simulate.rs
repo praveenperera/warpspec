@@ -1046,6 +1046,14 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
         bail!("no initial state satisfies Init and the CONSTRAINT, so {flag} has no behavior to walk");
     }
 
+    // TLC checks every concrete initial state before LiveCheck.checkTrace uses
+    // symmetry fingerprints. Our behavior checker compares concrete states
+    if plan.live.is_some() && P::meta().symmetry {
+        return Err(Report::new(crate::HostStop::need_skip_liveness(
+            "simulation with temporal PROPERTIES and SYMMETRY is not supported: TLC fingerprints the trace under symmetry",
+        )));
+    }
+
     let walked = match sim.replay {
         Some(id) => replay::<P>(plan, id)?,
         None => run_walks::<P>(plan, threads),
