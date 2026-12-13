@@ -572,7 +572,7 @@ fn assert_closed_stop(report: &Value, startup: usize) {
     }
 }
 
-/// A draw during the search cannot be replayed. The startup print survives the stop
+/// A draw during the search makes the interpreter decline the run before it returns any output
 #[test]
 fn a_refused_interpreter_check_leaves_a_closed_stop() {
     let v = validator();
@@ -606,17 +606,10 @@ Post == PrintT(<<"POST", Pick>>)
         "--cpu-backend",
         "interp",
     ];
-    for (extra, startup) in [
-        (&[][..], 1),
-        (&["--simulate", "--num-traces", "3", "--seed", "1"][..], 1),
-    ] {
+    for extra in [&[][..], &["--simulate", "--num-traces", "3", "--seed", "1"]] {
         let args = [&base[..], extra].concat();
         let report = check_tier0(&v, &args, &[], 1, "stopped");
-        assert_closed_stop(&report, startup);
-        if startup == 1 {
-            let post = report["prints"][0].as_str().unwrap_or_default();
-            assert!(post.starts_with("<<\"POST\", "), "{report:#}");
-        }
+        assert_closed_stop(&report, 0);
         assert_eq!(report["error"]["kind"], "generation", "{report:#}");
         assert!(report["compiled_bfs"].is_null(), "{report:#}");
     }
@@ -637,6 +630,7 @@ fn a_continued_stop_and_its_postcondition_refusal_match_the_schema() {
         &spec,
         r#"---- MODULE Raise ----
 EXTENDS Naturals, TLC, FiniteSets, TLCExt
+ASSUME PrintT("startup")
 VARIABLE x
 Init == x = 0
 Next == \/ x = 0 /\ x' \in {1, 10}
@@ -691,7 +685,8 @@ Post == Cardinality(CounterExample.state) = 2
     ] {
         let args = [&base[..], &["interp"], extra].concat();
         let report = check_tier0(&v, &args, &[], 1, "stopped");
-        assert_closed_stop(&report, 0);
+        assert_closed_stop(&report, 1);
+        assert_eq!(report["prints"], serde_json::json!(["\"startup\""]));
         assert_eq!(report["error"]["kind"], "runner", "{report:#}");
         let said = report["error"]["message"].as_str().unwrap_or_default();
         assert!(
