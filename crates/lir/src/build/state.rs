@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use super::words::{MAX_WORDS, mask};
-use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal, all_pure};
+use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal, is_pure_path};
 use crate::ir::{Int, Ty};
 
 /// Where one scalar leaf lives in a state of `words` words: word, bit offset and width
@@ -143,7 +143,7 @@ fn raw_bits(raw: StagedVal, width: u32) -> BuildResult<StagedVal> {
 
 /// Stores `raw` in `leaf` of the state at `place`, leaving every other bit of its word:
 /// `t[w] = (t[w] & !(mask << off)) | ((raw & mask) << off)`. The place's index expressions
-/// run once for the read and once for the write, so they may not call. Bits of `raw` past
+/// must not call and are captured before evaluating `raw`. Bits of `raw` past
 /// the leaf's width are dropped, so check that it fits first
 pub fn write(
     b: &mut BlockBuilder<'_, '_>,
@@ -158,7 +158,7 @@ pub fn write(
         ));
     }
     let raw = raw_bits(raw.into(), leaf.width)?;
-    let slot = place.index(StagedVal::u64(leaf.word))?;
+    let slot = place.bind_indices(b)?.index(StagedVal::u64(leaf.word))?;
     let shifted = if leaf.off == 0 {
         raw
     } else {
@@ -176,8 +176,8 @@ pub fn write(
 
 /// A state of `words` words built from scratch out of `leaves`, every other bit zero: each
 /// word ORs its leaves' masked, shifted values. The values run once each in the order given:
-/// as they stand when that is word order, else bound in that order inside a value block where
-/// the state is built. Two leaves sharing a bit are refused, and as with [`write`] bits of a
+/// calls and reads they can affect are sequenced before combining the words. Two leaves
+/// sharing a bit are refused, and as with [`write`] bits of a
 /// value past its leaf's width are dropped
 pub fn pack(
     b: &mut BlockBuilder<'_, '_>,
@@ -210,20 +210,17 @@ pub fn pack(
             });
         }
     }
-    let in_order = leaves.windows(2).all(|p| p[0].0.word <= p[1].0.word);
-    let vals: Vec<&StagedVal> = leaves.iter().map(|(_, v)| v).collect();
-    let pure = in_order || all_pure(&vals);
+    // array elements run in order, but C++ does not sequence the operands of a word's OR
+    if leaves.windows(2).all(|p| p[0].0.word < p[1].0.word)
+        || leaves.iter().all(|(_, v)| is_pure_path(&v.expr))
+    {
+        return assemble(words, leaves);
+    }
     let ty = Ty::Array(Box::new(Ty::Int(Int::U64)), words);
-    b.in_place(ty, pure, |b| {
-        if in_order {
-            return assemble(words, leaves);
-        }
+    b.block_val(ty, |b| {
         let mut bound = Vec::with_capacity(leaves.len());
-        let mut rest = leaves.into_iter();
-        while let Some((leaf, raw)) = rest.next() {
-            // a later value that calls could assign a local this one reads
-            let later: Vec<&StagedVal> = rest.as_slice().iter().map(|(_, v)| v).collect();
-            bound.push((leaf, b.once_before("ws_leaf", raw, &later)?));
+        for (leaf, raw) in leaves {
+            bound.push((leaf, b.let_val("ws_leaf", raw)?.get()));
         }
         assemble(words, bound)
     })

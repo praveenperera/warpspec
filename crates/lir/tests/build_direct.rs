@@ -1729,7 +1729,7 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
     let leaf = Leaf::new(12, 2, 0, 8).unwrap();
     assert!(matches!(
         refused(|b, s, k| {
-            // an index that calls would run twice in a read-modify-write
+            // packed writes refuse calls in destination indices
             let idx = StagedVal::arena(ArenaFn::VecNew, vec![])?;
             let _ = k;
             let shared = b.let_val("arr", StagedVal::fill(StagedVal::fill(u64v(0), 12), 2))?;
@@ -1877,4 +1877,134 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
     })
     .unwrap();
     mb.finish().unwrap();
+}
+
+#[test]
+fn packed_writes_tuple_guards_and_masks_agree_across_backends() -> BuildResult<()> {
+    let mut mb = function_module()?;
+    traced_identity(&mut mb, "change", u64_ty())?;
+    mb.func("write_index", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let i = b.let_val("i", u64v(0))?;
+        let states = b.let_val(
+            "states",
+            StagedVal::array(
+                words_ty(1),
+                vec![
+                    StagedVal::fill(u64v(0xab00), 1),
+                    StagedVal::fill(u64v(0xcd00), 1),
+                ],
+            )?,
+        )?;
+        let raw = b.call(
+            "change",
+            vec![
+                StagedArg::local_ref(&i),
+                StagedArg::value(u64v(1)),
+                StagedArg::value(u64v(42)),
+            ],
+        )?;
+        state::write(
+            &mut b,
+            states.place().index(i.get())?,
+            Leaf::new(1, 0, 0, 8)?,
+            raw,
+        )?;
+        let word = |n| states.get().index(u64v(n))?.index(u64v(0));
+        b.ret(
+            i.get()
+                .shift_left(u32v(32))?
+                .bit_or(word(0)?.shift_left(u32v(16))?)?
+                .bit_or(word(1)?)?,
+        )
+    })?;
+    mb.func("checked_tuple", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let pair = |v, ok| StagedVal::tuple(vec![u64v(v), StagedVal::bool(ok)]);
+        let input = b.let_val("input", pair(7, true))?;
+        let result = b.unwrap_ok("checked", input.get(), |f| f.ret(u64v(0)))?;
+        b.assign(input.place(), pair(99, false))?;
+        b.ret(result)
+    })?;
+    mb.func("shared_word", u64_ty(), false, |fb| {
+        let mut b = fb.body();
+        let x = b.let_val("x", u64v(7))?;
+        let later = b.call(
+            "change",
+            vec![
+                StagedArg::local_ref(&x),
+                StagedArg::value(u64v(1)),
+                StagedArg::value(u64v(42)),
+            ],
+        )?;
+        let packed = state::pack(
+            &mut b,
+            1,
+            vec![
+                (Leaf::new(1, 0, 0, 8)?, x.get()),
+                (Leaf::new(1, 0, 8, 8)?, later),
+            ],
+        )?;
+        let word = b.let_val("word", packed.index(u64v(0))?)?;
+        b.ret(x.get().shift_left(u32v(16))?.bit_or(word.get())?)
+    })?;
+    let mut cases = vec![
+        ("write_index", 0x0001_ab2a_cd00u64),
+        ("checked_tuple", 7),
+        ("shared_word", 0x71_2a07),
+    ];
+    for (name, n, width) in [
+        ("mask_one", 1, 64),
+        ("mask_two", 2, 128),
+        ("mask_three", 3, 192),
+        ("mask_past", 4, u32::MAX),
+    ] {
+        mb.func(name, u64_ty(), false, |fb| {
+            let mut b = fb.body();
+            let c = Carrier::new(n)?;
+            let mask = c.mask_dyn(&mut b, u32v(width))?;
+            let mut words = carrier_words(c, &mask)?.into_iter();
+            let first = words.next().unwrap();
+            b.ret(words.try_fold(first, StagedVal::bit_and)?)
+        })?;
+        cases.push((name, u64::MAX));
+    }
+    let m = mb.finish()?;
+    let dir = scratch("direct-snapshots");
+    let mut rust = format!(
+        "#![allow(unused, unreachable_code)]\nmod m {{ {} }}\nfn main() {{\n",
+        rust_source(&m)
+    );
+    let mut cpp = String::from("int main() {\n");
+    let mut want = Vec::new();
+    let opt = optimize(&m);
+    for (name, expected) in cases {
+        for module in [&m, &opt] {
+            assert_eq!(
+                call_u64(&Interp::new(module).unwrap(), name, &mut []),
+                expected,
+                "{name}"
+            );
+        }
+        rust.push_str(&format!("println!(\"{{}}\",m::{name}());\n"));
+        cpp.push_str(&format!(
+            "printf(\"%llu\\n\",(unsigned long long)m_{name}());\n"
+        ));
+        want.push(expected.to_string());
+    }
+    let rs = dir.join("snapshots.rs");
+    std::fs::write(&rs, format!("{rust}}}")).unwrap();
+    assert_eq!(
+        compile_and_run_rust(&rs, &dir.join("snapshots"))
+            .lines()
+            .collect::<Vec<_>>(),
+        want
+    );
+    #[cfg(unix)]
+    for (dialect, tag) in [(Dialect::Cuda, "cuda"), (Dialect::Msl, "msl")] {
+        let src = format!("{}\n{cpp}}}", harness::host_source(&m, dialect));
+        assert_eq!(harness::compile_and_run_cpp(&dir, tag, &src), want, "{tag}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
 }
