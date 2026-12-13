@@ -14,6 +14,7 @@ use std::rc::Rc;
 use warpspec_sema::STANDARD_OPS;
 use warpspec_sema::evaluation::Startup as Retention;
 use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
+use warpspec_sema::liveness::{Setup, setup};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
@@ -295,44 +296,46 @@ fn tableau(
     if !builds {
         return Ok(());
     }
-    // TLC builds the tableau from the SPECIFICATION's temporal conjuncts before the
-    // PROPERTYs (`Liveness.parseLiveness`), so an error in one stops it first
-    if !skip_liveness
-        && let (Some(s), Some(error)) = (
-            &cfg.spec,
-            spec_temporal
-                .iter()
-                .find_map(|t| liveness::Live::tlc_error_in(g, t.ast())),
-        )
-    {
-        return Err(Rejected::Temporal {
-            property: s.clone(),
-            error,
-        }
-        .into());
-    }
-    if let Some(SpecTemporal::Unsupported(_, why)) = spec_temporal
-        .iter()
-        .find(|t| matches!(t, SpecTemporal::Unsupported(..)))
-    {
-        bail!("{why}");
-    }
-    if skip_liveness {
-        return Ok(());
-    }
+    // a translation error in any assumption precedes a refusal to lower the assumptions
     let simulating = matches!(g.builtins.run_mode(), const_eval::RunMode::Simulate { .. });
+    let unsupported = spec_temporal.iter().find_map(|t| match t {
+        SpecTemporal::Unsupported(_, why) => Some(why),
+        SpecTemporal::Fair(_) => None,
+    });
     let mut live = liveness::Live::classifying();
     let mut whole = true;
-    for (n, d) in temporal {
-        let classified = live.property(g, n, &d.body, &None);
-        if let Some((property, error)) = live.tlc_error.take() {
-            return Err(Rejected::Temporal { property, error }.into());
-        }
-        if let Err(why) = classified {
+    for item in setup(spec_temporal, &temporal) {
+        match item {
+            Setup::Assumption(t) => {
+                if !skip_liveness
+                    && let Some(s) = &cfg.spec
+                    && let Some(error) = liveness::Live::tlc_error_in(g, t.ast())
+                {
+                    return Err(Rejected::Temporal {
+                        property: s.clone(),
+                        error,
+                    }
+                    .into());
+                }
+            }
+            Setup::Property((n, d)) => {
+                if let Some(why) = unsupported {
+                    bail!("{why}");
+                }
+                if skip_liveness {
+                    return Ok(());
+                }
+                let classified = live.property(g, n, &d.body, &None);
+                if let Some((property, error)) = live.tlc_error.take() {
+                    return Err(Rejected::Temporal { property, error }.into());
+                }
+                if let Err(why) = classified {
             if simulating {
                 bail!("{why}");
             }
             whole = false;
+        }
+            }
         }
     }
     // ModelChecker rejects zero liveness checkers. Simulator still checks
@@ -349,9 +352,7 @@ fn tableau(
             .unwrap_or_else(|| "SPECIFICATION".to_string());
         return Err(Rejected::Temporal {
             property: prop,
-            error: liveness::TableauError::Eval(
-                "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.".into(),
-            ),
+            error: liveness::TableauError::Eval(warpspec_sema::liveness::DNF_ERROR.into()),
         }
         .into());
     }

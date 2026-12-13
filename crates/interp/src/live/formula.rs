@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use warpspec_sema::level::LevelSemantics;
+use warpspec_sema::liveness::{self, Form, Property, Setup};
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{
     self, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape, TableauError, TemporalCheck,
@@ -390,36 +391,6 @@ fn split_prop<'p>(
             .unwrap_or(name)
     };
     match e {
-        // `LabelNode` is not an `OpApplNode` in TLC: do not hoist `[]P` or split `/\`
-        Expr::Label(inner) => {
-            match crate::level::bound(&prog.ops, inner, env) {
-                Level::Constant | Level::State => {
-                    if !skip {
-                        out.init_props.push(ScopedProp {
-                            name: name.to_string(),
-                            property: property.to_string(),
-                            expr: inner,
-                            env: env.clone(),
-                        });
-                    } else {
-                        *skipped = true;
-                    }
-                }
-                Level::Temporal => {
-                    if !skip {
-                        out.temporal.push(ScopedTemporal {
-                            property: property.to_string(),
-                            expr: inner,
-                            env: env.clone(),
-                        });
-                    } else {
-                        *skipped = true;
-                    }
-                }
-                Level::Action => return Err(action_level_error(name)),
-            }
-            return Ok(());
-        }
         Expr::Let(g, body) => {
             let next = let_frame(g, env, LetFrom::Expression);
             return split_prop(m, property, name, whole, body, &next, skip, out, skipped, d);
@@ -660,43 +631,6 @@ fn split_prop<'p>(
                 _ => {}
             }
         }
-        Expr::Temporal(Temporal::Always, xs) if xs.len() == 1 => {
-            match &xs[0] {
-                Expr::SquareAct(..) => {
-                    if !skip {
-                        out.action_props.push(ScopedProp {
-                            name: name.to_string(),
-                            property: property.to_string(),
-                            expr: &xs[0],
-                            env: env.clone(),
-                        });
-                    } else {
-                        *skipped = true;
-                    }
-                }
-                p if crate::level::bound(&prog.ops, p, env) <= Level::State => {
-                    let by = always_expr_name(prog, name, p, env);
-                    out.invariants.push(ScopedProp {
-                        name: by,
-                        property: property.to_string(),
-                        expr: p,
-                        env: env.clone(),
-                    });
-                }
-                _ => {
-                    if !skip {
-                        out.temporal.push(ScopedTemporal {
-                            property: property.to_string(),
-                            expr: e,
-                            env: env.clone(),
-                        });
-                    } else {
-                        *skipped = true;
-                    }
-                }
-            }
-            return Ok(());
-        }
         Expr::Lit(Value::Bool(true)) => return Ok(()),
         Expr::Lit(Value::Bool(false)) => {
             return Err(Stop::Config(
@@ -705,32 +639,33 @@ fn split_prop<'p>(
         }
         _ => {}
     }
-    let _ = loc_of;
-    match crate::level::bound(&prog.ops, e, env) {
-        Level::Constant | Level::State => {
-            if !skip {
-                out.init_props.push(ScopedProp {
-                    name: name.to_string(),
-                    property: property.to_string(),
-                    expr: e,
-                    env: env.clone(),
-                });
-            } else {
-                *skipped = true;
-            }
-        }
-        Level::Temporal => {
-            if !skip {
-                out.temporal.push(ScopedTemporal {
-                    property: property.to_string(),
-                    expr: e,
-                    env: env.clone(),
-                });
-            } else {
-                *skipped = true;
-            }
-        }
-        Level::Action => return Err(action_level_error(name)),
+    let (node, form) = match e {
+        Expr::Label(inner) => (&**inner, Form::Other),
+        Expr::Temporal(Temporal::Always, xs) if xs.len() == 1 => match &xs[0] {
+            step @ Expr::SquareAct(..) => (e, Form::Square(step)),
+            p => (e, Form::Always(p)),
+        },
+        _ => (e, Form::Other),
+    };
+    let scoped = |name: String, expr| ScopedProp {
+        name,
+        property: property.to_string(),
+        expr,
+        env: env.clone(),
+    };
+    match liveness::classify(node, form, |x| crate::level::bound(&prog.ops, x, env)) {
+        Property::Invariant(p) => out
+            .invariants
+            .push(scoped(always_expr_name(prog, name, p, env), p)),
+        Property::BareAction => return Err(action_level_error(name)),
+        _ if skip => *skipped = true,
+        Property::Initial(p) => out.init_props.push(scoped(name.to_string(), p)),
+        Property::Step(p) => out.action_props.push(scoped(name.to_string(), p)),
+        Property::Temporal(expr) => out.temporal.push(ScopedTemporal {
+            property: property.to_string(),
+            expr,
+            env: env.clone(),
+        }),
     }
     Ok(())
 }
@@ -1251,19 +1186,15 @@ impl<'m, 'p> Build<'m, 'p> {
     fn plan(mut self, temporal: &[ScopedTemporal<'p>]) -> Result<Option<Plan<'p>>, PlanError> {
         let m = self.host.m;
         let prog = m.prog;
-        for part in temporal {
-            let f = Translator::new(&self.host, &mut self.atoms).formula(
-                &part.property,
-                part.expr,
-                &part.env,
-            )?;
-            self.temporal.push((part.property.clone(), f));
-        }
         let (mut fair, mut assume) = (Vec::new(), Vec::new());
-        {
+        for item in liveness::setup(&prog.fairness, temporal) {
             let mut tr = Translator::new(&self.host, &mut self.atoms);
-            for f in &prog.fairness {
-                tr.fairness(f, &None, &mut fair, &mut assume)?;
+            match item {
+                Setup::Assumption(f) => tr.fairness(f, &None, &mut fair, &mut assume)?,
+                Setup::Property(part) => {
+                    let f = tr.formula(&part.property, part.expr, &part.env)?;
+                    self.temporal.push((part.property.clone(), f));
+                }
             }
         }
         if assume.iter().any(Tf::has_illegal_step) {
@@ -1302,16 +1233,14 @@ impl<'m, 'p> Build<'m, 'p> {
         }
         // TLC expands each SF into a 2-way disjunction in DNF using 32-bit int counts, so 31
         // or more SF conjuncts overflow 2^31 > i32::MAX and TLC exits 255
-        if plan.fair.iter().filter(|f| f.strong).count() >= 31 {
+        if liveness::dnf_overflow(plan.fair.iter().filter(|f| f.strong).count()) {
             let property = temporal
                 .first()
                 .map(|t| t.property.clone())
                 .unwrap_or_else(|| "SPECIFICATION".to_string());
             return Err(PlanError::Temporal {
                 property,
-                error: TableauError::Eval(
-                    "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.".into(),
-                ),
+                error: TableauError::Eval(liveness::DNF_ERROR.into()),
             });
         }
         if prog.view.is_some()

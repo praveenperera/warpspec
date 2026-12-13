@@ -3205,6 +3205,7 @@ impl<'a> Gen<'a> {
         depth: usize,
     ) -> Result<(), SpecRefusal> {
         use SpecRefusal::{Config, Unsupported};
+        use warpspec_sema::liveness::{SpecBox, spec_box};
         if depth > SPEC_DEPTH {
             return Err(Unsupported(format!(
                 "SPECIFICATION nests calls past {SPEC_DEPTH}"
@@ -3243,50 +3244,42 @@ impl<'a> Gen<'a> {
                 );
                 walk(body, &self.bind_let(env, defs), parts)
             }
-            Ast::Temporal("[]", xs) => match &xs[0] {
-                Ast::BoxAction(n, _) => {
-                    if parts.next.is_some() {
-                        // TLC's TLC_CANT_HANDLE_TOO_MANY_NEXT_STATE_RELS
-                        return Err(Config(
-                            "TLC cannot handle the temporal formula with two [][Next]_vars parts"
-                                .into(),
-                        ));
+            Ast::Temporal("[]", xs) => {
+                match spec_box(&xs[0], |x| crate::level::Levels(self).sany(x, env)) {
+                    SpecBox::Next(step) => {
+                        if parts.next.is_some() {
+                            // TLC's TLC_CANT_HANDLE_TOO_MANY_NEXT_STATE_RELS
+                            return Err(Config(
+                                "TLC cannot handle the temporal formula with two [][Next]_vars parts".into(),
+                            ));
+                        }
+                        parts.next = Some((step.action, env.clone()));
+                        Ok(())
                     }
-                    parts.next = Some((n, env.clone()));
-                    Ok(())
+                    SpecBox::Invalid(x) => {
+                        let loc = self
+                            .expr_loc(x)
+                            .unwrap_or_else(|| "[]P in SPECIFICATION".into());
+                        Err(SpecRefusal::Temporal(loc))
+                    }
+                    // TLC takes `[]F` for a temporal F as a temporal conjunct and refuses one
+                    // over a state predicate as it splits the formula
+                    SpecBox::Assumption if self.spec_temporal(&xs[0], env, depth + 1) => {
+                        parts.temporal.push(SpecTemporal::Unsupported(
+                            a,
+                            "a [] of a temporal formula in SPECIFICATION".into(),
+                        ));
+                        Ok(())
+                    }
+                    _ => {
+                        parts.temporal.push(SpecTemporal::Unsupported(
+                            a,
+                            "[] of something other than [Next]_vars".into(),
+                        ));
+                        Ok(())
+                    }
                 }
-                // TLC rejects `[]P` in SPECIFICATION when `P` is a SANY `OpApplNode` at constant
-                // or state level (`SpecProcessor.processConfigSpec`,
-                // `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255). Non-`OpApplNode` operands
-                // (`LET`, labels, literals) and temporal operands go to `temporalVec`.
-                x if !matches!(
-                    x,
-                    Ast::Num(_) | Ast::Str(_) | Ast::At | Ast::Label(_) | Ast::Let(..)
-                ) && crate::level::Levels(self).sany(x, env)
-                    <= warpspec_sema::level::Level::State =>
-                {
-                    let loc = self
-                        .expr_loc(x)
-                        .unwrap_or_else(|| "[]P in SPECIFICATION".into());
-                    Err(SpecRefusal::Temporal(loc))
-                }
-                // TLC takes `[]F` for a temporal F as a temporal conjunct and refuses one
-                // over a state predicate as it splits the formula
-                x if self.spec_temporal(x, env, depth + 1) => {
-                    parts.temporal.push(SpecTemporal::Unsupported(
-                        a,
-                        "a [] of a temporal formula in SPECIFICATION".into(),
-                    ));
-                    Ok(())
-                }
-                _ => {
-                    parts.temporal.push(SpecTemporal::Unsupported(
-                        a,
-                        "[] of something other than [Next]_vars".into(),
-                    ));
-                    Ok(())
-                }
-            },
+            }
             // ENABLED makes a state predicate, which TLC conjoins into Init
             Ast::Temporal("ENABLED", _) => init(a, env, parts),
             // an action outside [][Next]_v, as `x' = 0` is
@@ -3365,11 +3358,7 @@ impl<'a> Gen<'a> {
             return false;
         }
         match a {
-            Ast::Temporal("WF" | "SF", _) => true,
-            Ast::Temporal("<>", xs) => matches!(
-                xs.as_slice(),
-                [Ast::Temporal("[]", ys)] if matches!(ys.as_slice(), [Ast::BoxAction(..)])
-            ),
+            Ast::Temporal(..) => warpspec_sema::liveness::fairness(a).is_some(),
             Ast::Label(x) => self.spec_fairness(x, env, depth + 1),
             Ast::And(xs) => xs.iter().all(|x| self.spec_fairness(x, env, depth + 1)),
             Ast::Quant(_, _, body) => self.spec_fairness(body, env, depth + 1),

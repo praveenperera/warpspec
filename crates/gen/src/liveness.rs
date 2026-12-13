@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::level::LevelSemantics;
+use warpspec_sema::liveness::{self, Property, Setup, always_name};
 use warpspec_syntax::lower::{Ast, Bound};
 use warpspec_tableau::frontend::{
     self, Atoms, ConstValue, HostAtoms, PlanInput, PropertyHost, Shape, Translator,
@@ -331,18 +332,6 @@ pub fn conjunct_name(g: &Gen<'_>, property: &str, a: &Ast) -> R<String> {
         )
         .into()
     })
-}
-
-/// The name TLC reports a violated `[]p` by: p itself when p is a bare name, one step only,
-/// be it a definition, variable, constant, operator parameter, LET or bound name, or TRUE and
-/// FALSE, else `by`, the name the `[]` was reached under
-pub fn always_name<'s>(by: &'s str, p: &'s Ast) -> &'s str {
-    match p {
-        Ast::Ident(n) => n,
-        Ast::Bool(true) => "TRUE",
-        Ast::Bool(false) => "FALSE",
-        _ => by,
-    }
 }
 
 /// How a formula reads the behavior, as the tableau sorts it: a level with a constant taken
@@ -1245,10 +1234,10 @@ impl<'a> Live<'a> {
                 .iter()
                 .any(|x| Self::temporal_conjunct_in(g, x, env, depth + 1)),
             Ast::Quant(true, _, body) => Self::temporal_conjunct_in(g, body, env, depth + 1),
-            Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
-                Ast::BoxAction(..) => false,
-                p => Self::bound(g, p, env) != Level::State,
-            },
+            Ast::Temporal("[]", _) => matches!(
+                liveness::property(a, |x| crate::level::Levels(g).bound(x, env)),
+                Property::Temporal(_)
+            ),
             _ => match Self::unfold_config(g, a, env) {
                 Ok(Some((b, e))) => Self::temporal_conjunct_in(g, b, &e, depth + 1),
                 _ => true,
@@ -1323,7 +1312,6 @@ impl<'a> Live<'a> {
             )
             .into());
         }
-        let level = Self::bound(g, a, env);
         match a {
             // TLC names each conjunct by where it is written (SpecProcessor.processConfigProps)
             Ast::And(xs) => {
@@ -1344,7 +1332,7 @@ impl<'a> Live<'a> {
                     }
                     return Ok(());
                 }
-                Err(m) if level == Level::Temporal => {
+                Err(m) if Self::bound(g, a, env) == Level::Temporal => {
                     // TLC computes the domain as it builds the tableau, and stops on its error
                     if m.is_tlc_error() {
                         self.tlc_error
@@ -1383,24 +1371,17 @@ impl<'a> Live<'a> {
             }
         }
         let by = at.by.as_str();
-        if self.split == Split::SafetyOnly {
-            if let Ast::Temporal("[]", xs) = a
-                && let [p] = xs.as_slice()
-                && Self::bound(g, p, env) == Level::State
-            {
-                self.always(by, p, env);
-            }
-            return Ok(());
-        }
-        match level {
-            Level::State => {
+        match liveness::property(a, |x| crate::level::Levels(g).bound(x, env)) {
+            Property::Invariant(p) => self.always(by, p, env),
+            _ if self.split == Split::SafetyOnly => return Ok(()),
+            Property::Initial(a) => {
                 let k =
                     self.state_atom(AtomKind::Pred(a), env, format!("{name}: initial predicate"));
                 self.inits.push((by.to_string(), k));
             }
             // TLC refuses an action-level PROPERTY conjunct as it reads the cfg
             // (SpecProcessor.processConfigProps, TLC_CONFIG_PROPERTY_ACTION_LEVEL*)
-            Level::Action => {
+            Property::BareAction => {
                 let loc = conjunct_name(g, name, a)?;
                 let advice = match a {
                     Ast::BoxAction(..) => format!(
@@ -1430,21 +1411,18 @@ impl<'a> Live<'a> {
                 )
                 .into());
             }
-            Level::Temporal => match a {
-                Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
-                    Ast::BoxAction(act, v) => {
-                        let k = self.step_atom(
-                            AtomKind::Implied { act, sub: v },
-                            env,
-                            format!("{name}: [A]_v"),
-                        );
-                        self.actions.push((by.to_string(), k));
-                    }
-                    p if Self::bound(g, p, env) == Level::State => self.always(by, p, env),
-                    _ => self.temporal_conjunct(g, name, a, env)?,
-                },
-                _ => self.temporal_conjunct(g, name, a, env)?,
-            },
+            Property::Step(step) => {
+                let k = self.step_atom(
+                    AtomKind::Implied {
+                        act: step.action,
+                        sub: step.subscript,
+                    },
+                    env,
+                    format!("{name}: [A]_v"),
+                );
+                self.actions.push((by.to_string(), k));
+            }
+            Property::Temporal(a) => self.temporal_conjunct(g, name, a, env)?,
         }
         Ok(())
     }
@@ -1475,14 +1453,11 @@ impl<'a> Live<'a> {
     /// stops TLC at startup, whatever the search would meet; one in the fairness is named by
     /// the SPECIFICATION `spec`, as the tableau's translation names it
     pub fn setup(&self, g: &Gen<'a>, spec: &str) -> Result<(), SetupStop> {
-        if self.temporal.is_empty() {
-            return Ok(());
-        }
-        for (a, env) in &self.fair_src {
-            setup_walk(g, spec, a, env, 0)?;
-        }
-        for t in &self.temporal {
-            setup_walk(g, &t.name, t.src, &t.env, 0)?;
+        for item in liveness::setup(&self.fair_src, &self.temporal) {
+            match item {
+                Setup::Assumption((a, env)) => setup_walk(g, spec, a, env, 0)?,
+                Setup::Property(t) => setup_walk(g, &t.name, t.src, &t.env, 0)?,
+            };
         }
         Ok(())
     }
@@ -1853,11 +1828,11 @@ impl<'a> Live<'a> {
             if tr.fairness(a, &env, &mut fair, &mut assume).is_err() {
                 break;
             }
-            if fair.iter().filter(|f| f.strong).count() >= 31 {
+            if liveness::dnf_overflow(fair.iter().filter(|f| f.strong).count()) {
                 return true;
             }
         }
-        fair.iter().filter(|f| f.strong).count() >= 31
+        liveness::dnf_overflow(fair.iter().filter(|f| f.strong).count())
     }
 
     /// The liveness section, staged over the layout `g` now has
