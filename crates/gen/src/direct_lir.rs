@@ -8,7 +8,7 @@ mod runtime;
 mod scalar;
 use crate::{
     Args, InitStop, Model, Slot,
-    emit::{self, FaultStage},
+    emit::{self, Body as Mode, FaultStage, SlotEnd, SlotStep},
     stage,
 };
 use clap::Parser;
@@ -265,7 +265,7 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
             )?)
         })?;
     }
-    if let Some(plan) = m.canon.as_ref().filter(|_| !m.interned.is_empty()) {
+    if let Some(plan) = m.canon.as_ref().filter(|p| p.checks_orbit()) {
         crate::sym::direct::orbit(&mut out, words, plan)?;
     }
     for mode in [Mode::Build, Mode::Fault] {
@@ -434,12 +434,6 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
     out.finish()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Build,
-    Fault,
-}
-
 fn slot(
     b: &mut BlockBuilder<'_, '_>,
     m: &Model,
@@ -449,7 +443,7 @@ fn slot(
     mode: Mode,
     cursor: Option<&StagedLocal>,
 ) -> R<()> {
-    let plan = emit::slot_checks(m, sl);
+    let plan = emit::slot_checks(m, sl, mode);
     let mult = &sl.copies;
     let mut v = Values::with_cursor(cursor.map(StagedLocal::get)).extend(
         b,
@@ -523,12 +517,6 @@ fn slot(
             b.ret(packed(abi::BuildOutcome::Overflow)?)
         })
     };
-    if sl.cx.probe {
-        for (i, (c, k)) in sl.cx.checks.iter().enumerate() {
-            stop(b, c, *k, emit::check_site(sl, i, *k), FaultStage::Next)?;
-        }
-        return b.ret(Val::u32(disabled));
-    }
     let prune = |b: &mut BlockBuilder<'_, '_>, c: &stage::Cond| {
         b.guard(v.check(c)?, |b| {
             b.ret(if mode == Mode::Fault {
@@ -538,107 +526,84 @@ fn slot(
             })
         })
     };
-    let group = |b: &mut BlockBuilder<'_, '_>, stops: Vec<emit::Stop>, prunes: Vec<stage::Cond>| {
-        for (c, k, site, stage) in stops {
-            stop(b, &c, k, site, stage)?;
-        }
-        for c in prunes {
-            prune(b, &c)?;
-        }
-        Ok(())
-    };
-    group(b, plan.stops_next, plan.cons)?;
-    group(b, plan.pre_constraint, vec![])?;
-    if let Some(c) = &sl.constraint {
-        for (cond, k) in &c.checks {
-            stop(
-                b,
-                cond,
-                *k,
-                stage::generated_site_of(k.stopping()),
-                FaultStage::Constraint,
-            )?;
-        }
-        prune(b, &c.holds)?;
-    }
-    group(b, plan.stops_action, plan.action_cons)?;
-    let check_orbit = m.canon.is_some() && !m.interned.is_empty();
-    if let Some(rt) = m.rt.as_ref().filter(|_| plan.rt_constraint) {
-        group(b, plan.ovf, vec![])?;
-        write(b, t, &v, &sl.writes)?;
-        let c = rt
-            .constraint
-            .as_ref()
-            .ok_or_else(|| BuildError::InvalidMeta("missing runtime constraint".into()))?;
-        let roots: Vec<_> = c
-            .checks
-            .iter()
-            .map(|(x, _)| x.as_str())
-            .chain(c.effects.iter().map(String::as_str))
-            .chain((mode == Mode::Build).then_some(c.holds.as_str()))
-            .collect();
-        let cv = Values::transition(b, t.get(), Some(t.get()), &emit::needed(&c.stmts, &roots))?;
-        for (ok, kind) in &c.checks {
-            b.guard(cv.cond(ok)?, |b| {
-                if mode == Mode::Fault {
-                    return b.ret(Val::u32(
-                        abi::FaultKind::new(emit::fault_cause(*kind), FaultStage::Constraint)
-                            .to_code(),
-                    ));
+    for step in plan.steps {
+        match step {
+            SlotStep::Stops(xs) => {
+                for (c, k, site, stage) in xs {
+                    stop(b, &c, k, site, stage)?;
                 }
-                b.assign(
-                    t.place().index(Val::u64(0))?,
-                    Val::u64(stage::generated_site_of(kind.stopping())),
-                )?;
-                b.ret(packed(abi::BuildOutcome::Overflow)?)
-            })?;
-        }
-        if mode == Mode::Build {
-            b.guard(cv.cond(&c.holds)?, |b| {
-                if rt.invariants.iter().any(|xs| !xs.is_empty()) {
-                    b.call_stmt("invariants_hold", vec![Arg::local_ref(t)])?;
-                }
-                b.ret(packed(abi::BuildOutcome::Constrained)?)
-            })?;
-        }
-        group(b, plan.stops_fp, plan.fp_cons)?;
-    } else {
-        group(b, plan.stops_fp, plan.fp_cons)?;
-        group(b, plan.ovf, vec![])?;
-        if mode == Mode::Build || check_orbit {
-            write(b, t, &v, &sl.writes)?;
-        }
-    }
-    if check_orbit {
-        let fault = b.once("orbit", b.call("sym_fault", vec![Arg::local_ref(t)])?)?;
-        b.if_then(fault.clone().ne(Val::u32(0))?, |b| {
-            if mode == Mode::Fault {
-                return b.ret(fault);
             }
-            let site = Val::select(
-                fault.eq(Val::u32(abi::FAULT_OVERFLOW))?,
-                Val::u64(abi::NO_SITE),
-                Val::u64(abi::GENERATED_SITE),
-            )?;
-            b.assign(t.place().index(Val::u64(0))?, site)?;
-            b.ret(packed(abi::BuildOutcome::Overflow)?)
-        })?;
+            SlotStep::Prune(xs) => {
+                for c in xs {
+                    prune(b, &c)?;
+                }
+            }
+            SlotStep::Write => write(b, t, &v, &sl.writes)?,
+            SlotStep::Runtime(c, invariants) => {
+                let roots: Vec<_> = c
+                    .checks
+                    .iter()
+                    .map(|(x, _)| x.as_str())
+                    .chain(c.effects.iter().map(String::as_str))
+                    .chain((mode == Mode::Build).then_some(c.holds.as_str()))
+                    .collect();
+                let cv =
+                    Values::transition(b, t.get(), Some(t.get()), &emit::needed(&c.stmts, &roots))?;
+                for (ok, kind) in &c.checks {
+                    b.guard(cv.cond(ok)?, |b| {
+                        if mode == Mode::Fault {
+                            return b.ret(Val::u32(
+                                abi::FaultKind::new(
+                                    emit::fault_cause(*kind),
+                                    FaultStage::Constraint,
+                                )
+                                .to_code(),
+                            ));
+                        }
+                        b.assign(
+                            t.place().index(Val::u64(0))?,
+                            Val::u64(stage::generated_site_of(kind.stopping())),
+                        )?;
+                        b.ret(packed(abi::BuildOutcome::Overflow)?)
+                    })?;
+                }
+                if mode == Mode::Build {
+                    b.guard(cv.cond(&c.holds)?, |b| {
+                        if invariants {
+                            b.call_stmt("invariants_hold", vec![Arg::local_ref(t)])?;
+                        }
+                        b.ret(packed(abi::BuildOutcome::Constrained)?)
+                    })?;
+                }
+            }
+            SlotStep::Orbit => {
+                let fault = b.once("orbit", b.call("sym_fault", vec![Arg::local_ref(t)])?)?;
+                b.if_then(fault.clone().ne(Val::u32(0))?, |b| {
+                    if mode == Mode::Fault {
+                        return b.ret(fault);
+                    }
+                    let site = Val::select(
+                        fault.eq(Val::u32(abi::FAULT_OVERFLOW))?,
+                        Val::u64(abi::NO_SITE),
+                        Val::u64(abi::GENERATED_SITE),
+                    )?;
+                    b.assign(t.place().index(Val::u64(0))?, site)?;
+                    b.ret(packed(abi::BuildOutcome::Overflow)?)
+                })?;
+            }
+            SlotStep::View => {
+                b.guard(b.call("view_ok", vec![Arg::local_ref(t)])?, |b| {
+                    b.assign(t.place().index(Val::u64(0))?, Val::u64(abi::NO_SITE))?;
+                    b.ret(packed(abi::BuildOutcome::Overflow)?)
+                })?;
+            }
+        }
     }
-    let check_view = m.view.as_ref().is_some_and(|v| !v.ok.is_true());
-    if mode == Mode::Fault {
-        return b.ret(Val::u32(if plan.rt_constraint || check_view {
-            abi::FAULT_OVERFLOW
-        } else {
-            0
-        }));
-    }
-    if check_view {
-        b.guard(b.call("view_ok", vec![Arg::local_ref(t)])?, |b| {
-            b.assign(t.place().index(Val::u64(0))?, Val::u64(abi::NO_SITE))?;
-            b.ret(packed(abi::BuildOutcome::Overflow)?)
-        })?;
-    }
-    b.ret(packed(abi::BuildOutcome::Built)?)
+    b.ret(match plan.end {
+        SlotEnd::Disabled => Val::u32(disabled),
+        SlotEnd::Built => packed(abi::BuildOutcome::Built)?,
+        SlotEnd::Fault(code) => Val::u32(code),
+    })
 }
 
 fn write(

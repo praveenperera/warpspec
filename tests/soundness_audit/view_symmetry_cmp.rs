@@ -44,7 +44,6 @@ fn check_matrix(
     compact_want: &Tlc,
 ) {
     let (spec, conf) = write_spec(dir, name, tla, cfg);
-    let spill = dir.join(format!("spill_{name}"));
 
     // 1. --cpu-backend interp
     let (code, v) = check_with(
@@ -55,24 +54,38 @@ fn check_matrix(
     );
     assert_report(&format!("{name} interp"), code, v, tier0_want);
 
-    // 2. AUTO_COLD (default backend, cold check with tier 0 enabled)
-    let (code, v) = check_with(
-        &spec,
-        &conf,
-        &["--cpu-backend", AUTO_COLD, "--no-cache"],
-        &[],
+    check_auto_and_compiled(
+        dir,
+        name,
+        (&spec, &conf),
+        tier0_want,
+        compiled_want,
+        compact_want,
     );
-    assert_report(&format!("{name} auto-cold"), code, v, tier0_want);
+}
+
+fn check_auto_and_compiled(
+    dir: &Path,
+    name: &str,
+    (spec, conf): (&Path, &Path),
+    cold: &Tlc,
+    compiled_want: &Tlc,
+    compact_want: &Tlc,
+) {
+    let spill = dir.join(format!("spill_{name}"));
+    // 2. AUTO_COLD (default backend, cold check with tier 0 enabled)
+    let (code, v) = check_with(spec, conf, &["--cpu-backend", AUTO_COLD, "--no-cache"], &[]);
+    assert_report(&format!("{name} auto-cold"), code, v, cold);
 
     // 3. Promoted auto (cold tier 0 capped at 0 states, exercising compiled -> tier-0 fallback)
     let (code, v) = check_with(
-        &spec,
-        &conf,
+        spec,
+        conf,
         &["--cpu-backend", "auto", "--no-cache"],
         &[("WARPSPEC_TIER0_MAX_STATES", "0")],
     );
     let promoted_want = if matches!(compiled_want, Tlc::Refused) {
-        tier0_want
+        cold
     } else {
         compiled_want
     };
@@ -80,15 +93,15 @@ fn check_matrix(
 
     // 4. Compiled exact: jit and rustc
     for backend in ["jit", "rustc"] {
-        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
+        let (code, v) = check_with(spec, conf, &["--cpu-backend", backend], &[]);
         assert_report(&format!("{name} {backend}"), code, v, compiled_want);
     }
 
     // 5. Compiled compact and spill: jit and rustc
     for backend in ["jit", "rustc"] {
         let (code, v) = check_with(
-            &spec,
-            &conf,
+            spec,
+            conf,
             &["--cpu-backend", backend, "--compact", "1024"],
             &[],
         );
@@ -96,8 +109,8 @@ fn check_matrix(
 
         let _ = std::fs::remove_dir_all(&spill);
         let (code, v) = check_with(
-            &spec,
-            &conf,
+            spec,
+            conf,
             &[
                 "--cpu-backend",
                 backend,
@@ -1066,4 +1079,50 @@ Next == Len(q) < 1 /\ q' = Append(q, {F, G})
             assert_report(backend, code, v, &Tlc::Stopped("runner"));
         }
     }
+}
+
+/// TLC exits 75 in Init or Next. With two variables the compiled comparison
+/// cannot establish which value TLC visits first, so it must stop without a verdict
+#[test]
+fn symmetry_interned_initial_and_ambiguous_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let walk = include_str!("../../specs/regress/SymWalk.tla");
+    let cfg = include_str!("../../specs/regress/SymWalk.cfg");
+    let init = walk
+        .replace("SymWalk", "SymInit")
+        .replace("Init == q = << >>", "Init == q = << <<F>> >>");
+    check_matrix(
+        dir.path(),
+        "SymInit",
+        &init,
+        cfg,
+        &Tlc::InitEvaluation,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+    let multi = walk
+        .replace("SymWalk", "SymMulti")
+        .replace("VARIABLE q", "VARIABLES q, x")
+        .replace("Init == q = << >>", r"Init == q = << >> /\ x = 0")
+        .replace(
+            r"Next == Grow \/ Prune",
+            r"Next == (Grow \/ Prune) /\ UNCHANGED x",
+        );
+    let fault = Tlc::Successor(75, "next_evaluation", &[serde_json::json!({"q":[],"x":0})]);
+    let (spec, conf) = write_spec(dir.path(), "SymMulti", &multi, cfg);
+    let (code, v) = check_with(
+        &spec,
+        &conf,
+        &["--cpu-backend", "interp", "--no-cache"],
+        &[],
+    );
+    assert_report("SymMulti interp", code, v, &fault);
+    check_auto_and_compiled(
+        dir.path(),
+        "SymMulti",
+        (&spec, &conf),
+        &Tlc::Stopped("runner"),
+        &Tlc::Stopped("runner"),
+        &Tlc::Stopped("runner"),
+    );
 }

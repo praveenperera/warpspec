@@ -18,6 +18,7 @@ use crate::ty::{Edge, KeySeg, Lay, Layout, Pos, Ty, clog2};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
+use warpspec_abi::FaultCause;
 
 /// A permutation of model values; points it fixes are left out
 pub type Perm = BTreeMap<String, String>;
@@ -1203,8 +1204,8 @@ fn images<'a>(
 
 /// `canon` for a SYMMETRY group, with how it walks the group
 pub struct Canon {
-    handles: Vec<Pos>,
-    sole_variable: bool,
+    handles: Vec<(String, Pos)>,
+    comparison_fault: FaultCause,
     tables: Tables,
     flat: Vec<u64>,
     group: Vec<Perm>,
@@ -1543,8 +1544,15 @@ fn plan(layout: &Layout, factors: &[Vec<Image>], flat: Vec<u64>) -> Canon {
         }
     };
     Canon {
-        handles: handles(layout).map(|(_, p)| p).collect(),
-        sole_variable: layout.vars.len() == 1,
+        handles: handles(layout)
+            .map(|(name, p)| (name.to_owned(), p))
+            .collect(),
+        // only a sole comparison is independent of SANY's variable and permutation order
+        comparison_fault: if layout.vars.len() == 1 && group.len() == 1 {
+            FaultCause::EvalError
+        } else {
+            FaultCause::UnknownError
+        },
         tables: t,
         flat,
         group,
@@ -1554,6 +1562,10 @@ fn plan(layout: &Layout, factors: &[Vec<Image>], flat: Vec<u64>) -> Canon {
 }
 
 impl Canon {
+    pub(crate) fn checks_orbit(&self) -> bool {
+        !self.handles.is_empty()
+    }
+
     pub(crate) fn source(&self) -> String {
         let Self {
             tables: t,
@@ -1563,7 +1575,7 @@ impl Canon {
             ..
         } = self;
         let group_len = group.len();
-        let interned = !t.dyns.is_empty();
+        let interned = self.checks_orbit();
 
         let mut o = String::new();
         let hex = |m: u64| format!("{m:#x}");
@@ -1949,54 +1961,50 @@ fn handles(layout: &Layout) -> impl Iterator<Item = (&str, Pos)> {
     })
 }
 
-/// Initial states bypass the successor builder. Check them in a separate arena so
-/// interning images cannot change the ids the seed must reproduce
-pub fn check_initial(
-    layout: &Layout,
-    init: &[Vec<u64>],
-    seed: &crate::stage::dynv::Prelude,
-    gens: &[Perm],
-) -> R<()> {
-    use warpspec_intern::gm;
-    let model = gm::Model::with_order(seed.order.clone());
-    let a = model.get(|a| {
-        for (op, want) in &seed.ops {
-            gm::expect(gm::seed_op(a, op), *want);
-        }
-    });
-    let perms: Vec<_> = group(gens)?
-        .iter()
-        .map(|p| {
-            let pairs: Vec<_> = p.iter().map(|(x, y)| (x.as_str(), y.as_str())).collect();
-            gm::perm_named(a, &pairs)
-        })
-        .collect();
-    for (name, pos) in handles(layout) {
-        for s in init {
-            if gm::orbit_ok(a, (s[pos.w] >> pos.off) as u32, &perms) != (true, true) {
-                return Err(format!(
-                    "{name}: SYMMETRY cannot compare the initial value's symmetric images in TLC"
-                )
-                .into());
+impl Canon {
+    /// Initial states bypass the successor builder. Check them in a separate arena so
+    /// interning images cannot change the ids the seed must reproduce
+    pub(crate) fn check_initial(
+        &self,
+        init: &[Vec<u64>],
+        seed: &crate::stage::dynv::Prelude,
+    ) -> R<()> {
+        use warpspec_intern::gm;
+        let model = gm::Model::with_order(seed.order.clone());
+        let a = model.get(|a| {
+            for (op, want) in &seed.ops {
+                gm::expect(gm::seed_op(a, op), *want);
+            }
+        });
+        let perms: Vec<_> = self
+            .group
+            .iter()
+            .map(|p| {
+                let pairs: Vec<_> = p.iter().map(|(x, y)| (x.as_str(), y.as_str())).collect();
+                gm::perm_named(a, &pairs)
+            })
+            .collect();
+        for (name, pos) in &self.handles {
+            for s in init {
+                if gm::orbit_ok(a, (s[pos.w] >> pos.off) as u32, &perms) != (true, true) {
+                    return Err(format!(
+                        "{name}: SYMMETRY cannot compare the initial value's symmetric images in TLC"
+                    )
+                    .into());
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
-
 /// The tables and code that permute the handles a state holds into the interned arena:
 /// each group element's permutation, built in the arena once, and `sym_dyn`, the handles'
 /// images in word `g` of element `k`'s image. An image the arena cannot build stops the run
 fn dyn_src(plan: &Canon, t: &Tables, group: &[Perm]) -> String {
     let mut o = String::new();
-    // only a sole comparison is independent of SANY's variable and permutation order
-    let fault = if plan.sole_variable && group.len() == 1 {
-        "FAULT_EVAL"
-    } else {
-        "FAULT_EVAL | FAULT_UNKNOWN"
-    };
+    let fault = plan.comparison_fault.to_base_code();
     writeln!(o, "fn sym_fault(s: &State) -> u32 {{").unwrap();
-    for Pos { w, off, .. } in &plan.handles {
+    for (_, Pos { w, off, .. }) in &plan.handles {
         writeln!(o, "    let (comparable, built) = gm::orbit_ok(arena(), (s[{w}] >> {off}) as u32, sym_perms());
     if !built {{
         if !comparable {{ return FAULT_EVAL | FAULT_UNKNOWN; }}
@@ -2007,7 +2015,7 @@ fn dyn_src(plan: &Canon, t: &Tables, group: &[Perm]) -> String {
     o.push_str("    0\n}\n");
     // equal handles name the same value, so only packed bits can decide the final tie
     o.push_str("fn sym_less(left: u64, right: u64, w: usize) -> bool {\n");
-    for Pos { w, off, .. } in &plan.handles {
+    for (_, Pos { w, off, .. }) in &plan.handles {
         writeln!(
             o,
             "    if w == {w} {{

@@ -2769,6 +2769,13 @@ pub enum Bind<'a> {
     At(ExceptVal<'a>),
 }
 
+/// The outer representation does not prove that functions inside a key were forced
+#[derive(Clone, Copy)]
+enum BoundRep {
+    Set(SetRep),
+    EvaluatedBag,
+}
+
 pub struct Frame<'a> {
     instance: InstanceRole,
     name: String,
@@ -2781,8 +2788,7 @@ pub struct Frame<'a> {
     id: u64,
     /// Cached function bindings reachable in a `Bind::Val` value
     origins: OriginTree,
-    /// Known TLC set representation of a `Bind::Val` set binding, if any
-    set_rep: Option<SetRep>,
+    rep: Option<BoundRep>,
 }
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
@@ -3216,7 +3222,7 @@ fn bind_at_val<'a>(env: &Env<'a>, v: V, owed: ObligationSet) -> Env<'a> {
         up: env.clone(),
         id,
         origins: OriginTree::default(),
-        set_rep: None,
+        rep: None,
     }))
 }
 
@@ -3225,7 +3231,7 @@ fn bind_with_meta<'a>(
     name: &str,
     b: Carried<Bind<'a>>,
     origins: OriginTree,
-    set_rep: Option<SetRep>,
+    rep: Option<BoundRep>,
     written: Option<Rc<[CV]>>,
     instance: InstanceRole,
 ) -> Env<'a> {
@@ -3241,7 +3247,7 @@ fn bind_with_meta<'a>(
         up: env.clone(),
         id,
         origins,
-        set_rep,
+        rep,
     }))
 }
 
@@ -20482,7 +20488,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         name,
                         value.map(Bind::Val),
                         OriginTree::default(),
-                        None,
+                        Some(BoundRep::EvaluatedBag),
                         None,
                         InstanceRole::Plain,
                     );
@@ -22382,7 +22388,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 &b.names[gi],
                 lowered(Bind::Val(x), Some(owed)),
                 x_orig,
-                set_rep,
+                set_rep.map(BoundRep::Set),
                 written,
                 InstanceRole::Plain,
             );
@@ -24036,10 +24042,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 continue;
             }
             let keep = bv(&keep)?;
-            let raw = w.up(&format!("({})", self.encode(cx, elem, &x)?));
+            let raw = self.encode(cx, elem, &x)?;
+            let kept = w.up(&format!("(if {keep} {{ {raw} }} else {{ 0u64 }})"));
             let at = format!("(({lw} + {ew} * {n}) as u32)");
-            let placed = w.shl_dyn(&raw, &at);
-            let term = format!("if {keep} {{ {placed} }} else {{ {} }}", w.zero());
+            let term = w.shl_dyn(&kept, &at);
             body = self.t(cx, &w.ty(), w.or(&body, &term));
             n = self.t(cx, "u64", format!("{n} + (({keep}) as u64)"));
         }
@@ -24269,16 +24275,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let body = self.t(cx, &w.ty(), w.and(&w.shr_dyn(&w.shr(c, lw), &from), &kept));
         let _ = cap;
         let k_up = w.up(&k);
-        let some = w.or(&w.shl(&body, lw), &k_up);
-        Ok(V::Seq(
-            t.clone(),
-            self.t(
-                cx,
-                &w.ty(),
-                format!("if {k} == 0 {{ {} }} else {{ {some} }}", w.zero()),
-            ),
-            Repr::Tuple,
-        ))
+        // the mask already clears the entire body when the result is empty
+        let packed = w.or(&w.shl(&body, lw), &k_up);
+        Ok(V::Seq(t.clone(), self.t(cx, &w.ty(), packed), Repr::Tuple))
     }
 
     /// An enum of records, or of functions, as a record or function of its per-key values, so
@@ -25490,7 +25489,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                     &b.names[0],
                                     lowered(Bind::Val(x), Some(&member_owed)),
                                     origins,
-                                    mrep,
+                                    mrep.map(BoundRep::Set),
                                     written,
                                     InstanceRole::Plain,
                                 );
@@ -29228,6 +29227,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return self.fn_dom_rep_at(cx, &cur_env, cur, depth);
                 };
                 if let Some(fr) = lookup_frame(&cur_env, n) {
+                    // checking counts forces the outer bag, not the functions in its domain
+                    if matches!(fr.rep, Some(BoundRep::EvaluatedBag)) {
+                        return Some(SetRep::EnumOrInterval);
+                    }
                     match fr.b.value() {
                         Bind::Val(v) => {
                             return match v {
@@ -29380,7 +29383,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             if let Some(fr) = lookup_frame(&env, n) {
                 if matches!(fr.b.value(), Bind::Val(_)) {
-                    return fr.set_rep;
+                    return match fr.rep {
+                        Some(BoundRep::Set(rep)) => Some(rep),
+                        Some(BoundRep::EvaluatedBag) | None => None,
+                    };
                 }
             } else {
                 let r = self.resolve_subst(n)?;

@@ -170,6 +170,7 @@ impl Operands<'_> {
         if self.take("if ") {
             self.expr(0, depth)?;
             self.expect("{")?;
+            let arms = self.ops.len();
             self.expr(0, depth)?;
             self.expect("}")?;
             self.expect("else")?;
@@ -179,6 +180,10 @@ impl Operands<'_> {
             } else if self.rest.trim_start().starts_with("if ") {
                 self.expr(0, depth)?;
             } else {
+                return Err(());
+            }
+            // wide operations emit statements before the select can guard them
+            if self.ops[arms..].iter().any(|op| matches!(op, Op::Wide(..))) {
                 return Err(());
             }
             return self.push(Op::Select);
@@ -405,6 +410,22 @@ impl AsRef<str> for Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_statements_cannot_escape_select_arms() {
+        let _scope = scope();
+        register("invert".into(), Op::Wide(3, Wide::Not));
+        assert_eq!(
+            parse("invert([0u64; 3])").unwrap().last(),
+            Some(&Op::Wide(3, Wide::Not))
+        );
+        for expr in [
+            "if false { invert([0u64; 3]) } else { [0u64; 3] }",
+            "if true { [0u64; 3] } else if false { [0u64; 3] } else { invert([0u64; 3]) }",
+        ] {
+            assert_eq!(parse(expr), None);
+        }
+    }
 
     #[test]
     fn nested_loop_operands_retain_their_owners() {

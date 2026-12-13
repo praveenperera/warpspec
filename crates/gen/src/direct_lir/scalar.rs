@@ -145,7 +145,8 @@ impl Values {
     fn eval(&self, ops: &[Op], ty: Ty, mut block: Option<&mut BlockBuilder<'_, '_>>) -> R<Val> {
         let mut stack = Vec::new();
         let pop = |s: &mut Vec<Operand>| s.pop().ok_or_else(|| unsupported("scalar arity"));
-        for &op in ops {
+        for (index, &op) in ops.iter().enumerate() {
+            let default = matches!(ops.get(index + 1), Some(Op::Cast(_))).then_some(Int::I32);
             let v = match op {
                 Op::Temp(t) => self.get(t)?,
                 Op::Array(n) => {
@@ -206,10 +207,15 @@ impl Values {
                     continue;
                 }
                 Op::Number(n, Some(i)) => Val::try_int(i, n)?,
-                Op::Cast(i) => pop(&mut stack)?.resolve(Some(Int::I32))?.cast(i)?,
+                Op::Cast(i) => match pop(&mut stack)? {
+                    Operand::Literal(n) if n < 0 && !i.signed() => {
+                        Val::try_int(Int::I32, n)?.cast(i)?
+                    }
+                    operand => operand.resolve(Some(i))?.cast(i)?,
+                },
                 Op::Select => {
                     let no = pop(&mut stack)?;
-                    let (yes, no) = pop(&mut stack)?.pair(no)?;
+                    let (yes, no) = pop(&mut stack)?.pair(no, default)?;
                     Val::select(pop(&mut stack)?.resolve(None)?, yes, no)?
                 }
                 Op::Not => {
@@ -244,9 +250,9 @@ impl Values {
                     let right = pop(&mut stack)?;
                     let left = pop(&mut stack)?;
                     let (x, y) = if matches!(op, BinOp::Shl | BinOp::Shr) {
-                        (left.resolve(None)?, right.resolve(Some(Int::I32))?)
+                        (left.resolve(default)?, right.resolve(Some(Int::I32))?)
                     } else {
-                        left.pair(right)?
+                        left.pair(right, default)?
                     };
                     x.binary(op, y)?
                 }
@@ -313,8 +319,8 @@ impl Operand {
             Self::Value(v) => Ok(v),
         }
     }
-    fn pair(self, right: Self) -> R<(Val, Val)> {
-        let hint = self.width().or(right.width());
+    fn pair(self, right: Self, default: Option<Int>) -> R<(Val, Val)> {
+        let hint = self.width().or(right.width()).or(default);
         Ok((self.resolve(hint)?, right.resolve(hint)?))
     }
 }
@@ -738,4 +744,32 @@ fn subset(b: &mut BlockBuilder<'_, '_>, sub: Val, avail: Val) -> R<Val> {
         Val::u64(0),
         out.get().bit_or(Val::u64(1 << 63))?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cast_resolves_unsuffixed_literals_at_target_width() {
+        let values = Values::default();
+        let n = Val::u64(3_000_000_000);
+        assert_eq!(
+            values.word(&Root::from("(1 + 2) as u64")).unwrap(),
+            Val::i32(1)
+                .binary(BinOp::Add, Val::i32(2))
+                .unwrap()
+                .cast(Int::U64)
+                .unwrap()
+        );
+        assert_eq!(values.word(&Root::from("3000000000 as u64")).unwrap(), n);
+        assert_eq!(
+            values.word(&Root::from("(!3000000000) as u64")).unwrap(),
+            n.bit_not().unwrap()
+        );
+        assert_eq!(
+            values.word(&Root::from("1i32 as u64")).unwrap(),
+            Val::i32(1).cast(Int::U64).unwrap()
+        );
+    }
 }

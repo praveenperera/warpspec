@@ -75,7 +75,7 @@ For ordered file writes in `Init`, `Next`, and invariants, use `--cpu-backend in
 
 An `ALIAS` can write an SVG file for each state in a counterexample. For example, `SVGSerialize(doc, "frame", TLCGet("level"))` writes `frame001.svg`, `frame002.svg`, and so on in the directory where you run the check.
 
-The CPU JIT also supports packed sets stored inside interned values, such as a sequence of sequences of sets. These models run on the CPU.
+The CPU JIT also supports packed sets stored inside interned values, such as a sequence of sequences of sets. These models run on the CPU. With `SYMMETRY`, the checker compares interned values, not their allocation order. If it cannot determine whether TLC would reach a comparison error, it stops without a verdict.
 
 ## Commands
 

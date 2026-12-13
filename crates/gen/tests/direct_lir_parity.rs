@@ -2,7 +2,7 @@ use std::{
     collections::{HashSet, VecDeque},
     fs,
 };
-use warpspec_gen::direct_lir::{lower, stage_model};
+use warpspec_gen::direct_lir::{self, stage_model};
 use warpspec_lir::{
     Dialect,
     interp::{Interp, Sink, Value},
@@ -1343,6 +1343,158 @@ fn packet_fields() {
                 !warpspec_ptx::emit(module, warpspec_ptx::Target::new(89).unwrap())
                     .unwrap()
                     .is_empty()
+            );
+        }
+    }
+}
+
+fn lower(m: &warpspec_gen::Model) -> Result<Module, direct_lir::DirectLowerUnsupported> {
+    let module = direct_lir::lower(m)?;
+    let statements = m
+        .slots
+        .iter()
+        .flat_map(|sl| {
+            sl.cx
+                .stmts
+                .iter()
+                .chain(sl.pruned.iter().flat_map(|p| &p.stmts))
+                .chain(sl.shown.iter().flat_map(|p| &p.stmts))
+        })
+        .chain(&m.invariants.stmts)
+        .chain(m.view.iter().flat_map(|v| &v.stmts))
+        .chain(
+            m.rt.iter()
+                .flat_map(|rt| &rt.constraint)
+                .flat_map(|c| &c.stmts),
+        )
+        .chain(&m.live.state_stmts)
+        .chain(m.live.step.iter().flat_map(|atom| &atom.0));
+    let raw: Vec<_> = statements
+        .filter(|s| s.expr().is_raw())
+        .map(|s| s.expr())
+        .collect();
+    assert!(raw.is_empty(), "opaque expressions: {raw:?}");
+    Ok(module)
+}
+
+#[test]
+fn interned_symmetry_compares_values_before_packed_ties() {
+    use warpspec_intern::DynVal::{Model, Seq};
+    let d = tempfile::tempdir().unwrap();
+    let spec = d.path().join("Tie.tla");
+    fs::write(
+        &spec,
+        r"---- MODULE Tie ----
+EXTENDS TLC
+CONSTANTS p1, p2
+VARIABLES q, flag
+Sym == Permutations({p1,p2})
+Init == q = << >> /\ flag = TRUE
+Next == UNCHANGED <<q,flag>>
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        spec.with_extension("cfg"),
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\n",
+    )
+    .unwrap();
+    let (m, _) = direct_lir::stage_with_handles(
+        [
+            "gen".into(),
+            spec.clone(),
+            spec.with_extension("cfg"),
+            "out.rs".into(),
+        ],
+        &["q"],
+    )
+    .unwrap();
+    let module = lower(&m).unwrap();
+    let it = Interp::new(&module).unwrap();
+    for order in [["p1", "p2"], ["p2", "p1"]] {
+        let arena = warpspec_cranelift::Arena::new(module.intern.as_ref().unwrap());
+        let intern = |n: &str| {
+            u64::from(
+                arena
+                    .get()
+                    .intern(&Seq(vec![Model(n.into())]))
+                    .unwrap()
+                    .raw(),
+            )
+        };
+        let first = intern(order[0]);
+        for i in 0..4096 {
+            arena.get().intern_int(i).unwrap();
+        }
+        assert!(first < intern(order[1]));
+        let mut host = CorpusHost {
+            rt: TestRuntime::default(),
+            events: Events::default(),
+            arena: Some(arena.clone()),
+        };
+        let packed = |n| state(&[(m.init[0][0] & !u64::from(u32::MAX)) | intern(n)]);
+        for name in order {
+            assert_eq!(
+                it.call("canon", &mut [packed(name)], Some(&mut host))
+                    .unwrap(),
+                packed("p1")
+            );
+        }
+    }
+}
+
+#[test]
+fn interned_symmetry_build_and_fault_agree() {
+    use warpspec_abi as abi;
+    let walk = include_str!("../../../specs/regress/SymWalk.tla");
+    let body = walk
+        .split_once('\n')
+        .unwrap()
+        .1
+        .split_once("====")
+        .unwrap()
+        .0;
+    let cfg = "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE";
+    for (body, expected) in [
+        (body.to_owned(), abi::FAULT_EVAL),
+        (
+            body.replace("VARIABLE q", "VARIABLES q, x")
+                .replace("Init == q = << >>", r"Init == q = << >> /\ x = 0")
+                .replace(
+                    r"Next == Grow \/ Prune",
+                    r"Next == (Grow \/ Prune) /\ UNCHANGED x",
+                ),
+            abi::FAULT_EVAL | abi::FAULT_UNKNOWN,
+        ),
+    ] {
+        let (m, _) = stage(&body, cfg, &[]);
+        let module = lower(&m).unwrap();
+        for module in [&module, &warpspec_lir::opt::optimize(&module)] {
+            let it = Interp::new(module).unwrap();
+            let mut host = CorpusHost {
+                rt: TestRuntime::default(),
+                events: Events::default(),
+                arena: Some(warpspec_cranelift::Arena::new(
+                    module.intern.as_ref().unwrap(),
+                )),
+            };
+            let initial = state(&m.init[0]);
+            let slot = m.slots.iter().position(|sl| !sl.writes.is_empty()).unwrap();
+            let args = [initial.clone(), initial, Value::int(Int::U32, slot as i128)];
+            let mut build = args.clone();
+            assert_eq!(
+                it.call("build", &mut build, Some(&mut host)).unwrap(),
+                Value::int(Int::U32, ((1 << abi::COUNT_SHIFT) | abi::OVERFLOW).into())
+            );
+            let Value::Array(words) = &build[1] else {
+                panic!()
+            };
+            assert_eq!(words[0], Value::int(Int::U64, abi::GENERATED_SITE.into()));
+            assert_eq!(
+                it.call("fault", &mut args.clone(), Some(&mut host))
+                    .unwrap(),
+                Value::int(Int::U32, expected.into())
             );
         }
     }

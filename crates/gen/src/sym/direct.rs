@@ -29,7 +29,7 @@ pub(crate) fn orbit(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
     out.func("sym_fault", Ty::Int(Int::U32), false, |f| {
         let s = f.param("s", ty.clone(), Pass::Ref)?;
         let mut b = f.body();
-        for p in &plan.handles {
+        for (_, p) in &plan.handles {
             let h = s
                 .get()
                 .index(V::u64(p.w as u64))?
@@ -46,11 +46,7 @@ pub(crate) fn orbit(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
                 )?)
             })?;
             b.guard(comparable, |b| {
-                b.ret(V::u32(if plan.sole_variable && plan.group.len() == 1 {
-                    abi::FAULT_EVAL
-                } else {
-                    unknown
-                }))
+                b.ret(V::u32(plan.comparison_fault.to_base_code()))
             })?;
         }
         b.ret(V::u32(0))
@@ -63,7 +59,7 @@ pub(crate) fn orbit(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
             let a = left.get().index(w.clone())?;
             let z = right.get().index(w.clone())?;
             b.if_then(a.clone().ne(z.clone())?, |b| {
-                for p in &plan.handles {
+                for (_, p) in &plan.handles {
                     b.if_then(w.clone().eq(V::u64(p.w as u64))?, |b| {
                         let handle = |x: V| x.shift_right(V::u64(p.off.into()))?.cast(Int::U32);
                         let x = handle(a.clone())?;
@@ -246,7 +242,7 @@ pub(crate) fn canon(out: &mut ModuleBuilder, words: u64, plan: &Canon) -> R<()> 
                         let size = b.let_val("size", state::read(image.get(), *at)?)?;
                         sort(b, &image, size.get(), *n, ws, off, masks)?;
                     }
-                    let less = if dyns.is_some() {
+                    let less = if plan.checks_orbit() {
                         b.call(
                             "sym_less",
                             vec![Arg::local_ref(&image), Arg::local_ref(&best)],

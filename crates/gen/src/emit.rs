@@ -170,7 +170,7 @@ fn conj(xs: &[impl AsRef<str>]) -> String {
 
 /// What a slot body yields
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Body {
+pub(crate) enum Body {
     /// DISABLED, or the branch count shifted left 2 over BUILT, CONSTRAINED or OVERFLOW
     Build,
     /// The `FAULT_*` code of the first check that stops the run, the cold path a trace takes
@@ -359,18 +359,39 @@ pub(crate) use warpspec_abi::FaultStage;
 pub(crate) type Stop = (Cond, Kind, u64, FaultStage);
 
 /// Checks in TLC evaluation order, shared by both model backends
-pub(crate) struct SlotChecks {
-    pub stops_next: Vec<Stop>,
-    pub cons: Vec<Cond>,
-    pub pre_constraint: Vec<Stop>,
-    pub stops_action: Vec<Stop>,
-    pub action_cons: Vec<Cond>,
-    pub stops_fp: Vec<Stop>,
-    pub fp_cons: Vec<Cond>,
-    pub ovf: Vec<Stop>,
-    pub rt_constraint: bool,
+pub(crate) struct SlotChecks<'a> {
+    pub steps: Vec<SlotStep<'a>>,
+    pub end: SlotEnd,
 }
-pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
+pub(crate) enum SlotEnd {
+    Disabled,
+    Built,
+    Fault(u32),
+}
+pub(crate) enum SlotStep<'a> {
+    Stops(Vec<Stop>),
+    Prune(Vec<Cond>),
+    Write,
+    Runtime(&'a crate::rt::RtConstraint, bool),
+    Orbit,
+    View,
+}
+pub(crate) fn slot_checks<'a>(m: &'a Model, sl: &Slot, body: Body) -> SlotChecks<'a> {
+    use SlotStep::*;
+    // probes report the first failing check but never produce a successor
+    if sl.cx.probe {
+        let checks = sl
+            .cx
+            .checks
+            .iter()
+            .enumerate()
+            .map(|(i, (c, k))| (c.clone(), *k, check_site(sl, i, *k), FaultStage::Next))
+            .collect();
+        return SlotChecks {
+            steps: vec![Stops(checks)],
+            end: SlotEnd::Disabled,
+        };
+    }
     // Next's checks, then the ACTION_CONSTRAINT's, which TLC evaluates only on a successor the
     // CONSTRAINT keeps, then fingerprinting's, which TLC evaluates only on one both keep, then
     // packing checks
@@ -520,7 +541,12 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
     stops_action.extend(pre_action.into_iter().map(stop_of));
     // a runtime CONSTRAINT reads the packed successor before fingerprinting does, so the
     // encoding checks all run before it, with the packing
-    let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
+    let runtime = m.rt.as_ref().and_then(|r| {
+        r.constraint
+            .as_ref()
+            .map(|c| (c, r.invariants.iter().any(|e| !e.is_empty())))
+    });
+    let rt_constraint = runtime.is_some();
     let pre_fp: Vec<usize> = if rt_constraint {
         Vec::new()
     } else {
@@ -541,47 +567,72 @@ pub(crate) fn slot_checks(m: &Model, sl: &Slot) -> SlotChecks {
         })
         .map(|(i, _)| stop_of(i))
         .collect();
+    let orbit = m
+        .canon
+        .as_ref()
+        .is_some_and(crate::sym::Canon::checks_orbit);
+    let view = m.view.as_ref().is_some_and(|v| !v.ok.is_true());
+    let mut steps = vec![Stops(stops_next), Prune(cons), Stops(pre_constraint)];
+    if let Some(c) = &sl.constraint {
+        steps.push(Stops(
+            c.checks
+                .iter()
+                .map(|(c, k)| {
+                    (
+                        c.clone(),
+                        *k,
+                        crate::stage::generated_site_of(k.stopping()),
+                        FaultStage::Constraint,
+                    )
+                })
+                .collect(),
+        ));
+        if !c.holds.is_true() {
+            steps.push(Prune(vec![c.holds.clone()]));
+        }
+    }
+    steps.extend([Stops(stops_action), Prune(action_cons)]);
+    let fingerprint = [Stops(stops_fp), Prune(fp_cons)];
+    // a runtime constraint needs packed words, but fingerprinting must wait until it keeps them
+    if let Some((c, invariants)) = runtime {
+        steps.extend([Stops(ovf), Write, Runtime(c, invariants)]);
+        steps.extend(fingerprint);
+    } else {
+        steps.extend(fingerprint);
+        steps.push(Stops(ovf));
+        if body == Body::Build || orbit {
+            steps.push(Write);
+        }
+    }
+    if orbit {
+        steps.push(Orbit);
+    }
+    if view && body == Body::Build {
+        steps.push(View);
+    }
+    // a replay cannot distinguish a view failure from an encoding overflow
     SlotChecks {
-        stops_next,
-        cons,
-        pre_constraint,
-        stops_action,
-        action_cons,
-        stops_fp,
-        fp_cons,
-        ovf,
-        rt_constraint,
+        steps,
+        end: match body {
+            Body::Build => SlotEnd::Built,
+            Body::Fault if rt_constraint || view => SlotEnd::Fault(warpspec_abi::FAULT_OVERFLOW),
+            Body::Fault => SlotEnd::Fault(0),
+        },
     }
 }
 
-impl SlotChecks {
+impl SlotChecks<'_> {
     /// Bind exactly the operands the slot evaluates, in staging order
     pub(crate) fn statements(&self, m: &Model, sl: &Slot, k: &crate::stage::Mult) -> Vec<Stmt> {
-        let SlotChecks {
-            stops_next,
-            cons,
-            pre_constraint,
-            stops_action,
-            action_cons,
-            stops_fp,
-            fp_cons,
-            ovf,
-            ..
-        } = self;
         let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
         let mut roots: Vec<&str> = Vec::new();
         roots.extend(post.iter().map(|s| s.as_str()));
-        roots.extend(stops_next.iter().map(|(s, _, _, _)| s.code()));
-        roots.extend(cons.iter().map(Cond::code));
-        roots.extend(stops_action.iter().map(|(s, _, _, _)| s.code()));
-        roots.extend(action_cons.iter().map(Cond::code));
-        roots.extend(stops_fp.iter().map(|(s, _, _, _)| s.code()));
-        roots.extend(fp_cons.iter().map(Cond::code));
-        roots.extend(ovf.iter().map(|(s, _, _, _)| s.code()));
-        roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.code()));
-        if let Some(c) = &sl.constraint {
-            roots.extend(c.checks.iter().map(|(s, _)| s.code()));
-            roots.push(c.holds.code());
+        for step in &self.steps {
+            match step {
+                SlotStep::Stops(xs) => roots.extend(xs.iter().map(|(s, ..)| s.code())),
+                SlotStep::Prune(xs) => roots.extend(xs.iter().map(Cond::code)),
+                SlotStep::Write | SlotStep::Runtime(..) | SlotStep::Orbit | SlotStep::View => {}
+            }
         }
         roots.extend(sl.writes.iter().map(|w| w.3.as_str()));
         // the result is (branch count << 2) | outcome; the count is how many times TLC
@@ -616,22 +667,15 @@ impl SlotChecks {
 /// copy of `s`
 fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let sl = &m.slots[k];
-    let plan = slot_checks(m, sl);
+    let plan = slot_checks(m, sl, body);
     let k = &sl.copies;
     let stmts = plan.statements(m, sl, k);
-    let SlotChecks {
-        stops_next,
-        cons,
-        pre_constraint,
-        stops_action,
-        action_cons,
-        stops_fp,
-        fp_cons,
-        ovf,
-        rt_constraint,
-    } = plan;
     let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
-    let kc = if sl.cx.mult.is_empty() { "1" } else { "k" };
+    let kc = if sl.cx.probe || sl.cx.mult.is_empty() {
+        "1"
+    } else {
+        "k"
+    };
     let pre: Vec<String> = if m.rt.is_some() {
         sl.cx.pre.iter().map(|c| format!("({c})")).collect()
     } else {
@@ -703,43 +747,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     if !post.is_empty() {
         writeln!(o, "{ind}    if !({}) {{ break 'b {none}; }}", conj(&post)).unwrap();
     }
-    // each check on its own, in the order the conjunction evaluates them, so the first that
-    // fails names the fault
-    let faults = |o: &mut String, xs: &[(String, &str)]| {
-        for (c, f) in xs {
-            writeln!(o, "{ind}    if !{c} {{ break 'b {f}; }}").unwrap();
-        }
-    };
-    // a probe holds only the checks that stop the run, a value cut short among them
-    let stops: Vec<(String, &str)> = sl
-        .cx
-        .checks
-        .iter()
-        .map(|(c, k)| (format!("({c})"), fault_code(*k)))
-        .collect();
-    if sl.cx.probe && fault {
-        faults(&mut o, &stops);
-        write!(o, "{ind}    0\n{ind}}}").unwrap();
-        return o;
-    }
-    // a failed check leaves its overflow site in t[0], which is otherwise unused when the
-    // slot stops the run, and 0 for an error TLC raises, so a replay can name the cause
-    if sl.cx.probe {
-        // an error TLC raises, or a value cut short that TLC reads, before evaluating the
-        // branch's later guards, which may be false; each check leaves its own site
-        let shift = warpspec_abi::COUNT_SHIFT;
-        for (i, (c, k)) in sl.cx.checks.iter().enumerate() {
-            writeln!(
-                o,
-                "{ind}    if !({c}) {{ t[0] = {}; break 'b (1 << {shift}) | OVERFLOW; }}",
-                check_site(sl, i, *k)
-            )
-            .unwrap();
-        }
-        write!(o, "{ind}    DISABLED\n{ind}}}").unwrap();
-        return o;
-    }
-    if !sl.cx.mult.is_empty() && !fault {
+    if !sl.cx.probe && !sl.cx.mult.is_empty() && !fault {
         o.push_str(&k.define(&format!("{ind}    ")));
     }
     // TLC's errors building the successor come before any pruning; then its CONSTRAINT, the
@@ -805,108 +813,60 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(&xs)).unwrap();
         }
     };
-    stop(&mut o, &stops_next);
-    prune(&mut o, &cons);
-    // a value Next staged past its encoding that the CONSTRAINT reads
-    stop(&mut o, &pre_constraint);
-    if let Some(c) = &sl.constraint {
-        // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
-        // names it
-        let checks: Vec<_> = c
-            .checks
-            .iter()
-            .map(|(c, k)| {
-                let site = crate::stage::generated_site_of(k.stopping());
-                (c.clone(), *k, site, FaultStage::Constraint)
-            })
-            .collect();
-        stop(&mut o, &checks);
-        if !c.holds.is_true() {
-            prune(&mut o, std::slice::from_ref(&c.holds));
-        }
-    }
-    stop(&mut o, &stops_action);
-    prune(&mut o, &action_cons);
-    if !rt_constraint {
-        stop(&mut o, &stops_fp);
-        prune(&mut o, &fp_cons);
-    }
-    let check_orbit = m.canon.is_some() && !m.interned.is_empty();
-    stop(&mut o, &ovf);
-    if !fault || rt_constraint || check_orbit {
-        for (w, off, width, raw) in &sl.writes {
-            let mask = crate::stage::mask(*width) << off;
-            writeln!(
-                o,
-                "{ind}    t[{w}] = (t[{w}] & !{mask:#x}) | ({raw} << {off});"
-            )
-            .unwrap();
-        }
-    }
-    if fault {
-        // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
-        // encoding check that passed lets them; deferred fingerprint checks run only after the
-        // runtime CONSTRAINT keeps the successor
-        if rt_constraint {
-            writeln!(
-                o,
-                "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_CONSTRAINT; }}"
-            )
-            .unwrap();
-            stop(&mut o, &stops_fp);
-            prune(&mut o, &fp_cons);
-        }
-        if check_orbit {
-            writeln!(
-                o,
-                "{ind}    let sf = sym_fault(t); if sf != 0 {{ break 'b sf; }}"
-            )
-            .unwrap();
-        }
-        // an error the VIEW raises is told apart from an overflow only by the run that stops
-        // on it, so it stays an overflow, as does a CONSTRAINT check that holds again here
-        if rt_constraint || m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
-            write!(o, "{ind}    FAULT_OVERFLOW\n{ind}}}").unwrap();
-        } else {
-            write!(o, "{ind}    0\n{ind}}}").unwrap();
-        }
-        return o;
-    }
-    if let Some(r) = &m.rt
-        && r.constraint.is_some()
-    {
-        // the CONSTRAINT's effects, reads and checks run in the order TLC evaluates them, so
-        // a read sees the write before it; an error it raises comes before the pruning
-        let pruned = if r.invariants.iter().any(|e| !e.is_empty()) {
-            "let _ = invariants_hold(t, &Params); "
-        } else {
-            ""
-        };
-        let shift = warpspec_abi::COUNT_SHIFT;
-        writeln!(
-            o,
-            "{ind}    let cs: u64 = constraint_status(t);\n{ind}    if cs >= 2 {{ t[0] = cs - 2; break 'b ({kc} << {shift}) | OVERFLOW; }}\n{ind}    if cs == 1 {{ {pruned}break 'b ({kc} << {shift}) | CONSTRAINED; }}"
-        )
-        .unwrap();
-        // TLC fingerprints a successor only after the runtime CONSTRAINT keeps it
-        stop(&mut o, &stops_fp);
-        prune(&mut o, &fp_cons);
-    }
-    // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
-    // the view's checks name no site
     let shift = warpspec_abi::COUNT_SHIFT;
-    if check_orbit {
-        let site = warpspec_abi::GENERATED_SITE;
-        writeln!(o, "{ind}    let sf = sym_fault(t); if sf != 0 {{ t[0] = if sf == FAULT_OVERFLOW {{ NO_SITE }} else {{ {site} }}; break 'b ({kc} << {shift}) | OVERFLOW; }}").unwrap();
-    }
-    if m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
-        writeln!(
-            o,
-            "{ind}    if !view_ok(t) {{ t[0] = NO_SITE; break 'b ({kc} << {shift}) | OVERFLOW; }}"
+    for step in plan.steps {
+        match step {
+            SlotStep::Stops(xs) => stop(&mut o, &xs),
+            SlotStep::Prune(xs) => prune(&mut o, &xs),
+            SlotStep::Write => {
+                for (w, off, width, raw) in &sl.writes {
+                    let mask = crate::stage::mask(*width) << off;
+                    writeln!(
+                        o,
+                        "{ind}    t[{w}] = (t[{w}] & !{mask:#x}) | ({raw} << {off});"
+                    )
+                    .unwrap();
+                }
+            }
+            SlotStep::Runtime(..) if fault => {
+                writeln!(o, "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_CONSTRAINT; }}"
+            )
+            .unwrap();
+            }
+            SlotStep::Runtime(_, invariants) => {
+                let pruned = if invariants {
+                    "let _ = invariants_hold(t, &Params); "
+                } else {
+                    ""
+                };
+                writeln!(o, "{ind}    let cs: u64 = constraint_status(t);\n{ind}    if cs >= 2 {{ t[0] = cs - 2; break 'b ({kc} << {shift}) | OVERFLOW; }}\n{ind}    if cs == 1 {{ {pruned}break 'b ({kc} << {shift}) | CONSTRAINED; }}"
         )
         .unwrap();
+            }
+            SlotStep::Orbit if fault => {
+                writeln!(
+                    o,
+                    "{ind}    let sf = sym_fault(t); if sf != 0 {{ break 'b sf; }}"
+                )
+                .unwrap();
+            }
+            SlotStep::Orbit => {
+                let site = warpspec_abi::GENERATED_SITE;
+                writeln!(o, "{ind}    let sf = sym_fault(t); if sf != 0 {{ t[0] = if sf == FAULT_OVERFLOW {{ NO_SITE }} else {{ {site} }}; break 'b ({kc} << {shift}) | OVERFLOW; }}").unwrap();
+            }
+            SlotStep::View => {
+                writeln!(o, "{ind}    if !view_ok(t) {{ t[0] = NO_SITE; break 'b ({kc} << {shift}) | OVERFLOW; }}"
+        )
+        .unwrap();
+            }
+        }
     }
-    writeln!(o, "{ind}    ({kc} << {shift}) | BUILT").unwrap();
+    match plan.end {
+        SlotEnd::Disabled => writeln!(o, "{ind}    {none}"),
+        SlotEnd::Built => writeln!(o, "{ind}    ({kc} << {shift}) | BUILT"),
+        SlotEnd::Fault(code) => writeln!(o, "{ind}    {code}"),
+    }
+    .unwrap();
     write!(o, "{ind}}}").unwrap();
     o
 }

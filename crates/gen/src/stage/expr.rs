@@ -957,6 +957,10 @@ impl StageExpr {
     pub fn kind(&self) -> &ExprKind {
         &self.0.kind
     }
+    /// Whether the scalar parser had to keep this expression as opaque Rust
+    pub fn is_raw(&self) -> bool {
+        matches!(self.kind(), ExprKind::Raw(_))
+    }
 
     /// The temps the expression reads, each once
     pub fn deps(&self) -> &[Temp] {

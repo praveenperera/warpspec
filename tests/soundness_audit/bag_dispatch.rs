@@ -90,6 +90,17 @@ fn bag_addition_preserves_evaluation_order_and_lazy_refusal() {
             r"DOMAIN ([e \in SUBSET {1} |-> 1 \div x] (+) EmptyBag) = {}",
             Tlc::Refused,
         ),
+        // TLC does not force the key to count copies, but comparing two keys raises exit 255
+        (
+            "BagKey",
+            r"BagCardinality(([i \in SUBSET {1} |-> 1 \div x] :> 1)) = 1",
+            Tlc::Refused,
+        ),
+        (
+            "BagForce",
+            r"LET K == [i \in SUBSET {1} |-> 1 \div x] IN BagCardinality((K :> 1) (+) (K :> 1)) = 2",
+            Tlc::Refused,
+        ),
     ] {
         let spec = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, Bags, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ {condition}\n====\n"
@@ -133,8 +144,6 @@ fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
                 let (code, report) = check(&tla, &conf, backend, &flags);
                 let expected = if wrapped {
                     Tlc::Successor(75, "next_evaluation", &trace)
-                } else if flags.is_empty() {
-                    Tlc::Successor(255, "next_evaluation", &trace)
                 } else {
                     assert_eq!(
                         report["error"]["computing"], "2147483647+1",

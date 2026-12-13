@@ -2678,8 +2678,8 @@ fn compile_staged(
     let layout = g.layout.take().unwrap();
     let intern = if layout.uses_arena() {
         let seed = g.seeds.take().prelude();
-        if canon.is_some() && layout.vars.iter().any(|(_, l)| l.holds_dyn()) {
-            sym::check_initial(&layout, &init, &seed, &sym_gens).map_err(e)?;
+        if let Some(plan) = canon.as_ref().filter(|p| p.checks_orbit()) {
+            plan.check_initial(&init, &seed).map_err(e)?;
         }
         Some(seed)
     } else {
