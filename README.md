@@ -53,7 +53,7 @@ Model checking completed. No error has been found.
 The depth of the complete state graph search is 5.
 ```
 
-`warpspec check` picks up a matching `.cfg` beside the spec. A small spec finishes on the interpreter; a larger one runs on the GPU when the model fits there, and on the Cranelift JIT otherwise. `Bags`, `CommunityModules`, `TLCExt`, and `Randomization` are built in. A nested module with the same name uses its own definitions.
+`warpspec check` picks up a matching `.cfg` beside the spec. A small spec finishes on the interpreter; a larger one runs on the GPU when the model fits there, and on the Cranelift JIT otherwise. `Bags`, `CommunityModules`, `TLCExt`, and `Randomization` are built in. For example, `Cardinality(SubBag([a \in {"S"} |-> 2]))` gives 3, one subbag for each possible count from 0 to 2. A nested module with the same name uses its own definitions.
 
 Long interpreter searches report progress even when you redirect output. Use `WARPSPEC_PROGRESS_INTERVAL=5` for reports every 5 seconds. See [progress and interruption](docs/cli.md#output).
 

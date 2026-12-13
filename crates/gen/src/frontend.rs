@@ -54,11 +54,6 @@ pub(crate) struct Uses {
     /// (module, definition) -> how many leading parameters a definition brought by
     /// parameterized instances takes from them, `P(a, b)!X` two
     pub(crate) instance_params: HashMap<(String, String), usize>,
-    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
-    pub(crate) let_inst_subs: HashSet<String>,
-    /// Names of `LET` definitions copied by a `LET` `INSTANCE` whose module declares constants or
-    /// variables (`SubstInNode`), which TLC keeps as a single action without splitting their body
-    pub(crate) let_substituted_copies: HashSet<String>,
 }
 
 /// A module's LOCAL scoping, which the generator's one namespace would read as global
@@ -599,6 +594,7 @@ fn load(
                     op_arity: vec![],
                     body: d.body.clone(),
                     in_recursive: d.in_recursive,
+                    instance: d.instance,
                     origin: d.origin.clone(),
                 });
                 (i, alias)
@@ -1033,9 +1029,6 @@ fn expand_let_instances(
                     g.defs = order.iter().map(|&i| g.defs[i].clone()).collect();
                 }
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
-                let substitutes = group
-                    .iter()
-                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
                 let expanded = if inst.params.is_empty() {
                     pinst::check_group(&inst, &group)
                         .and_then(|()| warpspec_syntax::lower::expand(&inst, &group))
@@ -1057,14 +1050,6 @@ fn expand_let_instances(
                         for (x_name, e) in &inst.subs {
                             if matches!(e, Ast::Ident(y) if y == x_name) {
                                 uses.identity.push((m_name.to_string(), x_name.clone()));
-                            }
-                        }
-                        for d in x.defs.iter().take(inst.subs.len()) {
-                            uses.let_inst_subs.insert(d.name.clone());
-                        }
-                        if substitutes {
-                            for d in x.defs.iter().skip(inst.subs.len()) {
-                                uses.let_substituted_copies.insert(d.name.clone());
                             }
                         }
                         Ok(Ast::Let(x.defs, Box::new(body)))
@@ -1137,6 +1122,7 @@ fn expand_let_instances(
             op_arity: renamed.op_arity,
             in_recursive: renamed.in_recursive,
             body: walk(sources, &m_name, &renamed.body, uses, skipped)?,
+            instance: renamed.instance,
             origin: renamed.origin,
         }));
     }
@@ -1302,6 +1288,7 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
         op_arity: d.op_arity.clone(),
         body,
         in_recursive: d.in_recursive,
+        instance: d.instance,
         origin: d.origin.clone(),
     })
 }
@@ -1508,6 +1495,7 @@ fn rename_local_clashes(
                     op_arity: d.op_arity.clone(),
                     body: rename(&d.body, &x, &y)?,
                     in_recursive: d.in_recursive,
+                    instance: d.instance,
                     origin: d.origin.clone(),
                 }))
             })
@@ -2059,6 +2047,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 op_arity: d.op_arity.clone(),
                 body: Ast::Ident(name.clone()),
                 in_recursive: d.in_recursive,
+                instance: d.instance,
                 origin: d.origin.clone(),
             });
         }
@@ -2076,6 +2065,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 body: Ast::Ident(name.clone()),
                 in_recursive: false,
                 origin: None,
+                instance: Default::default(),
             }));
             standard_values.push((n.clone(), def));
             found = true;
@@ -2395,6 +2385,7 @@ fn resolve_standard_substitutions(
                     body,
                     in_recursive: false,
                     origin: None,
+                    instance: Default::default(),
                 }));
         }
     }
@@ -2582,6 +2573,7 @@ fn follow_internal_refs(
                         op_arity: d.op_arity.clone(),
                         body,
                         in_recursive: d.in_recursive,
+                        instance: d.instance,
                         origin: d.origin.clone(),
                     });
                 }
@@ -2652,6 +2644,7 @@ fn refuse_cfg_overridden_let_instances(
                             op_arity: d.op_arity.clone(),
                             body,
                             in_recursive: d.in_recursive,
+                            instance: d.instance,
                             origin: d.origin.clone(),
                         })
                     })
@@ -2670,6 +2663,7 @@ fn refuse_cfg_overridden_let_instances(
                 op_arity: d.op_arity.clone(),
                 body,
                 in_recursive: d.in_recursive,
+                instance: d.instance,
                 origin: d.origin.clone(),
             });
         }
@@ -2739,6 +2733,7 @@ fn apply_body_overrides(
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            instance: d.instance,
             origin: d.origin.clone(),
         })
     };
@@ -2850,6 +2845,7 @@ fn rename_standard_uses(
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            instance: d.instance,
             origin: d.origin.clone(),
         })
     };
@@ -2997,6 +2993,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
                             op_arity: d.op_arity.clone(),
                             body: rewrite_ast(&d.body, &db, def_lookup, queued, queue),
                             in_recursive: d.in_recursive,
+                            instance: d.instance,
                             origin: d.origin.clone(),
                         })
                     })
@@ -3104,6 +3101,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
                     op_arity: d.op_arity.clone(),
                     body: new_body,
                     in_recursive: d.in_recursive,
+                    instance: d.instance,
                     origin: d.origin.clone(),
                 });
             }
@@ -3124,6 +3122,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
             body: new_body,
             in_recursive: orig_def.in_recursive,
             origin: None,
+            instance: Default::default(),
         }));
     }
 

@@ -151,6 +151,7 @@ fn rename_module(m: &Module, x: &str, y: &str) -> Option<Module> {
             op_arity: d.op_arity.clone(),
             body: lower::rename(&d.body, x, y).ok()?,
             in_recursive: d.in_recursive,
+            instance: d.instance,
             origin: d.origin.clone(),
         }));
     }

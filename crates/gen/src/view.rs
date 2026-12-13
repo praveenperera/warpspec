@@ -244,6 +244,7 @@ fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Ve
             body,
             in_recursive: false,
             origin: None,
+            instance: Default::default(),
         }));
     }
     Some((d.body.clone(), inner))

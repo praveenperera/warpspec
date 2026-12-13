@@ -215,6 +215,7 @@ const ORIG_ENUM: u8 = 3;
 fn dom_to_u8(d: Dom) -> u8 {
     match d {
         Dom::Interval => 0,
+        Dom::Tuple => 3,
         Dom::Listed => 1,
         Dom::Unbuilt => 2,
     }
@@ -224,6 +225,7 @@ fn dom_to_u8(d: Dom) -> u8 {
 fn u8_to_dom(b: u8) -> Dom {
     match b {
         0 => Dom::Interval,
+        3 => Dom::Tuple,
         1 => Dom::Listed,
         _ => Dom::Unbuilt,
     }
@@ -3394,7 +3396,7 @@ mod tests {
             );
 
             // 3. Tuple VIEW `<<id, s>>` with TAG_VAR_REF inside TAG_SEQ.
-            let mut seq_key = vec![TAG_SEQ, dom_to_u8(Dom::Interval)];
+            let mut seq_key = vec![TAG_SEQ, dom_to_u8(Dom::Tuple)];
             write_u32(&mut seq_key, 2);
             encode_value(&mut seq_key, &Value::Int(5), base_ranked, &mut key_fresh);
             seq_key.push(TAG_VAR_REF);

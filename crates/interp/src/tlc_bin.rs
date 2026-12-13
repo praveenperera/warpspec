@@ -143,9 +143,26 @@ fn encode_val(
                 encode_val(x, model_index, budget, depth + 1, out)?;
             }
         }
-        Value::Seq(xs, Dom::Interval) => {
+        Value::Seq(xs, Dom::Tuple) => {
             out.push(TUPLE_VALUE);
             write_nat(out, xs.len())?;
+            for x in xs.iter() {
+                encode_val(x, model_index, budget, depth + 1, out)?;
+            }
+        }
+        Value::Seq(xs, Dom::Interval) => {
+            if xs.is_empty() {
+                return Err(Fault::unsupported(
+                    "IOSerialize of an empty interval function whose original bounds are unknown",
+                ));
+            }
+            let hi = i32::try_from(xs.len())
+                .map_err(|_| Fault::eval("IOSerialize: interval exceeds 32 bits"))?;
+            out.push(FCN_RCD_VALUE);
+            write_nat(out, xs.len())?;
+            out.push(0);
+            out.extend_from_slice(&1i32.to_be_bytes());
+            out.extend_from_slice(&hi.to_be_bytes());
             for x in xs.iter() {
                 encode_val(x, model_index, budget, depth + 1, out)?;
             }
@@ -806,6 +823,19 @@ fn inflate(br: &mut BitReader<'_>, out: &mut Vec<u8>, budget: Budget<'_>) -> R<(
 mod tests {
     use super::*;
     use crate::value::{Interner, Items};
+
+    #[test]
+    fn binary_values_preserve_tuple_and_interval_function_forms() {
+        let b = Budget::OUTSIDE_EVAL;
+        let interner = Interner::with_order(Vec::<String>::new());
+        for (form, tag) in [(Dom::Tuple, TUPLE_VALUE), (Dom::Interval, FCN_RCD_VALUE)] {
+            let v = Value::Seq(Items::small(vec![Value::TRUE]), form);
+            let bytes = encode(&v, &|_| unreachable!(), false, b).unwrap();
+            assert_eq!(bytes[0], tag);
+            let got = decode(&bytes, false, &interner, &[], b).unwrap();
+            assert!(matches!(got, Value::Seq(xs, d) if d == form && xs[0] == Value::TRUE));
+        }
+    }
 
     #[test]
     fn round_trips_raw_and_gzip_values() {

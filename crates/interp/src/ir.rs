@@ -127,12 +127,8 @@ pub struct LetDef {
     pub uses_cfg_replace: bool,
     /// Whether this LET definition reaches itself (directly or mutually within its LET group)
     pub recursive: bool,
-    /// Whether this definition is a `WITH` substitution (`I!__sub_x`) expanded from a `LET`
-    /// `INSTANCE`, where TLC evaluates a separate `SubstInNode` per instantiated definition
-    pub inst_sub: bool,
-    /// Whether this definition was copied by a `LET` `INSTANCE` whose module declares constants
-    /// or variables (`SubstInNode`), which TLC keeps as one action without splitting its body
-    pub substituted_copy: bool,
+    /// How the enclosing instance binds this definition
+    pub instance: warpspec_syntax::lower::InstanceRole,
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument
@@ -181,7 +177,7 @@ pub struct OpDef {
     /// Whether this operator was written in a bundled standard or library module, some of whose
     /// operators TLC computes in Java rather than unfolding in `processConfigProps`
     pub library: bool,
-    /// Whether this zero-argument definition is a recursive function definition (`f[x \in S] == e`),
+    /// Whether this definition is a recursive function, including parameterized instances,
     /// which TLC represents as a lazy `FcnLambdaValue` (`OPCODE_rfs`) and never eagerly builds at startup
     pub rec_fn: bool,
     /// Whether a constant recursive function definition caches its evaluated domain sets at startup

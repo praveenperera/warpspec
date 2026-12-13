@@ -969,6 +969,7 @@ mod tests {
             body,
             in_recursive: false,
             origin: None,
+            instance: Default::default(),
         })
     }
 
@@ -993,6 +994,7 @@ mod tests {
                 body: app("F", vec![id("a")]),
                 in_recursive: false,
                 origin: None,
+                instance: Default::default(),
             }),
         ];
         Module {
