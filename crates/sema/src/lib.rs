@@ -2,6 +2,7 @@
 //!
 //! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `NameOrder`, `TlcNameOrder`,
 //!   `Atom`, `Interner`, `model_type`).
+//! - [`overrides`]: Java operator identities, effects and binding precedence
 //! - [`shadow`]: module ownership and built-in identity checks (`same_module_text`, `STANDARD`,
 //!   `PROOF`, `Loaded`).
 //! - [`cfg`]: TLC `.cfg` parsing, tables, and normalized override entries.
@@ -15,6 +16,7 @@ pub mod cfg;
 pub mod jvm;
 pub mod level;
 pub mod order;
+pub mod overrides;
 pub mod scopes;
 pub mod shadow;
 pub mod spec_processor;
