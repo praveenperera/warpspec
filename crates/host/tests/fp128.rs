@@ -159,6 +159,68 @@ fn wide_keys_match_the_plain_search_under_continue_and_dfid() {
     }
 }
 
+#[test]
+fn wide_spill_keeps_tlc_counts_and_traces() {
+    let dir = fresh("wide-spill");
+    let run = |model: &str| {
+        host(&[
+            "gen-cpu-bfs",
+            "--model",
+            model,
+            "--threads",
+            "4",
+            "--skip-liveness",
+            "--slots",
+            "4096",
+            "--fp128",
+            "--compact",
+            "16",
+            "--spill",
+            dir.to_str().unwrap(),
+            "--spill-ram",
+            "0",
+        ])
+    };
+    let out = run("ewd998big_n2");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let data = found(&out);
+    assert_eq!(counts(&data), (16_354, 83_308, 35));
+    assert!(data["extra"]["spill"]["file_runs"].as_u64().unwrap() > 0);
+    let violation = run("trace_diehard");
+    assert_eq!(violation.status.code(), Some(1));
+    let plain = host(&["gen-cpu-bfs", "--model", "trace_diehard", "--fp128", "--slots", "4096", "--skip-liveness"]);
+    assert!(found(&violation)["trace"].as_array().is_some_and(|t| !t.is_empty()));
+    assert_eq!(found(&violation)["trace"], found(&plain)["trace"]);
+    let args = [
+        "gen-cpu-bfs",
+        "--model",
+        "trace_diehard",
+        "--threads",
+        "2",
+        "--skip-liveness",
+        "--fp128",
+        "--slots",
+        "4096",
+        "--spill",
+        dir.to_str().unwrap(),
+        "--spill-ram",
+        "0",
+    ];
+    let ck = fresh("wide-resume");
+    let path = ck.to_str().unwrap();
+    let paused = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        .args(args)
+        .args(["--checkpoint", path, "--checkpoint-interval", "0"])
+        .env("TLAGPU_PAUSE_AT_DEPTH", "2")
+        .output()
+        .unwrap();
+    assert_eq!(paused.status.code(), Some(3), "{}", stderr(&paused));
+    let resumed = host(&[&args[..], &["--recover", path]].concat());
+    assert_eq!(resumed.status.code(), Some(1), "{}", stderr(&resumed));
+    assert_eq!(found(&resumed)["trace"], found(&plain)["trace"]);
+    assert_eq!(found(&violation)["violation"]["name"], "NotSolved");
+}
+
 /// Runs `args` and checks it stops before searching with the refusal naming `mode`
 fn refuses(args: &[&str], mode: &str) {
     let o = host(args);
@@ -172,7 +234,6 @@ fn modes_that_keep_64_bit_keys_refuse_wide_keys() {
     let dir = fresh("refusals");
     let d = dir.to_str().unwrap();
     refuses(&["gen-cpu-bfs", "--model", "lm_c6", "--skip-liveness", "--fp128", "--compact", "131072"], "the compact set (--compact)");
-    refuses(&["gen-cpu-bfs", "--model", "lm_c6", "--skip-liveness", "--fp128", "--compact", "16", "--spill", d], "the spill tier (--compact with --spill)");
     refuses(&["gen-cpu-bfs", "--model", "live_counter", "--fp128", "--liveness-engine", "coloring"], "the coloring liveness pass (--liveness-engine coloring or cross)");
     refuses(&["gen-cpu-bfs", "--model", "live_counter", "--fp128", "--liveness-engine", "cross"], "the coloring liveness pass (--liveness-engine coloring or cross)");
     refuses(&["gen-gpu-bfs", "--model", "lm_c6", "--fp128"], "the GPU driver");
@@ -181,7 +242,7 @@ fn modes_that_keep_64_bit_keys_refuse_wide_keys() {
     let o = host(&["gen-cpu-bfs", "--model", "lm_c6", "--threads", "4", "--skip-liveness", "--fp128", "--auto-start", "16", "--auto-ram", "2M", "--auto-spill-dir", d]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let err = stderr(&o);
-    assert!(err.contains("memory budget at depth") && err.contains("a --fp128 run cannot move to the compact set and spill, which hold 64-bit keys"), "{err}");
+    assert!(err.contains("memory budget at depth") && err.contains("use --fp128 with --spill DIR"), "{err}");
     // the same budget without --fp128 spills and finishes with TLC's counts
     let o = host(&["gen-cpu-bfs", "--model", "lm_c6", "--threads", "4", "--skip-liveness", "--auto-start", "16", "--auto-ram", "2M", "--auto-spill-dir", d]);
     assert!(o.status.success(), "{}", stderr(&o));

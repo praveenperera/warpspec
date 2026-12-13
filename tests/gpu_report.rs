@@ -112,6 +112,11 @@ fn an_eligible_spec_is_eligible_on_a_machine_without_a_gpu() {
         "{v}"
     );
     let v = report_json(spec, &["--fp128"]);
+    if BACKEND == "CUDA" {
+        assert_eq!(v["eligible"], true, "{v}");
+        assert_eq!(v["blockers"], json!([]));
+        return;
+    }
     assert_eq!(v["eligible"], false, "{v}");
     assert_eq!(
         v["blockers"],
@@ -119,8 +124,8 @@ fn an_eligible_spec_is_eligible_on_a_machine_without_a_gpu() {
             "kind": "mode",
             "subject": { "kind": "flag", "name": "--fp128" },
             "location": null,
-            "reason": "--fp128 keys the visited set on 128-bit fingerprints, which the GPU searches do not",
-            "hint": "drop --fp128 to search on the GPU with 64-bit fingerprints",
+            "reason": "--fp128 on a GPU requires a CUDA safety search",
+            "hint": "run --fp128 on the CPU or omit --fp128",
         }]),
         "{v}"
     );

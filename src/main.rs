@@ -353,11 +353,10 @@ struct CheckArgs {
     ///
     /// Two states share a 64-bit fingerprint with odds of about n^2 / 2^65 across n distinct
     /// states, so a run of billions of states may merge two of them without knowing; at 128
-    /// bits that is negligible. Each table slot takes 16 bytes instead of 8. Runs on the CPU
-    /// with the plain fingerprint table: not with --gpu, --compact (and its --spill tier),
-    /// --simulate or --generate. A cold check the interpreter settles compares whole states,
-    /// which no collision can merge
-    #[arg(long, conflicts_with_all = ["gpu", "compact", "random_walk"])]
+    /// bits that is negligible. CPU safety checks can spill full keys with --spill.
+    /// With --gpu, CUDA expands packed safety models and the host keeps both words.
+    /// A compact table alone and simulation do not support wide keys.
+    #[arg(long, conflicts_with = "random_walk")]
     fp128: bool,
     /// Keep the fingerprint table for a model whose state packs into one word of at most 28
     /// used bits, which otherwise searches with a bitmap of one bit per possible state

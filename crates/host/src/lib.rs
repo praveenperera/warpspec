@@ -27,7 +27,7 @@ mod ewd998;
 use ewd998::{Params, Sink};
 
 pub mod check_order;
-mod checkpoint;
+pub mod checkpoint;
 pub mod conform;
 mod continue_check;
 mod coverage;
@@ -46,6 +46,7 @@ mod simulate;
 #[cfg(feature = "dynamic")]
 pub mod model_abi;
 mod spill;
+pub use spill::cpu::{cpu_engine, distributed_model};
 pub mod trace;
 mod witness;
 
@@ -271,10 +272,8 @@ impl Cmd {
                 // without --compact, --spill spills the liveness pass, which the run checks the
                 // model has
                 check_gen::<M>(model, *compact, &spill::SpillArgs::default())?;
-                // the compact set and the spill tier store 64-bit keys only
-                if model.fp128 && compact.is_some() {
-                    let mode = if spill.spill.is_some() { "the spill tier (--compact with --spill)" } else { "the compact set (--compact)" };
-                    return Err(generated::fp128_refused(mode));
+                if model.fp128 && compact.is_some() && spill.spill.is_none() {
+                    return Err(generated::fp128_refused("the compact set (--compact)"));
                 }
                 if *continue_search && (compact.is_some() || spill.spill.is_some()) {
                     bail!("--continue keeps the visited set in the fingerprint table; it cannot take --compact or --spill");

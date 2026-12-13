@@ -14,7 +14,10 @@ macro_rules! unroll_full {
 
 pub mod cset;
 pub mod dense;
+pub mod executor;
 pub mod fp;
 pub mod memory;
 pub mod packed;
+pub mod partition;
+pub mod distributed;
 pub mod spill;

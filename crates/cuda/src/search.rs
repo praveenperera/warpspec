@@ -194,11 +194,7 @@ fn grid(n: u64) -> u32 {
 }
 
 impl Gpu {
-    fn open(kernels: &Kernels, opts: &Options) -> R<Self> {
-        let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
-        let dev = drv
-            .device(opts.device)
-            .map_err(|e| SearchError::Device(e.to_string()))?;
+    fn open(kernels: &Kernels, opts: &Options, dev: Device) -> R<Self> {
         let image = match (kernels.cubin(), kernels.ptx()) {
             (Some(c), _) => Image::cubin(c),
             (None, Some(p)) => Image::ptx(p),
@@ -1266,6 +1262,15 @@ impl CompactDevice for CudaCompact<'_> {
 
 /// Searches the model `kernels` were compiled from with them, on CUDA device `opts.device`.
 pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
+    run_with(kernels, opts, None)
+}
+
+/// Searches on a device with the caller's stream and buffer allocator
+pub fn run_on(kernels: &Kernels, opts: &Options, device: Device) -> R<Searched> {
+    run_with(kernels, opts, Some(device))
+}
+
+fn run_with(kernels: &Kernels, opts: &Options, device: Option<Device>) -> R<Searched> {
     let model = kernels.model();
     if opts.compact.is_some() || opts.spill.is_some() {
         model
@@ -1293,7 +1298,13 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     }
     checks_pruned(&model.meta)?;
     let t_setup = Instant::now();
-    let gpu = Gpu::open(kernels, opts)?;
+    let dev = match device {
+        Some(dev) => dev,
+        None => Driver::load()
+            .and_then(|d| d.device(opts.device))
+            .map_err(|e| SearchError::Device(e.to_string()))?,
+    };
+    let gpu = Gpu::open(kernels, opts, dev)?;
     let device = gpu.dev.name().to_string();
     let budget = (gpu.dev.total_mem() as u64).saturating_sub(opts.slots.saturating_mul(8)) / 2;
     let frontier = if opts.fit_frontier {

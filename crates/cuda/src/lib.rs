@@ -21,6 +21,7 @@ pub mod search;
 pub mod sim;
 mod spill;
 pub mod trace;
+pub mod wide;
 
 // the compact visited set the --compact search keeps, shared with host/ and kernels/
 use warpspec_store::cset;

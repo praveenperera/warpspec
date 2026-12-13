@@ -282,6 +282,7 @@ fn flag_blockers(opts: &mut CheckOptions, cfg: &Path) -> Result<Vec<Blocker>, St
         _ => opts.view_order = ViewOrder::Free,
     }
     if opts.spill.is_some()
+        && !opts.fp128
         && opts.compact.is_none()
         && let Some(why) = crate::capability::support(
             Gpu::of_build().engine(),
@@ -304,7 +305,7 @@ fn flag_blockers(opts: &mut CheckOptions, cfg: &Path) -> Result<Vec<Blocker>, St
         out.push(check::continue_blocker());
     }
     if opts.fp128 {
-        out.push(check::fp128_blocker());
+        out.extend(check::fp128_blocker(crate::capability::SpecFeature::Plain));
     }
     out.extend(check::possible_blockers(
         &crate::postcondition::Configured::read(cfg),
@@ -328,6 +329,11 @@ fn lowered_blockers(
         #[cfg(not(all(feature = "metal", target_os = "macos")))]
         Gpu::Metal => unreachable!("only a Metal build reports on Metal"),
     };
+    if backend == Gpu::Cuda
+        && let Some(b) = crate::cuda::wide_blocker(opts, &meta)
+    {
+        return Ok(vec![b]);
+    }
     if let Some(stop) = eligibility::view_mode(opts, backend, &meta) {
         return Err(stop);
     }

@@ -61,6 +61,7 @@ Long interpreter searches report progress even when you redirect output. Use `WA
 
 ```bash
 warpspec check Spec.tla                              # check a spec
+warpspec check Spec.tla --fp128 --spill tmp         # keep 128-bit safety keys and spill to disk
 warpspec check Spec.tla --gpu-report                 # can the GPU check it, and if not, why
 warpspec tlc -workers auto -config MC.cfg Spec.tla   # TLC-compatible CLI
 warpspec sany Spec.tla                               # parse and check without Java
@@ -79,7 +80,7 @@ Every variable needs a finite type, either from a `TypeOK`-style invariant or in
 
 ## Docs
 
-[CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)
+[CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [Distributed search adapters](docs/architecture.md#distributed-search-adapters) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)
 
 ## License
 

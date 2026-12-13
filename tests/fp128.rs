@@ -108,12 +108,22 @@ fn wide_keys_answer_as_64_bit_ones_on_every_cpu_backend() {
 
 #[test]
 fn modes_that_keep_64_bit_keys_refuse_wide_keys() {
-    for extra in [
-        &["--gpu"][..],
-        &["--compact", "1024"],
-        &["--simulate"],
-        &["--generate"],
-    ] {
+    // `--compact` alone keeps 64-bit keys and is refused by check_options_with_generate
+    let compact = run(&[
+        "check",
+        "tests/specs/Jugs.tla",
+        "--fp128",
+        "--compact",
+        "1024",
+    ]);
+    let out_text = String::from_utf8_lossy(&compact.stdout);
+    assert_eq!(compact.status.code(), Some(1), "{out_text}");
+    assert!(
+        out_text.contains("the argument '--fp128' cannot be used with --compact alone"),
+        "{out_text}"
+    );
+
+    for extra in [&["--simulate"][..], &["--generate"]] {
         let out = run(&[&["check", "tests/specs/Jugs.tla", "--fp128"], extra].concat());
         let err = String::from_utf8_lossy(&out.stderr);
         // a usage error, not Jugs's own violation (exit 12)
