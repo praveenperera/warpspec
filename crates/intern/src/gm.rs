@@ -291,22 +291,24 @@ pub fn int(a: &InternArena, i: i64) -> (u32, bool) {
 /// The largest interval `interval` builds, as `MAX_SUBSET_BASE` bounds SUBSET
 pub const MAX_INTERVAL: i64 = 1 << 24;
 
+fn interval_rt(a: &InternArena, lo: i64, hi: i64) -> Rt<Handle> {
+    if hi < lo {
+        return Ok(a.empty_set());
+    }
+    let span = hi.abs_diff(lo);
+    if span >= MAX_INTERVAL as u64 {
+        return Err(RtError::TooLarge {
+            what: "an interval",
+            size: span.saturating_add(1).min(usize::MAX as u64) as usize,
+        });
+    }
+    let xs = (lo..=hi).map(|i| a.intern_int(i)).collect::<Rt<Vec<_>>>()?;
+    a.intern_set(xs)
+}
+
 /// `lo..hi`, empty when `hi < lo`
 pub fn interval(a: &InternArena, lo: i64, hi: i64) -> (u32, bool) {
-    let r = (|| {
-        if hi < lo {
-            return Ok(a.empty_set());
-        }
-        if hi - lo >= MAX_INTERVAL {
-            return Err(RtError::TooLarge {
-                what: "an interval",
-                size: (hi - lo + 1) as usize,
-            });
-        }
-        let xs = (lo..=hi).map(|i| a.intern_int(i)).collect::<Rt<Vec<_>>>()?;
-        a.intern_set(xs)
-    })();
-    hok(a, r)
+    hok(a, interval_rt(a, lo, hi))
 }
 
 /// The integer a handle holds
@@ -923,5 +925,36 @@ mod tests {
         let neg = a.intern(&DynVal::Int(-1)).unwrap();
         assert_eq!(mem_lazy(&a, neg.raw(), &Lazy::Nat), (false, true));
         assert_eq!(mem_lazy(&a, neg.raw(), &Lazy::Int), (true, true));
+    }
+
+    #[test]
+    fn interval_rejects_overflowing_signed_span_as_too_large() {
+        let arena = InternArena::new();
+        for (lo, hi) in [(-10, i64::MAX - 7), (i64::MIN, i64::MAX), (0, MAX_INTERVAL)] {
+            let err = interval_rt(&arena, lo, hi);
+            assert!(
+                matches!(
+                    err,
+                    Err(RtError::TooLarge {
+                        what: "an interval",
+                        ..
+                    })
+                ),
+                "expected RtError::TooLarge for {lo}..{hi}, got {err:?}"
+            );
+            assert_eq!(interval(&arena, lo, hi), (arena.consts.fls.raw(), false));
+        }
+        assert!(matches!(
+            interval_rt(&arena, i64::MIN, i64::MAX),
+            Err(RtError::TooLarge {
+                what: "an interval",
+                size: usize::MAX,
+            })
+        ));
+        // Empty and small intervals continue to succeed.
+        assert_eq!(interval(&arena, 5, -5), (arena.empty_set().raw(), true));
+        let (s, ok) = interval(&arena, -2, 2);
+        assert!(ok);
+        assert_eq!(card(&arena, s), (5, true));
     }
 }
