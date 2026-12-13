@@ -20424,6 +20424,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return r;
         }
         match n {
+            crate::bundled::CHECK_FOLD => {
+                let [
+                    a @ Ast::Ident(first),
+                    b @ Ast::Ident(second),
+                    Ast::Bool(left),
+                    body,
+                ] = args
+                else {
+                    return Err("invalid sequence fold arguments".into());
+                };
+                let x = self.ev(cx, env, a)?;
+                let y = self.ev(cx, env, b)?;
+                let seq = if *left { &y } else { &x };
+                let valid = self.fold_sequence(cx, seq)?;
+                self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
+                if matches!(valid, V::C(CV::Bool(false))) {
+                    return Ok(V::C(CV::Int(0)));
+                }
+                let scope = bind(env, first, Bind::Val(x));
+                let scope = bind(&scope, second, Bind::Val(y));
+                return self.ev(cx, &scope, body);
+            }
             crate::bundled::CHECK_BAGS => {
                 let (body, bags) = args.split_last().expect("bag operation body");
                 let values = bags
@@ -23603,6 +23625,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             expr::RuntimeOp::JavaNot(StageExpr::raw(ns)),
             Some((0, hi)),
         ))
+    }
+
+    /// TLC calls toTuple before folding, even for a fold that only reads the domain
+    fn fold_sequence(&self, cx: &mut Cx, seq: &V) -> R<V> {
+        let domain = match seq {
+            V::Seq(..) | V::Tup(_) => return Ok(V::C(CV::Bool(true))),
+            V::Map { keys, dom, .. } => map_dom(keys, dom),
+            V::RtFun(dom, _) => (**dom).clone(),
+            V::E(..) | V::Var(..) => match self.enum_domain(cx, seq)? {
+                Some(dom) => dom,
+                None => return Ok(V::C(CV::Bool(false))),
+            },
+            V::H(_) => return Err("sequence fold over an interned value of unknown domain".into()),
+            _ => return Ok(V::C(CV::Bool(seq_graph(seq).is_some()))),
+        };
+        let len = self.card(cx, &domain)?;
+        let indices = self.range(cx, &V::C(CV::Int(1)), &len)?;
+        self.eq(cx, &domain, &indices)
     }
 
     /// SelectSeq(s, Test): the elements of s that pass Test, in order

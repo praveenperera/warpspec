@@ -63,6 +63,8 @@ pub enum Template {
     LazyFunction,
     InfiniteCompare,
     Subseq,
+    /// Sequence folds and nested SVG traces, requiring CommunityModules-deps.jar
+    Community,
     Temporal,
     TlcgetKey,
     RuntimeClassSet,
@@ -77,7 +79,7 @@ pub struct SkipReason {
 }
 
 impl Template {
-    /// The adversarial families, without the random generator
+    /// The adversarial families that run with the stock TLC jar alone
     pub const ADVERSARIAL: [Template; 12] = [
         Template::Override,
         Template::Symmetry,
@@ -104,6 +106,7 @@ impl Template {
             Template::LazyFunction => "lazy-function",
             Template::InfiniteCompare => "infinite-compare",
             Template::Subseq => "subseq",
+            Template::Community => "community",
             Template::Temporal => "temporal",
             Template::TlcgetKey => "tlcget-key",
             Template::RuntimeClassSet => "runtime-class-set",
@@ -127,6 +130,7 @@ impl Template {
             | Template::LazyFunction
             | Template::InfiniteCompare
             | Template::Subseq
+            | Template::Community
             | Template::Temporal
             | Template::TlcgetKey
             | Template::RuntimeClassSet
@@ -175,6 +179,7 @@ impl Template {
             Template::LazyFunction => lazy_function_spec(&mut rng),
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
+            Template::Community => community_spec(&mut rng),
             Template::Temporal => temporal_spec(&mut rng),
             Template::TlcgetKey => tlcget_key_spec(&mut rng),
             Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
@@ -1179,6 +1184,42 @@ Inv == SubSeq({seq}, 1, {bound}) = <<>>
     }
 }
 
+/// Java folds require a sequence domain; SVG serialization interns children before parents
+fn community_spec(rng: &mut Rng) -> TextSpec {
+    let (op, args) = rng.pick(&[
+        ("FoldLeft", "0, F"),
+        ("FoldRight", "F, 0"),
+        ("FoldLeftDomain", "0, F"),
+        ("FoldRightDomain", "F, 0"),
+    ]);
+    let (lo, feature) = if rng.chance(1, 2) {
+        (1, "nested_svg")
+    } else {
+        (2, "non_sequence_fold")
+    };
+    let offset = rng.range(10, 99);
+    let module = format!(
+        r#"---- MODULE {MODULE} ----
+EXTENDS Naturals, TLC, SVG, SequencesExt
+VARIABLES x
+Init == x = 3
+Next == x' = IF x = 4 THEN 3 ELSE 4
+F == [i \in {lo}..x |-> i]
+Inv == x \in 3..4 /\ {op}(LAMBDA a, b : a + b, {args}) < 10
+C == SVGElem("b", <<>>, <<>>, "")
+Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
+         label |-> ToString(x + {offset}),
+         names |-> {{SVGElemToString(C), ToString(x + {offset})}}]
+====
+"#
+    );
+    TextSpec {
+        module,
+        cfg: cfg(&[], &["Inv".into()], "ALIAS Show\n", false),
+        features: BTreeSet::from([*op, feature]),
+    }
+}
+
 /// `TLCGet` of an argument that is no string or nonnegative integer, a constant or a value
 /// drawn from the state, read where the state reaches `x = at`: in an invariant on a kept or
 /// a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`. TLC's `TLCGetEval` fails
@@ -1644,7 +1685,10 @@ mod tests {
 
     #[test]
     fn a_seed_names_one_case_per_template() {
-        for t in Template::ADVERSARIAL {
+        for t in Template::ADVERSARIAL
+            .into_iter()
+            .chain([Template::Community])
+        {
             let a = t.generate(7).unwrap();
             assert_eq!(a, t.generate(7).unwrap(), "{}", t.label());
             let distinct: BTreeSet<String> =
@@ -1661,7 +1705,10 @@ mod tests {
 
     #[test]
     fn every_cfg_name_is_defined_in_its_module() {
-        for t in Template::ADVERSARIAL {
+        for t in Template::ADVERSARIAL
+            .into_iter()
+            .chain([Template::Community])
+        {
             for seed in 0..300 {
                 let c = t.generate(seed).unwrap();
                 assert!(
@@ -1752,6 +1799,17 @@ mod tests {
             assert!(m.contains(f), "multiplicity never reaches {f}");
         }
         let cases = [
+            (
+                Template::Community,
+                &[
+                    "nested_svg",
+                    "non_sequence_fold",
+                    "FoldLeft",
+                    "FoldLeftDomain",
+                    "FoldRight",
+                    "FoldRightDomain",
+                ][..],
+            ),
             (
                 Template::RuntimeSetTuple,
                 &[

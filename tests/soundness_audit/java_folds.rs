@@ -259,3 +259,36 @@ Inv == FoldLeft(LAMBDA a, b : a + b, 0, q) < 3
         },
     );
 }
+
+/// The Java methods call toTuple even when the operator only reads indices
+#[test]
+fn sequence_folds_reject_non_prefix_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    for (op, args) in [
+        ("FoldLeft", "0, F"),
+        ("FoldRight", "F, 0"),
+        ("FoldLeftDomain", "0, F"),
+        ("FoldRightDomain", "F, 0"),
+    ] {
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, Sequences, SequencesExt
+VARIABLE x
+Init == x = 3
+Next == UNCHANGED x
+F == [i \in {{2, x}} |-> i]
+Inv == {op}(LAMBDA a, b : a + b, {args}) = 5
+====
+"
+        );
+        crate::support::check_all_modes(dir.path(), "M", &spec, BAG_CFG, |at, code, v| {
+            assert_eq!(code, Some(75), "{op} {at}: {v}");
+            let counts = [&v["compiled_bfs"], &v["stopped_bfs"], &v["stats"]]
+                .into_iter()
+                .find(|s| s.is_object())
+                .unwrap();
+            assert_eq!(counts["generated"], 1, "{op} {at}: {v}");
+            assert_eq!(counts["distinct"], 1, "{op} {at}: {v}");
+        });
+    }
+}
