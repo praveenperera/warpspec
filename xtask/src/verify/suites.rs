@@ -425,12 +425,17 @@ fn vts_models(spec: &Path) -> Result<(Vec<SuiteModel>, usize)> {
     Ok((models, anomalous))
 }
 
+/// Returns the verified CommunityModules jar for TLC campaigns
+pub fn community_jar(root: &Path) -> Result<PathBuf> {
+    download(root, &COMMUNITY_MODULES_JAR)
+}
+
 /// CommunityModules' tests: each cfg in `tests/`, and each `*Tests.tla` module beside
 /// `AllTests.tla` on its own
 fn community_modules(root: &Path) -> Result<SuiteTarget> {
     let pin = COMMUNITY_MODULES;
     let src = checkout(root, &pin)?;
-    let jar = download(root, &COMMUNITY_MODULES_JAR)?;
+    let jar = community_jar(root)?;
     let tests = src.join("tests");
     let out = materialized(root, SuiteName::CommunityModules, &pin);
     fs::create_dir_all(&out)?;

@@ -47,6 +47,49 @@ use serde::Serialize;
 use super::diff::Check;
 use super::spec::{MODULE, Rng};
 
+/// A source wrapper and a Java fallback both have to see their configured helpers
+fn module_overrides_spec(rng: &mut Rng) -> TextSpec {
+    let k = rng.range(1, 30);
+    let arg = rng.range(1, 30);
+    let op = if rng.below(2) == 0 { "+" } else { "*" };
+    let expected = if op == "+" { k + arg } else { k * arg };
+    let replace = if rng.below(2) == 0 {
+        "ReplaceFirstSubSeq"
+    } else {
+        "ReplaceAllSubSeqs"
+    };
+    TextSpec {
+        module: format!(
+            r#"---- MODULE {MODULE} ----
+EXTENDS Naturals, Randomization, Combinatorics, SequencesExt
+---- MODULE FuzzArgument ----
+CONSTANTS Op(_, _), K
+Value == Op(K, {arg})
+====
+VARIABLE x
+Draw(k, n, s) == {{{{}}}}
+Empty(s) == {{}}
+P(k, F(_, _)) == INSTANCE FuzzArgument WITH K <- k, Op <- F
+Init == x = <<{arg}, {arg}>>
+Next == x' = {replace}(<<0>>, <<{arg}>>, x)
+Inv == /\ x = <<{arg}, {arg}>>
+       /\ TestRandomSetOfSubsets(0, 0, {{}})[1] = 1
+       /\ P(factorial, {op})!Value = {expected}
+====
+"#
+        ),
+        cfg: format!(
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT factorial = [Combinatorics] {k}\nCONSTANT RandomSetOfSubsets <- Draw\nCONSTANT SubSeqs <- Empty\n"
+        ),
+        features: BTreeSet::from([
+            "scoped_function",
+            "callback_fallback",
+            "configured_draw",
+            "instance_operator",
+        ]),
+    }
+}
+
 /// Which generator `fuzz diff` draws its specs from
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -55,6 +98,8 @@ pub enum Template {
     #[default]
     Random,
     Override,
+    /// Configured module values, callbacks and operator parameters
+    ModuleOverrides,
     Symmetry,
     HostileText,
     Multiplicity,
@@ -76,8 +121,9 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 11] = [
+    pub const ADVERSARIAL: [Template; 12] = [
         Template::Override,
+        Template::ModuleOverrides,
         Template::Symmetry,
         Template::HostileText,
         Template::Multiplicity,
@@ -94,6 +140,7 @@ impl Template {
         match self {
             Template::Random => "random",
             Template::Override => "override",
+            Template::ModuleOverrides => "module-overrides",
             Template::Symmetry => "symmetry",
             Template::HostileText => "hostile-text",
             Template::Multiplicity => "multiplicity",
@@ -117,6 +164,7 @@ impl Template {
             Template::Symmetry => &[Check::Dfid],
             Template::Random
             | Template::Override
+            | Template::ModuleOverrides
             | Template::HostileText
             | Template::Multiplicity
             | Template::RuntimeSetTuple
@@ -163,6 +211,7 @@ impl Template {
         Some(match self {
             Template::Random => return None,
             Template::Override => override_spec(&mut rng),
+            Template::ModuleOverrides => module_overrides_spec(&mut rng),
             Template::Symmetry => symmetry_spec(&mut rng),
             Template::HostileText => hostile_spec(&mut rng),
             Template::Multiplicity => multiplicity_spec(&mut rng),
@@ -1597,6 +1646,13 @@ mod tests {
                             .flat_map(|s| s.split(' '))
                             .filter(|n| !matches!(*n, "TRUE" | "FALSE"))
                             .collect(),
+                        "CONSTANT" if t == Template::ModuleOverrides => {
+                            match rest.split_once(" <- ") {
+                                Some(("RandomSetOfSubsets" | "SubSeqs", helper)) => vec![helper],
+                                _ if rest.starts_with("factorial = [Combinatorics] ") => vec![],
+                                _ => panic!("unexpected override {rest}"),
+                            }
+                        }
                         "CHECK_DEADLOCK" => vec![],
                         other => panic!("{}: unexpected cfg key {other}", t.label()),
                     };
@@ -1621,6 +1677,15 @@ mod tests {
                 .flat_map(|s| t.generate(s).unwrap().features)
                 .collect()
         };
+        assert_eq!(
+            features(Template::ModuleOverrides),
+            BTreeSet::from([
+                "scoped_function",
+                "callback_fallback",
+                "configured_draw",
+                "instance_operator"
+            ])
+        );
         let o = features(Template::Override);
         for f in [
             "override_left",
