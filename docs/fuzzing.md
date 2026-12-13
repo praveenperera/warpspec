@@ -117,6 +117,33 @@ It then runs both checkers again:
 
 It classifies the pair as `fuzz report` would and writes `recheck.tsv`, with TLC's version line in each row. TLC's command line exits 255 on some evaluation errors that FuzzTLA's in-process TLC reports as 75, so those rechecks come out `tlc_inconclusive`.
 
+## Comparison accounting
+
+`fuzz diff` and the stock FuzzTLA matrix record every comparison they attempt as exactly one terminal outcome, and every total in their summaries comes from those outcomes:
+
+| Outcome | Meaning |
+|---|---|
+| `matched` | Both sides answered and everything compared matched |
+| `mismatched` | Both sides answered and something differed, or warpspec faulted. A candidate bug |
+| `refused` | warpspec gave no answer it stands behind: a refusal, an encoding stop, or a model the asked-for backend cannot lower |
+| `timed_out` | A side ran past its time limit |
+| `no_reference` | The reference gave no verdict: TLC rejected the spec or crashed |
+| `skipped` | Not run by design: the template skips the check, or warpspec never saw the entry |
+
+`compared` is `matched + mismatched`, and `attempted` is everything but `skipped`. Coverage is `compared / attempted`. A refusal or a timeout is an attempt that compared nothing, so it never counts toward agreement. Each tally is written with both its counts and its derived totals, and a summary whose totals disagree with its counts is rejected when read back.
+
+### Stock FuzzTLA matrix
+
+`.github/workflows/fuzztla-matrix.yml` splits a stock FuzzTLA campaign into shards (`cargo xtask fuzz matrix-plan`). Each shard runs `cargo xtask fuzz matrix-shard`, which writes `shard-summary.json`, and `cargo xtask fuzz matrix-aggregate` merges the shards. Only a TLC-valid entry can be compared: TLC accepted the spec and gave a verdict, rather than crashing or rejecting the spec or cfg before the search (150/151). Each TLC-valid entry's class becomes one outcome: `agree` is `matched`; `disagree` and `fault` are `mismatched`; `refused` and `encoding_unconfirmed` are `refused`; `timeout` is `timed_out`; `tlc_inconclusive` is `no_reference`; `unchecked` is `skipped`. Each shard's `comparisons` must agree with its per-class TLC-valid counts, or the aggregator stops with an error.
+
+The aggregate fails when any of these holds:
+
+- a shard is missing, or a shard compared no TLC-valid entry, even if it checked every one (all refused, timed out or unchecked);
+- any TLC-valid comparison mismatched, warpspec faulted anywhere, or warpspec disagreed with a TLC rejection in a way that matters for soundness;
+- the campaign compared fewer than `--min-compared` entries (default 1) or under `--min-coverage` percent of those attempted (default 25).
+
+`summary.json` and `summary.md` list each reason under `failures`.
+
 ## Generated campaigns (`fuzz diff`)
 
 FuzzTLA draws from TLA+ at large, so most of what it generates is either something warpspec refuses or plain integers and sets. It rarely reaches the features warpspec added since, and it never runs warpspec's other search modes. `cargo xtask fuzz diff` covers both. It has its own generator (`xtask/src/fuzz/spec.rs`), and it compares TLC with warpspec in every mode a spec can run in. It needs no FuzzTLA, Maven or Apalache: only `java`, a `tla2tools.jar` and a release warpspec.
@@ -124,7 +151,8 @@ FuzzTLA draws from TLA+ at large, so most of what it generates is either somethi
 ```sh
 CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec
 
-# 500 specs, 8 at a time; exits 1 when any check disagrees
+# 500 specs, 8 at a time; exits 1 when any check disagrees or a mandatory check
+# compares too few specs
 TLA2TOOLS_JAR=~/tools/tla2tools.jar cargo xtask fuzz diff --count 500 --seed 7 --jobs 8 --out /tmp/diff-7
 
 # one spec of that campaign again, with its working directory kept
@@ -189,13 +217,35 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 
 Every run except `jit`'s passes `--cpu-backend rustc`. A report that names another backend than the one asked for is a fault, so no backend is ever checked against itself. Every mode of one spec reuses the model its first check built. A model directory that did not exist before a run is deleted once the spec is done; one the `--cache-dir` already held, built by an earlier campaign or for another backend, is left alone. Ctrl-C (SIGINT, SIGTERM or SIGHUP) stops the TLC and warpspec processes running at the time along with the campaign. Each process group gets SIGTERM first, so warpspec can stop the compilers it started, and SIGKILL 500 ms later. A run past its time limit is stopped the same way.
 
-Each check comes out in one of three ways:
+Each check of each spec ends in one [terminal outcome](#comparison-accounting):
 
-| Result | Meaning |
-|---|---|
-| `agree` | Everything compared matched |
-| `mismatch` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. That includes a fault of the rustc run that `jit`, `threads` and `compact` compare against, so a campaign of only those checks still reports it. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
-| unanswered | A side had no answer: a refusal, an encoding stop on a successor, a timeout, a spec TLC rejects, a TLC exit 255 the JVM itself raised (a `java.lang.` failure; a standard module's error, also 255, compares as an evaluation error), or a model the zero-rustc backend cannot lower. Not compared |
+| Result | Outcome | Meaning |
+|---|---|---|
+| `agree` | `matched` | Everything compared matched |
+| `mismatch` | `mismatched` | A candidate bug. Every warpspec fault (a crash, a build failure, a report its exit status contradicts) is a mismatch. That includes a fault of the rustc run that `jit`, `threads` and `compact` compare against, so a campaign of only those checks still reports it. So is a stop on an initial value outside the encoding warpspec inferred where TLC gave a verdict, because Init produced that value and the inference is wrong |
+| unanswered | `refused`, `timed_out` or `no_reference` | A side had no answer: a refusal, an encoding stop on a successor, or a model the zero-rustc backend cannot lower (`refused`); a timeout (`timed_out`); a spec TLC rejects, or a TLC exit 255 the JVM itself raised, such as a `java.lang.` failure (`no_reference`). A standard module's error, also exit 255, compares as an evaluation error. A spec warpspec's `bfs` run refuses is `refused` in every check |
+| skipped | `skipped` | The template skips the check before running it |
+
+A spec's class in `specs.tsv` and `totals` is `mismatch` when any check mismatched. Otherwise, when `bfs` had no answer, it is `bfs`'s reason, since every other check builds on it. Otherwise it is `agree` only when every check that ran matched, and `partial` when some matched and others compared nothing. A spec where `bfs` agreed and `continue` timed out is `partial`, not `agree`.
+
+Every selected check that the template does not skip is mandatory unless `--optional-checks` names it. The campaign fails when any check mismatched or any mandatory check falls short of the threshold:
+
+- it compared no spec, whatever it attempted, so 40 `bfs` matches beside 40 `continue` timeouts fail;
+- it compared fewer than `--min-compared` specs (default 1);
+- it compared under `--min-coverage` percent of the specs it attempted (default 50).
+
+The same threshold applies to a `--only` rerun, so a rerun of one refused spec exits 1. Pass `--optional-checks` to report a check without enforcing it.
+
+`summary.json` reports, for each check under `per_check`:
+
+- `mode`: the reference, the search (`bfs`, `continue`, `dfid`), the storage (`exact`, `compact`, `spill`), the requested CPU backend and the thread count;
+- `outcomes`: `attempted`, `compared`, `matched`, `mismatched`, `refused`, `timed_out`, `no_reference` and `skipped`;
+- `reasons`: why each uncompared check went uncompared;
+- `actual_backend`: the backend each warpspec run reported (`unreported` for a run that stopped first, `not_run` for a check with no run of its own);
+- `cache`: whether each run `built` its model, `reused` one already in the cache, or reported no search;
+- `mandatory`, and `shortfall` when a mandatory check fell short.
+
+`comparisons` sums every check, and `passed` and `failures` give the verdict.
 
 When TLC and warpspec name different invariants violated at the same depth, the name stands if TLC's `-continue` run finds warpspec's invariant violated at that depth too, as [architecture.md](architecture.md#errors-and-refusals) allows. TLC prints depth 1 for a search with no distinct state where warpspec prints 0, so the depth is not compared there.
 
@@ -218,7 +268,7 @@ It stops when no shrink keeps the failure, or after `--minimize-budget` predicat
 
 A reproducer is published only after a replay under the full time limit still shows its signature. When the minimized spec does not, the original is replayed and published in its place. When neither does, the case goes to `<out>/unreproduced/` instead.
 
-Each reproducer goes to `<out>/mismatches/<seed>-<index>-<check>-<field>/`. It holds the published `Fuzz.tla` and `Fuzz.cfg` (the minimized spec unless `published` says otherwise), the generated spec under `original/`, and `repro.json`. That file records the mismatch, its signature, every run's outcome and counts for the original and the minimized spec, the minimizer's tests and steps, and the commands that reproduce it. The campaign writes `summary.json` (totals by class, results per check, how many specs used each feature, the commonest reasons `bfs` went unanswered, and every mismatch) and `specs.tsv` (one row per spec).
+Each reproducer goes to `<out>/mismatches/<seed>-<index>-<check>-<field>/`. It holds the published `Fuzz.tla` and `Fuzz.cfg` (the minimized spec unless `published` says otherwise), the generated spec under `original/`, and `repro.json`. That file records the mismatch, its signature, every run's outcome and counts for the original and the minimized spec, the minimizer's tests and steps, and the commands that reproduce it. The campaign writes `summary.json` (the verdict and its failures, totals by class, each check's mode, outcomes and coverage, how many specs used each feature, the commonest reasons `bfs` went unanswered, and every mismatch) and `specs.tsv` (one row per spec).
 
 `cargo xtask fuzz minimize MODULE.tla [CFG] --check bfs --out DIR` does the same for any module and cfg, such as a FuzzTLA candidate from `fuzz extract`. Lacking a syntax tree, it shrinks the text: it drops runs of module lines (from half the body down to one line) and cfg lines, and halves integer literals. The other `.tla` modules beside the module go along into every candidate and into the output, so a module that EXTENDS or INSTANCEs one still parses. It builds warpspec's models in a private directory under `--out` and deletes it when done, so it never touches `--cache-dir`'s models. Like the campaign, it replays the minimized spec and then the original, and writes `repro.json` with `published: unreproduced` to `<out>/unreproduced/` and exits 1 when neither still fails.
 
@@ -232,7 +282,7 @@ Each reproducer goes to `<out>/mismatches/<seed>-<index>-<check>-<field>/`. It h
 4. Runs a campaign of 300 specs with every check, seeded from the run ID unless a seed is given.
 5. Uploads `summary.json`, `specs.tsv`, the reproducers and any unreproduced cases as an artifact kept for 30 days.
 
-The job fails when any check finds a mismatch.
+The job fails when any check finds a mismatch or a mandatory check falls short of its coverage threshold.
 
 ## Results
 

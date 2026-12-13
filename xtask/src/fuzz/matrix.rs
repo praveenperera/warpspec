@@ -5,8 +5,12 @@
 //! and generator seed, invoking `warpspec tlc` through `xtask fuzz adapter --tlc` with FuzzTLA's
 //! per-slot `{cache}` directory and `max_heap_mb = 0` (for runners without a systemd user manager).
 //! The aggregator merges per-shard summaries, collects reproducer artifacts, renders JSON and
-//! Markdown reports, and fails if any disagreement occurs on the TLC-valid subset or if warpspec
-//! faults or any shard is missing.
+//! Markdown reports, and fails if any disagreement occurs on the TLC-valid subset, if warpspec
+//! faults, if any shard is missing, or if the comparisons fall short of the coverage threshold.
+//!
+//! Only a TLC-valid entry is eligible for comparison. Each one ends in exactly one
+//! [`Terminal`]; refusals and timeouts are attempts that compared nothing, so a shard of
+//! refusals passes nothing however many entries it checked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -21,6 +25,7 @@ use serde_json::json;
 
 use super::adapter::{self, Tagged};
 use super::corpus::{self, Class, Corpus, Entry, Failure, StageRecord, Triage, Verdict, classify};
+use super::diff::coverage::{Shortfall, Tally, Terminal, Threshold};
 use super::set_key;
 use super::setup::FUZZTLA_REV;
 use crate::util;
@@ -185,6 +190,22 @@ pub struct AggregateArgs {
     /// Optional directory where all shard bug reproducers are copied together
     #[arg(long)]
     pub repros_dir: Option<PathBuf>,
+    /// The fewest TLC-valid comparisons (both sides answered) across all shards; every
+    /// shard must also compare at least one entry
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub min_compared: u64,
+    /// The smallest share, in percent, of attempted TLC-valid comparisons that compared
+    #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub min_coverage: u8,
+}
+
+impl AggregateArgs {
+    fn threshold(&self) -> Threshold {
+        Threshold {
+            min_compared: self.min_compared,
+            min_coverage_pct: self.min_coverage,
+        }
+    }
 }
 
 /// One disagreement or fault captured with its reproducer location
@@ -216,7 +237,8 @@ pub struct ShardSummary {
     pub seed: u64,
     pub fuzztla_ref: String,
     pub entries: usize,
-    pub checked: usize,
+    /// Every TLC-valid entry's comparison, by how it ended: the source of the coverage gate
+    pub comparisons: Tally,
     /// Entries where TLC accepted the spec and produced a verdict (not crashed, not SANY/cfg rejected)
     pub tlc_valid_entries: usize,
     pub tlc_valid_agree: usize,
@@ -254,7 +276,13 @@ pub struct AggregateSummary {
     pub shards_found: u32,
     pub missing_shards: Vec<u32>,
     pub total_entries: usize,
-    pub checked_entries: usize,
+    /// Every shard's TLC-valid comparisons together
+    pub comparisons: Tally,
+    pub threshold: Option<Threshold>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_shortfall: Option<Shortfall>,
+    /// Why the aggregate fails, one line each
+    pub failures: Vec<String>,
     pub tlc_valid_entries: usize,
     pub tlc_valid_agree: usize,
     pub tlc_valid_refused: usize,
@@ -294,6 +322,52 @@ pub fn is_tlc_valid(entry: &Entry) -> bool {
         Verdict::Pass | Verdict::Counterexample => true,
         Verdict::Fail => Failure::of(tlc.code) != Failure::Rejected,
         Verdict::Crashed => false,
+    }
+}
+
+/// How a TLC-valid entry's comparison ended. A warpspec fault is a mismatch, as in `fuzz
+/// diff`; an encoding stop TLC's evaluation error may explain is no answer warpspec stands
+/// behind; an entry warpspec never saw was skipped
+pub fn terminal(class: &Class) -> Terminal {
+    match class {
+        Class::Agree(_) => Terminal::Matched,
+        Class::Disagree(_) | Class::Fault(_) => Terminal::Mismatched,
+        Class::Refused(_) | Class::EncodingUnconfirmed => Terminal::Refused,
+        Class::Timeout => Terminal::TimedOut,
+        Class::TlcInconclusive => Terminal::NoReference,
+        Class::Unchecked => Terminal::Skipped,
+    }
+}
+
+impl ShardSummary {
+    /// How the shard's comparisons disagree with its per-class TLC-valid counts, if they do.
+    /// A summary [`summarize_entries`] wrote never does
+    fn inconsistency(&self) -> Option<String> {
+        let c = &self.comparisons;
+        let as_u64 = |n: usize| n as u64;
+        let pairs = [
+            ("matched", c.matched(), as_u64(self.tlc_valid_agree)),
+            (
+                "mismatched",
+                c.mismatched(),
+                as_u64(self.tlc_valid_disagree) + as_u64(self.tlc_valid_fault),
+            ),
+            (
+                "refused",
+                c.refused(),
+                as_u64(self.tlc_valid_refused) + as_u64(self.tlc_valid_encoding_unconfirmed),
+            ),
+            ("timed_out", c.timed_out(), as_u64(self.tlc_valid_timeout)),
+            ("skipped", c.skipped(), as_u64(self.tlc_valid_unchecked)),
+            (
+                "attempted + skipped",
+                c.attempted() + c.skipped(),
+                as_u64(self.tlc_valid_entries),
+            ),
+        ];
+        pairs.iter().find(|(_, a, b)| a != b).map(|(name, a, b)| {
+            format!("comparisons {name} is {a}, the TLC-valid class counts give {b}")
+        })
     }
 }
 
@@ -595,9 +669,7 @@ pub fn summarize_entries(
         }
         if tlc_valid {
             summary.tlc_valid_entries += 1;
-        }
-        if class != Class::Unchecked {
-            summary.checked += 1;
+            summary.comparisons.record(terminal(&class));
         }
         match &class {
             Class::Unchecked => {
@@ -772,6 +844,9 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         if by_index.contains_key(&summary.shard_index) {
             bail!("duplicate shard_index {} found", summary.shard_index);
         }
+        if let Some(why) = summary.inconsistency() {
+            bail!("{}: {why}", file.display());
+        }
         by_index.insert(summary.shard_index, (shard_dir, summary));
     }
 
@@ -799,8 +874,10 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         fs::create_dir_all(repros_dir)?;
     }
 
+    let threshold = args.threshold();
     let mut agg = AggregateSummary {
         fuzztla_ref,
+        threshold: Some(threshold),
         shards_expected: expected,
         shards_found: by_index.len() as u32,
         missing_shards,
@@ -809,7 +886,7 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
 
     for (shard_dir, mut shard) in by_index.into_values() {
         agg.total_entries += shard.entries;
-        agg.checked_entries += shard.checked;
+        agg.comparisons.merge(&shard.comparisons);
         agg.tlc_valid_entries += shard.tlc_valid_entries;
         agg.tlc_valid_agree += shard.tlc_valid_agree;
         agg.tlc_valid_refused += shard.tlc_valid_refused;
@@ -866,13 +943,9 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         agg.shards.push(shard);
     }
 
-    let all_shards_ran =
-        !agg.shards.is_empty() && agg.shards.iter().all(|s| s.entries > 0 && s.checked > 0);
-    agg.passed = agg.missing_shards.is_empty()
-        && all_shards_ran
-        && agg.tlc_valid_disagree == 0
-        && agg.total_tlc_rejected_soundness_disagree == 0
-        && agg.total_fault == 0;
+    agg.coverage_shortfall = threshold.shortfall(&agg.comparisons);
+    agg.failures = failures(&agg);
+    agg.passed = agg.failures.is_empty();
 
     if let Some(parent) = args.out_json.parent() {
         fs::create_dir_all(parent)?;
@@ -888,6 +961,51 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         .wrap_err_with(|| format!("write {}", args.out_markdown.display()))?;
 
     Ok(agg)
+}
+
+/// Why `agg` fails, from its merged counts and comparisons
+fn failures(agg: &AggregateSummary) -> Vec<String> {
+    let mut out = Vec::new();
+    if agg.shards.is_empty() {
+        out.push("no shard reported".into());
+    }
+    if !agg.missing_shards.is_empty() {
+        out.push(format!("missing shards {:?}", agg.missing_shards));
+    }
+    // a shard that ran but compared nothing (every TLC-valid entry refused, timed out or
+    // unchecked) is as good as a missing one
+    for s in &agg.shards {
+        if s.comparisons.compared() == 0 {
+            out.push(format!(
+                "shard {}: 0 TLC-valid comparisons of {} attempted ({} refused, {} timed out)",
+                s.shard_index,
+                s.comparisons.attempted(),
+                s.comparisons.refused(),
+                s.comparisons.timed_out()
+            ));
+        }
+    }
+    if agg.comparisons.mismatched() > 0 {
+        out.push(format!(
+            "{} TLC-valid comparisons mismatched ({} disagreements, {} faults)",
+            agg.comparisons.mismatched(),
+            agg.tlc_valid_disagree,
+            agg.tlc_valid_fault
+        ));
+    }
+    if agg.total_tlc_rejected_soundness_disagree > 0 {
+        out.push(format!(
+            "{} soundness disagreements on TLC-rejected entries",
+            agg.total_tlc_rejected_soundness_disagree
+        ));
+    }
+    if agg.total_fault > 0 {
+        out.push(format!("{} warpspec faults", agg.total_fault));
+    }
+    if let Some(why) = &agg.coverage_shortfall {
+        out.push(format!("coverage: {why}"));
+    }
+    out
 }
 
 fn collect_summary_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -936,6 +1054,28 @@ pub fn render_markdown(agg: &AggregateSummary) -> String {
     );
     let _ = writeln!(md, "- **Total entries:** {}", agg.total_entries);
     let _ = writeln!(md, "- **TLC-valid entries:** {}", agg.tlc_valid_entries);
+    let c = &agg.comparisons;
+    let _ = writeln!(
+        md,
+        "- **TLC-valid comparisons:** {} of {} attempted ({}), {} matched, {} mismatched; {} refused, {} timed out, {} with no TLC verdict, {} skipped",
+        c.compared(),
+        c.attempted(),
+        c.coverage_pct()
+            .map_or("none attempted".to_string(), |p| format!("{p:.1}%")),
+        c.matched(),
+        c.mismatched(),
+        c.refused(),
+        c.timed_out(),
+        c.no_reference(),
+        c.skipped()
+    );
+    if let Some(t) = &agg.threshold {
+        let _ = writeln!(
+            md,
+            "- **Coverage threshold:** at least {} comparisons and {}% of attempted, and at least one per shard",
+            t.min_compared, t.min_coverage_pct
+        );
+    }
     let _ = writeln!(
         md,
         "- **TLC-valid agreements:** {} (basis breakdown: `{:?}`; note: stock FuzzTLA omits exit codes on counterexamples, collapses evaluation codes 75/76/77 into 75, and omits generated counts on passes; exact exit-code parity is enforced by `fuzz diff` and `fuzz recheck`)",
@@ -948,6 +1088,13 @@ pub fn render_markdown(agg: &AggregateSummary) -> String {
         agg.tlc_valid_disagree
     );
     let _ = writeln!(md, "- **Total warpspec faults:** {}\n", agg.total_fault);
+    if !agg.failures.is_empty() {
+        let _ = writeln!(md, "## Failures\n");
+        for f in &agg.failures {
+            let _ = writeln!(md, "- {f}");
+        }
+        md.push('\n');
+    }
 
     let _ = writeln!(md, "## Totals\n");
     let _ = writeln!(md, "| Metric | Overall | TLC-valid subset |");
@@ -1006,22 +1153,23 @@ pub fn render_markdown(agg: &AggregateSummary) -> String {
     let _ = writeln!(md, "## Per-shard breakdown\n");
     let _ = writeln!(
         md,
-        "| Shard | Range | Seed | Entries | TLC-valid | Agree (valid) | Refused (valid) | Disagree (valid) | Faults |"
+        "| Shard | Range | Seed | Entries | TLC-valid | Compared (valid) | Agree (valid) | Refused (valid) | Disagree (valid) | Faults |"
     );
     let _ = writeln!(
         md,
-        "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
     for s in &agg.shards {
         let _ = writeln!(
             md,
-            "| {} | `{}..{}` | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | `{}..{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
             s.shard_index,
             s.start_entry,
             s.end_entry,
             s.seed,
             s.entries,
             s.tlc_valid_entries,
+            s.comparisons.compared(),
             s.tlc_valid_agree,
             s.tlc_valid_refused,
             s.tlc_valid_disagree,
@@ -1233,133 +1381,388 @@ mod tests {
         assert_eq!(bad_rej.tlc_rejected_soundness_disagree, 1);
     }
 
+    /// How many TLC-valid entries of each kind a synthetic shard holds
+    #[derive(Clone, Copy, Default)]
+    struct Mix {
+        agree: usize,
+        refused: usize,
+        timeout: usize,
+        disagree: usize,
+        unchecked: usize,
+    }
+
+    /// TLC-valid entries in `mix`, with hashes unique to `shard`
+    fn entries(shard: u32, mix: Mix) -> Vec<Entry> {
+        let pass = |d| Some(stage(Verdict::Pass, Some(0), Some(d)));
+        let crashed = || Some(stage(Verdict::Crashed, None, None));
+        let mut out = Vec::new();
+        let mut push = |kind: &str, n: usize, ws: &dyn Fn() -> Option<StageRecord>, crash| {
+            for i in 0..n {
+                out.push(make_entry(
+                    &format!("{kind}{shard:02}{i:04}abcdef"),
+                    pass(7),
+                    ws(),
+                    crash,
+                ));
+            }
+        };
+        push("a", mix.agree, &|| pass(7), None);
+        push(
+            "r",
+            mix.refused,
+            &crashed,
+            Some("warpspec-fuzz: refused unsupported: RandomElement\n"),
+        );
+        push("t", mix.timeout, &crashed, Some("warpspec-fuzz: timeout\n"));
+        push("d", mix.disagree, &|| pass(8), None);
+        push("u", mix.unchecked, &|| None, None);
+        out
+    }
+
+    fn shard_summary(index: u32, count: u32, mix: Mix) -> ShardSummary {
+        let e = entries(index, mix);
+        let n = e.len() as u64;
+        let start = u64::from(index) * 100;
+        summarize_entries(
+            &e,
+            index,
+            count,
+            start,
+            start + n,
+            u64::from(index) + 1,
+            "fba7108",
+        )
+    }
+
+    fn write_shards(dir: &Path, shards: &[ShardSummary]) {
+        let _ = fs::remove_dir_all(dir);
+        for s in shards {
+            let d = dir.join(format!("shard-{}", s.shard_index));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("shard-summary.json"),
+                serde_json::to_string_pretty(s).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn args(shards_dir: &Path, out: &Path, expected: u32) -> AggregateArgs {
+        AggregateArgs {
+            shards_dir: shards_dir.to_path_buf(),
+            expected_shards: Some(expected),
+            out_json: out.join("summary.json"),
+            out_markdown: out.join("summary.md"),
+            repros_dir: None,
+            min_compared: 1,
+            min_coverage: 25,
+        }
+    }
+
     #[test]
     fn aggregate_merges_shards_and_gates_on_tlc_valid_disagreements() {
         let tmp = tempfile::tempdir().unwrap();
         let shards_dir = tmp.path().join("shards");
-        let s0_dir = shards_dir.join("shard-0");
-        let s1_dir = shards_dir.join("shard-1");
-        fs::create_dir_all(&s0_dir).unwrap();
-        fs::create_dir_all(s1_dir.join("bugs/444444444444")).unwrap();
-        fs::write(
-            s1_dir.join("bugs/444444444444/FuzzInput.tla"),
-            "---- MODULE FuzzInput ----\n====\n",
-        )
-        .unwrap();
-
-        let s0 = ShardSummary {
-            shard_index: 0,
-            shard_count: 2,
-            start_entry: 0,
-            end_entry: 10,
-            target_entries: 10,
-            seed: 1,
-            fuzztla_ref: "fba7108".into(),
-            entries: 10,
-            checked: 10,
-            tlc_valid_entries: 8,
-            tlc_valid_agree: 6,
-            tlc_valid_refused: 2,
-            agree: 7,
-            refused: BTreeMap::from([("unsupported".into(), 2)]),
-            ..ShardSummary::default()
-        };
-        let mut s1 = ShardSummary {
-            shard_index: 1,
-            shard_count: 2,
-            start_entry: 10,
-            end_entry: 20,
-            target_entries: 10,
-            seed: 2,
-            fuzztla_ref: "fba7108".into(),
-            entries: 10,
-            checked: 10,
-            tlc_valid_entries: 9,
-            tlc_valid_agree: 8,
-            tlc_valid_refused: 1,
-            agree: 8,
-            refused: BTreeMap::from([("unsupported".into(), 1)]),
-            ..ShardSummary::default()
-        };
-
-        fs::write(
-            s0_dir.join("shard-summary.json"),
-            serde_json::to_string_pretty(&s0).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            s1_dir.join("shard-summary.json"),
-            serde_json::to_string_pretty(&s1).unwrap(),
-        )
-        .unwrap();
+        let out = tmp.path().join("out");
+        let repros = out.join("repros");
+        let s0 = shard_summary(
+            0,
+            2,
+            Mix {
+                agree: 6,
+                refused: 2,
+                ..Mix::default()
+            },
+        );
+        let s1 = shard_summary(
+            1,
+            2,
+            Mix {
+                agree: 8,
+                refused: 1,
+                ..Mix::default()
+            },
+        );
+        write_shards(&shards_dir, &[s0.clone(), s1]);
 
         // Clean run passes
-        let out_json = tmp.path().join("out/summary.json");
-        let out_md = tmp.path().join("out/summary.md");
-        let repros = tmp.path().join("out/repros");
         let clean = aggregate(&AggregateArgs {
-            shards_dir: shards_dir.clone(),
-            expected_shards: Some(2),
-            out_json: out_json.clone(),
-            out_markdown: out_md.clone(),
             repros_dir: Some(repros.clone()),
+            ..args(&shards_dir, &out, 2)
         })
         .unwrap();
-        assert!(clean.passed);
-        assert_eq!(clean.total_entries, 20);
+        assert!(clean.passed, "{:?}", clean.failures);
+        assert_eq!(clean.total_entries, 17);
         assert_eq!(clean.tlc_valid_entries, 17);
         assert_eq!(clean.tlc_valid_agree, 14);
         assert_eq!(clean.tlc_valid_refused, 3);
         assert_eq!(clean.tlc_valid_disagree, 0);
-        assert!(fs::read_to_string(&out_md).unwrap().contains("PASS"));
+        assert_eq!(clean.comparisons.compared(), 14);
+        assert_eq!(clean.comparisons.attempted(), 17);
+        assert_eq!(clean.comparisons.refused(), 3);
+        let md = fs::read_to_string(out.join("summary.md")).unwrap();
+        assert!(md.contains("PASS"));
+        assert!(md.contains("14 of 17 attempted (82.4%)"), "{md}");
 
         // Missing shard fails
-        let missing = aggregate(&AggregateArgs {
-            shards_dir: shards_dir.clone(),
-            expected_shards: Some(3),
-            out_json: out_json.clone(),
-            out_markdown: out_md.clone(),
-            repros_dir: None,
-        })
-        .unwrap();
+        let missing = aggregate(&args(&shards_dir, &out, 3)).unwrap();
         assert!(!missing.passed);
         assert_eq!(missing.missing_shards, vec![2]);
+        assert_eq!(missing.failures, vec!["missing shards [2]".to_string()]);
 
         // TLC-valid disagreement fails and copies reproducer
-        s1.tlc_valid_disagree = 1;
-        s1.disagree = 1;
-        s1.candidate_bugs = 1;
-        s1.bugs.push(BugRecord {
-            hash: "444444444444abcdef".into(),
-            shard_index: 1,
-            seed: 2,
-            tlc_valid: true,
-            class: "disagree".into(),
-            triage: "state_count".into(),
-            tlc_verdict: "pass".into(),
-            warpspec_verdict: "pass".into(),
-            detail: "TLC found 5 distinct states but warpspec 6".into(),
-            dir: Some("bugs/444444444444".into()),
-            extract_error: None,
-        });
+        let mut s1 = shard_summary(
+            1,
+            2,
+            Mix {
+                agree: 8,
+                refused: 1,
+                disagree: 1,
+                ..Mix::default()
+            },
+        );
+        assert_eq!(s1.bugs.len(), 1);
+        s1.bugs[0].dir = Some("bugs/d010000".into());
+        write_shards(&shards_dir, &[s0, s1]);
+        let bug = shards_dir.join("shard-1/bugs/d010000");
+        fs::create_dir_all(&bug).unwrap();
         fs::write(
-            s1_dir.join("shard-summary.json"),
-            serde_json::to_string_pretty(&s1).unwrap(),
+            bug.join("FuzzInput.tla"),
+            "---- MODULE FuzzInput ----\n====\n",
         )
         .unwrap();
-
         let failed = aggregate(&AggregateArgs {
-            shards_dir,
-            expected_shards: Some(2),
-            out_json,
-            out_markdown: out_md.clone(),
             repros_dir: Some(repros.clone()),
+            ..args(&shards_dir, &out, 2)
         })
         .unwrap();
         assert!(!failed.passed);
         assert_eq!(failed.tlc_valid_disagree, 1);
+        assert_eq!(failed.comparisons.mismatched(), 1);
         assert_eq!(failed.tlc_valid_bugs.len(), 1);
-        assert!(repros.join("shard-1-444444444444/FuzzInput.tla").is_file());
-        assert!(fs::read_to_string(&out_md).unwrap().contains("FAIL"));
+        assert!(repros.join("shard-1-d010000abcde/FuzzInput.tla").is_file());
+        assert!(
+            fs::read_to_string(out.join("summary.md"))
+                .unwrap()
+                .contains("FAIL")
+        );
+    }
+
+    #[test]
+    fn a_shard_of_refusals_or_timeouts_fails_the_aggregate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        let out = tmp.path().join("out");
+        let good = shard_summary(
+            0,
+            2,
+            Mix {
+                agree: 10,
+                ..Mix::default()
+            },
+        );
+        for (name, mix) in [
+            (
+                "refused",
+                Mix {
+                    refused: 10,
+                    ..Mix::default()
+                },
+            ),
+            (
+                "timeout",
+                Mix {
+                    timeout: 10,
+                    ..Mix::default()
+                },
+            ),
+            (
+                "unchecked",
+                Mix {
+                    unchecked: 10,
+                    ..Mix::default()
+                },
+            ),
+        ] {
+            let bad = shard_summary(1, 2, mix);
+            // the shard ran: every entry has a record, none compared
+            assert_eq!(bad.entries, 10, "{name}");
+            assert_eq!(bad.comparisons.compared(), 0, "{name}");
+            write_shards(&shards_dir, &[good.clone(), bad]);
+            let agg = aggregate(&args(&shards_dir, &out, 2)).unwrap();
+            assert!(!agg.passed, "{name}");
+            assert!(
+                agg.failures
+                    .iter()
+                    .any(|f| f.starts_with("shard 1: 0 TLC-valid comparisons")),
+                "{name}: {:?}",
+                agg.failures
+            );
+        }
+
+        // every shard refusing or timing out leaves the aggregate with nothing compared
+        let refused = shard_summary(
+            0,
+            2,
+            Mix {
+                refused: 10,
+                ..Mix::default()
+            },
+        );
+        let timed_out = shard_summary(
+            1,
+            2,
+            Mix {
+                timeout: 10,
+                ..Mix::default()
+            },
+        );
+        write_shards(&shards_dir, &[refused, timed_out]);
+        let agg = aggregate(&args(&shards_dir, &out, 2)).unwrap();
+        assert!(!agg.passed);
+        assert_eq!(agg.comparisons.compared(), 0);
+        assert_eq!(agg.comparisons.attempted(), 20);
+        assert_eq!(
+            agg.coverage_shortfall,
+            Some(Shortfall::NoComparisons { attempted: 20 })
+        );
+    }
+
+    #[test]
+    fn aggregate_enforces_its_coverage_threshold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        let out = tmp.path().join("out");
+        // 2 of 10 attempted compared: under 25%
+        let mix = Mix {
+            agree: 1,
+            refused: 3,
+            timeout: 1,
+            ..Mix::default()
+        };
+        write_shards(
+            &shards_dir,
+            &[shard_summary(0, 2, mix), shard_summary(1, 2, mix)],
+        );
+        let low = aggregate(&args(&shards_dir, &out, 2)).unwrap();
+        assert!(!low.passed);
+        assert_eq!(
+            low.coverage_shortfall,
+            Some(Shortfall::LowCoverage {
+                compared: 2,
+                attempted: 10,
+                min_pct: 25
+            })
+        );
+        let lenient = aggregate(&AggregateArgs {
+            min_coverage: 20,
+            ..args(&shards_dir, &out, 2)
+        })
+        .unwrap();
+        assert!(lenient.passed, "{:?}", lenient.failures);
+        let few = aggregate(&AggregateArgs {
+            min_coverage: 0,
+            min_compared: 3,
+            ..args(&shards_dir, &out, 2)
+        })
+        .unwrap();
+        assert_eq!(
+            few.coverage_shortfall,
+            Some(Shortfall::TooFewComparisons {
+                compared: 2,
+                min: 3
+            })
+        );
+    }
+
+    #[test]
+    fn a_shard_summary_whose_comparisons_disagree_with_its_counts_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        let out = tmp.path().join("out");
+        let s0 = shard_summary(
+            0,
+            1,
+            Mix {
+                refused: 10,
+                ..Mix::default()
+            },
+        );
+        write_shards(&shards_dir, &[s0]);
+        // claim the ten refusals as agreements in the class counts only
+        let path = shards_dir.join("shard-0/shard-summary.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        v["tlc_valid_agree"] = 10.into();
+        v["tlc_valid_refused"] = 0.into();
+        fs::write(&path, v.to_string()).unwrap();
+        let err = aggregate(&args(&shards_dir, &out, 1)).unwrap_err();
+        assert!(
+            err.to_string().contains("comparisons matched is 0"),
+            "{err}"
+        );
+        // and a tally whose compared total is not matched + mismatched
+        v["tlc_valid_agree"] = 0.into();
+        v["tlc_valid_refused"] = 10.into();
+        v["comparisons"]["compared"] = 10.into();
+        fs::write(&path, v.to_string()).unwrap();
+        let err = aggregate(&args(&shards_dir, &out, 1)).unwrap_err();
+        assert!(format!("{err:#}").contains("compared 10"), "{err:#}");
+    }
+
+    #[test]
+    fn compared_is_matched_plus_mismatched_in_shards_and_aggregate() {
+        let mut rejected = stage(Verdict::Fail, Some(150), None);
+        rejected.detail = Some("The invariant of Inv is equal to FALSE".into());
+        let mut e = entries(
+            0,
+            Mix {
+                agree: 3,
+                refused: 2,
+                timeout: 1,
+                disagree: 2,
+                unchecked: 1,
+            },
+        );
+        // TLC-invalid entries are not eligible and stay out of the comparisons
+        e.push(make_entry(
+            "x000",
+            Some(rejected),
+            Some(stage(Verdict::Pass, Some(0), Some(1))),
+            None,
+        ));
+        e.push(make_entry(
+            "x001",
+            Some(stage(Verdict::Crashed, None, None)),
+            Some(stage(Verdict::Pass, Some(0), Some(1))),
+            None,
+        ));
+        let s = summarize_entries(&e, 0, 1, 0, e.len() as u64, 1, "fba7108");
+        let c = &s.comparisons;
+        assert_eq!(c.compared(), c.matched() + c.mismatched());
+        assert_eq!((c.matched(), c.mismatched()), (3, 2));
+        assert_eq!((c.refused(), c.timed_out(), c.skipped()), (2, 1, 1));
+        assert_eq!(c.attempted() + c.skipped(), s.tlc_valid_entries as u64);
+        assert_eq!(s.inconsistency(), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        write_shards(&shards_dir, &[s]);
+        let agg = aggregate(&args(&shards_dir, &tmp.path().join("out"), 1)).unwrap();
+        let c = &agg.comparisons;
+        assert_eq!(c.compared(), c.matched() + c.mismatched());
+        assert_eq!(
+            c.mismatched() as usize,
+            agg.tlc_valid_disagree + agg.tlc_valid_fault
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(tmp.path().join("out/summary.json")).unwrap())
+                .unwrap();
+        for t in [&v["comparisons"], &v["shards"][0]["comparisons"]] {
+            assert_eq!(t["compared"], 5);
+            assert_eq!(t["matched"], 3);
+            assert_eq!(t["mismatched"], 2);
+            assert_eq!(t["attempted"], 8);
+        }
     }
 }

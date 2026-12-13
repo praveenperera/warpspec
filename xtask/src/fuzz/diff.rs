@@ -24,8 +24,15 @@
 //! a verdict: Init produced that value, so the inference is wrong.
 //! Every mismatch is minimized under "this check still fails on this field", and the
 //! reproducer goes to `<out>/mismatches/<seed>-<index>/` with `repro.json`
+//!
+//! Each check of each spec ends in exactly one [`coverage::Terminal`], and the summary's
+//! totals come from those alone. A campaign passes only when nothing mismatched and every
+//! mandatory check compared enough specs ([`coverage::Threshold`]): a check that ran but
+//! compared nothing never counts as agreement
 
-use std::collections::BTreeMap;
+pub mod coverage;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,6 +51,7 @@ use super::oracle::{CpuBackend, Outcome, Run, Tlc, TlcMode, Unanswered, Warpspec
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
 use crate::util;
+use coverage::{Shortfall, Tally, Terminal, Threshold};
 
 /// One comparison between a reference run and a warpspec run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ValueEnum)]
@@ -82,6 +90,68 @@ impl Check {
             Check::Jit => "jit",
         }
     }
+
+    /// What the check's warpspec run asks for, and what it compares against
+    pub fn mode(self) -> ModeSpec {
+        let (reference, search, storage) = match self {
+            Check::Bfs => (Reference::TlcBfs, Search::Bfs, Storage::Exact),
+            Check::Threads | Check::Jit => (Reference::WarpspecBfs, Search::Bfs, Storage::Exact),
+            Check::Compact => (Reference::WarpspecBfs, Search::Bfs, Storage::Compact),
+            Check::Spill => (Reference::WarpspecBfs, Search::Bfs, Storage::Spill),
+            Check::Continue => (Reference::TlcContinue, Search::Continue, Storage::Exact),
+            Check::Dfid => (Reference::TlcDfid, Search::Dfid, Storage::Exact),
+        };
+        let ws = ws_mode(self, 0);
+        ModeSpec {
+            reference,
+            search,
+            storage,
+            requested_backend: ws.backend(),
+            threads: match ws {
+                WsMode::Threads(n) => n,
+                _ => 1,
+            },
+        }
+    }
+}
+
+/// The run a check compares warpspec's against
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reference {
+    TlcBfs,
+    TlcContinue,
+    TlcDfid,
+    /// warpspec's own `bfs` run on the rustc runner
+    WarpspecBfs,
+}
+
+/// How a check's warpspec run searches
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Search {
+    Bfs,
+    Continue,
+    Dfid,
+}
+
+/// Where a check's warpspec run keeps its visited set
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Storage {
+    Exact,
+    Compact,
+    Spill,
+}
+
+/// A check's mode, reported beside its outcomes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ModeSpec {
+    pub reference: Reference,
+    pub search: Search,
+    pub storage: Storage,
+    pub requested_backend: CpuBackend,
+    pub threads: u32,
 }
 
 /// What differed
@@ -165,9 +235,10 @@ pub enum CheckResult {
     Mismatch {
         mismatches: Vec<Mismatch>,
     },
-    /// One side had no answer: its label
+    /// One side had no answer: why
     Unanswered {
-        why: &'static str,
+        #[serde(serialize_with = "unanswered_label")]
+        why: Unanswered,
         detail: String,
     },
     /// Skipped before running, with the reason why
@@ -175,6 +246,52 @@ pub enum CheckResult {
         why: &'static str,
         detail: String,
     },
+}
+
+fn unanswered_label<S: serde::Serializer>(why: &Unanswered, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(Outcome::Unanswered(*why).label())
+}
+
+impl CheckResult {
+    /// How the comparison ended
+    pub fn terminal(&self) -> Terminal {
+        match self {
+            CheckResult::Agree => Terminal::Matched,
+            CheckResult::Mismatch { .. } => Terminal::Mismatched,
+            CheckResult::Unanswered { why, .. } => match why {
+                Unanswered::Timeout => Terminal::TimedOut,
+                Unanswered::Tlc => Terminal::NoReference,
+                Unanswered::Encoding
+                | Unanswered::InitEncoding
+                | Unanswered::Refused
+                | Unanswered::Backend => Terminal::Refused,
+            },
+            CheckResult::Skipped { .. } => Terminal::Skipped,
+        }
+    }
+
+    /// Why the check compared nothing, for the reason breakdown: `None` when it compared
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            CheckResult::Agree | CheckResult::Mismatch { .. } => None,
+            CheckResult::Unanswered { why, .. } => Some(format!(
+                "{}/{}",
+                self.terminal().label(),
+                Outcome::Unanswered(*why).label()
+            )),
+            CheckResult::Skipped { why, .. } => Some(format!("skipped/{why}")),
+        }
+    }
+
+    /// The short label `specs.tsv` and the spec class use
+    pub fn label(&self) -> String {
+        match self {
+            CheckResult::Agree => "agree".into(),
+            CheckResult::Mismatch { .. } => "mismatch".into(),
+            CheckResult::Unanswered { why, .. } => Outcome::Unanswered(*why).label().into(),
+            CheckResult::Skipped { why, .. } => format!("skipped/{why}"),
+        }
+    }
 }
 
 /// The checkers a campaign runs
@@ -265,6 +382,11 @@ impl<'a> Session<'a> {
         Ok(r)
     }
 
+    /// warpspec's run in `mode` if a check already made it, without making it
+    pub fn made(&self, mode: WsMode) -> Option<&Run> {
+        self.ws.get(&ws_key(mode))
+    }
+
     /// Every run made so far, labeled, for the reproducer
     pub fn runs(&self) -> serde_json::Value {
         let mut out = serde_json::Map::new();
@@ -282,7 +404,7 @@ impl<'a> Session<'a> {
         let ws_bfs = self.ws(WsMode::Bfs)?;
         // a spec warpspec declines is declined in every mode
         if ws_bfs.outcome == Outcome::Unanswered(Unanswered::Refused) {
-            return Ok(unanswered(&ws_bfs));
+            return Ok(unanswered(Unanswered::Refused, &ws_bfs));
         }
         let rules = Rules::for_check(check);
         let (reference, ws) = match check {
@@ -398,9 +520,9 @@ impl Rules {
     }
 }
 
-fn unanswered(run: &Run) -> CheckResult {
+fn unanswered(why: Unanswered, run: &Run) -> CheckResult {
     CheckResult::Unanswered {
-        why: run.outcome.label(),
+        why,
         detail: run.detail.clone(),
     }
 }
@@ -453,11 +575,11 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             )],
         };
     }
-    if !ws.outcome.answered() {
-        return unanswered(ws);
+    if let Outcome::Unanswered(why) = ws.outcome {
+        return unanswered(why, ws);
     }
-    if !reference.outcome.answered() {
-        return unanswered(reference);
+    if let Outcome::Unanswered(why) = reference.outcome {
+        return unanswered(why, reference);
     }
     let mut out = Vec::new();
     let opt = |v: Option<u64>| v.map_or("none".into(), |v| v.to_string());
@@ -599,6 +721,41 @@ pub struct DiffArgs {
     /// Keep each spec's working directory
     #[arg(long)]
     pub keep_work: bool,
+    /// The fewest specs each mandatory check must compare, both sides answering; a mandatory
+    /// check that compares none fails the campaign whatever this says
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub min_compared: u64,
+    /// The smallest share, in percent, of the specs a mandatory check ran on that it must
+    /// compare
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub min_coverage: u8,
+    /// Checks whose coverage is reported but not enforced. Every other selected check the
+    /// template does not skip is mandatory
+    #[arg(long, value_delimiter = ',')]
+    pub optional_checks: Vec<Check>,
+}
+
+impl DiffArgs {
+    fn threshold(&self) -> Threshold {
+        Threshold {
+            min_compared: self.min_compared,
+            min_coverage_pct: self.min_coverage,
+        }
+    }
+}
+
+/// The checks whose coverage a campaign enforces: every selected one the template runs and
+/// `optional` does not name
+pub fn mandatory_checks(
+    template: Template,
+    checks: &[Check],
+    optional: &[Check],
+) -> BTreeSet<Check> {
+    checks
+        .iter()
+        .copied()
+        .filter(|c| template.skip_reason(*c).is_none() && !optional.contains(c))
+        .collect()
 }
 
 /// `cargo xtask fuzz minimize`
@@ -685,53 +842,223 @@ pub fn dfid_depth(spec_seed: u64) -> u32 {
     2 + (spec_seed % 4) as u32
 }
 
+/// What a check's own warpspec run reported, beside its comparison
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "run", rename_all = "snake_case")]
+pub enum RunFacts {
+    /// The check made no warpspec run of its own: it was skipped, or the spec was refused
+    /// before it
+    NotRun,
+    Ran {
+        /// The CPU backend the report names
+        backend: Option<String>,
+        cache: CacheState,
+    },
+}
+
+/// Whether a run built its model or found it in the cache
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheState {
+    /// The run built the model and created its directory
+    Built,
+    /// The run reported a search on a model directory it did not create
+    Reused,
+    /// The run reported no search: a timeout, a stop, or a fault before the search
+    Unreported,
+}
+
+impl RunFacts {
+    pub fn of(run: Option<&Run>) -> Self {
+        match run {
+            None => RunFacts::NotRun,
+            Some(r) => RunFacts::Ran {
+                backend: r.backend.clone(),
+                cache: match (&r.model_dir, &r.backend) {
+                    (Some(_), _) => CacheState::Built,
+                    (None, Some(_)) => CacheState::Reused,
+                    (None, None) => CacheState::Unreported,
+                },
+            },
+        }
+    }
+
+    fn backend_label(&self) -> String {
+        match self {
+            RunFacts::NotRun => "not_run".into(),
+            RunFacts::Ran { backend: None, .. } => "unreported".into(),
+            RunFacts::Ran {
+                backend: Some(b), ..
+            } => b.clone(),
+        }
+    }
+
+    fn cache_label(&self) -> &'static str {
+        match self {
+            RunFacts::NotRun => "not_run",
+            RunFacts::Ran { cache, .. } => match cache {
+                CacheState::Built => "built",
+                CacheState::Reused => "reused",
+                CacheState::Unreported => "unreported",
+            },
+        }
+    }
+}
+
+/// One check of one spec: how it compared and what warpspec's run for it reported
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckRecord {
+    pub result: CheckResult,
+    pub run: RunFacts,
+}
+
+impl CheckRecord {
+    /// A check made with no run of its own to report
+    pub fn bare(result: CheckResult) -> Self {
+        Self {
+            result,
+            run: RunFacts::NotRun,
+        }
+    }
+}
+
 /// One spec's result in the campaign
 #[derive(Clone, Debug, Serialize)]
 pub struct SpecResult {
     pub index: u64,
     pub spec_seed: u64,
     pub features: Vec<&'static str>,
-    pub checks: BTreeMap<Check, CheckResult>,
+    pub checks: BTreeMap<Check, CheckRecord>,
     /// Where its reproducers went
     pub reproducers: Vec<String>,
 }
 
 impl SpecResult {
-    /// The spec's class: `mismatch`, `agree` when the bfs check compared, else why it did
-    /// not
+    /// The spec's class: `mismatch` when any check mismatched; `bfs`'s reason when it had no
+    /// answer, since every other check builds on it; `agree` only when every check that ran
+    /// matched; `partial` when some matched and others compared nothing; else why none
+    /// compared
     pub fn class(&self) -> String {
-        if self
-            .checks
-            .values()
-            .any(|c| matches!(c, CheckResult::Mismatch { .. }))
-        {
+        let results = || self.checks.values().map(|c| &c.result);
+        if results().any(|r| r.terminal() == Terminal::Mismatched) {
             return "mismatch".into();
         }
-        match self.checks.get(&Check::Bfs) {
-            Some(CheckResult::Agree) => "agree".into(),
-            Some(CheckResult::Unanswered { why, .. }) => (*why).into(),
-            _ => {
-                if let Some(why) = self.checks.values().find_map(|c| match c {
-                    CheckResult::Unanswered { why, .. } => Some(*why),
-                    _ => None,
-                }) {
-                    why.into()
-                } else if self
-                    .checks
-                    .values()
-                    .any(|c| matches!(c, CheckResult::Agree))
-                {
-                    "agree".into()
-                } else if let Some(why) = self.checks.values().find_map(|c| match c {
-                    CheckResult::Skipped { why, .. } => Some(*why),
-                    _ => None,
-                }) {
-                    format!("skipped/{why}")
-                } else {
-                    "no_checks".into()
+        if let Some(bfs @ CheckResult::Unanswered { .. }) =
+            self.checks.get(&Check::Bfs).map(|c| &c.result)
+        {
+            return bfs.label();
+        }
+        let ran: Vec<&CheckResult> = results()
+            .filter(|r| r.terminal() != Terminal::Skipped)
+            .collect();
+        let Some(first) = ran.first() else {
+            return results()
+                .next()
+                .map_or("no_checks".into(), CheckResult::label);
+        };
+        if ran.iter().all(|r| r.terminal() == Terminal::Matched) {
+            "agree".into()
+        } else if ran.iter().any(|r| r.terminal() == Terminal::Matched) {
+            "partial".into()
+        } else {
+            first.label()
+        }
+    }
+}
+
+/// One check's accounting across a campaign
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CheckSummary {
+    pub mode: ModeSpec,
+    /// Whether the campaign fails when this check falls short of the threshold
+    pub mandatory: bool,
+    pub outcomes: Tally,
+    /// Why the checks that compared nothing did not, by terminal outcome and reason
+    pub reasons: BTreeMap<String, u64>,
+    /// The CPU backend each warpspec run of the check reported
+    pub actual_backend: BTreeMap<String, u64>,
+    pub cache: BTreeMap<&'static str, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortfall: Option<Shortfall>,
+}
+
+/// A campaign's per-check accounting and verdict, derived from its specs' results alone
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Accounting {
+    pub threshold: Threshold,
+    pub per_check: BTreeMap<Check, CheckSummary>,
+    /// Every check's outcomes together
+    pub comparisons: Tally,
+    /// Why the campaign fails: each mismatching check, and each mandatory check under the
+    /// threshold
+    pub failures: Vec<String>,
+}
+
+impl Accounting {
+    pub fn of(
+        checks: &[Check],
+        mandatory: &BTreeSet<Check>,
+        threshold: Threshold,
+        results: &[SpecResult],
+    ) -> Self {
+        let mut per_check: BTreeMap<Check, CheckSummary> = checks
+            .iter()
+            .map(|&c| {
+                (
+                    c,
+                    CheckSummary {
+                        mode: c.mode(),
+                        mandatory: mandatory.contains(&c),
+                        outcomes: Tally::default(),
+                        reasons: BTreeMap::new(),
+                        actual_backend: BTreeMap::new(),
+                        cache: BTreeMap::new(),
+                        shortfall: None,
+                    },
+                )
+            })
+            .collect();
+        for r in results {
+            for (c, rec) in &r.checks {
+                let Some(s) = per_check.get_mut(c) else {
+                    continue;
+                };
+                s.outcomes.record(rec.result.terminal());
+                if let Some(why) = rec.result.reason() {
+                    *s.reasons.entry(why).or_default() += 1;
+                }
+                *s.actual_backend.entry(rec.run.backend_label()).or_default() += 1;
+                *s.cache.entry(rec.run.cache_label()).or_default() += 1;
+            }
+        }
+        let mut comparisons = Tally::default();
+        let mut failures = Vec::new();
+        for (c, s) in &mut per_check {
+            comparisons.merge(&s.outcomes);
+            if s.outcomes.mismatched() > 0 {
+                failures.push(format!(
+                    "{}: {} mismatched",
+                    c.label(),
+                    s.outcomes.mismatched()
+                ));
+            }
+            if s.mandatory {
+                s.shortfall = threshold.shortfall(&s.outcomes);
+                if let Some(why) = &s.shortfall {
+                    failures.push(format!("{} (mandatory): {why}", c.label()));
                 }
             }
         }
+        Self {
+            threshold,
+            per_check,
+            comparisons,
+            failures,
+        }
+    }
+
+    pub fn passed(&self) -> bool {
+        self.failures.is_empty()
     }
 }
 
@@ -886,21 +1213,23 @@ pub fn run_spec(c: &Campaign, index: u64) -> Result<SpecResult> {
             if let Some(skip) = template.skip_reason(c) {
                 results.insert(
                     c,
-                    CheckResult::Skipped {
+                    CheckRecord::bare(CheckResult::Skipped {
                         why: skip.why,
                         detail: skip.detail.into(),
-                    },
+                    }),
                 );
             } else {
-                results.insert(c, session.check(c)?);
+                let result = session.check(c)?;
+                let run = RunFacts::of(session.made(ws_mode(c, dfid)));
+                results.insert(c, CheckRecord { result, run });
             }
         }
         runs = session.runs();
     }
     let mut reproducers = Vec::new();
     let mut seen = Vec::new();
-    for result in results.values() {
-        let CheckResult::Mismatch { mismatches } = result else {
+    for record in results.values() {
+        let CheckResult::Mismatch { mismatches } = &record.result else {
             continue;
         };
         for m in mismatches {
@@ -1178,10 +1507,13 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
     if !a.keep_work {
         let _ = fs::remove_dir_all(&work);
     }
+    let mandatory = mandatory_checks(a.template, &checks, &a.optional_checks);
+    let accounting = Accounting::of(&checks, &mandatory, a.threshold(), &results);
     let summary = summarize(
         a.template,
         seed,
         &checks,
+        &accounting,
         &results,
         &oracles,
         started.elapsed(),
@@ -1195,15 +1527,7 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         let checks: Vec<String> = r
             .checks
             .iter()
-            .map(|(c, res)| {
-                let s = match res {
-                    CheckResult::Agree => "agree".to_string(),
-                    CheckResult::Mismatch { .. } => "mismatch".to_string(),
-                    CheckResult::Unanswered { why, .. } => (*why).to_string(),
-                    CheckResult::Skipped { why, .. } => format!("skipped/{why}"),
-                };
-                format!("{}={s}", c.label())
-            })
+            .map(|(c, rec)| format!("{}={}", c.label(), rec.result.label()))
             .collect();
         tsv.push(format!(
             "{}\t{}\t{}\t{}\t{}\t{}",
@@ -1216,26 +1540,37 @@ pub fn diff(root: &Path, a: &DiffArgs) -> Result<bool> {
         ));
     }
     util::write_lines(&out.join("specs.tsv"), &tsv)?;
-    let mismatches = summary["totals"]["mismatch"].as_u64().unwrap_or(0);
+    let c = &accounting.comparisons;
     util::say(&format!(
-        "fuzz diff: {} specs in {:.0} s: {}",
+        "fuzz diff: {} specs in {:.0} s: {} attempted comparisons, {} compared ({} matched, {} mismatched), {} refused, {} timed out, {} with no reference, {} skipped; specs {}",
         results.len(),
         started.elapsed().as_secs_f64(),
+        c.attempted(),
+        c.compared(),
+        c.matched(),
+        c.mismatched(),
+        c.refused(),
+        c.timed_out(),
+        c.no_reference(),
+        c.skipped(),
         summary["totals"]
     ));
-    Ok(mismatches == 0)
+    for f in &accounting.failures {
+        util::say(&format!("fuzz diff: FAIL {f}"));
+    }
+    Ok(accounting.passed())
 }
 
 fn summarize(
     template: Template,
     seed: u64,
     checks: &[Check],
+    accounting: &Accounting,
     results: &[SpecResult],
     oracles: &Oracles,
     elapsed: Duration,
 ) -> serde_json::Value {
     let mut totals: BTreeMap<String, u64> = BTreeMap::new();
-    let mut per_check: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
     let mut features: BTreeMap<&str, u64> = BTreeMap::new();
     let mut mismatches = Vec::new();
     let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
@@ -1244,9 +1579,8 @@ fn summarize(
         for f in &r.features {
             *features.entry(f).or_default() += 1;
         }
-        for (c, res) in &r.checks {
-            let key = match res {
-                CheckResult::Agree => "agree".to_string(),
+        for (c, rec) in &r.checks {
+            match &rec.result {
                 CheckResult::Mismatch { mismatches: ms } => {
                     for m in ms {
                         mismatches.push(json!({
@@ -1255,22 +1589,15 @@ fn summarize(
                             "mismatch": m,
                         }));
                     }
-                    "mismatch".to_string()
                 }
-                CheckResult::Unanswered { why, detail } => {
-                    if *c == Check::Bfs {
-                        let short: String = detail.chars().take(90).collect();
-                        *refusals.entry(format!("{why}: {short}")).or_default() += 1;
-                    }
-                    format!("unanswered/{why}")
+                CheckResult::Unanswered { detail, .. } if *c == Check::Bfs => {
+                    let short: String = detail.chars().take(90).collect();
+                    *refusals
+                        .entry(format!("{}: {short}", rec.result.label()))
+                        .or_default() += 1;
                 }
-                CheckResult::Skipped { why, .. } => format!("skipped/{why}"),
-            };
-            *per_check
-                .entry(c.label())
-                .or_default()
-                .entry(key)
-                .or_default() += 1;
+                _ => {}
+            }
         }
     }
     let mut refusals: Vec<(String, u64)> = refusals.into_iter().collect();
@@ -1281,8 +1608,12 @@ fn summarize(
         "seed": seed,
         "specs": results.len(),
         "checks": checks.iter().map(|c| c.label()).collect::<Vec<_>>(),
+        "passed": accounting.passed(),
+        "failures": accounting.failures,
+        "threshold": accounting.threshold,
+        "comparisons": accounting.comparisons,
         "totals": totals,
-        "per_check": per_check,
+        "per_check": accounting.per_check,
         "features": features,
         "top_unanswered_bfs": refusals.into_iter().map(|(k, n)| json!({"why": k, "specs": n})).collect::<Vec<_>>(),
         "mismatches": mismatches,
@@ -1479,7 +1810,7 @@ mod tests {
         assert!(matches!(
             compare(Check::Bfs, &bfs, &tlc, &enc),
             CheckResult::Unanswered {
-                why: "encoding",
+                why: Unanswered::Encoding,
                 ..
             }
         ));
@@ -1662,55 +1993,341 @@ mod tests {
         }
     }
 
-    #[test]
-    fn class_prefers_mismatch_then_bfs() {
-        let mut checks = BTreeMap::new();
-        checks.insert(
-            Check::Bfs,
-            CheckResult::Unanswered {
-                why: "encoding",
-                detail: String::new(),
-            },
-        );
-        let r = SpecResult {
+    fn spec(checks: impl IntoIterator<Item = (Check, CheckResult)>) -> SpecResult {
+        SpecResult {
             index: 0,
             spec_seed: 0,
             features: vec![],
-            checks: checks.clone(),
+            checks: checks
+                .into_iter()
+                .map(|(c, r)| (c, CheckRecord::bare(r)))
+                .collect(),
             reproducers: vec![],
-        };
+        }
+    }
+
+    fn unanswered(why: Unanswered) -> CheckResult {
+        CheckResult::Unanswered {
+            why,
+            detail: String::new(),
+        }
+    }
+
+    fn threshold() -> Threshold {
+        Threshold {
+            min_compared: 1,
+            min_coverage_pct: 50,
+        }
+    }
+
+    #[test]
+    fn class_prefers_mismatch_then_bfs() {
+        let r = spec([(Check::Bfs, unanswered(Unanswered::Encoding))]);
         assert_eq!(r.class(), "encoding");
-        checks.insert(Check::Dfid, CheckResult::Mismatch { mismatches: vec![] });
+        let mut checks = r.checks.clone();
+        checks.insert(
+            Check::Dfid,
+            CheckRecord::bare(CheckResult::Mismatch { mismatches: vec![] }),
+        );
         let r = SpecResult { checks, ..r };
         assert_eq!(r.class(), "mismatch");
     }
 
     #[test]
     fn empty_or_all_skipped_spec_never_classifies_as_agree() {
-        let empty = SpecResult {
-            index: 0,
-            spec_seed: 0,
-            features: vec![],
-            checks: BTreeMap::new(),
-            reproducers: vec![],
-        };
+        let empty = spec([]);
         assert_eq!(empty.class(), "no_checks");
-        assert_ne!(empty.class(), "agree");
-
-        let mut skipped = BTreeMap::new();
-        skipped.insert(
+        let all_skipped = spec([(
             Check::Dfid,
             CheckResult::Skipped {
                 why: "random_tlc_order",
                 detail: "skipped".into(),
             },
-        );
-        let all_skipped = SpecResult {
-            checks: skipped,
-            ..empty
-        };
+        )]);
         assert_eq!(all_skipped.class(), "skipped/random_tlc_order");
-        assert_ne!(all_skipped.class(), "agree");
+    }
+
+    #[test]
+    fn a_spec_agrees_only_when_every_check_it_ran_matched() {
+        // bfs agreeing says nothing about a check that compared nothing
+        let partial = spec([
+            (Check::Bfs, CheckResult::Agree),
+            (Check::Continue, unanswered(Unanswered::Timeout)),
+        ]);
+        assert_eq!(partial.class(), "partial");
+        let skipped = spec([
+            (Check::Bfs, CheckResult::Agree),
+            (
+                Check::Dfid,
+                CheckResult::Skipped {
+                    why: "random_tlc_order",
+                    detail: String::new(),
+                },
+            ),
+        ]);
+        assert_eq!(skipped.class(), "agree");
+        let only_unanswered = spec([(Check::Jit, unanswered(Unanswered::Backend))]);
+        assert_eq!(only_unanswered.class(), "backend_unanswered");
+    }
+
+    #[test]
+    fn each_unanswered_reason_ends_in_one_terminal() {
+        let cases = [
+            (Unanswered::Timeout, Terminal::TimedOut),
+            (Unanswered::Tlc, Terminal::NoReference),
+            (Unanswered::Refused, Terminal::Refused),
+            (Unanswered::Encoding, Terminal::Refused),
+            (Unanswered::InitEncoding, Terminal::Refused),
+            (Unanswered::Backend, Terminal::Refused),
+        ];
+        for (why, t) in cases {
+            let r = unanswered(why);
+            assert_eq!(r.terminal(), t, "{why:?}");
+            assert!(!r.terminal().compared());
+            assert!(r.reason().unwrap().starts_with(t.label()));
+        }
+        assert_eq!(CheckResult::Agree.terminal(), Terminal::Matched);
+        assert_eq!(CheckResult::Agree.reason(), None);
+        // the JSON keeps the label the class and specs.tsv use
+        let v = serde_json::to_value(unanswered(Unanswered::Tlc)).unwrap();
+        assert_eq!(v["why"], "tlc_unanswered");
+        assert_eq!(v["status"], "unanswered");
+    }
+
+    #[test]
+    fn bfs_agreement_with_no_continued_comparison_fails_the_campaign() {
+        // 40 specs: bfs matched on all 40, continue compared none of them
+        let results: Vec<SpecResult> = (0..40)
+            .map(|i| {
+                let cont = if i % 2 == 0 {
+                    unanswered(Unanswered::Timeout)
+                } else {
+                    unanswered(Unanswered::Encoding)
+                };
+                spec([(Check::Bfs, CheckResult::Agree), (Check::Continue, cont)])
+            })
+            .collect();
+        let checks = [Check::Bfs, Check::Continue];
+        let mandatory = mandatory_checks(Template::Random, &checks, &[]);
+        let acc = Accounting::of(&checks, &mandatory, threshold(), &results);
+        assert!(!acc.passed());
+        let bfs = &acc.per_check[&Check::Bfs];
+        assert_eq!((bfs.outcomes.attempted(), bfs.outcomes.matched()), (40, 40));
+        assert_eq!(bfs.shortfall, None);
+        let cont = &acc.per_check[&Check::Continue];
+        assert_eq!(cont.outcomes.attempted(), 40);
+        assert_eq!(cont.outcomes.compared(), 0);
+        assert_eq!(cont.outcomes.timed_out(), 20);
+        assert_eq!(cont.outcomes.refused(), 20);
+        assert_eq!(cont.reasons["timed_out/timeout"], 20);
+        assert_eq!(cont.reasons["refused/encoding"], 20);
+        assert_eq!(
+            cont.shortfall,
+            Some(Shortfall::NoComparisons { attempted: 40 })
+        );
+        assert_eq!(
+            acc.failures,
+            vec!["continue (mandatory): 0 comparisons of 40 attempted".to_string()]
+        );
+        assert!(results.iter().all(|r| r.class() == "partial"));
+
+        // an optional check reports its shortfall-free tally and fails nothing
+        let mandatory = mandatory_checks(Template::Random, &checks, &[Check::Continue]);
+        let acc = Accounting::of(&checks, &mandatory, threshold(), &results);
+        assert!(acc.passed(), "{:?}", acc.failures);
+        assert!(!acc.per_check[&Check::Continue].mandatory);
+        assert_eq!(acc.per_check[&Check::Continue].outcomes.compared(), 0);
+    }
+
+    #[test]
+    fn refusals_or_timeouts_in_place_of_every_comparison_fail_the_campaign() {
+        for why in [Unanswered::Refused, Unanswered::Timeout] {
+            let results: Vec<SpecResult> = (0..40)
+                .map(|_| spec([(Check::Bfs, unanswered(why))]))
+                .collect();
+            let acc = Accounting::of(
+                &[Check::Bfs],
+                &BTreeSet::from([Check::Bfs]),
+                threshold(),
+                &results,
+            );
+            assert!(!acc.passed(), "{why:?}");
+            assert_eq!(acc.comparisons.compared(), 0);
+            assert_eq!(acc.comparisons.attempted(), 40);
+            assert_eq!(
+                acc.per_check[&Check::Bfs].shortfall,
+                Some(Shortfall::NoComparisons { attempted: 40 })
+            );
+        }
+    }
+
+    #[test]
+    fn low_coverage_and_mismatches_fail_and_skips_are_not_attempts() {
+        // 1 of 4 attempted compared is under 50%; the two skipped dfid checks are no attempts
+        let results = vec![
+            spec([(Check::Bfs, CheckResult::Agree)]),
+            spec([(Check::Bfs, unanswered(Unanswered::Refused))]),
+            spec([(Check::Bfs, unanswered(Unanswered::Tlc))]),
+            spec([(Check::Bfs, unanswered(Unanswered::Timeout))]),
+        ];
+        let acc = Accounting::of(
+            &[Check::Bfs],
+            &BTreeSet::from([Check::Bfs]),
+            threshold(),
+            &results,
+        );
+        assert_eq!(
+            acc.per_check[&Check::Bfs].shortfall,
+            Some(Shortfall::LowCoverage {
+                compared: 1,
+                attempted: 4,
+                min_pct: 50
+            })
+        );
+        // the symmetry template skips dfid, so dfid is not mandatory there
+        let checks = [Check::Bfs, Check::Dfid];
+        assert_eq!(
+            mandatory_checks(Template::Symmetry, &checks, &[]),
+            BTreeSet::from([Check::Bfs])
+        );
+        let skip = || CheckResult::Skipped {
+            why: "random_tlc_order",
+            detail: String::new(),
+        };
+        let results = vec![
+            spec([(Check::Bfs, CheckResult::Agree), (Check::Dfid, skip())]),
+            spec([
+                (Check::Bfs, CheckResult::Mismatch { mismatches: vec![] }),
+                (Check::Dfid, skip()),
+            ]),
+        ];
+        let acc = Accounting::of(
+            &checks,
+            &mandatory_checks(Template::Symmetry, &checks, &[]),
+            threshold(),
+            &results,
+        );
+        let dfid = &acc.per_check[&Check::Dfid].outcomes;
+        assert_eq!((dfid.attempted(), dfid.skipped()), (0, 2));
+        assert_eq!(acc.per_check[&Check::Dfid].shortfall, None);
+        assert_eq!(acc.failures, vec!["bfs: 1 mismatched".to_string()]);
+    }
+
+    #[test]
+    fn compared_is_matched_plus_mismatched_on_every_summary_path() {
+        let all = [
+            CheckResult::Agree,
+            CheckResult::Mismatch { mismatches: vec![] },
+            unanswered(Unanswered::Refused),
+            unanswered(Unanswered::Timeout),
+            unanswered(Unanswered::Tlc),
+            unanswered(Unanswered::Encoding),
+            CheckResult::Skipped {
+                why: "random_tlc_order",
+                detail: String::new(),
+            },
+        ];
+        let checks = Check::all();
+        let results: Vec<SpecResult> = (0..all.len())
+            .map(|i| {
+                spec(
+                    checks
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &c)| (c, all[(i + j) % all.len()].clone())),
+                )
+            })
+            .collect();
+        let acc = Accounting::of(
+            &checks,
+            &checks.iter().copied().collect(),
+            threshold(),
+            &results,
+        );
+        let mut summed = Tally::default();
+        for s in acc.per_check.values() {
+            let t = &s.outcomes;
+            assert_eq!(t.compared(), t.matched() + t.mismatched());
+            assert_eq!(
+                t.attempted(),
+                t.compared() + t.refused() + t.timed_out() + t.no_reference()
+            );
+            assert_eq!(t.attempted() + t.skipped(), results.len() as u64);
+            summed.merge(t);
+        }
+        assert_eq!(summed, acc.comparisons);
+        let c = &acc.comparisons;
+        assert_eq!(c.compared(), c.matched() + c.mismatched());
+        assert_eq!(c.matched(), checks.len() as u64);
+        // the JSON carries the same identity
+        let v = serde_json::to_value(&acc).unwrap();
+        for t in std::iter::once(&v["comparisons"]).chain(
+            v["per_check"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|s| &s["outcomes"]),
+        ) {
+            assert_eq!(
+                t["compared"].as_u64().unwrap(),
+                t["matched"].as_u64().unwrap() + t["mismatched"].as_u64().unwrap()
+            );
+        }
+        assert_eq!(v["per_check"]["jit"]["mode"]["requested_backend"], "jit");
+        assert_eq!(v["per_check"]["spill"]["mode"]["storage"], "spill");
+        assert_eq!(v["per_check"]["threads"]["mode"]["threads"], 4);
+        assert_eq!(v["per_check"]["continue"]["mode"]["search"], "continue");
+    }
+
+    #[test]
+    fn run_facts_separate_backend_and_cache_state() {
+        let built = Run {
+            backend: Some("rustc".into()),
+            model_dir: Some(PathBuf::from("/c/models/k")),
+            ..run(Outcome::Pass, Some((1, 1, 1)), None)
+        };
+        let reused = Run {
+            model_dir: None,
+            ..built.clone()
+        };
+        let stopped = run(Outcome::Unanswered(Unanswered::Timeout), None, None);
+        let facts = [
+            RunFacts::of(Some(&built)),
+            RunFacts::of(Some(&reused)),
+            RunFacts::of(Some(&stopped)),
+            RunFacts::of(None),
+        ];
+        let labels: Vec<(String, &str)> = facts
+            .iter()
+            .map(|f| (f.backend_label(), f.cache_label()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("rustc".to_string(), "built"),
+                ("rustc".to_string(), "reused"),
+                ("unreported".to_string(), "unreported"),
+                ("not_run".to_string(), "not_run"),
+            ]
+        );
+        let results = vec![SpecResult {
+            checks: BTreeMap::from([(
+                Check::Jit,
+                CheckRecord {
+                    result: CheckResult::Agree,
+                    run: RunFacts::of(Some(&Run {
+                        backend: Some("jit".into()),
+                        ..reused.clone()
+                    })),
+                },
+            )]),
+            ..spec([])
+        }];
+        let acc = Accounting::of(&[Check::Jit], &BTreeSet::new(), threshold(), &results);
+        let jit = &acc.per_check[&Check::Jit];
+        assert_eq!(jit.mode.requested_backend, CpuBackend::Jit);
+        assert_eq!(jit.actual_backend, BTreeMap::from([("jit".to_string(), 1)]));
+        assert_eq!(jit.cache, BTreeMap::from([("reused", 1)]));
     }
 
     #[test]
@@ -1732,6 +2349,9 @@ mod tests {
             minimize_budget: 0,
             minimize_timeout: 30,
             keep_work: false,
+            min_compared: 1,
+            min_coverage: 50,
+            optional_checks: vec![],
         };
         let err = diff(Path::new("."), &args)
             .expect_err("symmetry with --checks dfid must not succeed or report agree");
