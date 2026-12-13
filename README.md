@@ -44,7 +44,7 @@ npx warpspec check Spec.tla
 
 No Java, Rust, or CUDA toolkit needed. Apple silicon GPUs require macOS 15+. Run `warpspec doctor` to check what your machine supports.
 
-For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.4.1`. `install.sh --skill-dir DIR` installs the [agent skill](skills/warpspec/SKILL.md).
+For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. `install.sh --skill-dir DIR` installs the [agent skill](skills/warpspec/SKILL.md).
 
 ## Quickstart
 
@@ -53,7 +53,7 @@ warpspec check skills/warpspec/examples/Lock.tla
 ```
 
 ```
-warpspec 0.4.1: checking Lock.tla with Lock.cfg on the CPU (1 thread) with the interpreter
+warpspec 0.5.0: checking Lock.tla with Lock.cfg on the CPU (1 thread) with the interpreter
 Model checking completed. No error has been found.
 49 states generated, 20 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 5.
