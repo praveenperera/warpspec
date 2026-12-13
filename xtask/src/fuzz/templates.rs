@@ -1273,6 +1273,25 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
         features.insert("view");
         extra.push_str("VIEW View\n");
     }
+    if rng.chance(1, 8) {
+        let id = rng.range(1, 9);
+        let key = if rng.chance(1, 2) { "ack" } else { "id" };
+        let body = format!(
+            r#"VARIABLE s
+Init == s = {{[id |-> 0], [id |-> {id}, ack |-> TRUE]}}
+Next == \E p \in s :
+          \/ "{key}" \in DOMAIN p /\ s' = s \ {{p}}
+          \/ "{key}" \notin DOMAIN p /\ s' = s
+TypeOK == s \subseteq ([id : Nat] \cup [id : Nat, ack : BOOLEAN])
+Inv == \A p \in s : ("ack" \in DOMAIN p) = (p.id # 0)
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", false),
+            features: BTreeSet::from(["runtime_class_set", "variant_domain"]),
+        };
+    }
     // draw after the other choices so seeds outside this case keep their original spec
     if rng.chance(1, 8) {
         let low = rng.range(0, 3);
@@ -1299,7 +1318,7 @@ Inv == \A p \in s : ("low" \in DOMAIN p) = (p.tag = "open")
                 "",
                 false,
             ),
-            features: BTreeSet::from(["runtime_class_set", "variant_domain", "guarded_filter"]),
+            features: BTreeSet::from(["runtime_class_set", "guarded_filter"]),
         };
     }
     let mut body = String::new();
