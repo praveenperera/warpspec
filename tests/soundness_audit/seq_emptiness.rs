@@ -35,8 +35,8 @@ fn a_states_function_set_over_seq_is_sized_as_in_tlc() {
     );
 }
 
-/// A set containing the empty tuple has one value. A function on its empty
-/// index interval admits the empty slice but still raises on a nonempty one
+/// TLC 2026.11.28 accepts the empty slice (exit 0, 3 generated, 2 distinct) and
+/// rejects the nonempty slice at x = 1 (exit 76, 2 generated, 2 distinct)
 #[test]
 fn empty_logs_keep_subsequence_bounds() {
     let tla = r"---- MODULE M ----
