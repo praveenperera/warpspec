@@ -9164,6 +9164,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(V::Set(u, ws))
     }
 
+    // keep the staged scalar tree shallow without changing which matching arm wins
+    fn enum_tail(&self, cx: &mut Cx, i: usize, ty: &str, tail: String) -> String {
+        if i != 0 && i.is_multiple_of(64) {
+            self.t(cx, ty, tail)
+        } else {
+            tail
+        }
+    }
+
     /// The index of an enum-like value in `u`
     fn enum_code(&self, cx: &mut Cx, v: &V, u: &Rc<Univ>) -> R<String> {
         self.lose_forms(v);
@@ -9187,7 +9196,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                 }
                 let mut e = "u64::MAX".to_string();
-                for &(lo, hi, at) in runs.iter().rev() {
+                for (i, &(lo, hi, at)) in runs.iter().enumerate().rev() {
                     e = if lo == hi {
                         format!("if {c} == {lo} {{ {at}u64 }} else {{ {e} }}")
                     } else {
@@ -9198,6 +9207,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         };
                         format!("if {} {{ {to} }} else {{ {e} }}", run_in(c, lo, hi))
                     };
+                    e = self.enum_tail(cx, i, "u64", e);
                 }
                 let r = self.t(cx, "u64", e);
                 let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
@@ -9232,7 +9242,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(self.t(cx, "u64", format!("({c} - {lo} + {base}) as u64")));
                 }
                 let mut e = "u64::MAX".to_string();
-                for x in ps.iter().rev() {
+                for (i, x) in ps.iter().enumerate().rev() {
                     let j = u
                         .idx
                         .get(x)
@@ -9244,6 +9254,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         V::C(CV::Bool(false)) => e,
                         _ => format!("if {} {{ {j} }} else {{ {e} }}", bv(&hit)?),
                     };
+                    e = self.enum_tail(cx, i, "u64", e);
                 }
                 let r = self.t(cx, "u64", e);
                 let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
@@ -14647,10 +14658,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     None => e,
                     Some(rest) => format!("(if {hit} {{ {e} }} else {{ {rest} }})"),
                 });
-                // bound the scalar tree for large enumerations without changing arm order
-                if i != 0 && i % 64 == 0 {
-                    acc = acc.map(|e| self.t(cx, &Word::of(t).ty(), e));
-                }
+                acc = acc.map(|e| self.enum_tail(cx, i, &Word::of(t).ty(), e));
             }
             // an inferred universe Next has not widened yet holds no value
             return Ok(acc.unwrap_or_else(|| Word::of(t).zero()));
