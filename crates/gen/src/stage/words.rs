@@ -12,7 +12,10 @@ use std::fmt::Write;
 
 use crate::ty::Ty;
 
-use super::mask;
+use super::{
+    mask,
+    scalar::{self, Op, Wide},
+};
 
 /// A group of helpers the generated model defines
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -42,6 +45,7 @@ fn need(h: Helper) {
 
 /// Starts a staging with no helpers used
 pub fn reset() {
+    scalar::reset();
     USED.with(|u| u.borrow_mut().clear());
 }
 
@@ -57,27 +61,6 @@ pub fn emitting<T>(staged: &Helpers, f: impl FnOnce() -> T) -> T {
     let r = f();
     USED.with(|u| u.replace(was));
     r
-}
-
-/// Resolve a scalar operand only against the helpers this staging registered
-pub(super) fn operation(name: &str) -> Option<(u32, super::scalar::Wide)> {
-    use super::scalar::Wide;
-    USED.with(|u| {
-        u.borrow().iter().find_map(|h| match *h {
-            Helper::Ops(n) => [
-                ("and", Wide::And),
-                ("or", Wide::Or),
-                ("not", Wide::Not),
-                ("shl", Wide::Shl),
-                ("shr", Wide::Shr),
-            ]
-            .into_iter()
-            .find_map(|(key, op)| (name == format!("w{n}_{key}")).then_some((n, op))),
-            Helper::Conv { from, to } => {
-                (name == format!("w{from}_to{to}")).then_some((from, Wide::Convert(to)))
-            }
-        })
-    })
 }
 
 /// The names of the helpers in use, for a module that imports them
@@ -224,9 +207,21 @@ impl Word {
         self.n > 2
     }
 
-    fn ops(self) -> u32 {
-        need(Helper::Ops(self.n));
-        self.n
+    fn helper(self, op: Wide) -> String {
+        let n = self.n;
+        let suffix = match op {
+            Wide::Convert(to) => {
+                need(Helper::Conv { from: n, to });
+                return scalar::register(format!("w{n}_to{to}"), Op::Wide(n, op));
+            }
+            Wide::And => "and",
+            Wide::Or => "or",
+            Wide::Not => "not",
+            Wide::Shl => "shl",
+            Wide::Shr => "shr",
+        };
+        need(Helper::Ops(n));
+        scalar::register(format!("w{n}_{suffix}"), Op::Wide(n, op))
     }
 
     /// The bits a sequence in this carrier may grow to
@@ -306,7 +301,7 @@ impl Word {
         if !self.big() {
             return self.down(&format!("{e}.wrapping_shr({at}) & {m:#x}"));
         }
-        format!("(w{}_shr({e}, {at})[0] & {m:#x})", self.ops())
+        format!("({}({e}, {at})[0] & {m:#x})", self.helper(Wide::Shr))
     }
 
     /// The low `width` bits set, as a literal of this carrier
@@ -348,7 +343,7 @@ impl Word {
 
     pub fn and(self, a: &str, b: &str) -> String {
         if self.big() {
-            format!("w{}_and({a}, {b})", self.ops())
+            format!("{}({a}, {b})", self.helper(Wide::And))
         } else {
             format!("({a} & {b})")
         }
@@ -356,7 +351,7 @@ impl Word {
 
     pub fn or(self, a: &str, b: &str) -> String {
         if self.big() {
-            format!("w{}_or({a}, {b})", self.ops())
+            format!("{}({a}, {b})", self.helper(Wide::Or))
         } else {
             format!("({a} | {b})")
         }
@@ -365,7 +360,7 @@ impl Word {
     /// Every bit of `e` flipped; `e` binds as tightly as a call
     pub fn not(self, e: &str) -> String {
         if self.big() {
-            format!("w{}_not({e})", self.ops())
+            format!("{}({e})", self.helper(Wide::Not))
         } else {
             format!("!{e}")
         }
@@ -384,7 +379,7 @@ impl Word {
     /// `e` shifted left by the constant `k`, which stays inside the carrier
     pub fn shl(self, e: &str, k: u32) -> String {
         if self.big() {
-            format!("w{}_shl({e}, {k})", self.ops())
+            format!("{}({e}, {k})", self.helper(Wide::Shl))
         } else {
             format!("({e} << {k})")
         }
@@ -393,7 +388,7 @@ impl Word {
     /// `e` shifted right by the constant `k`, which stays inside the carrier
     pub fn shr(self, e: &str, k: u32) -> String {
         if self.big() {
-            format!("w{}_shr({e}, {k})", self.ops())
+            format!("{}({e}, {k})", self.helper(Wide::Shr))
         } else {
             format!("({e} >> {k})")
         }
@@ -403,7 +398,7 @@ impl Word {
     /// `wrapping_shl` does, and past a wider carrier it leaves nothing
     pub fn shl_dyn(self, e: &str, s: &str) -> String {
         if self.big() {
-            format!("w{}_shl({e}, {s})", self.ops())
+            format!("{}({e}, {s})", self.helper(Wide::Shl))
         } else {
             format!("{e}.wrapping_shl({s})")
         }
@@ -412,7 +407,7 @@ impl Word {
     /// `e` shifted right by `s`, a u32 expression, as `shl_dyn` shifts left
     pub fn shr_dyn(self, e: &str, s: &str) -> String {
         if self.big() {
-            format!("w{}_shr({e}, {s})", self.ops())
+            format!("{}({e}, {s})", self.helper(Wide::Shr))
         } else {
             format!("{e}.wrapping_shr({s})")
         }
@@ -422,8 +417,10 @@ impl Word {
     /// width
     pub fn mask_dyn(self, bits: &str) -> String {
         if self.big() {
-            let n = self.ops();
-            format!("w{n}_not(w{n}_shl([u64::MAX; {n}], {bits}))")
+            let n = self.n;
+            let not = self.helper(Wide::Not);
+            let shl = self.helper(Wide::Shl);
+            format!("{not}({shl}([u64::MAX; {n}], {bits}))")
         } else {
             let (t, room) = (self.ty(), self.room());
             format!("(if {bits} >= {room} {{ {t}::MAX }} else {{ (1{t} << {bits}) - 1 }})")
@@ -437,10 +434,7 @@ impl Word {
             (f, t) if f == t => e.to_string(),
             (1, _) => to.up(e),
             (_, 1) => from.down(e),
-            (f, t) => {
-                need(Helper::Conv { from: f, to: t });
-                format!("w{f}_to{t}({e})")
-            }
+            (_, t) => format!("{}({e})", from.helper(Wide::Convert(t))),
         }
     }
 }

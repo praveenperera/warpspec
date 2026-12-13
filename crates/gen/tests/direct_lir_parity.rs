@@ -1177,3 +1177,33 @@ fn staged_backend_parity() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn universal_lazy_set_accepts_distinct_arena_types() {
+    use warpspec_cranelift::Arena;
+    use warpspec_lir::ir::{ArenaFn, Intern, LazySet};
+
+    // the Rust bridge has no Any constructor, so check membership against TLC semantics
+    let arena = Arena::new(&Intern {
+        lazies: vec![LazySet::Any, LazySet::Nat],
+        ..Intern::default()
+    });
+    for (handle, comparable) in [
+        (arena.get().intern_bool(false), false),
+        (arena.get().intern_int(-1).unwrap(), true),
+    ] {
+        for (index, expected) in [(0, true), (1, false)] {
+            let args = [
+                Value::int(Int::U32, handle.raw().into()),
+                Value::int(Int::U32, index),
+            ];
+            assert_eq!(
+                arena.eval(ArenaFn::MemLazy, &args).unwrap(),
+                Value::Tuple(vec![
+                    Value::Bool(expected),
+                    Value::Bool(expected || comparable)
+                ])
+            );
+        }
+    }
+}

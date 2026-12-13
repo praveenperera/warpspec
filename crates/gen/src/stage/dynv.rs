@@ -261,7 +261,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let j = cx.family.len();
         cx.arena_calls += 1;
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
-        let it = cx.cursor.clone().unwrap_or_else(|| "it".into());
+        use super::scalar::Binding;
+        let it = cx.cursor.map_or(Binding::Family, Binding::Witness).symbol();
         let ms = self.bind_expr(
             cx,
             "(&[u32], bool)",

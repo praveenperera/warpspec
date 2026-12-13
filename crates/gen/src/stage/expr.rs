@@ -16,7 +16,7 @@ use super::temp::{self, Temp};
 use std::fmt;
 use std::rc::Rc;
 
-/// A staged expression, cheap to clone and compared by its code
+/// A staged expression, cheap to clone and compared by its kind and dependencies
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct StageExpr(Rc<Node>);
 
@@ -75,7 +75,7 @@ pub enum RuntimeOp {
     Iteration(usize, Option<StageExpr>),
     Effect(u64, StageExpr),
     Recur {
-        source: &'static str,
+        source: usize,
         id: usize,
         first: Vec<StageExpr>,
         body: Vec<super::Stmt>,
@@ -85,7 +85,7 @@ pub enum RuntimeOp {
         guard: Option<StageExpr>,
     },
     Witness {
-        cursor: Rc<str>,
+        cursor: usize,
         levels: Vec<Vec<super::Level>>,
         body: Vec<super::Stmt>,
         tests: Vec<Vec<(StageExpr, u64)>>,
@@ -278,7 +278,12 @@ impl RuntimeOp {
                 levels,
                 body,
                 tests,
-            } => super::witness::render(cursor, levels, body, tests),
+            } => super::witness::render(
+                &super::scalar::Binding::Witness(*cursor).name(),
+                levels,
+                body,
+                tests,
+            ),
             Self::Recur {
                 source: src,
                 id,
@@ -290,6 +295,7 @@ impl RuntimeOp {
                 guard,
             } => {
                 use super::rec::{DEEP_BIT, MAX_ITERS};
+                let src = super::scalar::Binding::Scratch(*src).name();
                 let w = first.len();
                 let (fl, it) = (format!("rf{id}"), format!("ri{id}"));
                 let mut flags = String::new();

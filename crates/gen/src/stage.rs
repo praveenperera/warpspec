@@ -1457,7 +1457,7 @@ pub struct Cx {
     /// In a witness search (`ENABLED` and the liveness atoms that search an action), the
     /// cursor array its family levels read, which `Gen::witness_loop` steps in a loop of its
     /// own; None in a family slot, whose builder's cursor is `it`
-    pub cursor: Option<Rc<str>>,
+    pub cursor: Option<usize>,
     /// Searching an action for a witness, as `ENABLED` and liveness atoms do: TLC's search
     /// stops at the first branch that yields a successor, so a branch that fails even with no
     /// guard fails only where no earlier branch witnessed the action

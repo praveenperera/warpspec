@@ -567,7 +567,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         let name = &b.names[0];
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
-        let it: &str = br.cursor.as_deref().unwrap_or("it");
+        use crate::stage::scalar::Binding;
+        let it = br.cursor.map_or(Binding::Family, Binding::Witness).symbol();
         let mut b0 = br.clone();
         b0.used_prime = false;
         let ranges: Option<Vec<(&'a Ast, &'a Ast)>> = match &b.set {
@@ -642,7 +643,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             let set = self.ev(&mut b0, env, &b.set)?;
             if let V::Set(u, ws) = &set {
-                let Some((b1, x)) = self.member_level(br, b0, u, ws, it, site)? else {
+                let Some((b1, x)) = self.member_level(br, b0, u, ws, &it, site)? else {
                     return Ok(None);
                 };
                 let (b1, e2) = self.family_branch(br, b1, env, name, x);
@@ -2173,10 +2174,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
 
         let j = merged.family.len();
+        let it = crate::stage::scalar::Binding::Family.symbol();
         let hi = (live.len() - 1) as i64;
         let arm_v = self.ti(
             &mut merged,
-            format!("if it[{j}] == 0 {{ 0i64 }} else {{ (it[{j}] - 1) as i64 }}"),
+            format!("if {it}[{j}] == 0 {{ 0i64 }} else {{ ({it}[{j}] - 1) as i64 }}"),
             Some((0, hi)),
         );
         let V::I(arm) = &arm_v else { unreachable!() };
