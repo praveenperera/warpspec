@@ -352,3 +352,23 @@ fn large_set_searches_match_tlc() {
         }
     }
 }
+
+/// TLC applies F lazily on the first step and rejects the same key after fingerprinting
+/// the successor (exit 75). A compiled loop must preserve the generator's refusal
+#[test]
+fn a_quantifier_cannot_hide_a_lazy_use_before_a_store() {
+    assert_set_search(
+        r"---- MODULE M ----
+EXTENDS Integers
+VARIABLES s, f
+F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Init == s = {1, 2} /\ f = <<>>
+Next == /\ (\A x \in s : F[<<{}, 1, x>>] = 0) = TRUE
+        /\ f' = <<F>> /\ UNCHANGED s
+TypeOK == s \subseteq 1..10
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        &Tlc::Refused,
+    );
+}

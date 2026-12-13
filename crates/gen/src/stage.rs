@@ -3567,6 +3567,8 @@ pub struct Gen<
     /// Effectful or pure read-only capability for TLC/CommunityModules Java operators.
     /// In [`PureGen`], `B = PureBuiltins<'_>`, making `&mut Builtins` statically unreachable.
     pub builtins: B,
+    /// A probe cannot commit a lazy use or normalization of a global function
+    skipped_fn_record: Cell<bool>,
     pub(crate) _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -3580,6 +3582,7 @@ impl<'a> Gen<'a> {
         Self {
             core,
             builtins,
+            skipped_fn_record: Cell::new(false),
             _marker: std::marker::PhantomData,
         }
     }
@@ -3614,9 +3617,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let pure_g = Gen {
                 core,
                 builtins: crate::const_eval::PureBuiltins::new(b),
+                skipped_fn_record: Cell::new(false),
                 _marker: std::marker::PhantomData,
             };
-            core.rt.probe(|| f(&pure_g))
+            let result = core.rt.probe(|| f(&pure_g));
+            if core.rt.probing() && pure_g.skipped_fn_record.get() {
+                self.skipped_fn_record.set(true);
+            }
+            result
         });
         core.memo.borrow_mut().retain(|k, _| defs.contains(k));
         out
@@ -16182,11 +16190,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.record_fn_norm(cx, &y_orig.flatten_conditional())
     }
 
+    /// A staged search cannot reuse a probe that skipped a global function record
+    fn skip_fn_record(&self) -> bool {
+        if self.rt.probing() {
+            self.skipped_fn_record.set(true);
+            return true;
+        }
+        false
+    }
+
     /// Records that a global cached constant definition `id` is normalized somewhere in the
     /// run, refusing if it was already applied through an unnormalized lazy path whose
     /// behavior can differ; a no-op for a local binding or while probing
     fn record_global_fn_norm(&self, id: &CacheId) -> R<()> {
-        if !id.is_global() || self.rt.probing() {
+        if !id.is_global() || self.skip_fn_record() {
             return Ok(());
         }
         if matches!(
@@ -16225,7 +16242,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Records that global cached constant definitions `ids` were used via an unnormalized
     /// `FcnLambdaValue` path where lazy and materialized semantics can differ
     fn record_global_lazy_use(&self, ids: &[CacheId]) -> R<()> {
-        if self.rt.probing() {
+        if ids.iter().any(CacheId::is_global) && self.skip_fn_record() {
             return Ok(());
         }
         for id in ids {
@@ -16274,7 +16291,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             );
             if materialized {
                 self.const_fn_startup.borrow_mut().insert(id.clone(), true);
-                if !self.rt.probing() {
+                if !self.skip_fn_record() {
                     self.global_fn_norms
                         .borrow_mut()
                         .insert(id.clone(), GlobalNorm::Always);
@@ -16338,7 +16355,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     && self.read_builtins(|b| b.uncached()) == uncached_before
                     && !matches!(probe.lazy_dom, Some(LazyDom::Lambda { .. })) =>
             {
-                if !self.rt.probing() {
+                if !self.skip_fn_record() {
                     if let Some(ld) = &probe.lazy_dom {
                         self.memo_lazy
                             .borrow_mut()
@@ -18636,7 +18653,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. }))
                 {
                     // TLC's processConstantDefns materializes reducible-domain constants at startup
-                    if !self.rt.probing() {
+                    if !self.skip_fn_record() {
                         self.global_fn_norms
                             .borrow_mut()
                             .insert(cid.clone(), GlobalNorm::Always);

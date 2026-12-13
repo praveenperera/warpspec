@@ -38,7 +38,10 @@ pub enum ExprKind {
     /// Code staged as text, whose temps are its tokens
     Raw(Box<str>),
     /// A short-circuit search with the first bound varying fastest
-    Loop(QuantLoop),
+    Loop {
+        search: Box<QuantLoop>,
+        bytes: usize,
+    },
 }
 
 /// One bounded cursor, active only at members of its set
@@ -160,7 +163,10 @@ impl StageExpr {
             }
         }
         Self(Rc::new(Node {
-            kind: ExprKind::Loop(search),
+            kind: ExprKind::Loop {
+                bytes: search.to_string().len(),
+                search: Box::new(search),
+            },
             deps: deps.into_boxed_slice(),
         }))
     }
@@ -186,7 +192,7 @@ impl StageExpr {
         }
         match self.kind() {
             ExprKind::Temp(t) => Self::temp(rename(*t).unwrap_or(*t)),
-            ExprKind::Loop(q) => Self::quant(QuantLoop {
+            ExprKind::Loop { search: q, .. } => Self::quant(QuantLoop {
                 mode: q.mode,
                 open: q.open.rename_with(rename),
                 cursors: q
@@ -218,7 +224,7 @@ impl StageExpr {
         match self.kind() {
             ExprKind::Temp(t) => temp_len(*t),
             ExprKind::Raw(code) => code.len(),
-            ExprKind::Loop(q) => q.to_string().len(),
+            ExprKind::Loop { bytes, .. } => *bytes,
         }
     }
 
@@ -240,7 +246,7 @@ impl fmt::Display for StageExpr {
         match self.kind() {
             ExprKind::Temp(t) => write!(f, "{t}"),
             ExprKind::Raw(code) => f.write_str(code),
-            ExprKind::Loop(q) => write!(f, "{q}"),
+            ExprKind::Loop { search, .. } => write!(f, "{search}"),
         }
     }
 }

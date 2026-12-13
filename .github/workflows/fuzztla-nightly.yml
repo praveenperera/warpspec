@@ -10,7 +10,7 @@
 #      and EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative values,
 #      CONSTRAINT and ACTION_CONSTRAINT) plus every adversarial template family (override,
 #      symmetry, hostile-text, multiplicity, runtime-set-tuple, lazy-function,
-#      infinite-compare, subseq, temporal, tlcget-key, runtime-class-set), each checked by
+#      infinite-compare, subseq, temporal, tlcget-key, runtime-class-set, set-quantifier), each checked by
 #      TLC and by warpspec's CPU search modes and Cranelift JIT backend against its rustc
 #      runner. Every mismatch is minimized into a reproducer (module, cfg and repro.json)
 #
@@ -162,6 +162,7 @@ jobs:
           - temporal
           - tlcget-key
           - runtime-class-set
+          - set-quantifier
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

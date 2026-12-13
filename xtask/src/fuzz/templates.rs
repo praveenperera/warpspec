@@ -1309,6 +1309,22 @@ fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
     } else {
         (10000, "sparse")
     };
+    if rng.chance(1, 8) {
+        let body = format!(
+            r"VARIABLES s, f
+F == [i \in SUBSET {{1}}, j \in {{1}} |-> 0]
+Init == s = {{1, 2}} /\ f = <<>>
+Next == /\ (\A x \in s : F[<<{{}}, 1, x>>] = 0) = TRUE
+        /\ f' = <<F>> /\ UNCHANGED s
+TypeOK == s \subseteq 1..{width}
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["TypeOK".into()], "", true),
+            features: BTreeSet::from([storage, "lazy_before_store"]),
+        };
+    }
     let k = rng.range(65, 150);
     let (first, second, order) = if rng.chance(1, 2) {
         ("x", "y", "decide_first")
@@ -1810,7 +1826,13 @@ mod tests {
             ),
             (
                 Template::SetQuantifier,
-                &["packed", "sparse", "decide_first", "fault_first"][..],
+                &[
+                    "packed",
+                    "sparse",
+                    "decide_first",
+                    "fault_first",
+                    "lazy_before_store",
+                ][..],
             ),
             (
                 Template::RuntimeClassSet,

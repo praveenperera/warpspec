@@ -40,15 +40,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         {
             return Ok(None);
         }
-        let norms = self.snap_fn_norms();
         let mut outer = cx.clone();
-        let (result, effects) =
-            self.pure_probe(|g| g.stage_set_search(&mut outer, env, mode, bounds, body));
-        if let (Ok(Some(value)), false) = (result, effects) {
+        let ((result, skipped), effects) = self.pure_probe(|g| {
+            let result = g.stage_set_search(&mut outer, env, mode, bounds, body);
+            (result, g.skipped_fn_record.get())
+        });
+        if let (Ok(Some(value)), false, false) = (result, skipped, effects) {
             *cx = outer;
             return Ok(Some(value));
         }
-        self.restore_fn_norms(norms);
         Ok(None)
     }
 
@@ -92,13 +92,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut sub = cx.quant_body();
         let mut inner = env.clone();
         let mut cursors = Vec::new();
-        for (b, set) in bounds.iter().zip(sets) {
+        for (b, set) in bounds.iter().zip(&sets) {
             let rep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
             for group in 0..if b.tuple { 1 } else { b.names.len() } {
                 let id = self.tmp.get();
                 self.tmp.set(id + 1);
                 let index = format!("qi{id}");
-                let (end, present, value) = match &set {
+                let (end, present, value) = match set {
                     V::Set(u, ws) => {
                         let words = ws
                             .iter()
@@ -151,6 +151,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         }
         let (QuantUse::Predicate(forall) | QuantUse::Branches(forall)) = mode;
+        let mut constant = None;
         let answer = match mode {
             QuantUse::Branches(_) => {
                 // an action can fork once per witness, and walks failing instances in
@@ -168,6 +169,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .ev(&mut sub, &inner, body)
                 .and_then(|v| self.expect_bool(&mut sub, v))
             {
+                Ok(V::C(CV::Bool(b))) => {
+                    constant = Some(b);
+                    b.to_string()
+                }
                 Ok(v) => bv(&v)?,
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                     self.check(&mut sub, "false".into(), Self::eval_error_check_kind(&m));
@@ -198,6 +203,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         cx.vars_read.extend(sub.vars_read);
         cx.used_prime |= sub.used_prime;
         cx.primed_seen = sub.primed_seen;
+        // a constant predicate depends only on whether every domain has a member
+        if let Some(b) = constant
+            && sub.checks.is_empty()
+        {
+            if b == forall {
+                return Ok(Some(V::C(CV::Bool(b))));
+            }
+            let mut any = V::C(CV::Bool(true));
+            for (bound, set) in bounds.iter().zip(&sets) {
+                if !bound.shares_set {
+                    let present = self.set_non_empty(cx, set)?;
+                    any = self.and(cx, any, present)?;
+                }
+            }
+            return Ok(Some(if forall { self.not(cx, any)? } else { any }));
+        }
         if open.is_some() {
             self.mark_guarded();
         }
