@@ -95,17 +95,11 @@ impl warpspec_interp::EffectObserver for CheckEffects {
                         "an effect this speculative interpreter check does not perform".into(),
                     );
                 }
-                EffectEvent::Observe(warpspec_abi::effect_gate::Observation::Nondeterministic)
-                    if startup
-                        && (ledger.run() != SpeculativeRun::Tier0
-                            || gate.after_search() == AfterSearch::Reevaluates) =>
-                {
-                    return Err(
-                        "a speculative startup cannot replay an unrecorded observation".into(),
-                    );
-                }
                 _ => {
                     ledger.record(event);
+                    if startup && ledger.cannot_replay_reads() {
+                        return Err("a speculative startup cannot replay this observation".into());
+                    }
                 }
             }
             return Ok(());

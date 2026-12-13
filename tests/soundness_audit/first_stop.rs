@@ -1283,3 +1283,54 @@ fn step_integer_overflow_keeps_the_module_exit_counts_and_trace() {
         }
     }
 }
+
+/// TLC stops during Init with two states on the queue after reporting both failures
+#[test]
+fn interrupted_init_counts_only_the_states_reached() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r#"---- MODULE PartialInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in {0, 1}
+Next == x' = x
+Inv1 == x /= 0
+Inv2 == IF x = 1 THEN 1 \div 0 = 0 ELSE TRUE
+Prop == x = 0
+====
+"#;
+    for (cfg, exit) in [("INVARIANT Inv1 Inv2", 75), ("PROPERTY Prop", 13)] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            "PartialInit",
+            spec,
+            &format!("INIT Init NEXT Next {cfg}"),
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let mut args = vec![
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            if exit == 75 {
+                args.push("--continue");
+            }
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
+            assert_eq!(v["stats"]["init_generated"], 2, "{backend}: {v}");
+            assert_eq!(v["stats"]["distinct"], 2, "{backend}: {v}");
+            if exit == 75 {
+                assert_eq!(v["violations"].as_array().unwrap().len(), 2, "{v}");
+                assert_eq!(v["violations"][0]["trace"][0]["vars"]["x"], 0);
+                assert_eq!(v["violations"][1]["trace"][0]["vars"]["x"], 1);
+            } else {
+                assert_eq!(v["violation"]["property"], "Prop");
+                assert_eq!(v["trace"][0]["vars"]["x"], 1, "{v}");
+            }
+        }
+    }
+}

@@ -1930,7 +1930,7 @@ fn verdict(
 ) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
-        V::Passed => stats(s).map_or_else(missing_init, Verdict::Passed),
+        V::Passed => stats(s, false).map_or_else(missing_init, Verdict::Passed),
         V::Violated { invariant } => Verdict::Violated {
             property: invariant,
         },
@@ -1938,7 +1938,7 @@ fn verdict(
         V::PropertyViolated { kind, property } => Verdict::PropertyViolated {
             kind: kind.name().to_string(),
             property,
-            stats: stats(s).map(Box::new),
+            stats: stats(s, kind == warpspec_interp::PropertyKind::Initial).map(Box::new),
         },
         // TLC raises an error on an initial state while it computes them, exiting 75
         V::InitPropertyError { atom, .. } => Verdict::Error(EvalError::InitAtom(atom)),
@@ -2034,7 +2034,7 @@ fn verdict(
                 stem: lasso.stem,
                 cycle: lasso.cycle,
             }),
-            stats: stats(s).map(Box::new),
+            stats: stats(s, false).map(Box::new),
         },
         V::ActionPropertyError {
             property,
@@ -2194,10 +2194,12 @@ fn verdict(
                     }
                 })
                 .collect();
-            let Some(stats) = stats(s) else {
+            let found = crate::outcome::Violations::new(found_list);
+            let in_init = found.as_ref().is_some_and(|v| v.init_stop().is_some());
+            let Some(stats) = stats(s, in_init) else {
                 return missing_init();
             };
-            match crate::outcome::Violations::new(found_list) {
+            match found {
                 Some(found) => Verdict::Violations {
                     found,
                     stats,
@@ -2275,7 +2277,17 @@ fn missing_init() -> Verdict {
     ))
 }
 
-fn stats(s: &warpspec_interp::Stats) -> Option<Stats> {
+fn stats(s: &warpspec_interp::Stats, in_init: bool) -> Option<Stats> {
+    // before the first expansion the live counters count only initial states.
+    // keep the completion marker absent in the stop snapshot TLC prints
+    let init = if in_init && s.init.is_none() {
+        InitTotals {
+            generated: s.generated,
+            distinct: s.distinct,
+        }
+    } else {
+        init_totals(s.init?)
+    };
     let per = |n: u64| {
         if s.seconds > 0.0 {
             n as f64 / s.seconds
@@ -2289,7 +2301,7 @@ fn stats(s: &warpspec_interp::Stats) -> Option<Stats> {
         depth: s.depth,
         search: SearchStats {
             queue: s.queue,
-            init: init_totals(s.init?),
+            init,
             widest_level: s.widest_level,
             seconds: s.seconds,
             distinct_per_s: per(s.distinct),

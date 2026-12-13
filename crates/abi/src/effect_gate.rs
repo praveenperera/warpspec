@@ -698,6 +698,11 @@ pub struct SpeculativeLedger {
 }
 
 impl SpeculativeLedger {
+    /// Whether a startup observation already prevents adoption
+    pub fn cannot_replay_reads(&self) -> bool {
+        !blocking_reads(self.run, self.after, self.summary).is_zero()
+    }
+
     /// Accounts for `event`, never causing an effect: a print or world effect is skipped. A
     /// run that keeps its prints in its own output uses [`SpeculativeLedger::capture_print`]
     /// instead, and a recheck that withholds startup's committed world effects uses
@@ -945,6 +950,21 @@ impl SpeculativeReuseProof {
     }
 }
 
+fn blocking_reads(
+    run: SpeculativeRun,
+    after: AfterSearch,
+    summary: StartupEffectSummary,
+) -> EffectCount {
+    match run {
+        SpeculativeRun::Tier0 if after != AfterSearch::Reevaluates => EffectCount::ZERO,
+        // a new draw cannot stand in for the previous owner's draw
+        SpeculativeRun::Recheck => summary
+            .divergent_reads()
+            .saturating_add(summary.recorded_draws()),
+        SpeculativeRun::Generation | SpeculativeRun::Tier0 => summary.divergent_reads(),
+    }
+}
+
 /// Whether a completed speculative run's outcome may stand for the authoritative run's: only
 /// with no effect skipped. A completed tier-0 search can keep its own draws if no
 /// replay is required. Any later request to replay still checks the committed reads
@@ -956,14 +976,8 @@ pub fn can_reuse_speculative(
             skipped: ledger.skipped,
         });
     }
-    let mut observations = ledger.summary.divergent_reads();
-    if ledger.run == SpeculativeRun::Recheck {
-        // a new draw cannot stand in for the previous owner's draw
-        observations = observations.saturating_add(ledger.summary.recorded_draws());
-    }
-    let keeps_own_search =
-        ledger.run == SpeculativeRun::Tier0 && ledger.after != AfterSearch::Reevaluates;
-    if !observations.is_zero() && !keeps_own_search {
+    let observations = blocking_reads(ledger.run, ledger.after, ledger.summary);
+    if !observations.is_zero() {
         return Err(ReuseBlockedReason::ObservedNondeterminism { observations });
     }
     Ok(SpeculativeReuseProof {
@@ -2216,6 +2230,7 @@ mod tests {
         let grant = gate.adopt_speculative(proof).unwrap();
         let mut other = gate.speculative_ledger(SpeculativeRun::Recheck);
         other.record(EffectEvent::Observe(Observation::RecordedDraw));
+        assert!(other.cannot_replay_reads());
         assert_eq!(
             can_reuse_speculative(other.complete(StartupOutcome::Evaluated)),
             Err(ReuseBlockedReason::ObservedNondeterminism {
