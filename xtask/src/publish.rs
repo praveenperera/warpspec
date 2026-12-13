@@ -19,6 +19,8 @@ use serde::Deserialize;
 
 use crate::util;
 
+pub(crate) const REGISTRATION_HELP: &str = "To add a crate to an existing release series, use a clean commit that includes the new crate before the workspace version bump, not the new release tag. Use the last published workspace version for the new crate and pin its internal dependencies to that same published version. Run `cargo xtask publish --allow-new` with a token that can publish new crates. Configure the crate's trusted publisher for praveenperera/warpspec, release.yml, environment crates-io. Then bump all versions and pins together and let the release workflow publish the tag.";
+
 /// A crate the release publishes
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crate {
@@ -396,7 +398,7 @@ pub fn plan(
 ) -> Result<Vec<Step>> {
     if runner == Runner::Local && mode == Mode::Publish && new == NewCrates::Refuse {
         bail!(
-            "cargo xtask publish only publishes from GitHub Actions: tags publish through .github/workflows/release.yml with trusted publishing. Run it with --dry-run to see what a release would publish, or with --allow-new to register crates crates.io has never seen (docs/releasing.md)"
+            "cargo xtask publish only publishes from GitHub Actions: tags publish through .github/workflows/release.yml with trusted publishing. Run it with --dry-run to see what a release would publish. {REGISTRATION_HELP}"
         );
     }
     let mut states = Vec::with_capacity(crates.len());
@@ -414,14 +416,14 @@ pub fn plan(
     let unregistered = names(Published::NoCrate);
     if !unregistered.is_empty() && new == NewCrates::Refuse {
         bail!(
-            "crates.io has no {} yet; register new crates with `cargo xtask publish --allow-new` from a checkout before the workspace version bump, with dependencies pinned to published versions, then configure trusted publishing (docs/releasing.md)",
+            "crates.io has no {} yet. {REGISTRATION_HELP}",
             unregistered.join(", ")
         );
     }
     let existing = names(Published::Missing);
     if runner == Runner::Local && mode == Mode::Publish && !existing.is_empty() {
         bail!(
-            "--allow-new outside CI only registers crates crates.io has never seen, but crates.io already has {}: their new versions publish only through .github/workflows/release.yml with trusted publishing, so nothing was published. Register new crates before bumping the workspace version, with dependencies pinned to published versions",
+            "--allow-new outside CI only registers crates crates.io has never seen, but crates.io already has {}: their new versions publish only through .github/workflows/release.yml with trusted publishing, so nothing was published. {REGISTRATION_HELP}",
             existing.join(", ")
         );
     }

@@ -910,7 +910,7 @@ pub enum Violation {
     },
     NoArchives,
     ArchiveNotRecorded {
-        filename: String,
+        filename: ArchiveName,
     },
     ArchiveNotForVersion {
         filename: ArchiveName,
@@ -1182,8 +1182,8 @@ impl Verdict {
 }
 
 /// Checks `record` against the release it must describe and `policy`, and when
-/// `archives_dir` is given, against the archive bytes there. Fails only when a file that is
-/// there cannot be read; everything else is a violation in the verdict
+/// `archives_dir` is given, against the archive bytes there. Returns an error for unreadable
+/// files or an expected version that cannot form a valid archive name
 pub fn verify(
     record: &ReleaseRecord,
     expected: &Expected,
@@ -1191,7 +1191,7 @@ pub fn verify(
     archives_dir: Option<&Path>,
 ) -> Result<Verdict> {
     let mut out = Vec::new();
-    check_policy(record, expected, policy, &mut out);
+    check_policy(record, expected, policy, &mut out)?;
     if let Some(dir) = archives_dir {
         check_archives(&record.archives, dir, &mut out)?;
     }
@@ -1203,7 +1203,7 @@ fn check_policy(
     expected: &Expected,
     policy: &Policy,
     out: &mut Vec<Violation>,
-) {
+) -> Result<()> {
     if record.commit_sha != expected.commit {
         out.push(Violation::CommitMismatch {
             expected: expected.commit.clone(),
@@ -1220,12 +1220,13 @@ fn check_policy(
     if record.archives.is_empty() {
         out.push(Violation::NoArchives);
     } else {
-        let mut required: BTreeSet<_> = RELEASE_TARGETS
+        let mut required: BTreeSet<ArchiveName> = RELEASE_TARGETS
             .into_iter()
-            .map(|target| format!("warpspec-v{}-{target}", expected.version))
-            .collect();
+            .map(|target| ArchiveName::try_from(format!("warpspec-v{}-{target}", expected.version)))
+            .collect::<Result<_, _>>()
+            .map_err(color_eyre::eyre::Report::msg)?;
         for (name, _) in record.archives.iter() {
-            if !required.remove(name.as_str()) {
+            if !required.remove(name) {
                 out.push(Violation::ArchiveNotForVersion {
                     filename: name.clone(),
                     version: expected.version.clone(),
@@ -1321,6 +1322,7 @@ fn check_policy(
             }
         }
     }
+    Ok(())
 }
 
 /// SHA-256 and length of the file at `path`, from one read of its bytes
@@ -1960,7 +1962,7 @@ mod tests {
         write_assets(tmp.path(), partial);
         let v = record_json(partial);
         let want = [Violation::ArchiveNotRecorded {
-            filename: ASSETS[4].0.into(),
+            filename: ASSETS[4].0.parse().unwrap(),
         }];
         assert_eq!(violations(&v), want);
         assert_eq!(disk_violations(&parse(&v).unwrap(), tmp.path()), want);

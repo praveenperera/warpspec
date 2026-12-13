@@ -108,14 +108,14 @@ pub enum Cmd {
     /// Publish to crates.io, in publish order, every crate version it does not have yet. Outside
     /// GitHub Actions (`GITHUB_ACTIONS=true`) only `--dry-run` and `--allow-new` run: releases
     /// publish through .github/workflows/release.yml's trusted publishing
+    #[command(after_long_help = publish::REGISTRATION_HELP)]
     Publish {
         /// Only say what would be published
         #[arg(long)]
         dry_run: bool,
         /// Publish crates crates.io does not have at all, which needs an account's token. Outside
         /// GitHub Actions it publishes only those: it refuses when any crate crates.io already
-        /// has lacks this version. Register new crates before bumping the workspace version,
-        /// with dependencies pinned to published versions, then configure trusted publishing
+        /// has lacks this version
         #[arg(long)]
         allow_new: bool,
     },
@@ -286,7 +286,8 @@ pub enum ReleaseRecordCmd {
     /// Write a record from an evidence file and the archives on disk, hashing their bytes, then
     /// verify it; exits nonzero when it would be rejected
     Generate(ReleaseRecordGenerateArgs),
-    /// Parse a record and check it against the release; exits nonzero listing every violation
+    /// Check the record against the release, including all five platform archive names and
+    /// all six audit shards. Exit nonzero and list every violation on rejection
     Verify(ReleaseRecordVerifyArgs),
 }
 
