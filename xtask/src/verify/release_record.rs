@@ -36,6 +36,49 @@ pub const SUMS_FILE: &str = "SHA256SUMS.txt";
 /// The suffix of the per-archive checksum file the release uploads beside each archive
 pub const SIDECAR_SUFFIX: &str = ".sha256";
 
+// scripts/ci_tests.py partitions the release audit into exactly six jobs
+const AUDIT_SHARDS: u32 = 6;
+
+// serde's derived structs also accept positional arrays; require a map before
+// forwarding to the derived reader, preserving duplicate keys for it to reject
+macro_rules! json_objects {
+    ($($ty:ident),+ $(,)?) => {$(
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                $ty::serialize(self, s)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Object;
+                impl<'de> Visitor<'de> for Object {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str(concat!("a JSON object for ", stringify!($ty)))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$ty, A::Error> {
+                        $ty::deserialize(de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+                d.deserialize_map(Object)
+            }
+        }
+    )+};
+}
+
+json_objects!(
+    ArchiveRecord,
+    WorkflowRun,
+    ShardResult,
+    RawShardInventory,
+    ComparisonCounts,
+    Comparisons,
+    HardwareCheck,
+    ReleaseEvidence,
+    ReleaseRecord
+);
+
 /// The workflows a release candidate's commit must have passed unless the caller requires more
 pub const DEFAULT_REQUIRED_WORKFLOWS: [&str; 3] = ["CI", "Soundness audit", "FuzzTLA stock matrix"];
 
@@ -351,7 +394,7 @@ where
 
 /// One release archive as the record lists it
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ArchiveRecord {
     pub filename: ArchiveName,
     pub sha256: Sha256Digest,
@@ -452,7 +495,7 @@ impl fmt::Display for Conclusion {
 
 /// One finished GitHub Actions workflow run
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct WorkflowRun {
     /// The workflow's `name:`
     pub name: Label,
@@ -485,12 +528,17 @@ impl TryFrom<Vec<WorkflowRun>> for WorkflowRuns {
 
     fn try_from(list: Vec<WorkflowRun>) -> Result<Self, String> {
         let mut out = BTreeMap::new();
+        let mut ids = BTreeSet::new();
         for run in list {
             let name = run.name.clone();
+            let id = run.run_id;
             if out.insert(name.clone(), run).is_some() {
                 return Err(format!(
                     "workflow \"{name}\" is listed twice; record only the run that gates the release"
                 ));
+            }
+            if !ids.insert(id) {
+                return Err(format!("workflow run {id} is listed twice"));
             }
         }
         Ok(Self(out))
@@ -528,7 +576,7 @@ impl fmt::Display for ShardStatus {
 
 /// One shard's result, its index counting from 1 as `scripts/ci_tests.py run soundness_audit K/N`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ShardResult {
     pub index: u32,
     pub passed: u64,
@@ -537,7 +585,7 @@ pub struct ShardResult {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct RawShardInventory {
     total_shards: u32,
     shards: Vec<ShardResult>,
@@ -570,6 +618,11 @@ impl TryFrom<RawShardInventory> for ShardInventory {
     fn try_from(raw: RawShardInventory) -> Result<Self, String> {
         let total_shards = NonZeroU32::new(raw.total_shards)
             .ok_or("the soundness audit needs at least one shard, not total_shards 0")?;
+        if total_shards.get() != AUDIT_SHARDS {
+            return Err(format!(
+                "the soundness audit needs {AUDIT_SHARDS} shards, not {total_shards}"
+            ));
+        }
         let mut shards = BTreeMap::new();
         for shard in raw.shards {
             let index = shard.index;
@@ -607,7 +660,7 @@ impl From<ShardInventory> for RawShardInventory {
 /// One suite's comparison against TLC. Only `matched` and `mismatched` were compared; the
 /// compared count is derived from them, never stored
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ComparisonCounts {
     pub matched: u64,
     pub mismatched: u64,
@@ -682,7 +735,7 @@ impl FromStr for ComparisonSuite {
 
 /// Every comparison suite's counts; a record missing one does not parse
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Comparisons {
     pub tlc_suite: ComparisonCounts,
     pub fuzz_diff: ComparisonCounts,
@@ -739,7 +792,7 @@ impl fmt::Display for HardwareCheckName {
 
 /// One hardware check's result on one commit
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct HardwareCheck {
     pub commit_sha: CommitSha,
     pub passed: bool,
@@ -748,7 +801,7 @@ pub struct HardwareCheck {
 /// Everything a record holds besides what `generate` derives itself: the version, commit,
 /// creation time and the archives, which it hashes from disk
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ReleaseEvidence {
     pub tlc_version: Label,
     #[serde(deserialize_with = "unique_map")]
@@ -763,7 +816,7 @@ pub struct ReleaseEvidence {
 /// A release record, parsed: every field present, well formed and free of duplicates. Whether
 /// it lets the release ship is [`verify`]'s question
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ReleaseRecord {
     pub schema_version: SchemaVersion,
     pub version: Version,
@@ -1387,22 +1440,29 @@ fn check_archives(archives: &Archives, dir: &Path, out: &mut Vec<Violation>) -> 
 
     // each archive's own .sha256 must list it alone, with the hash of its bytes
     for name in actual.keys() {
-        let sidecar_name = format!("{name}{SIDECAR_SUFFIX}");
-        let sidecar = dir.join(&sidecar_name);
-        if !sidecar.is_file() {
-            continue;
+        let filename = name.as_str();
+        let stem = filename
+            .strip_suffix(".tar.gz")
+            .or_else(|| filename.strip_suffix(".zip"));
+        // installers use the stem; also check a checksum named after the full archive
+        for base in stem.into_iter().chain([filename]) {
+            let sidecar_name = format!("{base}{SIDECAR_SUFFIX}");
+            let sidecar = dir.join(&sidecar_name);
+            if !sidecar.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(&sidecar)
+                .wrap_err_with(|| format!("reading {}", sidecar.display()))?;
+            let entries = read_checksums(&sidecar_name, &text, out);
+            compare_checksums(
+                &sidecar_name,
+                &entries,
+                archives,
+                &actual,
+                |n| n == name.as_str(),
+                out,
+            );
         }
-        let text = fs::read_to_string(&sidecar)
-            .wrap_err_with(|| format!("reading {}", sidecar.display()))?;
-        let entries = read_checksums(&sidecar_name, &text, out);
-        compare_checksums(
-            &sidecar_name,
-            &entries,
-            archives,
-            &actual,
-            |n| n == name.as_str(),
-            out,
-        );
     }
 
     let sums = dir.join(SUMS_FILE);
@@ -1726,11 +1786,14 @@ mod tests {
                 {"name": "FuzzTLA stock matrix", "run_id": 13, "attempt": 1, "head_sha": COMMIT, "conclusion": "success"}
             ],
             "soundness_audit": {
-                "total_shards": 3,
+                "total_shards": 6,
                 "shards": [
                     {"index": 1, "passed": 40, "failed": 0, "status": "passed"},
                     {"index": 2, "passed": 41, "failed": 0, "status": "passed"},
-                    {"index": 3, "passed": 39, "failed": 0, "status": "passed"}
+                    {"index": 3, "passed": 39, "failed": 0, "status": "passed"},
+                    {"index": 4, "passed": 38, "failed": 0, "status": "passed"},
+                    {"index": 5, "passed": 37, "failed": 0, "status": "passed"},
+                    {"index": 6, "passed": 36, "failed": 0, "status": "passed"}
                 ]
             },
             "comparisons": {
@@ -1893,17 +1956,15 @@ mod tests {
     #[test]
     fn missing_skipped_and_failed_shards_are_rejected() {
         let mut v = good();
-        let shards = json!([
-            {"index": 1, "passed": 40, "failed": 0, "status": "passed"},
-            {"index": 3, "passed": 0, "failed": 0, "status": "skipped"}
-        ]);
-        set(&mut v, "/soundness_audit/shards", shards);
+        let shards = v["soundness_audit"]["shards"].as_array_mut().unwrap();
+        shards[2] = json!({"index": 3, "passed": 0, "failed": 0, "status": "skipped"});
+        shards.remove(1);
         assert_eq!(
             violations(&v),
             [
                 Violation::ShardMissing {
                     index: 2,
-                    total_shards: NonZeroU32::new(3).unwrap()
+                    total_shards: NonZeroU32::new(6).unwrap()
                 },
                 Violation::ShardNotPassed {
                     index: 3,
@@ -1913,15 +1974,11 @@ mod tests {
             ]
         );
 
-        set(
-            &mut v,
-            "/soundness_audit/shards",
-            json!([
-                {"index": 1, "passed": 38, "failed": 2, "status": "failed"},
-                {"index": 2, "passed": 0, "failed": 0, "status": "passed"},
-                {"index": 3, "passed": 9, "failed": 0, "status": "cancelled"}
-            ]),
-        );
+        let mut v = good();
+        let shards = &mut v["soundness_audit"]["shards"];
+        shards[0] = json!({"index": 1, "passed": 38, "failed": 2, "status": "failed"});
+        shards[1]["passed"] = json!(0);
+        shards[2]["status"] = json!("cancelled");
         assert_eq!(
             violations(&v),
             [
@@ -1951,11 +2008,11 @@ mod tests {
             ),
             (
                 json!([shard(0), shard(1), shard(2)]),
-                "shard 0 is outside 1..=3",
+                "shard 0 is outside 1..=6",
             ),
             (
-                json!([shard(1), shard(2), shard(4)]),
-                "shard 4 is outside 1..=3",
+                json!([shard(1), shard(2), shard(7)]),
+                "shard 7 is outside 1..=6",
             ),
             (
                 json!([{"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
@@ -1980,6 +2037,8 @@ mod tests {
         );
         let err = parse(&v).unwrap_err();
         assert!(err.contains("not total_shards 0"), "{err}");
+        v["soundness_audit"] = json!({"total_shards":1, "shards":[shard(1)]});
+        assert!(parse(&v).unwrap_err().contains("needs 6 shards, not 1"));
     }
 
     #[test]
@@ -2058,6 +2117,28 @@ mod tests {
         set(&mut v, "/workflows/1/name", json!("CI"));
         let err = parse(&v).unwrap_err();
         assert!(err.contains("\"CI\" is listed twice"), "{err}");
+        let mut v = good();
+        set(&mut v, "/workflows/1/run_id", json!(11));
+        assert!(
+            parse(&v)
+                .unwrap_err()
+                .contains("workflow run 11 is listed twice")
+        );
+    }
+
+    #[test]
+    fn positional_arrays_cannot_replace_named_evidence() {
+        for (pointer, array) in [
+            ("/comparisons/tlc_suite", json!([300, 0, 0, 0, 0])),
+            ("/workflows/0", json!(["CI", 11, 1, COMMIT, "success"])),
+            ("/hardware_checks/metal_macos", json!([COMMIT, true])),
+            ("/soundness_audit/shards/0", json!([1, 40, 0, "passed"])),
+        ] {
+            let mut v = good();
+            set(&mut v, pointer, array);
+            let err = parse(&v).unwrap_err();
+            assert!(err.contains("JSON object"), "{pointer}: {err}");
+        }
     }
 
     #[test]
@@ -2403,6 +2484,24 @@ mod tests {
                     actual: new
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn installer_checksums_must_match_the_archive_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (record, assets) = generate_into(tmp.path());
+        let file = "warpspec-v0.5.0-x86_64-pc-windows-msvc.sha256";
+        let forged = "0".repeat(64);
+        fs::write(assets.join(file), format!("{forged}  {ARCHIVE_B}\n")).unwrap();
+        assert_eq!(
+            disk_violations(&record, &assets),
+            [Violation::ChecksumMismatch {
+                file: file.into(),
+                filename: ARCHIVE_B.parse().unwrap(),
+                listed: forged.parse().unwrap(),
+                actual: Sha256Digest::of(Sha256::digest(b"windows bytes")),
+            }]
         );
     }
 
