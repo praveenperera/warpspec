@@ -3,14 +3,18 @@
 //!
 //! A leaf lies inside one word (`off + width <= 64`), as the generator places every scalar
 //! leaf (`Pos { w, off, width }`), and a [`Leaf`] is checked against the state width it was
-//! made for, so a leaf of a 12-word state cannot index an 18-word one. Writes mask the raw
-//! value to the leaf's width before shifting it in, so a value too wide for its leaf can
-//! never spill into a neighbor; [`pack`] refuses two leaves that share a bit
+//! made for, so a leaf of a 12-word state cannot index an 18-word one, and a state has at
+//! most [`MAX_WORDS`] words. Writes mask the raw value to the leaf's width before shifting it
+//! in, so a value too wide for its leaf can never spill into a neighbor; [`pack`] refuses two
+//! leaves that share a bit.
+//!
+//! That mask cuts a value silently, as the generator's own packing does: a lowering checks
+//! that a value fits its leaf (the generator's overflow and range faults) before it writes
 
 use std::collections::BTreeMap;
 
-use super::words::mask;
-use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal};
+use super::words::{MAX_WORDS, mask};
+use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal, all_pure};
 use crate::ir::{Int, Ty};
 
 /// Where one scalar leaf lives in a state of `words` words: word, bit offset and width
@@ -24,8 +28,9 @@ pub struct Leaf {
 
 impl Leaf {
     /// The leaf of `width` bits at bit `off` of word `word` in a state of `words` words:
-    /// `word < words`, `1 <= width <= 64` and `off + width <= 64`
+    /// `words <= MAX_WORDS`, `word < words`, `1 <= width <= 64` and `off + width <= 64`
     pub fn new(words: u64, word: u64, off: u32, width: u32) -> BuildResult<Self> {
+        check_words(words)?;
         if word >= words {
             return Err(BuildError::InvalidLayout(format!(
                 "leaf word {word} is outside a {words}-word state"
@@ -54,14 +59,17 @@ impl Leaf {
         self.words
     }
 
+    /// The word it lives in
     pub fn word(self) -> u64 {
         self.word
     }
 
+    /// Its lowest bit within its word
     pub fn off(self) -> u32 {
         self.off
     }
 
+    /// Its width in bits
     pub fn width(self) -> u32 {
         self.width
     }
@@ -86,6 +94,16 @@ impl Leaf {
         }
         Ok(())
     }
+}
+
+/// Refuses a state of no words or of more than [`MAX_WORDS`]
+fn check_words(words: u64) -> BuildResult<()> {
+    if words == 0 || words > u64::from(MAX_WORDS) {
+        return Err(BuildError::InvalidLayout(format!(
+            "a state needs 1 to {MAX_WORDS} words, not {words}"
+        )));
+    }
+    Ok(())
 }
 
 /// The value of `leaf` in `state`, a `[u64; W]` value, as a `u64`: `(s[w] >> off) & mask`
@@ -125,7 +143,8 @@ fn raw_bits(raw: StagedVal, width: u32) -> BuildResult<StagedVal> {
 
 /// Stores `raw` in `leaf` of the state at `place`, leaving every other bit of its word:
 /// `t[w] = (t[w] & !(mask << off)) | ((raw & mask) << off)`. The place's index expressions
-/// run once for the read and once for the write, so they may not call
+/// run once for the read and once for the write, so they may not call. Bits of `raw` past
+/// the leaf's width are dropped, so check that it fits first
 pub fn write(
     b: &mut BlockBuilder<'_, '_>,
     place: StagedPlace,
@@ -156,18 +175,25 @@ pub fn write(
 }
 
 /// A state of `words` words built from scratch out of `leaves`, every other bit zero: each
-/// word ORs its leaves' masked, shifted values, word by word in order and within a word in
-/// the order given, so each value runs once. Two leaves sharing a bit are refused
-pub fn pack(words: u64, leaves: Vec<(Leaf, StagedVal)>) -> BuildResult<StagedVal> {
-    let mut by_word: BTreeMap<u64, (u64, Vec<StagedVal>)> = BTreeMap::new();
-    for (leaf, raw) in leaves {
+/// word ORs its leaves' masked, shifted values. The values run once each in the order given:
+/// as they stand when that is word order, else bound in that order inside a value block where
+/// the state is built. Two leaves sharing a bit are refused, and as with [`write`] bits of a
+/// value past its leaf's width are dropped
+pub fn pack(
+    b: &mut BlockBuilder<'_, '_>,
+    words: u64,
+    leaves: Vec<(Leaf, StagedVal)>,
+) -> BuildResult<StagedVal> {
+    check_words(words)?;
+    let mut used: BTreeMap<u64, u64> = BTreeMap::new();
+    for (leaf, raw) in &leaves {
         if leaf.words != words {
             return Err(BuildError::InvalidLayout(format!(
                 "a leaf of a {}-word state packed into a {words}-word one",
                 leaf.words
             )));
         }
-        let (used, parts) = by_word.entry(leaf.word).or_default();
+        let used = used.entry(leaf.word).or_default();
         if *used & leaf.bits() != 0 {
             return Err(BuildError::InvalidLayout(format!(
                 "leaves overlap in word {} at bits {:#x}",
@@ -176,20 +202,52 @@ pub fn pack(words: u64, leaves: Vec<(Leaf, StagedVal)>) -> BuildResult<StagedVal
             )));
         }
         *used |= leaf.bits();
-        let raw = raw_bits(raw, leaf.width)?;
-        parts.push(if leaf.off == 0 {
-            raw
-        } else {
-            raw.shift_left(StagedVal::u32(leaf.off))?
-        });
+        if !raw.ty().is_scalar() {
+            return Err(BuildError::TypeMismatch {
+                context: "state leaf value",
+                expected: "Bool or integer".into(),
+                found: raw.ty().clone(),
+            });
+        }
     }
-    let len = usize::try_from(words)
-        .map_err(|_| BuildError::InvalidLayout(format!("{words} words exceed usize")))?;
-    let mut ws = Vec::with_capacity(len);
+    let in_order = leaves.windows(2).all(|p| p[0].0.word <= p[1].0.word);
+    let vals: Vec<&StagedVal> = leaves.iter().map(|(_, v)| v).collect();
+    let pure = in_order || all_pure(&vals);
+    let ty = Ty::Array(Box::new(Ty::Int(Int::U64)), words);
+    b.in_place(ty, pure, |b| {
+        let mut bound = Vec::with_capacity(leaves.len());
+        for (leaf, raw) in leaves {
+            let raw = if in_order {
+                raw
+            } else {
+                b.once("ws_leaf", raw)?
+            };
+            bound.push((leaf, raw));
+        }
+        assemble(words, bound)
+    })
+}
+
+/// The state of `words` words ORing each leaf's masked, shifted value into its word, word by
+/// word and within a word in the order given
+fn assemble(words: u64, leaves: Vec<(Leaf, StagedVal)>) -> BuildResult<StagedVal> {
+    let mut by_word: BTreeMap<u64, Vec<StagedVal>> = BTreeMap::new();
+    for (leaf, raw) in leaves {
+        let raw = raw_bits(raw, leaf.width)?;
+        by_word
+            .entry(leaf.word)
+            .or_default()
+            .push(if leaf.off == 0 {
+                raw
+            } else {
+                raw.shift_left(StagedVal::u32(leaf.off))?
+            });
+    }
+    let mut ws = Vec::new();
     for w in 0..words {
         let word = match by_word.remove(&w) {
             None => StagedVal::u64(0),
-            Some((_, parts)) => {
+            Some(parts) => {
                 let mut it = parts.into_iter();
                 match it.next() {
                     None => StagedVal::u64(0),

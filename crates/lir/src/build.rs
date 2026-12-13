@@ -27,14 +27,18 @@
 //!   propagation), [`BlockBuilder::matches`] (`matches!` patterns with ranges) and
 //!   [`BlockBuilder::for_range_val`].
 //! - Evaluate-once temporaries ([`BlockBuilder::once`]) for helpers that read an operand more
-//!   than once, and reads through a place ([`StagedPlace::get`]).
+//!   than once, and reads through a place ([`StagedPlace::get`]). A helper that binds an
+//!   operand which may call or fault does so inside a value block at the operand's own
+//!   position, so the operand still runs only where it is evaluated (behind a short-circuit
+//!   or in the branch a select takes) and after the operands left of it.
 //! - [`words`]: the generator's wide carriers (`u64`, `u128`, `[u64; n]`) with their bitwise,
 //!   shift, field, mask and conversion operations.
 //! - [`state`]: packed state leaves of a `[u64; W]` state of any width, read, written in
 //!   place and packed from scratch.
 //!
-//! Literal indices past an array, literal zero divisors and literal shifts outside the
-//! operand's width are refused as they are built.
+//! [`StagedVal`] and [`StagedPlace`] refuse literal indices past an array, literal zero
+//! divisors and literal shifts outside the operand's width as they are built. [`TypedVal`]
+//! arithmetic does not look at its operands' values.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -4064,14 +4068,37 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
 
     /// `val` as a value that can be read many times with one evaluation: a literal, constant
     /// or local read (through literal indices and fields) as is, anything else bound to a
-    /// fresh local named after `hint` first
+    /// fresh local named after `hint` first. The binding is a statement here, so `val` runs
+    /// at this point of the block: to keep it inside a short-circuit or a select branch, bind
+    /// it within that operand's own [`Self::block_val`]
     pub fn once(&mut self, hint: &str, val: impl Into<StagedVal>) -> BuildResult<StagedVal> {
+        self.once_before(hint, val, &[])
+    }
+
+    /// [`Self::once`] for an operand evaluated before `later`: a local read is bound too when
+    /// any of `later` calls, since the call could assign it before the read
+    pub fn once_before(
+        &mut self,
+        hint: &str,
+        val: impl Into<StagedVal>,
+        later: &[&StagedVal],
+    ) -> BuildResult<StagedVal> {
         let val = val.into();
-        if is_pure_path(&val.expr) {
+        if is_pure_path(&val.expr) && !later.iter().any(|v| v.expr.has_call()) {
             self.state.check_expr(&val.expr, val.owner)?;
             return Ok(val);
         }
         Ok(self.let_val(hint, val)?.get())
+    }
+
+    /// The value `f` builds, run so that anything it binds with [`Self::once`] stays at the
+    /// operand position: as is when its operands are all pure paths ([`all_pure`]), as
+    /// nothing is bound then, and inside a value block of type `ty` otherwise
+    fn in_place<F>(&mut self, ty: Ty, pure: bool, f: F) -> BuildResult<StagedVal>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<StagedVal>,
+    {
+        if pure { f(self) } else { self.block_val(ty, f) }
     }
 
     /// A value block of type `ty` whose statements `body_fn` builds and whose value is the one
@@ -4185,7 +4212,8 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     }
 
     /// The value of a fallible `(value, ok)` result such as a fallible [`ArenaFn`] call's,
-    /// evaluated once: when `ok` is false `on_fail` runs and must leave, as [`Self::guard`]
+    /// evaluated once: when `ok` is false `on_fail` runs and must leave, as [`Self::guard`].
+    /// Like a guard it is a statement, so `fallible` runs here, before any later statement
     pub fn unwrap_ok<F>(
         &mut self,
         hint: &str,
@@ -4212,7 +4240,9 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     }
 
     /// Whether integer `x` matches any of `pats` (`matches!(x, ..)`), `x` evaluated once
-    /// and the alternatives tested left to right with short-circuit `||`
+    /// where the result is and the alternatives tested left to right with short-circuit `||`.
+    /// A literal outside `x`'s type and a range that holds no value are refused, as `rustc`
+    /// refuses them in a pattern
     pub fn matches(&mut self, x: impl Into<StagedVal>, pats: &[CasePat]) -> BuildResult<StagedVal> {
         let x = x.into();
         let Some(it) = x.expr.ty.int() else {
@@ -4236,33 +4266,41 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                             lit(*v)?;
                         }
                     }
+                    if range_is_empty(it, lo, hi) {
+                        return Err(BuildError::InvalidSwitch(format!(
+                            "the range pattern ({lo:?}, {hi:?}) holds no {it:?} value"
+                        )));
+                    }
                 }
             }
         }
-        let x = self.once("ws_m", x)?;
-        let mut tests = Vec::with_capacity(pats.len());
-        for p in pats {
-            let t = match p {
-                CasePat::Any => StagedVal::bool(true),
-                CasePat::Eq(v) => x.clone().eq(lit(*v)?)?,
-                CasePat::Range(lo, hi) => {
-                    let mut parts = Vec::new();
-                    match lo {
-                        Bound::Included(v) => parts.push(x.clone().ge(lit(*v)?)?),
-                        Bound::Excluded(v) => parts.push(x.clone().gt(lit(*v)?)?),
-                        Bound::Unbounded => {}
+        let pure = all_pure(&[&x]);
+        self.in_place(Ty::Bool, pure, |b| {
+            let x = b.once("ws_m", x)?;
+            let mut tests = Vec::with_capacity(pats.len());
+            for p in pats {
+                let t = match p {
+                    CasePat::Any => StagedVal::bool(true),
+                    CasePat::Eq(v) => x.clone().eq(lit(*v)?)?,
+                    CasePat::Range(lo, hi) => {
+                        let mut parts = Vec::new();
+                        match lo {
+                            Bound::Included(v) => parts.push(x.clone().ge(lit(*v)?)?),
+                            Bound::Excluded(v) => parts.push(x.clone().gt(lit(*v)?)?),
+                            Bound::Unbounded => {}
+                        }
+                        match hi {
+                            Bound::Included(v) => parts.push(x.clone().le(lit(*v)?)?),
+                            Bound::Excluded(v) => parts.push(x.clone().lt(lit(*v)?)?),
+                            Bound::Unbounded => {}
+                        }
+                        StagedVal::all(parts)?
                     }
-                    match hi {
-                        Bound::Included(v) => parts.push(x.clone().le(lit(*v)?)?),
-                        Bound::Excluded(v) => parts.push(x.clone().lt(lit(*v)?)?),
-                        Bound::Unbounded => {}
-                    }
-                    StagedVal::all(parts)?
-                }
-            };
-            tests.push(t);
-        }
-        StagedVal::any(tests)
+                };
+                tests.push(t);
+            }
+            StagedVal::any(tests)
+        })
     }
 
     /// Half-open range loop `for var in start..end` over a dynamically typed integer, as
@@ -4400,6 +4438,33 @@ fn place_read(place: &Place, ty: Ty) -> Expr {
         kind: ExprKind::Local(local),
         ty,
     }
+}
+
+/// Whether no value of `it` lies between `lo` and `hi`, both literals of `it`
+fn range_is_empty(it: Int, lo: &Bound<i128>, hi: &Bound<i128>) -> bool {
+    let hi = match hi {
+        Bound::Included(v) => Some(*v),
+        Bound::Excluded(v) => v.checked_sub(1),
+        Bound::Unbounded => match it.max() {
+            Some(max) => Some(max),
+            // u128's maximum is past every literal, so an open top always holds a value
+            None => return false,
+        },
+    };
+    let lo = match lo {
+        Bound::Included(v) => Some(*v),
+        Bound::Excluded(v) => v.checked_add(1),
+        Bound::Unbounded => Some(it.min()),
+    };
+    match (lo, hi) {
+        (Some(lo), Some(hi)) => lo > hi,
+        _ => true,
+    }
+}
+
+/// Whether every operand is a pure path, which [`BlockBuilder::once`] reads without binding
+fn all_pure(operands: &[&StagedVal]) -> bool {
+    operands.iter().all(|v| is_pure_path(&v.expr))
 }
 
 /// The value of `e` when it is an integer literal

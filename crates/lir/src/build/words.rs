@@ -8,10 +8,13 @@
 //!
 //! Operations that read an operand more than once bind it to a local first
 //! ([`BlockBuilder::once`]), so an operand that calls is evaluated exactly once, operands in
-//! left-to-right order. Every width, offset and literal shift is checked against the carrier
-//! and refused with [`BuildError`] instead of being masked or truncated
+//! left-to-right order. A binding lives in a value block at the operation's own position,
+//! so the operand runs only where the operation's value is evaluated: a carrier operation
+//! behind a short-circuit or in a select branch runs its operands only when that is taken.
+//! Every word count, width, offset and literal shift is checked against the carrier and
+//! refused with [`BuildError`] instead of being masked or truncated
 
-use super::{BlockBuilder, BuildError, BuildResult, StagedVal};
+use super::{BlockBuilder, BuildError, BuildResult, StagedVal, all_pure};
 use crate::ir::{Int, Intrinsic, Ty};
 
 /// The low `width` bits set, all of them from 64 up
@@ -23,8 +26,10 @@ pub fn mask(width: u32) -> u64 {
     }
 }
 
-/// The most words a carrier may have, so its width in bits fits a `u32`
-pub const MAX_WORDS: u32 = u32::MAX / 64;
+const _: () = assert!(warpspec_abi::MAX_WORDS <= u32::MAX as usize / 64);
+
+/// The most words a carrier or state may have, the widest state the ABI supports
+pub const MAX_WORDS: u32 = warpspec_abi::MAX_WORDS as u32;
 
 /// A carrier of `n` 64-bit words, `1 <= n <= MAX_WORDS`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -254,10 +259,13 @@ impl Carrier {
             };
         }
         // the field runs past word i into word i + 1, which the room check keeps inside
-        let x = b.once("ws_wf", e)?;
-        let lo = Self::word(&x, i)?.shift_right(StagedVal::u32(off))?;
-        let hi = Self::word(&x, i + 1)?.shift_left(StagedVal::u32(64 - off))?;
-        lo.bit_or(hi)?.bit_and(StagedVal::u64(m))
+        let pure = all_pure(&[&e]);
+        b.in_place(u64_ty(), pure, |b| {
+            let x = b.once("ws_wf", e)?;
+            let lo = Self::word(&x, i)?.shift_right(StagedVal::u32(off))?;
+            let hi = Self::word(&x, i + 1)?.shift_left(StagedVal::u32(64 - off))?;
+            lo.bit_or(hi)?.bit_and(StagedVal::u64(m))
+        })
     }
 
     /// The `width` bits of `e` from bit `at`, a `u32` value, as a `u64`, `1 <= width <= 64`;
@@ -330,12 +338,15 @@ impl Carrier {
         if !self.big() {
             return op(x, y);
         }
-        let x = b.once("ws_wx", x)?;
-        let y = b.once("ws_wy", y)?;
-        let ws = (0..self.n)
-            .map(|i| op(Self::word(&x, i)?, Self::word(&y, i)?))
-            .collect::<BuildResult<Vec<_>>>()?;
-        StagedVal::array(u64_ty(), ws)
+        let pure = all_pure(&[&x, &y]);
+        b.in_place(self.ty(), pure, |b| {
+            let x = b.once_before("ws_wx", x, &[&y])?;
+            let y = b.once("ws_wy", y)?;
+            let ws = (0..self.n)
+                .map(|i| op(Self::word(&x, i)?, Self::word(&y, i)?))
+                .collect::<BuildResult<Vec<_>>>()?;
+            StagedVal::array(u64_ty(), ws)
+        })
     }
 
     /// Every bit of `x` flipped
@@ -349,11 +360,14 @@ impl Carrier {
         if !self.big() {
             return x.bit_not();
         }
-        let x = b.once("ws_wn", x)?;
-        let ws = (0..self.n)
-            .map(|i| Self::word(&x, i)?.bit_not())
-            .collect::<BuildResult<Vec<_>>>()?;
-        StagedVal::array(u64_ty(), ws)
+        let pure = all_pure(&[&x]);
+        b.in_place(self.ty(), pure, |b| {
+            let x = b.once("ws_wn", x)?;
+            let ws = (0..self.n)
+                .map(|i| Self::word(&x, i)?.bit_not())
+                .collect::<BuildResult<Vec<_>>>()?;
+            StagedVal::array(u64_ty(), ws)
+        })
     }
 
     /// Every part OR-ed together left to right, zero for none
@@ -416,6 +430,17 @@ impl Carrier {
             };
         }
         // whole words move by k / 64, then bits by k % 64, as the dynamic shift does
+        let pure = all_pure(&[&x]);
+        b.in_place(self.ty(), pure, |b| self.word_shift(b, x, k, left))
+    }
+
+    fn word_shift(
+        self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        k: u32,
+        left: bool,
+    ) -> BuildResult<StagedVal> {
         let x = b.once("ws_wk", x)?;
         let (q, r) = (k / 64, k % 64);
         let mut ws = Vec::with_capacity(self.n as usize);
@@ -492,8 +517,21 @@ impl Carrier {
             };
             return StagedVal::intrinsic(k, vec![x, s]);
         }
+        let pure = all_pure(&[&x, &s]);
+        b.in_place(self.ty(), pure, |b| self.cascade(b, x, s, left))
+    }
+
+    /// The wide dynamic shift: zero past the carrier, else whole words by each set bit of
+    /// `s / 64` and then bits by `s % 64`
+    fn cascade(
+        self,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+        s: StagedVal,
+        left: bool,
+    ) -> BuildResult<StagedVal> {
         let n = self.n;
-        let x = b.once("ws_wa", x)?;
+        let x = b.once_before("ws_wa", x, &[&s])?;
         let s = b.once("ws_ws", s)?;
         let past = s.clone().ge(StagedVal::u32(self.room()))?;
         let zero = self.zero();
@@ -573,13 +611,16 @@ impl Carrier {
             let shifted = self.shl_dyn(b, ones, bits)?;
             return self.not(b, shifted);
         }
-        let bits = b.once("ws_mb", bits)?;
-        let (one, max) = match self.n {
-            1 => (StagedVal::u64(1), StagedVal::u64(u64::MAX)),
-            _ => (StagedVal::u128(1), StagedVal::u128(u128::MAX)),
-        };
-        let low = one.clone().shift_left(bits.clone())?.wrapping_sub(one)?;
-        StagedVal::select(bits.ge(StagedVal::u32(self.room()))?, max, low)
+        let pure = all_pure(&[&bits]);
+        b.in_place(self.ty(), pure, |b| {
+            let bits = b.once("ws_mb", bits)?;
+            let (one, max) = match self.n {
+                1 => (StagedVal::u64(1), StagedVal::u64(u64::MAX)),
+                _ => (StagedVal::u128(1), StagedVal::u128(u128::MAX)),
+            };
+            let low = one.clone().shift_left(bits.clone())?.wrapping_sub(one)?;
+            StagedVal::select(bits.ge(StagedVal::u32(self.room()))?, max, low)
+        })
     }
 
     /// `x`, held in carrier `from`, in carrier `to`: widening fills with zero words and
@@ -597,29 +638,40 @@ impl Carrier {
             (1, _) => to.up(x),
             (_, 1) => from.down(x),
             (f, t) => {
-                let x = b.once("ws_wc", x)?;
-                let ws = (0..t)
-                    .map(|i| match f {
-                        2 if i == 0 => x.clone().cast(Int::U64),
-                        2 if i == 1 => x.clone().shift_right(StagedVal::u32(64))?.cast(Int::U64),
-                        _ if i < f => Self::word(&x, i),
-                        _ => Ok(StagedVal::u64(0)),
-                    })
-                    .collect::<BuildResult<Vec<_>>>()?;
-                if t == 2 {
-                    let mut it = ws.into_iter();
-                    let (Some(lo), Some(hi)) = (it.next(), it.next()) else {
-                        return Err(BuildError::InvalidLayout(
-                            "a two-word carrier needs two words".into(),
-                        ));
-                    };
-                    return lo
-                        .cast(Int::U128)?
-                        .bit_or(hi.cast(Int::U128)?.shift_left(StagedVal::u32(64))?);
-                }
-                StagedVal::array(u64_ty(), ws)
+                let pure = all_pure(&[&x]);
+                b.in_place(to.ty(), pure, |b| Self::regroup(f, t, b, x))
             }
         }
+    }
+
+    /// `x`, a carrier of `f` words, as one of `t` words, both past one word
+    fn regroup(
+        f: u32,
+        t: u32,
+        b: &mut BlockBuilder<'_, '_>,
+        x: StagedVal,
+    ) -> BuildResult<StagedVal> {
+        let x = b.once("ws_wc", x)?;
+        let ws = (0..t)
+            .map(|i| match f {
+                2 if i == 0 => x.clone().cast(Int::U64),
+                2 if i == 1 => x.clone().shift_right(StagedVal::u32(64))?.cast(Int::U64),
+                _ if i < f => Self::word(&x, i),
+                _ => Ok(StagedVal::u64(0)),
+            })
+            .collect::<BuildResult<Vec<_>>>()?;
+        if t == 2 {
+            let mut it = ws.into_iter();
+            let (Some(lo), Some(hi)) = (it.next(), it.next()) else {
+                return Err(BuildError::InvalidLayout(
+                    "a two-word carrier needs two words".into(),
+                ));
+            };
+            return lo
+                .cast(Int::U128)?
+                .bit_or(hi.cast(Int::U128)?.shift_left(StagedVal::u32(64))?);
+        }
+        StagedVal::array(u64_ty(), ws)
     }
 }
 
