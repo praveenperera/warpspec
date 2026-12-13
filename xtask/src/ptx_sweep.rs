@@ -101,7 +101,8 @@ fn sweep_one(opts: &PtxSweepOpts, model: &util::ManifestModel, k: usize) -> Resu
     if !cu.is_file() {
         return Ok(Outcome::NotLowerable);
     }
-    let module = warpspec_lir::wire::read_gpu(&rs).map_err(|e|eyre!("{e}"))?; let wide = module.widest_int() > 64;
+    let module = warpspec_lir::wire::read_gpu(&rs).map_err(|e| eyre!("{e}"))?;
+    let wide = module.widest_int() > 64;
     let mut bytes = 0;
     for arch in &opts.archs {
         let target = warpspec_ptx::Target::parse(arch)
