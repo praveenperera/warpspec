@@ -91,6 +91,10 @@ pub fn undefined_identifier(m: &str) -> Option<&str> {
         .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
 }
 
+/// The start of TLC's message for an integer result past its 32 bits
+/// (`EC.TLC_MODULE_OVERFLOW`, code 2178), before the operation written out.
+const OVERFLOW_PREFIX: &str = "Overflow when computing ";
+
 /// Which Java exception TLC raises for an error, which decides how its callers catch it and
 /// so which exit code the run ends with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -385,6 +389,12 @@ impl Fault {
         Fault::Overflow(m.into())
     }
 
+    /// TLC's error for the integer operation written `op` whose result is past TLC's 32-bit
+    /// integers, with TLC's message.
+    pub fn integer_overflow(op: &str) -> Self {
+        Fault::Overflow(format!("{OVERFLOW_PREFIX}{op}"))
+    }
+
     /// A false `TLC!Assert`, with its message.
     pub fn assert(m: impl Into<String>) -> Self {
         Fault::Assert(m.into())
@@ -455,14 +465,17 @@ impl Fault {
 
     /// Parses an engine's legacy string error once at its boundary: a message marked with
     /// [`EVAL_ERROR`] (and [`MODULE_MARK`]) becomes the TLC error it encodes, recognizing
-    /// TLC's undefined-identifier message, and any other message is a refusal
-    /// ([`Fault::Unsupported`]). The string encoding cannot tell `Sourced`, `Overflow`,
-    /// `Assert` or `MaybeEval` apart, so it never yields them.
+    /// TLC's undefined-identifier and integer-overflow messages, and any other message is a
+    /// refusal ([`Fault::Unsupported`]). The string encoding cannot tell `Sourced`, `Assert`
+    /// or `MaybeEval` apart, so it never yields them.
     pub fn from_marked(m: String) -> Self {
         let Some(rest) = m.strip_prefix(EVAL_ERROR) else {
             return Fault::Unsupported(m);
         };
         if let Some(rest) = rest.strip_prefix(MODULE_MARK) {
+            if rest.starts_with(OVERFLOW_PREFIX) {
+                return Fault::Overflow(rest.to_string());
+            }
             return Fault::Module(rest.to_string());
         }
         if undefined_identifier(rest).is_some() {
@@ -477,11 +490,9 @@ impl Fault {
     pub fn into_marked(self) -> Result<String, Self> {
         let s = match &self {
             Fault::Eval(m) | Fault::Undefined(m) => eval_error(m.clone()),
-            Fault::Module(m) => module_error(m.clone()),
+            Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
             Fault::Unsupported(m) => m.clone(),
-            Fault::Sourced(_) | Fault::Overflow(_) | Fault::Assert(_) | Fault::MaybeEval(_) => {
-                return Err(self);
-            }
+            Fault::Sourced(_) | Fault::Assert(_) | Fault::MaybeEval(_) => return Err(self),
         };
         if Fault::from_marked(s.clone()) == self {
             Ok(s)

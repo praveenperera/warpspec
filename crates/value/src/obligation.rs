@@ -8,7 +8,7 @@
 //! carried value keeps them too. The only ways to shed an obligation are explicit:
 //!
 //! - [`ObligationSet::discharge`] with [`Evidence`], which only the checks in this module
-//!   build, from the value itself;
+//!   build, by checking a value;
 //! - [`ObligationSet::force`], which raises the error a forced lazy set held;
 //! - [`Carried::finish`], which gives the value back only when nothing is owed, and otherwise
 //!   the [`Unmet`] obligations, which turn into a refusal rather than an answer.
@@ -18,31 +18,47 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{DeferredFault, Fault, R};
 use crate::kind::{Clash, Top, clash};
 use crate::val::{Budget, Value, finite_val, model_type, tlc_enumerable, tlc_is_empty};
 
-/// What an obligation is about: a short description of the subject, such as `DOMAIN f` or
-/// `the set CHOOSE picks from`, that also tells obligations of the same kind apart.
+/// The next [`Site`] identity.
+static NEXT_SITE: AtomicU64 = AtomicU64::new(0);
+
+/// What an obligation is about: one subject, such as the domain of one function value, with a
+/// short description (`DOMAIN f`) for messages. Each [`Site::new`] is a distinct subject and
+/// its clones are the same one, so two values whose subjects read alike, such as `DOMAIN f`
+/// under two bindings of `f`, never share or discharge each other's obligations.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Site(Arc<str>);
+pub struct Site {
+    /// Unique to the subject; the description never decides identity
+    id: u64,
+    what: Arc<str>,
+}
 
 impl Site {
-    /// A site described by `what`.
+    /// A new subject described by `what`, distinct from every other site.
     pub fn new(what: impl Into<Arc<str>>) -> Self {
-        Site(what.into())
+        let id = NEXT_SITE.fetch_add(1, Ordering::Relaxed);
+        // a wrapped counter would hand out an identity already in use
+        assert!(id < u64::MAX, "site identities exhausted");
+        Site {
+            id,
+            what: what.into(),
+        }
     }
 
     /// The site's description.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.what
     }
 }
 
 impl fmt::Display for Site {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.what)
     }
 }
 
@@ -121,9 +137,10 @@ impl fmt::Display for Obligation {
     }
 }
 
-/// The facts about a value that [`Evidence`] is drawn from, each as TLC tells it. Each engine
-/// implements it for its own value representation; [`Value`]'s implementation is the
-/// canonical one.
+/// The facts about a value that [`Evidence`] is drawn from, each as TLC tells it. Only an
+/// engine's canonical value representation implements it, answering as TLC does: an
+/// implementation that answers otherwise discharges obligations it does not prove.
+/// [`Value`]'s implementation is the reference one.
 pub trait Facts {
     /// Whether the value is a finite set, raising TLC's error where it is not a set.
     fn tlc_finite(&self, budget: Budget<'_>) -> R<bool>;
@@ -187,8 +204,9 @@ enum Proof {
     Forced(Site),
 }
 
-/// Proof that one obligation holds, built only by checking the value it is about: no caller
-/// can assert a fact without checking it.
+/// Proof that one obligation holds, built only by running its check on a value, never from a
+/// bare claim. The caller passes the value its [`Site`] names: evidence checked on another
+/// value proves nothing about the site's subject.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[must_use = "evidence discharges nothing until it is passed to `discharge`"]
 pub struct Evidence(Proof);
