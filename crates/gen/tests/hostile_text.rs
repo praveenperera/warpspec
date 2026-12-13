@@ -345,3 +345,64 @@ fn a_meta_record_never_overwrites_a_module_after_a_missing_import() {
         );
     }
 }
+
+#[test]
+fn model_metadata_owns_runner_entry_points() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("runner_features");
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("Hooks.tla");
+    let cfg = dir.join("Hooks.cfg");
+    std::fs::write(&cfg, "INIT Init NEXT Next CHECK_DEADLOCK FALSE").unwrap();
+    for (next, expected) in [
+        ("TRUE", None),
+        ("PrintT(x)", Some(false)),
+        ("TLCSet(1,x)", Some(true)),
+    ] {
+        std::fs::write(
+            &spec,
+            format!(
+                r#"---- MODULE Hooks ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1 /\ {next}
+====
+"#
+            ),
+        )
+        .unwrap();
+        let out = warpspec_gen::run_in_process([
+            "warpspec-gen".as_ref(),
+            spec.as_os_str(),
+            cfg.as_os_str(),
+            dir.join("model.rs").as_os_str(),
+            "--emit-lir".as_ref(),
+            dir.join("model.lir").as_os_str(),
+        ]);
+        assert_eq!(out.exit_code, None, "{}", out.stderr);
+        let features = out.meta.runner.unwrap();
+        assert_eq!(features.one_worker, expected);
+        assert!(features.invariant_failed);
+        let meta = warpspec_lir::meta::ModelMeta::parse(
+            serde_json::from_slice(&std::fs::read(dir.join("model.json")).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta.runtime.map(|r| r.one_worker), expected);
+        assert!(meta.invariant_failed);
+    }
+    for source in [
+        include_str!("../../../src/check.rs"),
+        include_str!("../../../src/runner.rs"),
+    ] {
+        for signature in [
+            "pub const RT_ONE_WORKER",
+            "pub fn rt_start(",
+            "pub fn invariant_failed(",
+        ] {
+            assert!(
+                !source.contains(signature),
+                "driver searches for {signature}"
+            );
+        }
+    }
+}

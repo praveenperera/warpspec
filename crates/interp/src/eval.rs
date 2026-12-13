@@ -1060,6 +1060,9 @@ impl<'p> Machine<'p> {
             self.startup_draws
                 .borrow_mut()
                 .push((op, value.to_tla_string(self.budget())?));
+            self.observe(warpspec_abi::effect_gate::EffectEvent::Observe(
+                warpspec_abi::effect_gate::Observation::RecordedDraw,
+            ))?;
         }
         Ok(value)
     }

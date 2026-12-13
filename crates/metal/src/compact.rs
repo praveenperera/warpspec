@@ -801,6 +801,7 @@ mod tests {
                 inv_overflow: 1 << 29,
                 liveness: None,
                 runtime: None,
+                invariant_failed: false,
                 pruned: Default::default(),
                 init_at: Vec::new(),
                 tlc_action_ids: Vec::new(),

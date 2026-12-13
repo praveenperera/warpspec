@@ -99,6 +99,7 @@ fn toy() -> Model {
             inv_overflow: 0,
             liveness: None,
             runtime: None,
+            invariant_failed: false,
             pruned: Default::default(),
             init_at: Vec::new(),
             tlc_action_ids: Vec::new(),

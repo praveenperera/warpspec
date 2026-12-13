@@ -148,6 +148,8 @@ pub enum Observation {
     /// A read whose value the run's IO record keeps, which every later evaluation replays,
     /// so they see what this one saw
     Recorded,
+    /// A draw saved in evaluation order for replay after this search
+    RecordedDraw,
     /// An unrecorded read of the environment or a file, which a later evaluation makes again
     /// and sees the same unless the check changed the world after it
     World,
@@ -176,6 +178,7 @@ pub struct StartupEffectSummary {
     file_writes: EffectCount,
     process_runs: EffectCount,
     recorded_reads: EffectCount,
+    recorded_draws: EffectCount,
     world_reads: EffectCount,
     nondeterministic_reads: EffectCount,
     stale_world_reads: EffectCount,
@@ -189,6 +192,7 @@ impl StartupEffectSummary {
         file_writes: EffectCount::ZERO,
         process_runs: EffectCount::ZERO,
         recorded_reads: EffectCount::ZERO,
+        recorded_draws: EffectCount::ZERO,
         world_reads: EffectCount::ZERO,
         nondeterministic_reads: EffectCount::ZERO,
         stale_world_reads: EffectCount::ZERO,
@@ -219,6 +223,10 @@ impl StartupEffectSummary {
         self.recorded_reads
     }
 
+    /// Random draws retained for after-check replay
+    pub const fn recorded_draws(&self) -> EffectCount {
+        self.recorded_draws
+    }
     /// Unrecorded reads of the environment or a file
     pub const fn world_reads(&self) -> EffectCount {
         self.world_reads
@@ -263,6 +271,9 @@ impl StartupEffectSummary {
                     }
                 }
                 self = self.world_changed();
+            }
+            EffectEvent::Observe(Observation::RecordedDraw) => {
+                self.recorded_draws = self.recorded_draws.incremented()
             }
             EffectEvent::Observe(Observation::Recorded) => {
                 self.recorded_reads = self.recorded_reads.incremented();
@@ -945,7 +956,11 @@ pub fn can_reuse_speculative(
             skipped: ledger.skipped,
         });
     }
-    let observations = ledger.summary.divergent_reads();
+    let mut observations = ledger.summary.divergent_reads();
+    if ledger.run == SpeculativeRun::Recheck {
+        // a new draw cannot stand in for the previous owner's draw
+        observations = observations.saturating_add(ledger.summary.recorded_draws());
+    }
     let keeps_own_search =
         ledger.run == SpeculativeRun::Tier0 && ledger.after != AfterSearch::Reevaluates;
     if !observations.is_zero() && !keeps_own_search {
@@ -2189,6 +2204,27 @@ mod tests {
                 skipped: EffectCount::SATURATED
             })
         );
+    }
+
+    #[test]
+    fn recorded_draws_belong_to_the_search_that_took_them() {
+        let mut gate = gate(AfterSearch::Reevaluates);
+        let mut ledger = gate.speculative_ledger(SpeculativeRun::Tier0);
+        ledger.record(EffectEvent::Observe(Observation::RecordedDraw));
+        let proof = can_reuse_speculative(ledger.complete(StartupOutcome::Evaluated)).unwrap();
+        assert_eq!(proof.record().summary.recorded_draws().get(), 1);
+        let grant = gate.adopt_speculative(proof).unwrap();
+        let mut other = gate.speculative_ledger(SpeculativeRun::Recheck);
+        other.record(EffectEvent::Observe(Observation::RecordedDraw));
+        assert_eq!(
+            can_reuse_speculative(other.complete(StartupOutcome::Evaluated)),
+            Err(ReuseBlockedReason::ObservedNondeterminism {
+                observations: EffectCount(1)
+            })
+        );
+        gate.finish(grant.authority, RunEnding::Verdict(Finalizers::Skip))
+            .unwrap();
+        let _replay = gate.ordered_replay().unwrap();
     }
 
     #[test]

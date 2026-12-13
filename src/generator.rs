@@ -428,6 +428,8 @@ impl From<Effects> for Vec<Effect> {
 /// whose inputs are unchanged skips the generator
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Generated {
+    /// Entry points the generator emitted for this model
+    pub runner: warpspec_trace::gen_meta::RunnerFeatures,
     /// Lowercase hex SHA-256 of the model's source
     pub digest: String,
     /// The generator's notes, such as liveness skipped
@@ -1120,6 +1122,9 @@ fn run(
         )
     })?;
     Ok(Generated {
+        runner: meta
+            .runner
+            .ok_or_else(|| Stop::new(StopKind::Generation, "missing model runner metadata"))?,
         digest: hex(&Sha256::digest(&source)),
         notes: meta.notes,
         summary,
@@ -1228,7 +1233,7 @@ pub enum After<'a> {
     /// The trace states through the cfg's ALIAS (`--eval-alias`)
     Alias,
     /// The cfg's POSTCONDITIONs over the run's counts and counterexample (`--eval-postcondition`)
-    Postcondition(&'a mut warpspec_abi::effect_gate::PostconditionRun),
+    Finalizer(warpspec_gen::Finalizer<'a>),
     /// Search-time witness evaluation has no permission to change the world
     Witness,
     /// Under `--tlc-ints`, the error TLC raises at a counterexample's last state
@@ -1297,8 +1302,12 @@ impl AfterCheck {
             self.cfg.as_os_str().to_os_string(),
             out.as_os_str().to_os_string(),
             OsString::from(match what {
-                After::Alias => "--eval-alias",
-                After::Postcondition(_) | After::Witness => "--eval-postcondition",
+                After::Alias | After::Finalizer(warpspec_gen::Finalizer::Replay(..)) => {
+                    "--eval-alias"
+                }
+                After::Finalizer(warpspec_gen::Finalizer::Post(..)) | After::Witness => {
+                    "--eval-postcondition"
+                }
                 After::Explain => "--explain-error",
             }),
             input.as_os_str().to_os_string(),
@@ -1342,7 +1351,12 @@ impl AfterCheck {
             args.push(OsString::from(m));
         }
         let res = match what {
-            After::Postcondition(post) => warpspec_gen::run_finalizers(&args, post),
+            After::Finalizer(phase) => {
+                if matches!(phase, warpspec_gen::Finalizer::Replay(..)) {
+                    args.push(OsString::from("--no-effects"));
+                }
+                warpspec_gen::run_finalizers(&args, phase)
+            }
             After::Alias | After::Witness | After::Explain => {
                 args.push(OsString::from("--no-effects"));
                 warpspec_gen::run_in_process(&args)

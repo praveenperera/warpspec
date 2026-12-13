@@ -382,10 +382,12 @@ pub fn last_level() -> Option<BfsTotals> {
             generated,
             distinct,
             queue,
-            init: init.map(|distinct| InitTotals {
-                distinct,
-                generated: init_generated.unwrap_or(distinct),
-            }),
+            init: init
+                .zip(init_generated)
+                .map(|(distinct, generated)| InitTotals {
+                    distinct,
+                    generated,
+                }),
         }),
         _ => None,
     }

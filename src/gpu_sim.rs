@@ -249,6 +249,7 @@ pub fn ran(
         "spec": meta.name, "mode": "simulate", "generated_model": true,
         "state_bytes": meta.words * 8, "init": meta.init_states(), "seconds": seconds,
         "simulation": {
+            "init_generated": meta.init_generated, "temporal_checks": 0,
             "seed": plan.seed, "traces": plan.traces, "depth": plan.depth,
             "traces_completed": walked.completed, "states_generated": generated,
             "max_depth_reached": walked.max_depth,
@@ -384,6 +385,7 @@ mod tests {
             dense_key_bits: 0,
             int_bits: 64,
             runtime: None,
+            invariant_failed: false,
             pruned: Default::default(),
             init_at: Vec::new(),
             tlc_action_ids: Vec::new(),

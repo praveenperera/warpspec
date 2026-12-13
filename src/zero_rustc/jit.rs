@@ -329,9 +329,17 @@ pub fn prepare(
     model_rs: &Path,
     description: &Path,
     code: Option<&CodeCache>,
-) -> Result<(bool, f64)> {
+) -> Result<(bool, f64, warpspec_trace::gen_meta::RunnerFeatures)> {
     let ready = ready(model_rs, description, code)?;
-    let out = (ready.cached, ready.seconds);
+    let meta = &ready.desc.meta;
+    let out = (
+        ready.cached,
+        ready.seconds,
+        warpspec_trace::gen_meta::RunnerFeatures {
+            one_worker: meta.runtime.map(|r| r.one_worker),
+            invariant_failed: meta.invariant_failed,
+        },
+    );
     *PREPARED.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready);
     Ok(out)
 }

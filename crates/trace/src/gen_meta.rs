@@ -70,6 +70,9 @@ impl IntError {
 /// again when the run ends
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenMeta {
+    /// Runner entry points of a successfully generated model
+    #[serde(default)]
+    pub runner: Option<RunnerFeatures>,
     /// `GENERATOR_CONTRACT` of the generator that wrote it
     pub contract: u32,
     /// Compile-time `warpspec-abi` schema fingerprint (`warpspec_abi::ABI_SCHEMA_HASH`),
@@ -132,6 +135,16 @@ pub struct GenMeta {
     /// through; None for a run that wrote no model
     #[serde(default)]
     pub stored_sets: Option<StoredSets>,
+}
+
+/// Entry points shared by the generated Rust and lowered models
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerFeatures {
+    /// Whether runtime hooks are needed and whether they require one worker
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub one_worker: Option<bool>,
+    /// Whether each invariant can be checked separately
+    pub invariant_failed: bool,
 }
 
 impl GenMeta {

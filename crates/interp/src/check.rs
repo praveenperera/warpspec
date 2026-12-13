@@ -511,8 +511,10 @@ pub struct Trace {
 }
 
 /// A finished check
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Report {
+    /// State writes awaiting publication of this run
+    pub pending_writes: crate::PendingWrites,
     pub verdict: Verdict,
     /// What the search counted; for a failure, up to where it stopped
     pub stats: Stats,
@@ -526,7 +528,7 @@ pub struct Report {
     /// How the cfg's checks were read, as the generator notes them
     pub notes: Vec<String>,
     /// Whether the check wrote a file or started a process, as the startup definitions and
-    /// ASSUMEs called for under [`crate::EffectPolicy::Perform`]
+    /// ASSUMEs requested from the enclosing check
     pub changed_world: bool,
     /// The temporal PROPERTIES under the cfg's SYMMETRY, which were checked over every state;
     /// none without a SYMMETRY or a temporal PROPERTY
@@ -968,14 +970,10 @@ pub fn run<F: FnMut(Progress)>(
         Stop::MaybeEval(why) if m.draws.get() != Draws::None => Stop::Unsupported(why),
         e => e,
     })?;
-    if !m.pending_writes.borrow().is_empty() {
-        if !matches!(verdict, Verdict::Passed) {
-            return Err(Stop::Unsupported(
-                "runtime file writes with a trace that TLC may reconstruct".into(),
-            ));
-        }
-        m.commit_writes()
-            .map_err(|f| Stop::Unsupported(f.message().into()))?;
+    if !m.pending_writes.borrow().is_empty() && !matches!(verdict, Verdict::Passed) {
+        return Err(Stop::Unsupported(
+            "runtime file writes with a trace that TLC may reconstruct".into(),
+        ));
     }
     let regs = m
         .regs
@@ -991,6 +989,9 @@ pub fn run<F: FnMut(Progress)>(
         })
         .collect();
     Ok(Report {
+        pending_writes: m
+            .prepare_writes()
+            .map_err(|f| Stop::Unsupported(f.message().into()))?,
         verdict,
         stats,
         trace,
@@ -2881,7 +2882,7 @@ impl<'m, 'p> Search<'m, 'p> {
             if let Some(InitDiagnostic::Predicate { prints, .. }) =
                 m.init_diagnostic.borrow_mut().as_mut()
             {
-                *prints = m.prints.borrow_mut().split_off(before);
+                *prints = m.prints.borrow()[before..].to_vec();
             }
             m.enter_stage(crate::eval::Stage::Search);
             out

@@ -182,7 +182,6 @@ struct Replays {
 enum Replay {
     Unneeded,
     Generator,
-    ChangedWorld,
 }
 
 impl Replays {
@@ -203,7 +202,6 @@ impl Replays {
         verdict: &Verdict,
         stopped_bfs: Option<&StopTotals>,
         then_deadlocked: bool,
-        changed_world: bool,
     ) -> Replay {
         use crate::postcondition::Plan;
         let mode = Mode::of(opts.simulate.is_some(), opts.dfid.is_some());
@@ -211,8 +209,7 @@ impl Replays {
         let tlc_ints = opts.generator.ints == Ints::Tlc;
         let needed = (trace && self.trace)
             || crate::explain::needs_class(verdict)
-            || ((tlc_ints || (trace && !changed_world))
-                && crate::explain::applies(verdict, stopped_bfs, tlc_ints))
+            || ((tlc_ints || trace) && crate::explain::applies(verdict, stopped_bfs, tlc_ints))
             || Plan::for_run(
                 mode,
                 verdict,
@@ -223,8 +220,6 @@ impl Replays {
             ) == Plan::WitnessAndFinalizers;
         if !needed {
             Replay::Unneeded
-        } else if changed_world {
-            Replay::ChangedWorld
         } else {
             Replay::Generator
         }
@@ -417,11 +412,6 @@ fn after_check(
     match replay {
         Replay::Unneeded => return Ok(None),
         Replay::Generator => {}
-        Replay::ChangedWorld => return Err(Stop::new(
-            StopKind::Generation,
-            "unsupported by the interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
-        )
-        .with_hint("use --cpu-backend auto, which records what its startup read for the evaluations after it")),
     }
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     let _ = generator.get()?;
@@ -1072,6 +1062,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.threads = tried.threads;
     report.device = None;
     report.prints = tried.prints;
+    report.pending_writes = tried.pending_writes;
     report.startup_prints = tried.startup_prints;
     report.trace = tried.trace;
     report.lasso_trace = tried.lasso_trace;
@@ -1235,7 +1226,7 @@ fn startup_first(report: &mut Draft, prints: &[Vec<String>], startup: usize) -> 
     print_lines(search)
 }
 
-fn print_lines(prints: &[Vec<String>]) -> Vec<String> {
+pub(crate) fn print_lines(prints: &[Vec<String>]) -> Vec<String> {
     prints
         .iter()
         .flat_map(|p| {
@@ -1316,10 +1307,10 @@ fn run(
             .generator
             .max_set_size
             .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        effects: if matches!(attempt, Attempt::VerifyTrace) {
-            warpspec_interp::EffectPolicy::Decline
+        effects: if matches!(attempt, Attempt::VerifyTrace | Attempt::ProbeInit) {
+            None
         } else {
-            warpspec_interp::EffectPolicy::Checked(generator.effects.clone())
+            Some(generator.effects.clone())
         },
         symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
             Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
@@ -1458,7 +1449,6 @@ fn run(
                 &v,
                 None,
                 false,
-                r.changed_world,
             ),
             r.startup_draws,
             None,
@@ -1764,14 +1754,7 @@ fn run(
         || (!opts.no_trace && !past_limit && r.trace.is_some())
         || stop_trace.as_ref().is_some_and(Option::is_some)
         || found_traced;
-    let replay = replays.plan(
-        opts,
-        trace,
-        &v,
-        totals.as_ref(),
-        then_deadlocked,
-        r.changed_world,
-    );
+    let replay = replays.plan(opts, trace, &v, totals.as_ref(), then_deadlocked);
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
     report.backend = Some("cpu");
@@ -1911,6 +1894,7 @@ fn run(
     // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
     let regs = (matches!(v, Verdict::Passed(_)) || recovery.is_some()).then_some(r.regs);
     *after = after_check(opts, generator, inputs, replay, r.startup_draws, regs)?;
+    report.pending_writes = r.pending_writes;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut pending.trace_text) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
@@ -1946,7 +1930,7 @@ fn verdict(
 ) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
-        V::Passed => Verdict::Passed(stats(s)),
+        V::Passed => stats(s).map_or_else(missing_init, Verdict::Passed),
         V::Violated { invariant } => Verdict::Violated {
             property: invariant,
         },
@@ -1954,7 +1938,7 @@ fn verdict(
         V::PropertyViolated { kind, property } => Verdict::PropertyViolated {
             kind: kind.name().to_string(),
             property,
-            stats: Some(Box::new(stats(s))),
+            stats: stats(s).map(Box::new),
         },
         // TLC raises an error on an initial state while it computes them, exiting 75
         V::InitPropertyError { atom, .. } => Verdict::Error(EvalError::InitAtom(atom)),
@@ -2050,7 +2034,7 @@ fn verdict(
                 stem: lasso.stem,
                 cycle: lasso.cycle,
             }),
-            stats: Some(Box::new(stats(s))),
+            stats: stats(s).map(Box::new),
         },
         V::ActionPropertyError {
             property,
@@ -2210,13 +2194,16 @@ fn verdict(
                     }
                 })
                 .collect();
+            let Some(stats) = stats(s) else {
+                return missing_init();
+            };
             match crate::outcome::Violations::new(found_list) {
                 Some(found) => Verdict::Violations {
                     found,
-                    stats: stats(s),
+                    stats,
                     after: crate::outcome::AfterContinue::Held,
                 },
-                None => Verdict::Passed(stats(s)),
+                None => Verdict::Passed(stats),
             }
         }
     }
@@ -2281,7 +2268,14 @@ fn init_totals(i: warpspec_interp::InitCount) -> InitTotals {
     }
 }
 
-fn stats(s: &warpspec_interp::Stats) -> Stats {
+fn missing_init() -> Verdict {
+    Verdict::Stopped(Stop::new(
+        StopKind::Runner,
+        "interpreter did not report completed Init counts",
+    ))
+}
+
+fn stats(s: &warpspec_interp::Stats) -> Option<Stats> {
     let per = |n: u64| {
         if s.seconds > 0.0 {
             n as f64 / s.seconds
@@ -2289,20 +2283,20 @@ fn stats(s: &warpspec_interp::Stats) -> Stats {
             0.0
         }
     };
-    Stats {
+    Some(Stats {
         distinct: s.distinct,
         generated: s.generated,
         depth: s.depth,
         search: SearchStats {
             queue: s.queue,
-            init: s.init.map(init_totals).unwrap_or_default(),
+            init: init_totals(s.init?),
             widest_level: s.widest_level,
             seconds: s.seconds,
             distinct_per_s: per(s.distinct),
             generated_per_s: per(s.generated),
         },
         dfid: None,
-    }
+    })
 }
 
 /// Tier 0's part of the JSON report

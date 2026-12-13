@@ -75,14 +75,12 @@ impl InitTotals {
 
     fn write<M: SerializeMap>(&self, m: &mut M) -> Result<(), M::Error> {
         m.serialize_entry("init", &self.distinct)?;
-        if self.generated != self.distinct {
-            m.serialize_entry("init_generated", &self.generated)?;
-        }
+        m.serialize_entry("init_generated", &self.generated)?;
         Ok(())
     }
 }
 
-/// `init`, and `init_generated` only where it differs
+/// Both Init counts, including when all states are distinct
 impl Serialize for InitTotals {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(None)?;
@@ -123,10 +121,9 @@ pub struct SearchStats {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SimRun {
     /// Temporal branches announced by TLC before simulation
-    #[serde(skip)]
     pub temporal_checks: u64,
     /// Counts before and after initial-state constraints
-    #[serde(skip)]
+    #[serde(flatten)]
     pub initial: Option<InitTotals>,
     /// Behaviors that ran to the depth bound, or to a state with no successor the CONSTRAINT
     /// keeps, without failing
@@ -1993,8 +1990,6 @@ pub struct RunnerOutcome {
     pub stopped_dfid: Option<Stats>,
     /// TLC's totals where a failure stopped a breadth-first search
     pub stopped_bfs: Option<StopTotals>,
-    /// Generated initial states reported by the runner's summary, when present
-    pub init_generated: Option<u64>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
     /// Why TLC fails (or may fail) rebuilding the trace's last step, after the states before it
@@ -3055,7 +3050,6 @@ pub(crate) fn parse_for_model(
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: None,
-        init_generated: None,
         prints: Vec::new(),
         trace_rebuild: None,
         level_overflow: false,
@@ -3076,10 +3070,9 @@ fn decode_record(
     sites: &[Site],
 ) -> Result<RunnerOutcome, Stop> {
     let bad = || protocol_error("malformed runner counts or trace");
-    let init_generated = v
-        .get("init_generated")
-        .map(|n| n.as_u64().ok_or_else(bad))
-        .transpose()?;
+    if v.get("init_generated").is_some_and(|n| !n.is_u64()) {
+        return Err(bad());
+    }
     let simulation = v
         .get("simulation")
         .map(|_| simulation_of(v).ok_or_else(bad))
@@ -3210,7 +3203,6 @@ fn decode_record(
         simulation,
         stopped_dfid,
         stopped_bfs,
-        init_generated,
         prints: Vec::new(),
         trace_rebuild,
         then_deadlocked,
@@ -3687,11 +3679,6 @@ fn deadlock_text(text: &str) -> Option<String> {
 /// The outcome of a continued search that TLC's `-continue` stops at `at`: its verdict,
 /// trace and totals, never the whole search's, with the prints the search made
 fn stopped_at(at: StoppedAt, pruned: Option<&Value>, prints: Vec<String>) -> RunnerOutcome {
-    let init_generated = at
-        .stop
-        .as_ref()
-        .and_then(|s| s.totals.init)
-        .map(|i| i.generated);
     RunnerOutcome {
         verdict: at.verdict,
         raw: pruned.map(|state| serde_json::json!({ "pruned_state": state })),
@@ -3703,7 +3690,6 @@ fn stopped_at(at: StoppedAt, pruned: Option<&Value>, prints: Vec<String>) -> Run
         simulation: None,
         stopped_dfid: None,
         stopped_bfs: at.stop.map(StopTotals::Interrupted),
-        init_generated,
         prints,
         trace_rebuild: None,
         then_deadlocked: false,
@@ -3887,7 +3873,7 @@ fn stats_of(v: &Value) -> Option<Stats> {
             queue: 0,
             init: InitTotals {
                 distinct: init,
-                generated: u("init_generated").unwrap_or(init),
+                generated: u("init_generated")?,
             },
             widest_level: u("widest_level").unwrap_or(0),
             seconds: f("seconds")?,
@@ -3918,13 +3904,11 @@ fn simulation_of(v: &Value) -> Option<SimRun> {
     let u = |k: &str| s.get(k).and_then(Value::as_u64);
     let f = |k: &str| s.get(k).and_then(Value::as_f64);
     Some(SimRun {
-        temporal_checks: u("temporal_checks").unwrap_or_default(),
-        initial: u("init_generated")
-            .zip(v.get("init").and_then(Value::as_u64))
-            .map(|(generated, distinct)| InitTotals {
-                generated,
-                distinct,
-            }),
+        temporal_checks: u("temporal_checks")?,
+        initial: Some(InitTotals {
+            generated: u("init_generated")?,
+            distinct: v.get("init")?.as_u64()?,
+        }),
         traces_completed: u("traces_completed")?,
         states_generated: u("states_generated")?,
         max_depth_reached: u("max_depth_reached")?,
@@ -4026,12 +4010,46 @@ pub(crate) const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer fille
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_runner_counts_never_become_a_verdict() {
+        let bfs =
+            serde_json::json!({"init":1,"distinct":2,"generated_all":4,"depth":2,"seconds":0.1});
+        let sim = serde_json::json!({"init":1,"seconds":0.1,"mode":"simulate","simulation":{"init_generated":2,"temporal_checks":1,"traces_completed":3,"states_generated":9,"max_depth_reached":2,"mean_depth":1.5}});
+        let decode = |v: &Value| parse_runner(true, &v.to_string(), "");
+        assert!(matches!(
+            decode(&bfs).verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::Runner,
+                ..
+            })
+        ));
+        let run = decode(&sim).simulation.unwrap();
+        assert_eq!(
+            run.initial,
+            Some(InitTotals {
+                distinct: 1,
+                generated: 2
+            })
+        );
+        assert_eq!(run.temporal_checks, 1);
+        for field in ["init_generated", "temporal_checks"] {
+            let mut bad = sim.clone();
+            bad["simulation"].as_object_mut().unwrap().remove(field);
+            assert!(matches!(
+                decode(&bad).verdict,
+                Verdict::Stopped(Stop {
+                    kind: StopKind::Runner,
+                    ..
+                })
+            ));
+        }
+    }
     use super::*;
 
     #[test]
     fn only_consistent_terminal_records_can_give_a_verdict() {
         use serde_json::json;
-        let counts = json!({"init":1, "generated_all":2, "distinct":1, "depth":1, "seconds":0.1});
+        let counts = json!({"init":1,"init_generated":1, "generated_all":2, "distinct":1, "depth":1, "seconds":0.1});
         let decode = |success, fields: Value| {
             let mut v = counts.clone();
             v.as_object_mut()
@@ -4275,7 +4293,7 @@ mod tests {
         }
 
         // Contradictory runner_stop alongside success=true or non-ok status fails closed as Runner
-        let mixed_ok = r#"{"init":1,"distinct":1,"generated_all":1,"depth":1,"seconds":0.01,"runner_stop":{"kind":"init_view_error"}}"#;
+        let mixed_ok = r#"{"init":1,"init_generated":1,"distinct":1,"generated_all":1,"depth":1,"seconds":0.01,"runner_stop":{"kind":"init_view_error"}}"#;
         let out = parse_runner(true, mixed_ok, "");
         assert!(matches!(
             out.verdict,
@@ -4853,7 +4871,7 @@ mod tests {
     #[test]
     fn continued_effect_rejects_an_unverified_error_trace() {
         let summary = serde_json::json!({
-            "init":1,"distinct":8,"generated_all":9,"depth":8,"seconds":0.01,
+            "init":1,"init_generated":1,"distinct":8,"generated_all":9,"depth":8,"seconds":0.01,
             "status":"violations","violations":[
                 {"kind":"encoding_overflow","name":"Quit","states":1,"depth":4,"tlc_cutoff":"after"},
                 {"kind":"evaluation","name":"Real","states":2,"depth":2,
@@ -4897,7 +4915,7 @@ mod tests {
         // the ordered replay could not confirm the deadlock's trace leads to TLC's stop, so
         // neither the report nor a POSTCONDITION may read it, runtime effect or not
         let summary = serde_json::json!({
-            "init":1,"distinct":3,"generated_all":3,"depth":2,"seconds":0.01,
+            "init":1,"init_generated":1,"distinct":3,"generated_all":3,"depth":2,"seconds":0.01,
             "status":"violations","violations":[
                 {"kind":"deadlock","name":null,"states":2,"depth":2,
                  "trace":[{"state":1},{"state":2}],"text":"another deadlock",
@@ -4928,7 +4946,7 @@ mod tests {
     fn continued_stop_keeps_its_verdict_only_with_an_unprintable_trace() {
         let summary = |gap: &str| {
             serde_json::json!({
-                "init":1,"distinct":1,"generated_all":2,"depth":1,"seconds":0.01,
+                "init":1,"init_generated":1,"distinct":1,"generated_all":2,"depth":1,"seconds":0.01,
                 "status":"violations","violations":[
                     serde_json::from_str::<Value>(&format!(
                         r#"{{"kind":"deadlock","name":null,"states":1,"depth":1,
@@ -4986,7 +5004,7 @@ mod tests {
     fn continued_failures_rank_for_the_exit_code() {
         let summary = |violations: &str| {
             format!(
-                r#"{{"init":1,"distinct":8,"generated_all":8,"depth":6,"seconds":0.01,"status":"violations","violations":{violations}}}"#
+                r#"{{"init":1,"init_generated":1,"distinct":8,"generated_all":8,"depth":6,"seconds":0.01,"status":"violations","violations":{violations}}}"#
             )
         };
         let dead = r#"{"kind":"deadlock","name":null,"states":2,"depth":2,"trace":[{"state":1}],"text":"Error: Deadlock reached.\n"}"#;
@@ -5305,7 +5323,7 @@ mod tests {
             Some(1)
         );
 
-        let live_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"liveness_violated","kind":"temporal","property":"ReachesN","lasso":{"stem":1,"cycle":1}}"#;
+        let live_stdout = r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"liveness_violated","kind":"temporal","property":"ReachesN","lasso":{"stem":1,"cycle":1}}"#;
         let live = parse_runner(false, live_stdout, "");
         assert_eq!(live.verdict.exit_code(Mode::Exhaustive), 13);
         assert!(matches!(
@@ -5324,7 +5342,7 @@ mod tests {
             "State 1: <Initial predicate>\nx = 0\n\n",
             "Back to state 1: <Reset>\n\n",
         );
-        let lasso_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":0,"cycle":1},"counterexample":{"stem":[],"cycle":[{"state":1,"action":"Initial predicate","vars":{"x":0},"tla":{"x":"0"}}],"back_to":{"state":1,"action":"Reset","slot":1}}}"#;
+        let lasso_stdout = r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":0,"cycle":1},"counterexample":{"stem":[],"cycle":[{"state":1,"action":"Initial predicate","vars":{"x":0},"tla":{"x":"0"}}],"back_to":{"state":1,"action":"Reset","slot":1}}}"#;
         let lasso = parse_runner(false, lasso_stdout, lasso_stderr);
         assert!(lasso.log.is_empty(), "{:?}", lasso.log);
         let text = lasso.trace_text.expect("the lasso's text");
@@ -5336,7 +5354,7 @@ mod tests {
         assert!(lasso.trace.is_none());
 
         let sim_stderr = "Error: Invariant NotSolved is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ big = 0\n\nError: \n   0: checker error: invariant violated: NotSolved\n";
-        let sim_stdout = r#"{"mode":"simulate","seconds":0.5,"simulation":{"seed":5,"traces":1000,"depth":20,"traces_completed":239,"states_generated":28765,"max_depth_reached":20,"mean_depth":20.0,"states_per_s":1.0,"failing_trace":239},"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1,"action":"Initial predicate","vars":{"big":0}}],"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":0,"level_overflow":false}}"#;
+        let sim_stdout = r#"{"mode":"simulate","seconds":0.5,"init":1,"simulation":{"init_generated":1,"temporal_checks":0,"seed":5,"traces":1000,"depth":20,"traces_completed":239,"states_generated":28765,"max_depth_reached":20,"mean_depth":20.0,"states_per_s":1.0,"failing_trace":239},"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1,"action":"Initial predicate","vars":{"big":0}}],"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":0,"level_overflow":false}}"#;
         let sim = parse_runner(false, sim_stdout, sim_stderr);
         assert!(
             matches!(sim.verdict, Verdict::Violated { ref property } if property == "NotSolved")
@@ -5352,13 +5370,13 @@ mod tests {
         );
         let passed = parse_runner(
             true,
-            r#"{"seconds":0.1,"simulation":{"traces_completed":3,"states_generated":9,"max_depth_reached":2,"mean_depth":1.5,"failing_trace":null}}"#,
+            r#"{"seconds":0.1,"init":1,"simulation":{"init_generated":1,"temporal_checks":0,"traces_completed":3,"states_generated":9,"max_depth_reached":2,"mean_depth":1.5,"failing_trace":null}}"#,
             "",
         );
         assert!(matches!(passed.verdict, Verdict::Simulated));
         assert_eq!(passed.verdict.exit_code(Mode::Exhaustive), 0);
         assert_eq!(passed.simulation.map(|s| s.failing_trace), Some(None));
-        let act_stdout = r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"property_violated","kind":"action","property":"OnlyInc"}"#;
+        let act_stdout = r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.01,"distinct_per_s":400.0,"generated_per_s":500.0,"status":"property_violated","kind":"action","property":"OnlyInc"}"#;
         let act = parse_runner(false, act_stdout, "");
         assert_eq!(act.verdict.exit_code(Mode::Exhaustive), 13);
         assert!(matches!(
@@ -5561,7 +5579,7 @@ mod tests {
                 "continue malformed next violation",
                 serde_json::json!({
                     "status": "violations",
-                    "init": 1,
+                    "init": 1, "init_generated": 1,
                     "distinct": 1,
                     "generated_all": 1,
                     "depth": 1,

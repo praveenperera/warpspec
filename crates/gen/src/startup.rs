@@ -1028,8 +1028,6 @@ fn startup_plan<'g>(
 ) -> Result<Vec<StartupStep<'g>>, String> {
     let (mut seen, mut strings) = (HashMap::new(), HashMap::new());
     let mut each_use = PerUse::new(g);
-    // a reference to a retained definition reads the value already computed at startup
-    let mut writers = g.startup.iter().cloned().map(|n| (n, false)).collect();
     let mut io = HashMap::new();
     let mut steps = Vec::new();
     let root = modules.last().map(|m| m.name.as_str());
@@ -1125,17 +1123,6 @@ fn startup_plan<'g>(
                 ));
             }
             let state = retention == Retention::PerUse;
-            // decide before any startup output is committed so fallback owns the whole run
-            if state
-                && effects
-                && reaches_act(name, g, &mut writers, |n| {
-                    startup_action(n).is_some_and(Id::runtime_writer)
-                })
-            {
-                return Err(format!(
-                    "{name} writes a file during search and requires ordered interpreter evaluation"
-                ));
-            }
             // TLC keeps the replacement's value on the replacement alone, so each use of
             // the replaced name computes its body anew, printing or reading the file again,
             // while the generator reads the value it kept
@@ -1324,8 +1311,14 @@ fn reaches_act(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, act: fn(&str)
     r
 }
 
-/// A string produced by the search may already have a rank before the first ALIAS runs
-pub(crate) fn trace_order_known(cfg: &cfg::Base, g: &Gen) -> bool {
+/// An alias that writes must wait for the real trace and its replay authority
+pub(crate) fn writes_trace(n: &str, g: &Gen) -> bool {
+    reaches_act(n, g, &mut HashMap::new(), |op| {
+        standard_override(op).is_some_and(|id| id == Id::Serialize || id.runtime_writer())
+    })
+}
+
+fn search_roots(cfg: &cfg::Base) -> cfg::Base {
     let mut roots = cfg.clone();
     roots.alias = None;
     roots.postconditions.clear();
@@ -1333,7 +1326,30 @@ pub(crate) fn trace_order_known(cfg: &cfg::Base, g: &Gen) -> bool {
         roots.init.get_or_insert_with(|| "Init".into());
         roots.next.get_or_insert_with(|| "Next".into());
     }
-    !roots
+    roots
+}
+
+/// Refuse before startup when only the ordered interpreter can run a search writer
+pub(crate) fn check_search_writes(cfg: &cfg::Base, g: &Gen) -> Result<()> {
+    let mut retained = g.startup.iter().cloned().map(|n| (n, false)).collect();
+    let mut writes = |name: &str| {
+        reaches_act(name, g, &mut retained, |n| {
+            startup_action(n).is_some_and(Id::runtime_writer)
+        })
+    };
+    for name in search_roots(cfg).named() {
+        if writes(name) {
+            return Err(eyre!(
+                "{name} writes a file during search and requires ordered interpreter evaluation"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A string produced by the search may already have a rank before the first ALIAS runs
+pub(crate) fn trace_order_known(cfg: &cfg::Base, g: &Gen) -> bool {
+    !search_roots(cfg)
         .named()
         .any(|n| makes_strings(n, g, &mut HashMap::new()))
         && !cfg

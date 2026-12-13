@@ -1496,7 +1496,7 @@ fn a_failure_closes_with_tlcs_totals_at_the_failure() {
     // TLC 2026.11.28: x = 2 violates Inv after A(1) and A(2) are generated from x = 0, so
     // 3 generated, 3 distinct, x = 1 left on the queue, depth 2
     let r = run("TraceOrder").expect("TraceOrder checks");
-    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert!(matches!(&r.verdict, Verdict::Violated { invariant } if invariant == "Inv"));
     assert_eq!(trace_states(&r), ["x=0", "x=2"]);
     assert_eq!(totals(&r), (Some((1, 1)), 3, 3, 1, 2));
 }
@@ -1773,10 +1773,10 @@ fn quantifiers_walk_a_union_normalized_and_subseteq_assigns() {
     // the repeated {}, so CHOOSE takes {1} and Next generates 10 states; `x' \in S` walks
     // the sides in turn, {} twice, and generates 13
     let r = run("ChooseUnion").expect("ChooseUnion checks");
-    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert!(matches!(&r.verdict, Verdict::Violated { invariant } if invariant == "Inv"));
     assert_eq!(trace_states(&r), ["x={1}"]);
     let r = run("QuantUnionTrace").expect("QuantUnionTrace checks");
-    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert!(matches!(&r.verdict, Verdict::Violated { invariant } if invariant == "Inv"));
     assert_eq!(trace_states(&r), ["x={}", "x={1}"]);
     assert_eq!(passed("QuantUnion"), (3, 10, 2));
     assert_eq!(passed("NextInUnion"), (3, 13, 2));

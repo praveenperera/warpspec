@@ -164,6 +164,9 @@ impl Rebuild {
 /// Everything known about a check before its verdict
 #[derive(Debug)]
 pub struct Draft {
+    pub(crate) pending_writes: warpspec_interp::PendingWrites,
+    pub(crate) finalizer_writes: warpspec_gen::FinalizerWrites,
+    pub(crate) init_replay: usize,
     /// The spec as given, until it resolves; `None` when the arguments did not parse
     pub spec_arg: Option<PathBuf>,
     pub spec: Option<PathBuf>,
@@ -223,8 +226,6 @@ pub struct Draft {
     pub stopped_bfs: Option<crate::outcome::StopTotals>,
     /// TLC's initial-state error detail from replay
     pub init_diagnostic: Option<warpspec_interp::InitDiagnostic>,
-    /// Generated initial states reported by the runner's summary, when present
-    pub init_generated: Option<u64>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
@@ -277,6 +278,9 @@ impl Draft {
             notes: Vec::new(),
             pcal_warnings: Vec::new(),
             prints: Vec::new(),
+            pending_writes: Default::default(),
+            finalizer_writes: Default::default(),
+            init_replay: 0,
             gpu_ineligible: None,
             model_summary: None,
             cache: None,
@@ -296,7 +300,6 @@ impl Draft {
             stopped_dfid: None,
             stopped_bfs: None,
             init_diagnostic: None,
-            init_generated: None,
             diagnostics: Diagnostics::default(),
             alias: None,
             tier0: None,
@@ -359,6 +362,7 @@ impl Draft {
     /// it says why they stopped the check. A search that ran out of room (`kind` capacity)
     /// keeps what it printed on the way, as it printed it before it stopped
     pub fn close_stop(&mut self, kind: crate::outcome::StopKind) {
+        self.init_replay = 0;
         self.clear_trace();
         self.trace_bare_end = false;
         self.rebuild = None;
@@ -400,38 +404,14 @@ impl Draft {
         self.view_error = None;
         self.stopped_bfs = None;
         self.init_diagnostic = None;
+        self.init_replay = 0;
         self.alias = None;
         self.postcondition = None;
         self.trace_dumps.clear();
     }
 }
 
-/// Lines emitted by one pass over the failing initial predicate
-pub(crate) fn init_prints(draft: &Draft) -> impl Iterator<Item = String> + Clone + '_ {
-    let prints = match &draft.init_diagnostic {
-        Some(warpspec_interp::InitDiagnostic::Predicate { prints, .. }) => prints.as_slice(),
-        _ => &[],
-    };
-    prints.iter().map(|args| {
-        args.iter()
-            .map(|v| warpspec_host::rt::ppr(v))
-            .collect::<Vec<_>>()
-            .join("  ")
-    })
-}
-
 impl Report {
-    /// Prints from Init and its CallStackTool replay, in addition to ordinary output
-    fn check_prints(&self) -> impl Iterator<Item = String> + '_ {
-        let init = init_prints(&self.draft);
-        self.draft
-            .prints
-            .iter()
-            .cloned()
-            .chain(init.clone())
-            .chain(init)
-    }
-
     /// TLC's exit code for this report, which depends on how it searched; simulation exits 151
     /// on a constant cfg POSTCONDITION
     pub fn exit_code(&self) -> u8 {
@@ -626,7 +606,7 @@ impl Report {
                 .iter()
                 .chain(&self.draft.pcal_warnings)
                 .collect::<Vec<_>>(),
-            "prints": self.check_prints().collect::<Vec<_>>(),
+            "prints": self.draft.prints,
             "gpu_ineligible": self.draft.gpu_ineligible,
             "model": self.draft.model_summary,
             "cache": self.draft.cache.as_ref().map(|c| json!({ "key": c.key, "inputs_hit": c.inputs_hit, "hit": c.hit, "dir": c.dir.as_ref().map(|d| d.display().to_string()) })),
@@ -751,7 +731,7 @@ impl Report {
         }
         // TLC prints these as it evaluates the ASSUMEs and constants and explores states,
         // before its result
-        for line in self.check_prints() {
+        for line in &self.draft.prints {
             println!("{line}");
         }
         for line in &self.draft.runner_log {

@@ -20547,10 +20547,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if let Some(id) = Id::qualified(op)
                     && id.changes_files()
                     && id.operator().effect == warpspec_sema::overrides::OverrideEffect::Write
-                    && !self.read_builtins(|b| {
-                        b.performs_effects() || (op == "IOUtils!Serialize" && b.printing_alias())
-                    })
+                    && !self.read_builtins(|b| b.writes_here(id.operator().name).is_ok())
                 {
+                    if self.read_builtins(|b| b.ordered_alias()) {
+                        crate::meta::withheld();
+                    }
                     if !id.runtime_writer() {
                         return Err(format!("{op} is unsupported during search").into());
                     }
@@ -20619,7 +20620,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // staging can continue past a failing check to collect its diagnostics.
                 // Never write a file on a step whose evaluation stopped before the call
                 if op == "IOUtils!Serialize"
-                    && self.read_builtins(|b| b.printing_alias())
+                    && self.read_builtins(|b| b.ordered_alias())
                     && (crate::alias::first_stop(&cx.checks).is_some()
                         || cx.failed.is_some()
                         || cx
@@ -21339,7 +21340,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             // TLCGetSet tests identity with BoolValue.ValTrue, even for a non-Boolean
             ("TLCSet", [V::C(CV::Str(k)), v])
-                if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
+                if k == "exit" && !self.read_builtins(|b| b.performs_effects()) =>
             {
                 let skipped = match v {
                     V::C(CV::Bool(true)) => "false".into(),

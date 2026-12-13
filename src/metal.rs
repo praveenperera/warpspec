@@ -1305,7 +1305,6 @@ pub fn stage(
     report.stopped_bfs = parsed
         .stopped_bfs
         .or(ran.stopped_bfs.map(crate::outcome::StopTotals::Compiled));
-    report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
     // a level that failed more than one way goes to the CPU runner, which replays it in TLC's
     // order: an overflow beside the invariant its level failed may be an error TLC raises,
@@ -1741,7 +1740,7 @@ mod tests {
         );
         let at = InitItem::Kept(1);
         let summary = json!({
-            "init": 3, "distinct": 2, "generated_all": 2, "depth": 1, "widest_level": 0,
+            "init": 3, "init_generated": 3, "distinct": 2, "generated_all": 2, "depth": 1, "widest_level": 0,
             "seconds": 0.01, "distinct_per_s": 200.0, "generated_per_s": 200.0,
             "status": "property_violated", "kind": "initial", "property": "P",
         });

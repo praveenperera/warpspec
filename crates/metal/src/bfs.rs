@@ -822,6 +822,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 inv_overflow: 1 << 29,
                 liveness: None,
                 runtime: None,
+                invariant_failed: false,
                 pruned: Default::default(),
                 init_at: Vec::new(),
                 tlc_action_ids: Vec::new(),

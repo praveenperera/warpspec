@@ -413,7 +413,7 @@ Next == x' = x
     );
     let opts_io = Options {
         fp: Some(0),
-        effects: warpspec_interp::EffectPolicy::Perform,
+        effects: effects::startup(),
         ..Options::default()
     };
     let r = check_temp(
@@ -5124,3 +5124,6 @@ Prop == [][Head(<<>>) = x']_x
         );
     }
 }
+
+#[path = "support/effects.rs"]
+mod effects;

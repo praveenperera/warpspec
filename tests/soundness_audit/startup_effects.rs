@@ -473,7 +473,7 @@ Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
         write_spec(d, "AliasWrite", tla, cfg);
         let (code, v) = check_in(d, "AliasWrite", backend, &["--dump-dot", "graph.dot"]);
         assert_eq!(code, Some(1), "{backend}: {v}");
-        assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+        assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
         assert!(
             v["error"]["message"]
                 .as_str()
@@ -558,7 +558,7 @@ Post == TLCGet("distinct") = 1 /\ PrintT("post") /\ CSVWrite("%1$s", <<1>>, "eve
             v["postcondition"]["checked"][0]["outcome"], "refused",
             "{v}"
         );
-        assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+        assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
         assert_eq!(v["postcondition"]["printed"], serde_json::json!([]), "{v}");
         assert!(!d.join("events.csv").exists(), "{v}");
         assert_eq!(
@@ -596,8 +596,7 @@ Post == TLCGet("distinct") = 4 /\ CSVWrite("%1$s", <<2>>, "p.csv") /\ TLCSet("ex
     }
 }
 
-/// The generator can replay its own startup stream. A speculative interpreter
-/// must leave the whole check to it when a later pass needs the same draw
+/// A replay must see the draw the selected search used
 #[test]
 fn a_startup_draw_survives_widening_postconditions_and_explanation() {
     for backend in BACKENDS {
@@ -638,5 +637,153 @@ Next == x' = x + C
         let (code, v) = check_in(d, "ExplainDraw", backend, &["--tlc-ints"]);
         assert_eq!(code, Some(255), "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "int_overflow", "{v}");
+    }
+}
+
+/// TLC reuses C in Post and reads all three ordered writes there
+#[test]
+fn recorded_draw_and_state_writes_reach_post_once() {
+    let spec = r#"---- MODULE Main ----
+EXTENDS Naturals, TLC, CSV, Json
+VARIABLE x
+C == RandomElement({1})
+Log(i) == CSVWrite("%s", <<i>>, "log.csv") /\ JsonSerialize("last.json", <<i>>)
+Init == x = 0 /\ Log(x)
+Next == x < 2 /\ x' = x + C /\ Log(x')
+Post == TLCGet("distinct") = 2 + C /\ CSVRecords("log.csv") = 3
+====
+"#;
+    for backend in [crate::harness::AUTO_COLD, "interp"] {
+        for revoke in [false, true] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            let body = if revoke {
+                spec.replace("CSVRecords(\"log.csv\") = 3", "TLCGet(\"unknown\") = 0")
+            } else {
+                spec.to_string()
+            };
+            write_spec(
+                d,
+                "Main",
+                &body,
+                "INIT Init NEXT Next CHECK_DEADLOCK FALSE POSTCONDITION Post",
+            );
+            let (code, v) = check_in(d, "Main", backend, &[]);
+            if revoke {
+                assert_eq!(code, Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(
+                    v["postcondition"]["checked"][0]["outcome"], "refused",
+                    "{v}"
+                );
+                assert!(!d.join("log.csv").exists() && !d.join("last.json").exists());
+            } else {
+                assert_eq!(code, Some(0), "{backend}: {v}");
+                assert_eq!(counts(&v), (3, 3, 3));
+                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true");
+                assert_eq!(std::fs::read(d.join("log.csv")).unwrap(), b"0\n1\n2\n");
+                assert_eq!(std::fs::read(d.join("last.json")).unwrap(), b"[2]");
+            }
+        }
+    }
+}
+
+#[test]
+fn alias_files_require_a_published_trace() {
+    let spec = r#"---- MODULE TraceFile ----
+EXTENDS Naturals, TLC, IOUtils, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Inv == x < 1
+Show == [x |-> x, ok |-> Serialize(ToString(x), "frame" \o ToString(x), [format |-> "TXT", charset |-> "UTF-8", openOptions |-> <<"CREATE", "TRUNCATE_EXISTING", "WRITE">>]).exitValue]
+Post == TLCGet("distinct") = 2 /\ TLCGet("unknown") = 0
+====
+"#;
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (revoke, append) in [(false, false), (true, false), (false, true)] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            let post = if revoke { "POSTCONDITION Post" } else { "" };
+            write_spec(
+                d,
+                "TraceFile",
+                &if append {
+                    spec.replace("\"TRUNCATE_EXISTING\", \"WRITE\"", "\"APPEND\"")
+                } else {
+                    spec.to_owned()
+                },
+                &format!("INIT Init NEXT Next INVARIANT Inv ALIAS Show {post}"),
+            );
+            let (code, v) = check_in(d, "TraceFile", backend, &[]);
+            if revoke || append {
+                assert_eq!(code, Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert!(v["trace"].is_null());
+                assert!(!d.join("frame0").exists() && !d.join("frame1").exists());
+            } else {
+                assert_eq!(code, Some(12), "{backend}: {v}");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 2);
+                for x in 0..2 {
+                    assert_eq!(
+                        v["trace"][x]["vars"],
+                        serde_json::json!({"x":x,"ok":0}),
+                        "{v}"
+                    );
+                    assert_eq!(
+                        std::fs::read(d.join(format!("frame{x}"))).unwrap(),
+                        x.to_string().as_bytes()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A one-state budget discards tier 0 after Init. Only the selected search may publish
+#[test]
+fn promotion_and_fallback_publish_only_the_selected_rows() {
+    for (init, next, post, outcome, rows) in [
+        ("", "", " /\\ Log(2)", "promoted", "2\n"),
+        (" /\\ Log(x)", " /\\ Log(x')", "", "fallback", "0\n1\n2\n"),
+    ] {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let spec = format!(
+            r#"---- MODULE Main ----
+EXTENDS Naturals, TLC, CSV, Json
+VARIABLE x
+Log(i) == CSVWrite("%s", <<i>>, "log.csv") /\ JsonSerialize("last.json", <<i>>)
+Init == x = 0{init}
+Next == x < 2 /\ x' = x + 1{next}
+Post == TLCGet("distinct") = 3{post}
+====
+"#
+        );
+        write_spec(
+            d,
+            "Main",
+            &spec,
+            "INIT Init NEXT Next CHECK_DEADLOCK FALSE POSTCONDITION Post",
+        );
+        let out = warpspec(&[
+            "check",
+            "Main.tla",
+            "--cpu",
+            "--cpu-backend",
+            crate::harness::AUTO_COLD,
+            "--json",
+        ])
+        .current_dir(d)
+        .env("WARPSPEC_TIER0_MAX_STATES", "1")
+        .env("WARPSPEC_TIER0_RACE", "0")
+        .output()
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["tier0"]["outcome"], outcome, "{v}");
+        assert_eq!(counts(&v), (3, 3, 3));
+        assert_eq!(std::fs::read(d.join("log.csv")).unwrap(), rows.as_bytes());
+        assert_eq!(std::fs::read(d.join("last.json")).unwrap(), b"[2]");
     }
 }

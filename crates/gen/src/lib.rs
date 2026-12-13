@@ -19,7 +19,7 @@ mod cbor;
 mod cfg;
 mod compile;
 mod const_eval;
-pub use const_eval::StartupFiles;
+pub use const_eval::{FinalizerWrites, StartupFiles};
 mod cv;
 pub mod direct_lir;
 mod emit;
@@ -679,7 +679,14 @@ pub fn config_error(message: impl Into<String>) -> color_eyre::Report {
 
 /// `--eval-alias`: each step of the trace states in `input` printed through the cfg's ALIAS,
 /// written to `args.out`
-fn eval_alias(args: &Args, input: &Path) -> Result<()> {
+fn eval_alias(
+    args: &Args,
+    input: &Path,
+    replay: Option<(
+        &mut warpspec_abi::effect_gate::OrderedReplay,
+        &mut FinalizerWrites,
+    )>,
+) -> Result<()> {
     let Front {
         modules,
         option_scopes,
@@ -799,6 +806,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     let purpose = match through {
         Through::View(_) => const_eval::TracePurpose::View,
         Through::Alias(_) => const_eval::TracePurpose::Alias {
+            ordered: replay.is_some(),
             known_order: startup::trace_order_known(&cfg, &g),
         },
     };
@@ -837,8 +845,17 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         };
         steps.push(out);
     }
-    if !args.no_effects {
-        g.builtins.take_io().apply().map_err(|m| eyre!(m))?;
+    let io = g.builtins.take_io();
+    if let Some((replay, pending)) = replay {
+        for _ in &io.writes {
+            let _ = replay
+                .emit(warpspec_abi::effect_gate::ExternalEffect::FILE_WRITE)
+                .map_err(|e| {
+                    crate::meta::withheld();
+                    eyre!(e)
+                })?;
+        }
+        pending.0.extend(io.writes);
     }
     std::fs::write(
         &args.out,
@@ -1101,22 +1118,43 @@ where
     run_worker(argv, None)
 }
 
-/// Runs the check's finalizers while it holds the postcondition authority
-pub fn run_finalizers<I, T>(
-    argv: I,
-    post: &mut warpspec_abi::effect_gate::PostconditionRun,
-) -> RunOutput
+/// A finalizer holds the corresponding phase of the check
+#[derive(Debug)]
+pub enum Finalizer<'a> {
+    /// Evaluation of the counterexample
+    Replay(
+        &'a mut warpspec_abi::effect_gate::OrderedReplay,
+        &'a mut FinalizerWrites,
+    ),
+    /// Evaluation after the search and trace
+    Post(
+        &'a mut warpspec_abi::effect_gate::PostconditionRun,
+        &'a mut FinalizerWrites,
+        &'a [PriorWrite<'a>],
+    ),
+}
+
+/// A state write visible to postconditions before publication
+#[derive(Debug)]
+pub struct PriorWrite<'a> {
+    /// Resolved destination
+    pub path: &'a Path,
+    /// Bytes in evaluation order
+    pub data: &'a [u8],
+    /// CSV appends while JSON and CBOR replace the file
+    pub append: bool,
+}
+
+/// Runs a finalizer under the gate that owns this check
+pub fn run_finalizers<I, T>(argv: I, phase: Finalizer<'_>) -> RunOutput
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    run_worker(argv, Some(post))
+    run_worker(argv, Some(phase))
 }
 
-fn run_worker<I, T>(
-    argv: I,
-    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
-) -> RunOutput
+fn run_worker<I, T>(argv: I, post: Option<Finalizer<'_>>) -> RunOutput
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -1266,10 +1304,7 @@ where
 }
 
 /// Checks the command line's outputs, then dispatches on the current `GEN_STACK` worker thread
-fn dispatch_on_worker(
-    mut args: Args,
-    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
-) -> Result<()> {
+fn dispatch_on_worker(mut args: Args, post: Option<Finalizer<'_>>) -> Result<()> {
     // TLC's integers are 32-bit, so an open side gets as many bits, clamped to TLC's range
     if args.tlc_ints {
         args.int_bits = Some(32);
@@ -1281,10 +1316,20 @@ fn dispatch_on_worker(
         return explain::explain_error(&args, input);
     }
     if let Some(input) = &args.eval_postcondition {
+        let post = match post {
+            Some(Finalizer::Post(run, writes, prior)) => Some((run, writes, prior)),
+            None => None,
+            _ => bail!("expected postcondition authority"),
+        };
         return postcondition::evaluate(&args, input, post);
     }
     if let Some(input) = &args.eval_alias {
-        return eval_alias(&args, input);
+        let replay = match post {
+            Some(Finalizer::Replay(run, writes)) => Some((run, writes)),
+            None => None,
+            _ => bail!("expected replay authority"),
+        };
+        return eval_alias(&args, input, replay);
     }
     let lowerings = lowerings(&args);
     // the file lists one backend's blockers, so it cannot say which of two lowerings refused
@@ -1393,6 +1438,7 @@ fn run(args: &Args) -> Result<()> {
     // how the written model reads its variables' sets, which the evaluations after the check
     // read a printed state through
     meta::stored_sets(&model.stored_sets);
+    meta::runner(&model);
     let spec_src = locate::Source::read(&args.spec);
     let name = args
         .out

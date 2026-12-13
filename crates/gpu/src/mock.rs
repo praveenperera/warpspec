@@ -140,6 +140,7 @@ pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
         inv_overflow: 1 << 29,
         liveness: None,
         runtime: None,
+        invariant_failed: false,
         pruned: Pruned::None,
         init_at: Vec::new(),
         tlc_action_ids: Vec::new(),

@@ -2934,6 +2934,7 @@ mod tests {
         let cache = Cache::for_test(dir.path().join("cache"));
         let key = "ab".repeat(32);
         let generated: crate::generator::Generated = serde_json::from_value(serde_json::json!({
+            "runner": {"one_worker":null,"invariant_failed":true},
             "digest": "cd".repeat(32),
             "notes": [],
             "summary": null,

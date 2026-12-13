@@ -220,7 +220,12 @@ fn request(draft: &Draft, verdict: &Verdict) -> Request {
 
 /// Rewrites every trace in `draft` and `verdict` through the ALIAS; stops when the check's
 /// generator can no longer evaluate it
-pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result<(), Stop> {
+pub fn apply(
+    replay: Option<&mut warpspec_abi::effect_gate::OrderedReplay>,
+    run: &AliasRun,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> Result<(), Stop> {
     let mut report = AliasReport {
         name: run.name.clone(),
         ..AliasReport::default()
@@ -228,7 +233,11 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result
     let req = request(draft, verdict);
     if !req.steps.is_empty() {
         let what = format!("ALIAS {}", run.name);
-        let results = evaluate(&run.check, &what, &req, false)
+        let replay =
+            replay.ok_or_else(|| crate::effects::refused("no ordered replay for the alias"))?;
+        let mut writes = warpspec_gen::FinalizerWrites::default();
+        let phase = warpspec_gen::Finalizer::Replay(replay, &mut writes);
+        let results = evaluate(&run.check, &what, &req, After::Finalizer(phase))
             .map_err(|e| match e {
                 EvalFailure::Generator(stop) => Fallback::Generator(stop),
                 EvalFailure::Failed(m) => Fallback::Unprinted(m),
@@ -255,6 +264,7 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result
                 match rewrite_all(draft, verdict, &results, &mut found) {
                     Ok(()) => {
                         (report.warnings, report.error) = findings(&run.name, found, run.unaliased);
+                        draft.finalizer_writes = writes;
                         // a safety trace whose last state prints through the VIEW ends where
                         // the VIEW's text does, as `apply_view` leaves it
                         let trace_len = draft.trace.as_ref().map_or(0, |t| trace_steps(t).len());
@@ -322,7 +332,7 @@ fn view_unaliased(
             "and -difftrace's diff over aliased and viewed states is not reproduced".into(),
         ));
     }
-    let viewed = evaluate(&run.check, "-view", req, true).map_err(|e| match e {
+    let viewed = evaluate(&run.check, "-view", req, After::Alias).map_err(|e| match e {
         EvalFailure::Generator(s) => Fallback::Generator(s),
         EvalFailure::Failed(m) => stop(m),
     })?;
@@ -372,7 +382,7 @@ pub fn apply_view(
         draft.trace_text = None;
         Ok(false)
     };
-    let results = match evaluate(check, "-view", &req, true) {
+    let results = match evaluate(check, "-view", &req, After::Alias) {
         Ok(r) => r,
         Err(EvalFailure::Generator(stop)) => return Err(stop),
         Err(EvalFailure::Failed(e)) => return unprinted(e, draft, verdict),
@@ -490,7 +500,7 @@ fn evaluate(
     check: &AfterCheck,
     what: &str,
     req: &Request,
-    view: bool,
+    phase: After<'_>,
 ) -> Result<Vec<Value>, EvalFailure> {
     let scratch = check
         .cache
@@ -498,6 +508,7 @@ fn evaluate(
         .map_err(|e| format!("{what}: {e:#}"))?;
     let input = scratch.path().join("states.json");
     let out = scratch.path().join("aliased.json");
+    let view = matches!(phase, After::Alias);
     let mut body = json!({ "states": req.states, "steps": req.steps, "view": view });
     // the generator replays the ASSUMEs as the model's generation saw them run
     check.startup_request(&mut body);
@@ -507,7 +518,7 @@ fn evaluate(
     }
     std::fs::write(&input, body.to_string())
         .map_err(|e| format!("{what}: write {}: {e}", input.display()))?;
-    check.eval(After::Alias, &input, &out)?;
+    check.eval(phase, &input, &out)?;
     let text = std::fs::read_to_string(&out)
         .map_err(|e| format!("{what}: read {}: {e}", out.display()))?;
     let v: Value =

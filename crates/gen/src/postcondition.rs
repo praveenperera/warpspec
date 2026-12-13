@@ -163,7 +163,11 @@ pub(crate) fn replay_startup<'a>(
 pub fn evaluate(
     args: &crate::Args,
     input: &Path,
-    post: Option<&mut warpspec_abi::effect_gate::PostconditionRun>,
+    post: Option<(
+        &mut warpspec_abi::effect_gate::PostconditionRun,
+        &mut crate::FinalizerWrites,
+        &[crate::PriorWrite<'_>],
+    )>,
 ) -> Result<()> {
     let Front {
         modules,
@@ -235,6 +239,21 @@ pub fn evaluate(
         }
     }
     replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    let mut io = g.builtins.take_io();
+    if let Some((_, writes, states)) = &post {
+        io.writes.extend(states.iter().map(|w| const_eval::Write {
+            path: w.path.to_owned(),
+            data: w.data.to_vec(),
+            append: w.append,
+            mkdir: !w.append,
+        }));
+        io.writes.extend_from_slice(&writes.0);
+    }
+    let prior = io.writes.len();
+    if prior != 0 {
+        g.builtins.withhold_processes();
+    }
+    g.builtins.replace_io(io);
     // the witness log's states list every set, so each variable is read as the model read it
     crate::alias::hold_stored_sets(&g, &req)?;
     // TLC's `SpecProcessor.getPostConditionSpec()` rejects any cfg POSTCONDITION whose entry
@@ -428,7 +447,7 @@ pub fn evaluate(
         dumped.clear();
     } else if !args.no_effects {
         match post {
-            Some(post) => io.apply_post(post).map_err(|m| eyre!(m))?,
+            Some((post, writes, _)) => io.stage_post(post, writes, prior),
             None => {
                 io.apply().map_err(|m| eyre!(m))?;
             }

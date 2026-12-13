@@ -279,7 +279,7 @@ pub struct Behavior {
 pub enum TracePurpose {
     Probe,
     View,
-    Alias { known_order: bool },
+    Alias { known_order: bool, ordered: bool },
 }
 
 /// How a Java result adds strings to TLC's UniqueString table
@@ -637,7 +637,12 @@ impl Io {
     }
 
     /// Performs a settled postcondition's output under its single authority
-    pub fn apply_post(&self, post: &mut warpspec_abi::effect_gate::PostconditionRun) -> R<()> {
+    pub fn stage_post(
+        &mut self,
+        post: &mut warpspec_abi::effect_gate::PostconditionRun,
+        pending: &mut FinalizerWrites,
+        prior: usize,
+    ) {
         use warpspec_abi::effect_gate::ExternalEffect;
         for effect in &self.effects {
             let external = match effect {
@@ -648,7 +653,10 @@ impl Io {
             };
             let _ = post.emit(external);
         }
-        self.apply().map(|_| ())
+        let done = FLUSHED.with(|f| f.borrow().0);
+        pending
+            .0
+            .extend(self.writes.drain(..).skip(prior.max(done)));
     }
 
     /// What the evaluation read, for a run that performs none of its writes
@@ -808,6 +816,10 @@ impl<'b> PureBuiltins<'b> {
 pub struct EffectBuiltins(Rc<RefCell<Builtins>>);
 
 impl EffectBuiltins {
+    /// A process cannot observe a staged file without publishing the search early
+    pub fn withhold_processes(&self) {
+        self.0.borrow_mut().effects = Effects::Withhold;
+    }
     pub fn new(config: Config, order: TlcOrder) -> Self {
         Self(Rc::new(RefCell::new(Builtins::new(config, order))))
     }
@@ -1563,7 +1575,9 @@ impl Builtins {
     pub fn made_at(&self) -> Option<crate::cv::MadeAt> {
         use crate::cv::MadeAt;
         match self.trace.as_ref().map(|b| b.purpose) {
-            Some(TracePurpose::Alias { known_order: true }) => Some(MadeAt::Trace),
+            Some(TracePurpose::Alias {
+                known_order: true, ..
+            }) => Some(MadeAt::Trace),
             Some(_) => Some(MadeAt::AfterSearch),
             None if self.in_post() => Some(MadeAt::AfterSearch),
             None => self.evaluates_once().then_some(MadeAt::Startup),
@@ -1697,10 +1711,10 @@ impl Builtins {
     }
 
     /// Whether this call prints a real trace step rather than checking an alias at startup
-    pub fn printing_alias(&self) -> bool {
+    pub fn ordered_alias(&self) -> bool {
         matches!(
             self.trace.as_ref().map(|b| b.purpose),
-            Some(TracePurpose::Alias { .. })
+            Some(TracePurpose::Alias { ordered: true, .. })
         )
     }
 
@@ -2959,7 +2973,13 @@ impl Builtins {
             ("IOUtils!IOEnvExecTemplate", [env, cmd, ps]) => {
                 self.exec("IOEnvExecTemplate", Some(env), cmd, Some(ps))
             }
-            ("IOUtils!Serialize", [v, dest, opts]) => self.serialize(v, dest, opts)?,
+            ("IOUtils!Serialize", [v, dest, opts]) => {
+                let result = self.serialize(v, dest, opts);
+                if self.ordered_alias() && !matches!(result, Some(Ok(_))) {
+                    crate::meta::withheld();
+                }
+                result?
+            }
             ("IOUtils!Deserialize", [src, opts]) => self.deserialize(src, opts)?,
             ("Randomization!RandomSubset", [k, s]) => self.random_subset(k, s),
             ("Randomization!RandomSetOfSubsets", [k, n, s]) => {
@@ -3285,8 +3305,8 @@ impl Builtins {
 
     /// Whether a file write happens here: in an ASSUME or a definition TLC computes before
     /// the ASSUMEs, whose evaluation TLC performs exactly once
-    fn writes_here(&self, op: &str) -> R<()> {
-        if self.performs_effects() || (self.printing_alias() && op == "Serialize") {
+    pub fn writes_here(&self, op: &str) -> R<()> {
+        if self.performs_effects() || (self.ordered_alias() && op == "Serialize") {
             Ok(())
         } else {
             Err(per_state(
@@ -3874,7 +3894,7 @@ impl Builtins {
         }
         let has = |o: &str| set.contains_key(o);
         // TLC may replay a trace. Only a full replacement has the same effect on replay
-        if self.printing_alias()
+        if self.ordered_alias()
             && !(has("CREATE") && has("TRUNCATE_EXISTING") && !has("CREATE_NEW"))
         {
             return None;
@@ -6826,5 +6846,21 @@ mod tests {
                 "TLCFP({v}): {err}"
             );
         }
+    }
+}
+
+/// Writes produced while evaluating a finished search
+#[derive(Debug, Default)]
+pub struct FinalizerWrites(pub(crate) Vec<Write>);
+
+impl FinalizerWrites {
+    /// Files that publication will change, in evaluation order
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.0.iter().map(|w| w.path.as_path())
+    }
+
+    /// Publishes only the finalizers of the accepted verdict
+    pub fn commit(self, _permit: &warpspec_abi::effect_gate::PublishOutput) -> Result<(), String> {
+        apply_writes(&self.0, &mut Snapshot::new()).map_err(|e| e.to_string())
     }
 }

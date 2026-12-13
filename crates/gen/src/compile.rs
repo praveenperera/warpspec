@@ -353,6 +353,7 @@ fn compile_staged(
         .into_iter()
         .map(String::from)
         .collect();
+    crate::startup::check_search_writes(&cfg, &g)?;
     // what the constants print and write from here on stands should the round fail
     let io = const_eval::KeepIo::new(&g.builtins);
     let mut opt_gens: Vec<Gen<'_>> = option_scopes
@@ -2662,6 +2663,7 @@ fn compile_staged(
             .iter()
             .flat_map(Cx::init_states)
             .find_map(|a| consts(&a))
+            && !crate::startup::writes_trace(n, &g)
         {
             // the behavior TLCExt's Trace gives there is that one state
             let state = CV::rec(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect());

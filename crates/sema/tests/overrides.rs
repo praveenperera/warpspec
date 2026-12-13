@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use warpspec_sema::cfg::Value;
 use warpspec_sema::overrides::{
-    ConfigBinding, EffectContext, JavaOverride as Java, OverrideClasses, OverrideEffect as Effect,
+    ConfigBinding, JavaOverride as Java, OverrideClasses, OverrideEffect as Effect,
     OverrideRefusal as Refusal,
     OverrideResolution::{self, Native, Refused, ReplacedByCfg, SourceDefinition},
     OverrideSupport, Unsupported, resolve_override,
@@ -284,18 +284,6 @@ fn external_changes_are_never_classified_as_pure_or_read_only() {
     ];
     for &id in Java::ALL {
         let effect = id.operator().effect;
-        let changes = writes.contains(&id) || processes.contains(&id);
-        assert_eq!(
-            effect.permitted(EffectContext::Withheld),
-            !changes,
-            "{id:?}"
-        );
-        assert_eq!(effect.permitted(EffectContext::Runtime), !changes, "{id:?}");
-        assert!(effect.permitted(EffectContext::Startup), "{id:?}");
-        assert!(
-            effect.permitted(EffectContext::RuntimeWithEffects),
-            "{id:?}"
-        );
         assert_eq!(effect == Effect::Write, writes.contains(&id), "{id:?}");
         assert_eq!(effect == Effect::Process, processes.contains(&id), "{id:?}");
         assert_eq!(

@@ -903,7 +903,6 @@ fn search(
     report.stopped_bfs = parsed
         .stopped_bfs
         .or(ran.stopped_bfs.map(crate::outcome::StopTotals::Compiled));
-    report.init_generated = parsed.init_generated;
     let violation = matches!(
         parsed.verdict,
         Verdict::Violated { .. }
@@ -1640,7 +1639,7 @@ mod tests {
     fn a_different_view_representative_cannot_prove_the_first_gpu_failure() {
         let cpu = parse_runner(
             true,
-            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
+            r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
             "",
         );
         assert!(matches!(cpu.verdict, Verdict::Passed(_)));
@@ -1677,7 +1676,7 @@ mod tests {
     fn a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation() {
         let passed = parse_runner(
             true,
-            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
+            r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
             "",
         );
         assert!(
@@ -2020,12 +2019,12 @@ mod tests {
     fn a_retraced_liveness_violation_keeps_the_gpu_search_stats() {
         let gpu = parse_runner(
             false,
-            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.25,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":2,"cycle":2},"mode":"cuda-liveness"}"#,
+            r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.25,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":2,"cycle":2},"mode":"cuda-liveness"}"#,
             "",
         );
         let cpu = parse_runner(
             false,
-            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":7.5,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":0,"cycle":4},"counterexample":{"stem":[],"cycle":[{"state":1,"action":"Initial predicate","vars":{"x":0},"tla":{"x":"0"}}],"back_to":{"state":1,"action":"Reset","slot":1}}}"#,
+            r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":7.5,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":0,"cycle":4},"counterexample":{"stem":[],"cycle":[{"state":1,"action":"Initial predicate","vars":{"x":0},"tla":{"x":"0"}}],"back_to":{"state":1,"action":"Reset","slot":1}}}"#,
             "Error: Temporal property StaysLow was violated.\n",
         );
         let found = Found {
@@ -2177,7 +2176,7 @@ mod tests {
         // an overflowed GPU level must fail closed with Capacity, never Passed or Deadlock.
         let cpu_ok = parse_runner(
             true,
-            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
+            r#"{"init":1,"init_generated":1,"distinct":4,"generated_all":5,"depth":3,"seconds":0.01,"status":"ok"}"#,
             "",
         );
         let view_err = overflow_found(true)

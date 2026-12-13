@@ -81,7 +81,8 @@ pub use value::Val;
 /// - 13: distinguish runtime effects from ordinary successor and invariant overflows
 /// - 14: typed integer failures in Init, distinct from errors wrapped in a composite value
 /// - 15: action IDs per slot and the startup failure `GenFailure::ActionSplit`
-pub const GENERATOR_CONTRACT: u32 = 15;
+/// - 16: runtime hooks, worker count and per-invariant entry point in the model record
+pub const GENERATOR_CONTRACT: u32 = 16;
 
 /// Derived compile-time hash combining [`GENERATOR_CONTRACT`] with `warpspec-abi`'s
 /// [`warpspec_abi::ABI_SCHEMA_HASH`], so any ABI wire change automatically invalidates cached

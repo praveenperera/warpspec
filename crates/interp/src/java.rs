@@ -52,21 +52,8 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
     fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String>;
 }
 
-/// Whether a check may change what lies outside the spec: write files and start processes,
-/// as the IOUtils, CSV, Json and CBOR operators do when TLC evaluates the constants
-#[derive(Clone, Debug, Default)]
-pub enum EffectPolicy {
-    /// Consult the enclosing check for each effect
-    Checked(std::sync::Arc<dyn EffectObserver>),
-    /// Writes and starts nothing, and refuses the spec at the first operator that would, so a
-    /// caller can hand it to another engine that performs them once (a speculative check,
-    /// whose verdict may be set aside)
-    #[default]
-    Decline,
-    /// Writes the files and starts the processes the startup definitions and ASSUMEs call
-    /// for, once each, in TLC's order, as TLC does
-    Perform,
-}
+/// The enclosing check owns external effects. Without an owner no world effect can run
+pub type EffectPolicy = Option<std::sync::Arc<dyn EffectObserver>>;
 
 use warpspec_sema::overrides::JavaOverride as Id;
 pub use warpspec_sema::overrides::OverrideEffect as Reach;
@@ -412,9 +399,10 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 /// One ordered write whose multiplicity depends on whether TLC recovers a trace
+#[derive(Debug, PartialEq)]
 pub(crate) struct PendingWrite {
     op: Java,
-    path: Atom,
+    path: PathBuf,
     data: Vec<u8>,
 }
 
@@ -841,7 +829,7 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn observe(&self, event: EffectEvent) -> R<()> {
-        if let EffectPolicy::Checked(owner) = &self.prog.effects {
+        if let Some(owner) = &self.prog.effects {
             owner
                 .record(event, self.stage.get() == Stage::Startup)
                 .map_err(Fault::unsupported)?;
@@ -852,35 +840,29 @@ impl<'p> Machine<'p> {
     /// Refuses an operator that changes what lies outside the spec where tier 0 does not
     /// perform it: during Init or Search, or when the enclosing check denies it
     fn changes_world(&self, op: Java, what: &str) -> R<()> {
-        use warpspec_sema::overrides::EffectContext;
-        let context = match self.stage.get() {
-            Stage::Startup => EffectContext::Startup,
-            Stage::Ordered if op.id().runtime_writer() => EffectContext::RuntimeWithEffects,
-            _ => EffectContext::Runtime,
-        };
-        if !op.reach().permitted(context) || self.cancellable() {
+        // ordered state writers buffer their bytes and never enter this path
+        if self.stage.get() != Stage::Startup || self.cancellable() {
             return Err(Fault::unsupported(format!(
-                "{} {what}, which requires ordered evaluation outside replay",
+                "{} {what}, which cannot run for each state outside ordered evaluation",
                 op.name()
             )));
         }
         match &self.prog.effects {
-            EffectPolicy::Checked(owner) => {
+            Some(owner) => {
                 let effect = match op.reach() {
                     Reach::Process => ExternalEffect::PROCESS_RUN,
                     _ => ExternalEffect::FILE_WRITE,
                 };
                 owner
-                    .record(EffectEvent::External(effect), true)
+                    .record(
+                        EffectEvent::External(effect),
+                        self.stage.get() == Stage::Startup,
+                    )
                     .map_err(|why| Fault::unsupported(format!("{} {what}, {why}", op.name())))?;
                 self.changed_world.set(true);
                 Ok(())
             }
-            EffectPolicy::Perform => {
-                self.changed_world.set(true);
-                Ok(())
-            }
-            EffectPolicy::Decline => Err(Fault::unsupported(format!(
+            None => Err(Fault::unsupported(format!(
                 "{} {what}, an effect this speculative interpreter check does not perform",
                 op.name()
             ))),
@@ -1330,16 +1312,15 @@ impl<'p> Machine<'p> {
     /// Retains the encoded bytes until trace recovery can no longer repeat the write
     fn write_file(&self, op: Java, path: &Atom, data: Vec<u8>) -> R<()> {
         if self.stage.get() == Stage::Ordered {
-            self.changes_world(op, &format!("writes {}", path.as_str()))?;
-            let bytes = data.capacity() as u64;
+            if !op.id().runtime_writer() || self.prog.effects.is_none() {
+                return Err(Fault::unsupported("runtime write without an ordered check"));
+            }
+            let path = self.path(path.as_str(), &op.name())?;
+            let bytes = data.capacity().saturating_add(path.capacity()) as u64;
             let label = || "pending runtime file writes".to_string();
             self.memory.admit_value_growth(bytes, label)?;
             self.pending_writes.borrow_mut().push(
-                PendingWrite {
-                    op,
-                    path: path.clone(),
-                    data,
-                },
+                PendingWrite { op, path, data },
                 Some(&self.memory),
                 label,
             )?;
@@ -1352,8 +1333,8 @@ impl<'p> Machine<'p> {
         self.write_now(op, path.as_str(), &data)
     }
 
-    /// Commits each state write once, only after a search that required no trace recovery
-    pub(crate) fn commit_writes(&self) -> R<()> {
+    /// Checks the destinations while the search memory budget still applies
+    pub(crate) fn prepare_writes(&self) -> R<PendingWrites> {
         let writes = self.pending_writes.take();
         // check the whole sequence before changing the first file. JSON and CBOR
         // can create directories that a later CSV append needs
@@ -1365,7 +1346,7 @@ impl<'p> Machine<'p> {
         let mut planned = HashMap::new();
         for w in writes.iter() {
             let name = w.op.name();
-            let path = self.path(w.path.as_str(), &name)?;
+            let path = w.path.as_path();
             let invalid =
                 |p: &Path| Fault::unsupported(format!("{name}: cannot write to {}", p.display()));
             for p in path.ancestors() {
@@ -1402,20 +1383,16 @@ impl<'p> Machine<'p> {
                 })?;
             }
         }
-        for w in writes.iter() {
-            self.write_now(w.op, w.path.as_str(), &w.data)?;
-        }
-        Ok(())
+        Ok(PendingWrites(writes))
     }
 
     fn write_now(&self, op: Java, path: &str, data: &[u8]) -> R<()> {
-        let append = matches!(op, Java::CsvWrite | Java::CsvWriteRecord);
         let name = op.name();
         let short = name.rsplit('!').next().unwrap_or(&name);
         let p = self.path(path, short)?;
         // CSV, Json and CBOR writers return TRUE on success, unlike Serialize and IOExec
         if self.stage.get() == Stage::Startup
-            && let EffectPolicy::Checked(owner) = &self.prog.effects
+            && let Some(owner) = &self.prog.effects
             && owner.startup_write(&p) == StartupWrite::Committed
         {
             return Ok(());
@@ -1423,41 +1400,50 @@ impl<'p> Machine<'p> {
         if self.stage.get() == Stage::Startup {
             self.changes_world(op, &format!("writes {path}"))?;
         }
-        if let EffectPolicy::Checked(owner) = &self.prog.effects {
+        if let Some(owner) = &self.prog.effects {
             owner.before_write(&p);
         }
-        if let Some(dir) = p.parent()
-            && !dir.as_os_str().is_empty()
-            && !dir.is_dir()
-        {
-            if append {
-                return Err(Fault::eval(format!(
-                    "{short}: {}: no such directory",
-                    p.display()
-                )));
-            }
-            std::fs::create_dir_all(dir)
-                .map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", dir.display())))?;
-        }
-        if p.is_dir() {
+        write_bytes(op, &p, data)
+    }
+}
+
+fn write_bytes(op: Java, p: &Path, data: &[u8]) -> R<()> {
+    let append = matches!(op, Java::CsvWrite | Java::CsvWriteRecord);
+    let name = op.name();
+    let short = name.rsplit('!').next().unwrap_or(&name);
+    if let Some(dir) = p.parent()
+        && !dir.as_os_str().is_empty()
+        && !dir.is_dir()
+    {
+        if append {
             return Err(Fault::eval(format!(
-                "{short}: {}: is a directory",
+                "{short}: {}: no such directory",
                 p.display()
             )));
         }
-        let r = if append {
-            use std::io::Write as _;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .and_then(|mut f| f.write_all(data))
-        } else {
-            std::fs::write(&p, data)
-        };
-        r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
+        std::fs::create_dir_all(dir)
+            .map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", dir.display())))?;
     }
+    if p.is_dir() {
+        return Err(Fault::eval(format!(
+            "{short}: {}: is a directory",
+            p.display()
+        )));
+    }
+    let r = if append {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .and_then(|mut f| f.write_all(data))
+    } else {
+        std::fs::write(p, data)
+    };
+    r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
+}
 
+impl<'p> Machine<'p> {
     /// The bytes [`file_was`] found at `p`, or the error reading them gives
     fn bytes_of(&self, p: &Path, was: FileWas, op: &str) -> R<Vec<u8>> {
         match was {
@@ -2048,7 +2034,7 @@ impl<'p> Machine<'p> {
             Err(f @ Fault::Unsupported(_)) => return Err(f),
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
-        if let EffectPolicy::Checked(owner) = &self.prog.effects {
+        if let Some(owner) = &self.prog.effects {
             owner.before_write(&p);
         }
         // Java writes without reading what was there, where reading a pipe would take it
@@ -2655,7 +2641,6 @@ impl<'p> Machine<'p> {
     /// Ensures Randomization draws only run unseeded (matching `Bi::RandomElement`'s seeded
     /// soundness contract: an explicit `-seed` depends on TLC's Java `RandomGenerator`).
     fn check_randomization_allowed(&self, op: &str) -> R<()> {
-        self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         if self.prog.seed.is_some() {
             return Err(Fault::unsupported(format!(
                 "{op}, which TLC computes from its Java RandomGenerator (seeded)"
@@ -3556,4 +3541,29 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
         (a, b) = (b, a % b);
     }
     a
+}
+
+/// Ordered state writes held until the enclosing check publishes its verdict
+#[derive(Debug, Default, PartialEq)]
+pub struct PendingWrites(crate::memory::BudgetedVec<PendingWrite>);
+
+impl PendingWrites {
+    /// Destinations in evaluation order, including repeated appends
+    pub fn entries(&self) -> impl Iterator<Item = (&Path, &[u8], bool)> {
+        self.0.iter().map(|w| {
+            (
+                w.path.as_path(),
+                w.data.as_slice(),
+                matches!(w.op, Java::CsvWrite | Java::CsvWriteRecord),
+            )
+        })
+    }
+
+    /// Consumes the batch once the gate has approved publication
+    pub fn commit(self, _permit: &warpspec_abi::effect_gate::PublishOutput) -> Result<(), String> {
+        for w in self.0.iter() {
+            write_bytes(w.op, &w.path, &w.data).map_err(|f| f.message().to_owned())?;
+        }
+        Ok(())
+    }
 }

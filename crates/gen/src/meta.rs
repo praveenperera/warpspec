@@ -274,3 +274,13 @@ pub fn symmetry_liveness(u: &UnderSymmetry) {
 pub fn stored_sets(sets: &StoredSets) {
     with_meta(|m| m.stored_sets = Some(sets.clone()));
 }
+
+/// Records the entry points emitted for every runner
+pub fn runner(model: &crate::model::Model) {
+    with_meta(|m| {
+        m.runner = Some(warpspec_trace::gen_meta::RunnerFeatures {
+            one_worker: model.rt.as_ref().map(|r| r.one_worker),
+            invariant_failed: true,
+        })
+    });
+}

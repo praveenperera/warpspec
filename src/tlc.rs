@@ -1338,7 +1338,7 @@ impl progress::Render for Progress {
                 Live::Searching { prints },
                 progress::Snapshot::Bfs {
                     init: Some(n),
-                    init_generated,
+                    init_generated: Some(generated),
                     ..
                 },
             ) if !self.inv.continue_search => {
@@ -1347,7 +1347,7 @@ impl progress::Render for Progress {
                 out.push(init_done(
                     InitTotals {
                         distinct: *n,
-                        generated: init_generated.unwrap_or(*n),
+                        generated: *generated,
                     },
                     SystemTime::now(),
                 ));
@@ -1771,8 +1771,15 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         Live::Pending | Live::AwaitingPrints => 0,
         Live::Searching { prints } | Live::Counted { prints } => prints,
     };
-    out.0
-        .extend(draft.prints.iter().skip(prints).cloned().map(Line::Output));
+    out.0.extend(
+        draft
+            .prints
+            .iter()
+            .take(draft.prints.len() - draft.init_replay)
+            .skip(prints)
+            .cloned()
+            .map(Line::Output),
+    );
     let now = timestamp(clock.finished, ' ');
     // TLC checks the ASSUMEs, sets up the liveness checks, and refuses an INVARIANT above state
     // level and the PROPERTYs it cannot build a tableau for, before it computes any state
@@ -2008,12 +2015,6 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                     }
                 }
                 InitDiagnostic::Predicate { message, stack, nested, .. } => {
-                    let emit = |out: &mut Lines| {
-                        for line in report::init_prints(draft) {
-                            out.push(Line::Output(line));
-                        }
-                    };
-                    emit(out);
                     let mut msg = Msg::new(CODE_GENERAL, Class::Error, "");
                     if *nested {
                         msg.nested.push(Msg::new(2247, Class::Info, message));
@@ -2021,7 +2022,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                         msg.text.clone_from(message);
                     }
                     out.push(msg);
-                    emit(out);
+                    out.0.extend(draft.prints.iter().rev().take(draft.init_replay).rev().cloned().map(Line::Output));
                     let stack = stack.iter().enumerate()
                         .map(|(i, s)| format!("{i}. {s}"))
                         .collect::<Vec<_>>().join("\n");

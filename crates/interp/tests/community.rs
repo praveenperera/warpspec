@@ -1,7 +1,7 @@
 //! The CommunityModules operators TLC computes in Java, against TLC 1.8.0 with
 //! CommunityModules (2026.12.04): what each family gives, the error each raises, and where
 //! tier 0 refuses rather than answer unlike TLC. Processes run only under
-//! [`EffectPolicy::Perform`], and only where TLC runs them once, at startup
+//! startup authority, and only where TLC runs them once, at startup
 
 use std::path::PathBuf;
 
@@ -40,7 +40,7 @@ fn refusal(r: Result<Report, Stop>) -> String {
 
 #[test]
 fn pure_operators_print_as_tlc_prints_them() {
-    let r = run("CommunityPure", EffectPolicy::Decline).expect("tier 0 checks it");
+    let r = run("CommunityPure", None).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
     // TLC's output, line for line
@@ -69,7 +69,7 @@ fn pure_operators_print_as_tlc_prints_them() {
 
 #[test]
 fn processes_in_assumes_run_once_each_as_tlc_runs_them() {
-    let r = run("CommunityExec", EffectPolicy::Perform).expect("tier 0 checks it");
+    let r = run("CommunityExec", effects::startup()).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
     assert_eq!(
@@ -89,14 +89,14 @@ fn processes_in_assumes_run_once_each_as_tlc_runs_them() {
 #[test]
 fn a_speculative_check_refuses_the_first_process() {
     // the cold tier-0 check runs beside or before the compiled one, which runs it for real
-    let m = refusal(run("CommunityExec", EffectPolicy::Decline));
+    let m = refusal(run("CommunityExec", None));
     assert!(m.contains("IOUtils!IOExec"), "{m}");
     assert!(m.contains("speculative"), "{m}");
 }
 
 #[test]
 fn a_process_for_each_state_is_refused() {
-    let m = refusal(run("CommunityExecState", EffectPolicy::Perform));
+    let m = refusal(run("CommunityExecState", effects::startup()));
     assert!(m.contains("IOUtils!IOExec"), "{m}");
     assert!(m.contains("for each state"), "{m}");
 }
@@ -107,7 +107,7 @@ fn a_process_for_each_state_is_refused() {
 #[test]
 fn tostring_of_a_record_of_several_fields_is_refused() {
     for name in ["CommunityRecordOrder", "CommunityRecordInOrder"] {
-        let m = refusal(run(name, EffectPolicy::Decline));
+        let m = refusal(run(name, None));
         assert!(
             m.starts_with("ToString of a value holding a record of several fields"),
             "{name}: {m}"
@@ -118,7 +118,7 @@ fn tostring_of_a_record_of_several_fields_is_refused() {
 /// A record written out of TLC's order of its names is refused where ToJson shows it
 #[test]
 fn json_of_a_record_tlc_holds_as_written_is_refused() {
-    let m = refusal(run("CommunityRecordJsonOrder", EffectPolicy::Decline));
+    let m = refusal(run("CommunityRecordJsonOrder", None));
     assert!(m.starts_with("Json!ToJson of a record"), "{m}");
     assert!(m.contains("[b |-> ..., a |-> ...]"), "{m}");
 }
@@ -127,7 +127,7 @@ fn json_of_a_record_tlc_holds_as_written_is_refused() {
 /// startup and in the invariant (TLC 2026.11.28: 2 states generated, 1 distinct)
 #[test]
 fn a_record_written_in_tlcs_order_converts_to_json_as_tlc_does() {
-    let r = run("CommunityJsonInOrder", EffectPolicy::Decline).expect("tier 0 checks it");
+    let r = run("CommunityJsonInOrder", None).expect("tier 0 checks it");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
     let json = r#""{\"a\":2,\"b\":1}""#;
@@ -177,7 +177,7 @@ fn each_family_raises_the_error_tlc_raises() {
             &spec("CommunityErrors"),
             &cfg,
             &Options {
-                effects: EffectPolicy::Perform,
+                effects: effects::startup(),
                 ..Options::default()
             },
             Limits::default(),
@@ -193,3 +193,6 @@ fn each_family_raises_the_error_tlc_raises() {
     assert!(!std::path::Path::new("never-written.csv").exists());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[path = "support/effects.rs"]
+mod effects;

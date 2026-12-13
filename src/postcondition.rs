@@ -642,7 +642,14 @@ pub fn apply_finalizers(
             })
         })
         .collect();
-    let report = match evaluate(check, &req, After::Postcondition(post)) {
+    let prior: Vec<_> = draft
+        .pending_writes
+        .entries()
+        .map(|(path, data, append)| warpspec_gen::PriorWrite { path, data, append })
+        .collect();
+    let wrote_trace = draft.finalizer_writes.paths().next().is_some();
+    let phase = warpspec_gen::Finalizer::Post(post, &mut draft.finalizer_writes, &prior);
+    let report = match evaluate(check, &req, After::Finalizer(phase)) {
         Ok((r, written)) => {
             // the evaluation wrote each dump it reached, among the POSTCONDITIONs, and TLC
             // stopped before the others
@@ -703,6 +710,8 @@ pub fn apply_finalizers(
     } else if let Some(why) = report.stopped_search().or(found_unknown) {
         // TLC would have stopped at that state, before whatever the search went on to find
         stop_before(why, dumps, draft, verdict);
+    } else if wrote_trace && let Some(reason) = report.refusal() {
+        *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, reason));
     } else if let Some(c) = report.constant_error() {
         let msg = match &c.holds {
             Holds::Constant(m) => m.clone(),
@@ -760,6 +769,8 @@ pub fn apply_finalizers(
 /// later stop that TLC never reached (or may not have reached) because a `_POSSIBLE`
 /// predicate stopped earlier
 fn clear_later_result(dumps: &mut Vec<Rendered>, draft: &mut Draft) {
+    draft.finalizer_writes = Default::default();
+    draft.pending_writes = Default::default();
     draft.trace = None;
     draft.lasso_trace = None;
     draft.trace_text = None;
@@ -1222,7 +1233,7 @@ mod tests {
         use crate::outcome::parse_runner;
         let summary = |status: &str, violations: &str| {
             format!(
-                r#"{{"init":1,"distinct":8,"generated_all":8,"depth":6,"seconds":0.01,"status":"{status}","violations":{violations}}}"#
+                r#"{{"init":1,"init_generated":1,"distinct":8,"generated_all":8,"depth":6,"seconds":0.01,"status":"{status}","violations":{violations}}}"#
             )
         };
         let inv = r#"[{"kind":"invariant","name":"NotTwo","states":1,"depth":3,"trace":[{"state":1},{"state":2},{"state":3}],"text":null}]"#;

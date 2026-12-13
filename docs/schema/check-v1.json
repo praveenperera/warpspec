@@ -278,7 +278,7 @@
     "rate": { "type": ["number", "null"], "minimum": 0 },
     "stats": {
       "type": "object",
-      "required": ["distinct", "generated", "depth", "init", "widest_level", "seconds", "distinct_per_s", "generated_per_s"],
+      "required": ["distinct", "generated", "depth", "init", "init_generated", "widest_level", "seconds", "distinct_per_s", "generated_per_s"],
       "properties": {
         "distinct": { "$ref": "#/$defs/count" },
         "generated": { "$ref": "#/$defs/count", "description": "TLC's states generated" },
@@ -286,7 +286,7 @@
         "init": { "$ref": "#/$defs/count" },
         "init_generated": {
           "$ref": "#/$defs/count",
-          "description": "Every state Init generated, repeats and pruned ones included, when the search counted them apart from the distinct ones"
+          "description": "Every state Init generated, repeats and pruned ones included"
         },
         "queue": { "$ref": "#/$defs/count", "description": "States left on the BFS queue when the search ended" },
         "widest_level": { "$ref": "#/$defs/count" },
@@ -329,6 +329,9 @@
         "seed": { "$ref": "#/$defs/count" },
         "traces": { "$ref": "#/$defs/count" },
         "depth": { "$ref": "#/$defs/count" },
+        "init": { "$ref": "#/$defs/count" },
+        "init_generated": { "$ref": "#/$defs/count" },
+        "temporal_checks": { "$ref": "#/$defs/count" },
         "traces_completed": { "$ref": "#/$defs/count" },
         "states_generated": { "$ref": "#/$defs/count" },
         "max_depth_reached": { "$ref": "#/$defs/count" },
@@ -338,7 +341,7 @@
         "states_per_s": { "$ref": "#/$defs/rate" }
       },
       "dependentRequired": {
-        "traces_completed": ["states_generated", "max_depth_reached", "mean_depth", "failing_trace", "seconds", "states_per_s"]
+        "traces_completed": ["temporal_checks", "states_generated", "max_depth_reached", "mean_depth", "failing_trace", "seconds", "states_per_s"]
       }
     },
     "violation": {

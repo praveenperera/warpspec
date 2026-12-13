@@ -383,7 +383,7 @@ fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
     // a --continue search runs to its end and names no level it stopped in, and Next
     // generates nothing here, so its totals are Init's, where TLC stops as level 1 starts
     if let Verdict::Violations { stats, .. } = &*verdict {
-        let generated = draft.init_generated.unwrap_or(stats.generated);
+        let generated = stats.search.init.generated;
         draft.stopped_bfs = Some(StopTotals::Compiled(BfsTotals {
             depth: 1,
             generated,
@@ -707,6 +707,9 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         let follow = postconditions
             && draft.rebuild.is_none()
             && crate::postcondition::finalizers_follow(mode, &verdict, draft.then_deadlocked);
+        if let Err(stop) = execution.prepare(&mut draft, &verdict) {
+            verdict = Verdict::Stopped(stop);
+        }
         if let Err(stop) = execution.finish(&verdict, follow) {
             verdict = Verdict::Stopped(stop);
         }
@@ -772,7 +775,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         {
             verdict = Verdict::Stopped(Stop::new(StopKind::Runner, e));
         }
-        if let Err(stop) = execution.publish(&verdict) {
+        if let Err(stop) = execution.publish(&verdict, &mut draft) {
             verdict = Verdict::Stopped(stop);
         }
         if !unresolved(&verdict) {
@@ -1326,13 +1329,13 @@ fn after_search(
             && (draft.trace.is_some()
                 || draft.lasso_trace.is_some()
                 || matches!(verdict, Verdict::Violations { .. })));
-    let replay =
+    let mut replay =
         if needs_replay && (!unresolved(verdict) || matches!(verdict, Verdict::EncodingLimit(_))) {
             Some(gate.ordered_replay().map_err(refused)?)
         } else {
             None
         };
-    let result = replay_search(ctx, check, trace_output, draft, verdict);
+    let result = replay_search(replay.as_mut(), ctx, check, trace_output, draft, verdict);
     if let Some(replay) = replay {
         let outcome = if result.is_err() || unresolved(verdict) || draft.view_error.is_some() {
             ReplayOutcome::CancelsFinalizers
@@ -1371,6 +1374,7 @@ fn after_search(
 }
 
 fn replay_search(
+    replay: Option<&mut warpspec_abi::effect_gate::OrderedReplay>,
     ctx: &AfterContext<'_>,
     check: &AfterCheck,
     trace_output: &mut crate::trace_dump::TraceOutput,
@@ -1455,7 +1459,7 @@ fn replay_search(
                 (true, true) => Unaliased::ViewDiffed,
             },
         };
-        crate::alias::apply(&run, draft, verdict)?;
+        crate::alias::apply(replay, &run, draft, verdict)?;
     } else if trace_output.view && view {
         // TLC's -view prints the states as the cfg's VIEW of them, unless an ALIAS prints
         // them, and diffs them over their variables, so the view diffs them here
@@ -1664,23 +1668,17 @@ fn run_ready(
         // without expanding states through Next's synthetic error slot
         bfs.continue_search = false;
     }
-    // TLC's registers are shared by every state's expansion, so a model that writes them is
-    // searched on one worker, as TLC's -workers 1 does
-    let source = std::fs::read_to_string(&ready.model_src)
-        .map_err(|e| Stop::new(StopKind::Usage, format!("read the generated model: {e}")))?;
     // a cached model from an older generator writes no `invariant_failed`, so the zero-rustc
     // backends would report only the first invariant an initial state fails
-    if opts.continue_search
-        && !report.no_next_action
-        && !source.contains("pub fn invariant_failed(")
-    {
+    if opts.continue_search && !report.no_next_action && !ready.runner.invariant_failed {
         return Err(Stop::new(
             StopKind::Generation,
             "unsupported: the generated model has no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
         )
         .with_hint("re-run with --no-cache or clear the cache with `warpspec cache clean`"));
     }
-    if runner::RuntimeUse::of(&source).is_some_and(|r| r.one_worker) && plan.threads > 1 {
+    // every expansion shares the same TLC registers
+    if ready.runner.one_worker == Some(true) && plan.threads > 1 {
         plan.threads = 1;
         report.threads = Some(1);
         note_to(
@@ -1767,7 +1765,6 @@ fn run_ready(
         {
             report.stopped_bfs = parsed.stopped_bfs;
         }
-        report.init_generated = parsed.init_generated;
         return Ok(s.verdict);
     }
     report.timings.run_s = output.seconds;
@@ -1828,7 +1825,6 @@ fn run_ready(
     }
     report.stopped_dfid = parsed.stopped_dfid;
     report.stopped_bfs = parsed.stopped_bfs;
-    report.init_generated = parsed.init_generated;
     report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     if let Some(c) = report.diagnostics.coverage.as_mut() {
         c.list_untaken(&ready.actions);
@@ -1841,8 +1837,7 @@ fn run_ready(
 /// before it left for the run
 pub(crate) struct Ready {
     pub exe: Exe,
-    /// The generated model the runner was built from
-    pub model_src: PathBuf,
+    pub runner: warpspec_trace::gen_meta::RunnerFeatures,
     /// The runner searches on the GPU
     pub gpu: bool,
     /// What a CUDA search found before the CPU runner reconstructs its trace
@@ -2324,6 +2319,7 @@ fn prepare_with_generate(
             _ => None,
         };
         let built = runner::ensure(&BuildPlan {
+            runtime: generated.runner.one_worker.is_some(),
             cache: &cache,
             model_dir: &model_dir,
             gpu,
@@ -2333,6 +2329,7 @@ fn prepare_with_generate(
         match (built, &cuda_found) {
             (Ok(b), _) => {
                 let p = Prepared {
+                    runner: generated.runner,
                     exe: Exe::Built(b.path),
                     cached: b.cached,
                     build_seconds: b.build_seconds,
@@ -2394,7 +2391,7 @@ fn prepare_with_generate(
     };
     Ok(Prep::Ready(Box::new(Ready {
         exe: built.exe,
-        model_src,
+        runner: built.runner,
         gpu,
         cuda_found,
         cache,
@@ -2893,6 +2890,7 @@ fn generate_for(
 
 /// What runs the check, and what building it took
 struct Prepared {
+    runner: warpspec_trace::gen_meta::RunnerFeatures,
     exe: Exe,
     cached: bool,
     build_seconds: f64,
@@ -3049,7 +3047,8 @@ fn zero_rustc_stage(
     // parsed the cache budget once at startup
     let code = (!opts.no_cache).then(|| cache.code_cache());
     match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref()) {
-        Ok((cached, seconds)) => Ok(Prepared {
+        Ok((cached, seconds, runner)) => Ok(Prepared {
+            runner,
             exe: Exe::Zero {
                 warpspec,
                 model: runner::ZeroModel {
@@ -3669,6 +3668,7 @@ mod tests {
 
     fn recorded(gpu_blockers: Option<Vec<Blocker>>) -> Generated {
         Generated {
+            runner: Default::default(),
             digest: "d".into(),
             notes: Vec::new(),
             summary: None,

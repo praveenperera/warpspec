@@ -32,33 +32,10 @@ pub enum OverrideEffect {
     Random,
 }
 
-/// When an engine can reproduce TLC's external effects
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum EffectContext {
-    /// Speculative execution, replay or a check without effect permission
-    #[default]
-    Withheld,
-    /// Authorized one-time startup evaluation
-    Startup,
-    /// Per-state evaluation without runtime effect support
-    Runtime,
-    /// Authorized runtime evaluation that preserves TLC's order and multiplicity
-    RuntimeWithEffects,
-}
-
 impl OverrideEffect {
     /// Whether evaluation needs permission to change the outside world
     pub const fn requires_permission(self) -> bool {
         matches!(self, Self::Write | Self::Process)
-    }
-
-    /// Whether external changes are allowed here, independent of value support
-    pub const fn permitted(self, context: EffectContext) -> bool {
-        !self.requires_permission()
-            || matches!(
-                context,
-                EffectContext::Startup | EffectContext::RuntimeWithEffects
-            )
     }
 }
 

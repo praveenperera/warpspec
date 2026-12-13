@@ -5660,7 +5660,6 @@ mod tests {
             &spec,
             &cfg_path,
             &Options {
-                effects: EffectPolicy::Perform,
                 ..Options::default()
             },
             LoadMode::Bfs,

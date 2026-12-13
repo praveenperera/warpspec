@@ -166,26 +166,6 @@ fn key_of(arch: &str, digest: &str, flags: &RustFlags) -> String {
         .to_string()
 }
 
-/// How a generated model uses TLC's runtime operators (TLCGet, TLCSet, Print, PrintT)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuntimeUse {
-    /// The model writes TLC's registers, which every state's expansion shares, so its search
-    /// runs on one worker
-    pub one_worker: bool,
-}
-
-impl RuntimeUse {
-    /// How the generated model `source` uses the runtime, or None when it does not: the
-    /// generator gives such a model `rt_start` and `RT_ONE_WORKER`
-    pub fn of(source: &str) -> Option<RuntimeUse> {
-        source
-            .contains("\npub fn rt_start() -> u64 {")
-            .then(|| RuntimeUse {
-                one_worker: source.contains("\npub const RT_ONE_WORKER: bool = true;"),
-            })
-    }
-}
-
 /// A runner ready to run, and whether the cache already held it
 #[derive(Debug)]
 pub struct Runner {
@@ -197,6 +177,7 @@ pub struct Runner {
 
 /// What a runner build needs
 pub struct BuildPlan<'a> {
+    pub runtime: bool,
     pub cache: &'a Cache,
     /// Where model.rs sits and the runner goes
     pub model_dir: &'a Path,
@@ -285,14 +266,8 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
             format!("cache path {} is not UTF-8", model.display()),
         )
     })?;
-    let source =
-        std::fs::read_to_string(&model).map_err(|e| io("read the generated model", e.into()))?;
     // the runner hands a model that runs TLC's runtime operators the checker's runtime
-    let flag = if RuntimeUse::of(&source).is_some() {
-        " [runtime]"
-    } else {
-        ""
-    };
+    let flag = if plan.runtime { " [runtime]" } else { "" };
     model_cache
         .write_atomic(
             "models.rs",

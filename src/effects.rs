@@ -326,7 +326,13 @@ impl Execution {
         Ok(())
     }
 
-    pub(crate) fn publish(&mut self, verdict: &Verdict) -> Result<(), Stop> {
+    pub(crate) fn publish(
+        &mut self,
+        verdict: &Verdict,
+        draft: &mut crate::report::Draft,
+    ) -> Result<(), Stop> {
+        let writes = std::mem::take(&mut draft.pending_writes);
+        let finalizers = std::mem::take(&mut draft.finalizer_writes);
         if unresolved(verdict) {
             if matches!(
                 self.gate.live(),
@@ -335,7 +341,16 @@ impl Execution {
                 self.gate.revoke_verdict().map_err(refused)?;
             }
         } else {
-            let _ = self.gate.publish_output().map_err(refused)?;
+            let permit = self.gate.publish_output().map_err(refused)?;
+            for path in writes
+                .entries()
+                .map(|(path, ..)| path)
+                .chain(finalizers.paths())
+            {
+                self.files.before_write(path);
+            }
+            writes.commit(&permit).map_err(refused)?;
+            finalizers.commit(&permit).map_err(refused)?;
         }
         Ok(())
     }
@@ -346,4 +361,98 @@ pub(crate) fn unresolved(verdict: &Verdict) -> bool {
         verdict,
         Verdict::Stopped(_) | Verdict::EncodingLimit(_) | Verdict::Paused { .. }
     )
+}
+
+impl Execution {
+    /// Only the selected search can submit its state writes and Init replay
+    pub(crate) fn prepare(
+        &mut self,
+        draft: &mut crate::report::Draft,
+        verdict: &Verdict,
+    ) -> Result<(), Stop> {
+        if unresolved(verdict) {
+            return Ok(());
+        }
+        for _ in draft.pending_writes.entries() {
+            let _ = self
+                .gate
+                .emit(
+                    self.live
+                        .as_ref()
+                        .ok_or_else(|| refused("no live search"))?,
+                    ExternalEffect::FILE_WRITE,
+                )
+                .map_err(refused)?;
+        }
+        if let Some(warpspec_interp::InitDiagnostic::Predicate { prints, .. }) =
+            &mut draft.init_diagnostic
+        {
+            let lines = crate::interp::print_lines(&std::mem::take(prints));
+            self.search_prints(&lines)?;
+            draft.init_replay = lines.len();
+            draft.prints.extend(lines);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_interp::{Cancel, Limits, Options, check};
+
+    #[test]
+    fn discarded_and_cancelled_searches_leave_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let spec = root.join("Main.tla");
+        let cfg = root.join("Main.cfg");
+        std::fs::write(
+            &spec,
+            r#"---- MODULE Main ----
+EXTENDS Naturals, CSV, Json
+VARIABLE x
+Init == x = 0 /\ CSVWrite("%s", <<x>>, "log.csv") /\ JsonSerialize("last.json", <<x>>)
+Next == x' = x
+====
+"#,
+        )
+        .unwrap();
+        std::fs::write(&cfg, "INIT Init NEXT Next").unwrap();
+        for run in [SpeculativeRun::Tier0, SpeculativeRun::Recheck] {
+            let owner = CheckEffects::new(AfterSearch::Nothing).unwrap();
+            owner.lock().speculate(run);
+            let opts = Options {
+                effects: Some(owner),
+                ..Options::default()
+            };
+            let report = check(&spec, &cfg, &opts, Limits::default()).unwrap();
+            assert_eq!(report.verdict, warpspec_interp::Verdict::Passed);
+            assert_eq!(
+                report
+                    .pending_writes
+                    .entries()
+                    .map(|(_, bytes, append)| (bytes, append))
+                    .collect::<Vec<_>>(),
+                [(b"0\n".as_slice(), true), (b"[0]".as_slice(), false)]
+            );
+            drop(report);
+            let cancel = Cancel::default();
+            cancel.cancel();
+            let stopped = check(
+                &spec,
+                &cfg,
+                &opts,
+                Limits {
+                    cancel: Some(cancel),
+                    ..Limits::default()
+                },
+            );
+            assert!(
+                matches!(stopped, Err(warpspec_interp::Stop::Limit(_))),
+                "{stopped:?}"
+            );
+            assert!(!root.join("log.csv").exists() && !root.join("last.json").exists());
+        }
+    }
 }
