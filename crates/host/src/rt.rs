@@ -350,6 +350,16 @@ pub fn expand_begin() -> u64 {
     0
 }
 
+/// Values consumed by the numbered reads of an expansion, including shared prefixes
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpansionReads(Vec<(u64, Option<i64>)>);
+
+impl ExpansionReads {
+    pub(crate) fn current() -> Self {
+        Self(READS.with_borrow(Clone::clone))
+    }
+}
+
 /// Register `i` as read `fx`: read once per state expanded for a read numbered `fx`, which
 /// the slots that share it see alike, and afresh for 0
 fn read(fx: u64, i: i64) -> Option<i64> {

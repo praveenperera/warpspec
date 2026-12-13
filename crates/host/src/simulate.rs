@@ -1097,7 +1097,7 @@ fn ends_pruned_at<P: Spec>(mut path: trace::Path<P::St>, code: u32, ord: usize) 
     P::traced_pruned(last, &mut |k, c, it| {
         if found.is_none() && c == code {
             if seen == ord {
-                found = Some(trace::PrunedEnd::Successor { slot: k, it: it.to_vec() });
+                found = Some(trace::PrunedEnd::successor(k, it));
             }
             seen += 1;
         }

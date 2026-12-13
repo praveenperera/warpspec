@@ -305,9 +305,15 @@ impl PropertyKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrunedEnd {
     /// The successor slot `slot` builds from the path's last state with its cursor at `it`
-    Successor { slot: u32, it: Vec<u64> },
+    Successor { slot: u32, it: Vec<u64>, reads: crate::rt::ExpansionReads },
     /// The initial state at this index of `SpecMeta::init_pruned`
     Init(usize),
+}
+
+impl PrunedEnd {
+    pub(crate) fn successor(slot: u32, it: &[u64]) -> Self {
+        Self::Successor { slot, it: it.to_vec(), reads: crate::rt::ExpansionReads::current() }
+    }
 }
 
 /// A shortest path from an initial state to a state that fails as `target` says
@@ -719,11 +725,22 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
         }
         // even a pruned tail is rebuilt for the postcondition counterexample
         if visible(RecoveryPhase::FinalActionRebuild) {
-            let slot = match (&p.pruned, &overflow) {
-                (Some(PrunedEnd::Successor { slot, .. }), _) | (_, Some(OverflowAction::Slot { slot, .. })) => Some(*slot),
-                _ => None,
-            };
-            if let Some(slot) = slot && let Some(last) = p.states.last() {
+            if let Some(PrunedEnd::Successor { slot, it, reads }) = &p.pruned {
+                // the pruned state has no encoding to compare. The same parent, slot,
+                // cursor and register inputs determine its values even if Init wrote
+                // different registers from those present at the stop
+                let Some(last) = p.states.last() else { return false; };
+                if pass.final_step != StepEvidence::Clean { return false; }
+                let mut matched = false;
+                return fx.recover_action(*slot, p.states.len() as u64, || {
+                    P::traced_pruned(last, &mut |k, _, cursor| {
+                        if k == *slot && cursor == it && crate::rt::ExpansionReads::current() == *reads {
+                            matched = true;
+                        }
+                    });
+                }) && matched;
+            }
+            if let Some(OverflowAction::Slot { slot, .. }) = overflow && let Some(last) = p.states.last() {
                 if pass.final_step != StepEvidence::Clean || crate::generated::writes_registers::<P>() { return false; }
                 return fx.recover_action(slot, p.states.len() as u64, || {
                     P::traced_successors(last, &mut |_, _| {});
@@ -1943,7 +1960,7 @@ pub fn ends_pruned<P: Spec>(mut path: Path<P::St>, code: u32) -> Result<Path<P::
     crate::rt::expand_begin();
     P::traced_pruned(last, &mut |k, c, it| {
         if found.is_none() && c == code {
-            found = Some(PrunedEnd::Successor { slot: k, it: it.to_vec() });
+            found = Some(PrunedEnd::successor(k, it));
         }
     });
     crate::rt::mute(was);
@@ -2260,7 +2277,7 @@ fn shown_of<P: Spec>(path: &Path<P::St>) -> Result<RenderOutcome<Vec<ShownStep<'
         .map(|(i, s)| (Shown::Kept(s), i.checked_sub(1).map(|j| path.slots[j])))
         .collect();
     match &path.pruned {
-        Some(PrunedEnd::Successor { slot, it }) => {
+        Some(PrunedEnd::Successor { slot, it, .. }) => {
             let from = path
                 .states
                 .last()
