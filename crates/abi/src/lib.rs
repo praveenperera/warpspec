@@ -23,8 +23,9 @@ pub mod stop;
 
 pub use check_order::{InitPropCheck, check_init_props};
 pub use effect_gate::{
-    EffectGate, EffectGateError, EffectPermission, LiveExecutionPhase, ReuseBlockedReason,
-    SpeculativeLedger, SpeculativeReuseProof, StartupPhase, can_reuse_speculative,
+    AfterSearch, EffectGate, EffectGateError, EffectPermission, FirstOwner, LiveExecutionPhase,
+    ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun, StartupPhase,
+    can_reuse_speculative,
 };
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
