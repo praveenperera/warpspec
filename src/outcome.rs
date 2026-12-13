@@ -2288,6 +2288,8 @@ fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
                 .into(),
             false,
         ),
+        // the generated model cannot settle this check, so auto can run the interpreter
+        StopReason::TraceRecovery => (Stop::new(StopKind::Generation, msg()).into(), false),
         StopReason::RunnerError => (Stop::new(StopKind::Runner, msg()).into(), false),
     }
 }

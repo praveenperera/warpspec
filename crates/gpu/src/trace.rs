@@ -5,6 +5,7 @@
 //! prefix offsets on the host, then emit successors and pruned records at those offsets.
 
 use warpspec_lir::meta::{ModelMeta, PrunedFail};
+use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{Counted, Emitted, Offsets};
 use warpspec_trace::{Expand, Expansion, States};
 
@@ -57,6 +58,7 @@ pub trait TraceDevice {
 /// Platform-independent two-pass GPU tracer implementing [`warpspec_trace::Expand`].
 pub struct Tracer<D> {
     dev: D,
+    recovery: RecoveryCounts,
     words: usize,
     init: Vec<u64>,
     init_pruned: Vec<u32>,
@@ -71,6 +73,7 @@ impl<D: TraceDevice> Tracer<D> {
         let codes = meta.pruned.codes();
         Self {
             dev,
+            recovery: RecoveryCounts::default(),
             words: meta.words,
             init: meta.init.clone(),
             init_pruned: codes.map_or_else(Vec::new, |c| {
@@ -101,6 +104,10 @@ impl<D: TraceDevice> Tracer<D> {
 impl<D: TraceDevice> Expand for Tracer<D> {
     type Error = D::Error;
 
+    fn recovery_counts(&self) -> Option<RecoveryCounts> {
+        Some(self.recovery)
+    }
+
     fn words(&self) -> usize {
         self.words
     }
@@ -118,6 +125,7 @@ impl<D: TraceDevice> Expand for Tracer<D> {
     }
 
     fn init(&mut self) -> Result<States, Self::Error> {
+        self.recovery = RecoveryCounts::default();
         let n = self.init.len() / self.words.max(1);
         let (fingerprints, codes) = self.dev.eval(&self.init, n)?;
         Ok(States {
@@ -134,6 +142,13 @@ impl<D: TraceDevice> Expand for Tracer<D> {
             return Err(D::stopped_error(format!("a trace expansion of {n} states")));
         }
         let (uploaded, counts) = self.dev.count(states, n)?;
+        for ((&generated, &kept), &slot) in
+            counts.generated.iter().zip(&counts.kids).zip(&counts.over)
+        {
+            self.recovery.maximum = self.recovery.maximum.max(generated);
+            self.recovery.pruned |= generated > kept;
+            self.recovery.failed |= slot != warpspec_trace::twopass::NO_SLOT;
+        }
         // A saturated count stops here, before the emit pass's buffers are sized from it.
         let counted = Counted::new(
             counts.kids,

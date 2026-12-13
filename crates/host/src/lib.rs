@@ -467,6 +467,18 @@ impl HostStop {
         }
     }
 
+    pub(crate) fn trace_recovery(message: impl Into<String>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::TraceRecovery,
+            message: message.into(),
+            hint: None,
+            atom: None,
+            initial: false,
+            errors: 0,
+            invariant: None,
+        }
+    }
+
     pub(crate) fn need_skip_liveness(message: impl Into<String>) -> Self {
         Self {
             reason: warpspec_abi::StopReason::NeedSkipLiveness,
@@ -1159,6 +1171,9 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 }
 
                 let mut out = stop.summary.clone().unwrap_or_else(|| json!({}));
+                if let Some(path) = &stop.verification_trace {
+                    out["verification_trace"] = path.clone();
+                }
                 if let (Some(o), Some(Value::Object(t))) = (out.as_object_mut(), stop.trace.as_ref().map(|t| &t.json)) {
                     o.extend(t.clone());
                 }

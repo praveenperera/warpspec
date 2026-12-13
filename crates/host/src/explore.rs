@@ -761,14 +761,14 @@ impl<St> FirstStop<St> {
             _ => e,
         };
         let rebuild = match self {
-            Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => TraceRebuild::Raised(*r),
-            Self::Placed(Stop { rebuild: Rebuild::TooManyNextStates, .. }) => TraceRebuild::TooManyNextStates,
-            Self::Placed(Stop { rebuild: Rebuild::Unknown, .. }) => TraceRebuild::Unknown,
-            _ => return e,
+            Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => Some(TraceRebuild::Raised(*r)),
+            Self::Placed(Stop { rebuild: Rebuild::TooManyNextStates, .. }) => Some(TraceRebuild::TooManyNextStates),
+            Self::Placed(Stop { rebuild: Rebuild::Unknown, .. }) => Some(TraceRebuild::Unknown),
+            _ => None,
         };
         match e.downcast::<Stopped>() {
             Ok(mut s) => {
-                s.rebuild = Some(rebuild);
+                s.rebuild = rebuild;
                 Report::new(s)
             }
             Err(e) => e,
@@ -1087,22 +1087,8 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
     let at_stop = dump.first.at();
     let d = diagnostics(cov.as_ref(), dump)?;
     match (live, res?) {
-        (live, Ended::Action { out, fail, from, to, at, keep, behavior }) => {
-            // the pass reports the level's first step that fails a conjunct, this one, unless
-            // it ranked a later failure of the level first
-            let status = match fail {
-                ActionFail::Violated(_) => "property_violated",
-                ActionFail::Error(_) => "property_error",
-            };
-            if let Some(Ok(mut o)) = live
-                && o["status"] == status
-                && o["kind"] == "action"
-                && o["property"] == fail.property::<P>()
-            {
-                o["stopped_bfs"] = at.json();
-                return Ok(merged(o, &d));
-            }
-            action_verdict::<P>(out, fail, &from, to, at, keep, behavior, !args.trace.no_trace)
+        (_, Ended::Action { out, fail, from, to, at, keep, behavior }) => {
+            action_verdict::<P>(out, fail, (&from, to), at, keep, behavior, args.trace)
                 .map(|out| merged(out, &d))
                 .map_err(|e| with_diag(e, d, None))
         }
@@ -1121,13 +1107,13 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
 fn action_verdict<P: Spec>(
     mut out: Value,
     fail: ActionFail,
-    from: &P::St,
-    to: StepTo<P::St>,
+    step: (&P::St, StepTo<P::St>),
     at: AtStop,
     keep: KeepCallStack,
     behavior: Result<Vec<P::St>>,
-    trace: bool,
+    display: crate::generated::TraceArgs,
 ) -> Result<Value> {
+    let (from, to) = step;
     let (status, head) = fail.verdict::<P>(|| match to {
         StepTo::Kept(t) => Fault::from_code(P::step_fault(from, &t)),
         // the pruned step's code says which error the conjunct raised
@@ -1140,7 +1126,7 @@ fn action_verdict<P: Spec>(
     if keep == KeepCallStack::Cleared {
         out["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
     }
-    if trace {
+    {
         let target = trace::Target::Property(PropertyKind::Action, fail.property::<P>());
         let path = behavior.and_then(|mut states| match to {
             StepTo::Kept(t) => {
@@ -1149,12 +1135,16 @@ fn action_verdict<P: Spec>(
             }
             StepTo::Pruned { code, .. } => trace::path_through::<P>(target, states, None).and_then(|p| trace::ends_pruned::<P>(p, code)),
         });
-        match path.and_then(|p| trace::render_step_failure::<P>(&head, &p)) {
-            Ok(r) => {
-                eprint!("{}", r.text);
-                out["trace"] = r.json;
-            }
-            Err(e) => eprintln!("no counterexample trace: {e}"),
+        let path = path?;
+        let search = trace::SearchRecovery::Bfs(None, warpspec_abi::trace_recovery::StorageMode::Exact);
+        let recovery = trace::decide::<P>(&path, None, display, search);
+        if !recovery.outcome().settled() {
+            return Err(eyre!("cannot confirm TLC's recovery of the action property trace"));
+        }
+        if !display.no_trace && path.len() as u64 <= display.trace_limit {
+            let rendered = trace::render_step_failure::<P>(&head, &path)?;
+            eprint!("{}", rendered.text);
+            out["trace"] = rendered.json;
         }
     }
     Ok(out)
@@ -1476,11 +1466,13 @@ fn search<P: Spec>(
                                     (_, NextOverflow::None) => Rebuild::Clean,
                                     (_, NextOverflow::Unknown) => Rebuild::Unknown,
                                     (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })) => {
-                                        let same = slot <= k || names.get(slot as usize) == names.get(k as usize);
-                                        match (same, Raised::of(Some(fault))) {
-                                            (false, _) => Rebuild::Clean,
-                                            (true, Some(r)) => Rebuild::Raised(r),
-                                            (true, None) => Rebuild::Encoding,
+                                        match trace::Reach::of(names, slot, k) {
+                                            trace::Reach::Skipped => Rebuild::Clean,
+                                            trace::Reach::Unknown => Rebuild::Unknown,
+                                            trace::Reach::Built => match Raised::of(Some(fault)) {
+                                                Some(r) => Rebuild::Raised(r),
+                                                None => Rebuild::Encoding,
+                                            },
                                         }
                                     }
                                     _ => Rebuild::Encoding,
@@ -1501,6 +1493,10 @@ fn search<P: Spec>(
                         let cap = rebuild_cap(P::meta().slot_names, &chunk.succ[e.first..e.first + e.len], e, stop_slot, max_set_size);
                         if cap != Rebuild::Clean {
                             match stop.failure {
+                                // TLC keeps a false invariant's verdict, but the error it
+                                // throws printing the trace to an invariant's own error ends
+                                // the run before the replay that gives its exit and totals
+                                Failure::Invariant(code) if code & warpspec_abi::INV_EVAL_ERROR != 0 => stop.rebuild = Rebuild::Unknown,
                                 Failure::Invariant(_) => stop.rebuild = cap,
                                 Failure::Action { .. } => {
                                     dump.first = FirstStop::Unplaced;

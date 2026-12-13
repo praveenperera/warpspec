@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
+use warpspec_abi::trace_recovery::{ContinueGate, StorageMode, gate_continue_emission};
 use warpspec_store::packed::{Block, Packer};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
@@ -137,11 +138,15 @@ impl Met {
 }
 
 /// The failures one worker saw
-struct Found<St>(BTreeMap<Failure, Seen<St>>);
+struct Found<St> {
+    failures: BTreeMap<Failure, Seen<St>>,
+    /// Upper bound for any one action on any path, including paths grouped away
+    most: u64,
+}
 
 impl<St> Default for Found<St> {
     fn default() -> Self {
-        Self(BTreeMap::new())
+        Self { failures: BTreeMap::new(), most: 0 }
     }
 }
 
@@ -151,7 +156,8 @@ impl<St: Copy + AsRef<[u64]>> Found<St> {
     }
 
     fn merge(&mut self, other: Found<St>) {
-        for (f, o) in other.0 {
+        self.most = self.most.max(other.most);
+        for (f, o) in other.failures {
             self.add(f, o);
         }
     }
@@ -159,7 +165,7 @@ impl<St: Copy + AsRef<[u64]>> Found<St> {
     /// Adds `o`'s failures of kind `f`; the first of a kind seen keeps its origin whole, as it
     /// orders against no other
     fn add(&mut self, f: Failure, o: Seen<St>) {
-        match self.0.entry(f) {
+        match self.failures.entry(f) {
             Entry::Vacant(v) => {
                 v.insert(o);
             }
@@ -210,6 +216,7 @@ struct Noting<'k, P: Spec, K> {
 
 impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
     fn generated(&mut self) {
+        self.found.most = self.found.most.saturating_add(1);
         self.inner.generated();
     }
 
@@ -469,19 +476,65 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let start = Instant::now();
     let (tot, found, extra, end) = search::<P>(inline, threads, sizing, deadlock)?;
     let secs = start.elapsed().as_secs_f64();
+    let spilled = extra["auto"]["spilled"] == json!(true);
+    let storage = if spilled { StorageMode::Spill } else { StorageMode::Exact };
+    let mut shown = BTreeMap::new();
+    if !found.failures.is_empty() {
+        let meta = P::meta();
+        let pruned = tot.gen_all > tot.gen_in || meta.init_generated > P::init().len() as u64;
+        let uncertain = found.most > t.max_set_size
+            || (pruned && (meta.view || meta.symmetry))
+            || found.failures.contains_key(&Failure::Overflow)
+            || crate::generated::writes_registers::<P>();
+        // a representative cannot prove recovery of a second state with a different path
+        if uncertain && found.failures.iter().any(|(f, s)| !fatal(*f) && s.states > 1) {
+            return Err(crate::HostStop::trace_recovery("cannot verify every trace TLC recovers for repeated failures during --continue").into());
+        }
+        let targets: Vec<_> = found.failures.iter().map(|(&f, s)| failure_target(f, s.origin)).collect();
+        let decisions = crate::generated::exploring_again::<P, _>(threads, |n| {
+            let limit = if t.no_trace { trace::RECOVERY_LIMIT } else { t.trace_limit };
+            let paths = trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, n, limit);
+            let mut decisions = Vec::with_capacity(targets.len());
+            for ((&f, seen), path) in found.failures.iter().zip(paths) {
+                let inv = match f {
+                    Failure::Invariant(c) => Some(parse_inv_failure::<P>(c)?),
+                    _ => None,
+                };
+                let (p, limited) = match path {
+                    Ok(p) => (p, false),
+                    Err(e)
+                        if limit < trace::RECOVERY_LIMIT
+                            && matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) =>
+                    {
+                        let target = failure_target(f, seen.origin);
+                        (trace::reconstruct::<P>(target, PrunedChecks::Checked, n, trace::RECOVERY_LIMIT)?, true)
+                    }
+                    Err(e) => return Err(e),
+                };
+                let decision = trace::decide::<P>(&p, inv, t, trace::SearchRecovery::Continue(storage));
+                decisions.push(decision);
+                if !t.no_trace {
+                    shown.insert(f, if limited { Err(color_eyre::Report::new(trace::SearchFailure::Limit(limit))) } else { Ok(p) });
+                }
+            }
+            Ok(decisions)
+        })?;
+        if let ContinueGate::StopBeforeEmitting { reason, .. } = gate_continue_emission(&decisions) {
+            return Err(crate::HostStop::trace_recovery(format!("cannot verify TLC's trace recovery during --continue ({reason:?})")).into());
+        }
+    }
     let kinds = kinds::<P>(found)?;
-    let mut violations = report::<P>(&kinds, threads, t);
+    let mut violations = report::<P>(&kinds, threads, shown)?;
     // TLC's -continue stops at its first error, and its totals are the ones there; a spilled
     // search held more states than memory does, so it gives none, and `warpspec tlc` stops
     // rather than print the whole search's. Init that stopped or raised stops TLC there,
     // before any successor. The replay in one worker's order places each kind against the
     // stop by the order Next emits successors in, which the search's places, one per state
     // expanded, cannot tell apart
-    let spilled = extra["auto"]["spilled"] == json!(true);
     if !spilled
         && end == InitEnd::Done
         && kinds.iter().any(|k| k.failures.iter().any(|&(f, _)| fatal(f)))
-        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, t.trace_limit))
+        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, trace::RECOVERY_LIMIT))
         && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
     {
         for (k, v) in kinds.iter().zip(violations.iter_mut()) {
@@ -1188,7 +1241,7 @@ struct Kind<St> {
 
 /// The failures found, gathered into kinds and in rank order
 fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
-    let mut failures: Vec<(Failure, Seen<P::St>)> = found.0.into_iter().collect();
+    let mut failures: Vec<(Failure, Seen<P::St>)> = found.failures.into_iter().collect();
     failures.sort_by_key(|(f, _)| rank(*f));
     let mut kinds: Vec<Kind<P::St>> = Vec::new();
     for (f, seen) in failures {
@@ -1211,16 +1264,8 @@ fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
     Ok(kinds)
 }
 
-/// Each kind of failure as the report lists it, with its trace when `t` asks for one; prints
-/// each trace on stderr as TLC prints a counterexample
-fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<Value> {
-    let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|&(f, origin)| failure_target(f, origin))).collect();
-    let mut paths = match (t.no_trace, targets.is_empty()) {
-        (false, false) => crate::generated::exploring_again::<P, _>(threads, |threads| trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, threads, t.trace_limit)).into_iter().map(Some).collect(),
-        _ => targets.iter().map(|_| None).collect::<Vec<_>>(),
-    }
-    .into_iter();
-
+/// Render only paths that passed the recovery gate
+fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMap<Failure, Result<trace::Path<P::St>>>) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(kinds.len());
     for k in kinds {
         let (kind, name) = match (k.inv, k.failures[0].0) {
@@ -1232,8 +1277,7 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<V
         };
         // the path to the first of the kind's states in the search's order, else why the first
         // failure has none
-        let mine: Vec<Option<Result<trace::Path<P::St>>>> = paths.by_ref().take(k.failures.len()).collect();
-        let path = mine.into_iter().flatten().reduce(|best, p| match (&best, &p) {
+        let path = k.failures.iter().filter_map(|(f,_)| paths.remove(f)).reduce(|best, p| match (&best, &p) {
             (Ok(b), Ok(q)) if (q.len(), q.end) < (b.len(), b.end) => p,
             (Err(_), Ok(_)) => p,
             _ => best,
@@ -1253,13 +1297,13 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<V
         }
         match path.map(|p| p.and_then(|p| trace::render::<P>(&p, k.inv, PrunedChecks::Checked))) {
             Some(Ok(r)) => {
-                eprint!("{}", r.text);
                 // what the trace leads to, which tells a false Assert computing a successor
                 // from an overflow
                 v["violation"] = r.json["violation"].clone();
                 v["trace"] = r.json["trace"].clone();
                 v["text"] = json!(r.text);
             }
+            Some(Err(e)) if !matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) => return Err(e),
             Some(Err(e)) => {
                 let what = name.map_or_else(|| kind.replace('_', " "), |n| format!("{kind} {n}"));
                 eprintln!("no counterexample trace for {what}: {e}");
@@ -1280,7 +1324,8 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<V
         out.push(v);
     }
 
-    out
+    for text in out.iter().filter_map(|v|v["text"].as_str()) { eprint!("{text}"); }
+    Ok(out)
 }
 
 // the tests run the trace fixtures, which only a non-sweep build in the repository lists
@@ -1313,7 +1358,7 @@ mod tests {
     fn a_failure_met_at_no_place_keeps_what_is_known() {
         let inv = Failure::Invariant(7);
         let pruned = |x: u64| Some(([x], 7));
-        let seen = |f: &Found<[u64; 1]>| f.0[&inv];
+        let seen = |f: &Found<[u64; 1]>| f.failures[&inv];
         let mut f = Found::<[u64; 1]>::default();
         f.note(inv, 3, Met::somewhere(2), RaisedOn::Pruned, pruned(1));
         assert_eq!((seen(&f).states, seen(&f).origin, seen(&f).pruned), (1, RaisedOn::Pruned, pruned(1)));

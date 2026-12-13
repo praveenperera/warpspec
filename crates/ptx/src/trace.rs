@@ -79,11 +79,20 @@ impl<'m> Slots<'m> {
                 build.params.len()
             ));
         }
+        let pruned = cx.get("pruned");
+        let slots = warpspec_abi::trace_recovery::TraceSlots::from_model(
+            m.meta.pruned_checks,
+            m.meta.pruned_lowered,
+            pruned.is_some(),
+        )?;
         Ok(Slots {
             enabled: cx.func("enabled")?,
             build,
             cursor_done,
-            pruned: cx.get("pruned"),
+            pruned: match slots {
+                warpspec_abi::trace_recovery::TraceSlots::Kept => None,
+                warpspec_abi::trace_recovery::TraceSlots::WithPruned => pruned,
+            },
             famw: fam.max(1),
         })
     }

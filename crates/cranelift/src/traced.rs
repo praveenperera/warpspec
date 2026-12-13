@@ -158,7 +158,13 @@ impl TracedModel {
         if fault {
             exports.push("fault");
         }
-        let pruned = m.meta.pruned_lowered && m.func("pruned").is_some();
+        let pruned = warpspec_abi::trace_recovery::TraceSlots::from_model(
+            m.meta.pruned_checks,
+            m.meta.pruned_lowered,
+            m.func("pruned").is_some(),
+        )
+        .map_err(|why| Error::new("pruned", why))?
+            == warpspec_abi::trace_recovery::TraceSlots::WithPruned;
         // the lowering gives `pruned`'s cursor `FAM` words, or one for a model without them
         let pruned_fam = match int_const(m, "FAM") {
             Ok(n) => usize::try_from(n).map_err(|_| Error::new("FAM", "not a cursor length"))?,

@@ -18,8 +18,9 @@ use warpspec_lir::meta::{
 };
 use warpspec_store::cset;
 use warpspec_store::spill::{Config as SpillConfig, Faults, Misses};
+use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{Emitted, Offsets};
-use warpspec_trace::{States, Target};
+use warpspec_trace::{Expand, States, Target};
 
 use crate::abi::{
     ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, F_CYCLIC, HERE,
@@ -3206,7 +3207,7 @@ impl TraceDevice for MockTrace {
             TraceCounts {
                 kids,
                 generated,
-                over: vec![0; n],
+                over: vec![warpspec_trace::twopass::NO_SLOT; n],
                 site: vec![0; n],
                 npruned: vec![0; n],
             },
@@ -3265,5 +3266,13 @@ fn two_pass_tracer_reconstructs_shortest_counterexample() {
         let path = warpspec_trace::reconstruct(&mut tracer, Target::Invariant(1), 1000).unwrap();
         assert_eq!(path.states, vec![vec![0], vec![1], vec![3]]);
         assert_eq!(path.slots, vec![1, 3]);
+        assert_eq!(
+            tracer.recovery_counts(),
+            Some(RecoveryCounts {
+                maximum: 2,
+                pruned: false,
+                failed: false
+            })
+        );
     }
 }

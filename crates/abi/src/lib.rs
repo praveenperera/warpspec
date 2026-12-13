@@ -294,6 +294,7 @@ mod tests {
             StopReason::Capacity(CapacityKind::CandidateOverflow),
             StopReason::Usage,
             StopReason::NeedSkipLiveness,
+            StopReason::TraceRecovery,
             StopReason::RunnerError,
         ] {
             assert_eq!(StopReason::from_wire(reason.as_wire()), Some(reason));

@@ -413,7 +413,11 @@ fn a_false_check_ends_the_replay_unless_continuing() {
 
 /// An error computing a later successor raises in the replay too. A compiled model's
 /// evaluation error there may be a standard module's, whose exit differs, so it refuses one
-/// and the default check hands it to tier 0
+/// and the default check hands it to tier 0. Under `-continue` TLC prints the trace to the
+/// invariant's error by rebuilding the whole action that made its last state, which meets
+/// the later error only where both successors come from one action; a compiled model knows
+/// the two inline disjuncts only by the one name `Next`, as it would one `\E`, so it refuses,
+/// and the default check hands that to tier 0, which knows TLC's actions
 #[test]
 fn an_error_computing_a_later_successor_raises_in_the_replay() {
     let core = Case {
@@ -424,22 +428,26 @@ fn an_error_computing_a_later_successor_raises_in_the_replay() {
         defs: "One == x' = 1\nByZero == x' = x \\div 0",
         ..case("NextLater", "One \\/ ByZero", &[CORE], (255, 255))
     };
-    for c in [
-        case(
+    let module = Case {
+        runs: ("TTTRRT", "TTRR"),
+        ..case(
             "NextModule",
             "x' = 1 \\/ x' = x \\div 0",
             &[CORE],
             (255, 255),
-        ),
-        later,
-        core,
-        case(
+        )
+    };
+    let assert = Case {
+        runs: ("TTTRRT", "TTRR"),
+        ..case(
             "NextAssert",
             "x' = 1 \\/ (Assert(FALSE, \"b\") /\\ x' = 2)",
             &[CORE],
             (14, 14),
-        ),
-    ] {
+        )
+    };
+    // compact and spill exclude tier 0, so it cannot confirm the ambiguous boundary
+    for c in [module, later, core, assert] {
         assert_case(&c, None);
     }
 }

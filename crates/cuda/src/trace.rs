@@ -230,6 +230,10 @@ impl Tracer {
 impl Expand for Tracer {
     type Error = SearchError;
 
+    fn recovery_counts(&self) -> Option<warpspec_trace::search::RecoveryCounts> {
+        self.inner.recovery_counts()
+    }
+
     fn words(&self) -> usize {
         self.inner.words()
     }

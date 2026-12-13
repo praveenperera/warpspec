@@ -42,6 +42,9 @@ use crate::runtime;
 use crate::symmetry_liveness::{SymmetryLiveness, SymmetryRun, UnderSymmetry};
 use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::CheckMode;
+use warpspec_abi::trace_recovery::{
+    RecoveryPasses, TraceDisplayPolicy, TraceEmission, TraceExtent,
+};
 use warpspec_interp::InvariantErrorAt;
 
 /// The variable that turns tier 0 off (`off`, `0` or `false`), cold checks and the fallback
@@ -610,6 +613,119 @@ fn same_error(trigger: FallbackTrigger, v: &Verdict, found: &Verdict) -> bool {
     }
 }
 
+fn interpreter_options(
+    opts: &CheckOptions,
+    inputs: &Inputs,
+    how: Use,
+    report: &Draft,
+    allow_modes: bool,
+    dump_opt: Option<warpspec_interp::DumpOption>,
+) -> warpspec_interp::Options {
+    warpspec_interp::Options {
+        lib_first: opts.generator.lib_first.clone(),
+        libs: opts.generator.libs.clone(),
+        skip_liveness: opts.generator.skip_liveness,
+        no_deadlock: opts.no_deadlock,
+        slots: opts.slots,
+        after_assigned: opts.generator.after_assigned,
+        max_set_size: opts
+            .generator
+            .max_set_size
+            .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
+        effects: effect_policy(how, report, replays_after(opts, inputs)),
+        symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
+            Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
+            Some(SymmetryLiveness::Unreduced) | None => {
+                warpspec_interp::SymmetryLiveness::Unreduced
+            }
+        },
+        fp: opts.generator.fp.map(crate::generator::FpIndex::get),
+        seed: opts.seed,
+        workers: opts.generator.workers.get(),
+        coverage: allow_modes && opts.diagnostics.coverage,
+        dump: dump_opt,
+        continue_search: allow_modes && opts.continue_search,
+        simulate_mode: allow_modes && opts.simulate.is_some(),
+        jvm: opts.generator.jvm_properties.to_sema(),
+        generate_spec_te: opts.generator.generate_spec_te
+            && !opts.continue_search
+            && !warpspec_interp::is_te_spec_file(&opts.spec),
+    }
+}
+
+/// Compare public states, excluding the compiled runner's private slot numbers
+fn same_trace(compiled: &Value, verified: &Value) -> bool {
+    let (Value::Array(a), Value::Array(b)) = (compiled, verified) else {
+        return false;
+    };
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            ["action", "vars", "tla"]
+                .iter()
+                .all(|&key| x.get(key).is_some() && x.get(key) == y.get(key))
+                && x.get("pruned") == y.get("pruned")
+        })
+}
+
+/// An independent, effect-free check of an ambiguous compiled action boundary
+struct VerifyTrace;
+
+impl VerifyTrace {
+    fn confirms(
+        opts: &CheckOptions,
+        generate: bool,
+        report: &Draft,
+        v: &Verdict,
+        hidden: Option<&Value>,
+    ) -> bool {
+        if report.mode != Mode::Exhaustive
+            || opts.continue_search
+            || opts.backend == BackendChoice::Gpu
+            || unfit(opts, generate, Use::SpeculativeCold).is_some()
+            || !matches!(
+                v,
+                Verdict::Error(EvalError::Invariant {
+                    replay: InvariantReplay::Raised {
+                        check: warpspec_abi::check_order::ReplayCheck::Next,
+                        ..
+                    },
+                    ..
+                })
+            )
+        {
+            return false;
+        }
+        let Some(totals) = report.stopped_bfs.as_ref().and_then(StopTotals::compiled) else {
+            return false;
+        };
+        let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref()) else {
+            return false;
+        };
+        let options = interpreter_options(opts, &inputs, Use::SpeculativeCold, report, false, None);
+        let limits = warpspec_interp::Limits {
+            max_distinct: Some(RECHECK_MAX_STATES),
+            memory: memory_limit(),
+            ..Default::default()
+        };
+        let Ok(r) = warpspec_interp::check(&inputs.spec, &inputs.cfg, &options, limits) else {
+            return false;
+        };
+        if r.drew_random || stopped(&r.verdict, &r.stats) != Some(totals) {
+            return false;
+        }
+        let found = verdict(r.verdict, &r.stats, opts.generator.ints, opts);
+        same_error(FallbackTrigger::InvariantReplay, v, &found)
+            && found.exit_code(report.mode) == v.exit_code(report.mode)
+            && report
+                .trace
+                .as_ref()
+                .or(hidden)
+                .zip(r.trace.as_ref())
+                .is_some_and(|(a, b)| same_trace(a, &b.json["trace"]))
+    }
+}
+
 /// Tier 0 after the compiled pipeline: when it refused the spec or overflowed, the
 /// interpreter's verdict, which it reaches with no limit, else `v` as it was
 pub(crate) fn fallback(
@@ -620,6 +736,22 @@ pub(crate) fn fallback(
     after: &mut Option<AfterCheck>,
     v: Verdict,
 ) -> Verdict {
+    let hidden = report
+        .runner
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|runner| runner.remove("verification_trace"));
+    if report
+        .rebuild
+        .as_ref()
+        .is_some_and(|r| r.kind == crate::outcome::TraceRebuild::Unknown)
+        && VerifyTrace::confirms(opts, generate, report, &v, hidden.as_ref())
+    {
+        report.rebuild = None;
+        if let Some(runner) = report.runner.as_mut().and_then(Value::as_object_mut) {
+            runner.remove("trace_rebuild");
+        }
+    }
     let Some((why, recheck)) = handed_on(&v, report.mode) else {
         return v;
     };
@@ -901,36 +1033,7 @@ fn run(
             })
         })
         .flatten();
-    let iopts = warpspec_interp::Options {
-        lib_first: opts.generator.lib_first.clone(),
-        libs: opts.generator.libs.clone(),
-        skip_liveness: opts.generator.skip_liveness,
-        no_deadlock: opts.no_deadlock,
-        slots: opts.slots,
-        after_assigned: opts.generator.after_assigned,
-        max_set_size: opts
-            .generator
-            .max_set_size
-            .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
-        effects: effect_policy(how, report, replays_after(opts, inputs)),
-        symmetry_liveness: match opts.symmetry_liveness.map(|r| r.mode) {
-            Some(SymmetryLiveness::Orbits) => warpspec_interp::SymmetryLiveness::Orbits,
-            Some(SymmetryLiveness::Unreduced) | None => {
-                warpspec_interp::SymmetryLiveness::Unreduced
-            }
-        },
-        fp: opts.generator.fp.map(crate::generator::FpIndex::get),
-        seed: opts.seed,
-        workers: opts.generator.workers.get(),
-        coverage: allow_modes && opts.diagnostics.coverage,
-        dump: dump_opt,
-        continue_search: allow_modes && opts.continue_search,
-        simulate_mode: allow_modes && opts.simulate.is_some(),
-        jvm: opts.generator.jvm_properties.to_sema(),
-        generate_spec_te: opts.generator.generate_spec_te
-            && !opts.continue_search
-            && !warpspec_interp::is_te_spec_file(&opts.spec),
-    };
+    let iopts = interpreter_options(opts, inputs, how, report, allow_modes, dump_opt);
     if allow_modes && let Some(sim_plan) = &opts.simulate {
         let sim_opts = warpspec_interp::SimOptions {
             traces: sim_plan.traces,
@@ -1035,7 +1138,7 @@ fn run(
                 other,
                 &warpspec_interp::Stats::default(),
                 opts.generator.ints,
-                opts.no_trace,
+                opts,
             ),
         };
         *after = after_check(
@@ -1203,13 +1306,8 @@ fn run(
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
-        let exit = verdict(
-            r.verdict.clone(),
-            &r.stats,
-            opts.generator.ints,
-            opts.no_trace,
-        )
-        .exit_code(report.mode);
+        let exit =
+            verdict(r.verdict.clone(), &r.stats, opts.generator.ints, opts).exit_code(report.mode);
         let totals = stopped(&r.verdict, &r.stats);
         // When tier 0 drew from an unseeded RandomElement, its error may depend on that draw,
         // whereas the compiled pipeline draws independently and both outcomes are valid TLC runs
@@ -1263,10 +1361,18 @@ fn run(
         },
         None,
     ));
+    let recovery = r.trace.as_ref().and_then(|t| t.recovery);
+    if recovery.is_some_and(|d| d.outcome().skips_postconditions()) {
+        // the interpreter currently reproduces only an Assert in the final action
+        report.rebuild = Some(crate::report::Rebuild::of(
+            crate::outcome::TraceRebuild::Raised(Raised::Assert),
+        ));
+    }
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states
-    match (r.trace, opts.trace_limit) {
-        (Some(_), Some(limit)) if !opts.no_trace && r.stats.distinct > limit => {
+    match r.trace.map(|t| (emission(&t, opts, r.stats.distinct), t)) {
+        Some((TraceEmission::LimitNotice, _)) => {
+            let limit = opts.trace_limit.unwrap_or_default();
             crate::check::note_to(
                 report,
                 opts,
@@ -1275,7 +1381,7 @@ fn run(
                 ),
             );
         }
-        (Some(t), _) if !opts.no_trace => {
+        Some((TraceEmission::Print { .. }, t)) => {
             report.trace = t.json.get("trace").cloned();
             report.trace_text = Some(t.text);
         }
@@ -1338,10 +1444,9 @@ fn run(
         }
     }
     report.possible_registers = r.possible;
-    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
-    // Only pass final numeric registers when BFS completed cleanly with no trace recovery
-    // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
-    let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
+    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts);
+    // a completed recovery includes the writes TLC makes before POSTCONDITION
+    let regs = (matches!(v, Verdict::Passed(_)) || recovery.is_some()).then_some(r.regs);
     *after = after_check(
         opts,
         generator,
@@ -1359,12 +1464,30 @@ fn run(
     Ok(Some(v))
 }
 
-/// The report's verdict for the interpreter's, under the check's `ints`
+/// A held trace has no extra search. Its budget is the distinct states already held
+fn emission(trace: &warpspec_interp::Trace, opts: &CheckOptions, distinct: u64) -> TraceEmission {
+    let display = match (opts.no_trace, opts.trace_limit) {
+        (true, _) => TraceDisplayPolicy::Omitted,
+        (_, Some(_)) => TraceDisplayPolicy::Truncated,
+        _ => TraceDisplayPolicy::Full,
+    };
+    let past = opts.trace_limit.is_some_and(|limit| distinct > limit);
+    match trace.recovery {
+        Some(decided) => decided.emission_for(display, past),
+        None if opts.no_trace => TraceEmission::Suppressed,
+        None if past => TraceEmission::LimitNotice,
+        None => TraceEmission::Print {
+            extent: TraceExtent::Full,
+            passes: RecoveryPasses::Once,
+        },
+    }
+}
+
 fn verdict(
     v: warpspec_interp::Verdict,
     s: &warpspec_interp::Stats,
     ints: Ints,
-    no_trace: bool,
+    opts: &CheckOptions,
 ) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
@@ -1617,7 +1740,14 @@ fn verdict(
                         None
                     };
                     let (trace_json, trace_text) = match f.trace {
-                        Some(t) if !no_trace => (t.json.get("trace").cloned(), Some(t.text)),
+                        Some(t)
+                            if matches!(
+                                emission(&t, opts, s.distinct),
+                                TraceEmission::Print { .. }
+                            ) =>
+                        {
+                            (t.json.get("trace").cloned(), Some(t.text))
+                        }
                         _ => (None, None),
                     };
                     crate::outcome::Found {
@@ -1735,6 +1865,15 @@ pub(crate) fn json(t: &Tier0) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_distinguishes_pruned_states() {
+        let held = serde_json::json!([{"action":"Next","vars":{"x":2},"tla":{"x":"2"}}]);
+        let mut pruned = held.clone();
+        pruned[0]["pruned"] = serde_json::json!(true);
+        assert!(super::same_trace(&held, &held));
+        assert!(!super::same_trace(&held, &pruned));
+    }
 
     #[test]
     fn a_tier0_report_names_its_outcome_and_reason() {

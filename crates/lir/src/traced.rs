@@ -113,7 +113,13 @@ pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocke
         // `pruned` takes a one-word cursor in a model without families
         (false, _) => 1,
     };
-    let pruned = m.meta.pruned_lowered && m.func("pruned").is_some();
+    let pruned = warpspec_abi::trace_recovery::TraceSlots::from_model(
+        m.meta.pruned_checks,
+        m.meta.pruned_lowered,
+        m.func("pruned").is_some(),
+    )
+    .map_err(|why| unsupported(why.into()))?
+        == warpspec_abi::trace_recovery::TraceSlots::WithPruned;
     let body = TRACED_BODY.replace("@PRUNED@", if pruned { TRACED_PRUNED } else { "" });
     let slot = if family { TRACED_FAMILY } else { TRACED };
     let (t, f, u32_, u64_, cursor) = match d {

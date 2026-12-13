@@ -14,6 +14,10 @@ use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{
     CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck,
 };
+use warpspec_abi::trace_recovery::{
+    self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
+    RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
+};
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
@@ -472,6 +476,8 @@ impl PropertyKind {
 /// A counterexample: TLC's text, and the runner's JSON (`violation` and `trace`)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
+    /// The completed recovery for a BFS failure, absent for a directly held behavior
+    pub recovery: Option<tr::DecidedRecovery>,
     pub text: String,
     pub json: Json,
 }
@@ -574,8 +580,9 @@ impl Stop {
     }
 }
 
-/// A state of a trace, the action into it, and whether the constraints pruned it
-type Step = (List<Value>, Option<Label>, bool);
+/// A state of a trace, the action into it, whether the constraints pruned it,
+/// and its stored VIEW or SYMMETRY key when the state itself is not the key
+type Step = (List<Value>, Option<Label>, bool, Option<Value>);
 /// A state computing which failed, with the action into it and whether a CONSTRAINT or
 /// ACTION_CONSTRAINT raised on it, which a trace marks as it marks a state they prune
 type PartialStep = (Rc<[Option<Value>]>, Option<Label>, bool);
@@ -3255,7 +3262,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 successor,
             });
             if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
-                let (_, trace) = self.failed(broken)?;
+                let decision = self.recover_failure(&broken, count == 0)?;
+                let (_, trace) = self.failed_after(broken, Replay::Quiet, decision)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
                 let mut cont = self.cont.take().expect("checked Some");
@@ -3271,12 +3279,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 );
                 return Ok(Some((Verdict::Continued(cont.finish()), None)));
             }
+            let decision = self.recover_failure(&broken, count == 0)?;
             let steps = self.stopped_steps(&s, None);
             let replay =
                 self.liveness_replay(&broken, &s, &steps, &next_level[next_level_start..])?;
-            return self.failed_after(broken, replay).map(Some);
+            return self.failed_after(broken, replay, decision).map(Some);
         }
         if let Some(f) = found {
+            let decision = self.recover_failure(&f, count == 0)?;
             let steps = self.stopped_steps(&s, f.kept());
             let replay =
                 match self.liveness_replay(&f, &s, &steps, &next_level[next_level_start..])? {
@@ -3298,7 +3308,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 // general code, a value that is no Boolean too
                 let own = raised.kind().unwrap_or(RaisedKind::Core);
                 let name = self.props.invariants[*k].name.clone();
-                let (_, trace) = self.failed_after(f, replay)?;
+                let (_, trace) = self.failed_after(f, replay, decision)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
                 let mut cont = self.cont.take().expect("checked Some");
@@ -3322,7 +3332,7 @@ impl<'m, 'p> Search<'m, 'p> {
             {
                 let raised = raised.kind().unwrap_or(RaisedKind::Core);
                 let name = self.props.invariants[*k].name.clone();
-                let (_, trace) = self.failed_after(f, replay)?;
+                let (_, trace) = self.failed_after(f, replay, decision)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
                 let mut cont = self.cont.take().expect("checked Some");
@@ -3340,7 +3350,7 @@ impl<'m, 'p> Search<'m, 'p> {
             {
                 let action = broken.action.as_ref().map(|a| a.to_string());
                 let cause = broken.cause;
-                let (_, trace) = self.failed_after(f, replay)?;
+                let (_, trace) = self.failed_after(f, replay, decision)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
                 let mut cont = self.cont.take().expect("checked Some");
@@ -3353,11 +3363,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 );
                 return Ok(Some((Verdict::Continued(cont.finish()), None)));
             }
-            return self.failed_after(f, replay).map(Some);
+            return self.failed_after(f, replay, decision).map(Some);
         }
         if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
             if self.cont.is_some() {
-                let trace = self.render(&self.path(&At::Kept(i)), Head::Deadlock)?;
+                let path = self.path(&At::Kept(i));
+                // TLC prints the trace as it meets the deadlock, and where it fails
+                // recovering it, stops with that error instead
+                let decision =
+                    self.recovered(&path, TraceFailure::Deadlock(expanded(path.len())))?;
+                let mut trace = self.render(&path, Head::Deadlock)?;
+                trace.recovery = Some(decision);
                 let d = self.nodes[i as usize].level;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
@@ -3427,7 +3443,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             .and_then(|e| g.labels[e].clone())
                             .or_else(|| self.nodes[sid as usize].action.clone())
                     };
-                    steps.push((self.nodes[sid as usize].state.clone(), lbl, false));
+                    steps.push((self.nodes[sid as usize].state.clone(), lbl, false, None));
                 }
                 let trace = self.render(
                     &steps,
@@ -4507,6 +4523,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     steps.push(s.clone());
                     let mut fresh = stopped_fresh;
                     fresh.extend(f.kept());
+                    let decision = self.recover_failure(&f, false)?;
                     let replay = match self.liveness_replay(&f, &s, &steps, &fresh)? {
                         Replay::Skipped => Replay::Skipped,
                         _ => match &f {
@@ -4516,7 +4533,9 @@ impl<'m, 'p> Search<'m, 'p> {
                             _ => Replay::Quiet,
                         },
                     };
-                    return Ok(ParStep::Done(Box::new(self.failed_after(f, replay)?)));
+                    return Ok(ParStep::Done(Box::new(
+                        self.failed_after(f, replay, decision)?,
+                    )));
                 }
             }
         }
@@ -4640,8 +4659,13 @@ impl<'m, 'p> Search<'m, 'p> {
                     Ok(Value::Bool(true)) => {}
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
-                        let step = (t.clone(), None, matches!(at, At::Pruned { .. }));
-                        let trace = self.render(&[step], Head::Violated(&name))?;
+                        let step = (t.clone(), None, matches!(at, At::Pruned { .. }), None);
+                        let decision = self.recovered(
+                            std::slice::from_ref(&step),
+                            TraceFailure::Invariant(InvariantSite::InitialState),
+                        )?;
+                        let mut trace = self.render(&[step], Head::Violated(&name))?;
+                        trace.recovery = Some(decision);
                         if let Some(cont) = &mut self.cont {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
@@ -4949,7 +4973,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     raised,
                 } => {
                     let name = self.props.invariants[k].name.clone();
-                    let t = self.render(&[(state, None, pruned)], Head::InvariantError(&name))?;
+                    let t =
+                        self.render(&[(state, None, pruned, None)], Head::InvariantError(&name))?;
                     (
                         Verdict::InvariantError {
                             invariant: name,
@@ -5201,8 +5226,18 @@ impl<'m, 'p> Search<'m, 'p> {
                                     eff_list(),
                                     Some(act.label()),
                                     matches!(went, Went::Pruned),
+                                    None,
                                 ));
-                                let trace = self.render(&steps, Head::Violated(&name))?;
+                                // TLC prints the trace as it meets the state, and where it
+                                // fails recovering it, stops there with that error
+                                let decision = self.recovered(
+                                    &steps,
+                                    TraceFailure::Invariant(InvariantSite::Successor(expanded(
+                                        steps.len() - 1,
+                                    ))),
+                                )?;
+                                let mut trace = self.render(&steps, Head::Violated(&name))?;
+                                trace.recovery = Some(decision);
                                 if let Some(cont) = &mut self.cont {
                                     cont.record(
                                         crate::diag::ContinueKind::Invariant(name),
@@ -5457,8 +5492,15 @@ impl<'m, 'p> Search<'m, 'p> {
                     ReplayFalse::PassesOver => {
                         let name = self.props.invariants[k].name.clone();
                         let mut steps = self.path(&At::Kept(i));
-                        steps.push((t.clone(), Some(label), !kept));
-                        let trace = self.render(&steps, Head::Violated(&name))?;
+                        steps.push((t.clone(), Some(label), !kept, None));
+                        let decision = self.recovered(
+                            &steps,
+                            TraceFailure::Invariant(InvariantSite::Successor(expanded(
+                                steps.len() - 1,
+                            ))),
+                        )?;
+                        let mut trace = self.render(&steps, Head::Violated(&name))?;
+                        trace.recovery = Some(decision);
                         if let Some(cont) = &mut self.cont {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
@@ -5524,26 +5566,18 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// The verdict and trace for the failure that stopped the search
     fn failed(&self, f: Failure) -> R<(Verdict, Option<Trace>)> {
-        self.failed_after(f, Replay::Quiet)
+        let decision = self.recover_failure(&f, false)?;
+        self.failed_after(f, Replay::Quiet, decision)
     }
 
     /// [`Self::failed`], where TLC's replay of the failing step met `replay`
-    fn failed_after(&self, f: Failure, replay: Replay) -> R<(Verdict, Option<Trace>)> {
-        // TLC prints a failure on an initial state from the state it holds, and recovers
-        // every state of any other trace from its fingerprint
-        let (recovered, held) = match &f {
-            Failure::Deadlock(i) => (self.path(&At::Kept(*i)), false),
-            Failure::Next(b) => (self.path(&At::Kept(b.from)), false),
-            Failure::Liveness { from, .. } => (self.path(&At::Kept(*from)), false),
-            Failure::Invariant(_, at, _)
-            | Failure::Property(_, _, at)
-            | Failure::InitPropertyError { at, .. }
-            | Failure::ActionPropertyError { at, .. } => (self.path(at), true),
-        };
-        if !(held && recovered.len() == 1) {
-            self.recovered(&recovered)?;
-        }
-        Ok(match f {
+    fn failed_after(
+        &self,
+        f: Failure,
+        replay: Replay,
+        decision: tr::DecidedRecovery,
+    ) -> R<(Verdict, Option<Trace>)> {
+        let (verdict, mut trace) = match f {
             Failure::Deadlock(i) => {
                 let path = self.path(&At::Kept(i));
                 (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)?))
@@ -5667,7 +5701,11 @@ impl<'m, 'p> Search<'m, 'p> {
                     Some(t),
                 )
             }
-        })
+        };
+        if let Some(t) = &mut trace {
+            t.recovery = Some(decision);
+        }
+        Ok((verdict, trace))
     }
 
     /// The states from an initial one to `at`, each with the action into it
@@ -5680,7 +5718,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 state,
                 action,
             } => {
-                out.push((state.clone(), action.clone(), true));
+                out.push((state.clone(), action.clone(), true, None));
                 *parent
             }
             At::Seen {
@@ -5688,77 +5726,209 @@ impl<'m, 'p> Search<'m, 'p> {
                 state,
                 action,
             } => {
-                out.push((state.clone(), Some(action.clone()), false));
+                out.push((state.clone(), Some(action.clone()), false, None));
                 Some(*parent)
             }
         };
         while let Some(i) = cur {
             let n = &self.nodes[i as usize];
-            out.push((n.state.clone(), n.action.clone(), false));
+            out.push((
+                n.state.clone(),
+                n.action.clone(),
+                false,
+                self.seen.keys.get(i as usize).cloned(),
+            ));
             cur = n.parent;
         }
         out.reverse();
         out
     }
 
-    /// Refuses a trace `path` whose states TLC does not recover as the search found them.
-    /// TLC prints a counterexample's states by recovering each from its fingerprint: the
-    /// first among Init's states, each later one among the successors of the state before
-    /// it, generated with no CONSTRAINT action by action, each action's in full, until one
-    /// fingerprints alike. It fails where an action reached generates more than
-    /// `-maxSetSize`, where generating one raises an error, or where fingerprinting a
-    /// successor before the match raises one (a VIEW on a pruned successor), and it prints
-    /// another state where an earlier successor fingerprints alike under VIEW or SYMMETRY.
-    /// Those are refused. The recovery's register writes carry from step to step as TLC's
-    /// do, then are undone, as are its prints, which TLC makes again where the search's own
-    /// trace leaves them out
-    fn recovered(&self, path: &[Step]) -> R<()> {
-        let m = self.m;
-        let (prints, regs, level, rng) = (
-            m.prints.borrow().len(),
-            m.regs.borrow().clone(),
-            m.level.get(),
-            m.rng_state(),
-        );
-        let res = self.recover(path);
-        m.level.set(level);
-        m.set_rng_state(rng);
-        m.prints.borrow_mut().truncate(prints);
-        *m.regs.borrow_mut() = regs;
-        res
+    /// Recover before the call-stack replay reads the worker's registers
+    fn recover_failure(&self, f: &Failure, empty: bool) -> R<tr::DecidedRecovery> {
+        let mut path = match f {
+            Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
+            Failure::Next(b) => self.path(&At::Kept(b.from)),
+            Failure::Invariant(_, at, _)
+            | Failure::Property(_, _, at)
+            | Failure::InitPropertyError { at, .. }
+            | Failure::ActionPropertyError { at, .. } => self.path(at),
+        };
+        let parent = expanded(path.len().saturating_sub(1));
+        let failure = match f {
+            Failure::Deadlock(_) => TraceFailure::Deadlock(expanded(path.len())),
+            Failure::Liveness { .. } => TraceFailure::Liveness,
+            Failure::Next(b) => {
+                if let Some((values, label)) = &b.successor
+                    && b.cause.constraint()
+                {
+                    let state = values
+                        .iter()
+                        .cloned()
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| recovery("a constraint on an incomplete successor"))?;
+                    let from = expanded(path.len());
+                    path.push((state.into(), Some(label.clone()), true, None));
+                    return self.recovered(
+                        &path,
+                        TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(from)),
+                    );
+                }
+                if b.successor.is_some() {
+                    // a partial successor cannot stand in for an equality match
+                    return Err(recovery("a successor without complete recovery evidence"));
+                }
+                let after = if empty && self.prog.check_deadlock {
+                    tr::DeadlockAfterError::Reported
+                } else {
+                    tr::DeadlockAfterError::NotReported
+                };
+                TraceFailure::EvalError(EvalErrorSite::Expansion(expanded(path.len()), after))
+            }
+            Failure::Invariant(_, _, Breach::False) => {
+                TraceFailure::Invariant(if path.len() == 1 {
+                    InvariantSite::InitialState
+                } else {
+                    InvariantSite::Successor(parent)
+                })
+            }
+            Failure::Invariant(..)
+            | Failure::InitPropertyError { .. }
+            | Failure::ActionPropertyError { .. } => TraceFailure::EvalError(if path.len() == 1 {
+                EvalErrorSite::InitialState
+            } else {
+                EvalErrorSite::SuccessorCheck(parent)
+            }),
+            Failure::Property(..) if path.len() == 1 => TraceFailure::InitialProperty,
+            Failure::Property(..) => TraceFailure::ActionProperty(parent),
+        };
+        self.recovered(&path, failure)
     }
 
-    /// [`Self::recovered`]'s walk over `path`
-    fn recover(&self, path: &[Step]) -> R<()> {
-        let (m, prog) = (self.m, self.prog);
-        let Some((first, _)) = path.split_first() else {
-            return Ok(());
+    /// Only TLC's own walk can change the registers and print stream
+    fn recovered(&self, path: &[Step], failure: TraceFailure) -> R<tr::DecidedRecovery> {
+        let plan = tr::plan_trace_recovery(&tr::RecoveryContext {
+            mode: if self.cont.is_some() {
+                CheckMode::Continue
+            } else {
+                CheckMode::Bfs
+            },
+            storage: tr::StorageMode::Exact,
+            engine_states: tr::StateSource::HeldState,
+            features: tr::SpecFeatures {
+                symmetry: !self.perms.is_empty(),
+                view: self.prog.view.is_some(),
+                constraint: self.prog.user_conjuncts != 0,
+                action_constraint: self.prog.user_action_constraints != 0,
+            },
+            failure,
+            display: tr::TraceDisplayPolicy::Full,
+        });
+        let m = self.m;
+        let level = m.level.get();
+        let next_level = m.next_level.get();
+        let writes = m.reg_writes.get();
+        let prints = m.prints.borrow().len();
+        let pass = || {
+            let result = self.recover(path, &plan);
+            m.level.set(level);
+            m.next_level.set(next_level);
+            result
         };
+        let first = pass()?;
+        let second = match plan.passes() {
+            RecoveryPasses::Once => PassEvidence::NOT_REQUIRED,
+            RecoveryPasses::Twice(_) => pass()?,
+        };
+        let effects = if writes == m.reg_writes.get() && prints == m.prints.borrow().len() {
+            tr::EffectEvidence::NoEffects
+        } else {
+            tr::EffectEvidence::ReplayedAsTlc
+        };
+        let decided = tr::decide_recovery(
+            &plan,
+            tr::RecoveryObservation {
+                path: tr::PathEvidence::SearchStates,
+                effects,
+                first,
+                second,
+            },
+        );
+        match decided.outcome() {
+            TraceRecoveryOutcome::Succeeded => Ok(decided),
+            TraceRecoveryOutcome::FailedLikeTlc(f)
+                if f.phase() == RecoveryPhase::FinalActionRebuild
+                    && f.kind() == tr::RecoveryFailureKind::EvalFault =>
+            {
+                Ok(decided)
+            }
+            TraceRecoveryOutcome::FailedLikeTlc(f) => {
+                Err(recovery(&format!("a failed recovery ({:?})", f.kind())))
+            }
+            TraceRecoveryOutcome::Unresolved(why) => {
+                Err(recovery(&format!("an unresolved trace ({why:?})")))
+            }
+        }
+    }
+
+    fn recover(&self, path: &[Step], plan: &tr::RecoveryPlan) -> R<PassEvidence> {
+        let (m, prog) = (self.m, self.prog);
+        let mut evidence = PassEvidence::NOT_REQUIRED;
+        if !plan.tlc_evaluates() {
+            return Ok(evidence);
+        }
+        let first = path.first().ok_or_else(|| recovery("an empty path"))?;
+        if prog.uses_random_search && self.cont.is_some() {
+            return Err(recovery("a random draw during continued search"));
+        }
         let mut buf = vec![None; prog.vars.len()];
-        // When Init drew from unseeded randomness (e.g. RandomSubset in Init) and there is no
-        // VIEW/SYMMETRY aliasing, re-evaluating Init would draw fresh values; TLC keeps the
-        // initial state itself and only walks Next steps from it.
-        if !(m.drew.get() && prog.view.is_none() && self.perms.is_empty()) {
-            let (want, want_norm) = self.key_and_state(&first.0, 1).map_err(recovered_fault)?;
-            let want_state = want_norm.as_ref().unwrap_or(&first.0);
+        let expanded = path.len() - usize::from(plan.performs(RecoveryPhase::FinalActionRebuild));
+        let stored = |step: &Step| {
+            step.3
+                .clone()
+                .unwrap_or_else(|| Value::tuple(Items::small_shared(step.0.clone())))
+        };
+        // TLC fingerprints each state it generates recovering one, but only once it built
+        // them all, an action at a time, so where the VIEW writes a register as the walk
+        // keys one, the writes come in another order than TLC's, which -continue keeps
+        let keyed = |t: &List<Value>, level: u64, problem: &mut Option<&'static str>| {
+            let before = m.reg_writes.get();
+            let key = self.key_and_state(t, level);
+            if m.reg_writes.get() != before {
+                *problem = Some("a VIEW that writes a register");
+            }
+            key
+        };
+        if plan.performs(RecoveryPhase::PrefixRecovery) {
+            let want = stored(first);
+            let want_state = &first.0;
             let mut problem: Option<&'static str> = None;
             let mut found = false;
             m.level.set(0);
             let res = {
                 let (problem, found) = (&mut problem, &mut found);
+                // TLC's `getInitStates` generates every initial state, fingerprinting none
+                // past the match
                 let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                    if *found {
+                        return Ok(true);
+                    }
                     let t = t.to_list();
-                    let (key, norm_t) = self.key_and_state(&t, 1)?;
+                    let (key, norm_t) = keyed(&t, 1, problem)?;
                     m.level.set(0);
+                    if problem.is_some() {
+                        return Ok(false);
+                    }
                     if key != want {
                         return Ok(true);
                     }
                     let effective = norm_t.as_ref().unwrap_or(&t);
                     if effective != want_state {
                         *problem = Some("an earlier initial state that fingerprints alike");
+                        return Ok(false);
                     }
                     *found = true;
-                    Ok(false)
+                    Ok(true)
                 };
                 let mut sink = Sink::new(&mut emit);
                 enumerate_init(m, self.init, &mut buf, &mut sink, None)
@@ -5770,31 +5940,52 @@ impl<'m, 'p> Search<'m, 'p> {
                 return Err(recovery(p));
             }
             if !found {
-                return Err(recovery("an initial state Init does not give again"));
+                evidence.prefix =
+                    StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingInitialState);
+                return Ok(evidence);
             }
+            evidence.prefix = StepEvidence::Clean;
         }
         let start: Rc<str> = Rc::from("Next");
         let cap = prog.max_set_size;
         for (j, pair) in path.windows(2).enumerate() {
-            let ((from, ..), (to, label, _)) = (&pair[0], &pair[1]);
+            let ((from, ..), (to, label, ..)) = (&pair[0], &pair[1]);
             let depth = j as u64 + 1;
-            let (want, want_norm) = self.key_and_state(to, depth + 1).map_err(recovered_fault)?;
-            let want_state = want_norm.as_ref().unwrap_or(to);
+            // Tool.getState(t, s) compares the held final successor by equality
+            let held = j + 2 > expanded;
+            // either side may still hold lazy sets, especially under VIEW or after pruning
+            let listed = |state: &List<Value>| {
+                Value::tuple(Items::small_shared(state.clone()))
+                    .normalized_for_fingerprint(m.budget())
+                    .map_err(recovered_fault)
+            };
+            let mut problem = None;
+            let want = if held {
+                listed(to)?
+            } else if j + 2 == expanded {
+                keyed(to, depth + 1, &mut problem)
+                    .map_err(recovered_fault)?
+                    .0
+            } else {
+                stored(&pair[1])
+            };
             // the action the match is in, once found
             let mut matched: Option<u64> = None;
             let mut action: Option<(u64, u64)> = None;
-            let mut problem: Option<&'static str> = None;
+            let boundary = Cell::new(None);
             m.level.set(depth);
             if prog.uses_random_search {
                 m.seed_state_rng(from);
             }
             let res = {
                 let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
+
                 let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
                     let split = act.split();
                     if matched.is_some_and(|s| s != split) {
                         return Ok(false);
                     }
+
                     let count = match action {
                         Some((s, n)) if *s == split => {
                             *n += 1;
@@ -5813,27 +6004,39 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Ok(true);
                     }
                     let t = t.to_list();
-                    let saved_rng = prog.uses_random_search.then(|| m.rng_state());
-                    let key_res = self.key_and_state(&t, depth + 1);
-                    if let Some(r) = saved_rng {
-                        m.set_rng_state(r);
-                    }
-                    let (key, norm_t) = key_res?;
-                    m.level.set(depth);
-                    if key == want {
-                        let named = label
-                            .as_ref()
-                            .is_some_and(|l| l.name == act.name && l.args == act.label().args);
-                        let effective = norm_t.as_ref().unwrap_or(&t);
-                        if effective != want_state || !named {
-                            *problem = Some("an earlier successor that fingerprints alike");
+                    let same_state = if held {
+                        if listed(&t)? != want {
+                            return Ok(true);
+                        }
+                        true
+                    } else {
+                        let saved_rng = prog.uses_random_search.then(|| m.rng_state());
+                        let key_res = keyed(&t, depth + 1, problem);
+                        if let Some(r) = saved_rng {
+                            m.set_rng_state(r);
+                        }
+                        let (key, norm_t) = key_res?;
+                        m.level.set(depth);
+                        if problem.is_some() {
                             return Ok(false);
                         }
-                        *matched = Some(split);
+                        if key != want {
+                            return Ok(true);
+                        }
+                        norm_t.as_ref().unwrap_or(&t) == to
+                    };
+                    let named = label
+                        .as_ref()
+                        .is_some_and(|l| l.name == act.name && l.args == act.label().args);
+                    if !same_state || !named {
+                        *problem = Some("an earlier successor that fingerprints alike");
+                        return Ok(false);
                     }
+                    *matched = Some(split);
+                    boundary.set(Some(split));
                     Ok(true)
                 };
-                let mut sink = Sink::new(&mut emit);
+                let mut sink = Sink::Recovery(&boundary, &mut emit);
                 enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
             };
             buf.iter_mut().for_each(|x| *x = None);
@@ -5845,16 +6048,39 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Err(f.fault);
                     }
                 }
+                // a constraint fault already fixed the exit before TLC prints its trace
+                Err(f)
+                    if held
+                        && matches!(f.fault, Fault::Assert(_))
+                        && matches!(
+                            plan.context().failure,
+                            TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(_))
+                        )
+                        && plan.context().mode == CheckMode::Bfs =>
+                {
+                    evidence.final_step =
+                        StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::EvalFault);
+                    return Ok(evidence);
+                }
                 Err(f) => return Err(recovered_fault(f.fault)),
             }
             if let Some(p) = problem {
                 return Err(recovery(p));
             }
+            let step = if held {
+                &mut evidence.final_step
+            } else if j + 2 == expanded {
+                &mut evidence.last_state
+            } else {
+                &mut evidence.prefix
+            };
             if matched.is_none() {
-                return Err(recovery("a successor Next does not give again"));
+                *step = StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingTransition);
+                return Ok(evidence);
             }
+            *step = StepEvidence::Clean;
         }
-        Ok(())
+        Ok(evidence)
     }
 
     /// The first successor of `from` Next generates in kept node `to`'s view under the VIEW,
@@ -6091,7 +6317,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
         let rows: Vec<Row<'_>> = path
             .iter()
-            .map(|(s, label, pruned)| Row {
+            .map(|(s, label, pruned, _)| Row {
                 vars: s.iter().map(Some).collect(),
                 label: label.as_ref(),
                 pruned: *pruned,
@@ -6228,6 +6454,7 @@ impl<'m, 'p> Search<'m, 'p> {
             "violation": {"kind": kind, "name": name},
         }));
         Ok(Trace {
+            recovery: None,
             text: text.trim_end().to_string(),
             json,
         })
@@ -6458,6 +6685,14 @@ fn recovery(what: &str) -> Fault {
     Fault::unsupported(format!(
         "{what} where TLC recovers the counterexample's states from their fingerprints"
     ))
+}
+
+fn expanded(states: usize) -> ExpandedState {
+    if states <= 1 {
+        ExpandedState::Initial
+    } else {
+        ExpandedState::Reached
+    }
 }
 
 /// The refusal of a trace whose recovery raised `f`, which TLC raises recovering it too

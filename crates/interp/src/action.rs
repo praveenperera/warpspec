@@ -167,6 +167,11 @@ pub(crate) enum Sink<'s> {
     /// Each successor, every variable assigned: the next state, the action's name, and what
     /// the enumeration asked of its CONSTRAINT
     Succ(&'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>),
+    /// Finish the matching action without entering another action during TLC recovery
+    Recovery(
+        &'s std::cell::Cell<Option<u64>>,
+        &'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>,
+    ),
     /// Each ENABLED witness: the successor as far as the action assigned it, which TLC's
     /// `enabled` takes whatever it left unassigned
     Witness(&'s mut dyn FnMut(St<'_>) -> R<bool>),
@@ -362,6 +367,7 @@ pub(crate) fn enumerate_named<'p>(
     start: &str,
     sink: &mut Sink<'_>,
 ) -> Result<u64, NextFault> {
+    let recovering = matches!(sink, Sink::Recovery(..));
     let mut e = Enum {
         m,
         s: St::Full(s),
@@ -371,11 +377,7 @@ pub(crate) fn enumerate_named<'p>(
         failed_in: None,
         failed_split: None,
         partial: None,
-        early: m
-            .prog
-            .conjuncts
-            .first()
-            .is_some_and(|c| c.early.is_some())
+        early: (!recovering && m.prog.conjuncts.first().is_some_and(|c| c.early.is_some()))
             .then_some(Known::NONE),
         fork: None,
         skipping: false,
@@ -916,7 +918,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.m.next_level.set(Some(self.m.level.get() + 1));
                 return Ok(true);
             }
-            Sink::Succ(emit) => emit,
+            Sink::Succ(emit) | Sink::Recovery(_, emit) => emit,
         };
         let Some(t) = Succ::complete(self.next) else {
             let missing: Vec<&str> = self
@@ -985,6 +987,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     fn go(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        if let Sink::Recovery(matched, _) = &self.sink
+            && matched.get().is_some_and(|split| split != act.split)
+        {
+            return Ok(false);
+        }
         let r = self.step(e, env, k, act);
         if r.is_err() && self.failed_in.is_none() {
             self.failed_in = Some(act.name.clone());

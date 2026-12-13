@@ -206,6 +206,8 @@ pub enum StopReason {
     Usage,
     /// Runner requires `--skip-liveness` for the requested mode/model.
     NeedSkipLiveness,
+    /// The model cannot establish how TLC recovers the trace
+    TraceRecovery,
     /// Any other runner error.
     RunnerError,
 }
@@ -228,6 +230,7 @@ impl StopReason {
             Self::Capacity(CapacityKind::CandidateOverflow) => "capacity_candidate_overflow",
             Self::Usage => "usage",
             Self::NeedSkipLiveness => "need_skip_liveness",
+            Self::TraceRecovery => "trace_recovery",
             Self::RunnerError => "runner_error",
         }
     }
@@ -248,6 +251,7 @@ impl StopReason {
             "capacity_candidate_overflow" => Some(Self::Capacity(CapacityKind::CandidateOverflow)),
             "usage" => Some(Self::Usage),
             "need_skip_liveness" => Some(Self::NeedSkipLiveness),
+            "trace_recovery" => Some(Self::TraceRecovery),
             "runner_error" => Some(Self::RunnerError),
             _ => None,
         }

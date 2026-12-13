@@ -646,7 +646,6 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         // an invariant that fails to evaluate on an initial state stops TLC as it computes
         // them, which the `_POSSIBLE` replay orders against them
         initial_invariant_error(&mut draft, &mut verdict);
-        resolve_unknown_stop(&mut draft, &mut verdict);
         let mut trace_output = opts.trace_output.clone();
         // the counterexample files not yet written, which TLC writes among the command
         // line's POSTCONDITIONs
@@ -673,6 +672,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             pending = Some(Vec::new());
             verdict = Verdict::Stopped(stop);
         }
+        resolve_unknown_stop(&mut draft, &mut verdict);
         if let Some(stop) =
             unsettled_replay(&draft, &verdict).or_else(|| unsettled_error_class(&draft, &verdict))
         {
@@ -1145,10 +1145,9 @@ fn unsettled_level(draft: &mut Draft, verdict: &mut Verdict) -> String {
     failed
 }
 
-/// Refuses a breadth-first stop when warpspec cannot match TLC's stop, cannot give TLC's
-/// totals at it, or cannot tell whether TLC fails rebuilding its counterexample's last step,
-/// before trace formatting, trace dumps, or postconditions run on a verdict TLC does not make
-fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
+/// Whether this breadth-first stop must be refused because warpspec cannot match TLC's stop,
+/// cannot give TLC's totals at it, or cannot tell whether TLC fails rebuilding its trace
+fn unknown_stop(draft: &Draft, verdict: &Verdict) -> Option<(bool, String)> {
     let unknown = draft
         .rebuild
         .as_ref()
@@ -1158,24 +1157,31 @@ fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
     let why = match (&draft.stopped_bfs, unknown) {
         (Some(StopTotals::Unknown(why)), _) => Some(why.clone()),
         (_, Some(crate::outcome::TraceRebuild::RecoverUnknown)) => Some(
-            "whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"
+            "whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints initial states or successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"
                 .to_string(),
         ),
         (_, Some(_)) => Some(
             "whether TLC fails rebuilding the counterexample's last step is not known".to_string(),
         ),
         _ => None,
-    };
-    let Some(why) = why else {
-        return;
-    };
+    }?;
     let action_prop = matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action");
     if (!unknown_rebuild && verdict.stats().is_some() && !action_prop)
         || draft.mode != Mode::Exhaustive
         || matches!(verdict, Verdict::Stopped(_) | Verdict::EncodingLimit(_))
     {
-        return;
+        return None;
     }
+    Some((unknown_rebuild, why))
+}
+
+/// Refuses a breadth-first stop when warpspec cannot match TLC's stop, cannot give TLC's
+/// totals at it, or cannot tell whether TLC fails rebuilding its counterexample's last step,
+/// before trace formatting, trace dumps, or postconditions run on a verdict TLC does not make
+fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
+    let Some((unknown_rebuild, why)) = unknown_stop(draft, verdict) else {
+        return;
+    };
     let found = crate::report::describe(verdict);
     let found = found.strip_prefix("Error: ").unwrap_or(&found);
     let message = if unknown_rebuild {
@@ -1239,10 +1245,17 @@ fn after_search(
     if !ctx.unsettled && crate::explain::applies(verdict, tlc_ints) {
         crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
-    resolve_unknown_stop(draft, verdict);
-    if matches!(verdict, Verdict::Stopped(_)) {
-        return Ok(());
-    }
+    // tier 0 already evaluated `_POSSIBLE` predicates during its search in TLC's order, so it
+    // needs no search-time witness replay (only post-search finalizers when TLC runs them)
+    let needs_witness_replay = log.is_some() && draft.possible_registers.is_none();
+    let stop_unknown = unknown_stop(draft, verdict).is_some();
+    let plan = crate::postcondition::Plan::for_run(
+        draft.mode,
+        verdict,
+        needs_witness_replay,
+        ctx.postconditions,
+        draft.rebuild.is_some() || stop_unknown,
+    );
     if raised.is_some() {
         // TLC's simulator checks each successor's INVARIANTs, and the `[][A]_v` conjuncts of
         // its PROPERTIES unless --skip-liveness, before the constraints
@@ -1252,19 +1265,10 @@ fn after_search(
             || (!opts.generator.skip_liveness && !cfg.properties.is_empty());
         simulated_constraint_error(raised, successor_checks)?;
     }
-    // tier 0 already evaluated `_POSSIBLE` predicates during its search in TLC's order, so it
-    // needs no search-time witness replay (only post-search finalizers when TLC runs them)
-    let needs_witness_replay = log.is_some() && draft.possible_registers.is_none();
-    let plan = crate::postcondition::Plan::for_run(
-        draft.mode,
-        verdict,
-        needs_witness_replay,
-        ctx.postconditions,
-        draft.rebuild.is_some(),
-    );
-    // search-time `_POSSIBLE` witness replay runs before trace formatting and post-search
-    // finalizers whenever post-search finalizers are skipped (e.g. a trace rebuild error or
-    // search error), so a rebuild error never hides an earlier `_POSSIBLE` stop
+    // search-time `_POSSIBLE` witness replay runs before trace formatting, unknown-rebuild
+    // refusal, and post-search finalizers whenever post-search finalizers are skipped (e.g. a
+    // trace rebuild error, an unknown rebuild/stop, or a search error), so a rebuild problem
+    // never hides an earlier `_POSSIBLE` stop
     let preempted = match plan {
         crate::postcondition::Plan::WitnessOnly(scope) => {
             crate::postcondition::replay_witnesses(check, scope, log, draft, verdict)?
@@ -1274,6 +1278,10 @@ fn after_search(
         }
     };
     if ctx.unsettled || preempted {
+        return Ok(());
+    }
+    resolve_unknown_stop(draft, verdict);
+    if matches!(verdict, Verdict::Stopped(_)) {
         return Ok(());
     }
     let alias = crate::alias::configured(&check.cfg);

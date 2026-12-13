@@ -1315,7 +1315,9 @@ pub fn stage(
         .as_ref()
         .is_some_and(|stop| crate::outcome::gpu_capacity_invalidates_verdict(&model.meta, stop));
     // and so does an invariant's error whose exit TLC's replay of the step decides
-    let ambiguous = crate::cuda::same_level(&verdict, level_overflow)
+    let ambiguous = (opts.generator.max_set_size.is_some()
+        && gpu_trace::settled_by_trace(&verdict))
+        || crate::cuda::same_level(&verdict, level_overflow)
         || gpu_trace::replay_unsettled(&verdict, opts.simulate.is_some())
         || ran
             .stop
@@ -1323,7 +1325,7 @@ pub fn stage(
             .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop));
     let settles = if overflow_unsettled {
         crate::cuda::Settles::CpuAfterOverflow
-    } else if ambiguous || gpu_trace::first_failure_unsettled(&model.meta, &verdict) {
+    } else if ambiguous || gpu_trace::settled_by_trace(&verdict) {
         crate::cuda::Settles::Cpu
     } else {
         crate::cuda::Settles::Gpu
@@ -1348,7 +1350,7 @@ pub fn stage(
         .stop
         .as_ref()
         .and_then(|stop| gpu_trace::failure(&model.meta, &verdict, stop))
-        .filter(|_| opts.traces(gpu_trace::settled_by_trace(&model.meta, &verdict)));
+        .filter(|_| opts.traces(gpu_trace::settled_by_trace(&verdict)));
     // --tlc-ints tells TLC's integer overflow from the trace's last state, which only the CPU
     // runner's trace gives, so the check goes on there
     if failed == Some(Failure::Overflow) && opts.generator.ints == crate::generator::Ints::Tlc {
@@ -1389,9 +1391,7 @@ pub fn stage(
             // only a search in TLC's order tells which failed invariant TLC meets first, and
             // so the verdict and its exit code, which the CPU runner's settles past any trace
             // limit, as CUDA's check does
-            Err(NoTrace::Final(note))
-                if gpu_trace::first_failure_unsettled(&model.meta, &verdict) =>
-            {
+            Err(NoTrace::Final(note)) if gpu_trace::settled_by_trace(&verdict) => {
                 note_to(report, opts, gpu_trace::settled_on_cpu(&note));
                 return Ok(to_cpu_trace(verdict));
             }

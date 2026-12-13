@@ -66,12 +66,41 @@
 
 use crate::check_order::CheckMode;
 
+/// The slot interface available to a trace walker. A missing callback cannot
+/// prove that no pruned successor failed a check
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceSlots {
+    /// Only kept successors and failed builds
+    Kept,
+    /// Also report failures on pruned successors
+    WithPruned,
+}
+
+impl TraceSlots {
+    /// Parse the lowered interface before a trace adapter emits or executes a walk
+    pub const fn from_model(
+        checks: bool,
+        lowered: bool,
+        callback: bool,
+    ) -> Result<Self, &'static str> {
+        match (checks && lowered, callback) {
+            (true, false) => Err("trace recovery needs the missing pruned successor callback"),
+            (_, true) if lowered => Ok(Self::WithPruned),
+            _ => Ok(Self::Kept),
+        }
+    }
+
+    /// The mask and shift used by each slot walker, including the zero-count sentinel
+    pub const PACKING: (u32, u32) = (crate::OUTCOME_MASK, crate::COUNT_SHIFT);
+}
+
 /// How the fingerprint set of a warpspec search stores the states it has seen. It is part of
 /// the context so every storage meets the same plan: nothing TLC's recovery takes depends on
 /// it, and how the engine comes by the trace's states is [`StateSource`]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StorageMode {
     /// The exact set, holding each state
+    #[default]
     Exact,
     /// `--compact`, holding fingerprints only
     Compact,
@@ -1072,6 +1101,25 @@ pub struct DecidedRecovery {
 }
 
 impl DecidedRecovery {
+    /// Apply a display limit after recovery without changing the evidence or outcome
+    pub const fn emission_for(
+        mut self,
+        display: TraceDisplayPolicy,
+        past_limit: bool,
+    ) -> TraceEmission {
+        self.plan.context.display = display;
+        if past_limit
+            && matches!(display, TraceDisplayPolicy::Truncated)
+            && matches!(
+                self.path,
+                PathEvidence::SearchStates | PathEvidence::TlcRecoveredStates
+            )
+        {
+            self.path = PathEvidence::OverTraceLimit;
+        }
+        trace_emission(&self)
+    }
+
     /// The plan the outcome was decided under
     pub const fn plan(&self) -> RecoveryPlan {
         self.plan
@@ -1545,6 +1593,19 @@ mod tests {
             },
             TraceDisplayPolicy::Omitted => TraceEmission::Suppressed,
         }
+    }
+
+    #[test]
+    fn a_lowered_check_needs_its_callback() {
+        assert_eq!(
+            TraceSlots::from_model(true, true, true),
+            Ok(TraceSlots::WithPruned)
+        );
+        assert!(TraceSlots::from_model(true, true, false).is_err());
+        assert_eq!(
+            TraceSlots::from_model(false, false, false),
+            Ok(TraceSlots::Kept)
+        );
     }
 
     #[test]

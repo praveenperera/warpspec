@@ -578,8 +578,8 @@ pub enum TraceRebuild {
     /// could pass TLC's trace-rebuild cap)
     Unknown,
     /// Whether TLC recovers an earlier state of the trace by its fingerprint is unknown: under
-    /// VIEW or SYMMETRY it fingerprints a pruned successor the search never did, or Next
-    /// generates more successors there than TLC's `StateVec` cap
+    /// VIEW or SYMMETRY it fingerprints a pruned initial state or successor the search never
+    /// did, or Next generates more successors there than TLC's `StateVec` cap
     RecoverUnknown,
 }
 
@@ -625,6 +625,26 @@ impl ExpandFrom {
     pub(crate) fn now<P: Spec>() -> Self {
         Self(writes_registers::<P>().then(crate::rt::snapshot))
     }
+
+    /// `f`, which expands a state again, run from these registers and printing nothing: a
+    /// register the expansion wrote is read again as it read it, and writes on where it
+    /// wrote, so a slot reads what a sibling before it wrote. The registers are left as they
+    /// were before
+    pub(crate) fn again<T>(&self, f: impl FnOnce() -> T) -> T {
+        let after = self.0.as_ref().map(|r| {
+            let after = crate::rt::snapshot();
+            crate::rt::restore(r);
+            after
+        });
+        let was = crate::rt::mute(if after.is_some() { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+        crate::rt::expand_begin();
+        let out = f();
+        crate::rt::mute(was);
+        if let Some(r) = &after {
+            crate::rt::restore(r);
+        }
+        out
+    }
 }
 
 /// Whether the build that overflowed from `s`, the first in Next's order, is a successor TLC
@@ -642,21 +662,8 @@ pub(crate) fn overflow_counts<P: Spec>(s: &P::St, from: &ExpandFrom) -> bool {
 /// The build that overflowed from `s`, the first in Next's order, found by expanding `s` again
 /// as [`overflow_counts`] does
 pub(crate) fn overflow_build<P: Spec>(s: &P::St, from: &ExpandFrom) -> Option<OverflowAction> {
-    let after = from.0.as_ref().map(|r| {
-        let after = crate::rt::snapshot();
-        crate::rt::restore(r);
-        after
-    });
-    // writes on where the expansion wrote, so a slot reads what a sibling before it wrote, as
-    // `trace::overflow_from` names the action of a behavior's last state
-    let was = crate::rt::mute(if after.is_some() { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::expand_begin();
-    let action = P::overflow_action(s, crate::trace::PrunedChecks::Unchecked);
-    crate::rt::mute(was);
-    if let Some(r) = &after {
-        crate::rt::restore(r);
-    }
-    action
+    // as `trace::overflow_from` names the action of a behavior's last state
+    from.again(|| P::overflow_action(s, crate::trace::PrunedChecks::Unchecked))
 }
 
 /// Whether TLC counts the build `action` names as generated before it fails
@@ -1095,6 +1102,8 @@ pub struct Stopped {
     /// first, so `warpspec check` settles it with a wider layout
     pub other: u64,
     pub trace: Option<trace::Rendered>,
+    /// Private path for the CLI to compare when public trace output is suppressed
+    pub(crate) verification_trace: Option<Value>,
     /// How the successor that stopped an overflow failed, when no trace names it
     pub fault: Option<Failed>,
     /// What the run measured before it stopped, printed with the trace: a simulation's seed
@@ -1220,7 +1229,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
             // `traced` settles where TLC meets an invariant's failure
             let raised_on = if matches!(cause, Cause::Invariant { .. }) { RaisedOn::Unknown } else { RaisedOn::Kept };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default() }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, verification_trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default() }))
         }
         None => check_err(err),
     }
@@ -1443,6 +1452,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
             Err(Report::new(Stopped {
                 cause,
                 other: (stop.fail.err & !SPEC_ERRORS) | beside,
+                verification_trace: None,
                 trace: None,
                 fault: None,
                 summary: None,
@@ -1668,6 +1678,7 @@ pub(crate) fn settles_first_failure<P: Spec>(checks: trace::PrunedChecks) -> boo
 /// successor: whether the run checks deadlock and the `PROPERTY`'s `[][A]_v` conjuncts
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReplayArgs {
+    pub storage: warpspec_abi::trace_recovery::StorageMode,
     pub deadlock: bool,
     pub action_props: bool,
 }
@@ -1675,7 +1686,7 @@ pub(crate) struct ReplayArgs {
 impl ReplayArgs {
     /// The run's, from its arguments
     pub(crate) fn of<P: Spec>(args: &GenArgs) -> Self {
-        Self { deadlock: args.deadlock::<P>(), action_props: !args.skip_liveness && P::meta().live.on && !P::meta().live.action.is_empty() }
+        Self { storage: warpspec_abi::trace_recovery::StorageMode::Exact, deadlock: args.deadlock::<P>(), action_props: !args.skip_liveness && P::meta().live.on && !P::meta().live.action.is_empty() }
     }
 }
 
@@ -1758,42 +1769,68 @@ pub(crate) fn traced<P: Spec>(
         Cause::Invariant { failure, .. } => Some(failure),
         _ => None,
     };
-    if !t.no_trace {
+    {
+        use warpspec_abi::trace_recovery::TraceEmission;
         let found = if let Some(path) = settled_path {
             path
         } else if let Some(item) = stop.init_item
             && matches!(stop.cause, Cause::Invariant { .. })
         {
-            if t.trace_limit == 0 {
-                Err(eyre!(
-                    "the trace search reached its --trace-limit of 0 states; raise --trace-limit or pass --no-trace"
-                ))
-            } else {
-                Ok(match item {
-                    crate::init_order::Item::Kept(i) => trace::Path {
-                        target: stop.cause.target_for(stop.raised_on),
-                        states: vec![P::init()[i]],
-                        slots: Vec::new(),
-                        end: Some(0),
-                        pruned: None,
-                        recover: Vec::new(),
-                    },
-                    crate::init_order::Item::Pruned(j) => trace::pruned_init(stop.cause.target_for(stop.raised_on), j),
-                })
-            }
+            Ok(match item {
+                crate::init_order::Item::Kept(i) => trace::Path {
+                    target: stop.cause.target_for(stop.raised_on),
+                    states: vec![P::init()[i]],
+                    slots: Vec::new(),
+                    end: Some(0),
+                    pruned: None,
+                    recover: Vec::new(),
+                },
+                crate::init_order::Item::Pruned(j) => trace::pruned_init(stop.cause.target_for(stop.raised_on), j),
+            })
         } else {
-            exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, threads, t.trace_limit))
+            exploring_again::<P, _>(threads, |threads| {
+                trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, threads, t.trace_limit)
+            })
         };
-        // TLC recovers the states before the last step by fingerprint, before it prints any
-        // of them or meets the last step
-        if let Ok(p) = &found
-            && !p.fingerprint_steps().iter().all(|r| r.clean(t.max_set_size))
-        {
-            stop.rebuild = Some(TraceRebuild::RecoverUnknown);
-        }
-        match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
-            Ok(r) => stop.trace = Some(r),
-            Err(e) => eprintln!("no counterexample trace: {e}"),
+        let retry =
+            found.as_ref().is_err_and(|e| matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))));
+        let evidence = if retry && t.trace_limit < trace::RECOVERY_LIMIT {
+            exploring_again::<P, _>(threads, |n| {
+                trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, n, trace::RECOVERY_LIMIT)
+            })
+        } else {
+            found
+        };
+        match evidence {
+            Ok(p) => {
+                let decision = trace::decide::<P>(
+                    &p,
+                    inv,
+                    t,
+                    trace::SearchRecovery::Bfs(stop.rebuild, replay.storage),
+                );
+                match decision.emission_for(decision.plan().context().display, retry || t.trace_limit == 0) {
+                    TraceEmission::StopUnresolved(_) if stop.rebuild != Some(TraceRebuild::Unknown) => {
+                        stop.rebuild = Some(TraceRebuild::RecoverUnknown)
+                    }
+                    TraceEmission::StopUnresolved(_) if t.no_trace || retry || t.trace_limit == 0 => {
+                        // the CLI compares the path even when the user hides the trace
+                        let mut rendered = trace::render::<P>(&p, inv, checks)?;
+                        stop.verification_trace = Some(rendered.json["trace"].take());
+                    }
+                    TraceEmission::Suppressed => {}
+                    TraceEmission::LimitNotice => {
+                        eprintln!("no counterexample trace: the trace search passed --trace-limit ({})", t.trace_limit)
+                    }
+                    _ => stop.trace = Some(trace::render::<P>(&p, inv, checks)?),
+                }
+            }
+            Err(e) => {
+                stop.rebuild = Some(TraceRebuild::RecoverUnknown);
+                if !t.no_trace {
+                    eprintln!("no counterexample trace: {e}");
+                }
+            }
         }
     }
     // the exit code tells a false Assert and an evaluation error from an overflow, so a run
@@ -4814,12 +4851,12 @@ impl WithModel for CpuBfs<'_> {
             SafetyPlan::Spill(nb, cfg) => {
                 let run = SpillSearch { inline: args.inline, threads, tables: crate::spill::cpu::Tables { slots: level, buckets: nb }, cfg: &cfg, ck, deadlock: args.deadlock::<P>(), gate };
                 let run = P::narrow(run).unwrap_or_else(|| Err(fp128_refused("the spill tier (--compact with --spill)")));
-                traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads, ReplayArgs::of::<P>(args))
+                traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads, ReplayArgs { storage: warpspec_abi::trace_recovery::StorageMode::Spill, ..ReplayArgs::of::<P>(args) })
             }
             SafetyPlan::Compact(nb) => {
                 let run = CompactSearch { inline: args.inline, threads, slots: level, nb, ck, deadlock: args.deadlock::<P>(), gate };
                 let run = P::narrow(run).unwrap_or_else(|| Err(fp128_refused("the compact set (--compact)")));
-                traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads, ReplayArgs::of::<P>(args))
+                traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads, ReplayArgs { storage: warpspec_abi::trace_recovery::StorageMode::Compact, ..ReplayArgs::of::<P>(args) })
             }
             SafetyPlan::Plain(sizing) => {
                 let run = match cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>(), props) {
@@ -6244,8 +6281,8 @@ pub mod gpu {
 
             // the kernels flag deadlocks as the cfg says; --no-deadlock masks them out on the host
             match (compact, spill.config()?) {
-                (Some(nb), Some(cfg)) => ptx_for::<P>().and_then(|ptx| traced::<P>(crate::spill::gpu::run::<P>(ptx, args.inline, slots, frontier, cands, levels, nb, &cfg, args.deadlock::<P>()), t, checks, threads, ReplayArgs::of::<P>(args))),
-                (Some(nb), None) => ptx_for::<P>().and_then(|ptx| traced::<P>(compact_of::<P>(ptx, args.inline, slots, frontier, cands, levels, nb, args.deadlock::<P>()), t, checks, threads, ReplayArgs::of::<P>(args))),
+                (Some(nb), Some(cfg)) => ptx_for::<P>().and_then(|ptx| traced::<P>(crate::spill::gpu::run::<P>(ptx, args.inline, slots, frontier, cands, levels, nb, &cfg, args.deadlock::<P>()), t, checks, threads, ReplayArgs { storage: warpspec_abi::trace_recovery::StorageMode::Spill, ..ReplayArgs::of::<P>(args) })),
+                (Some(nb), None) => ptx_for::<P>().and_then(|ptx| traced::<P>(compact_of::<P>(ptx, args.inline, slots, frontier, cands, levels, nb, args.deadlock::<P>()), t, checks, threads, ReplayArgs { storage: warpspec_abi::trace_recovery::StorageMode::Compact, ..ReplayArgs::of::<P>(args) })),
                 (None, Some(_)) => bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
                 (None, None) => ptx_for::<P>().and_then(|ptx| traced::<P>(bfs_of::<P>(ptx, args.inline, slots, frontier, levels, args.deadlock::<P>()), t, checks, threads, ReplayArgs::of::<P>(args))),
             }

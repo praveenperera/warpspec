@@ -3407,8 +3407,7 @@ fn trace_module(m: &Model, families: bool) -> String {
             )
         }
     };
-    let mask = warpspec_abi::OUTCOME_MASK;
-    let shift = warpspec_abi::COUNT_SHIFT;
+    let (mask, shift) = warpspec_abi::trace_recovery::TraceSlots::PACKING;
     let pruned_build = if families {
         format!(
             "let mut it = [0u64; super::FAM];\n                loop {{\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    let code = if r & {mask} == super::CONSTRAINED {{ super::pruned(s, k, &from) }} else {{ 0 }};\n                    if code != 0 {{\n                        f(k, code, &from);\n                    }}\n                    if super::cursor_done(&it) {{\n                        break;\n                    }}\n                }}"

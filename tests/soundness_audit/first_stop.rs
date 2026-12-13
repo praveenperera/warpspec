@@ -460,7 +460,7 @@ fn an_error_in_next_counts_where_tlc_meets_it() {
 }
 
 #[test]
-fn an_error_rebuilding_the_last_step_keeps_the_verdict() {
+fn ambiguous_slots_stop_before_printing_the_last_step() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     for (name, tla, cfg) in [
@@ -477,39 +477,19 @@ fn an_error_rebuilding_the_last_step_keeps_the_verdict() {
     ] {
         for b in BACKENDS {
             let (code, v) = check(d, name, tla, cfg, b);
-            assert_eq!(code, Some(12), "{b} {name}: {v}");
-            assert_eq!(v["violation"]["property"], "I", "{b} {name}: {v}");
-            assert_eq!(xs(&v), [json!(0), json!(1)], "{b} {name}: {v}");
-            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b} {name}: {v}");
+            assert_eq!(code, Some(1), "{b} {name}: {v}");
+            assert_eq!(v["result"], "stopped", "{b} {name}: {v}");
+            assert_eq!(v["runner"]["trace_rebuild"], "unknown", "{b} {name}: {v}");
             assert_eq!(v["postcondition"], Value::Null, "{b} {name}: {v}");
 
             let dump = d.join(format!("{name}.{b}.trace.json"));
             let _ = std::fs::remove_file(&dump);
             let (code, text) = crate::support::tlc(d, b, &["-dumpTrace", "json", arg(&dump), name]);
-            assert_eq!(code, Some(12), "{b} {name}: {text}");
+            assert_eq!(code, Some(1), "{b} {name}: {text}");
+            assert!(!dump.exists(), "{b} {name}: dump written despite refusal");
             assert!(
-                !dump.exists(),
-                "{b} {name}: dump written despite rebuild error"
-            );
-            assert_eq!(
-                crate::support::between(
-                    &text,
-                    "Error: Invariant I is violated.",
-                    "2 states generated"
-                ),
-                "Error: Invariant I is violated.\nError: The behavior up to this point is:\n\
-                 State 1: <Initial predicate>\nx = 0\n\n\
-                 Error: TLC threw an unexpected exception.\n\
-                 This was probably caused by an error in the spec or model.\n\
-                 See the User Output or TLC Console for clues to what happened.\n\
-                 The exception was a tlc2.tool.EvalException\n\
-                 : The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",
-                "{b} {name}: {text}"
-            );
-            assert!(
-                text.contains(
-                    "2 states generated, 2 distinct states found, 0 states left on queue."
-                ) && !text.contains("[P |->")
+                !text.contains("State 2:")
+                    && !text.contains("[P |->")
                     && !text.contains("[Seen |->"),
                 "{b} {name}: {text}"
             );
@@ -524,13 +504,14 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE P\nPOSTCONDITION Post\n";
     for b in BACKENDS {
         let (code, v) = check(d, "WitnessBeforeRebuild", WITNESS_BEFORE_REBUILD, cfg, b);
-        assert!(
-            !v["notes"]
+        assert_eq!(
+            v["notes"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .any(|n| n.as_str().is_some_and(|s| s.contains("rebuilding"))),
-            "{b} WitnessBeforeRebuild: stale rebuild note in {v}"
+            b == AUTO_COLD,
+            "{b} WitnessBeforeRebuild: unexpected rebuild note in {v}"
         );
         if b == AUTO_COLD {
             // tier 0 evaluates P on `x = 1` before checking I, matching TLC's exit 14 and 2/1/0
@@ -575,15 +556,16 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
         );
         assert!(!dump.exists(), "{b} WitnessBeforeRebuild: dump written");
         assert!(
-            !text.contains("Invariant I is violated.")
-                && !text.contains("rebuilding the trace's last step")
-                && !text.contains("[P |->"),
+            !text.contains("Invariant I is violated.") && !text.contains("[P |->"),
             "{b} WitnessBeforeRebuild tlc: {text}"
         );
         if b == AUTO_COLD {
             assert_eq!(code, Some(14), "{b} WitnessBeforeRebuild tlc: {text}");
             assert!(
                 text.contains("first witness fault")
+                    && text.contains("State 1:")
+                    && !text.contains("State 2:")
+                    && text.contains("tlc2.tool.EvalException")
                     && text.contains(
                         "2 states generated, 1 distinct states found, 0 states left on queue."
                     ),
@@ -695,15 +677,18 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
         }
     }
     // x = 2 fails CONSTRAINT, then x = 3 fails in Next of the same action: TLC hits x = 3's
-    // Next Assert during trace rebuild, truncating to x = 0 and skipping POSTCONDITION
+    // Next Assert during trace rebuild, truncating to x = 0 and skipping POSTCONDITION. The
+    // compiled model splits `x' \in {1, 2, 3}` into three same-named slots, which is
+    // indistinguishable from separate same-named disjuncts using slot names alone, so the
+    // runner refuses instead of guessing whether TLC truncates the trace or runs POSTCONDITION
     let mixed_cfg = "INIT Init\nNEXT NextWithThird\nINVARIANT Inv\nCONSTRAINT C\n_POSSIBLE P\nPOSTCONDITION Post\n";
     let mixed_src = spec("RebuildPruneThenNext");
     for b in BACKENDS {
         let (code, v) = check(d, "RebuildPruneThenNext", &mixed_src, mixed_cfg, b);
-        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
-        assert_eq!(v["result"], "violation", "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(code, Some(1), "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(v["result"], "stopped", "{b} RebuildPruneThenNext: {v}");
         assert_eq!(
-            v["runner"]["trace_rebuild"], "assert",
+            v["runner"]["trace_rebuild"], "unknown",
             "{b} RebuildPruneThenNext: {v}"
         );
         assert_eq!(
@@ -712,11 +697,9 @@ Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
             "{b} RebuildPruneThenNext: {v}"
         );
         let (code, text) = crate::support::tlc(d, b, &["RebuildPruneThenNext"]);
-        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext tlc: {text}");
+        assert_eq!(code, Some(1), "{b} RebuildPruneThenNext tlc: {text}");
         assert!(
-            text.contains("rebuilding the trace's last step")
-                && !text.contains("State 2")
-                && !text.contains("REBUILD-POST"),
+            !text.contains("State 2") && !text.contains("REBUILD-POST"),
             "{b} RebuildPruneThenNext tlc: {text}"
         );
     }
