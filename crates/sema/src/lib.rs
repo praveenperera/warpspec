@@ -13,6 +13,7 @@
 
 pub mod cfg;
 pub mod jvm;
+pub mod let_instance;
 pub mod level;
 pub mod order;
 pub mod scopes;

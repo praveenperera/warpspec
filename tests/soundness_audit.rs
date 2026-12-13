@@ -13,6 +13,9 @@ mod harness;
 #[path = "soundness_audit/support.rs"]
 mod support;
 
+#[path = "soundness_audit/local_instance.rs"]
+mod local_instance;
+
 #[path = "soundness_audit/multiplicity.rs"]
 mod multiplicity;
 

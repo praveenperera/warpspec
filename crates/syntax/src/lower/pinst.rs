@@ -136,6 +136,16 @@ pub fn variable_params(
 /// taking the instance's parameters `ps` before its own; `M`'s ASSUMEs are dropped, since they
 /// read the parameters and TLC checks only the root module's and those it extends
 pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expanded, String> {
+    parameterize(inst, ps, group, super::expand(inst, group)?)
+}
+
+/// Threads instance parameters through the calls that still name copies after cfg resolution
+pub fn parameterize(
+    inst: &Instance,
+    ps: &[String],
+    group: &[Module],
+    x: Expanded,
+) -> Result<Expanded, String> {
     let m = &inst.module;
     let consts: HashSet<&str> = group
         .iter()
@@ -181,7 +191,6 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         .filter(|(_, e)| !ps.iter().any(|p| mentions(e, p)))
         .map(|(x, _)| format!("{}!__sub_{x}", inst.name))
         .collect();
-    let x = super::expand(inst, group)?;
     let arity: HashMap<String, usize> = x
         .defs
         .iter()

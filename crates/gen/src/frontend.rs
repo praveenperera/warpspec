@@ -18,6 +18,7 @@ use warpspec_trace::gen_meta::GenHint;
 /// What loading the modules learned about them, beyond their definitions
 #[derive(Default)]
 pub(crate) struct Uses {
+    let_overrides: warpspec_sema::let_instance::LetOverrides,
     /// the definition `I!__sub_x` of each variable x an INSTANCE substitutes
     pub(crate) abstract_vars: HashSet<String>,
     /// (module, definition) -> the substituted variables an `ENABLED` stated in that
@@ -677,11 +678,14 @@ fn load(
                 .filter(|(x, e)| matches!(e, Ast::Ident(y) if y == x))
                 .map(|(x, _)| (m.name.clone(), x.clone())),
         );
-        let expanded = match &ps {
-            Some(ps) => pinst::expand(&inst, ps, &group),
-            None => pinst::check_group(&inst, &group)
-                .and_then(|()| warpspec_syntax::lower::expand(&inst, &group)),
-        };
+        let expanded = uses
+            .let_overrides
+            .check_context(&inst, own, &group)
+            .and_then(|_| match &ps {
+                Some(ps) => pinst::expand(&inst, ps, &group),
+                None => pinst::check_group(&inst, &group)
+                    .and_then(|()| warpspec_syntax::lower::expand(&inst, &group)),
+            });
         match expanded {
             Ok(mut x) => {
                 let group_vars: BTreeSet<&str> = group
@@ -948,12 +952,6 @@ fn expand_let_instances(
                 .into_iter()
                 .any(has_let_instance)
     }
-    fn has_enabled_or_fairness(a: &Ast) -> bool {
-        matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
-            || warpspec_syntax::lower::children(a)
-                .into_iter()
-                .any(has_enabled_or_fairness)
-    }
     fn collect_inst_info(
         sources: &Sources,
         a: &Ast,
@@ -1032,50 +1030,25 @@ fn expand_let_instances(
                     let order = &uses.locals[&g.name].let_order;
                     g.defs = order.iter().map(|&i| g.defs[i].clone()).collect();
                 }
-                let has_vars = group.iter().any(|g| !g.variables.is_empty());
                 let substitutes = group
                     .iter()
                     .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
-                let expanded = if inst.params.is_empty() {
-                    pinst::check_group(&inst, &group)
-                        .and_then(|()| warpspec_syntax::lower::expand(&inst, &group))
-                } else {
-                    match pinst::variable_params(&inst, &inst.params, &group) {
-                        Ok((with_vars, ps)) => {
-                            inst = with_vars;
-                            pinst::expand(&inst, &ps, &group)
-                        }
-                        Err(e) => Err(e),
-                    }
-                };
-                match expanded {
-                    Ok(x)
-                        if !(has_vars
-                            && (has_enabled_or_fairness(&body)
-                                || x.defs.iter().any(|d| has_enabled_or_fairness(&d.body)))) =>
-                    {
+                match uses.let_overrides.expand(&mut inst, &group, &body) {
+                    Ok(defs) => {
                         for (x_name, e) in &inst.subs {
                             if matches!(e, Ast::Ident(y) if y == x_name) {
                                 uses.identity.push((m_name.to_string(), x_name.clone()));
                             }
                         }
-                        for d in x.defs.iter().take(inst.subs.len()) {
+                        for d in defs.iter().take(inst.subs.len()) {
                             uses.let_inst_subs.insert(d.name.clone());
                         }
                         if substitutes {
-                            for d in x.defs.iter().skip(inst.subs.len()) {
+                            for d in defs.iter().skip(inst.subs.len()) {
                                 uses.let_substituted_copies.insert(d.name.clone());
                             }
                         }
-                        Ok(Ast::Let(x.defs, Box::new(body)))
-                    }
-                    Ok(_) => {
-                        meta::note(format!(
-                            "INSTANCE {} in LET with ENABLED/WF/SF not expanded",
-                            inst.module
-                        ));
-                        skipped.push(inst.module.clone());
-                        Ok(Ast::Let(Vec::new(), Box::new(body)))
+                        Ok(Ast::Let(defs, Box::new(body)))
                     }
                     Err(e) => {
                         meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
@@ -1753,7 +1726,15 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         base: mut cfg,
         scoped_values,
     } = parsed.lower()?;
+    uses.let_overrides = subst::Scopes::new(&sources.modules, &sources.standard, &name)
+        .let_overrides(
+            cfg.substitutions
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .chain(cfg.tables.iter().map(|t| t.name.as_str())),
+        );
     load(&sources, &name, &mut modules, &mut uses, &mut skipped)?;
+    uses.let_overrides.install(&mut modules, &name);
     check_identity(&modules, &uses.identity)?;
     let root_sees = uses.visible.get(&name).cloned().unwrap_or_default();
     uses.cfg_hidden = uses
@@ -2612,8 +2593,14 @@ fn refuse_cfg_overridden_let_instances(
         cfg.constants
             .iter()
             .map(|(n, _)| (None, n.as_str()))
-            .chain(cfg.substitutions.iter().map(|(n, _)| (None, n.as_str())))
-            .chain(cfg.tables.iter().map(|t| (None, t.name.as_str())))
+            .chain(
+                cfg.substitutions
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .chain(cfg.tables.iter().map(|t| t.name.as_str()))
+                    .filter(|n| scopes.let_operator(n).is_none())
+                    .map(|n| (None, n)),
+            )
             .chain(
                 cfg.scoped_substitutions
                     .iter()
