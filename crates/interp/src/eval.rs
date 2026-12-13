@@ -7,6 +7,7 @@ use closures::Closures;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use warpspec_abi::effect_gate::{EffectEvent, Observation};
 
 use crate::check::MemoryLimit;
 use crate::error::{DeferredFault, Fault, R};
@@ -1056,11 +1057,15 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn record_draw(&self, op: &'static str, value: Value) -> R<Value> {
-        if self.stage.get() == Stage::Startup {
+        let observation = if self.stage.get() == Stage::Startup {
             self.startup_draws
                 .borrow_mut()
                 .push((op, value.to_tla_string(self.budget())?));
-        }
+            Observation::Recorded
+        } else {
+            Observation::Nondeterministic
+        };
+        self.observe(EffectEvent::Observe(observation))?;
         Ok(value)
     }
 

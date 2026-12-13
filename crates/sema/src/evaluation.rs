@@ -54,15 +54,194 @@ impl JavaOverride {
         self.operator().effect.requires_permission() && !matches!(self, Self::Print | Self::PrintT)
     }
 
-    /// Whether the operator reads a file whose contents may change during evaluation
-    pub fn reads_file(self) -> bool {
-        self.operator().effect == OverrideEffect::Read
-            && !matches!(self, Self::JavaTime | Self::IoEnv)
+    /// Whether evaluating a constant needs its position in TLC's startup order
+    pub fn startup_eager(self) -> bool {
+        !self.pure() && !self.per_use()
     }
 
-    /// Whether evaluating a constant needs its position in TLC's startup order
-    pub fn ordered(self) -> bool {
-        !self.pure() && !self.per_use()
+    /// Whether the operation observes or changes the outside world or consumes a draw
+    pub fn observable_io(self) -> bool {
+        matches!(
+            self.operator().effect,
+            OverrideEffect::Read
+                | OverrideEffect::Write
+                | OverrideEffect::Process
+                | OverrideEffect::Random
+        )
+    }
+
+    /// Whether an extra evaluation can change a value or leave a visible effect
+    pub fn shows_when_repeated(self, changes_files: bool) -> bool {
+        match self {
+            Self::AnySet
+            | Self::FoldBag
+            | Self::DyadicReduce
+            | Self::ChiSquare
+            | Self::Warshall
+            | Self::CausalOrder
+            | Self::Nat
+            | Self::NatAdd
+            | Self::NatSub
+            | Self::NatMul
+            | Self::NatLt
+            | Self::NatLe
+            | Self::NatGt
+            | Self::NatGe
+            | Self::NatRange
+            | Self::NatDiv
+            | Self::NatMod
+            | Self::NatPow
+            | Self::Int
+            | Self::IntNat
+            | Self::IntAdd
+            | Self::IntSub
+            | Self::IntMul
+            | Self::IntLt
+            | Self::IntLe
+            | Self::IntGt
+            | Self::IntGe
+            | Self::IntRange
+            | Self::IntNeg
+            | Self::IntDiv
+            | Self::IntMod
+            | Self::IntPow
+            | Self::Seq
+            | Self::Len
+            | Self::Head
+            | Self::Tail
+            | Self::Append
+            | Self::Concat
+            | Self::SubSeq
+            | Self::SelectSeq
+            | Self::IsFiniteSet
+            | Self::Cardinality
+            | Self::ToString
+            | Self::Assert
+            | Self::MakeFcn
+            | Self::CombineFcn
+            | Self::SortSeq
+            | Self::Permutations
+            | Self::Any
+            | Self::TlcEval
+            | Self::AssertError
+            | Self::ToTrace
+            | Self::TlcNoOp
+            | Self::EmptyBag
+            | Self::IsABag
+            | Self::BagCardinality
+            | Self::BagIn
+            | Self::CopiesIn
+            | Self::BagCup
+            | Self::BagDiff
+            | Self::BagUnion
+            | Self::SubBagEq
+            | Self::BagOfAll
+            | Self::BagToSet
+            | Self::SetToBag
+            | Self::And
+            | Self::Or
+            | Self::Xor
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::BitNot
+            | Self::BitShiftR
+            | Self::ToCbor
+            | Self::Factorial
+            | Self::Choose
+            | Self::Quantify
+            | Self::KSubset
+            | Self::FoldSet
+            | Self::IsInjective
+            | Self::AntiFunction
+            | Self::FoldFunction
+            | Self::FoldFunctionOnSet
+            | Self::Range
+            | Self::SimplePath
+            | Self::AreConnectedIn
+            | Self::IsStronglyConnected
+            | Self::IoEnv
+            | Self::Atoi
+            | Self::ToJson
+            | Self::ToJsonArray
+            | Self::ToJsonObject
+            | Self::SvgElemToString
+            | Self::NodeOfRingNetwork
+            | Self::NodesOfDirectedMultiGraph
+            | Self::PointOnLine
+            | Self::SetToSeq
+            | Self::SetToSeqs
+            | Self::Contains
+            | Self::LongestCommonPrefix
+            | Self::FoldSeq
+            | Self::FoldLeft
+            | Self::FoldRight
+            | Self::FoldLeftDomain
+            | Self::FoldRightDomain
+            | Self::IsPrefix
+            | Self::SelectInSeq
+            | Self::SelectInSubSeq
+            | Self::SelectLastInSeq
+            | Self::SelectLastInSubSeq
+            | Self::RemoveFirst
+            | Self::RemoveFirstMatch
+            | Self::ReplaceFirstSubSeq
+            | Self::ReplaceAllSubSeqs
+            | Self::Suffixes
+            | Self::AllSubSeqs
+            | Self::UndirectedSimplePath
+            | Self::UndirectedAreConnectedIn
+            | Self::ConnectedComponents => false,
+            Self::CborDeserialize
+            | Self::CsvRead
+            | Self::CsvRecords
+            | Self::Deserialize
+            | Self::IoDeserialize
+            | Self::JsonDeserialize
+            | Self::NdJsonDeserialize
+            | Self::TraceDeserialize => changes_files,
+            Self::Print
+            | Self::PrintT
+            | Self::JavaTime
+            | Self::RandomElement
+            | Self::TlcGet
+            | Self::TlcSet
+            | Self::PickSuccessor
+            | Self::CounterExample
+            | Self::Trace
+            | Self::TlcDefer
+            | Self::TlcModelValue
+            | Self::TlcCache
+            | Self::TlcFp
+            | Self::TlcEvalDefinition
+            | Self::TlcGetOrDefault
+            | Self::TlcGetAndSet
+            | Self::FromCbor
+            | Self::CborSerialize
+            | Self::CsvWrite
+            | Self::CsvWriteRecord
+            | Self::IoExec
+            | Self::IoEnvExec
+            | Self::IoExecTemplate
+            | Self::IoEnvExecTemplate
+            | Self::Serialize
+            | Self::IoSerialize
+            | Self::JsonSerialize
+            | Self::NdJsonSerialize
+            | Self::RandomSubset
+            | Self::RandomSetOfSubsets
+            | Self::RandomSubsetSet
+            | Self::TestRandomSetOfSubsets
+            | Self::RandomSetOfSubsetsSet
+            | Self::SvgSerialize
+            | Self::Host
+            | Self::Clock
+            | Self::TraceSerialize
+            | Self::TraceState
+            | Self::DotDiGraph
+            | Self::JsonState
+            | Self::Counts => true,
+        }
     }
 
     /// Whether the result can be reused solely on the basis of arguments and state

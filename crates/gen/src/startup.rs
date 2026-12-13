@@ -7,7 +7,7 @@ use act::SpecTemporal;
 use color_eyre::eyre::{Result, bail, eyre};
 use cv::CV;
 use stage::{Bind, Cx, Gen, V};
-use std::cell::RefCell;
+use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1030,7 +1030,7 @@ enum StartupStep<'a> {
 /// and so is a constant replacement of a definition (`F <- G`) where the spec reads `F`:
 /// TLC computes the constant or `F` anew at each use while keeping the replacement's first
 /// value, which the generator, keeping one value for both, does not follow. Computing one
-/// that only reads files the spec never changes again shows nothing (`shows_when_repeated`),
+/// that only reads files the spec never changes again shows nothing (`Id::shows_when_repeated`),
 /// so neither refusal applies to it. A substitution
 /// is computed in its place whatever its level, as TLC tries each; the per-use refusal of
 /// one above constant level goes to `per_use`, which stands after `check_substitutes`
@@ -1046,7 +1046,16 @@ fn startup_plan<'g>(
     let mut steps = Vec::new();
     let root = modules.last().map(|m| m.name.as_str());
     let mut used: Option<BTreeSet<&str>> = None;
-    let mut writes = None;
+    let writes = LazyCell::new(|| changes_files(g, modules));
+    let repeated = |a: &str| startup_action(a).is_some_and(|id| id.shows_when_repeated(*writes));
+    // draws have their own per-use handling in substituted_ident
+    let repeated_io = |a: &str| {
+        startup_action(a).is_some_and(|id| {
+            id.observable_io()
+                && id.operator().effect != OverrideEffect::Random
+                && id.shows_when_repeated(*writes)
+        })
+    };
     for m in of {
         if m.independent_draws && g.builtins.seeded() {
             return Err("seeded RandomElement in a parameter-free INSTANCE needs TLC’s module-table startup order".into());
@@ -1071,14 +1080,14 @@ fn startup_plan<'g>(
             let shows = effects || makes_strings(by, g, &mut strings);
             if effects
                 && Some(m.name.as_str()) != root
-                && shows_when_repeated(by, g, &mut writes, modules)
+                && reaches_act(by, g, &mut HashMap::new(), repeated)
             {
                 return Err(format!(
                     "the cfg substitutes {by}, which prints, draws, writes a file or reads one the spec may change, for the constant {c} of the extended module {}, which TLC computes again for each module extending it",
                     m.name
                 ));
             }
-            if touches_io(by, g, &mut io) && shows_when_repeated(by, g, &mut writes, modules) {
+            if reaches_act(by, g, &mut io, repeated_io) {
                 let used = used.get_or_insert_with(|| names_read(g, modules));
                 if used.contains(c.as_str()) {
                     let m = format!(
@@ -1140,11 +1149,7 @@ fn startup_plan<'g>(
             // TLC keeps the replacement's value on the replacement alone, so each use of
             // the replaced name computes its body anew, printing or reading the file again,
             // while the generator reads the value it kept
-            if name != d.name
-                && !state
-                && touches_io(name, g, &mut io)
-                && shows_when_repeated(name, g, &mut writes, modules)
-            {
+            if name != d.name && !state && reaches_act(name, g, &mut io, repeated_io) {
                 let used = used.get_or_insert_with(|| names_read(g, modules));
                 if used.contains(d.name.as_str()) {
                     return Err(format!(
@@ -1204,26 +1209,6 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
     names
 }
 
-/// Whether the definition named `n` may print or read or write a file as it is computed,
-/// through every name its body uses: with draws treated separately
-fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
-    reaches_act(n, g, seen, |a| {
-        startup_action(a).is_some_and(|id| id.operator().effect != OverrideEffect::Random)
-    })
-}
-
-/// Whether TLC computing the definition named `n` once more may show: it prints, draws,
-/// reads the clock, writes a file, or reads one the spec may change (`changes_files`). One
-/// that only reads files the spec never changes gives the same value and leaves no mark each
-/// time TLC computes it, so the generator's one computation stands for all of them
-fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[Module]) -> bool {
-    let shows = |a: &str| startup_action(a).is_some_and(|id| !id.reads_file());
-    let reads = |a: &str| startup_action(a).is_some_and(Id::reads_file);
-    reaches_act(n, g, &mut HashMap::new(), shows)
-        || (reaches_act(n, g, &mut HashMap::new(), reads)
-            && *writes.get_or_insert_with(|| changes_files(g, modules)))
-}
-
 /// Whether TLC may write a file or start a process as it checks the spec: whether a
 /// definition without parameters of `modules`, which TLC computes at startup, an ASSUME, or a
 /// name the cfg gives TLC to evaluate reaches a writer or process, under any qualifier
@@ -1251,7 +1236,11 @@ fn changes_files(g: &Gen, modules: &[Module]) -> bool {
 /// Whether a body reaches a Java override locally. Collect its remaining calls for
 /// module lookup. A LET instance brings in every operator of the imported module,
 /// but only the definitions the expression references can have an effect
-fn local_effect<'a>(a: &'a Ast, names: &mut BTreeSet<&'a str>, act: fn(&str) -> bool) -> bool {
+fn local_effect<'a>(
+    a: &'a Ast,
+    names: &mut BTreeSet<&'a str>,
+    act: impl Fn(&str) -> bool + Copy,
+) -> bool {
     match a {
         Ast::Let(defs, body) => {
             let mut used = BTreeSet::new();
@@ -1299,7 +1288,12 @@ fn local_effect<'a>(a: &'a Ast, names: &mut BTreeSet<&'a str>, act: fn(&str) -> 
 
 /// Follow substitutions and definitions to TLC's own operators. A user
 /// definition with the same name as a Java operator keeps its own meaning
-fn reaches_act(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, act: fn(&str) -> bool) -> bool {
+fn reaches_act(
+    n: &str,
+    g: &stage::GenCore,
+    seen: &mut HashMap<String, bool>,
+    act: impl Fn(&str) -> bool + Copy,
+) -> bool {
     if let Some(&r) = seen.get(n) {
         return r;
     }
@@ -1323,6 +1317,13 @@ fn reaches_act(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, act: fn(&str)
         || names.iter().any(|m| reaches_act(m, g, seen, act));
     seen.insert(n.to_string(), r);
     r
+}
+
+/// Whether a substitution must run its body instead of reading the original folded value
+pub(crate) fn writes_register(n: &str, g: &stage::GenCore) -> bool {
+    reaches_act(n, g, &mut HashMap::new(), |a| {
+        standard_override(a) == Some(Id::TlcSet)
+    })
 }
 
 /// An initial-state probe cannot reproduce trace writes or their string order
@@ -1472,7 +1473,7 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
 
 /// Startup evaluation can observe I/O and random draws
 fn startup_action(name: &str) -> Option<Id> {
-    standard_override(name).filter(|id| id.ordered())
+    standard_override(name).filter(|id| id.startup_eager())
 }
 
 fn may_write(name: &str) -> bool {
@@ -1532,7 +1533,12 @@ impl<'g, 'a> PerUse<'g, 'a> {
     /// The object the generator can retain for a constant definition
     fn retention(&mut self, n: &str) -> Retention {
         let level = self.levels.name(n);
-        if level != Level::Constant {
+        if level != Level::Constant
+            || matches!(
+                self.g.startup_done.borrow().get(n),
+                Some(alias::StartupDef::Retry)
+            )
+        {
             return Retention::PerUse;
         }
         let eligible = !reaches_act(n, self.g, &mut self.volatile, |m| {

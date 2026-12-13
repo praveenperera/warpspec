@@ -433,9 +433,14 @@ struct Frame {
 }
 
 /// What a frame left behind, which the caller turns into a memo decision
-pub struct Leave {
-    /// Whether the frame's value may be memoized for the whole model
-    pub memoize: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    /// The value can be reused for the whole model
+    Memoize,
+    /// A numbered write failed before checker creation, so TLC retries the body
+    Retry,
+    /// No reusable value was established
+    Uncached,
 }
 
 /// A file write an ASSUME or a constant definition made, performed once the model is
@@ -1536,8 +1541,12 @@ impl Builtins {
                 }
             }
         }
-        Ok(Leave {
-            memoize: constant && !f.volatile,
+        Ok(if self.startup && f.startup_fails {
+            Leave::Retry
+        } else if constant && !f.volatile {
+            Leave::Memoize
+        } else {
+            Leave::Uncached
         })
     }
 
@@ -2643,6 +2652,9 @@ impl Builtins {
         if !valid {
             return Err(eval_error(format!("TLCSet of {k}")));
         }
+        if matches!(k, CV::Int(_)) {
+            self.fails_at_startup();
+        }
         if !self.in_assume() && !self.in_post() {
             return Err(per_state(
                 "TLCSet",
@@ -2666,9 +2678,6 @@ impl Builtins {
         // computed then, unless that computation fails (see `leave`); an integer register's
         // write fails there, which TLC swallows, computing the definition at each use instead
         let named = matches!(k, CV::Str(s) if s.starts_with("s:"));
-        if matches!(k, CV::Int(_)) {
-            self.fails_at_startup();
-        }
         // TLC computes a definition that sets a register at each use, as TLCSet is not
         // constant, unless it computed the definition at startup
         if !(named && in_def) {
@@ -6382,7 +6391,7 @@ mod tests {
         b.enter(FrameKind::Assume, "ASSUME");
         b.enter(FrameKind::Def, "D");
         b.tlc("TLCGet", &[s("level")], &[]).unwrap().unwrap();
-        assert!(!b.leave(true, "Lvl").unwrap().memoize);
+        assert_eq!(b.leave(true, "Lvl").unwrap(), super::Leave::Uncached);
         b.leave(true, "ASSUME 2").unwrap();
     }
 

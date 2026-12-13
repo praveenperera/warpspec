@@ -69,6 +69,8 @@ A parameterized `INSTANCE` can take operators as arguments. For example, `P(k, F
 
 Module-scoped config values apply when the Java operator has a different parameter count and TLC keeps the source definition. For example, `CONSTANT factorial = [Combinatorics] 7` assigns the function value itself. The `SequencesExt` replacement operators use Java string rules for strings and the module definitions for other sequences.
 
+With a configuration such as `F <- G`, the interpreter evaluates the replacement in the startup position of `F`. Each use of `F` evaluates the body of `G` again. For example, a print in that body can appear at startup and again during the search.
+
 The interpreter treats operations that depend on model names, the current trace, or the run as state dependent. It also tracks random draws separately from register access. This limits when the interpreter can reuse a value or defer its evaluation.
 
 For ordered file writes in `Init`, `Next`, and invariants, use `--cpu-backend interp` with exact storage. The interpreter supports `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, and `CBORSerialize`. With automatic selection, the interpreter can also resolve a stop request during `--continue` if it can retry without repeating external effects. A call to `TLCSet("exit", TRUE)` finishes the current initial states or the current parent’s successors. The JSON field `stats.queue` gives the number of states left. The interpreter keeps all runtime output bytes in memory until the search passes. It checks all destinations before it writes the first file. It refuses a trace that can repeat those writes, a file read after a pending write, or a liveness check on a stopped graph.

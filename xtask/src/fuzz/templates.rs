@@ -1655,6 +1655,28 @@ Show == [x |-> x, parent |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
 /// on it with its core EvalException before it reads any register
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
+    if rng.chance(1, 16) {
+        // reusing D's startup value instead of running C leaves 2 in the register
+        let (key, feature) = *rng.pick(&[
+            ("1", "numeric_substitution"),
+            (r#""s:d""#, "named_substitution"),
+        ]);
+        features.insert(feature);
+        let body = format!(
+            r"CONSTANTS C
+VARIABLE x
+D == TLCSet({key}, 1)
+Init == x = 0
+Next == TLCSet({key}, 2) /\ C /\ x' = TLCGet({key})
+Inv == x # 2
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&["C <- D".into()], &["Inv".into()], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 12) {
         features.insert("overflow_before_exit");
         return TextSpec {
@@ -2712,6 +2734,8 @@ mod tests {
                     "startup_default",
                     "numeric_init_branches",
                     "named_init_branches",
+                    "numeric_substitution",
+                    "named_substitution",
                     "quit_before_late",
                     "no_quit_before_late",
                     "early_then_quit",

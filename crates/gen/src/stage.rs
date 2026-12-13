@@ -18276,6 +18276,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// The value of `n`, which the cfg substitutes by `r`
     fn substituted_ident(&self, cx: &mut Cx, n: &str, r: &str) -> R<V> {
+        // a substitution runs the body even when the original named write folded to TRUE
+        if let Some(d) = self.defs.get(r).filter(|d| d.params.is_empty())
+            && crate::startup::writes_register(r, self)
+        {
+            return self.ev(cx, &None, &d.body);
+        }
         // TLC evaluates the substituted definition's body at each use, against the other
         // definitions' values. Its own value comes first, which says whether it draws
         let v = self.ident(cx, &None, r)?;
@@ -18325,7 +18331,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 let constant = matches!(v, Ok(V::C(_)));
                 let memoize = match self.with_effects(|b| b.leave(constant, &key)) {
-                    Some(res) => res?.memoize,
+                    Some(res) => res? == crate::const_eval::Leave::Memoize,
                     None => false,
                 };
                 if let Ok(V::C(c)) = &v
@@ -18789,7 +18795,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Some((frame, was)) => {
                     self.with_effects(|b| b.redraw(was));
                     match self.with_effects(|b| b.leave(constant, &frame)) {
-                        Some(res) => res?.memoize,
+                        Some(res) => res? == crate::const_eval::Leave::Memoize,
                         None => false,
                     }
                 }

@@ -193,6 +193,10 @@ fn a_folded_named_write_has_no_checker() {
 
         let inv = r#"Dropped == TLCSet("s:d", 3)
 Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
+        let v = register_case(backend, inv, INV_CFG, 0);
+        assert_eq!(counts(&v), (1, 2, 1), "{v}");
+
+        let inv = &inv.replace("Inv == ", "Inv == x = 0 /\\ ");
         if matches!(backend, AUTO_COLD | "interp") {
             let v = register_case(backend, inv, INV_CFG, 0);
             assert_eq!(v["cpu_backend"], "interp", "{v}");
@@ -271,11 +275,7 @@ fn a_specification_requires_a_folded_conjunct() {
 Spec == Write /\ Init /\ [][Next]_x"
         );
         for backend in BACKENDS.into_iter().chain(["interp"]) {
-            let unsupported = match backend {
-                "interp" => refused,
-                AUTO_COLD => false,
-                _ => !refused,
-            };
+            let unsupported = backend == "interp" && refused;
             let v = register_case(
                 backend,
                 &body,
@@ -284,15 +284,13 @@ Spec == Write /\ Init /\ [][Next]_x"
             );
             if unsupported {
                 assert_eq!(v["error"]["kind"], "generation", "{v}");
-                if backend == "interp" {
-                    assert!(
-                        v["error"]["message"]
-                            .as_str()
-                            .unwrap()
-                            .contains("conjunct Write"),
-                        "{v}"
-                    );
-                }
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("conjunct Write"),
+                    "{v}"
+                );
             } else {
                 assert_eq!(counts(&v), (1, 2, 1), "{v}");
             }

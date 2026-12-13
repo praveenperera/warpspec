@@ -20,19 +20,18 @@ fn trace(v: &Value) -> Option<Vec<Value>> {
 }
 
 /// Distinct, generated and queued states of whichever search answered: tier 0's
-/// `stopped_bfs`, a compiled search's `compiled_bfs`, or a pass's `stats`, which leaves
-/// nothing queued, exactly one of which a report carries
+/// `stopped_bfs`, a compiled search's `compiled_bfs`, or a pass's `stats`,
+/// exactly one of which a report carries
 fn totals(at: &str, v: &Value) -> [u64; 3] {
-    let given: Vec<(&str, &Value)> = ["stats", "stopped_bfs", "compiled_bfs"]
+    let given: Vec<&Value> = ["stats", "stopped_bfs", "compiled_bfs"]
         .into_iter()
-        .map(|f| (f, &v[f]))
-        .filter(|(_, t)| !t.is_null())
+        .map(|f| &v[f])
+        .filter(|t| !t.is_null())
         .collect();
     assert_eq!(given.len(), 1, "{at}");
-    let (field, t) = given[0];
+    let t = given[0];
     let count = |k: &str| t[k].as_u64().expect(at);
-    let queue = if field == "stats" { 0 } else { count("queue") };
-    [count("distinct"), count("generated"), queue]
+    [count("distinct"), count("generated"), count("queue")]
 }
 
 /// Asserts the run stopped with an error of `kind` whose message starts with `message`, and
@@ -81,8 +80,11 @@ fn assert_stop_after(
 /// runs refuse it before searching
 const CONTINUE_REFUSED: &str = "--continue keeps the visited set in the fingerprint table";
 
-/// The interpreter refuses `TLCSet("exit", TRUE)` rather than stop the search as TLC does
-const INTERP_EXIT: &str = "unsupported by the interpreter: TLCSet(\"exit\", ...)";
+/// Automatic selection can use either search, depending on the model cache
+fn interpreted(run: Run, v: &Value) -> bool {
+    matches!(run, Run::Interp)
+        || (matches!(run, Run::AutoCold | Run::AutoWarm) && v["cpu_backend"] == "interp")
+}
 
 /// A model whose `Next` writes the register `key` through the constant `C`, which the cfg
 /// substitutes with `D`, on even steps and writes `x + 10` on odd ones, then reads the
@@ -149,20 +151,27 @@ fn missed_cfg(next: &str) -> String {
     format!("INIT Init\nNEXT {next}\nINVARIANT Late\n")
 }
 
-/// Under `-continue` TLC stops at `Quit` with exit 0: 5 distinct and 2 left on the queue
-/// when `Quit` and the overflow share a parent in either order, and after `Late` failed
-/// (7 generated, 6 distinct, 2 left) when the overflow comes a level before it, or with
-/// 4 distinct and 1 left when `Quit` comes first. No run may let the overflow on `Quit`'s
-/// parent hide the stop: each stops without a verdict, naming only the invariants that
-/// failed before it, with distinct and queued counts at the stop that match TLC's
+/// TLC finishes the parent that requests exit. A compiled search stops at the
+/// unsupported effect, before any later action on that parent
 #[test]
 fn an_overflow_beside_a_runtime_effect_never_hides_it() {
-    for (next, distinct, queue, before) in [
-        ("WideFirst", 5, 2, json!([])),
-        ("QuitFirst", 4, 1, json!([])),
-        ("WideEarlier", 6, 2, json!(["Late"])),
-        ("QuitEarlier", 4, 1, json!([])),
+    for (next, expected, distinct, queue, before) in [
+        ("WideFirst", [5, 6, 2], 5, 2, json!([])),
+        ("QuitFirst", [5, 6, 2], 4, 1, json!([])),
+        ("WideEarlier", [6, 7, 2], 6, 2, json!(["Late"])),
+        ("QuitEarlier", [4, 5, 1], 4, 1, json!([])),
     ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", MISSED, &missed_cfg(next));
+        let (exit, text) = tlc(dir.path(), "interp", &["-continue", "M"]);
+        assert_eq!(exit, Some(0), "{text}");
+        let [d, g, q] = expected;
+        assert!(
+            text.contains(&format!(
+                "{g} states generated, {d} distinct states found, {q} states left on queue."
+            )),
+            "{text}"
+        );
         for (run, code, v) in check_every_run(
             MISSED,
             &missed_cfg(next),
@@ -170,8 +179,27 @@ fn an_overflow_beside_a_runtime_effect_never_hides_it() {
             &["--continue", "--threads", "1"],
         ) {
             let at = format!("{next} on {run:?}: {v}");
+            if interpreted(run, &v) {
+                assert_eq!(totals(&at, &v), expected, "{at}");
+                if next == "WideEarlier" {
+                    // check reports the invariant even though tlc -continue exits successfully
+                    assert_eq!(code, Some(12), "{at}");
+                    assert_eq!(v["result"], "violation", "{at}");
+                    assert_eq!(v["violation"]["property"], "Late", "{at}");
+                    assert_eq!(
+                        trace(&v),
+                        Some((0..5).map(|x| json!({"x":x})).collect()),
+                        "{at}"
+                    );
+                } else {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(v["result"], "ok", "{at}");
+                    assert!(v["trace"].is_null(), "{at}");
+                }
+                continue;
+            }
             match run {
-                Run::Interp => assert_stop(&at, code, &v, "generation", INTERP_EXIT, false),
+                Run::Interp => unreachable!(),
                 Run::JitCompact | Run::JitSpill => {
                     assert_stop(&at, code, &v, "usage", CONTINUE_REFUSED, false)
                 }
@@ -199,8 +227,11 @@ fn the_first_of_an_overflow_and_a_runtime_effect_decides_the_check() {
         check_every_run(MISSED, &missed_cfg("WideFirst"), &[], &["--threads", "1"])
     {
         let at = format!("WideFirst on {run:?}: {v}");
-        if matches!(run, Run::Interp) {
-            assert_stop(&at, code, &v, "generation", INTERP_EXIT, false);
+        if interpreted(run, &v) {
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            assert_eq!(totals(&at, &v), [5, 6, 2], "{at}");
+            assert!(v["trace"].is_null(), "{at}");
             continue;
         }
         assert_eq!(code, Some(1), "{at}");
@@ -218,10 +249,6 @@ fn the_first_of_an_overflow_and_a_runtime_effect_decides_the_check() {
         check_every_run(MISSED, &missed_cfg("WideEarlier"), &[], &["--threads", "1"])
     {
         let at = format!("WideEarlier on {run:?}: {v}");
-        if matches!(run, Run::Interp) {
-            assert_stop(&at, code, &v, "generation", INTERP_EXIT, false);
-            continue;
-        }
         assert_eq!(code, Some(12), "{at}");
         assert_eq!(v["violation"]["property"], "Late", "{at}");
         assert_eq!(totals(&at, &v), [6, 6, 1], "{at}");

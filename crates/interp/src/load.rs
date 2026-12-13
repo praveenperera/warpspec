@@ -2305,6 +2305,7 @@ impl<'a> Loader<'a> {
     /// reads gives the same value each time, and tier 0 computes it once
     fn startup(
         &self,
+        orig_index: &HashMap<String, OpId>,
         ops: &[OpDef],
         copies: &[Substitution],
         overrides: &HashMap<String, OpId>,
@@ -2398,7 +2399,7 @@ impl<'a> Loader<'a> {
                 at += 1;
             }
             for d in m.startup_defs() {
-                let Some(&id) = self.index.get(&d.name) else {
+                let Some(&id) = orig_index.get(&d.name) else {
                     continue;
                 };
                 let id = id as usize;
@@ -3735,7 +3736,14 @@ impl<'a> Loader<'a> {
                 )));
             }
         }
-        let startup = self.startup(&ops, &copies, &overrides, &assumes, opts.seed.is_some())?;
+        let startup = self.startup(
+            &orig_index,
+            &ops,
+            &copies,
+            &overrides,
+            &assumes,
+            opts.seed.is_some(),
+        )?;
         // TLC keeps the value of a definition reaching an effect only from the step of startup
         // that computes it, so one startup never computes is computed at each use instead of
         // holding the value its first use after startup gives
@@ -5204,7 +5212,7 @@ fn has_effects(e: &Expr) -> bool {
 
 /// Whether `bi` is an operator with an effect [`op_effects`] looks for
 fn is_effect_bi(bi: &Bi) -> bool {
-    bi.effect_source().is_some_and(|id| id.ordered())
+    bi.effect_source().is_some_and(|id| id.startup_eager())
 }
 
 /// Which operators may print, set TLC's registers, read or write a file, start a process or
@@ -5217,7 +5225,7 @@ fn op_effects(ops: &[OpDef]) -> Vec<bool> {
 
 /// Whether computing each operator once more may show, as TLC computes a cfg substitution
 /// for each module extending the one declaring its constant: it reaches an effect
-/// [`op_effects`] finds other than a read of a file or the environment, or such a read while
+/// [`op_effects`] finds other than an environment read or a file read unless
 /// the spec may write a file or start a process. TLC evaluates nothing but what its
 /// definitions without parameters and the `assumes` reach, and the definitions the cfg names
 /// are among them
@@ -5238,13 +5246,13 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
             )
         });
     let mut shows = ops_reaching(ops, |bi| match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet => true,
         // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
         // draw for an extending module is unobservable unless it also makes strings whose
         // interning order would shift; under -seed an extra draw would shift later draws
         Bi::RandomElement => seeded,
-        Bi::Java(j) => !j.id().pure() && !j.id().reads_file(),
-        _ => false,
+        _ => bi
+            .effect_source()
+            .is_some_and(|id| id.shows_when_repeated(changes_files)),
     });
     if !seeded {
         let draws = ops_reaching(ops, |bi| matches!(bi, Bi::RandomElement));
@@ -5253,11 +5261,7 @@ fn op_repeat_shows(ops: &[OpDef], assumes: &[(String, Expr)], seeded: bool) -> V
             *s |= d && st;
         }
     }
-    if !changes_files {
-        return shows;
-    }
-    let reads = ops_reaching(ops, |bi| matches!(bi, Bi::Java(j) if j.id().reads_file()));
-    shows.iter().zip(&reads).map(|(&s, &r)| s || r).collect()
+    shows
 }
 
 /// Whether `e` is an operator with an effect [`has_effects`] looks for

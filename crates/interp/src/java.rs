@@ -2655,7 +2655,6 @@ impl<'p> Machine<'p> {
     /// Ensures Randomization draws only run unseeded (matching `Bi::RandomElement`'s seeded
     /// soundness contract: an explicit `-seed` depends on TLC's Java `RandomGenerator`).
     fn check_randomization_allowed(&self, op: &str) -> R<()> {
-        self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         if self.prog.seed.is_some() {
             return Err(Fault::unsupported(format!(
                 "{op}, which TLC computes from its Java RandomGenerator (seeded)"
@@ -2897,6 +2896,8 @@ impl<'p> Machine<'p> {
     /// `Randomization!RandomSubsetSet(k, p, S)`: draws `k` subsets of `S`, each including
     /// every element independently with probability `p` (a string double in `[0, 1]`).
     fn random_subset_set(&self, k: &Value, p: &Value, s: &Value) -> R<Value> {
+        // this operator has no generator replay stream
+        self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
             return Err(Fault::eval(format!(

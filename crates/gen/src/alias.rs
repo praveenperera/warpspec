@@ -472,6 +472,8 @@ impl<'a> Alias<'a> {
 pub(crate) enum StartupDef {
     /// Its value, cached as TLC caches a constant definition, with its record field order
     Cached(Shaped),
+    /// A register operation needs the checker, so TLC retries the body at each use
+    Retry,
     /// Its evaluation failed or was not constant, so TLC computes it again at each use
     Lazy,
 }
@@ -508,10 +510,11 @@ pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str) -> Option<R<Shaped>> {
         && (cx.raised, cx.unlogged) == raised
         && cx.checks.is_empty();
     let done = match (g.builtins.leave(constant, n), &v) {
-        (Ok(left), Ok(s)) if constant && left.memoize => {
+        (Ok(crate::const_eval::Leave::Memoize), Ok(s)) => {
             g.memo.borrow_mut().insert(n.to_string(), s.cv());
             StartupDef::Cached(s.clone())
         }
+        (Ok(crate::const_eval::Leave::Retry), _) => StartupDef::Retry,
         _ => StartupDef::Lazy,
     };
     g.startup_done.borrow_mut().insert(n.to_string(), done);
