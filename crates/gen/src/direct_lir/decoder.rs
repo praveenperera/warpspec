@@ -8,6 +8,7 @@ use crate::{
     ty::Ty,
 };
 use warpspec_abi as abi;
+use warpspec_lir::ir::BinOp;
 use warpspec_lir::{
     build::{BlockBuilder, BuildError},
     ir::{HostFn as Host, Int, PrunedTrace, Ty as IrTy, VisitOp as Op},
@@ -30,14 +31,14 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
     let open = |k| Literal(Op::Open(k));
     match v {
         V::C(c) => constant(c, out),
-        V::I(s) => out.push(Scalar(Host::VisitInt, s.as_str().into())),
-        V::B(s) => out.push(Scalar(Host::VisitBool, s.as_str().into())),
-        V::H(s) => out.push(Scalar(Host::VisitHandle, s.as_str().into())),
+        V::I(s) => out.push(Scalar(Host::VisitInt, s.clone())),
+        V::B(s) => out.push(Scalar(Host::VisitBool, s.clone())),
+        V::H(s) => out.push(Scalar(Host::VisitHandle, s.clone())),
         V::E(u, s) => {
             for (i, x) in u.list.iter().enumerate() {
                 let mut body = vec![];
                 constant(x, &mut body);
-                out.push(When(format!("({s}) == {i}u64").into(), body));
+                out.push(When(s.binary(BinOp::Eq, Root::u64(i)), body));
             }
         }
         V::Set(u, ws) => {
@@ -47,7 +48,11 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
                 constant(x, &mut body);
                 let word = &ws[i / 64].0;
                 let mask = 1u64 << (i % 64);
-                out.push(When(format!("(({word}) & {mask}u64) != 0u64").into(), body));
+                out.push(When(
+                    word.binary(BinOp::BitAnd, Root::u64(mask))
+                        .binary(BinOp::Ne, Root::u64(0)),
+                    body,
+                ));
             }
             out.push(Literal(Op::Close));
         }
@@ -60,19 +65,19 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
             let lw = crate::ty::clog2(u128::from(cap) + 1);
             let ew = elem.width()?;
             let word = stage::Word::of(t);
-            let packed = format!("({s})");
+            let packed = s.clone();
             let len = word.low(&packed, lw);
             out.push(open(abi::KIND_SEQ));
             for i in 0..cap {
                 let raw = if ew == 0 {
-                    "0u64".to_owned()
+                    Root::u64(0)
                 } else {
-                    format!("({})", word.field(&packed, lw + ew * i, ew))
+                    word.field(&packed, lw + ew * i, ew)
                 };
                 let x = g.decode(cx, elem, &raw)?;
                 let mut body = vec![];
                 stage(g, cx, &x, &mut body)?;
-                out.push(When(format!("({len}) > {i}u64").into(), body));
+                out.push(When(len.binary(BinOp::Gt, Root::u64(i)), body));
             }
             out.push(Literal(Op::Close));
         }
@@ -91,7 +96,7 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
                     }
                     body.push(Literal(Op::Close));
                 }
-                out.push(When(format!("({s}) == {i}u64").into(), body));
+                out.push(When(s.binary(BinOp::Eq, Root::u64(i)), body));
             }
         }
         V::Fun(kv) => {

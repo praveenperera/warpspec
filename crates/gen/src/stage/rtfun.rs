@@ -158,7 +158,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// `m = q` for a function `m` over a runtime domain and a sequence `q` (of type `t`,
     /// code `c`): the domain has Len(q) members, each in 1..Len(q), and the values agree
-    fn rtfun_eq_seq(&self, cx: &mut Cx, m: &V, t: &Ty, c: &str) -> R<V> {
+    fn rtfun_eq_seq(&self, cx: &mut Cx, m: &V, t: &Ty, c: &super::Root) -> R<V> {
         let V::RtFun(_, es) = m else { unreachable!() };
         let len = self.seq_len(cx, t, c);
         let mut count = V::C(CV::Int(0));
@@ -249,10 +249,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if matches!(g, V::C(CV::Bool(false))) {
                     continue;
                 }
-                let guards: Vec<&str> = [&same, g]
+                let guards: Vec<&super::Root> = [&same, g]
                     .into_iter()
                     .filter_map(|x| match x {
-                        V::B(c) => Some(c.as_str()),
+                        V::B(c) => Some(c),
                         _ => None,
                     })
                     .collect();
@@ -260,7 +260,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 // the guards say the test is reached
                 let inside = Self::under_all(cx, &guards, |cx| match self.mem(cx, v, &c) {
                     Err(m) if m.is_tlc_error() && !guards.is_empty() => {
-                        self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Core));
+                        self.check(cx, false.into(), Kind::Error(crate::stage::Raise::Core));
                         Ok(V::C(CV::Bool(false)))
                     }
                     r => r,

@@ -1,8 +1,6 @@
 //! The conditions a check states
 //!
-//! A check's condition is either one the generator decided while staging or Rust code the
-//! model evaluates. It is parsed once, where code becomes a condition, so no reader tells a
-//! decided condition apart by comparing code text.
+//! A check carries a constant or an expression that the model evaluates.
 
 use std::fmt;
 
@@ -36,19 +34,12 @@ impl Cond {
     }
 }
 
-impl From<String> for Cond {
-    fn from(code: String) -> Self {
-        match code.as_str() {
-            "true" => Cond::Const(true),
-            "false" => Cond::Const(false),
-            _ => Cond::Rt(code.into()),
+impl From<super::Root> for Cond {
+    fn from(code: super::Root) -> Self {
+        match code.boolean() {
+            Some(b) => Cond::Const(b),
+            None => Cond::Rt(code),
         }
-    }
-}
-
-impl From<&str> for Cond {
-    fn from(code: &str) -> Self {
-        Cond::from(code.to_string())
     }
 }
 
@@ -71,20 +62,36 @@ impl fmt::Display for Cond {
         f.write_str(self.code())
     }
 }
+impl From<&Cond> for super::Root {
+    fn from(c: &Cond) -> Self {
+        match c {
+            Cond::Const(b) => (*b).into(),
+            Cond::Rt(r) => r.clone(),
+        }
+    }
+}
+impl From<&&Cond> for super::Root {
+    fn from(c: &&Cond) -> Self {
+        (*c).into()
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::Cond;
 
     #[test]
-    fn code_parses_once_and_renders_back() {
-        assert_eq!(Cond::from("true"), Cond::Const(true));
-        assert_eq!(Cond::from("false".to_string()), Cond::Const(false));
-        let rt = Cond::from("(v1 && v2)");
-        assert_eq!(rt, Cond::Rt("(v1 && v2)".into()));
+    fn conditions_keep_their_typed_operands() {
+        use crate::stage::{Root, temp::Temp};
+        use warpspec_lir::ir::BinOp;
+        assert_eq!(Cond::from(Root::from(true)), Cond::Const(true));
+        assert_eq!(Cond::from(false), Cond::Const(false));
+        let value = Root::from(Temp(1)).binary(BinOp::And, Root::from(Temp(2)));
+        let rt = Cond::from(value.clone());
+        assert_eq!(rt, Cond::Rt(value));
         assert!(!rt.is_true() && !rt.is_false());
         assert_eq!(format!("!{}", Cond::Const(false)), "!false");
-        assert_eq!(rt.code(), "(v1 && v2)");
+        assert_eq!(crate::stage::temp::spell(rt.code()), "(v1 && v2)");
         assert!(Cond::Const(false) == *"false" && rt != *"true");
     }
 }

@@ -207,7 +207,7 @@ fn seed(a: &InternArena) {
 /// The loops over bounds' sets `hs`, outermost first: TLC varies the first bound fastest,
 /// so it is the innermost loop, which decides where a short-circuit stops and which error
 /// is reached first
-fn tlc_levels(bounds: &[Bound], hs: Vec<String>) -> Vec<(&Bound, String)> {
+fn tlc_levels(bounds: &[Bound], hs: Vec<Root>) -> Vec<(&Bound, Root)> {
     bounds.iter().zip(hs).rev().collect()
 }
 
@@ -257,45 +257,59 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// A family slot's loop level over the members of the handle `h` (`act::family`): the
     /// member the level is at, and the level. Its cursor is the index of the member after the
     /// current one, 0 past the last
-    pub fn h_level(&self, cx: &mut Cx, h: &str, site: usize) -> (V, Level) {
+    pub fn h_level(&self, cx: &mut Cx, h: &Root, site: usize) -> (V, Level) {
         let j = cx.family.len();
         cx.arena_calls += 1;
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
-        use super::scalar::Binding;
-        let it = cx.cursor.map_or(Binding::Family, Binding::Witness).symbol();
+        use super::operand::Binding;
+        let it = Root::local(cx.cursor.map_or(Binding::Family, Binding::Witness));
         let ms = self.bind_expr(
             cx,
-            "(&[u32], bool)",
-            StageExpr::runtime(expr::RuntimeOp::Members(StageExpr::raw(h))),
+            BindTy::Handles.checked(),
+            StageExpr::runtime(expr::RuntimeOp::Members(StageExpr::from(h))),
         );
         self.check(
             cx,
-            format!("{ms}.1"),
+            Root::from(&ms).field(1),
             Kind::Error(crate::stage::Raise::Core),
         );
         let n = self.bind_expr(
             cx,
-            "u64",
-            StageExpr::runtime(expr::RuntimeOp::MemberCount(StageExpr::raw(&ms))),
+            BindTy::U64,
+            StageExpr::runtime(expr::RuntimeOp::MemberCount(StageExpr::from(&ms))),
         );
         let at = self.t(
             cx,
-            "u64",
-            format!("if {it}[{j}] == 0 {{ 0 }} else {{ {it}[{j}] - 1 }}"),
+            BindTy::U64,
+            Root::from(&it)
+                .index(Root::from(&j))
+                .binary(BinOp::Eq, Root::from(0))
+                .select(
+                    Root::from(0),
+                    Root::from(&it)
+                        .index(Root::from(&j))
+                        .binary(BinOp::Sub, Root::from(1)),
+                ),
         );
         let cur = self.bind_expr(
             cx,
-            "u32",
+            BindTy::U32,
             StageExpr::runtime(expr::RuntimeOp::MemberAt(
-                StageExpr::raw(ms),
-                StageExpr::raw(&at),
+                StageExpr::from(ms),
+                StageExpr::from(&at),
             )),
         );
         let level = self.loop_level(
             site,
             cur.clone(),
-            format!("{n} > 0"),
-            format!("if {at} + 1 < {n} {{ {at} + 2 }} else {{ 0 }}"),
+            Root::from(&n).binary(BinOp::Gt, Root::from(0)),
+            Root::from(&at)
+                .binary(BinOp::Add, Root::from(1))
+                .binary(BinOp::Lt, Root::from(&n))
+                .select(
+                    Root::from(&at).binary(BinOp::Add, Root::from(2)),
+                    Root::from(0),
+                ),
         );
         (V::H(cur), level)
     }
@@ -309,12 +323,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// The handle literal of constant `c`, interned into the seed on first use
-    pub fn h_const(&self, c: &CV) -> R<String> {
-        Ok(format!("{}u32", self.h_seed(c)?))
+    pub fn h_const(&self, c: &CV) -> R<Root> {
+        Ok(Root::u32(self.h_seed(c)?))
     }
 
     /// The id of constant `c` in the seed, its parts seeded first
-    fn h_seed(&self, c: &CV) -> R<u32> {
+    pub(super) fn h_seed(&self, c: &CV) -> R<u32> {
         if let Some(raw) = self.seeds.borrow().vals.get(c) {
             return Ok(*raw);
         }
@@ -380,8 +394,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let mut hs = Vec::new();
         for x in &u.list {
-            let lit = self.h_const(x)?;
-            hs.push(lit.trim_end_matches("u32").parse::<u32>().unwrap());
+            hs.push(self.h_seed(x)?);
         }
         let mut s = self.seeds.borrow_mut();
         s.tables.push((u.clone(), hs));
@@ -392,8 +405,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// evaluation reaches a failure; the value's temp. Inside an arm TLC may skip, the call
     /// runs only where TLC evaluates it, since a call can intern a new string and so rank it
     /// before strings TLC builds first
-    pub fn h_call(&self, cx: &mut Cx, ty: &str, f: &str, args: impl Into<ArenaArgs>) -> String {
-        self.h_call_raising(cx, ty, f, args, crate::stage::Raise::Core)
+    pub fn h_call(&self, cx: &mut Cx, op: ArenaFn, args: impl Into<ArenaArgs>) -> Root {
+        self.h_call_raising(cx, op, args, crate::stage::Raise::Core)
     }
 
     /// [`Self::h_call`] for an operator whose failure TLC raises as `raise` says, such as a
@@ -401,81 +414,55 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub fn h_call_raising(
         &self,
         cx: &mut Cx,
-        ty: &str,
-        f: &str,
+        op: ArenaFn,
         args: impl Into<ArenaArgs>,
         raise: crate::stage::Raise,
-    ) -> String {
-        self.h_call_kind(cx, ty, f, args, Kind::Error(raise))
+    ) -> Root {
+        self.h_call_kind(cx, op, args, Kind::Error(raise))
     }
 
     /// [`Self::h_call`] recording a check of explicit `kind` (evaluation error or encoding limit)
     pub fn h_call_kind(
         &self,
         cx: &mut Cx,
-        ty: &str,
-        f: &str,
+        op: ArenaFn,
         args: impl Into<ArenaArgs>,
         kind: Kind,
-    ) -> String {
-        let t = self.h_try(cx, ty, f, args);
-        self.check(cx, format!("{t}.1"), kind);
-        self.t(cx, ty, format!("{t}.0"))
+    ) -> Root {
+        let (t, ty) = self.arena_result(cx, op, args);
+        self.check(cx, Root::from(&t).field(1), kind);
+        self.t(cx, ty, Root::from(&t).field(0))
     }
 
     /// `h_call` without the check: the temp of the call's `(value, ok)`, for a caller that
     /// decides itself where a failure is TLC's error
-    pub fn h_try(&self, cx: &mut Cx, ty: &str, f: &str, args: impl Into<ArenaArgs>) -> String {
+    pub fn h_try(&self, cx: &mut Cx, op: ArenaFn, args: impl Into<ArenaArgs>) -> Root {
+        self.arena_result(cx, op, args).0
+    }
+
+    fn arena_result(&self, cx: &mut Cx, op: ArenaFn, args: impl Into<ArenaArgs>) -> (Root, BindTy) {
+        use warpspec_lir::ir::Ty as Output;
+        let ty = match op.sig().1.tuple().and_then(|fields| fields.first()) {
+            Some(Output::Bool) => BindTy::Bool,
+            Some(Output::Int(i)) => BindTy::Int(*i),
+            _ => unreachable!("expected a checked scalar from {op:?}"),
+        };
         cx.arena_calls += 1;
         let args = args.into().0;
-        let guard = self.conds_guard(cx).map(StageExpr::raw);
+        let guard = self.conds_guard(cx).map(StageExpr::from);
         if guard.is_some() {
             self.mark_guarded()
         }
-        let expr =
-            match warpspec_lir::ir::ArenaFn::from_name(f) {
-                Some(op) if op.fallible() => {
-                    use warpspec_lir::ir::Ty as Output;
-                    debug_assert_eq!(
-                        op.sig().1.tuple().and_then(|fields| fields.first()).map(
-                            |field| match field {
-                                Output::Bool => "bool",
-                                Output::Int(i) => i.rust_name(),
-                                _ => "aggregate",
-                            }
-                        ),
-                        Some(ty),
-                        "{op:?}"
-                    );
-                    StageExpr::runtime(expr::RuntimeOp::Call { op, args, guard })
-                }
-                _ => {
-                    let unread = match ty {
-                        "u32" => "gm::boolean(arena(), false)",
-                        "bool" => "false",
-                        _ => "Default::default()",
-                    };
-                    StageExpr::raw(expr::arena_call(
-                        f,
-                        &args
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        guard.as_ref(),
-                        unread,
-                    ))
-                }
-            };
-        self.bind_expr(cx, &format!("({ty}, bool)"), expr)
+        let expr = StageExpr::runtime(expr::RuntimeOp::Call { op, args, guard });
+        (self.bind_expr(cx, ty.clone().checked(), expr), ty)
     }
 
     /// `f`, lifting a function's value, staged where its key is in the domain, `held`: its
     /// arena calls run and its checks are raised only there, and outside it the value's bits
     /// are not read. The handle built is read only where `held` holds too, so with no conds
     /// around it the staging is no more guarded than before (`mark_guarded`)
-    fn lift_held<T>(&self, cx: &mut Cx, held: &str, f: impl FnOnce(&mut Cx) -> R<T>) -> R<T> {
-        if held == "true" {
+    fn lift_held<T>(&self, cx: &mut Cx, held: &Root, f: impl FnOnce(&mut Cx) -> R<T>) -> R<T> {
+        if held.is_true() {
             return f(cx);
         }
         let (outer, guarded) = (cx.conds.is_empty(), self.guarded_code.get());
@@ -486,44 +473,52 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         r
     }
 
-    fn construct(&self, cx: &mut Cx, c: Collection) -> String {
+    fn construct(&self, cx: &mut Cx, c: Collection) -> Root {
         cx.arena_calls += 1;
-        let guard = self.conds_guard(cx).map(StageExpr::raw);
+        // variant records were interned before testing the enclosing arm; preserve arena order
+        let guard = match c {
+            Collection::Variant(..) => None,
+            _ => self.conds_guard(cx).map(StageExpr::from),
+        };
         if guard.is_some() {
             self.mark_guarded();
         }
         let t = self.bind_expr(
             cx,
-            "(u32, bool)",
+            BindTy::U32.checked(),
             StageExpr::runtime(expr::RuntimeOp::Construct(c, guard)),
         );
-        self.check(cx, format!("{t}.1"), Kind::Error(Raise::Core));
-        self.t(cx, "u32", format!("{t}.0"))
+        self.check(cx, Root::from(&t).field(1), Kind::Error(Raise::Core));
+        self.t(cx, BindTy::U32, Root::from(&t).field(0))
     }
 
     /// `v` as a handle expression: a constant's seeded id, or code that interns it
-    pub fn lift(&self, cx: &mut Cx, v: &V) -> R<String> {
+    pub fn lift(&self, cx: &mut Cx, v: &V) -> R<Root> {
         self.lose_forms(v);
         Ok(match v {
             V::H(h) => h.clone(),
             V::C(c) => self.h_const(c)?,
-            V::I(e) => self.h_call(cx, "u32", "int", e),
+            V::I(e) => self.h_call(cx, ArenaFn::Int, e),
             V::B(e) => {
                 let (t, f) = (
                     self.h_const(&CV::Bool(true))?,
                     self.h_const(&CV::Bool(false))?,
                 );
-                self.t(cx, "u32", format!("if {e} {{ {t} }} else {{ {f} }}"))
+                self.t(
+                    cx,
+                    BindTy::U32,
+                    Root::from(&e).select(Root::from(&t), Root::from(&f)),
+                )
             }
             V::E(u, code) => {
                 let tab = self.h_table(u)?;
                 // in an arm TLC may skip the code may be any bits, so it stays in the table
                 self.bind_expr(
                     cx,
-                    "u32",
+                    BindTy::U32,
                     StageExpr::runtime(expr::RuntimeOp::Lookup {
                         table: tab,
-                        code: StageExpr::raw(code),
+                        code: StageExpr::from(code),
                         last: (!cx.conds.is_empty()).then(|| u.len().saturating_sub(1)),
                     }),
                 )
@@ -532,7 +527,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
                 self.construct(
                     cx,
-                    Collection::Seq(hs.into_iter().map(StageExpr::raw).collect(), None),
+                    Collection::Seq(hs.into_iter().map(StageExpr::from).collect(), None),
                 )
             }
             V::Rec(fs) => {
@@ -540,8 +535,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 for (n, x) in fs {
                     let id = self.h_str(n)?;
                     parts.push((
-                        StageExpr::raw(format!("{id}u32")),
-                        StageExpr::raw(self.lift(cx, x)?),
+                        StageExpr::from(Root::u32(id)),
+                        StageExpr::from(self.lift(cx, x)?),
                     ));
                 }
                 self.construct(cx, Collection::Record(parts))
@@ -550,8 +545,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut parts = Vec::new();
                 for (k, x) in kv {
                     parts.push((
-                        StageExpr::raw(self.h_const(k)?),
-                        StageExpr::raw(self.lift(cx, x)?),
+                        StageExpr::from(self.h_const(k)?),
+                        StageExpr::from(self.lift(cx, x)?),
                     ));
                 }
                 self.construct(cx, Collection::Function(parts))
@@ -568,16 +563,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 let n = iv(&len)?;
                 // in an arm TLC may skip the length may be any bits, so it stays in the elements
+                let n = n.maximum(0).cast(Int::U64);
                 let n = if cx.conds.is_empty() {
-                    format!("({n}).max(0) as usize")
+                    n
                 } else {
-                    format!("(({n}).max(0) as usize).min({})", hs.len())
+                    n.minimum(hs.len())
                 };
                 self.construct(
                     cx,
                     Collection::Seq(
-                        hs.into_iter().map(StageExpr::raw).collect(),
-                        Some(StageExpr::raw(n)),
+                        hs.into_iter().map(StageExpr::from).collect(),
+                        Some(StageExpr::from(n)),
                     ),
                 )
             }
@@ -587,7 +583,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     .iter()
                     .enumerate()
                     .filter(|(_, (_, may))| *may != 0)
-                    .map(|(i, (code, may))| (64 * i, StageExpr::raw(code.clone()), *may))
+                    .map(|(i, (code, may))| (64 * i, StageExpr::from(code.clone()), *may))
                     .collect();
                 self.construct(cx, Collection::PackedSet { table, words })
             }
@@ -595,7 +591,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
                 self.construct(
                     cx,
-                    Collection::Set(hs.into_iter().map(StageExpr::raw).collect()),
+                    Collection::Set(hs.into_iter().map(StageExpr::from).collect()),
                 )
             }
             V::X(sx) if let SetX::Guarded(ms) = &**sx => {
@@ -613,29 +609,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 h
             }
             V::RtFun(_, es) => {
-                let mut pushes = String::new();
+                let mut pushes = Vec::new();
                 for (k, held, x) in es {
                     let gc = match held {
                         V::C(CV::Bool(false)) => continue,
-                        V::C(CV::Bool(true)) => "true".to_string(),
+                        V::C(CV::Bool(true)) => Root::from(true),
                         g => bv(g)?,
                     };
                     // a value outside the domain may be any bits, so it is lifted only there
                     let (kh, xh) =
                         self.lift_held(cx, &gc, |cx| Ok((self.lift(cx, k)?, self.lift(cx, x)?)))?;
-                    pushes.push_str(&format!("if {gc} {{ m.push(({kh}, {xh})); }} "));
+                    pushes.push((gc.into(), kh.into(), xh.into()));
                 }
-                self.h_call(
-                    cx,
-                    "u32",
-                    "fun_of",
-                    &format!("&{{ let mut m: Vec<(u32, u32)> = Vec::new(); {pushes}m }}"),
-                )
+                self.construct(cx, Collection::GuardedFunction(pushes))
             }
             // SUBSET of a set of interned values, listed only where something ranges over it
             V::X(sx) if let SetX::Subset(inner) = &**sx => {
                 let h = self.lift(cx, inner)?;
-                self.h_call(cx, "u32", "powerset", &h)
+                self.h_call(cx, ArenaFn::Powerset, &h)
             }
             V::X(_) => {
                 let m = self.materialize(cx, v)?;
@@ -647,30 +638,31 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::Map {
                 keys, dom, vals, ..
             } => {
-                let mut pushes = String::new();
+                let mut pushes = Vec::new();
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
                     let (code, may) = &dom[i / 64];
                     if may >> (i % 64) & 1 == 0 {
                         continue;
                     }
                     let kh = self.h_const(k)?;
-                    let held = self.t(cx, "bool", format!("(({code}) >> {}) & 1 != 0", i % 64));
+                    let held = self.t(
+                        cx,
+                        BindTy::Bool,
+                        Root::from(&code)
+                            .binary(BinOp::Shr, Root::from(&i % 64))
+                            .binary(BinOp::BitAnd, Root::from(1))
+                            .binary(BinOp::Ne, Root::from(0)),
+                    );
                     // a value outside the domain may be any bits, so it is lifted only there
                     let xh = self.lift_held(cx, &held, |cx| self.lift(cx, x))?;
-                    pushes.push_str(&format!("if {held} {{ m.push(({kh}, {xh})); }} "));
+                    pushes.push((held.into(), kh.into(), xh.into()));
                 }
-                self.h_call(
-                    cx,
-                    "u32",
-                    "fun_of",
-                    &format!("&{{ let mut m: Vec<(u32, u32)> = Vec::new(); {pushes}m }}"),
-                )
+                self.construct(cx, Collection::GuardedFunction(pushes))
             }
             V::Var(u, code, fields) => {
-                cx.arena_calls += 1;
                 // one record per field set, picked by the shape index
-                let mut arms = String::new();
-                for (i, shape) in u.list.iter().enumerate() {
+                let mut arms = Vec::new();
+                for shape in &u.list {
                     let names = shape.elems()?;
                     let mut parts = Vec::new();
                     for (n, x) in fields {
@@ -678,49 +670,44 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             continue;
                         }
                         let id = self.h_str(n)?;
-                        parts.push(format!("({id}u32, {})", self.lift(cx, x)?));
+                        parts.push((Root::u32(id).into(), self.lift(cx, x)?.into()));
                     }
-                    arms.push_str(&format!(
-                        "{i} => gm::rec_of(arena(), &[{}]), ",
-                        parts.join(", ")
-                    ));
+                    arms.push(parts);
                 }
-                let t = self.t(
-                    cx,
-                    "(u32, bool)",
-                    format!("match ({code}) as usize {{ {arms}_ => (0u32, false) }}"),
-                );
-                self.check(cx, format!("{t}.1"), Kind::Error(crate::stage::Raise::Core));
-                self.t(cx, "u32", format!("{t}.0"))
+                self.construct(cx, Collection::Variant(code.into(), arms))
             }
         })
     }
 
     /// The handle `h` decoded as a packed value of type `t`, for a packed variable or
     /// operation; a value the type cannot hold stops the run as an overflow
-    pub fn unlift(&self, cx: &mut Cx, t: &Ty, h: &str) -> R<V> {
+    pub fn unlift(&self, cx: &mut Cx, t: &Ty, h: &Root) -> R<V> {
         Ok(match t {
-            Ty::Dyn => V::H(h.to_string()),
+            Ty::Dyn => V::H(h.clone()),
             Ty::Int { .. } => {
-                let i = self.h_call(cx, "i64", "get_int", h);
+                let i = self.h_call(cx, ArenaFn::GetInt, h);
                 self.ti(cx, i, Some((i32::MIN as i64, i32::MAX as i64)))
             }
-            Ty::Bool => V::B(self.h_call(cx, "bool", "get_bool", h)),
+            Ty::Bool => V::B(self.h_call(cx, ArenaFn::GetBool, h)),
             Ty::Enum(u) => {
                 let tab = self.h_table(u)?;
                 let at = self.bind_expr(
                     cx,
-                    "u64",
+                    BindTy::U64,
                     StageExpr::runtime(expr::RuntimeOp::EnumIndex {
                         table: tab,
-                        handle: StageExpr::raw(h),
+                        handle: StageExpr::from(h),
                     }),
                 );
                 let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
-                self.check(cx, format!("{at} != u64::MAX"), k);
+                self.check(cx, at.binary(BinOp::Ne, Root::u64(u64::MAX)), k);
                 V::E(
                     u.clone(),
-                    self.t(cx, "u64", format!("{at} & {:#x}", mask(64))),
+                    self.t(
+                        cx,
+                        BindTy::U64,
+                        Root::from(&at).binary(BinOp::BitAnd, Root::from(&mask(64))),
+                    ),
                 )
             }
             Ty::Set(u) => {
@@ -728,12 +715,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let tab = self.h_table(u)?;
                 let ms = self.bind_expr(
                     cx,
-                    "(&[u32], bool)",
-                    StageExpr::runtime(expr::RuntimeOp::Members(StageExpr::raw(h))),
+                    BindTy::Handles.checked(),
+                    StageExpr::runtime(expr::RuntimeOp::Members(StageExpr::from(h))),
                 );
                 self.check(
                     cx,
-                    format!("{ms}.1"),
+                    Root::from(&ms).field(1),
                     Kind::Error(crate::stage::Raise::Core),
                 );
                 let mut ws = Vec::new();
@@ -741,16 +728,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let n = (u.len() - 64 * c).min(64);
                     let w = self.bind_expr(
                         cx,
-                        "(u64, bool)",
+                        BindTy::U64.checked(),
                         StageExpr::runtime(expr::RuntimeOp::SetWord {
                             table: tab,
-                            members: StageExpr::raw(&ms),
+                            members: StageExpr::from(&ms),
                             word: c,
                         }),
                     );
                     let k = overflow(Why::EncodingLimit, "set", "members of its universe");
-                    self.check(cx, format!("{w}.1"), k);
-                    ws.push((self.t(cx, "u64", format!("{w}.0")), mask(n as u32)));
+                    self.check(cx, Root::from(&w).field(1), k);
+                    ws.push((
+                        self.t(cx, BindTy::U64, Root::from(&w).field(0)),
+                        mask(n as u32),
+                    ));
                 }
                 V::Set(u.clone(), ws)
             }
@@ -758,7 +748,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut out = Vec::new();
                 for (n, ft) in fs {
                     let id = self.h_str(n)?;
-                    let x = self.h_call(cx, "u32", "field", [h.to_string(), format!("{id}u32")]);
+                    let x = self.h_call(cx, ArenaFn::Field, [h.clone(), Root::u32(id)]);
                     out.push((n.clone(), self.unlift(cx, ft, &x)?));
                 }
                 V::Rec(out)
@@ -767,26 +757,38 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut out = Vec::new();
                 for (k, ft) in kv {
                     let kh = self.h_const(k)?;
-                    let x = self.h_call(cx, "u32", "apply", [h.to_string(), kh.to_string()]);
+                    let x = self.h_call(cx, ArenaFn::Apply, [h.clone(), kh.clone()]);
                     out.push((k.clone(), self.unlift(cx, ft, &x)?));
                 }
                 V::Fun(out)
             }
             Ty::Seq { elem, cap, .. } => {
                 let cap = cap.unwrap_or(0);
-                let n = self.h_call(cx, "i64", "len", h);
+                let n = self.h_call(cx, ArenaFn::Len, h);
                 let k = overflow(Why::SeqLen, "sequence", format!("at most {cap} elements"));
-                self.check(cx, format!("{n} <= {cap}"), k);
-                let es = self.t(cx, "(&[u32], bool)", format!("gm::elems(arena(), {h})"));
+                self.check(cx, Root::from(&n).binary(BinOp::Le, Root::from(&cap)), k);
+                let es = self.bind_expr(
+                    cx,
+                    BindTy::Handles.checked(),
+                    StageExpr::runtime(expr::RuntimeOp::Elements(h.into())),
+                );
                 let fls = self.h_const(&CV::Bool(false))?;
                 let mut xs = Vec::new();
                 for k in 0..cap {
-                    let x = self.t(
+                    let x = self.bind_expr(
                         cx,
-                        "u32",
-                        format!("{es}.0.get({k}).copied().unwrap_or({fls})"),
+                        BindTy::U32,
+                        StageExpr::runtime(expr::RuntimeOp::ElementAt(
+                            (&es).into(),
+                            k,
+                            (&fls).into(),
+                        )),
                     );
-                    let inside = self.t(cx, "bool", format!("{k} < {n}"));
+                    let inside = self.t(
+                        cx,
+                        BindTy::Bool,
+                        Root::from(&k).binary(BinOp::Lt, Root::from(&n)),
+                    );
                     // an element past the length is never read, so its decoding raises nothing
                     cx.conds.push(inside);
                     let d = self.unlift(cx, elem, &x);
@@ -813,21 +815,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let w = Word::of(t);
         let lw = clog2(cap as u128 + 1);
         let ew = elem.width()?;
-        let mut parts = vec![w.up(&format!("({}) as u64", iv(len)?))];
+        let mut parts = vec![w.up(&Root::from(&iv(len)?).cast(Int::U64))];
+        let mut offset = lw;
         for (k, x) in xs.iter().enumerate() {
-            let inside = self.t(cx, "bool", format!("{k} < {}", iv(len)?));
+            let inside = self.t(
+                cx,
+                BindTy::Bool,
+                Root::from(&k).binary(BinOp::Lt, Root::from(&iv(len)?)),
+            );
             cx.conds.push(inside.clone());
             let e = self.encode(cx, elem, x);
             cx.conds.pop();
-            let e = w.up(&format!("({})", e?));
-            parts.push(format!(
-                "(if {inside} {{ {e} << ({lw} + {ew} * {k}) }} else {{ {} }})",
-                w.zero()
-            ));
+            let e = w.up(&e?);
+            parts.push(inside.select(w.shl(&e, offset), w.zero()));
+            offset += ew;
         }
         Ok(V::Seq(
             Rc::new(t.clone()),
-            self.t(cx, &w.ty(), parts.join(" | ")),
+            self.t(cx, w.ty(), w.or_all(&parts)),
             self.untracked_repr(),
         ))
     }
@@ -870,10 +875,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub fn h_guarded(&self, cx: &mut Cx, picked: Vec<(V, V)>) -> R<V> {
         let mut acc = self.h_const(&CV::Set(Vec::new()))?;
         for (v, g) in picked {
-            let add = |cx: &mut Cx, acc: &str| -> R<String> {
+            let add = |cx: &mut Cx, acc: &Root| -> R<Root> {
                 let h = self.lift(cx, &v)?;
-                let one = self.construct(cx, Collection::Set(vec![StageExpr::raw(h)]));
-                Ok(self.h_call(cx, "u32", "union", [acc.to_string(), one.to_string()]))
+                let one = self.construct(cx, Collection::Set(vec![StageExpr::from(h)]));
+                Ok(self.h_call(cx, ArenaFn::Union, [acc.clone(), one.clone()]))
             };
             acc = match &g {
                 V::C(CV::Bool(false)) => continue,
@@ -881,7 +886,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 g => {
                     let gc = bv(g)?;
                     let u = Self::under(cx, &gc, true, |cx| add(cx, &acc))?;
-                    self.t(cx, "u32", format!("if {gc} {{ {u} }} else {{ {acc} }}"))
+                    self.t(
+                        cx,
+                        BindTy::U32,
+                        Root::from(&gc).select(Root::from(&u), Root::from(&acc)),
+                    )
                 }
             };
         }
@@ -891,12 +900,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// `a = b` in the arena
     pub fn h_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         let (x, y) = (self.lift(cx, a)?, self.lift(cx, b)?);
-        Ok(V::B(self.h_call(
-            cx,
-            "bool",
-            "eq",
-            [x.to_string(), y.to_string()],
-        )))
+        Ok(V::B(self.h_call(cx, ArenaFn::Eq, [x.clone(), y.clone()])))
     }
 
     /// `x \in s` where either is a handle, or `s` is a constant with no listing
@@ -917,7 +921,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     Intv::No => {}
                     Intv::Yes => {
                         let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
-                        self.check(cx, format!("{h} != {empty_h}"), Kind::Error(Raise::Core));
+                        self.check(
+                            cx,
+                            Root::from(&h).binary(BinOp::Ne, Root::from(&empty_h)),
+                            Kind::Error(Raise::Core),
+                        );
                     }
                     Intv::Unknown | Intv::Cond(_) => {
                         return Err(unknown_form("when testing membership in a record set").into());
@@ -934,18 +942,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let raise = lazy_mem_raise(&c);
             return Ok(V::B(self.h_call_raising(
                 cx,
-                "bool",
-                "mem_lazy",
-                [StageExpr::raw(xh), l],
+                ArenaFn::MemLazy,
+                [StageExpr::from(xh), l],
                 raise,
             )));
         }
         let sh = self.lift(cx, s)?;
         Ok(V::B(self.h_call(
             cx,
-            "bool",
-            "mem",
-            [xh.to_string(), sh.to_string()],
+            ArenaFn::Mem,
+            [xh.clone(), sh.clone()],
         )))
     }
 
@@ -971,17 +977,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let l = self.h_lazy(&c)?;
             return Ok(V::B(self.h_call(
                 cx,
-                "bool",
-                "subseteq_lazy",
-                [StageExpr::raw(a), l],
+                ArenaFn::SubseteqLazy,
+                [StageExpr::from(a), l],
             )));
         }
         let b = self.lift(cx, y)?;
         Ok(V::B(self.h_call(
             cx,
-            "bool",
-            "subseteq",
-            [a.to_string(), b.to_string()],
+            ArenaFn::Subseteq,
+            [a.clone(), b.clone()],
         )))
     }
 
@@ -1047,21 +1051,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub fn h_set_op(&self, cx: &mut Cx, op: &str, a: &V, b: &V) -> R<V> {
         let (x, y) = (self.lift(cx, a)?, self.lift(cx, b)?);
         let f = match op {
-            "\\cup" => "union",
-            "\\cap" => "inter",
-            _ => "diff",
+            "\\cup" => ArenaFn::Union,
+            "\\cap" => ArenaFn::Inter,
+            _ => ArenaFn::Diff,
         };
-        Ok(V::H(self.h_call(
-            cx,
-            "u32",
-            f,
-            [x.to_string(), y.to_string()],
-        )))
+        Ok(V::H(self.h_call(cx, f, [x.clone(), y.clone()])))
     }
 
     /// The integer a handle holds, raising `kind` if the handle is not an integer
-    pub fn h_int_with(&self, cx: &mut Cx, h: &str, kind: Kind) -> V {
-        let i = self.h_call_kind(cx, "i64", "get_int", h, kind);
+    pub fn h_int_with(&self, cx: &mut Cx, h: &Root, kind: Kind) -> V {
+        let i = self.h_call_kind(cx, ArenaFn::GetInt, h, kind);
         // its range is unknown, as an arithmetic result's can be, so storing it into a packed
         // variable widens that variable from what Next is seen to reach rather than to all
         // of TLC's integers
@@ -1070,8 +1069,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// A handle as a packed scalar where one is needed: an integer or a Boolean by what
     /// the arena holds, or the handle itself
-    pub fn h_bool(&self, cx: &mut Cx, h: &str) -> V {
-        V::B(self.h_call(cx, "bool", "get_bool", h))
+    pub fn h_bool(&self, cx: &mut Cx, h: &Root) -> V {
+        V::B(self.h_call(cx, ArenaFn::GetBool, h))
     }
 
     /// Stages `body` once per member of the handle `s` (or per element of a sequence, for
@@ -1081,13 +1080,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub fn h_loop(
         &self,
         cx: &mut Cx,
-        s: &str,
+        s: &Root,
         fold: Fold,
         body: impl FnOnce(&mut Cx, V) -> R<V>,
     ) -> R<V> {
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        let elem = crate::stage::temp::Temp(n).to_string();
+        let elem = Root::from(Temp(n));
         let mut sub = cx.clone();
         sub.stmts = Stmts::default();
         sub.checks = Vec::new();
@@ -1143,39 +1142,43 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .iter()
             .map(|(c, k)| {
                 (
-                    StageExpr::raw(c.code()),
+                    StageExpr::from(Root::from(c)),
                     oks.iter().position(|(kind, _)| kind == k).unwrap(),
                 )
             })
             .collect();
         let ty = match fold {
-            Fold::All | Fold::Any => "bool",
-            Fold::Sum | Fold::Prod(_) => "i64",
-            _ => "u32",
+            Fold::All | Fold::Any => BindTy::Bool,
+            Fold::Sum | Fold::Prod(_) => BindTy::I64,
+            _ => BindTy::U32,
         };
         let (value, decode) = match (image, &r) {
             (Some(h), _) => (h, false),
             (_, V::H(h)) => (h.clone(), true),
-            _ if ty == "i64" => (self.loop_int(&r)?, false),
+            _ if ty == BindTy::I64 => (self.loop_int(&r)?, false),
             _ => (bv(&r)?, false),
         };
         let op = expr::RuntimeOp::Fold {
             fold,
             decode,
-            domain: StageExpr::raw(s),
+            domain: StageExpr::from(s),
             elem: Temp(n),
             body: sub.stmts.into_vec(),
             checks,
             flags: oks.len(),
-            value: StageExpr::raw(value),
+            value: StageExpr::from(value),
         };
-        let annotation = format!("({ty}, bool, bool, {})", vec!["bool"; oks.len()].join(", "));
-        let t = self.fresh_expr(cx, &annotation, StageExpr::runtime(op));
+        let annotation = BindTy::Tuple(
+            std::iter::once(ty.clone())
+                .chain(std::iter::repeat_n(BindTy::Bool, 2 + oks.len()))
+                .collect(),
+        );
+        let t = self.fresh_expr(cx, annotation, StageExpr::runtime(op));
         // check in TLC's exact evaluation order:
         // 1. opening the domain set/sequence (`okm`, before the loop)
         // 2. the body's own checks (`ok0..`, raised during iteration before any post-loop sentinel)
         // 3. post-loop finalization (`okr`: `CHOOSE` no-witness or `set_of`/`fun_of`/`seq_of`)
-        self.check(cx, format!("{t}.1"), Kind::Error(step_raise));
+        self.check(cx, Root::from(&t).field(1), Kind::Error(step_raise));
         // a step that reads a Boolean or an integer from a handle fails where the member's
         // value is not one, which is TLC's error too
         let step_raises = matches!(r, V::H(_)) && !matches!(fold, Fold::Map | Fold::Fun);
@@ -1183,11 +1186,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // that can
         for (k, (kind, used)) in oks.iter().enumerate() {
             if *used || (k == 0 && step_raises) {
-                self.check(cx, format!("{t}.{}", k + 3), *kind);
+                self.check(
+                    cx,
+                    t.field(u32::try_from(k + 3).expect("tuple field")),
+                    *kind,
+                );
             }
         }
         if has_post_check {
-            self.check(cx, format!("{t}.2"), Kind::Error(crate::stage::Raise::Core));
+            self.check(
+                cx,
+                Root::from(&t).field(2),
+                Kind::Error(crate::stage::Raise::Core),
+            );
         }
         // a product of instances that each yield at most one branch yields at most one
         let hi = match fold {
@@ -1195,16 +1206,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             _ => i64::MAX,
         };
         Ok(match ty {
-            "bool" => V::B(self.t(cx, "bool", format!("{t}.0"))),
-            "i64" => self.ti(cx, format!("{t}.0"), Some((0, hi))),
-            _ => V::H(self.t(cx, "u32", format!("{t}.0"))),
+            BindTy::Bool => V::B(self.t(cx, BindTy::Bool, Root::from(&t).field(0))),
+            BindTy::I64 => self.ti(cx, Root::from(&t).field(0), Some((0, hi))),
+            _ => V::H(self.t(cx, BindTy::U32, Root::from(&t).field(0))),
         })
     }
 
     /// A non-handle loop body as an integer
-    fn loop_int(&self, r: &V) -> R<String> {
+    fn loop_int(&self, r: &V) -> R<Root> {
         match r {
-            V::C(CV::Int(i)) => Ok(format!("{i}i64")),
+            V::C(CV::Int(i)) => Ok(Root::i64(i)),
             V::I(c) => Ok(c.clone()),
             _ => Err(format!("a fork count that is no integer: {r:?}").into()),
         }
@@ -1342,7 +1353,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        levels: &[(&'a Bound, String)],
+        levels: &[(&'a Bound, Root)],
         fold: Fold,
         body: &'a Ast,
     ) -> R<V> {
@@ -1366,39 +1377,32 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(Some(match (n, a) {
             ("Len", [s]) => {
                 let s = self.lift(cx, s)?;
-                let l = self.h_call_raising(cx, "i64", "len", &s, Module);
+                let l = self.h_call_raising(cx, ArenaFn::Len, &s, Module);
                 self.ti(cx, l, Some((0, i64::from(i32::MAX))))
             }
             ("Range", [f]) => {
                 let f = self.lift(cx, f)?;
-                V::H(self.h_call(cx, "u32", "range", &f))
+                V::H(self.h_call(cx, ArenaFn::Range, &f))
             }
             ("Head", [s]) => {
                 let s = self.lift(cx, s)?;
-                V::H(self.h_call_raising(cx, "u32", "head", &s, Module))
+                V::H(self.h_call_raising(cx, ArenaFn::Head, &s, Module))
             }
             ("Tail", [s]) => {
                 let s = self.lift(cx, s)?;
-                V::H(self.h_call_raising(cx, "u32", "tail", &s, Module))
+                V::H(self.h_call_raising(cx, ArenaFn::Tail, &s, Module))
             }
             ("Append", [s, x]) => {
                 let (s, x) = (self.lift(cx, s)?, self.lift(cx, x)?);
-                V::H(self.h_call_raising(
-                    cx,
-                    "u32",
-                    "append",
-                    [s.to_string(), x.to_string()],
-                    Module,
-                ))
+                V::H(self.h_call_raising(cx, ArenaFn::Append, [s.clone(), x.clone()], Module))
             }
             ("SubSeq", [s, m, k]) => {
                 let s = self.lift(cx, s)?;
                 let (m, k) = (self.h_int_code(cx, m)?, self.h_int_code(cx, k)?);
                 V::H(self.h_call_raising(
                     cx,
-                    "u32",
-                    "subseq",
-                    [s.to_string(), m.to_string(), k.to_string()],
+                    ArenaFn::Subseq,
+                    [s.clone(), m.clone(), k.clone()],
                     Module,
                 ))
             }
@@ -1408,7 +1412,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// An integer operand's code for a standard-module sequence op, read from the arena when it
     /// is a handle
-    fn h_int_code(&self, cx: &mut Cx, v: &V) -> R<String> {
+    fn h_int_code(&self, cx: &mut Cx, v: &V) -> R<Root> {
         match v {
             V::H(h) => iv(&self.h_int_with(cx, h, Kind::Error(crate::stage::Raise::Module))),
             v => iv(v),
@@ -1466,7 +1470,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        levels: &[(&'a Bound, String)],
+        levels: &[(&'a Bound, Root)],
         body: &'a Ast,
     ) -> R<V> {
         let ((b, s), rest) = levels.split_first().unwrap();
@@ -1499,7 +1503,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 let mut g = V::C(CV::Bool(true));
                 for c in b.pre.iter().chain(&b.post) {
-                    g = self.and(sub, g, V::B(c.to_string()))?;
+                    g = self.and(sub, g, V::B(c.clone()))?;
                 }
                 let open = self.not(sub, acc.clone())?;
                 for (c, k) in self.witness_checks(sub, &b, &g, &open)? {
@@ -1526,29 +1530,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        f: &str,
+        f: &Root,
         key: &V,
         rest: &[V],
         e: &'a Ast,
     ) -> R<V> {
         let k = self.lift(cx, key)?;
-        let dom = self.h_call(cx, "u32", "domain", f);
-        let has = self.h_call(cx, "bool", "mem", [k.to_string(), dom.to_string()]);
-        let upd = Self::under(cx, &has, true, |cx| -> R<String> {
-            let old = self.h_call(cx, "u32", "apply", [f.to_string(), k.to_string()]);
+        let dom = self.h_call(cx, ArenaFn::Domain, f);
+        let has = self.h_call(cx, ArenaFn::Mem, [k.clone(), dom.clone()]);
+        let upd = Self::under(cx, &has, true, |cx| -> R<Root> {
+            let old = self.h_call(cx, ArenaFn::Apply, [f.clone(), k.clone()]);
             let new = self.except_at(cx, env, V::H(old), rest, e, &[])?;
             let nh = self.lift(cx, &new)?;
-            Ok(self.h_call(
-                cx,
-                "u32",
-                "except",
-                [f.to_string(), k.to_string(), nh.to_string()],
-            ))
+            Ok(self.h_call(cx, ArenaFn::Except, [f.clone(), k.clone(), nh.clone()]))
         })?;
         Ok(V::H(self.t(
             cx,
-            "u32",
-            format!("if {has} {{ {upd} }} else {{ {f} }}"),
+            BindTy::U32,
+            Root::from(&has).select(Root::from(&upd), Root::from(&f)),
         )))
     }
 
@@ -1557,7 +1556,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        levels: &[(&'a Bound, String)],
+        levels: &[(&'a Bound, Root)],
         fold: Fold,
         body: &'a Ast,
         eagerness: Option<crate::stage::DomEagerness>,
@@ -1582,7 +1581,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         })?;
         if fold == Fold::Map && !rest.is_empty() {
             let V::H(h) = &r else { unreachable!() };
-            return Ok(V::H(self.h_call(cx, "u32", "big_union", h)));
+            return Ok(V::H(self.h_call(cx, ArenaFn::BigUnion, h)));
         }
         Ok(r)
     }
@@ -1601,14 +1600,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let n = b.names.len();
         let fits = self.bind_expr(
             cx,
-            "bool",
-            StageExpr::runtime(expr::RuntimeOp::IsTuple(StageExpr::raw(h), n)),
+            BindTy::Bool,
+            StageExpr::runtime(expr::RuntimeOp::IsTuple(StageExpr::from(h), n)),
         );
         self.check(cx, fits, Kind::Error(crate::stage::Raise::Core));
         let mut env2 = env.clone();
         for (i, n) in b.names.iter().enumerate() {
             let k = self.h_const(&CV::Int(i as i64 + 1))?;
-            let c = self.h_call(cx, "u32", "apply", [h.to_string(), k.to_string()]);
+            let c = self.h_call(cx, ArenaFn::Apply, [h.clone(), k.clone()]);
             env2 = bind(&env2, n, Bind::Val(V::H(c)));
         }
         Ok(env2)
@@ -1622,18 +1621,13 @@ impl<const N: usize> From<[StageExpr; N]> for ArenaArgs {
         Self(xs.into())
     }
 }
-impl From<&str> for ArenaArgs {
-    fn from(x: &str) -> Self {
-        Self(vec![StageExpr::raw(x)])
+impl From<&Root> for ArenaArgs {
+    fn from(x: &Root) -> Self {
+        Self(vec![StageExpr::from(x)])
     }
 }
-impl From<&String> for ArenaArgs {
-    fn from(x: &String) -> Self {
-        Self(vec![StageExpr::raw(x)])
-    }
-}
-impl<const N: usize> From<[String; N]> for ArenaArgs {
-    fn from(xs: [String; N]) -> Self {
-        Self(xs.map(StageExpr::raw).into())
+impl<const N: usize> From<[Root; N]> for ArenaArgs {
+    fn from(xs: [Root; N]) -> Self {
+        Self(xs.map(StageExpr::from).into())
     }
 }

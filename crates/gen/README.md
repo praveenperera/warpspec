@@ -3,6 +3,8 @@
 The generator stages the specification and configuration once. It produces Rust for
 the rustc runner and builds a typed module directly for the interpreter, Cranelift,
 Metal and CUDA. A backend never needs to parse generated Rust.
+Scalar operations, loop bindings and guards share one expression tree. A wide
+operation in a conditional branch runs only when the model takes that branch.
 
 - `direct_lir::lower` keeps the checks on states that constraints discard. It keeps
   the original positions of discarded initial states and the visitor operations

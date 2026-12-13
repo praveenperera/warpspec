@@ -12,10 +12,7 @@ use std::fmt::Write;
 
 use crate::ty::Ty;
 
-use super::{
-    mask,
-    scalar::{self, Op, Wide},
-};
+use super::{BinOp, Int, Root, mask, operand::Wide};
 
 /// A group of helpers the generated model defines
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -206,12 +203,11 @@ impl Word {
         self.n > 2
     }
 
-    fn helper(self, op: Wide) -> String {
-        let n = self.n;
+    pub(super) fn helper(n: u32, op: Wide) -> String {
         let suffix = match op {
             Wide::Convert(to) => {
                 need(Helper::Conv { from: n, to });
-                return scalar::register(format!("w{n}_to{to}"), Op::Wide(n, op));
+                return format!("w{n}_to{to}");
             }
             Wide::And => "and",
             Wide::Or => "or",
@@ -220,7 +216,7 @@ impl Word {
             Wide::Shr => "shr",
         };
         need(Helper::Ops(n));
-        scalar::register(format!("w{n}_{suffix}"), Op::Wide(n, op))
+        format!("w{n}_{suffix}")
     }
 
     /// The bits a sequence in this carrier may grow to
@@ -228,221 +224,180 @@ impl Word {
         64 * self.n
     }
 
-    pub fn ty(self) -> String {
+    /// The binding type of this carrier
+    pub fn ty(self) -> super::BindTy {
         match self.n {
-            1 => "u64".into(),
-            2 => "u128".into(),
-            n => format!("[u64; {n}]"),
+            1 => super::BindTy::U64,
+            2 => super::BindTy::Int(Int::U128),
+            n => super::BindTy::Words(n as usize),
         }
     }
 
-    pub fn zero(self) -> String {
-        match self.n {
-            1 => "0u64".into(),
-            2 => "0u128".into(),
-            n => format!("[0u64; {n}]"),
-        }
+    /// Zero in this carrier
+    pub fn zero(self) -> Root {
+        self.lit(0)
     }
-
-    /// Guard the element before widening so the shift never needs a statement in a select arm
-    pub(super) fn guarded_element(self, guard: &str, raw: &str) -> String {
-        self.up(&format!("(if {guard} {{ {raw} }} else {{ 0u64 }})"))
+    /// Guard the element before widening so a missing element contributes no bits
+    pub(super) fn guarded_element(self, guard: &Root, raw: &Root) -> Root {
+        self.up(&guard.select(raw, Root::u64(0)))
     }
-
-    /// `e`, a u64, in this carrier
-    pub fn up(self, e: &str) -> String {
+    /// A u64 extended to this carrier
+    pub fn up(self, e: &Root) -> Root {
         match self.n {
-            1 => e.to_string(),
-            2 => format!("(({e}) as u128)"),
+            1 => e.clone(),
+            2 => e.cast(Int::U128),
             n => {
-                let mut ws = vec![format!("({e})")];
-                ws.extend((1..n).map(|_| "0u64".to_string()));
-                format!("[{}]", ws.join(", "))
+                let mut ws = vec![Root::u64(0); n as usize];
+                ws[0] = e.clone();
+                Root::array(ws)
             }
         }
     }
-
-    /// The low 64 bits of `e`, of this carrier, as a u64
-    pub fn down(self, e: &str) -> String {
+    /// The low word as a u64
+    pub fn down(self, e: &Root) -> Root {
         match self.n {
-            1 => e.to_string(),
-            2 => format!("(({e}) as u64)"),
-            _ => format!("({e})[0]"),
+            1 => e.clone(),
+            2 => e.cast(Int::U64),
+            _ => e.index(0),
         }
     }
-
-    /// The low `bits` bits of `e`, at most 64, as a u64
-    pub fn low(self, e: &str, bits: u32) -> String {
-        let m = mask(bits);
-        match self.n {
-            1 => format!("{e} & {m:#x}"),
-            2 => format!("((({e}) & {m:#x}) as u64)"),
-            _ => format!("(({e})[0] & {m:#x})"),
-        }
+    /// The low `bits` bits, at most 64, as a u64
+    pub fn low(self, e: &Root, bits: u32) -> Root {
+        self.down(e).binary(BinOp::BitAnd, mask(bits))
     }
-
-    /// The `width` bits of `e` from bit `at`, at most 64, as a u64
-    pub fn field(self, e: &str, at: u32, width: u32) -> String {
-        let m = mask(width);
+    /// The `width` bits from position `at`, at most 64, as a u64
+    pub fn field(self, e: &Root, at: u32, width: u32) -> Root {
         if !self.big() {
-            return self.down(&format!("({e} >> {at}) & {m:#x}"));
+            return self.low(&self.shr(e, at), width);
         }
         let (i, off) = (at / 64, at % 64);
-        if off + width <= 64 || i + 1 >= self.n {
-            format!("((({e})[{i}] >> {off}) & {m:#x})")
-        } else {
-            format!(
-                "(((({e})[{i}] >> {off}) | (({e})[{}] << {})) & {m:#x})",
-                i + 1,
-                64 - off
-            )
+        let mut value = e.index(i).binary(BinOp::Shr, off);
+        if off + width > 64 && i + 1 < self.n {
+            value = value.binary(BinOp::BitOr, e.index(i + 1).binary(BinOp::Shl, 64 - off))
         }
+        value.binary(BinOp::BitAnd, mask(width))
     }
-
-    /// The `width` bits of `e` from bit `at`, a u32 expression, as a u64
-    pub fn field_dyn(self, e: &str, at: &str, width: u32) -> String {
-        let m = mask(width);
-        if !self.big() {
-            return self.down(&format!("{e}.wrapping_shr({at}) & {m:#x}"));
-        }
-        format!("({}({e}, {at})[0] & {m:#x})", self.helper(Wide::Shr))
+    /// A field at a runtime u32 offset, returned as a u64
+    pub fn field_dyn(self, e: &Root, at: &Root, width: u32) -> Root {
+        self.low(&self.shr_dyn(e, at), width)
     }
-
-    /// The low `width` bits set, as a literal of this carrier
-    pub fn mask(self, width: u32) -> String {
+    /// A mask with the low `width` bits set
+    pub fn mask(self, width: u32) -> Root {
         match self.n {
-            1 => format!("{:#x}", mask(width)),
-            2 => {
-                let m = if width >= 128 {
-                    u128::MAX
-                } else {
-                    (1u128 << width) - 1
-                };
-                format!("{m:#x}")
-            }
-            n => self.words(n, |i| mask(width.saturating_sub(64 * i).min(64))),
+            1 => Root::u64(mask(width)),
+            2 => Root::u128(if width >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << width) - 1
+            }),
+            n => Root::array(
+                (0..n)
+                    .map(|i| Root::u64(mask(width.saturating_sub(64 * i).min(64))))
+                    .collect(),
+            ),
         }
     }
-
-    /// Every bit but the low `width` set, as a literal of this carrier
-    pub fn not_mask(self, width: u32) -> String {
+    /// A mask with all but the low `width` bits set
+    pub fn not_mask(self, width: u32) -> Root {
+        self.not(&self.mask(width))
+    }
+    /// A u64 literal in this carrier
+    pub fn lit(self, n: u64) -> Root {
         match self.n {
-            1 | 2 => format!("!{}", self.mask(width)),
-            n => self.words(n, |i| !mask(width.saturating_sub(64 * i).min(64))),
+            1 => Root::u64(n),
+            2 => Root::u128(n.into()),
+            _ => self.up(&Root::u64(n)),
         }
     }
-
-    fn words(self, n: u32, f: impl Fn(u32) -> u64) -> String {
-        let ws: Vec<String> = (0..n).map(|i| format!("{:#x}u64", f(i))).collect();
-        format!("[{}]", ws.join(", "))
-    }
-
-    /// The literal `n`, a u64, in this carrier
-    pub fn lit(self, n: impl std::fmt::Display) -> String {
-        match self.n {
-            1 | 2 => format!("{n}{}", self.ty()),
-            _ => self.up(&format!("{n}u64")),
-        }
-    }
-
-    pub fn and(self, a: &str, b: &str) -> String {
+    /// The bits set in both operands
+    pub fn and(self, a: &Root, b: &Root) -> Root {
         if self.big() {
-            format!("{}({a}, {b})", self.helper(Wide::And))
+            a.wide(self.n, Wide::And, Some(b))
         } else {
-            format!("({a} & {b})")
+            a.binary(BinOp::BitAnd, b)
         }
     }
-
-    pub fn or(self, a: &str, b: &str) -> String {
+    /// The bits set in either operand
+    pub fn or(self, a: &Root, b: &Root) -> Root {
         if self.big() {
-            format!("{}({a}, {b})", self.helper(Wide::Or))
+            a.wide(self.n, Wide::Or, Some(b))
         } else {
-            format!("({a} | {b})")
+            a.binary(BinOp::BitOr, b)
         }
     }
-
-    /// Every bit of `e` flipped; `e` binds as tightly as a call
-    pub fn not(self, e: &str) -> String {
+    /// The complement across the entire carrier
+    pub fn not(self, e: &Root) -> Root {
         if self.big() {
-            format!("{}({e})", self.helper(Wide::Not))
+            e.wide(self.n, Wide::Not, None)
         } else {
-            format!("!{e}")
+            e.not()
         }
     }
-
-    /// Every part OR-ed together, the zero of this carrier for none
-    pub fn or_all(self, parts: &[String]) -> String {
+    /// The union of all parts, or zero for an empty list
+    pub fn or_all(self, parts: &[Root]) -> Root {
         match parts {
             [] => self.zero(),
             [one] => one.clone(),
-            _ if !self.big() => format!("({})", parts.join(" | ")),
-            [first, rest @ ..] => rest.iter().fold(first.clone(), |acc, p| self.or(&acc, p)),
+            _ => {
+                let (left, right) = parts.split_at(parts.len() / 2);
+                self.or(&self.or_all(left), &self.or_all(right))
+            }
         }
     }
-
-    /// `e` shifted left by the constant `k`, which stays inside the carrier
-    pub fn shl(self, e: &str, k: u32) -> String {
+    /// Shift left by a constant within the carrier width
+    pub fn shl(self, e: &Root, k: u32) -> Root {
         if self.big() {
-            format!("{}({e}, {k})", self.helper(Wide::Shl))
+            self.shl_dyn(e, &k.into())
         } else {
-            format!("({e} << {k})")
+            e.binary(BinOp::Shl, k)
         }
     }
-
-    /// `e` shifted right by the constant `k`, which stays inside the carrier
-    pub fn shr(self, e: &str, k: u32) -> String {
+    /// Shift right by a constant within the carrier width
+    pub fn shr(self, e: &Root, k: u32) -> Root {
         if self.big() {
-            format!("{}({e}, {k})", self.helper(Wide::Shr))
+            self.shr_dyn(e, &k.into())
         } else {
-            format!("({e} >> {k})")
+            e.binary(BinOp::Shr, k)
         }
     }
-
-    /// `e` shifted left by `s`, a u32 expression; past a u64 or u128 the shift wraps as
-    /// `wrapping_shl` does, and past a wider carrier it leaves nothing
-    pub fn shl_dyn(self, e: &str, s: &str) -> String {
+    /// Shift left by a runtime u32 count. Counts at or above the width wrap for u64
+    /// and u128 and give zero for wider carriers
+    pub fn shl_dyn(self, e: &Root, s: &Root) -> Root {
         if self.big() {
-            format!("{}({e}, {s})", self.helper(Wide::Shl))
+            e.wide(self.n, Wide::Shl, Some(s))
         } else {
-            format!("{e}.wrapping_shl({s})")
+            e.wrapping_shl(s)
         }
     }
-
-    /// `e` shifted right by `s`, a u32 expression, as `shl_dyn` shifts left
-    pub fn shr_dyn(self, e: &str, s: &str) -> String {
+    /// Shift right with the same count rules as `shl_dyn`
+    pub fn shr_dyn(self, e: &Root, s: &Root) -> Root {
         if self.big() {
-            format!("{}({e}, {s})", self.helper(Wide::Shr))
+            e.wide(self.n, Wide::Shr, Some(s))
         } else {
-            format!("{e}.wrapping_shr({s})")
+            e.wrapping_shr(s)
         }
     }
-
-    /// The low `bits` bits set, for `bits` a u32 expression that may reach the carrier's
-    /// width
-    pub fn mask_dyn(self, bits: &str) -> String {
+    /// Set the low `bits` bits. The runtime count may equal the carrier width
+    pub fn mask_dyn(self, bits: &Root) -> Root {
         if self.big() {
-            let n = self.n;
-            let not = self.helper(Wide::Not);
-            let shl = self.helper(Wide::Shl);
-            format!("{not}({shl}([u64::MAX; {n}], {bits}))")
+            self.not(&self.shl_dyn(&Root::u64(u64::MAX).fill(self.n), bits))
         } else {
-            let (t, room) = (self.ty(), self.room());
-            format!("(if {bits} >= {room} {{ {t}::MAX }} else {{ (1{t} << {bits}) - 1 }})")
+            bits.binary(BinOp::Ge, self.room()).select(
+                self.mask(self.room()),
+                self.lit(1).binary(BinOp::Shl, bits).binary(BinOp::Sub, 1),
+            )
         }
     }
-
-    /// `e`, held in carrier `from`, in carrier `to`; narrowing keeps the low words, which
-    /// hold all of a value that fits `to`
-    pub fn conv(from: Word, to: Word, e: &str) -> String {
+    /// Convert between carriers, keeping the low words when narrowing
+    pub fn conv(from: Word, to: Word, e: &Root) -> Root {
         match (from.n, to.n) {
-            (f, t) if f == t => e.to_string(),
+            (f, t) if f == t => e.clone(),
             (1, _) => to.up(e),
             (_, 1) => from.down(e),
-            (_, t) => format!("{}({e})", from.helper(Wide::Convert(t))),
+            (_, t) => e.wide(from.n, Wide::Convert(t), None),
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,8 +406,9 @@ mod tests {
     fn helpers_spell_each_word_and_shift() {
         reset();
         let w = Word { n: 3 };
-        assert_eq!(w.shl("x", 70), "w3_shl(x, 70)");
-        assert_eq!(Word::conv(Word { n: 2 }, w, "y"), "w2_to3(y)");
+        let x = Root::local(super::super::operand::Binding::Family);
+        assert_eq!(w.shl(&x, 70), "w3_shl(it, 70)");
+        assert_eq!(Word::conv(Word { n: 2 }, w, &x), "w2_to3(it)");
         let src = source();
         assert!(
             src.contains("fn w3_and(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { [a[0] & b[0], a[1] & b[1], a[2] & b[2]] }"),
@@ -470,11 +426,11 @@ mod tests {
         );
         assert_eq!(
             w.mask(130),
-            "[0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x3u64]"
+            "[18446744073709551615u64, 18446744073709551615u64, 3u64]"
         );
         assert_eq!(
-            w.field("c", 60, 8),
-            "((((c)[0] >> 60) | ((c)[1] << 4)) & 0xff)"
+            w.field(&x, 60, 8),
+            "(((it[0 as usize] >> 60) | (it[1 as usize] << 4)) & 255)"
         );
         assert!(names().contains(&"w3_shr".to_string()));
         reset();

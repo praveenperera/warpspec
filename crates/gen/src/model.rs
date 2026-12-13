@@ -1,5 +1,6 @@
 //! Schema, type/bound inference helpers, `VIEW` lowering, and `Model`/`Report` IR types.
 
+use crate::stage::Root;
 use crate::startup::above_constant;
 use crate::{InitStop, config_error};
 use crate::{const_eval, cv, liveness, rt, stage, sym, ty};
@@ -8,6 +9,7 @@ use cv::CV;
 use stage::{Cx, Env, Gen, V};
 use std::collections::{BTreeMap, HashSet};
 use ty::{Edge, Layout, Step, Ty};
+use warpspec_lir::ir::BinOp;
 use warpspec_syntax::lower::Ast;
 
 /// What the generator learned, for the generated file's header
@@ -268,32 +270,34 @@ impl Invariant {
 pub(crate) fn invariant_checks(
     checks: &[(stage::Cond, stage::Kind)],
 ) -> (Vec<stage::Root>, Vec<stage::Root>, Vec<stage::Root>) {
-    let (mut errors, mut overflows, mut effects) = (Vec::<String>::new(), Vec::new(), Vec::new());
+    let (mut errors, mut overflows, mut effects) = (Vec::<Root>::new(), Vec::new(), Vec::new());
     for (c, k) in checks {
         match k {
-            stage::Kind::Error(_) | stage::Kind::Assert => errors.push(format!("({c})")),
+            stage::Kind::Error(_) | stage::Kind::Assert => errors.push(Root::from(c)),
             _ if k.class() == stage::CheckClass::Overflow(stage::Why::RuntimeEffect) => {
                 // an effect guard can run before the original invariant only when it
                 // also respects every earlier error and ordinary overflow
                 let earlier = errors.iter().chain(&overflows).cloned().collect::<Vec<_>>();
                 effects.push(if earlier.is_empty() {
-                    format!("({c})")
+                    Root::from(c)
                 } else {
-                    format!("(!({}) || ({c}))", earlier.join(" && "))
+                    Root::combine(&earlier, BinOp::And)
+                        .not()
+                        .binary(BinOp::Or, Root::from(c))
                 });
             }
-            _ if errors.is_empty() => overflows.push(format!("({c})")),
-            _ => overflows.push(format!("(!({}) || ({c}))", errors.join(" && "))),
+            _ if errors.is_empty() => overflows.push(Root::from(c)),
+            _ => overflows.push(
+                Root::combine(&errors, BinOp::And)
+                    .not()
+                    .binary(BinOp::Or, Root::from(c)),
+            ),
         }
         if c.is_false() && matches!(k, stage::Kind::Error(_)) {
             break;
         }
     }
-    (
-        errors.into_iter().map(Into::into).collect(),
-        overflows.into_iter().map(Into::into).collect(),
-        effects.into_iter().map(Into::into).collect(),
-    )
+    (errors, overflows, effects)
 }
 
 /// What a bound on a state path bounds
@@ -1105,7 +1109,7 @@ pub(crate) fn failing_view(
         ViewCode {
             name: n.to_string(),
             stmts: Vec::new(),
-            ok: "false".into(),
+            ok: false.into(),
             writes: Vec::new(),
             words: 1,
             one_word: true,
@@ -1333,7 +1337,7 @@ pub(crate) fn view_code<'a>(
     }
     // any check failing is an error TLC raises evaluating the view, or a value its encoding
     // cannot hold; either stops the run
-    let ok: Vec<String> = cx.checks.iter().map(|(c, _)| format!("({c})")).collect();
+    let ok: Vec<Root> = cx.checks.iter().map(|(c, _)| Root::from(c)).collect();
     Ok((
         ViewCode {
             name: n.to_string(),
@@ -1341,9 +1345,9 @@ pub(crate) fn view_code<'a>(
             ok: if ok.is_empty() {
                 stage::Cond::Const(true)
             } else {
-                ok.join(" && ").into()
+                Root::combine(&ok, BinOp::And).into()
             },
-            writes: staged_writes(writes),
+            writes,
             words,
             one_word,
             lay,
@@ -1383,15 +1387,6 @@ pub(crate) fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> O
         }
         _ => None,
     }
-}
-
-pub(crate) fn staged_writes(
-    writes: Vec<(usize, u32, u32, String)>,
-) -> Vec<(usize, u32, u32, stage::Root)> {
-    writes
-        .into_iter()
-        .map(|(word, off, width, code)| (word, off, width, code.into()))
-        .collect()
 }
 
 /// A state variable stored in the CPU arena

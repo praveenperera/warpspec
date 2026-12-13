@@ -16,9 +16,11 @@
 
 use crate::cv::{CV, R};
 use crate::stage::Raise;
+use crate::stage::Root;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use warpspec_lir::ir::BinOp;
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::level::LevelSemantics;
 use warpspec_sema::liveness::{self, Property, Setup, always_name};
@@ -521,7 +523,7 @@ pub fn implied_step<'a>(
     base: Cx,
     out: &mut Cx,
     seen: &mut std::collections::HashSet<crate::stage::Stmt>,
-) -> R<(String, Vec<(String, Kind)>)> {
+) -> R<(Root, Vec<(Root, Kind)>)> {
     match at.kind {
         AtomKind::Implied { sub: v, .. } => action(g, at, v, base, Form::Square, out, seen),
         _ => Err(format!("{}: not a [][A]_v conjunct", at.label).into()),
@@ -541,7 +543,7 @@ fn action<'a>(
     form: Form,
     out: &mut Cx,
     seen: &mut std::collections::HashSet<crate::stage::Stmt>,
-) -> R<(String, Vec<(String, Kind)>)> {
+) -> R<(Root, Vec<(Root, Kind)>)> {
     let unch = leak(Ast::Unchanged(Box::new(v.clone())));
     let merge = |out: &mut Cx,
                  seen: &mut std::collections::HashSet<crate::stage::Stmt>,
@@ -570,7 +572,7 @@ fn action<'a>(
                     Err(m) if m.is_tlc_error() => {
                         g.check(
                             &mut b,
-                            "false".into(),
+                            false.into(),
                             crate::stage::eval_error_check_kind(&m),
                         );
                         None
@@ -593,7 +595,7 @@ fn action<'a>(
                                 Err(m) if m.is_tlc_error() => {
                                     g.check(
                                         &mut b,
-                                        "false".into(),
+                                        false.into(),
                                         crate::stage::eval_error_check_kind(&m),
                                     );
                                     V::C(CV::Bool(false))
@@ -614,7 +616,7 @@ fn action<'a>(
                     Err(m) if m.is_tlc_error() => {
                         g.check(
                             &mut b,
-                            "false".into(),
+                            false.into(),
                             crate::stage::eval_error_check_kind(&m),
                         );
                         None
@@ -632,7 +634,7 @@ fn action<'a>(
                                 Err(m) if m.is_tlc_error() => {
                                     g.check(
                                         &mut b,
-                                        "false".into(),
+                                        false.into(),
                                         crate::stage::eval_error_check_kind(&m),
                                     );
                                     V::C(CV::Bool(false))
@@ -652,7 +654,7 @@ fn action<'a>(
                     b.checks
                         .iter()
                         .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
-                        .map(|(ok, k)| (format!("({ok})"), *k)),
+                        .map(|(ok, k)| (Root::from(ok), *k)),
                 );
                 return Ok((code(v)?, oks));
             }
@@ -672,7 +674,7 @@ fn action<'a>(
             b.checks
                 .iter()
                 .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
-                .map(|(ok, k)| (format!("({ok})"), *k)),
+                .map(|(ok, k)| (Root::from(ok), *k)),
         );
         moved = g.not(out, same)?;
     }
@@ -730,10 +732,10 @@ fn action<'a>(
             b.dead = true;
         } else {
             if let Some(c) = &changed {
-                b.post.push(stage_bool(c)?.into());
+                b.post.push(stage_bool(c)?);
             }
             if form == Form::Angle {
-                b.post.push(stage_bool(&moved)?.into());
+                b.post.push(stage_bool(&moved)?);
             }
         }
         prepared.push(b);
@@ -748,7 +750,7 @@ fn action<'a>(
         // their statements
         if group.iter().any(|b| !b.family.is_empty()) {
             let (found, checks) = g.witness_loop(out, &group, seen, &open)?;
-            oks.extend(checks.into_iter().map(|(c, k)| (format!("({c})"), k)));
+            oks.extend(checks);
             acc = g.or(out, acc, found)?;
             continue;
         }
@@ -758,15 +760,11 @@ fn action<'a>(
         merge(out, seen, &b.stmts);
         let mut gd = V::C(CV::Bool(true));
         for c in b.pre.iter().chain(&b.post) {
-            gd = g.and(out, gd, V::B(c.to_string()))?;
+            gd = g.and(out, gd, V::B(c.clone()))?;
         }
         // each check is `!(guard) || (ok)`, so it is wrapped whole before the checks are
         // joined with `&&`, or a later check's guard would bind to an earlier one's `ok`
-        oks.extend(
-            g.witness_checks(out, &b, &gd, &open)?
-                .into_iter()
-                .map(|(c, k)| (format!("({c})"), k)),
-        );
+        oks.extend(g.witness_checks(out, &b, &gd, &open)?);
         if error_only {
             continue;
         }
@@ -787,7 +785,7 @@ fn action<'a>(
             b.checks
                 .iter()
                 .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
-                .map(|(ok, k)| (format!("(!({open}) || ({ok}))"), *k)),
+                .map(|(ok, k)| (open.not().binary(BinOp::Or, Root::from(ok)), *k)),
         );
         acc = g.or(out, acc, same)?;
     }
@@ -1020,12 +1018,12 @@ impl TlcGuard {
 }
 
 /// The code of a staged boolean, a constant or a runtime one
-fn stage_bool(v: &V) -> R<String> {
+fn stage_bool(v: &V) -> R<Root> {
     code(v.clone())
 }
-fn code(v: V) -> R<String> {
+fn code(v: V) -> R<Root> {
     match v {
-        V::C(CV::Bool(b)) => Ok(b.to_string()),
+        V::C(CV::Bool(b)) => Ok(b.into()),
         V::B(c) => Ok(c),
         v => Err(format!("not a boolean: {v:?}").into()),
     }
@@ -1906,28 +1904,28 @@ impl<'a> Live<'a> {
                     .and_then(|v| g.expect_cond(&mut cx, v))
                 {
                     Ok(holds) => {
-                        let oks: Vec<(String, Kind)> = cx.checks[first..]
+                        let oks: Vec<(Root, Kind)> = cx.checks[first..]
                             .iter()
                             .filter(|(_, k)| *k != Kind::Constrained)
-                            .map(|(c, k)| (format!("({c})"), *k))
+                            .map(|(c, k)| (Root::from(c), *k))
                             .collect();
-                        Ok((holds.code().to_string(), oks))
+                        Ok((Root::from(&holds), oks))
                     }
                     // an error TLC raises evaluating the predicate, which stops the run on the
                     // state where the predicate is evaluated; keep earlier checks ahead of it
                     Err(m) if m.is_tlc_error() => {
-                        let mut oks: Vec<(String, Kind)> = cx.checks[first..]
+                        let mut oks: Vec<(Root, Kind)> = cx.checks[first..]
                             .iter()
                             .filter(|(_, k)| *k != Kind::Constrained)
-                            .map(|(c, k)| (format!("({c})"), *k))
+                            .map(|(c, k)| (Root::from(c), *k))
                             .collect();
                         let raise = if crate::stage::is_unassigned_prime(&m) {
                             Raise::Undefined
                         } else {
                             Raise::Core
                         };
-                        oks.push(("(false)".to_string(), Kind::Error(raise)));
-                        Ok(("true".to_string(), oks))
+                        oks.push((Root::from(false), Kind::Error(raise)));
+                        Ok((Root::from(true), oks))
                     }
                     Err(m) => Err(m),
                 },
@@ -1954,12 +1952,7 @@ impl<'a> Live<'a> {
                 _ => unreachable!("a step atom among the state atoms"),
             };
             let (h, oks) = lowered.map_err(|m| format!("{}: {m}", at.label))?;
-            state.push((
-                crate::stage::Root::from(h),
-                oks.into_iter()
-                    .map(|(c, k)| (c.into(), k))
-                    .collect::<AtomChecks>(),
-            ));
+            state.push((h, oks));
         }
         let state_stmts = cx.stmts.into_vec();
 
@@ -1974,7 +1967,7 @@ impl<'a> Live<'a> {
             base.live = true;
             base.step = true;
             for (n, l) in &lay.vars {
-                let v = g.read_lay(&mut base, "t", l)?;
+                let v = g.read_lay(&mut base, crate::stage::ReadSource::Next, l)?;
                 base.assigns.insert(n.clone(), v);
             }
             let (v, form) = match at.kind {
@@ -1986,13 +1979,7 @@ impl<'a> Live<'a> {
             let mut seen = Default::default();
             let (h, oks) = action(g, at, v, base, form, &mut acc_cx, &mut seen)
                 .map_err(|m| format!("{}: {m}", at.label))?;
-            step.push((
-                acc_cx.stmts.into_vec(),
-                h.into(),
-                oks.into_iter()
-                    .map(|(c, k)| (c.into(), k))
-                    .collect::<AtomChecks>(),
-            ));
+            step.push((acc_cx.stmts.into_vec(), h, oks));
         }
 
         let temporal: Vec<(String, Tf)> = self
@@ -2164,31 +2151,23 @@ impl<'a> Live<'a> {
 /// before it: the left literal's value and checks, then the right's, whose checks hold only
 /// where the left does not decide the junction, as TLC skips its evaluation there
 fn compound(atoms: &[StateAtom], c: &Compound) -> StateAtom {
-    let lit = |l: u32| -> (String, &[(crate::stage::Root, Kind)]) {
+    let lit = |l: u32| -> (Root, &[(crate::stage::Root, Kind)]) {
         let (h, oks) = &atoms[(l >> 1) as usize];
-        let v = if l & 1 == 1 {
-            format!("({h})")
-        } else {
-            format!("(!({h}))")
-        };
+        let v = if l & 1 == 1 { h.clone() } else { h.not() };
         (v, oks)
     };
     let (lv, loks) = lit(c.parts[0]);
     let (rv, roks) = lit(c.parts[1]);
     // the right literal is read only where the left is true in a conjunction, false in a
     // disjunction
-    let reached = if c.and {
-        lv.clone()
-    } else {
-        format!("(!{lv})")
-    };
+    let reached = if c.and { lv.clone() } else { lv.not() };
     let mut oks: AtomChecks = loks.to_vec();
     oks.extend(
         roks.iter()
-            .map(|(ok, k)| (format!("(!{reached} || {ok})").into(), *k)),
+            .map(|(ok, k)| (reached.not().binary(BinOp::Or, ok), *k)),
     );
-    let op = if c.and { "&&" } else { "||" };
-    (format!("({lv} {op} {rv})").into(), oks)
+    let op = if c.and { BinOp::And } else { BinOp::Or };
+    (lv.binary(op, rv), oks)
 }
 
 /// TLC's error where evaluating a constant part of the tableau surely raises one, a check

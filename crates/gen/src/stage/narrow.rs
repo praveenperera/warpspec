@@ -39,7 +39,7 @@ use super::{Cut, CutWhy, Cx, Gen, Kind, V, temp::Temp};
 #[derive(Clone, Debug)]
 pub(crate) struct Raised {
     pub ix: usize,
-    pub ok: String,
+    pub ok: super::Root,
     pub kind: Kind,
 }
 
@@ -65,7 +65,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return;
         }
         for t in temps {
-            let value = t.to_string();
+            let value = super::Root::from(t);
             for r in &raised {
                 if !cx.cut.iter().any(|c| c.value == value && c.ix == r.ix) {
                     cx.cut.push(Cut {

@@ -98,6 +98,7 @@ impl<'s> IntoIterator for &'s Stmts {
 #[cfg(test)]
 mod tests {
     use super::Stmts;
+    use crate::stage::BindTy;
     use crate::stage::temp::Temp;
     use crate::stage::{StageExpr, Stmt};
 
@@ -106,10 +107,11 @@ mod tests {
         (0..n)
             .map(|i| {
                 let expr = match i {
-                    0 => "1".to_string(),
-                    _ => format!("{} + 1", Temp(i - 1)),
+                    0 => crate::stage::Root::from(1),
+                    _ => crate::stage::Root::from(Temp(i - 1))
+                        .binary(warpspec_lir::ir::BinOp::Add, 1),
                 };
-                Stmt::pure(Temp(i), "i64", StageExpr::raw(expr))
+                Stmt::pure(Temp(i), BindTy::I64, StageExpr::from(expr))
             })
             .collect()
     }
@@ -138,11 +140,7 @@ mod tests {
         assert_eq!(read(&s, 4), [4]);
         assert_eq!(read(&s, 1), [0, 1]);
         // a temp defined again after a truncation is found at its new statement
-        s.push(Stmt::pure(
-            Temp(4),
-            "i64",
-            StageExpr::raw(Temp(0).to_string()),
-        ));
+        s.push(Stmt::pure(Temp(4), BindTy::I64, StageExpr::temp(Temp(0))));
         assert_eq!(read(&s, 4), [0, 4]);
         // a clone carries the index along with the statements
         let c = s.clone();
@@ -155,18 +153,14 @@ mod tests {
         let mut s = Stmts::default();
         s.push(Stmt::pure(
             Temp(0),
-            "i64",
-            StageExpr::raw(String::from("1")),
+            BindTy::I64,
+            StageExpr::from(crate::stage::Root::from(1)),
         ));
+        s.push(Stmt::pure(Temp(1), BindTy::I64, StageExpr::temp(Temp(0))));
         s.push(Stmt::pure(
             Temp(1),
-            "i64",
-            StageExpr::raw(Temp(0).to_string()),
-        ));
-        s.push(Stmt::pure(
-            Temp(1),
-            "i64",
-            StageExpr::raw(String::from("2")),
+            BindTy::I64,
+            StageExpr::from(crate::stage::Root::from(2)),
         ));
         assert_eq!(read(&s, 1), [0, 1]);
         // the statements `emit::needed` keeps for it, which index the slice afresh

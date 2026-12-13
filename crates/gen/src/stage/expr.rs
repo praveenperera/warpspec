@@ -8,12 +8,10 @@
 //! built, so the dataflow queries over statements (which statements a root needs, which
 //! values a guard reads) never scan code text.
 //!
-//! Scalar fragments enter through [`StageExpr::raw`], which records their operations or
-//! keeps opaque blocks for Rust only. Runtime operations own their operands and derive
-//! both their dependencies and their Rust spelling from those operands.
+//! Scalars and runtime operations own their operands and derive both their dependencies and Rust spelling from them.
 
 use super::Stmt;
-use super::temp::{self, Temp};
+use super::temp::Temp;
 use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
@@ -43,10 +41,8 @@ pub enum ExprKind {
     },
     /// A runtime operation and its spelling for the Rust backend
     Runtime(Box<RuntimeOp>, Box<str>),
-    /// Code staged as text, whose temps are its tokens
-    Raw(Box<str>),
-    /// Scalar instructions with their original staging spelling for byte-stable emission
-    Scalar(Box<str>, Box<[super::scalar::Op]>),
+    /// A typed scalar tree
+    Scalar(super::Root),
     /// A short-circuit search with the first bound varying fastest
     Loop {
         search: Box<QuantLoop>,
@@ -135,6 +131,8 @@ pub enum Collection {
     Seq(Vec<StageExpr>, Option<StageExpr>),
     Record(Vec<(StageExpr, StageExpr)>),
     Function(Vec<(StageExpr, StageExpr)>),
+    GuardedFunction(Vec<(StageExpr, StageExpr, StageExpr)>),
+    Variant(StageExpr, Vec<Vec<(StageExpr, StageExpr)>>),
 }
 impl Collection {
     fn entries(&self) -> Vec<&StageExpr> {
@@ -142,6 +140,10 @@ impl Collection {
             Self::Set(xs) => xs.iter().collect(),
             Self::PackedSet { words, .. } => words.iter().map(|(_, x, _)| x).collect(),
             Self::Seq(xs, n) => xs.iter().chain(n).collect(),
+            Self::GuardedFunction(xs) => xs.iter().flat_map(|(g, k, x)| [g, k, x]).collect(),
+            Self::Variant(code, arms) => std::iter::once(code)
+                .chain(arms.iter().flatten().flat_map(|(k, x)| [k, x]))
+                .collect(),
             Self::Record(xs) | Self::Function(xs) => xs.iter().flat_map(|(a, b)| [a, b]).collect(),
         }
     }
@@ -189,6 +191,8 @@ pub enum RuntimeOp {
     NextSubset(StageExpr, StageExpr),
     Gcd(StageExpr, StageExpr),
     Members(StageExpr),
+    Elements(StageExpr),
+    ElementAt(StageExpr, usize, StageExpr),
     EnumIndex {
         table: usize,
         handle: StageExpr,
@@ -259,11 +263,15 @@ impl RuntimeOp {
         };
         match self {
             Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
-            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
+            Self::NextSubset(x, y)
+            | Self::Gcd(x, y)
+            | Self::MemberAt(x, y)
+            | Self::ElementAt(x, _, y) => {
                 add(x.deps());
                 add(y.deps());
             }
-            Self::Members(x)
+            Self::Elements(x)
+            | Self::Members(x)
             | Self::EnumIndex { handle: x, .. }
             | Self::SetWord { members: x, .. }
             | Self::MemberCount(x)
@@ -411,7 +419,7 @@ impl RuntimeOp {
                 body,
                 tests,
             } => super::witness::render(
-                &super::scalar::Binding::Witness(*cursor).name(),
+                &super::operand::Binding::Witness(*cursor).name(),
                 levels,
                 body,
                 tests,
@@ -457,7 +465,7 @@ impl RuntimeOp {
                 guard,
             } => {
                 use super::rec::{DEEP_BIT, MAX_ITERS};
-                let src = super::scalar::Binding::Scratch(*src).name();
+                let src = super::operand::Binding::Scratch(*src).name();
                 let w = first.len();
                 let (fl, it) = (format!("rf{id}"), format!("ri{id}"));
                 let mut flags = String::new();
@@ -506,6 +514,8 @@ impl RuntimeOp {
             Self::Gcd(ni, di) => format!(
                 "{{ let (mut a, mut b) = (({ni}).abs(), ({di}).abs()); while b != 0 {{ let t = a % b; a = b; b = t; }} a }}"
             ),
+            Self::Elements(h) => format!("gm::elems(arena(), {h})"),
+            Self::ElementAt(es, k, fls) => format!("{es}.0.get({k}).copied().unwrap_or({fls})"),
             Self::Members(h) => format!("gm::members(arena(), {h})"),
             Self::EnumIndex { table, handle } => format!(
                 "UH{table}.iter().position(|&x| x == {handle}).map_or(u64::MAX, |i| i as u64)"
@@ -557,8 +567,36 @@ impl RuntimeOp {
                         )
                     }
                     Collection::Seq(xs, None) => ("seq_of", format!("&[{}]", list(xs))),
-                    Collection::Seq(xs, Some(n)) => ("seq_of", format!("&[{}][..{n}]", list(xs))),
+                    Collection::Seq(xs, Some(n)) => {
+                        ("seq_of", format!("&[{}][..{n} as usize]", list(xs)))
+                    }
                     Collection::Record(xs) => ("rec_of", format!("&[{}]", pairs(xs))),
+                    Collection::GuardedFunction(xs) => {
+                        let pushes: String = xs
+                            .iter()
+                            .map(|(g, k, x)| format!("if {g} {{ m.push(({k}, {x})); }} "))
+                            .collect();
+                        (
+                            "fun_of",
+                            format!("&{{ let mut m: Vec<(u32, u32)> = Vec::new(); {pushes}m }}"),
+                        )
+                    }
+                    Collection::Variant(code, arms) => {
+                        let cases: String = arms
+                            .iter()
+                            .enumerate()
+                            .map(|(i, xs)| {
+                                format!("{i} => gm::rec_of(arena(), &[{}]), ", pairs(xs))
+                            })
+                            .collect();
+                        let call = format!("match {code} {{ {cases}_ => (0u32, false) }}");
+                        return match g {
+                            None => call,
+                            Some(g) => format!(
+                                "if {g} {{ {call} }} else {{ (gm::boolean(arena(), false), true) }}"
+                            ),
+                        };
+                    }
                     Collection::Function(xs) => ("fun_of", format!("&[{}]", pairs(xs))),
                 };
                 arena_call(name, &args, g.as_ref(), "gm::boolean(arena(), false)")
@@ -726,11 +764,15 @@ impl RuntimeOp {
         let rename = |x: &mut StageExpr| *x = x.rename(f);
         match &mut op {
             Self::Wide { .. } | Self::Lazy(_) | Self::Iteration(..) | Self::Effect(..) => {}
-            Self::NextSubset(x, y) | Self::Gcd(x, y) | Self::MemberAt(x, y) => {
+            Self::NextSubset(x, y)
+            | Self::Gcd(x, y)
+            | Self::MemberAt(x, y)
+            | Self::ElementAt(x, _, y) => {
                 rename(x);
                 rename(y);
             }
-            Self::Members(x)
+            Self::Elements(x)
+            | Self::Members(x)
             | Self::EnumIndex { handle: x, .. }
             | Self::SetWord { members: x, .. }
             | Self::MemberCount(x)
@@ -809,6 +851,20 @@ impl RuntimeOp {
                         words.iter_mut().for_each(|(_, x, _)| rename(x))
                     }
                     Collection::Seq(xs, n) => xs.iter_mut().chain(n).for_each(rename),
+                    Collection::GuardedFunction(xs) => {
+                        for (g, k, x) in xs {
+                            rename(g);
+                            rename(k);
+                            rename(x);
+                        }
+                    }
+                    Collection::Variant(code, arms) => {
+                        rename(code);
+                        for (k, x) in arms.iter_mut().flatten() {
+                            rename(k);
+                            rename(x);
+                        }
+                    }
                     Collection::Record(xs) | Collection::Function(xs) => {
                         for (x, y) in xs {
                             rename(x);
@@ -876,9 +932,34 @@ pub enum StateSource {
     Next,
 }
 
-impl From<String> for StageExpr {
-    fn from(code: String) -> Self {
-        Self::raw(code)
+impl From<super::Root> for StageExpr {
+    fn from(root: super::Root) -> Self {
+        use super::operand::Op;
+        if let Op::Temp(t) = root.op() {
+            return Self::temp(t);
+        }
+        let mut deps = Vec::new();
+        root.walk(&mut |op| {
+            if let Op::Temp(t) = op
+                && !deps.contains(&t)
+            {
+                deps.push(t)
+            }
+        });
+        Self(Rc::new(Node {
+            kind: ExprKind::Scalar(root),
+            deps: deps.into(),
+        }))
+    }
+}
+impl From<&super::Root> for StageExpr {
+    fn from(r: &super::Root) -> Self {
+        r.clone().into()
+    }
+}
+impl From<bool> for StageExpr {
+    fn from(b: bool) -> Self {
+        super::Root::from(b).into()
     }
 }
 impl StageExpr {
@@ -901,20 +982,7 @@ impl StageExpr {
             deps: Box::new([]),
         }))
     }
-    /// Code staged as text; a lone temp token becomes that temp
-    pub fn raw(code: impl Into<String>) -> Self {
-        let code: String = code.into();
-        if let Some(t) = Temp::of(&code) {
-            return Self::temp(t);
-        }
-        let deps = dependencies(&code);
-        let kind = match super::scalar::parse(&code) {
-            Some(ops) => ExprKind::Scalar(code.into(), ops),
-            None => ExprKind::Raw(code.into()),
-        };
-        Self(Rc::new(Node { kind, deps }))
-    }
-    /// A temp's value
+    /// A reference to a staged temporary
     pub fn temp(t: Temp) -> Self {
         Self(Rc::new(Node {
             kind: ExprKind::Temp(t),
@@ -957,10 +1025,6 @@ impl StageExpr {
     pub fn kind(&self) -> &ExprKind {
         &self.0.kind
     }
-    /// Whether the scalar parser had to keep this expression as opaque Rust
-    pub fn is_raw(&self) -> bool {
-        matches!(self.kind(), ExprKind::Raw(_))
-    }
 
     /// The temps the expression reads, each once
     pub fn deps(&self) -> &[Temp] {
@@ -979,20 +1043,7 @@ impl StageExpr {
             ExprKind::Read { .. } => self.clone(),
             ExprKind::Temp(t) => Self::temp(rename(*t).unwrap_or(*t)),
             ExprKind::Runtime(op, _) => Self::runtime(op.renamed(rename)),
-            ExprKind::Scalar(code, ops) => {
-                // the model already owns its helpers; renaming must not consult another staging
-                let code = temp::rename(code, rename);
-                let mut ops = ops.clone();
-                for op in &mut ops {
-                    if let super::scalar::Op::Temp(t) = op {
-                        *t = rename(*t).unwrap_or(*t);
-                    }
-                }
-                Self(Rc::new(Node {
-                    deps: dependencies(&code),
-                    kind: ExprKind::Scalar(code.into(), ops),
-                }))
-            }
+            ExprKind::Scalar(root) => root.renamed(rename).into(),
             ExprKind::Loop { search: q, .. } => Self::quant(QuantLoop {
                 mode: q.mode,
                 open: q.open.rename(rename),
@@ -1016,7 +1067,6 @@ impl StageExpr {
                 checks: q.checks.iter().map(|ok| ok.rename(rename)).collect(),
                 answer: q.answer.rename(rename),
             }),
-            ExprKind::Raw(code) => Self::raw(temp::rename(code, rename)),
         }
     }
 
@@ -1025,9 +1075,8 @@ impl StageExpr {
         match self.kind() {
             ExprKind::Read { .. } => self.to_string().len(),
             ExprKind::Temp(t) => temp_len(*t),
-            ExprKind::Scalar(code, _) | ExprKind::Runtime(_, code) | ExprKind::Raw(code) => {
-                code.len()
-            }
+            ExprKind::Scalar(root) => root.len(),
+            ExprKind::Runtime(_, code) => code.len(),
             ExprKind::Loop { bytes, .. } => *bytes,
         }
     }
@@ -1036,16 +1085,6 @@ impl StageExpr {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-}
-
-fn dependencies(code: &str) -> Box<[Temp]> {
-    let mut deps = vec![];
-    for (_, t) in temp::refs(code) {
-        if !deps.contains(&t) {
-            deps.push(t)
-        }
-    }
-    deps.into()
 }
 
 /// The byte length of a temp's token
@@ -1071,9 +1110,8 @@ impl fmt::Display for StageExpr {
                 write!(f, "({src}[{word}] >> {off}) & {:#x}", super::mask(*width))
             }
             ExprKind::Temp(t) => write!(f, "{t}"),
-            ExprKind::Scalar(code, _) | ExprKind::Runtime(_, code) | ExprKind::Raw(code) => {
-                f.write_str(code)
-            }
+            ExprKind::Scalar(root) => f.write_str(root),
+            ExprKind::Runtime(_, code) => f.write_str(code),
             ExprKind::Loop { search, .. } => write!(f, "{search}"),
         }
     }
@@ -1088,7 +1126,8 @@ impl fmt::Debug for StageExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text;
+    use crate::stage::Root;
+    use crate::stage::temp;
 
     #[test]
     fn renamed_arena_operands_keep_their_types() {
@@ -1097,8 +1136,8 @@ mod tests {
         let b = Temp(7);
         let e = StageExpr::runtime(RuntimeOp::Call {
             op: ArenaFn::Eq,
-            args: vec![StageExpr::raw(format!("{a}.0")), StageExpr::temp(b)],
-            guard: Some(StageExpr::raw(format!("{a}.1"))),
+            args: vec![Root::from(a).field(0).into(), StageExpr::temp(b)],
+            guard: Some(Root::from(a).field(1).into()),
         });
         let renamed = e.renamed(|t| (t == a).then_some(Temp(1)));
         assert_eq!(renamed.deps(), [Temp(1), b]);
@@ -1115,25 +1154,23 @@ mod tests {
     }
 
     #[test]
-    fn raw_code_renders_its_text_and_reads_its_tokens() {
+    fn scalar_dependencies_follow_renaming() {
         let (a, b) = (Temp(3), Temp(12));
-        let code = format!("f({a}, {}, {b}[0], {a})", text::str_lit("v3 \u{1}12"));
-        let e = StageExpr::raw(code.clone());
-        assert_eq!(e.to_string(), code);
-        assert_eq!(e.len(), code.len());
+        let e = StageExpr::from(Root::array(vec![
+            a.into(),
+            Root::from(b).index(0),
+            a.into(),
+        ]));
         assert_eq!(e.deps(), [a, b]);
         let r = e.renamed(|t| (t == a).then_some(Temp(1)));
         assert_eq!(r.deps(), [Temp(1), b]);
-        assert_eq!(
-            temp::spell(&r.to_string()),
-            r#"f(v1, "v3 \u{1}12", v12[0], v1)"#
-        );
+        assert_eq!(temp::spell(&r.to_string()), "[v1, v12[0 as usize], v1]");
     }
 
     #[test]
     fn a_lone_token_is_a_temp() {
         let t = Temp(120);
-        let e = StageExpr::raw(t.to_string());
+        let e = StageExpr::from(Root::from(t));
         assert_eq!(e.kind(), &ExprKind::Temp(t));
         assert_eq!(e.to_string(), t.to_string());
         assert_eq!(e.len(), t.to_string().len());

@@ -18,6 +18,9 @@
 //! filter TLC never builds would be bounded instead
 
 use super::*;
+use crate::stage::BindTy;
+use crate::stage::Root;
+use warpspec_lir::ir::BinOp;
 
 /// The most applications of FoldBag's operator one call stages on constants
 const MAX_FOLD_BAG_STEPS: u64 = 1 << 20;
@@ -93,7 +96,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
             }
             // a value of a kind that is never a function, which TLC's method fails on
-            self.check(cx, "false".into(), Kind::Error(Raise::Module));
+            self.check(cx, false.into(), Kind::Error(Raise::Module));
             return Ok(base);
         };
         let copies: Vec<Copies> = copies
@@ -190,7 +193,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// FoldBag of a bag held as one of the constants `u` lists, chosen by `c`: each folded
     /// where it is the bag
-    fn fold_bag_listed(&self, cx: &mut Cx, op: &Bind<'a>, base: V, u: &Univ, c: &str) -> R<V> {
+    fn fold_bag_listed(&self, cx: &mut Cx, op: &Bind<'a>, base: V, u: &Univ, c: &Root) -> R<V> {
         if u.list.len() as u64 > MAX_RUNTIME_STEPS {
             return Err(format!(
                 "BagsExt!FoldBag of a bag held as one of {} values",
@@ -200,7 +203,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let mut out: Option<V> = None;
         for (i, x) in u.list.iter().enumerate().rev() {
-            let is = V::B(self.t(cx, "bool", format!("{c} == {i}")));
+            let is = V::B(self.t(
+                cx,
+                BindTy::Bool,
+                Root::from(&c).binary(BinOp::Eq, Root::from(&i)),
+            ));
             let cs = bv(&is)?;
             let r = Self::under(cx, &cs, true, |cx| {
                 self.fold_bag(cx, op, base.clone(), &V::C(x.clone()))
@@ -209,7 +216,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Err(m) if m.is_tlc_error() => {
                     self.check(
                         cx,
-                        format!("{c} != {i}"),
+                        Root::from(&c).binary(BinOp::Ne, Root::from(&i)),
                         Kind::Error(crate::cv::raise_of(&m)),
                     );
                     continue;

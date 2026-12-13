@@ -20,7 +20,7 @@ use super::{CV, R, V};
 pub enum Intv {
     No,
     Yes,
-    Cond(String),
+    Cond(super::Root),
     Unknown,
 }
 
@@ -296,7 +296,7 @@ mod tests {
         let mixed = Forms::TUPLE.union(Forms::INTERVAL).repr();
         assert_eq!(mixed.interval(), Intv::Unknown);
         assert_eq!(mixed.listed(), Intv::No);
-        let cond = Repr::of(Intv::Cond("c".into()), Intv::No);
+        let cond = Repr::of(Intv::Cond(crate::stage::temp::Temp(7).into()), Intv::No);
         assert_eq!(Forms::of(&cond), Forms::TUPLE.union(Forms::INTERVAL));
         assert_eq!(Repr::Tuple.join(&Repr::Listed).listed(), Intv::Unknown);
     }

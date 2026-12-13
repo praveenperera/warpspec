@@ -118,34 +118,32 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     V::Set(u, ws) => {
                         let words = ws
                             .iter()
-                            .map(|(w, mask)| format!("(({w}) & {mask}u64)"))
+                            .map(|(w, mask)| Root::from(&w).binary(BinOp::BitAnd, Root::u64(mask)))
                             .collect::<Vec<_>>();
-                        let table = self.t(
-                            cx,
-                            &format!("[u64; {}]", words.len()),
-                            format!("[{}]", words.join(", ")),
-                        );
+                        let table = self.t(cx, BindTy::Words(words.len()), Root::array(words));
                         let member =
-                            self.quant_member(cx, &mut sub, &index.to_string(), &u.list)?;
+                            self.quant_member(cx, &mut sub, &Root::from(index), &u.list)?;
                         (
-                            format!("{}u64", u.len()),
-                            format!(
-                                "(({table}[({index} >> 6) as usize] >> ({index} & 63)) & 1u64) != 0u64"
-                            ),
+                            Root::u64(u.len()),
+                            table
+                                .index(Root::from(index).binary(BinOp::Shr, 6))
+                                .binary(BinOp::Shr, Root::from(index).binary(BinOp::BitAnd, 63))
+                                .binary(BinOp::BitAnd, Root::u64(1))
+                                .binary(BinOp::Ne, Root::u64(0)),
                             member,
                         )
                     }
                     V::Sparse(t, n, slots) => {
                         let cap = slots.len();
-                        let table = self.t(
-                            cx,
-                            &format!("[u64; {cap}]"),
-                            format!("[{}]", slots.join(", ")),
-                        );
-                        let key = self.t(&mut sub, "u64", format!("{table}[{index} as usize]"));
+                        let table = self.t(cx, BindTy::Words(cap), Root::array(slots.clone()));
+                        let key = self.t(&mut sub, BindTy::U64, table.index(index));
                         let code = Self::code_expr(t, &key)?;
                         let member = self.decode(&mut sub, t, &code)?;
-                        (format!("{cap}u64"), format!("{index} < {n}"), member)
+                        (
+                            Root::u64(cap),
+                            Root::from(&index).binary(BinOp::Lt, Root::from(&n)),
+                            member,
+                        )
                     }
                     _ => unreachable!(),
                 };
@@ -163,8 +161,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 )?;
                 cursors.push(Cursor {
                     index,
-                    end: StageExpr::raw(end),
-                    present: StageExpr::raw(present),
+                    end: StageExpr::from(end),
+                    present: StageExpr::from(present),
                 });
             }
         }
@@ -181,7 +179,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 {
                     return Ok(None);
                 }
-                format!("{} != 0i64", int_arg(&m, IntArg::Cast)?)
+                Root::from(&int_arg(&m, IntArg::Cast)?).binary(BinOp::Ne, Root::i64(0))
             }
             QuantUse::Predicate(_) => match self
                 .ev(&mut sub, &inner, body)
@@ -189,12 +187,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             {
                 Ok(V::C(CV::Bool(b))) => {
                     constant = Some(b);
-                    b.to_string()
+                    Root::from(b)
                 }
                 Ok(v) => bv(&v)?,
                 Err(m) if m.is_tlc_error() => {
-                    self.check(&mut sub, "false".into(), Self::eval_error_check_kind(&m));
-                    forall.to_string()
+                    self.check(&mut sub, false.into(), Self::eval_error_check_kind(&m));
+                    Root::from(forall)
                 }
                 Err(m) => return Err(m),
             },
@@ -244,35 +242,43 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .checks
             .into_iter()
             .filter(|(ok, _)| !ok.is_true())
-            .map(|(ok, kind)| (StageExpr::raw(ok.code()), kind))
+            .map(|(ok, kind)| (StageExpr::from(Root::from(&ok)), kind))
             .unzip();
         let search = StageExpr::quant(QuantLoop {
             mode,
-            open: StageExpr::raw(open.unwrap_or_else(|| "true".into())),
+            open: StageExpr::from(open.unwrap_or_else(|| true.into())),
             cursors,
             statements: sub.stmts.into_vec(),
             checks,
-            answer: StageExpr::raw(answer),
+            answer: StageExpr::from(answer),
         });
         let result = Temp(self.tmp.get());
         self.tmp.set(result.0 + 1);
-        cx.stmts.push(Stmt::impure(result, "u64", search));
+        cx.stmts.push(Stmt::impure(result, BindTy::U64, search));
         for (i, kind) in failures.into_iter().enumerate() {
             let code = i + 2;
-            self.check(cx, format!("{result} != {code}u64"), kind);
+            self.check(
+                cx,
+                Root::from(&result).binary(BinOp::Ne, Root::u64(code)),
+                kind,
+            );
         }
         Ok(Some(match mode {
-            QuantUse::Predicate(_) => V::B(self.t(cx, "bool", format!("{result} == 1u64"))),
+            QuantUse::Predicate(_) => V::B(self.t(
+                cx,
+                BindTy::Bool,
+                Root::from(&result).binary(BinOp::Eq, Root::u64(1)),
+            )),
             QuantUse::Branches(all) => self.ti(
                 cx,
-                format!("{result} as i64"),
+                Root::from(&result).cast(Int::I64),
                 Some((0, if all { 1 } else { cases as i64 })),
             ),
         }))
     }
 
     /// Decode a universe position once per iteration, preserving tuple and record structure
-    fn quant_member(&self, outer: &mut Cx, cx: &mut Cx, index: &str, values: &[CV]) -> R<V> {
+    fn quant_member(&self, outer: &mut Cx, cx: &mut Cx, index: &Root, values: &[CV]) -> R<V> {
         if values.len() == 1 {
             return Ok(V::C(values[0].clone()));
         }
@@ -285,7 +291,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let hi = lo + (values.len() - 1) as i64;
             return Ok(self.ti(
                 cx,
-                format!("({index} as i64).wrapping_add({})", int_lit(lo)),
+                Root::from(&index)
+                    .cast(Int::I64)
+                    .wrapping_add(Root::from(&int_lit(lo))),
                 Some((lo, hi)),
             ));
         }
@@ -298,15 +306,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .iter()
             .map(|v| {
                 let bits = self.encode_const(&ty, v)?;
-                Ok(format!("{bits}u64"))
+                Ok(Root::u64(bits))
             })
             .collect::<R<Vec<_>>>()?;
-        let table = self.t(
-            outer,
-            &format!("[u64; {}]", codes.len()),
-            format!("[{}]", codes.join(", ")),
-        );
-        let raw = self.t(cx, "u64", format!("{table}[{index} as usize]"));
+        let table = self.t(outer, BindTy::Words(codes.len()), Root::array(codes));
+        let raw = self.t(cx, BindTy::U64, table.index(index));
         self.decode(cx, &ty, &raw)
     }
 }

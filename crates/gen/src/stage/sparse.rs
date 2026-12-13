@@ -11,15 +11,12 @@
 //! `Gen::sparse` as it is staged, and the model defines the helpers from that record alone
 
 use super::*;
+use crate::stage::BindTy;
 use crate::ty::{KeySeg, MAX_SET_CAP};
 
 /// The value of a literal key or count, such as `12u64` or `0x1fu64`
-pub(super) fn lit(s: &str) -> Option<u64> {
-    let s = s.strip_suffix("u64")?;
-    match s.strip_prefix("0x") {
-        Some(h) => u64::from_str_radix(h, 16).ok(),
-        None => s.parse().ok(),
-    }
+pub(super) fn lit(s: &Root) -> Option<u64> {
+    s.constant_word()
 }
 
 /// The most members a set operand of a sparse set operation may list, past which no sparse
@@ -54,17 +51,17 @@ impl TlcKeySeg {
 }
 
 /// Binary `if`-tree lookup of `table[v]` for `0 <= v < table.len()`
-fn pick_perm(v: &str, table: &[usize], lo: usize) -> String {
+fn pick_perm(v: &Root, table: &[usize], lo: usize) -> Root {
     if table.len() == 1 {
-        return format!("{}u64", table[0]);
+        return Root::u64(table[0]);
     }
     let mid = table.len() / 2;
-    format!(
-        "(if {v} < {}u64 {{ {} }} else {{ {} }})",
-        lo + mid,
-        pick_perm(v, &table[..mid], lo),
-        pick_perm(v, &table[mid..], lo + mid)
-    )
+    Root::from(&v)
+        .binary(BinOp::Lt, Root::u64(lo + mid))
+        .select(
+            Root::from(&pick_perm(v, &table[..mid], lo)),
+            Root::from(&pick_perm(v, &table[mid..], lo + mid)),
+        )
 }
 
 /// The sparse-set helpers the staged code calls: `sp_build_K_L` by (K slots, L candidates)
@@ -98,55 +95,73 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 {
     /// The order key of the packed code `code` of type `t`, as a Rust expression; `code`
     /// must be a temp or literal, as it may be read once per leaf
-    pub(super) fn key_expr(t: &Ty, code: &str) -> R<String> {
+    pub(super) fn key_expr(t: &Ty, code: &Root) -> R<Root> {
         if let Some(c) = lit(code) {
-            return Ok(format!("{}u64", Self::key_bits(t, c)?));
+            return Ok(Root::u64(Self::key_bits(t, c)?));
         }
         let perm = key_perm(t)?;
         if key_is_code(&perm) {
-            return Ok(code.to_string());
+            return Ok(code.clone());
         }
-        let parts: Vec<String> = perm
+        let parts: Vec<Root> = perm
             .iter()
             .map(|(s, d)| match *s {
-                KeySeg::Bits { off, w } => {
-                    format!("((({code} >> {off}) & {:#x}u64) << {d})", mask(w))
-                }
+                KeySeg::Bits { off, w } => Root::from(&code)
+                    .binary(BinOp::Shr, Root::from(&off))
+                    .binary(BinOp::BitAnd, Root::u64(mask(w)))
+                    .binary(BinOp::Shl, Root::from(&d)),
                 KeySeg::Set { off, n } => {
-                    let (m, b) = (mask(n), format!("(({code} >> {off}) & {:#x}u64)", mask(n)));
-                    format!(
-                        "((((({b}).count_ones() as u64) << {n}) | (!(({b}).reverse_bits() >> {}) & {m:#x}u64)) << {d})",
-                        64 - n
-                    )
+                    let (m, b) = (
+                        mask(n),
+                        Root::from(&code)
+                            .binary(BinOp::Shr, Root::from(&off))
+                            .binary(BinOp::BitAnd, Root::u64(mask(n))),
+                    );
+                    Root::from(&b)
+                        .count_ones()
+                        .cast(Int::U64)
+                        .binary(BinOp::Shl, Root::from(&n))
+                        .binary(
+                            BinOp::BitOr,
+                            Root::from(&b)
+                                .reverse_bits()
+                                .binary(BinOp::Shr, Root::from(64 - n))
+                                .not()
+                                .binary(BinOp::BitAnd, Root::u64(m)),
+                        )
+                        .binary(BinOp::Shl, Root::from(&d))
                 }
             })
             .collect();
-        Ok(format!("({})", parts.join(" | ")))
+        Ok(Root::combine(&parts, BinOp::BitOr))
     }
 
     /// The packed code of the order key `key` of type `t`, as a Rust expression
-    pub(crate) fn code_expr(t: &Ty, key: &str) -> R<String> {
+    pub(crate) fn code_expr(t: &Ty, key: &Root) -> R<Root> {
         if let Some(k) = lit(key) {
-            return Ok(format!("{}u64", Self::code_bits(t, k)?));
+            return Ok(Root::u64(Self::code_bits(t, k)?));
         }
         let perm = key_perm(t)?;
         if key_is_code(&perm) {
-            return Ok(key.to_string());
+            return Ok(key.clone());
         }
-        let parts: Vec<String> = perm
+        let parts: Vec<Root> = perm
             .iter()
             .map(|(s, d)| match *s {
-                KeySeg::Bits { off, w } => {
-                    format!("((({key} >> {d}) & {:#x}u64) << {off})", mask(w))
-                }
-                KeySeg::Set { off, n } => format!(
-                    "(((!({key} >> {d}) & {:#x}u64).reverse_bits() >> {}) << {off})",
-                    mask(n),
-                    64 - n
-                ),
+                KeySeg::Bits { off, w } => Root::from(&key)
+                    .binary(BinOp::Shr, Root::from(&d))
+                    .binary(BinOp::BitAnd, Root::u64(mask(w)))
+                    .binary(BinOp::Shl, Root::from(&off)),
+                KeySeg::Set { off, n } => Root::from(&key)
+                    .binary(BinOp::Shr, Root::from(&d))
+                    .not()
+                    .binary(BinOp::BitAnd, Root::u64(mask(n)))
+                    .reverse_bits()
+                    .binary(BinOp::Shr, Root::from(64 - n))
+                    .binary(BinOp::Shl, Root::from(&off)),
             })
             .collect();
-        Ok(format!("({})", parts.join(" | ")))
+        Ok(Root::combine(&parts, BinOp::BitOr))
     }
 
     /// The order key of a constant packed code
@@ -198,7 +213,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let code = if e == *k || lit(&e).is_some() {
                 e
             } else {
-                self.t(cx, "u64", e)
+                self.t(cx, BindTy::U64, e)
             };
             let x = self.decode(cx, t, &code)?;
             out.push((x, g));
@@ -369,69 +384,92 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         })
     }
 
-    fn tlc_key_expr(&self, cx: &mut Cx, perm: &[(TlcKeySeg, u32)], code: &str) -> String {
+    fn tlc_key_expr(&self, cx: &mut Cx, perm: &[(TlcKeySeg, u32)], code: &Root) -> Root {
         if let Some(c) = lit(code) {
-            return format!("{}u64", Self::tlc_key_bits(perm, c));
+            return Root::u64(Self::tlc_key_bits(perm, c));
         }
         if perm.is_empty() {
-            return "0u64".to_string();
+            return Root::u64(0);
         }
-        let parts: Vec<String> = perm
+        let parts: Vec<Root> = perm
             .iter()
             .map(|(seg, d)| match seg {
-                TlcKeySeg::Bits { off, w } => {
-                    format!("((({code} >> {off}) & {:#x}u64) << {d})", mask(*w))
-                }
+                TlcKeySeg::Bits { off, w } => Root::from(&code)
+                    .binary(BinOp::Shr, Root::from(&off))
+                    .binary(BinOp::BitAnd, Root::u64(mask(*w)))
+                    .binary(BinOp::Shl, Root::from(&d)),
                 TlcKeySeg::Perm { off, w, fwd, .. } => {
                     let idx = self.t(
                         cx,
-                        "u64",
-                        format!("(({code} >> {off}) & {:#x}u64)", mask(*w)),
+                        BindTy::U64,
+                        Root::from(&code)
+                            .binary(BinOp::Shr, Root::from(&off))
+                            .binary(BinOp::BitAnd, Root::u64(mask(*w))),
                     );
-                    let mapped = self.t(cx, "u64", pick_perm(&idx, fwd, 0));
-                    format!("({mapped} << {d})")
+                    let mapped = self.t(cx, BindTy::U64, pick_perm(&idx, fwd, 0));
+                    Root::from(&mapped).binary(BinOp::Shl, Root::from(&d))
                 }
                 TlcKeySeg::Set { off, n } => {
                     let (m, b) = (
                         mask(*n),
-                        format!("(({code} >> {off}) & {:#x}u64)", mask(*n)),
+                        Root::from(&code)
+                            .binary(BinOp::Shr, Root::from(&off))
+                            .binary(BinOp::BitAnd, Root::u64(mask(*n))),
                     );
-                    format!(
-                        "((((({b}).count_ones() as u64) << {n}) | (!(({b}).reverse_bits() >> {}) & {m:#x}u64)) << {d})",
-                        64 - n
-                    )
+                    Root::from(&b)
+                        .count_ones()
+                        .cast(Int::U64)
+                        .binary(BinOp::Shl, Root::from(&n))
+                        .binary(
+                            BinOp::BitOr,
+                            Root::from(&b)
+                                .reverse_bits()
+                                .binary(BinOp::Shr, Root::from(64 - n))
+                                .not()
+                                .binary(BinOp::BitAnd, Root::u64(m)),
+                        )
+                        .binary(BinOp::Shl, Root::from(&d))
                 }
             })
             .collect();
-        self.t(cx, "u64", format!("({})", parts.join(" | ")))
+        self.t(cx, BindTy::U64, Root::combine(&parts, BinOp::BitOr))
     }
 
-    fn tlc_code_expr(&self, cx: &mut Cx, perm: &[(TlcKeySeg, u32)], key: &str) -> String {
+    fn tlc_code_expr(&self, cx: &mut Cx, perm: &[(TlcKeySeg, u32)], key: &Root) -> Root {
         if let Some(k) = lit(key) {
-            return format!("{}u64", Self::tlc_code_bits(perm, k));
+            return Root::u64(Self::tlc_code_bits(perm, k));
         }
         if perm.is_empty() {
-            return "0u64".to_string();
+            return Root::u64(0);
         }
-        let parts: Vec<String> = perm
+        let parts: Vec<Root> = perm
             .iter()
             .map(|(seg, d)| match seg {
-                TlcKeySeg::Bits { off, w } => {
-                    format!("((({key} >> {d}) & {:#x}u64) << {off})", mask(*w))
-                }
+                TlcKeySeg::Bits { off, w } => Root::from(&key)
+                    .binary(BinOp::Shr, Root::from(&d))
+                    .binary(BinOp::BitAnd, Root::u64(mask(*w)))
+                    .binary(BinOp::Shl, Root::from(&off)),
                 TlcKeySeg::Perm { off, w, inv, .. } => {
-                    let rank = self.t(cx, "u64", format!("(({key} >> {d}) & {:#x}u64)", mask(*w)));
-                    let mapped = self.t(cx, "u64", pick_perm(&rank, inv, 0));
-                    format!("({mapped} << {off})")
+                    let rank = self.t(
+                        cx,
+                        BindTy::U64,
+                        Root::from(&key)
+                            .binary(BinOp::Shr, Root::from(&d))
+                            .binary(BinOp::BitAnd, Root::u64(mask(*w))),
+                    );
+                    let mapped = self.t(cx, BindTy::U64, pick_perm(&rank, inv, 0));
+                    Root::from(&mapped).binary(BinOp::Shl, Root::from(&off))
                 }
-                TlcKeySeg::Set { off, n } => format!(
-                    "(((!({key} >> {d}) & {:#x}u64).reverse_bits() >> {}) << {off})",
-                    mask(*n),
-                    64 - n
-                ),
+                TlcKeySeg::Set { off, n } => Root::from(&key)
+                    .binary(BinOp::Shr, Root::from(&d))
+                    .not()
+                    .binary(BinOp::BitAnd, Root::u64(mask(*n)))
+                    .reverse_bits()
+                    .binary(BinOp::Shr, Root::from(64 - n))
+                    .binary(BinOp::Shl, Root::from(&off)),
             })
             .collect();
-        self.t(cx, "u64", format!("({})", parts.join(" | ")))
+        self.t(cx, BindTy::U64, Root::combine(&parts, BinOp::BitOr))
     }
 
     /// Each slot of a sparse set as (member, whether the slot holds one), in TLC's value order
@@ -500,7 +538,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let code = if e == *k || lit(&e).is_some() {
                 e
             } else {
-                self.t(cx, "u64", e)
+                self.t(cx, BindTy::U64, e)
             };
             let tk = self.tlc_key_expr(cx, &perm, &code);
             items.push((tk, g));
@@ -523,10 +561,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// Whether slot `i` of a set of `n` members holds one
-    pub(super) fn slot_used(&self, cx: &mut Cx, n: &str, i: usize) -> V {
+    pub(super) fn slot_used(&self, cx: &mut Cx, n: &Root, i: usize) -> V {
         match lit(n) {
             Some(c) => V::C(CV::Bool((i as u64) < c)),
-            None => V::B(self.t(cx, "bool", format!("{n} > {i}"))),
+            None => V::B(self.t(
+                cx,
+                BindTy::Bool,
+                Root::from(&n).binary(BinOp::Gt, Root::from(&i)),
+            )),
         }
     }
 
@@ -684,14 +726,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// The order key of `v` as a member of type `t`; a value the type cannot hold stops the
     /// run as an overflow, where the guards `cx` holds say it is reached
-    pub(super) fn sp_key(&self, cx: &mut Cx, t: &Ty, v: &V) -> R<String> {
+    pub(super) fn sp_key(&self, cx: &mut Cx, t: &Ty, v: &V) -> R<Root> {
         if let V::C(c) = v {
             return match self.key_const(t, c) {
-                Some(k) => Ok(format!("{k}u64")),
+                Some(k) => Ok(Root::u64(k)),
                 None => {
                     let k = overflow(Why::EncodingLimit, "set", "members its keys encode");
-                    self.check(cx, "false".into(), k);
-                    Ok("0u64".into())
+                    self.check(cx, false.into(), k);
+                    Ok(Root::u64(0))
                 }
             };
         }
@@ -699,14 +741,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let code = if lit(&code).is_some() {
             code
         } else {
-            self.t(cx, "u64", code)
+            self.t(cx, BindTy::U64, code)
         };
         let k = Self::key_expr(t, &code)?;
-        Ok(if k == code { k } else { self.t(cx, "u64", k) })
+        Ok(if k == code {
+            k
+        } else {
+            self.t(cx, BindTy::U64, k)
+        })
     }
 
     /// Whether the sparse set `s` holds the member whose key in its type is `key`
-    pub(super) fn sp_has(&self, cx: &mut Cx, s: &V, key: &str) -> R<V> {
+    pub(super) fn sp_has(&self, cx: &mut Cx, s: &V, key: &Root) -> R<V> {
         let V::Sparse(_, n, ks) = s else {
             unreachable!()
         };
@@ -718,7 +764,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             let same = match (lit(k), lit(key)) {
                 (Some(a), Some(b)) => V::C(CV::Bool(a == b)),
-                _ => V::B(self.t(cx, "bool", format!("{k} == {key}"))),
+                _ => V::B(self.t(
+                    cx,
+                    BindTy::Bool,
+                    Root::from(&k).binary(BinOp::Eq, Root::from(&key)),
+                )),
             };
             hits.push(self.and(cx, used, same)?);
         }
@@ -764,7 +814,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// The members of set `v` as (key in type `t`, whether it is a member); a member `t`
     /// cannot hold stops the run as an overflow where it is one
-    pub(super) fn sp_items(&self, cx: &mut Cx, v: &V, t: &Rc<Ty>) -> R<Vec<(String, V)>> {
+    pub(super) fn sp_items(&self, cx: &mut Cx, v: &V, t: &Rc<Ty>) -> R<Vec<(Root, V)>> {
         let mut out = Vec::new();
         match v {
             V::Sparse(t2, n, ks) if t2 == t => {
@@ -841,11 +891,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         t: &Rc<Ty>,
-        items: Vec<(String, V)>,
+        items: Vec<(Root, V)>,
         cap: usize,
         kind: Kind,
     ) -> R<V> {
-        let items: Vec<(String, V)> = items
+        let items: Vec<(Root, V)> = items
             .into_iter()
             .filter(|(_, g)| !matches!(g, V::C(CV::Bool(false))))
             .collect();
@@ -857,16 +907,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             keys.sort();
             keys.dedup();
             if keys.len() > cap {
-                self.check(cx, "false".into(), kind);
+                self.check(cx, false.into(), kind);
                 keys.truncate(cap);
             }
             let n = keys.len();
-            let mut ks: Vec<String> = keys.into_iter().map(|k| format!("{k}u64")).collect();
-            ks.resize(cap, "0u64".into());
-            return Ok(V::Sparse(t.clone(), format!("{n}u64"), ks));
+            let mut ks: Vec<Root> = keys.into_iter().map(Root::u64).collect();
+            ks.resize(cap, Root::u64(0));
+            return Ok(V::Sparse(t.clone(), Root::u64(n), ks));
         }
         let l = items.len();
-        let keys: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&Root> = items.iter().map(|(k, _)| k).collect();
         let mut guards = Vec::new();
         for (_, g) in &items {
             guards.push(bv(g)?);
@@ -874,20 +924,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.sparse.borrow_mut().build.insert((cap, l));
         let op = expr::RuntimeOp::SparseBuild {
             cap,
-            keys: keys.into_iter().map(StageExpr::raw).collect(),
-            guards: guards.into_iter().map(StageExpr::raw).collect(),
+            keys: keys.into_iter().map(StageExpr::from).collect(),
+            guards: guards.into_iter().map(StageExpr::from).collect(),
         };
         let r = self.bind_expr(
             cx,
-            &format!("([u64; {cap}], u64, bool)"),
+            BindTy::Tuple([BindTy::Words(cap), BindTy::U64, BindTy::Bool].into()),
             StageExpr::runtime(op),
         );
         if l > cap {
-            self.check(cx, format!("!{r}.2"), kind);
+            self.check(cx, Root::from(&r).field(2).not(), kind);
         }
-        let n = self.t(cx, "u64", format!("{r}.1"));
+        let n = self.t(cx, BindTy::U64, Root::from(&r).field(1));
         let ks = (0..cap)
-            .map(|i| self.t(cx, "u64", format!("{r}.0[{i}]")))
+            .map(|i| {
+                self.t(
+                    cx,
+                    BindTy::U64,
+                    Root::from(&r).field(0).index(Root::from(&i)),
+                )
+            })
             .collect();
         Ok(V::Sparse(t.clone(), n, ks))
     }
@@ -905,11 +961,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         keep.resize(cap, V::C(CV::Bool(false)));
         if keep.iter().all(|k| matches!(k, V::C(CV::Bool(false)))) {
-            return Ok(V::Sparse(
-                t.clone(),
-                "0u64".into(),
-                vec!["0u64".into(); cap],
-            ));
+            return Ok(V::Sparse(t.clone(), Root::u64(0), vec![Root::u64(0); cap]));
         }
         let mut gs = Vec::new();
         for k in &keep {
@@ -917,13 +969,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         self.sparse.borrow_mut().keep.insert(cap);
         let op = expr::RuntimeOp::SparseKeep {
-            keys: ks.iter().map(StageExpr::raw).collect(),
-            guards: gs.into_iter().map(StageExpr::raw).collect(),
+            keys: ks.iter().map(StageExpr::from).collect(),
+            guards: gs.into_iter().map(StageExpr::from).collect(),
         };
-        let r = self.bind_expr(cx, &format!("([u64; {cap}], u64)"), StageExpr::runtime(op));
-        let n = self.t(cx, "u64", format!("{r}.1"));
+        let r = self.bind_expr(
+            cx,
+            BindTy::Tuple([BindTy::Words(cap), BindTy::U64].into()),
+            StageExpr::runtime(op),
+        );
+        let n = self.t(cx, BindTy::U64, Root::from(&r).field(1));
         let out = (0..cap)
-            .map(|i| self.t(cx, "u64", format!("{r}.0[{i}]")))
+            .map(|i| {
+                self.t(
+                    cx,
+                    BindTy::U64,
+                    Root::from(&r).field(0).index(Root::from(&i)),
+                )
+            })
             .collect();
         Ok(V::Sparse(t.clone(), n, out))
     }
@@ -1046,12 +1108,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         {
             if ks.len() <= cap {
                 let mut ks = ks.clone();
-                ks.resize(cap, "0u64".into());
+                ks.resize(cap, Root::u64(0));
                 return Ok(V::Sparse(t.clone(), n.clone(), ks));
             }
             // the slots past `cap` are zero once the count fits
             if lit(n).is_none_or(|c| c as usize > cap) {
-                self.check(cx, format!("{n} <= {cap}"), kind);
+                self.check(cx, Root::from(&n).binary(BinOp::Le, Root::from(&cap)), kind);
             }
             return Ok(V::Sparse(t.clone(), n.clone(), ks[..cap].to_vec()));
         }
@@ -1075,7 +1137,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             && ks.len() > cap
         {
             if lit(n).is_none_or(|c| c as usize > cap) {
-                self.check(cx, format!("{n} <= {cap}"), kind);
+                self.check(cx, Root::from(&n).binary(BinOp::Le, Root::from(&cap)), kind);
             }
             let head = V::Sparse(t2.clone(), n.clone(), ks[..cap].to_vec());
             let items = self.sp_items(cx, &head, t)?;
@@ -1087,7 +1149,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// `sp_items` of `v` in type `t`, through the operands of a union of another member type,
     /// and of any such union among them
-    fn sp_part_items(&self, cx: &mut Cx, v: &V, t: &Rc<Ty>) -> R<Vec<(String, V)>> {
+    fn sp_part_items(&self, cx: &mut Cx, v: &V, t: &Rc<Ty>) -> R<Vec<(Root, V)>> {
         let parts = match v {
             V::Sparse(t2, n, _) if t2 != t => self.sp_parts.borrow().get(n).cloned(),
             _ => None,
@@ -1302,14 +1364,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if matches!(g, V::C(CV::Bool(false))) {
                 continue;
             }
-            let guards: Vec<String> = [&acc, &g]
+            let guards: Vec<Root> = [&acc, &g]
                 .into_iter()
                 .filter_map(|x| match x {
                     V::B(c) => Some(c.clone()),
                     _ => None,
                 })
                 .collect();
-            let guards: Vec<&str> = guards.iter().map(String::as_str).collect();
+            let guards: Vec<&Root> = guards.iter().collect();
             let has = Self::under_all(cx, &guards, |cx| inside(self, cx, &e))?;
             let ng = self.not(cx, g)?;
             let ok = self.or(cx, ng, has)?;
@@ -1325,15 +1387,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub(super) fn sp_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         match (a, b) {
             (V::Sparse(t, n, ks), V::Sparse(t2, m, ls)) if t == t2 => {
-                let mut parts = vec![format!("({n} == {m})")];
+                let mut parts = vec![Root::from(&n).binary(BinOp::Eq, Root::from(&m))];
                 for i in 0..ks.len().max(ls.len()) {
-                    let k = ks.get(i).map_or("0u64", |s| s.as_str());
-                    let l = ls.get(i).map_or("0u64", |s| s.as_str());
+                    let k = ks.get(i).cloned().unwrap_or_else(|| Root::u64(0));
+                    let l = ls.get(i).cloned().unwrap_or_else(|| Root::u64(0));
                     if k != l {
-                        parts.push(format!("({k} == {l})"));
+                        parts.push(Root::from(&k).binary(BinOp::Eq, Root::from(&l)));
                     }
                 }
-                Ok(V::B(self.t(cx, "bool", parts.join(" & "))))
+                Ok(V::B(self.t(
+                    cx,
+                    BindTy::Bool,
+                    Root::combine(&parts, BinOp::BitAnd),
+                )))
             }
             // members of kinds no type holds both of are never equal, so neither are the
             // sets unless both are empty; TLC compares sets of one size member by member in
@@ -1343,7 +1409,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if let (Some((x, _)), Some((y, _))) = (ma.first(), mb.first())
                     && clashes(tb, x)
                 {
-                    let sized = V::B(self.t(cx, "bool", format!("({n}) == ({m}) && ({n}) > 0")));
+                    let sized =
+                        V::B(self.t(
+                            cx,
+                            BindTy::Bool,
+                            Root::from(&n).binary(BinOp::Eq, Root::from(&m)).binary(
+                                BinOp::And,
+                                Root::from(&n).binary(BinOp::Gt, Root::from(0)),
+                            ),
+                        ));
                     let c = Self::under(cx, &bv(&sized)?, true, |cx| self.tlc_clash(cx, tb, x, y))?;
                     let err = self.and(cx, sized, c)?;
                     let ok = self.not(cx, err)?;
@@ -1365,8 +1439,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         let (V::Sparse(_, _, kx), V::Sparse(_, _, ky)) = (&x, &y) else {
                             unreachable!()
                         };
-                        let mut reach =
-                            V::B(self.t(cx, "bool", format!("({n}) == ({m}) && ({n}) > 0")));
+                        let mut reach = V::B(self.t(
+                            cx,
+                            BindTy::Bool,
+                            Root::from(&n).binary(BinOp::Eq, Root::from(&m)).binary(
+                                BinOp::And,
+                                Root::from(&n).binary(BinOp::Gt, Root::from(0)),
+                            ),
+                        ));
                         let mut err = V::C(CV::Bool(false));
                         for (i, ((ea, ga), (eb, _))) in ma.iter().zip(&mb).enumerate() {
                             let here = self.and(cx, reach.clone(), ga.clone())?;
@@ -1379,7 +1459,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             };
                             let hit = self.and(cx, here, c)?;
                             err = self.or(cx, err, hit)?;
-                            let same = V::B(self.t(cx, "bool", format!("{} == {}", kx[i], ky[i])));
+                            let same = V::B(self.t(
+                                cx,
+                                BindTy::Bool,
+                                Root::from(&kx[i]).binary(BinOp::Eq, Root::from(&ky[i])),
+                            ));
                             reach = self.and(cx, reach, same)?;
                         }
                         let ok = self.not(cx, err)?;
@@ -1408,7 +1492,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     cx,
                     t,
                     keys.into_iter()
-                        .map(|k| (format!("{k}u64"), V::C(CV::Bool(true))))
+                        .map(|k| (Root::u64(k), V::C(CV::Bool(true))))
                         .collect(),
                     ks.len(),
                     sp_overflow(),
@@ -1466,7 +1550,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// one of which clashes with `s`'s type: FALSE, but TLC compares sets of one size member
     /// by member in order, stopping at the first unequal pair, and stops with an error when
     /// that pair is one it refuses to compare
-    fn sp_eq_clash(&self, cx: &mut Cx, s: &V, n: &str, xs: &[CV]) -> R<V> {
+    fn sp_eq_clash(&self, cx: &mut Cx, s: &V, n: &Root, xs: &[CV]) -> R<V> {
         let V::Sparse(t, ..) = s else { unreachable!() };
         let members = self.sp_members(cx, s)?;
         if members.len() < xs.len() {
@@ -1474,7 +1558,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let mut reached = match lit(n) {
             Some(c) => V::C(CV::Bool(c == xs.len() as u64)),
-            None => V::B(self.t(cx, "bool", format!("({n}) == {}", xs.len()))),
+            None => V::B(self.t(
+                cx,
+                BindTy::Bool,
+                Root::from(&n).binary(BinOp::Eq, Root::from(&xs.len())),
+            )),
         };
         let mut err = V::C(CV::Bool(false));
         for (x, (m, _)) in xs.iter().zip(&members) {
@@ -1502,7 +1590,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// `IF c THEN a ELSE b` where an arm is a sparse set
-    pub(super) fn sp_select(&self, cx: &mut Cx, cs: &str, a: &V, b: &V) -> R<V> {
+    pub(super) fn sp_select(&self, cx: &mut Cx, cs: &Root, a: &V, b: &V) -> R<V> {
         let a = &Self::under(cx, cs, true, |cx| self.sp_operand(cx, a.clone()))?;
         let b = &Self::under(cx, cs, false, |cx| self.sp_operand(cx, b.clone()))?;
         let t = self.sp_join(&[a, b])?;
@@ -1516,11 +1604,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let (V::Sparse(_, n, ks), V::Sparse(_, m, ls)) = (&x, &y) else {
             unreachable!()
         };
-        let pick = |g: &Self, cx: &mut Cx, p: &str, q: &str| {
+        let pick = |g: &Self, cx: &mut Cx, p: &Root, q: &Root| {
             if p == q {
-                p.to_string()
+                p.clone()
             } else {
-                g.t(cx, "u64", format!("if {cs} {{ {p} }} else {{ {q} }}"))
+                g.t(
+                    cx,
+                    BindTy::U64,
+                    Root::from(&cs).select(Root::from(&p), Root::from(&q)),
+                )
             }
         };
         let count = pick(self, cx, n, m);
@@ -1539,7 +1631,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         match lit(n) {
             Some(c) => V::C(CV::Int(c as i64)),
-            None => self.ti(cx, format!("({n} as i64)"), Some((0, ks.len() as i64))),
+            None => self.ti(
+                cx,
+                Root::from(&n).cast(Int::I64),
+                Some((0, ks.len() as i64)),
+            ),
         }
     }
 
@@ -1576,7 +1672,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         cx: &mut Cx,
         lay: &Lay,
         v: &V,
-        out: &mut Vec<(usize, u32, u32, String)>,
+        out: &mut Vec<(usize, u32, u32, Root)>,
     ) -> R<()> {
         let Lay::Sparse(t, n, ps) = lay else {
             unreachable!()
@@ -1604,7 +1700,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub(super) fn read_sparse(
         &self,
         cx: &mut Cx,
-        src: &'static str,
+        src: super::ReadSource,
         t: &Rc<Ty>,
         n: &Pos,
         ps: &[Pos],
@@ -1614,7 +1710,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         let mut read = |p: &Pos| {
             if p.width == 0 {
-                return "0u64".to_string();
+                return Root::u64(0);
             }
             let c = self.read_leaf(cx, src, p);
             self.reads.borrow_mut().insert(c.clone(), (src, p.id));

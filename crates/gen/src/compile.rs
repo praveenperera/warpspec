@@ -6,6 +6,7 @@ use crate::model::{
     Slot, SlotConstraint, bounded_rec_subset, bounded_seq_subset, describe, invariant_checks,
     leaf_name, type_set, typed_by_key, view_code,
 };
+use crate::stage::Root;
 use crate::startup::{
     CfgValues, NO_NEXT, Startup, StartupScope, builtins_config, cfg_def_written,
     check_assumes_only, check_cfg_names, check_constants, check_constraints, check_init_next,
@@ -30,6 +31,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use ty::{Edge, Layout, Promotion, Reach, Ty, Widening};
+use warpspec_lir::ir::BinOp;
 use warpspec_syntax::lower::{Ast, Def, Module, PathEl};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::gen_meta::{GenHint, InitCut};
@@ -49,7 +51,6 @@ pub(crate) fn compile(
         cv::reset_empty_read();
         stage::SITES.with(|t| *t.borrow_mut() = Default::default());
         stage::reset_word_helpers();
-        let _symbols = stage::scalar::scope();
         promoted.clear();
         let staged = Rc::new(RefCell::new(seen.clone()));
         let mut init_seen = None;
@@ -1731,7 +1732,7 @@ fn compile_staged(
             // TLC's TLC_STATES_AND_NO_NEXT_ACTION, raised on the first state it would explore
             let mut b = cx.clone();
             b.checks
-                .push(("false".into(), stage::Kind::Error(Raise::Core)));
+                .push((false.into(), stage::Kind::Error(Raise::Core)));
             b.failed = Some(stage::BranchFailure::core(NO_NEXT.into()));
             b.label.push("(no next-state action)".into());
             vec![b]
@@ -1906,7 +1907,7 @@ fn compile_staged(
             }
             let fkey: Vec<(String, String, String)> = b.family[..nf]
                 .iter()
-                .map(|l| (l.cur.clone(), l.has.to_string(), l.next.to_string()))
+                .map(|l| (l.cur.to_string(), l.has.to_string(), l.next.to_string()))
                 .collect();
             let key = (
                 b.pre[..np].to_vec(),
@@ -1996,7 +1997,7 @@ fn compile_staged(
         // packs the values of the successor's variables `pack` picks into `writes`, naming each
         // variable left unassigned
         let write_vars = |b: &mut Cx,
-                          writes: &mut Vec<(usize, u32, u32, String)>,
+                          writes: &mut Vec<(usize, u32, u32, Root)>,
                           missing: &mut Vec<String>,
                           pack: &dyn Fn(&str, &V) -> bool|
          -> Result<()> {
@@ -2048,7 +2049,7 @@ fn compile_staged(
             // A's successor in `A \\cdot B`: generated, then dropped like a constrained state,
             // which also keeps it from being a deadlock; errors evaluating A come first
             writes.clear();
-            b.checks.push(("false".into(), stage::Kind::Constrained));
+            b.checks.push((false.into(), stage::Kind::Constrained));
         } else if let Some(f) = &b.failed {
             // TLC raises the error before the successor exists, so the slot writes nothing and
             // no ACTION_CONSTRAINT applies
@@ -2095,10 +2096,10 @@ fn compile_staged(
             }
             for (i, (c, _)) in b.checks.iter_mut().enumerate() {
                 if !keep.contains(&i) {
-                    *c = "true".into();
+                    *c = true.into();
                 }
             }
-            b.checks.push(("false".into(), stage::Kind::Incomplete));
+            b.checks.push((false.into(), stage::Kind::Incomplete));
             writes.clear();
         } else {
             // an ACTION_CONSTRAINT prunes the transition as a CONSTRAINT prunes the state; its
@@ -2130,17 +2131,17 @@ fn compile_staged(
                 {
                     Ok(stage::Cond::Const(true)) => {}
                     Ok(stage::Cond::Const(false)) => {
-                        b.checks.push(("false".into(), stage::Kind::Constrained));
+                        b.checks.push((false.into(), stage::Kind::Constrained));
                         break;
                     }
                     Ok(stage::Cond::Rt(c)) => {
-                        g.check(&mut b, c.to_string(), stage::Kind::Constrained);
-                        b.conds.push(c.to_string());
+                        g.check(&mut b, c.clone(), stage::Kind::Constrained);
+                        b.conds.push(c.clone());
                     }
                     // the step's values are known here, so an error TLC raises on them can be
                     // found while staging; it stops the run where the ones before it hold
                     Err(m) if m.is_tlc_error() => {
-                        g.check(&mut b, "false".into(), stage::Kind::Error(cv::raise_of(&m)));
+                        g.check(&mut b, false.into(), stage::Kind::Error(cv::raise_of(&m)));
                         break;
                     }
                     Err(m) => bail!("ACTION_CONSTRAINT {n}: {m}"),
@@ -2231,7 +2232,7 @@ fn compile_staged(
                                 "a lazy \\cap or \\ that raises TLC's error when evaluated, which TLC under the VIEW stores unevaluated ({why})"
                             ),
                         );
-                        b.checks.push(("false".into(), k));
+                        b.checks.push((false.into(), k));
                         b.enter_stage(stage::CheckStage::Packing);
                     }
                     Some(why) => {
@@ -2240,7 +2241,7 @@ fn compile_staged(
                         }
                         failing.push(format!("{label} ({why})"));
                         b.checks
-                            .push(("false".into(), stage::Kind::Error(Raise::Core)));
+                            .push((false.into(), stage::Kind::Error(Raise::Core)));
                         b.enter_stage(stage::CheckStage::Packing);
                     }
                 }
@@ -2287,7 +2288,7 @@ fn compile_staged(
             label,
             copies: stage::Mult::of(&b.mult).map_err(|m| eyre!(m))?,
             cx: b,
-            writes: crate::model::staged_writes(writes),
+            writes,
             early_probes,
             pruned,
             shown,
@@ -2334,21 +2335,18 @@ fn compile_staged(
         rt_constraint_vars = cx.vars_read;
         // a check raised while evaluating the constraint stops the run, as TLC's error
         // would, rather than pruning the successor
-        let ovf: Vec<(String, stage::Kind)> = cx
-            .checks
-            .iter()
-            .map(|(c, k)| (format!("({c})"), *k))
-            .collect();
+        let ovf: Vec<(Root, stage::Kind)> =
+            cx.checks.iter().map(|(c, k)| (Root::from(c), *k)).collect();
         let expr = if parts.is_empty() {
-            "true".to_string()
+            Root::from(true)
         } else {
-            parts.join(" && ")
+            Root::combine(&parts, BinOp::And)
         };
         let effects = cx.effects.take_run();
         Some(rt::RtConstraint {
             stmts: cx.stmts.into_vec(),
-            holds: expr.into(),
-            checks: ovf.into_iter().map(|(c, k)| (c.into(), k)).collect(),
+            holds: expr,
+            checks: ovf,
             effects,
         })
     } else {
@@ -2392,7 +2390,7 @@ fn compile_staged(
             // unreachable error arm cannot shadow them
             Err(m) if m.is_tlc_error() => {
                 cx.checks
-                    .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
+                    .push((false.into(), stage::Kind::Error(stage::Raise::Core)));
                 stage::Cond::Const(true)
             }
             Err(m) => bail!("invariant {n}: {m}"),
@@ -2860,21 +2858,17 @@ fn stage_constraint<'a>(
         {
             Ok(stage::Cond::Const(true)) => {}
             Ok(stage::Cond::Const(false)) => {
-                parts.push("false".to_string());
+                parts.push(Root::from(false));
                 break;
             }
             Ok(stage::Cond::Rt(c)) => {
-                cx.conds.push(c.to_string());
-                parts.push(c.to_string());
+                cx.conds.push(c.clone());
+                parts.push(c.clone());
             }
             // the successor's values are known here, so an error TLC raises on them can be
             // found while staging; it still stops the run only where the conjuncts before it hold
             Err(m) if m.is_tlc_error() => {
-                g.check(
-                    &mut cx,
-                    "false".into(),
-                    stage::Kind::Error(cv::raise_of(&m)),
-                );
+                g.check(&mut cx, false.into(), stage::Kind::Error(cv::raise_of(&m)));
                 break;
             }
             Err(m) => return Err(m),
@@ -2890,7 +2884,7 @@ fn stage_constraint<'a>(
         holds: if parts.is_empty() {
             stage::Cond::Const(true)
         } else {
-            parts.join(" && ").into()
+            Root::combine(&parts, BinOp::And).into()
         },
     }))
 }
@@ -2905,7 +2899,7 @@ fn stage_rt_constraint<
 >(
     g: &Gen<'a, B, C>,
     residual: &[(&'a Ast, Env<'a>)],
-) -> Result<(Cx, Vec<String>)> {
+) -> Result<(Cx, Vec<Root>)> {
     let e = |fault: cv::Fault| match fault {
         cv::Fault::Unsupported(why) => eyre!(why),
         other => eyre!(other),
@@ -2925,11 +2919,7 @@ fn stage_rt_constraint<
             // an error wherever TLC evaluates the conjunct, which the conjuncts before it
             // never prune away, stops the run there
             Err(m) if m.is_tlc_error() => {
-                g.check(
-                    &mut cx,
-                    "false".into(),
-                    stage::Kind::Error(cv::raise_of(&m)),
-                );
+                g.check(&mut cx, false.into(), stage::Kind::Error(cv::raise_of(&m)));
                 break;
             }
             Err(m) => return Err(e(m)),
@@ -2937,8 +2927,8 @@ fn stage_rt_constraint<
         acc = g.and(&mut cx, acc, v.clone()).map_err(e)?;
         match stage::bool_cond(&v).map_err(e)? {
             stage::Cond::Const(true) => {}
-            stage::Cond::Const(false) => parts.push("false".to_string()),
-            stage::Cond::Rt(c) => parts.push(c.to_string()),
+            stage::Cond::Const(false) => parts.push(Root::from(false)),
+            stage::Cond::Rt(c) => parts.push(c.clone()),
         }
         if matches!(acc, V::C(CV::Bool(false))) {
             break;
@@ -3065,7 +3055,7 @@ fn stage_pruned<'a>(
         if rt {
             each.push(Invariant {
                 name: n.clone(),
-                holds: "true".into(),
+                holds: true.into(),
                 errors: Vec::new(),
                 overflows: Vec::new(),
                 effect_stops: Vec::new(),
@@ -3086,11 +3076,11 @@ fn stage_pruned<'a>(
             // evaluates none after it
             Err(m) if m.is_tlc_error() => {
                 cx.checks
-                    .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
+                    .push((false.into(), stage::Kind::Error(stage::Raise::Core)));
                 let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
                 each.push(Invariant {
                     name: n.clone(),
-                    holds: "true".into(),
+                    holds: true.into(),
                     errors,
                     overflows,
                     effect_stops,
@@ -3127,10 +3117,10 @@ fn stage_pruned<'a>(
         let a = liveness::implied_step(g, &live.step[*k], base, &mut cx, &mut seen).map_err(
             |m| eyre!("PROPERTY {n} on a transition CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: {m}"),
         )?;
-        let (holds, oks) = a;
+        let (holds, checks) = a;
         actions.push((
             holds.into(),
-            oks.into_iter().map(|(c, k)| (c.into(), k)).collect(),
+            checks.into_iter().map(|(c, k)| (c.into(), k)).collect(),
         ));
     }
     Ok(Pruned {

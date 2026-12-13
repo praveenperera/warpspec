@@ -9,6 +9,8 @@
 //! enabled mask), guards that read primed variables, and the primed assignments
 
 use crate::cv::{CV, R};
+use crate::stage::BindTy;
+use crate::stage::Root;
 use crate::stage::{
     AssignedSet, Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN,
     Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind,
@@ -17,6 +19,8 @@ use crate::stage::{
 use crate::stage::{LazyFrom, Raise};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
+use warpspec_lir::ir::ArenaFn;
+use warpspec_lir::ir::{BinOp, Int};
 use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole};
 
 pub(crate) mod listing;
@@ -177,7 +181,7 @@ fn same_staged(a: &V, b: &V) -> bool {
 }
 
 /// The code of an integer value
-fn int_code(v: &V) -> String {
+fn int_code(v: &V) -> Root {
     match v {
         V::C(CV::Int(n)) => crate::stage::int_lit(*n),
         V::I(c) => c.clone(),
@@ -445,12 +449,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     br.err_at.push((code, pos.0, pos.1, pos.2, pos.3, kind, i));
                 }
             } else if !kind.raises() && !br.err_at.iter().any(|e| e.6 == i) {
-                br.checks[i].0 = "true".into();
+                br.checks[i].0 = true.into();
             }
         }
         br.failed_check = Some(br.checks.len());
         br.checks
-            .push(("false".into(), crate::stage::eval_error_check_kind(&m)));
+            .push((false.into(), crate::stage::eval_error_check_kind(&m)));
         br.failed = crate::stage::BranchFailure::from_eval(&m);
         Ok(())
     }
@@ -567,8 +571,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         let name = &b.names[0];
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
-        use crate::stage::scalar::Binding;
-        let it = br.cursor.map_or(Binding::Family, Binding::Witness).symbol();
+        use crate::stage::operand::Binding;
+        let it = Root::local(br.cursor.map_or(Binding::Family, Binding::Witness));
         let mut b0 = br.clone();
         b0.used_prime = false;
         let ranges: Option<Vec<(&'a Ast, &'a Ast)>> = match &b.set {
@@ -620,14 +624,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let (lo, hi) = (int_code(&lo), int_code(&hi));
                 let x = self.ti(
                     &mut b0,
-                    format!(
-                        "if {it}[{j}] == 0 {{ {lo} }} else {{ {lo} + ({it}[{j}] - 1) as i64 }}"
-                    ),
+                    Root::from(&it)
+                        .index(Root::from(&j))
+                        .binary(BinOp::Eq, Root::from(0))
+                        .select(
+                            Root::from(&lo),
+                            Root::from(&lo).binary(
+                                BinOp::Add,
+                                Root::from(&it)
+                                    .index(Root::from(&j))
+                                    .binary(BinOp::Sub, Root::from(1))
+                                    .cast(Int::I64),
+                            ),
+                        ),
                     Some((lmin, hmax.max(lmin))),
                 );
                 let V::I(cur) = &x else { unreachable!() };
-                let has = self.t(&mut b0, "bool", format!("{lo} <= {hi}"));
-                let next = format!("if {cur} < {hi} {{ ({cur} - {lo} + 2) as u64 }} else {{ 0 }}");
+                let has = self.t(
+                    &mut b0,
+                    BindTy::Bool,
+                    Root::from(&lo).binary(BinOp::Le, Root::from(&hi)),
+                );
+                let next = Root::from(&cur).binary(BinOp::Lt, Root::from(&hi)).select(
+                    Root::from(&cur)
+                        .binary(BinOp::Sub, Root::from(&lo))
+                        .binary(BinOp::Add, Root::from(2))
+                        .cast(Int::U64),
+                    Root::from(0),
+                );
                 b0.family
                     .push(self.loop_level(site, cur.clone(), has, next));
                 xs.push(x);
@@ -661,14 +685,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     Some(self.h_const(c)?)
                 }
                 V::X(sx) => match &**sx {
-                    SetX::Subset(V::H(h)) => Some(self.h_call(&mut b0, "u32", "powerset", h)),
+                    SetX::Subset(V::H(h)) => Some(self.h_call(&mut b0, ArenaFn::Powerset, h)),
                     // a runtime set too wide for the bitset cursor below: the arena lists
                     // the subsets of the members it holds
                     SetX::Subset(inner) if self.interned() => {
                         match self.materialize(&mut b0, inner)? {
                             s @ V::Set(..) if matches!(&s, V::Set(u, _) if u.len() > 63) => {
                                 let h = self.lift(&mut b0, &s)?;
-                                Some(self.h_call(&mut b0, "u32", "powerset", &h))
+                                Some(self.h_call(&mut b0, ArenaFn::Powerset, &h))
                             }
                             _ => None,
                         }
@@ -710,16 +734,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 };
                 let j = b0.family.len();
                 let (code, may) = ws[0].clone();
-                let avail = self.t(&mut b0, "u64", code);
+                let avail = self.t(&mut b0, BindTy::U64, code);
                 // bit `from` of `x` moved to bit `to`, for each pair a member may take
-                let moved = |x: &str, pairs: &mut dyn Iterator<Item = (usize, usize)>| {
-                    let terms: Vec<String> = pairs
-                        .map(|(from, to)| format!("((({x}) >> {from}) & 1) << {to}"))
+                let moved = |x: &Root, pairs: &mut dyn Iterator<Item = (usize, usize)>| {
+                    let terms: Vec<Root> = pairs
+                        .map(|(from, to)| {
+                            Root::from(&x)
+                                .binary(BinOp::Shr, Root::from(&from))
+                                .binary(BinOp::BitAnd, Root::from(1))
+                                .binary(BinOp::Shl, Root::from(&to))
+                        })
                         .collect();
                     if terms.is_empty() {
-                        "0u64".to_string()
+                        Root::u64(0)
                     } else {
-                        terms.join(" | ")
+                        Root::combine(&terms, BinOp::BitOr)
                     }
                 };
                 let held = |i: usize| may >> i & 1 == 1;
@@ -734,15 +763,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                                 .filter(|&(_, &i)| held(i))
                                 .map(|(q, &i)| (i, q)),
                         );
-                        self.t(&mut b0, "u64", e)
+                        self.t(&mut b0, BindTy::U64, e)
                     }
                 };
-                let sub = self.t(&mut b0, "u64", format!("{it}[{j}] & !(1u64 << 63)"));
+                let sub = self.t(
+                    &mut b0,
+                    BindTy::U64,
+                    Root::from(&it).index(Root::from(&j)).binary(
+                        BinOp::BitAnd,
+                        Root::u64(1).binary(BinOp::Shl, Root::from(63)).not(),
+                    ),
+                );
                 self.subset_walk.set(true);
                 let next =
                     crate::stage::StageExpr::runtime(crate::stage::expr::RuntimeOp::NextSubset(
-                        crate::stage::StageExpr::raw(&sub),
-                        crate::stage::StageExpr::raw(walked),
+                        crate::stage::StageExpr::from(&sub),
+                        crate::stage::StageExpr::from(walked),
                     ));
                 let value = match &perm {
                     None => sub.clone(),
@@ -755,11 +791,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                                 .filter(|&(_, &i)| held(i))
                                 .map(|(q, &i)| (q, i)),
                         );
-                        self.t(&mut b0, "u64", e)
+                        self.t(&mut b0, BindTy::U64, e)
                     }
                 };
                 b0.family
-                    .push(self.loop_level(site, sub, "true".into(), next));
+                    .push(self.loop_level(site, sub, true.into(), next));
                 V::Set(u, vec![(value, may)])
             }
         };
@@ -939,8 +975,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         br: &Cx,
         mut b0: Cx,
         u: &Rc<crate::cv::Univ>,
-        ws: &[(String, u64)],
-        it: &str,
+        ws: &[(Root, u64)],
+        it: &Root,
         site: usize,
     ) -> R<Option<(Cx, V)>> {
         let may: u32 = ws.iter().map(|(_, m)| m.count_ones()).sum();
@@ -979,90 +1015,128 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
         };
         let j = b0.family.len();
-        let masked: Vec<(usize, String)> = ws
+        let masked: Vec<(usize, Root)> = ws
             .iter()
             .enumerate()
             .filter(|(_, (_, m))| *m != 0)
-            .map(|(k, (c, m))| (k, self.t(&mut b0, "u64", format!("({c}) & {m}"))))
+            .map(|(k, (c, m))| {
+                (
+                    k,
+                    self.t(
+                        &mut b0,
+                        BindTy::U64,
+                        Root::from(&c).binary(BinOp::BitAnd, Root::from(&m)),
+                    ),
+                )
+            })
             .collect();
         // the words the level walks: the members' bits in universe order, or at TLC position
         // q the bit of member `perm[q]`
-        let words: Vec<(usize, String)> = match &perm {
+        let words: Vec<(usize, Root)> = match &perm {
             None => masked,
             Some(perm) => {
                 let mut out = Vec::new();
                 for (pk, qs) in perm.chunks(64).enumerate() {
-                    let terms: Vec<String> = qs
+                    let terms: Vec<Root> = qs
                         .iter()
                         .enumerate()
                         .filter_map(|(b, &i)| {
                             let (k, bit) = (i / 64, i % 64);
                             let (_, w) = masked.iter().find(|(mk, _)| *mk == k)?;
-                            (ws[k].1 >> bit & 1 == 1)
-                                .then(|| format!("((({w}) >> {bit}) & 1) << {b}"))
+                            (ws[k].1 >> bit & 1 == 1).then(|| {
+                                Root::from(&w)
+                                    .binary(BinOp::Shr, Root::from(&bit))
+                                    .binary(BinOp::BitAnd, Root::from(1))
+                                    .binary(BinOp::Shl, Root::from(&b))
+                            })
                         })
                         .collect();
                     if !terms.is_empty() {
-                        out.push((pk, self.t(&mut b0, "u64", terms.join(" | "))));
+                        out.push((
+                            pk,
+                            self.t(&mut b0, BindTy::U64, Root::combine(&terms, BinOp::BitOr)),
+                        ));
                     }
                 }
                 out
             }
         };
         // the first member at or past word `from`'s bits `mask`, as its position plus one
-        let first = |mask: &dyn Fn(usize) -> String| {
-            let mut e = "0".to_string();
-            for (k, w) in words.iter().rev() {
+        let first = |cx: &mut Cx, mask: &dyn Fn(usize) -> Root| {
+            let mut e = Root::from(0);
+            for (pos, (k, w)) in words.iter().enumerate().rev() {
                 let m = mask(*k);
-                e = format!(
-                    "if ({w} & {m}) != 0 {{ {} + ({w} & {m}).trailing_zeros() as u64 }} else {{ {e} }}",
-                    k * 64 + 1
-                );
+                e = Root::from(&w)
+                    .binary(BinOp::BitAnd, Root::from(&m))
+                    .binary(BinOp::Ne, Root::from(0))
+                    .select(
+                        Root::from(*k * 64 + 1).binary(
+                            BinOp::Add,
+                            Root::from(&w)
+                                .binary(BinOp::BitAnd, Root::from(&m))
+                                .trailing_zeros()
+                                .cast(Int::U64),
+                        ),
+                        Root::from(&e),
+                    );
+                e = self.enum_tail(cx, pos, BindTy::U64, e);
             }
             e
         };
-        let start = first(&|_| "u64::MAX".to_string());
+        let start = first(&mut b0, &|_| Root::u64(u64::MAX));
         let cur = self.t(
             &mut b0,
-            "u64",
-            format!("(if {it}[{j}] == 0 {{ {start} }} else {{ {it}[{j}] }}).wrapping_sub(1)"),
+            BindTy::U64,
+            Root::from(&it)
+                .index(Root::from(&j))
+                .binary(BinOp::Eq, Root::from(0))
+                .select(Root::from(&start), Root::from(&it).index(Root::from(&j)))
+                .wrapping_sub(Root::from(1)),
         );
         let has = if words.is_empty() {
-            "false".to_string()
+            Root::from(false)
         } else {
-            words
-                .iter()
-                .map(|(_, w)| format!("{w} != 0"))
-                .collect::<Vec<_>>()
-                .join(" || ")
+            Root::combine(
+                &words
+                    .iter()
+                    .map(|(_, w)| Root::from(&w).binary(BinOp::Ne, Root::from(0)))
+                    .collect::<Vec<_>>(),
+                BinOp::Or,
+            )
         };
         // the bits past `cur` in word k: none below its word, those above it in its word
-        let next = first(&|k| {
-            format!(
-                "(if ({cur} >> 6) < {k} {{ u64::MAX }} else if ({cur} >> 6) == {k} {{ (u64::MAX << ({cur} & 63)) << 1 }} else {{ 0 }})"
+        let next = first(&mut b0, &|k| {
+            let at = cur.binary(BinOp::Shr, 6);
+            let all = Root::u64(u64::MAX);
+            at.binary(BinOp::Lt, k).select(
+                &all,
+                at.binary(BinOp::Eq, k).select(
+                    all.binary(BinOp::Shl, cur.binary(BinOp::BitAnd, 63))
+                        .binary(BinOp::Shl, 1),
+                    0,
+                ),
             )
         });
         // the member at TLC position `cur`, as its index into the universe
         let member = match &perm {
             None => cur.clone(),
             Some(perm) => {
-                fn pick(cur: &str, perm: &[usize], lo: usize) -> String {
+                fn pick(cur: &Root, perm: &[usize], lo: usize) -> Root {
                     if perm.len() == 1 {
-                        return format!("{}u64", perm[0]);
+                        return Root::u64(perm[0]);
                     }
                     let mid = perm.len() / 2;
-                    format!(
-                        "if {cur} < {} {{ {} }} else {{ {} }}",
-                        lo + mid,
-                        pick(cur, &perm[..mid], lo),
-                        pick(cur, &perm[mid..], lo + mid)
-                    )
+                    Root::from(&cur)
+                        .binary(BinOp::Lt, Root::from(lo + mid))
+                        .select(
+                            Root::from(&pick(cur, &perm[..mid], lo)),
+                            Root::from(&pick(cur, &perm[mid..], lo + mid)),
+                        )
                 }
-                self.t(&mut b0, "u64", pick(&cur, perm, 0))
+                self.t(&mut b0, BindTy::U64, pick(&cur, perm, 0))
             }
         };
-        b0.family
-            .push(self.loop_level(site, cur, format!("({has})"), next));
+        b0.family.push(self.loop_level(site, cur, has, next));
         Ok(Some((b0, V::E(u.clone(), member))))
     }
 
@@ -1247,7 +1321,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 || !(br.pre.is_empty() && br.post.is_empty() && br.family.is_empty());
             if guarded {
                 br.failed_check = Some(br.checks.len());
-                br.checks.push(("false".into(), Kind::Error(Raise::Core)));
+                br.checks.push((false.into(), Kind::Error(Raise::Core)));
                 br.failed = Some(crate::stage::BranchFailure::core(msg));
                 return Ok(vec![br].into());
             }
@@ -1884,27 +1958,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     V::H(h) => {
                         let ms = self.bind_expr(
                             &mut b0,
-                            "(&[u32], bool)",
+                            BindTy::Handles.checked(),
                             crate::stage::StageExpr::runtime(
                                 crate::stage::expr::RuntimeOp::Members(
-                                    crate::stage::StageExpr::raw(h),
+                                    crate::stage::StageExpr::from(h),
                                 ),
                             ),
                         );
-                        self.check(&mut b0, format!("{ms}.1"), Kind::Error(Raise::Core));
+                        self.check(&mut b0, Root::from(&ms).field(1), Kind::Error(Raise::Core));
                     }
                     V::X(sx) if let SetX::Subset(V::H(h)) = &**sx => {
-                        let p = self.h_call(&mut b0, "u32", "powerset", h);
+                        let p = self.h_call(&mut b0, ArenaFn::Powerset, h);
                         let ms = self.bind_expr(
                             &mut b0,
-                            "(&[u32], bool)",
+                            BindTy::Handles.checked(),
                             crate::stage::StageExpr::runtime(
                                 crate::stage::expr::RuntimeOp::Members(
-                                    crate::stage::StageExpr::raw(p),
+                                    crate::stage::StageExpr::from(p),
                                 ),
                             ),
                         );
-                        self.check(&mut b0, format!("{ms}.1"), Kind::Error(Raise::Core));
+                        self.check(&mut b0, Root::from(&ms).field(1), Kind::Error(Raise::Core));
                     }
                     V::Sparse(..) => {}
                     V::I(_)
@@ -2176,41 +2250,58 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
 
         let j = merged.family.len();
-        let it = crate::stage::scalar::Binding::Family.symbol();
+        let it = Root::local(crate::stage::operand::Binding::Family);
         let hi = (live.len() - 1) as i64;
         let arm_v = self.ti(
             &mut merged,
-            format!("if {it}[{j}] == 0 {{ 0i64 }} else {{ ({it}[{j}] - 1) as i64 }}"),
+            Root::from(&it)
+                .index(Root::from(&j))
+                .binary(BinOp::Eq, Root::from(0))
+                .select(
+                    Root::i64(0),
+                    Root::from(&it)
+                        .index(Root::from(&j))
+                        .binary(BinOp::Sub, Root::from(1))
+                        .cast(Int::I64),
+                ),
             Some((0, hi)),
         );
         let V::I(arm) = &arm_v else { unreachable!() };
         let arm = arm.clone();
-        let next = format!("if {arm} < {hi}i64 {{ ({arm} + 2) as u64 }} else {{ 0u64 }}");
+        let next = Root::from(&arm).binary(BinOp::Lt, Root::i64(hi)).select(
+            Root::from(&arm)
+                .binary(BinOp::Add, Root::from(2))
+                .cast(Int::U64),
+            Root::u64(0),
+        );
         merged
             .family
-            .push(self.loop_level(site, arm.clone(), "true".into(), next));
+            .push(self.loop_level(site, arm.clone(), true.into(), next));
 
-        let mut arm_guard: Option<String> = None;
+        let mut arm_guard: Option<Root> = None;
         for (i, b) in live.iter().enumerate().rev() {
-            let extra: Vec<&str> = b.pre[base.pre.len()..]
+            let extra: Vec<Root> = b.pre[base.pre.len()..]
                 .iter()
                 .chain(&b.post[base.post.len()..])
-                .map(|c| c.as_str())
+                .cloned()
                 .collect();
             let g = if extra.is_empty() {
-                "true".to_string()
+                Root::from(true)
             } else {
-                format!("({})", extra.join(" && "))
+                Root::combine(&extra, BinOp::And)
             };
             arm_guard = Some(match arm_guard {
                 None => g,
-                Some(rest) => format!("if {arm} == {i}i64 {{ {g} }} else {{ {rest} }}"),
+                Some(rest) => Root::from(&arm)
+                    .binary(BinOp::Eq, Root::i64(i))
+                    .select(Root::from(&g), Root::from(&rest)),
             });
+            arm_guard = arm_guard.map(|tail| self.enum_tail(&mut merged, i, BindTy::Bool, tail));
         }
         if let Some(g) = arm_guard
-            && g != "true"
+            && !g.is_true()
         {
-            let g_tmp = self.t(&mut merged, "bool", g);
+            let g_tmp = self.t(&mut merged, BindTy::Bool, g);
             merged.push_guard_at(crate::stage::GuardAt::Build, g_tmp);
         }
 
@@ -2226,7 +2317,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 if !is_new || c.is_true() {
                     continue;
                 }
-                let guarded = self.t(&mut merged, "bool", format!("({arm} != {i}i64) || ({c})"));
+                let guarded = self.t(
+                    &mut merged,
+                    BindTy::Bool,
+                    Root::from(&arm)
+                        .binary(BinOp::Ne, Root::i64(i))
+                        .binary(BinOp::Or, Root::from(&c)),
+                );
                 let check_ix = merged.checks.len();
                 let guarded = crate::stage::Cond::from(guarded);
                 merged.checks.push((guarded.clone(), *kind));
@@ -2289,7 +2386,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 }
                 let mut acc = vals[live.len() - 1].clone();
                 for i in (0..live.len() - 1).rev() {
-                    let eq = self.t(&mut merged, "bool", format!("{arm} == {i}i64"));
+                    let eq = self.t(
+                        &mut merged,
+                        BindTy::Bool,
+                        Root::from(&arm).binary(BinOp::Eq, Root::i64(i)),
+                    );
                     acc = match self.select(&mut merged, &V::B(eq), vals[i].clone(), acc) {
                         Ok(v) => v,
                         Err(_) => return Ok(None),
@@ -2380,7 +2481,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             // no arm holds and there is no OTHER: TLC's error, a slot that stops the
             // run once the conditions' negations hold
             (Some(mut b), None) => {
-                self.check(&mut b, "false".into(), Kind::Error(Raise::Core));
+                self.check(&mut b, false.into(), Kind::Error(Raise::Core));
                 Ok(Walk::after(out, self.run_cont(b, cont)?))
             }
             (None, _) => Ok(out.into()),
@@ -2694,7 +2795,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let mut b = br;
         // TLC's Init has no next state, so it stops where it reaches the `UNCHANGED`
         if b.init {
-            self.check(&mut b, "false".into(), Kind::Error(Raise::Core));
+            self.check(&mut b, false.into(), Kind::Error(Raise::Core));
         }
         let mut guards = Vec::new();
         let (mut vars, mut exprs) = (Vec::new(), Vec::new());
@@ -2828,7 +2929,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// `v' \\in S` for an interned set `S`: a family level walks its members in TLC's
     /// order. Apart from `enumerate` so its frame stays small for deep recursion
-    fn assign_h_member(&self, e: &'a Ast, mut b0: Cx, v: &str, h: &str) -> R<Vec<Cx>> {
+    fn assign_h_member(&self, e: &'a Ast, mut b0: Cx, v: &str, h: &Root) -> R<Vec<Cx>> {
         let site = e as *const Ast as usize;
         if b0.no_family || self.unroll_sites.borrow().contains(&site) {
             return Err(format!(

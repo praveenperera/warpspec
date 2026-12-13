@@ -16,10 +16,13 @@
 //! print's text is TLC's one-line form of the value, passed as bytes, with the integers left
 //! to the runtime; the runtime wraps it at 80 columns as TLC does
 
+use crate::stage::BindTy;
+use crate::stage::Root;
 use crate::stage::{StageExpr, expr::RuntimeOp};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use warpspec_lir::ir::BinOp;
 use warpspec_lir::ir::HostFn;
 
 use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
@@ -612,7 +615,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     return Ok(l);
                 }
                 let V::I(l) = l else { unreachable!() };
-                self.ti(cx, format!("{l} + {past}"), Some((1 + past, max)))
+                self.ti(
+                    cx,
+                    Root::from(&l).binary(BinOp::Add, Root::from(&past)),
+                    Some((1 + past, max)),
+                )
             }
             When::Successor => {
                 self.rt.note("TLCGet(\"level\")");
@@ -622,7 +629,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     Some((0, max - 1)),
                 );
                 let V::I(l) = l else { unreachable!() };
-                self.ti(cx, format!("{l} + 1"), Some((1, max)))
+                self.ti(
+                    cx,
+                    Root::from(&l).binary(BinOp::Add, Root::from(1)),
+                    Some((1, max)),
+                )
             }
             When::Other => unreachable!("left to the evaluator"),
         })
@@ -651,14 +662,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         // each read is its own call, so a write between two reads is seen; in Next a read the
         // slots of one state share reads once, as TLC evaluates a shared prefix once
         let fx = self.fx_id(cx);
-        let has = self.host(cx, HostFn::RegHas, [fx.clone(), format!("{i}i64").into()]);
+        let has = self.host(cx, HostFn::RegHas, [fx.clone(), Root::i64(i).into()]);
         // TLCGet's `@Evaluation` override re-raises TLCGetSet's EvalException through
         // `Assert.fail`, a runtime exception, which TLC's search exits 75 on
         self.check(cx, has, Kind::Error(crate::stage::Raise::Core));
         Ok(V::I(self.host(
             cx,
             HostFn::RegGet,
-            [fx, format!("{i}i64").into()],
+            [fx, Root::i64(i).into()],
         )))
     }
 
@@ -671,7 +682,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             // fires first instead of being discarded by an early Err
             // TLCSet's override raises TLCGetSet's EvalException as is, a module's error
             if cx.when.runs() {
-                self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Module));
+                self.check(cx, false.into(), Kind::Error(crate::stage::Raise::Module));
                 return Ok(V::C(CV::Bool(true)));
             }
             return Err(crate::cv::module_error(format!(
@@ -701,7 +712,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return Ok(V::C(CV::Bool(true)));
         }
         let code = match &x {
-            V::C(CV::Int(v)) => format!("{v}i64"),
+            V::C(CV::Int(v)) => Root::i64(v),
             V::I(c) => c.clone(),
             _ => {
                 return Err(
@@ -714,9 +725,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let t = self.host(
                 cx,
                 HostFn::RegSet,
-                [on.into(), fx, format!("{i}i64").into(), code.into()],
+                [on.into(), fx, Root::i64(i).into(), code.into()],
             );
-            Effects::push_run(cx, t);
+            Effects::push_run(cx, t.to_string());
         }
         Ok(V::C(CV::Bool(true)))
     }
@@ -735,9 +746,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 return Ok(());
             };
             let mut o = Out {
-                tok: String::new(),
+                tok: Root::u64(0),
                 text: String::new(),
-                on: "true".into(),
+                on: true.into(),
                 muted: true,
             };
             for v in vals {
@@ -778,19 +789,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let mut o = Out {
             tok,
             text: String::new(),
-            on: "true".into(),
+            on: true.into(),
             muted: false,
         };
         for (i, v) in vals.iter().enumerate() {
             if i > 0 {
                 self.flush(cx, &mut o);
-                o.tok = self.host(cx, HostFn::PrNext, [o.tok.into(), StageExpr::raw("true")]);
+                o.tok = self.host(cx, HostFn::PrNext, [o.tok.into(), StageExpr::from(true)]);
             }
-            self.print_value(cx, &mut o, "true", v)?;
+            self.print_value(cx, &mut o, &true.into(), v)?;
         }
         self.flush(cx, &mut o);
-        let end = self.host(cx, HostFn::PrEnd, [o.tok.into(), StageExpr::raw("true")]);
-        Effects::push_run(cx, end);
+        let end = self.host(cx, HostFn::PrEnd, [o.tok.into(), StageExpr::from(true)]);
+        Effects::push_run(cx, end.to_string());
         Ok(())
     }
 
@@ -817,19 +828,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// since each iteration evaluates the effect again
     fn fx_id(&self, cx: &Cx) -> StageExpr {
         if cx.when != When::Next {
-            return StageExpr::raw("0u64");
+            return StageExpr::from(Root::u64(0));
         }
         let id = self.rt.next_fx();
         match &cx.fx_salt {
             Some(salt) => StageExpr::runtime(RuntimeOp::Effect(id, salt.clone())),
-            None => StageExpr::raw(format!("{id}u64")),
+            None => StageExpr::from(Root::u64(id)),
         }
     }
 
     /// The condition under which TLC evaluates an effect staged now, or `None` when it never
     /// does: the IF arms and short-circuits around it, and in Next the guards of its branch
     /// evaluated before it
-    fn effect_guard(&self, cx: &mut Cx) -> R<Option<String>> {
+    fn effect_guard(&self, cx: &mut Cx) -> R<Option<Root>> {
         if cx.effects_barred || cx.live {
             return Err(
                 "Print, PrintT or TLCSet inside ENABLED or a liveness PROPERTY is not supported"
@@ -839,7 +850,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         self.effect_condition(cx)
     }
 
-    fn effect_condition(&self, cx: &mut Cx) -> R<Option<String>> {
+    fn effect_condition(&self, cx: &mut Cx) -> R<Option<Root>> {
         // the branch then unrolls, and each value of the domain is a slot of its own
         if !cx.family.is_empty() {
             return Err(
@@ -850,29 +861,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return Ok(None);
         }
         let mut parts = Vec::new();
-        for c in cx
-            .conds
-            .iter()
-            .map(String::as_str)
-            .chain(cx.pre.iter().chain(&cx.post).map(|c| c.as_str()))
-        {
-            match c {
-                "true" => {}
-                "false" => return Ok(None),
-                _ => parts.push(format!("({c})")),
+        for c in cx.conds.iter().chain(cx.pre.iter().chain(&cx.post)) {
+            match c.boolean() {
+                Some(true) => {}
+                Some(false) => return Ok(None),
+                None => parts.push(c.clone()),
             }
         }
         Ok(Some(if parts.is_empty() {
-            "true".into()
+            true.into()
         } else {
-            self.t(cx, "bool", parts.join(" && "))
+            self.t(cx, BindTy::Bool, Root::combine(&parts, BinOp::And))
         }))
     }
 
-    fn host<const N: usize>(&self, cx: &mut Cx, op: HostFn, args: [StageExpr; N]) -> String {
+    fn host<const N: usize>(&self, cx: &mut Cx, op: HostFn, args: [StageExpr; N]) -> Root {
         let ty = match op.sig().1 {
-            warpspec_lir::ir::Ty::Bool => "bool",
-            warpspec_lir::ir::Ty::Int(i) => i.rust_name(),
+            warpspec_lir::ir::Ty::Bool => BindTy::Bool,
+            warpspec_lir::ir::Ty::Int(i) => BindTy::Int(i),
             _ => unreachable!("host scalar"),
         };
         self.fresh_expr(cx, ty, StageExpr::runtime(RuntimeOp::Host(op, args.into())))
@@ -882,24 +888,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     pub(crate) fn fresh_expr(
         &self,
         cx: &mut Cx,
-        ty: &str,
+        ty: BindTy,
         expr: crate::stage::StageExpr,
-    ) -> String {
+    ) -> Root {
         let n = self.tmp.get();
         self.tmp.set(n + 1);
         let name = crate::stage::temp::Temp(n);
         cx.stmts.push(crate::stage::Stmt::impure(name, ty, expr));
-        name.to_string()
+        Root::from(name)
     }
 
     /// Appends `s` to the print, printed where `on` holds
-    fn put(&self, cx: &mut Cx, o: &mut Out, on: &str, s: &str) {
+    fn put(&self, cx: &mut Cx, o: &mut Out, on: &Root, s: &str) {
         if o.muted || s.is_empty() {
             return;
         }
-        if o.on != on {
+        if &o.on != on {
             self.flush(cx, o);
-            o.on = on.to_string();
+            o.on = on.clone();
         }
         o.text.push_str(s);
     }
@@ -921,24 +927,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 [
                     o.tok.clone(),
                     o.on.clone(),
-                    format!("{word:#x}u64"),
-                    format!("{}u32", chunk.len()),
+                    Root::u64(word),
+                    Root::u32(chunk.len()),
                 ]
-                .map(StageExpr::raw),
+                .map(StageExpr::from),
             );
         }
     }
 
     /// `on && c`, as a temp
-    fn both(&self, cx: &mut Cx, on: &str, c: &str) -> String {
-        if on == "true" {
-            return self.t(cx, "bool", format!("({c})"));
+    fn both(&self, cx: &mut Cx, on: &Root, c: &Root) -> Root {
+        if on.is_true() {
+            return self.t(cx, BindTy::Bool, c.clone());
         }
-        self.t(cx, "bool", format!("{on} && ({c})"))
+        self.t(
+            cx,
+            BindTy::Bool,
+            Root::from(&on).binary(BinOp::And, Root::from(&c)),
+        )
     }
 
     /// Appends value `v` as TLC prints it, where `on` holds
-    fn print_value(&self, cx: &mut Cx, o: &mut Out, on: &str, v: &V) -> R<()> {
+    fn print_value(&self, cx: &mut Cx, o: &mut Out, on: &Root, v: &V) -> R<()> {
         match v {
             V::C(c) => self.put(cx, o, on, &tlc_text(c)),
             V::I(c) => {
@@ -947,7 +957,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     o.tok = self.host(
                         cx,
                         HostFn::PrInt,
-                        [o.tok.clone(), on.into(), c.clone()].map(StageExpr::raw),
+                        [o.tok.clone(), on.into(), c.clone()].map(StageExpr::from),
                     );
                 }
             }
@@ -955,7 +965,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 if !o.muted {
                     let t = self.both(cx, on, c);
                     self.put(cx, o, &t, "TRUE");
-                    let f = self.both(cx, on, &format!("!{c}"));
+                    let f = self.both(cx, on, &Root::from(&c).not());
                     self.put(cx, o, &f, "FALSE");
                 }
             }
@@ -968,7 +978,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 }
                 if !o.muted {
                     for (j, x) in u.list.iter().enumerate() {
-                        let g = self.both(cx, on, &format!("{c} == {j}u64"));
+                        let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
                         self.put(cx, o, &g, &tlc_text(x));
                     }
                 }
@@ -999,7 +1009,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let V::I(len) = len else { unreachable!() };
                 self.put(cx, o, on, "<<");
                 for k in 1..=*cap {
-                    let here = self.both(cx, on, &format!("{len} >= {k}"));
+                    let here =
+                        self.both(cx, on, &Root::from(&len).binary(BinOp::Ge, Root::from(&k)));
                     if k > 1 {
                         self.put(cx, o, &here, ", ");
                     }
@@ -1028,7 +1039,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             V::Var(u, c, fields) => {
                 for (j, shape) in u.list.iter().enumerate() {
-                    let g = self.both(cx, on, &format!("{c} == {j}u64"));
+                    let g = self.both(cx, on, &Root::from(&c).binary(BinOp::Eq, Root::u64(j)));
                     if crate::ty::is_atom_shape(shape) {
                         self.put(cx, o, &g, &tlc_text(shape));
                         continue;
@@ -1051,7 +1062,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// Appends a function over constant keys, as TLC prints one: on 1..n (or nothing) as a
     /// sequence, on names as a record, any other as `k :> v` pairs
-    fn print_fun(&self, cx: &mut Cx, o: &mut Out, on: &str, kv: &[(CV, V)]) -> R<()> {
+    fn print_fun(&self, cx: &mut Cx, o: &mut Out, on: &Root, kv: &[(CV, V)]) -> R<()> {
         let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
         let (open, close, sep) = match shape(&keys) {
             Shape::Seq => ("<<", ">>", ", "),
@@ -1080,9 +1091,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         &self,
         cx: &mut Cx,
         o: &mut Out,
-        on: &str,
+        on: &Root,
         u: &Rc<Univ>,
-        ws: &[(String, u64)],
+        ws: &[(Root, u64)],
     ) -> R<()> {
         let n = ws
             .iter()
@@ -1099,22 +1110,37 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         self.put(cx, o, on, "{");
         // whether a member before this one is present, so this one follows a separator
-        let mut before: Option<String> = None;
+        let mut before: Option<Root> = None;
         for (j, x) in u.list.iter().enumerate() {
             let (code, m) = &ws[j / 64];
             let bit = j % 64;
             if (m >> bit) & 1 == 0 {
                 continue;
             }
-            let here = self.both(cx, on, &format!("({code} >> {bit}) & 1 != 0"));
+            let here = self.both(
+                cx,
+                on,
+                &Root::from(&code)
+                    .binary(BinOp::Shr, Root::from(&bit))
+                    .binary(BinOp::BitAnd, Root::from(1))
+                    .binary(BinOp::Ne, Root::from(0)),
+            );
             if let Some(b) = &before {
-                let sep = self.t(cx, "bool", format!("{here} && {b}"));
+                let sep = self.t(
+                    cx,
+                    BindTy::Bool,
+                    Root::from(&here).binary(BinOp::And, Root::from(&b)),
+                );
                 self.put(cx, o, &sep, ", ");
             }
             self.put(cx, o, &here, &tlc_text(x));
             before = Some(match before {
                 None => here,
-                Some(b) => self.t(cx, "bool", format!("{b} || {here}")),
+                Some(b) => self.t(
+                    cx,
+                    BindTy::Bool,
+                    Root::from(&b).binary(BinOp::Or, Root::from(&here)),
+                ),
             });
         }
         self.put(cx, o, on, "}");
@@ -1178,9 +1204,9 @@ pub fn blockers(ops: &[RtOp], spec: &std::path::Path, backend: &str) -> Vec<Bloc
 /// A print being staged: the temp of its last call, and text not yet passed with the
 /// condition it prints under
 struct Out {
-    tok: String,
+    tok: Root,
     text: String,
-    on: String,
+    on: Root,
     muted: bool,
 }
 

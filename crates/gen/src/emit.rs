@@ -6,6 +6,7 @@
 //! `successors` again), `invariants_hold` and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table
 
 use crate::cv::{CV, Sym, Univ};
+use crate::stage::BindTy;
 use crate::stage::temp::{self, Temp};
 use crate::stage::{
     CheckStage, Cond, Kind, Raise, Root, SparseHelpers, StageExpr, Stmt, TlcOrder, V,
@@ -81,7 +82,7 @@ pub struct Block {
     ren: HashMap<Temp, Temp>,
     defined: HashSet<Temp>,
     /// each `(type, value)` written, and its temp
-    values: HashMap<(Rc<str>, StageExpr), Temp>,
+    values: HashMap<(BindTy, StageExpr), Temp>,
 }
 
 impl Block {
@@ -105,7 +106,7 @@ impl Block {
         if !stmt.reusable() {
             return Some(expr);
         }
-        let key = (Rc::from(stmt.ty()), expr);
+        let key = (stmt.ty().clone(), expr);
         match self.values.get(&key) {
             Some(&t) => {
                 self.ren.insert(name, t);
@@ -3009,8 +3010,16 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
             let lw = crate::ty::clog2(cap as u128 + 1);
             let ew = elem.width().unwrap_or(0);
             let w = crate::stage::Word::of(t);
-            let e = w.field_dyn(&format!("r{l}"), &format!("({lw} + {ew} * i{l})"), ew);
-            let n = w.low(&format!("r{l}"), lw);
+            use crate::stage::operand::Binding;
+            use warpspec_lir::ir::BinOp;
+            let r = Root::local(Binding::TraceWord(l));
+            let i = Root::local(Binding::TraceIndex(l));
+            let e = w.field_dyn(
+                &r,
+                &Root::u32(lw).binary(BinOp::Add, Root::u32(ew).binary(BinOp::Mul, i)),
+                ew,
+            );
+            let n = w.low(&r, lw);
             write!(
                 o,
                 "{{ let r{l}: {} = {raw}; let n{l} = ({n}).min({cap}) as u32; v.open(Kind::Seq); let mut i{l} = 0u32; while i{l} < n{l} {{ let e{l}: u64 = {e}; ",
@@ -3251,8 +3260,11 @@ fn lay_calls(lay: &Lay, l: usize, us: &mut Univs, o: &mut String) -> usize {
                 unreachable!()
             };
             write!(o, "v.open(Kind::Set); let n{l}: u64 = {}; ", leaf(n)).unwrap();
-            let code = <crate::stage::Gen>::code_expr(elem, &format!("k{l}"))
-                .expect("a sparse set's members have an order-preserving packing");
+            let code = <crate::stage::Gen>::code_expr(
+                elem,
+                &Root::local(crate::stage::operand::Binding::TraceKey(l)),
+            )
+            .expect("a sparse set's members have an order-preserving packing");
             let mut d = 0;
             for (i, p) in ps.iter().enumerate() {
                 write!(
@@ -3904,18 +3916,30 @@ mod tests {
         // a spec string that spells the names of dropped temps
         let lit = text::str_lit("v1 v3");
         let mut block = Block::default();
-        let raw = |c: String| StageExpr::raw(c);
-        let a = Stmt::pure(t[0], "i64", raw("s[0] as i64".into()));
-        let b = Stmt::pure(t[1], "i64", raw("s[0] as i64".into()));
-        let c = Stmt::pure(t[2], "i64", raw(format!("{}.wrapping_add(1)", t[1])));
-        let d = Stmt::impure(t[3], "u64", raw("rt::pr_begin(true, 1u64)".into()));
-        let e = Stmt::impure(t[4], "u64", raw("rt::pr_begin(true, 1u64)".into()));
-        let f = Stmt::impure(t[5], "u64", raw(format!("rt::put({lit}, {})", t[2])));
+        use crate::stage::{BindTy, Root, expr::RuntimeOp};
+        use warpspec_lir::ir::HostFn;
+        let a = Stmt::pure(t[0], BindTy::I64, Root::i64(42).into());
+        let b = Stmt::pure(t[1], BindTy::I64, Root::i64(42).into());
+        let c = Stmt::pure(t[2], BindTy::I64, Root::from(t[1]).wrapping_add(1).into());
+        let begin = StageExpr::runtime(RuntimeOp::Host(
+            HostFn::PrBegin,
+            vec![true.into(), Root::u64(1).into()],
+        ));
+        let d = Stmt::impure(t[3], BindTy::U64, begin.clone());
+        let e = Stmt::impure(t[4], BindTy::U64, begin);
+        let f = Stmt::impure(
+            t[5],
+            BindTy::U64,
+            StageExpr::runtime(RuntimeOp::Host(
+                HostFn::PrInt,
+                vec![Root::u64(1).into(), true.into(), StageExpr::temp(t[2])],
+            )),
+        );
         let pushed = |b: &mut Block, s: &Stmt| b.push(s).map(|x| spell(&x));
 
         assert_eq!(
             pushed(&mut block, &a).as_deref(),
-            Some("let v0: i64 = s[0] as i64;")
+            Some("let v0: i64 = 42i64;")
         );
         // repeated pure expression aliases v1 onto v0
         assert_eq!(pushed(&mut block, &b), None);
@@ -3935,7 +3959,7 @@ mod tests {
         // the literal's text is no temp, so it stays as it is
         assert_eq!(
             pushed(&mut block, &f).as_deref(),
-            Some(r#"let v5: u64 = rt::put("v1 v3", v2);"#)
+            Some(r#"let v5: u64 = rt::pr_int(1u64, true, v2);"#)
         );
         let root = format!("{} + {} + {} + {lit}", t[1], t[2], t[4]);
         assert_eq!(spell(&block.rename(&root)), r#"v0 + v2 + v4 + "v1 v3""#);
@@ -3944,7 +3968,7 @@ mod tests {
         let keep = needed(&stmts, &[&t[2].to_string()]);
         let names: Vec<Temp> = keep.iter().map(|s| s.name()).collect();
         assert_eq!(names, [t[1], t[2]]);
-        // the literal in v5 reads neither v1 nor v3
+        // v5 depends on v2 through its print argument
         let keep = needed(&stmts, &[&t[5].to_string()]);
         let names: Vec<Temp> = keep.iter().map(|s| s.name()).collect();
         assert_eq!(names, [t[1], t[2], t[5]]);

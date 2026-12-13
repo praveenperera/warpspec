@@ -10,13 +10,17 @@ use super::{
     graph, map_dom, mask, overflow, possible, rec_fields, stops, top, top_cv, tops, unknown_form,
 };
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
+use crate::stage::BindTy;
+use crate::stage::Root;
 use crate::ty::{Lay, Ty};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use warpspec_lir::ir::ArenaFn;
+use warpspec_lir::ir::{BinOp, Int};
 use warpspec_syntax::lower::Ast;
 
 /// A map's domain words: each word's code and the bits it may set
-pub type DomWords = Vec<(String, u64)>;
+pub type DomWords = Vec<(Root, u64)>;
 
 /// A map's domain words and its values, one per key
 pub type MapParts = (DomWords, Vec<V>);
@@ -28,7 +32,7 @@ type SeqItems = (V, Vec<(V, V)>);
 struct IndexedKey {
     keys: Rc<Univ>,
     /// The index, as a `u64` temp
-    idx: String,
+    idx: Root,
 }
 
 /// What a value whose key is never in the domain holds; operations never read it
@@ -37,23 +41,20 @@ fn absent() -> V {
 }
 
 /// The may-mask bit of key index `i`
-fn may(dom: &[(String, u64)], i: usize) -> bool {
+fn may(dom: &[(Root, u64)], i: usize) -> bool {
     dom[i / 64].1 >> (i % 64) & 1 == 1
 }
-
-/// The value of a domain word whose code is a constant, as `const_words` writes it
-fn const_word(code: &str) -> Option<u64> {
-    let hex = code.strip_prefix("0x")?.strip_suffix("u64")?;
-    u64::from_str_radix(hex, 16).ok()
+fn const_word(code: &Root) -> Option<u64> {
+    code.constant_word()
 }
 
 /// The words of a constant domain over `keys`
-fn const_words(keys: &Univ, present: impl IntoIterator<Item = usize>) -> Vec<(String, u64)> {
+fn const_words(keys: &Univ, present: impl IntoIterator<Item = usize>) -> Vec<(Root, u64)> {
     let mut ws = vec![0u64; keys.words()];
     for i in present {
         ws[i / 64] |= 1 << (i % 64);
     }
-    ws.into_iter().map(|w| (format!("{w:#x}u64"), w)).collect()
+    ws.into_iter().map(|w| (Root::u64(w), w)).collect()
 }
 
 /// The sorted union of two key lists
@@ -161,7 +162,7 @@ fn shape(v: &V) -> Option<Shape> {
 }
 
 /// The words of bitset `ws` holding only the members at indices `ix`
-fn select(ws: &[(String, u64)], ix: &[usize]) -> Vec<(String, u64)> {
+fn select(ws: &[(Root, u64)], ix: &[usize]) -> Vec<(Root, u64)> {
     let mut sel = vec![0u64; ws.len()];
     for &i in ix {
         sel[i / 64] |= 1 << (i % 64);
@@ -169,8 +170,8 @@ fn select(ws: &[(String, u64)], ix: &[usize]) -> Vec<(String, u64)> {
     ws.iter()
         .zip(sel)
         .map(|((p, m), s)| match m & s {
-            0 => ("0x0u64".to_string(), 0),
-            k => (format!("(({p}) & {s:#x}u64)"), k),
+            0 => (Root::u64(0), 0),
+            k => (Root::from(&p).binary(BinOp::BitAnd, Root::u64(s)), k),
         })
         .collect()
 }
@@ -358,34 +359,38 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     Gen<'a, B, C>
 {
     /// Whether a bitset holds any of the members at indices `ix`
-    fn holds_any(&self, cx: &mut Cx, ws: &[(String, u64)], ix: &[usize]) -> V {
+    fn holds_any(&self, cx: &mut Cx, ws: &[(Root, u64)], ix: &[usize]) -> V {
         let mut sel = vec![0u64; ws.len()];
         for &i in ix {
             sel[i / 64] |= 1 << (i % 64);
         }
-        let parts: Vec<String> = ws
+        let parts: Vec<Root> = ws
             .iter()
             .zip(&sel)
             .filter(|((_, m), s)| *m & **s != 0)
-            .map(|((p, m), s)| format!("((({p}) & {:#x}u64) != 0)", m & s))
+            .map(|((p, m), s)| {
+                Root::from(&p)
+                    .binary(BinOp::BitAnd, Root::u64(m & s))
+                    .binary(BinOp::Ne, Root::from(0))
+            })
             .collect();
         if parts.is_empty() {
             return V::C(CV::Bool(false));
         }
-        V::B(self.t(cx, "bool", parts.join(" | ")))
+        V::B(self.t(cx, BindTy::Bool, Root::combine(&parts, BinOp::BitOr)))
     }
 
     /// A bitset's member count, as Rust
-    fn count_code(ws: &[(String, u64)]) -> String {
-        let parts: Vec<String> = ws
+    fn count_code(ws: &[(Root, u64)]) -> Root {
+        let parts: Vec<Root> = ws
             .iter()
             .filter(|(_, m)| *m != 0)
-            .map(|(p, _)| format!("(({p}) as u64).count_ones()"))
+            .map(|(p, _)| Root::from(&p).cast(Int::U64).count_ones())
             .collect();
         if parts.is_empty() {
-            "0u32".into()
+            Root::u32(0)
         } else {
-            format!("({})", parts.join(" + "))
+            Root::combine(&parts, BinOp::Add)
         }
     }
 
@@ -405,8 +410,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Univ,
-        xa: &[(String, u64)],
-        xb: &[(String, u64)],
+        xa: &[(Root, u64)],
+        xb: &[(Root, u64)],
     ) -> R<(V, V)> {
         let no = || V::C(CV::Bool(false));
         let by = key_classes(keys);
@@ -416,7 +421,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .filter(|(c, _)| !matches!(c, Top::Model(_)))
             .flat_map(|(_, ix)| ix.iter().copied())
             .collect();
-        let one_code = format!("{} == 1", Self::count_code(&select(xa, &rest)));
+        let one_code =
+            Root::from(&Self::count_code(&select(xa, &rest))).binary(BinOp::Eq, Root::from(1));
         // class clashes, apart for those with a typed model value, whose order differs
         let (mut plain, mut models) = (no(), no());
         let (mut unsure, mut typed) = (no(), no());
@@ -432,7 +438,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         plain = self.or(cx, plain, both)?;
                     }
                 } else if x == y && matches!(x, Top::Fcn | Top::Set) {
-                    let held = |ws: &[(String, u64)], ix: &[usize]| -> Vec<usize> {
+                    let held = |ws: &[(Root, u64)], ix: &[usize]| -> Vec<usize> {
                         ix.iter().copied().filter(|&i| may(ws, i)).collect()
                     };
                     let pairs =
@@ -442,7 +448,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         let pb = self.holds_any(cx, xb, &js);
                         let both = self.and(cx, pa, pb)?;
                         // sets of one key past the model values compare that pair alone
-                        let one = V::B(self.t(cx, "bool", one_code.clone()));
+                        let one = V::B(self.t(cx, BindTy::Bool, one_code.clone()));
                         let lone = self.and(cx, both.clone(), one.clone())?;
                         plain = self.or(cx, plain, lone)?;
                         let many = self.not(cx, one)?;
@@ -476,8 +482,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let count = V::B(self.t(
             cx,
-            "bool",
-            format!("{} == {}", Self::count_code(xa), Self::count_code(xb)),
+            BindTy::Bool,
+            Root::from(&Self::count_code(xa)).binary(BinOp::Eq, Root::from(&Self::count_code(xb))),
         ));
         // the members past the untyped model values meet only where both hold the same
         // ones, or where each set holds one member, which is compared alone; a typed model
@@ -492,7 +498,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (same, self.not(cx, some)?)
         };
         let both_one = {
-            let x1 = V::B(self.t(cx, "bool", format!("{} == 1", Self::count_code(xa))));
+            let x1 = V::B(self.t(
+                cx,
+                BindTy::Bool,
+                Root::from(&Self::count_code(xa)).binary(BinOp::Eq, Root::from(1)),
+            ));
             self.and(cx, count.clone(), x1)?
         };
         let past = self.or(cx, untyped_same.clone(), both_one.clone())?;
@@ -554,7 +564,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// A map's membership in a runtime set, a bitset `ws` over `u`. TLC searches the set's
     /// sorted members in an order their values decide, comparing only members it holds, so
     /// the search is unordered over the members present
-    pub(super) fn map_in_bits(&self, cx: &mut Cx, x: &V, u: &Univ, ws: &[(String, u64)]) -> R<V> {
+    pub(super) fn map_in_bits(&self, cx: &mut Cx, x: &V, u: &Univ, ws: &[(Root, u64)]) -> R<V> {
         let items: Vec<(CV, V)> = (0..u.len())
             .filter(|&i| may(ws, i))
             .map(|i| (u.list[i].clone(), self.dom_bit(cx, ws, i)))
@@ -595,18 +605,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 return Ok(c);
             }
         }
-        let members = |v: &V| -> Option<(Vec<CV>, Option<String>)> {
+        let members = |v: &V| -> Option<(Vec<CV>, Option<Root>)> {
             match v {
                 V::C(x) => Some((vec![x.clone()], None)),
                 V::E(u, c) => Some((u.list.clone(), Some(c.clone()))),
                 _ => None,
             }
         };
-        let at = |code: &Option<String>, i: usize| match code {
-            None => "true".to_string(),
-            Some(c) => format!("{c} == {i}"),
+        let at = |code: &Option<Root>, i: usize| match code {
+            None => Root::from(true),
+            Some(c) => Root::from(&c).binary(BinOp::Eq, Root::from(&i)),
         };
-        let conds: Vec<String> = match (members(a), members(b)) {
+        let conds: Vec<Root> = match (members(a), members(b)) {
             (Some((xs, ca)), Some((ys, cb))) => {
                 if xs.len() * ys.len() > MAX_PAIRS {
                     return Err(
@@ -618,9 +628,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     for (j, y) in ys.iter().enumerate() {
                         if tlc_eq(x, y, &self.order)?.is_none() {
                             out.push(match (at(&ca, i), at(&cb, j)) {
-                                (p, q) if p == "true" => q,
-                                (p, q) if q == "true" => p,
-                                (p, q) => format!("({p} && {q})"),
+                                (p, q) if p.is_true() => q,
+                                (p, q) if q.is_true() => p,
+                                (p, q) => Root::from(&p).binary(BinOp::And, Root::from(&q)),
                             });
                         }
                     }
@@ -655,9 +665,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         .filter(|&s| s)
                         .count();
                     if n == xs.len() * ys.len() {
-                        vec!["true".to_string()]
+                        vec![Root::from(true)]
                     } else if n == 0 {
-                        vec!["false".to_string()]
+                        vec![Root::from(false)]
                     } else {
                         return Err(format!("comparing {a:?} with {b:?}").into());
                     }
@@ -665,13 +675,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 _ => return Err(format!("comparing {a:?} with {b:?}").into()),
             },
         };
-        Ok(if conds.is_empty() || conds.iter().all(|c| c == "false") {
-            V::C(CV::Bool(false))
-        } else if conds.iter().any(|c| c == "true") {
-            V::C(CV::Bool(true))
-        } else {
-            V::B(self.t(cx, "bool", conds.join(" || ")))
-        })
+        Ok(
+            if conds.is_empty() || conds.iter().all(|c| c.boolean() == Some(false)) {
+                V::C(CV::Bool(false))
+            } else if conds.iter().any(Root::is_true) {
+                V::C(CV::Bool(true))
+            } else {
+                V::B(self.t(cx, BindTy::Bool, Root::combine(&conds, BinOp::Or)))
+            },
+        )
     }
 
     /// Where TLC stops comparing two functions of fixed domains, graphs `g` and `h`, once
@@ -805,8 +817,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // the arena compares as TLC does, so TLC stops exactly where its equality fails
             (V::H(h), _) => {
                 let c = self.h_const(b)?;
-                let t = self.h_try(cx, "bool", "eq", [h.to_string(), c.to_string()]);
-                Ok((V::B(self.t(cx, "bool", format!("!{t}.1"))), no()))
+                let t = self.h_try(cx, ArenaFn::Eq, [h.clone(), c.clone()]);
+                Ok((
+                    V::B(self.t(cx, BindTy::Bool, Root::from(&t).field(1).not())),
+                    no(),
+                ))
             }
             (V::C(_) | V::E(..), _) => Ok((self.cmp_clash(cx, a, &V::C(b.clone()))?, no())),
             (V::Tup(_) | V::Fun(_), CV::Tup(ys))
@@ -900,8 +915,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         u: &Univ,
-        x: &[(String, u64)],
-        y: &[(String, u64)],
+        x: &[(Root, u64)],
+        y: &[(Root, u64)],
     ) -> R<()> {
         let r = self.set_clash(cx, u, x, y)?;
         self.raise_sure(cx, r)
@@ -911,15 +926,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// compare, as (sure, unsure): sets of one size compare their members in order, as two
     /// maps' domains do (`keys_clash`). Nothing is looked into unless members of clashing
     /// kinds may meet, so sets of one scalar kind cost nothing
-    fn set_clash(
-        &self,
-        cx: &mut Cx,
-        u: &Univ,
-        x: &[(String, u64)],
-        y: &[(String, u64)],
-    ) -> R<(V, V)> {
+    fn set_clash(&self, cx: &mut Cx, u: &Univ, x: &[(Root, u64)], y: &[(Root, u64)]) -> R<(V, V)> {
         let by = key_classes(u);
-        let held = |ws: &[(String, u64)], ix: &[usize]| -> Vec<usize> {
+        let held = |ws: &[(Root, u64)], ix: &[usize]| -> Vec<usize> {
             ix.iter().copied().filter(|&i| may(ws, i)).collect()
         };
         let mut meet = false;
@@ -947,7 +956,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// Whether key `i` is in the domain, as a boolean
-    pub(super) fn dom_bit(&self, cx: &mut Cx, dom: &[(String, u64)], i: usize) -> V {
+    pub(super) fn dom_bit(&self, cx: &mut Cx, dom: &[(Root, u64)], i: usize) -> V {
         let (code, m) = &dom[i / 64];
         if m >> (i % 64) & 1 == 0 {
             return V::C(CV::Bool(false));
@@ -1087,13 +1096,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 let mut acc: Option<V> = None;
                 for (i, x) in u.list.iter().enumerate().rev() {
-                    let cs = format!("{c} == {i}");
-                    let hit = V::B(self.t(cx, "bool", cs.clone()));
+                    let cs = Root::from(&c).binary(BinOp::Eq, Root::from(&i));
+                    let hit = V::B(self.t(cx, BindTy::Bool, cs.clone()));
                     let one =
                         Self::under(cx, &cs, true, |cx| self.as_map(cx, &V::C(x.clone()), keys))?;
                     let Some((d, vs)) = one else {
                         let k = overflow(Why::EncodingLimit, "function", "its keys");
-                        self.check(cx, format!("{c} != {i}"), k);
+                        self.check(cx, Root::from(&c).binary(BinOp::Ne, Root::from(&i)), k);
                         continue;
                     };
                     let m = V::Map {
@@ -1163,7 +1172,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         None => {
                             crate::stage::want(keys, &k);
                             let k = overflow(Why::EncodingLimit, "function", "its keys");
-                            self.check(cx, "false".into(), k);
+                            self.check(cx, false.into(), k);
                         }
                     }
                 }
@@ -1225,11 +1234,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if !ints(v) {
                     continue;
                 }
-                let count = V::B(self.t(
-                    cx,
-                    "bool",
-                    format!("{} == {}", Self::count_code(&da), Self::count_code(&db)),
-                ));
+                let count = V::B(
+                    self.t(
+                        cx,
+                        BindTy::Bool,
+                        Root::from(&Self::count_code(&da))
+                            .binary(BinOp::Eq, Root::from(&Self::count_code(&db))),
+                    ),
+                );
                 let held = self.holds_any(cx, other, &models);
                 let hit = self.and(cx, count, held)?;
                 if matches!(v, V::Tup(_)) {
@@ -1302,7 +1314,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .iter()
             .any(|v| top(v).is_some_and(|c| stops(Top::Fcn, c)))
         {
-            self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Core));
+            self.check(cx, false.into(), Kind::Error(crate::stage::Raise::Core));
         }
     }
 
@@ -1338,10 +1350,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// member, a Boolean or an integer of a small known range
     fn indexed_key(&self, cx: &mut Cx, k: &V) -> Option<IndexedKey> {
         let (list, idx) = match k {
-            V::E(u, c) => (u.list.clone(), format!("({c}) as u64")),
+            V::E(u, c) => (u.list.clone(), Root::from(&c).cast(Int::U64)),
             V::B(c) => (
                 vec![CV::Bool(false), CV::Bool(true)],
-                format!("({c}) as u64"),
+                Root::from(&c).cast(Int::U64),
             ),
             V::I(c) => {
                 let (lo, hi) = self.irange(k)?;
@@ -1350,30 +1362,41 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 (
                     (lo..=hi).map(CV::Int).collect(),
-                    format!("(({c}) - ({lo}i64)) as u64"),
+                    Root::from(&c)
+                        .binary(BinOp::Sub, Root::i64(lo))
+                        .cast(Int::U64),
                 )
             }
             _ => return None,
         };
         let keys = Rc::new(Univ::new(list));
         (!keys.is_empty()).then(|| IndexedKey {
-            idx: self.t(cx, "u64", idx),
+            idx: self.t(cx, BindTy::U64, idx),
             keys,
         })
     }
 
     /// The domain words over `len` keys holding the one key at index `idx`
-    fn dom_one_hot(&self, cx: &mut Cx, idx: &str, len: usize) -> DomWords {
+    fn dom_one_hot(&self, cx: &mut Cx, idx: &Root, len: usize) -> DomWords {
         let nw = len.div_ceil(64);
         (0..nw)
             .map(|w| {
                 let m = mask((len - 64 * w).min(64) as u32);
                 let code = if nw == 1 {
-                    format!("1u64 << {idx}")
+                    Root::u64(1).binary(BinOp::Shl, Root::from(&idx))
                 } else {
-                    format!("if ({idx} >> 6) == {w} {{ 1u64 << ({idx} & 63) }} else {{ 0u64 }}")
+                    Root::from(&idx)
+                        .binary(BinOp::Shr, Root::from(6))
+                        .binary(BinOp::Eq, Root::from(&w))
+                        .select(
+                            Root::u64(1).binary(
+                                BinOp::Shl,
+                                Root::from(&idx).binary(BinOp::BitAnd, Root::from(63)),
+                            ),
+                            Root::u64(0),
+                        )
                 };
-                (self.t(cx, "u64", code), m)
+                (self.t(cx, BindTy::U64, code), m)
             })
             .collect()
     }
@@ -1421,12 +1444,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.merge_clash(cx, &keys, &df, &dg)?;
         let mut dom = Vec::new();
         for ((p, m), (q, n)) in df.iter().zip(&dg) {
-            dom.push(match (p.as_str(), q.as_str()) {
-                _ if m | n == 0 => ("0x0u64".to_string(), 0),
-                (_, "0x0u64") => (p.clone(), *m),
-                ("0x0u64", _) => (q.clone(), *n),
+            dom.push(match (p.constant_word(), q.constant_word()) {
+                _ if m | n == 0 => (Root::u64(0), 0),
+                (_, Some(0)) => (p.clone(), *m),
+                (Some(0), _) => (q.clone(), *n),
                 _ if p == q => (p.clone(), m | n),
-                _ => (self.t(cx, "u64", format!("{p} | {q}")), m | n),
+                _ => (
+                    self.t(
+                        cx,
+                        BindTy::U64,
+                        Root::from(&p).binary(BinOp::BitOr, Root::from(&q)),
+                    ),
+                    m | n,
+                ),
             });
         }
         let mut vals = Vec::new();
@@ -1483,11 +1513,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Univ,
-        df: &[(String, u64)],
-        dg: &[(String, u64)],
+        df: &[(Root, u64)],
+        dg: &[(Root, u64)],
     ) -> R<()> {
         let no = || V::C(CV::Bool(false));
-        let held = |ws: &[(String, u64)], ix: &[usize]| -> Vec<usize> {
+        let held = |ws: &[(Root, u64)], ix: &[usize]| -> Vec<usize> {
             ix.iter().copied().filter(|&i| may(ws, i)).collect()
         };
         let by = key_classes(keys);
@@ -1535,7 +1565,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// Whether a bitset holds any of the members at indices `ix`, decided when generating
     /// where each of their words is a constant
-    fn any_bit(&self, cx: &mut Cx, ws: &[(String, u64)], ix: &[usize]) -> V {
+    fn any_bit(&self, cx: &mut Cx, ws: &[(Root, u64)], ix: &[usize]) -> V {
         let mut acc = false;
         for &i in ix {
             match const_word(&ws[i / 64].0) {
@@ -1560,10 +1590,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut dom = Vec::new();
         for ((p, m), (q, n)) in da.iter().zip(&db) {
             dom.push(if m | n == 0 {
-                ("0x0u64".to_string(), 0)
+                (Root::u64(0), 0)
             } else {
                 (
-                    self.t(cx, "u64", format!("if {cs} {{ {p} }} else {{ {q} }}")),
+                    self.t(
+                        cx,
+                        BindTy::U64,
+                        Root::from(&cs).select(Root::from(&p), Root::from(&q)),
+                    ),
                     m | n,
                 )
             });
@@ -1591,7 +1625,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Rc<Univ>,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         vals: &[V],
         k: &V,
     ) -> R<V> {
@@ -1640,7 +1674,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         cx: &mut Cx,
         env: &Env<'a>,
         keys: Rc<Univ>,
-        dom: Vec<(String, u64)>,
+        dom: Vec<(Root, u64)>,
         mut vals: Vec<V>,
         repr: Repr,
         key: &V,
@@ -1671,8 +1705,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 // above where this one is in the domain, and is no hit elsewhere
                 V::H(h) if listed => {
                     let c = self.h_const(&keys.list[i])?;
-                    let t = self.h_try(cx, "bool", "eq", [h.to_string(), c.to_string()]);
-                    V::B(self.t(cx, "bool", format!("{t}.0")))
+                    let t = self.h_try(cx, ArenaFn::Eq, [h.clone(), c.clone()]);
+                    V::B(self.t(cx, BindTy::Bool, Root::from(&t).field(0)))
                 }
                 _ => self.eq(cx, key, &V::C(keys.list[i].clone()))?,
             };
@@ -1702,7 +1736,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Rc<Univ>,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         key: &V,
         unknown: bool,
     ) -> R<()> {
@@ -1730,8 +1764,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
         }
         if let V::H(h) = key {
-            let t = self.h_try(cx, "i64", "get_int", h);
-            other = V::B(self.t(cx, "bool", format!("!{t}.1")));
+            let t = self.h_try(cx, ArenaFn::GetInt, h);
+            other = V::B(self.t(cx, BindTy::Bool, Root::from(&t).field(1).not()));
         }
         // the domain's keys compare with one another without error, so a key equal to one
         // never clashes with another, and the order TLC looks them up in does not matter
@@ -1779,9 +1813,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         cx: &mut Cx,
         t: &Ty,
         keys: &Rc<Univ>,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         vals: &[V],
-    ) -> R<String> {
+    ) -> R<Root> {
         let Ty::Seq { elem, cap_c, .. } = t else {
             unreachable!()
         };
@@ -1850,7 +1884,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 V::C(_) => wd.up(&self.encode(cx, elem, &vals[i])?),
                 V::B(g) => {
                     let e = Self::under(cx, g, true, |cx| self.encode(cx, elem, &vals[i]))?;
-                    format!("(if {g} {{ {} }} else {{ {} }})", wd.up(&e), wd.zero())
+                    Root::from(&g).select(Root::from(&wd.up(&e)), Root::from(&wd.zero()))
                 }
                 _ => unreachable!(),
             };
@@ -1859,8 +1893,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
         }
         let len = Self::count_code(&select(dom, &held));
-        parts.insert(0, wd.up(&format!("({len} as u64)")));
-        Ok(format!("({})", wd.or_all(&parts)))
+        parts.insert(0, wd.up(&Root::from(&len).cast(Int::U64)));
+        Ok(Root::from(&wd.or_all(&parts)))
     }
 
     /// `[x \in S |-> e]` over a domain known only at run time: each key S may hold, in it when
@@ -1917,7 +1951,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Rc<Univ>,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         vals: &[V],
         intv: &Intv,
         xs: Vec<CV>,
@@ -2074,7 +2108,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Rc<Univ>,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         vals: &[V],
         d: &V,
         vals_in: impl Fn(&CV) -> Option<V>,
@@ -2140,13 +2174,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// TLC's error comparing a map's domain with the set `d`, as `keys_clash` decides it
-    fn domain_clash(
-        &self,
-        cx: &mut Cx,
-        keys: &Rc<Univ>,
-        dom: &[(String, u64)],
-        d: &V,
-    ) -> R<(V, V)> {
+    fn domain_clash(&self, cx: &mut Cx, keys: &Rc<Univ>, dom: &[(Root, u64)], d: &V) -> R<(V, V)> {
         match d {
             V::C(c) => {
                 let ds = c.elems()?;
@@ -2185,11 +2213,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// A bitset over `from` as a bitset over `to`, a universe holding every member of `from`
-    fn as_map_dom(&self, from: &Univ, ws: &[(String, u64)], to: &Univ) -> Vec<(String, u64)> {
+    fn as_map_dom(&self, from: &Univ, ws: &[(Root, u64)], to: &Univ) -> Vec<(Root, u64)> {
         if from.list == to.list {
             return ws.to_vec();
         }
-        let mut parts: Vec<Vec<String>> = vec![Vec::new(); to.words()];
+        let mut parts: Vec<Vec<Root>> = vec![Vec::new(); to.words()];
         let mut masks = vec![0u64; to.words()];
         for (i, x) in from.list.iter().enumerate() {
             let (p, m) = &ws[i / 64];
@@ -2198,16 +2226,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             let j = to.idx[x];
             masks[j / 64] |= 1 << (j % 64);
-            parts[j / 64].push(format!("(((({p}) >> {}) & 1) << {})", i % 64, j % 64));
+            parts[j / 64].push(
+                Root::from(&p)
+                    .binary(BinOp::Shr, Root::from(&i % 64))
+                    .binary(BinOp::BitAnd, Root::from(1))
+                    .binary(BinOp::Shl, Root::from(&j % 64)),
+            );
         }
         parts
             .into_iter()
             .zip(masks)
             .map(|(ps, m)| {
                 if ps.is_empty() {
-                    ("0x0u64".to_string(), 0)
+                    (Root::u64(0), 0)
                 } else {
-                    (format!("({})", ps.join(" | ")), m)
+                    (Root::combine(&ps, BinOp::BitOr), m)
                 }
             })
             .collect()
@@ -2348,7 +2381,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Univ,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         vals: &[V],
         parts: &[V],
     ) -> R<V> {
@@ -2386,7 +2419,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Univ,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         vals: &[V],
         intv: &Intv,
         fs: &[(String, V)],
@@ -2394,8 +2427,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.record_check(cx, keys, dom, intv)?;
         let size = V::B(self.t(
             cx,
-            "bool",
-            format!("{} == {}", Self::count_code(dom), fs.len()),
+            BindTy::Bool,
+            Root::from(&Self::count_code(dom)).binary(BinOp::Eq, Root::from(&fs.len())),
         ));
         let items: Vec<((Option<usize>, V), V)> = fs
             .iter()
@@ -2425,7 +2458,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         keys: &Univ,
-        dom: &[(String, u64)],
+        dom: &[(Root, u64)],
         intv: &Intv,
     ) -> R<()> {
         let mut ok = match intv {
@@ -2457,22 +2490,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     // ---- packing --------------------------------------------------------------------
 
     /// A map packed in one word: the domain's bits, then each key's value
-    pub(super) fn decode_map(&self, cx: &mut Cx, keys: &Rc<Univ>, val: &Ty, raw: &str) -> R<V> {
+    pub(super) fn decode_map(&self, cx: &mut Cx, keys: &Rc<Univ>, val: &Ty, raw: &Root) -> R<V> {
         let n = keys.len() as u32;
         let vw = val.width()?;
         let dom = vec![(
-            self.t(cx, "u64", format!("{raw} & {:#x}", mask(n))),
+            self.t(
+                cx,
+                BindTy::U64,
+                Root::from(&raw).binary(BinOp::BitAnd, Root::from(&mask(n))),
+            ),
             mask(n),
         )];
         let mut vals = Vec::new();
         for i in 0..n {
             let sub = if vw == 0 {
-                "0u64".to_string()
+                Root::u64(0)
             } else {
                 self.t(
                     cx,
-                    "u64",
-                    format!("({raw} >> {}) & {:#x}", n + vw * i, mask(vw)),
+                    BindTy::U64,
+                    Root::from(&raw)
+                        .binary(BinOp::Shr, Root::from(n + vw * i))
+                        .binary(BinOp::BitAnd, Root::from(&mask(vw))),
                 )
             };
             vals.push(self.decode(cx, val, &sub)?);
@@ -2490,14 +2529,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// of two classes it cannot compare, two of which any sort compares, are its error, while
     /// two functions or sets TLC may not order (`order_stops`), such as a record and a tuple,
     /// stop the run, as a sort need not compare that pair, nor in a known direction
-    pub(super) fn check_sortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(String, u64)]) -> R<()> {
+    pub(super) fn check_sortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(Root, u64)]) -> R<()> {
         let (sure, unsure) = self.unsortable(cx, keys, ws)?;
         self.raise_sure(cx, (sure, unsure))
     }
 
     /// Where TLC's sort stops on the members bitset `ws` over `u` holds (`check_sortable`):
     /// where it surely stops, then where it may
-    pub(super) fn unsortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(String, u64)]) -> R<(V, V)> {
+    pub(super) fn unsortable(&self, cx: &mut Cx, keys: &Univ, ws: &[(Root, u64)]) -> R<(V, V)> {
         let by = key_classes(keys);
         let mut sure = V::C(CV::Bool(false));
         let mut unsure = V::C(CV::Bool(false));
@@ -2531,7 +2570,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         keys: &Rc<Univ>,
         val: &Ty,
         v: &V,
-    ) -> R<(DomWords, Vec<Option<String>>)> {
+    ) -> R<(DomWords, Vec<Option<Root>>)> {
         let Some((dom, vals)) = self.as_map(cx, v, keys)? else {
             return Err(format!("expected a function, got {v:?}").into());
         };
@@ -2544,14 +2583,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 b => {
                     let cs = bv(&b)?;
                     let e = Self::under(cx, &cs, true, |cx| self.encode(cx, val, x))?;
-                    Some(format!("(if {cs} {{ {e} }} else {{ 0u64 }})"))
+                    Some(Root::from(&cs).select(Root::from(&e), Root::u64(0)))
                 }
             });
         }
         Ok((dom, codes))
     }
 
-    pub(super) fn encode_map(&self, cx: &mut Cx, keys: &Rc<Univ>, val: &Ty, v: &V) -> R<String> {
+    pub(super) fn encode_map(&self, cx: &mut Cx, keys: &Rc<Univ>, val: &Ty, v: &V) -> R<Root> {
         let n = keys.len() as u32;
         let vw = val.width()?;
         let (dom, codes) = self.map_codes(cx, keys, val, v)?;
@@ -2560,10 +2599,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if let Some(c) = c
                 && vw > 0
             {
-                parts.push(format!("({c} << {})", n + vw * i as u32));
+                parts.push(Root::from(&c).binary(BinOp::Shl, Root::from(n + vw * i as u32)));
             }
         }
-        Ok(format!("({})", parts.join(" | ")))
+        Ok(Root::combine(&parts, BinOp::BitOr))
     }
 
     pub(super) fn encode_map_const(&self, keys: &Univ, val: &Ty, v: &CV) -> R<u128> {
@@ -2628,7 +2667,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(())
     }
 
-    pub(super) fn read_map(&self, cx: &mut Cx, src: &'static str, lay: &Lay) -> R<V> {
+    pub(super) fn read_map(&self, cx: &mut Cx, src: super::ReadSource, lay: &Lay) -> R<V> {
         let Lay::Map {
             keys,
             dom,
@@ -2647,7 +2686,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut vs = Vec::new();
         for p in vals {
             if p.width == 0 {
-                vs.push(self.decode(cx, val, "0u64")?);
+                vs.push(self.decode(cx, val, &Root::u64(0))?);
                 continue;
             }
             let raw = self.read_leaf(cx, src, p);
@@ -2670,7 +2709,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         cx: &mut Cx,
         lay: &Lay,
         v: &V,
-        out: &mut Vec<(usize, u32, u32, String)>,
+        out: &mut Vec<(usize, u32, u32, Root)>,
     ) -> R<()> {
         let Lay::Map {
             keys,
@@ -2706,12 +2745,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 continue;
             }
             let code = match self.dom_bit(cx, &ws, i) {
-                V::C(CV::Bool(false)) => "0u64".to_string(),
+                V::C(CV::Bool(false)) => Root::u64(0),
                 V::C(CV::Bool(true)) => self.encode(cx, val, x)?,
                 b => {
                     let cs = bv(&b)?;
                     let e = Self::under(cx, &cs, true, |cx| self.encode(cx, val, x))?;
-                    format!("(if {cs} {{ {e} }} else {{ 0u64 }})")
+                    Root::from(&cs).select(Root::from(&e), Root::u64(0))
                 }
             };
             // a zero-bit value is encoded only for the checks that it is the one value
@@ -2906,7 +2945,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (V::C(CV::Bool(true)), ix) => ix,
             (V::C(CV::Bool(false)), _) => {
                 let k = overflow(Why::EncodingLimit, "function", "its keys");
-                self.check(cx, "false".into(), k);
+                self.check(cx, false.into(), k);
                 return Ok(None);
             }
             (b, ix) => {

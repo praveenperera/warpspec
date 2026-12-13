@@ -691,7 +691,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             None => {
                 self.check(
                     cx,
-                    "false".into(),
+                    false.into(),
                     overflow(Why::Form, "\\in", "a set TLC may search in either order"),
                 );
                 x.holds_in(m.s, &self.order)
@@ -1228,7 +1228,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// and `Seq(S)`)
     pub(crate) fn shapeless_raising(&self, cx: &mut Cx, x: &V, raise: Raise) -> V {
         if self.raising() && !matches!(x, V::C(c) if untyped(c)) {
-            self.check(cx, "false".into(), Kind::Error(raise));
+            self.check(cx, false.into(), Kind::Error(raise));
         }
         V::C(CV::Bool(false))
     }
@@ -1238,7 +1238,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// an untyped model value here too
     pub(crate) fn non_set(&self, cx: &mut Cx) -> V {
         if self.raising() {
-            self.check(cx, "false".into(), Kind::Error(Raise::Core));
+            self.check(cx, false.into(), Kind::Error(Raise::Core));
         }
         V::C(CV::Bool(false))
     }

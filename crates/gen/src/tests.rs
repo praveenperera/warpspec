@@ -2607,11 +2607,7 @@ fn variant_records_refuse_what_tlc_stops_on() {
                 );
                 let inv = &model.invariants.each[1];
                 assert_eq!(inv.name, "Inv", "{case}");
-                assert_eq!(
-                    inv.errors.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                    ["(false)"],
-                    "{case}"
-                );
+                assert_eq!(inv.errors, [crate::stage::Root::from(false)], "{case}");
             }
         }
     }
@@ -4504,7 +4500,7 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     // never_equal: symbolic interval {1, 2} equals listed set {1, 2}, so must NOT claim unequal
     let rec_sym = V::Rec(vec![
         ("s".into(), V::C(CV::Sym(Box::new(Sym::Interval(1, 2))))),
-        ("x".into(), V::I("x".into())),
+        ("x".into(), V::I(stage::temp::Temp(8).into())),
     ]);
     let rec_set = CV::rec(vec![
         ("s".into(), CV::set(vec![CV::Int(1), CV::Int(2)])),
@@ -4532,12 +4528,15 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     let mixed = Rc::new(Univ::new(vec![CV::Int(1), CV::Str("a".into())]));
     let e_int = Rc::new(Univ::new(vec![CV::Int(1)]));
     let e_str = Rc::new(Univ::new(vec![CV::Str("a".into())]));
-    let rm1 = V::Rec(vec![("k".into(), V::E(mixed.clone(), "k1".into()))]);
-    let rm2 = V::Rec(vec![("k".into(), V::E(mixed, "k2".into()))]);
+    let rm1 = V::Rec(vec![(
+        "k".into(),
+        V::E(mixed.clone(), stage::temp::Temp(1).into()),
+    )]);
+    let rm2 = V::Rec(vec![("k".into(), V::E(mixed, stage::temp::Temp(2).into()))]);
     assert!(!g.vals_compare(&rm1, &rm2));
     assert!(!g.vals_compare(
-        &V::Rec(vec![("k".into(), V::E(e_int, "k1".into()))]),
-        &V::Rec(vec![("k".into(), V::E(e_str, "k2".into()))]),
+        &V::Rec(vec![("k".into(), V::E(e_int, stage::temp::Temp(1).into()))]),
+        &V::Rec(vec![("k".into(), V::E(e_str, stage::temp::Temp(2).into()))]),
     ));
 
     // vals_compare: record with packed int sequence compares cleanly with constant tuple record
@@ -4550,7 +4549,11 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         ("kind".into(), V::C(CV::Str("Log".into()))),
         (
             "h".into(),
-            V::Seq(seq_ty.clone(), "h".into(), stage::Repr::Tuple),
+            V::Seq(
+                seq_ty.clone(),
+                stage::temp::Temp(3).into(),
+                stage::Repr::Tuple,
+            ),
         ),
     ]);
     let r_const = V::C(CV::rec(vec![
@@ -4582,7 +4585,7 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         ("tag".into(), V::C(CV::Str("X".into()))),
         (
             "hist".into(),
-            V::Seq(seq_ty, "h".into(), stage::Repr::Tuple),
+            V::Seq(seq_ty, stage::temp::Temp(3).into(), stage::Repr::Tuple),
         ),
     ]);
     assert!(g.vals_compare(&r_shape_a, &r_shape_b));
@@ -4746,6 +4749,39 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
         stage::StageLimits::default(),
     );
 
+    // an enum larger than the native stack can traverse stays in bounded expressions
+    let large = Rc::new(Univ::new(
+        (0..2048).map(|i| CV::Tup(vec![CV::Int(i)])).collect(),
+    ));
+    let mut deep = Cx::default();
+    let input = stage::Root::from(stage::temp::Temp(3000));
+    let Some(V::E(output, _)) = g
+        .listed_subseq(
+            &mut deep,
+            &large,
+            &input,
+            &V::C(CV::Int(1)),
+            &V::C(CV::Int(1)),
+        )
+        .unwrap()
+    else {
+        panic!("expected a listed sequence")
+    };
+    assert_eq!(output.list, large.list);
+    let widths: Vec<_> = deep
+        .stmts
+        .iter()
+        .map(|stmt| {
+            let mut count = 0;
+            if let stage::expr::ExprKind::Scalar(root) = stmt.expr().kind() {
+                root.walk(&mut |op| count += usize::from(op == stage::operand::Op::Select));
+            }
+            count
+        })
+        .filter(|n| *n > 0)
+        .collect();
+    assert_eq!(widths, vec![64; 32]);
+
     let u_empty = Rc::new(Univ::new(vec![]));
     let u = Rc::new(Univ::new(vec![
         CV::Tup(vec![]),
@@ -4756,21 +4792,42 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     // Empty universe returns None cleanly for both SubSeq and Append
     let mut cx = Cx::default();
     assert!(
-        g.listed_subseq(&mut cx, &u_empty, "s", &V::C(CV::Int(1)), &V::C(CV::Int(1)))
-            .unwrap()
-            .is_none()
+        g.listed_subseq(
+            &mut cx,
+            &u_empty,
+            &stage::temp::Temp(10).into(),
+            &V::C(CV::Int(1)),
+            &V::C(CV::Int(1))
+        )
+        .unwrap()
+        .is_none()
     );
     assert!(
-        g.listed_append(&mut cx, &u_empty, "s", &V::C(CV::Int(1)))
-            .unwrap()
-            .is_none()
+        g.listed_append(
+            &mut cx,
+            &u_empty,
+            &stage::temp::Temp(10).into(),
+            &V::C(CV::Int(1))
+        )
+        .unwrap()
+        .is_none()
     );
 
     // Extreme i64::MIN..=i64::MAX bounds do not overflow i64 and produce a non-empty Univ
     let mut cx = Cx::default();
-    let m = g.ti(&mut cx, "m".into(), Some((i64::MIN, i64::MAX)));
-    let k = g.ti(&mut cx, "k".into(), Some((i64::MIN, i64::MAX)));
-    let res = g.listed_subseq(&mut cx, &u, "s", &m, &k).unwrap();
+    let m = g.ti(
+        &mut cx,
+        stage::temp::Temp(11).into(),
+        Some((i64::MIN, i64::MAX)),
+    );
+    let k = g.ti(
+        &mut cx,
+        stage::temp::Temp(12).into(),
+        Some((i64::MIN, i64::MAX)),
+    );
+    let res = g
+        .listed_subseq(&mut cx, &u, &stage::temp::Temp(10).into(), &m, &k)
+        .unwrap();
     match res {
         Some(V::E(w, _)) => assert!(!w.list.is_empty()),
         other => panic!("expected non-empty enum for wide SubSeq, got {other:?}"),
@@ -4779,7 +4836,13 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     // All-out-of-range SubSeq (empty outs, !has_empty) emits Raise::Module and returns <<>>
     let mut cx = Cx::default();
     let res = g
-        .listed_subseq(&mut cx, &u, "s", &V::C(CV::Int(1)), &V::C(CV::Int(5)))
+        .listed_subseq(
+            &mut cx,
+            &u,
+            &stage::temp::Temp(10).into(),
+            &V::C(CV::Int(1)),
+            &V::C(CV::Int(5)),
+        )
         .unwrap();
     assert!(
         matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
@@ -4795,7 +4858,13 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     // m > k out of bounds yields constant <<>> with no error check
     let mut cx = Cx::default();
     let res = g
-        .listed_subseq(&mut cx, &u, "s", &V::C(CV::Int(5)), &V::C(CV::Int(3)))
+        .listed_subseq(
+            &mut cx,
+            &u,
+            &stage::temp::Temp(10).into(),
+            &V::C(CV::Int(5)),
+            &V::C(CV::Int(3)),
+        )
         .unwrap();
     assert!(
         matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
@@ -4806,9 +4875,14 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     // Append with empty possible listing (empty enum) returns None cleanly
     let mut cx = Cx::default();
     assert!(
-        g.listed_append(&mut cx, &u, "s", &V::E(u_empty, "x".into()))
-            .unwrap()
-            .is_none()
+        g.listed_append(
+            &mut cx,
+            &u,
+            &stage::temp::Temp(10).into(),
+            &V::E(u_empty, stage::temp::Temp(13).into())
+        )
+        .unwrap()
+        .is_none()
     );
 
     // Append of a constant symbolic interval copies it without comparing or sizing it
@@ -4817,7 +4891,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
         0,
         i32::MAX as i64,
     ))));
-    let res = g.listed_append(&mut cx, &u, "s", &huge_iv).unwrap();
+    let res = g
+        .listed_append(&mut cx, &u, &stage::temp::Temp(10).into(), &huge_iv)
+        .unwrap();
     match res {
         Some(V::E(w, _)) => assert_eq!(w.list.len(), u.list.len()),
         other => panic!("expected enum for constant-interval Append, got {other:?}"),
@@ -4827,11 +4903,11 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     let mut cx = Cx::default();
     let huge_int = g.ti(
         &mut cx,
-        "x".into(),
+        stage::temp::Temp(13).into(),
         Some((-8_000_000_000_000_000_000i64, 8_000_000_000_000_000_000i64)),
     );
     assert!(
-        g.listed_append(&mut cx, &u, "s", &huge_int)
+        g.listed_append(&mut cx, &u, &stage::temp::Temp(10).into(), &huge_int)
             .unwrap()
             .is_none()
     );
@@ -5129,8 +5205,8 @@ fn runtime_range_checked_subtraction_handles_extreme_bounds() {
     // non-interned ranges must reject spans past the enumeration limit
     for (alo, bhi) in [(-10, i64::MAX - 7), (i64::MIN, i64::MAX)] {
         let mut cx = Cx::default();
-        let a = g.ti(&mut cx, "a".into(), Some((alo, alo)));
-        let b = g.ti(&mut cx, "b".into(), Some((bhi, bhi)));
+        let a = g.ti(&mut cx, stage::temp::Temp(10).into(), Some((alo, alo)));
+        let b = g.ti(&mut cx, stage::temp::Temp(11).into(), Some((bhi, bhi)));
         let err = g
             .runtime_range(&mut cx, &a, &b)
             .expect_err("overflowing runtime_range span must be rejected when non-interned");
@@ -5143,8 +5219,12 @@ fn runtime_range_checked_subtraction_handles_extreme_bounds() {
     // small alo..bhi with overflowing ahi - alo or bhi - blo must not overflow split check
     {
         let mut cx = Cx::default();
-        let a = g.ti(&mut cx, "a".into(), Some((-10, i64::MAX - 7)));
-        let b = g.ti(&mut cx, "b".into(), Some((i64::MIN, 0)));
+        let a = g.ti(
+            &mut cx,
+            stage::temp::Temp(10).into(),
+            Some((-10, i64::MAX - 7)),
+        );
+        let b = g.ti(&mut cx, stage::temp::Temp(11).into(), Some((i64::MIN, 0)));
         let set = g
             .runtime_range(&mut cx, &a, &b)
             .expect("small alo..bhi with wide ahi/blo must succeed without overflow");

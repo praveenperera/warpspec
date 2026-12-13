@@ -84,6 +84,37 @@ impl Values {
                         A::SeqOfVec
                     }
                 }
+                Collection::GuardedFunction(xs) => {
+                    for (g, k, x) in xs {
+                        b.if_then(self.operand(g, Ty::Bool)?, |b| {
+                            b.arena_stmt(
+                                A::VecPush2,
+                                vec![buf.get(), self.operand(k, U32)?, self.operand(x, U32)?],
+                            )
+                        })?;
+                    }
+                    A::FunOfVec
+                }
+                Collection::Variant(code, arms) => {
+                    let index = self.operand(code, U64)?;
+                    for (i, xs) in arms.iter().enumerate() {
+                        b.if_then(index.clone().eq(Val::u64(i as u64))?, |b| {
+                            for (k, x) in xs {
+                                b.arena_stmt(
+                                    A::VecPush2,
+                                    vec![buf.get(), self.operand(k, U32)?, self.operand(x, U32)?],
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    return b.if_val(
+                        A::RecOfVec.sig().1,
+                        index.lt(Val::u64(arms.len() as u64))?,
+                        |_| Val::arena(A::RecOfVec, vec![buf.get()]),
+                        |_| Ok(Val::tuple(vec![Val::u32(0), Val::bool(false)])),
+                    );
+                }
                 Collection::Record(xs) | Collection::Function(xs) => {
                     for (k, x) in xs {
                         b.arena_stmt(

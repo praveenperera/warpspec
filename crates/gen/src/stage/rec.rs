@@ -24,6 +24,8 @@
 //! the loop runs only where the call is reached
 
 use super::*;
+use crate::stage::Root;
+use warpspec_lir::ir::{BinOp, Int};
 
 /// The most iterations a recursion loop runs: past it the run stops with TLC's error, as
 /// TLC's evaluation overflows its stack on recursion that deep
@@ -249,31 +251,31 @@ enum Comp {
 struct Step {
     stmts: Vec<crate::stage::Stmt>,
     /// whether the base arm is taken
-    stop: String,
+    stop: Root,
     /// each component's next value
     next: Vec<V>,
     /// each check the step raised, in the order TLC evaluates them, with whether it failed
-    fails: Vec<(Kind, String)>,
+    fails: Vec<(Kind, Root)>,
     /// the next state's words
-    words: Vec<String>,
+    words: Vec<Root>,
 }
 
 /// What staging a loop body saves of the context around it
 struct Outer {
     stmts: crate::stage::Stmts,
     checks: Vec<(Cond, Kind)>,
-    check_ix: HashMap<(String, CheckClass), CheckIx>,
+    check_ix: HashMap<(Root, CheckClass), CheckIx>,
     err_at: Vec<(Cond, usize, usize, usize, usize, Kind, usize)>,
     cut: Vec<Cut>,
     narrowing: Vec<Vec<narrow::Raised>>,
     truncs: usize,
     effects: crate::rt::Effects,
     logs: Vec<Log>,
-    conds: Vec<String>,
-    cse: HashMap<String, String>,
+    conds: Vec<Root>,
+    cse: HashMap<(BindTy, StageExpr), Root>,
     cache: HashMap<String, V>,
     memo: BranchMemo,
-    guard_tmps: HashMap<String, String>,
+    guard_tmps: HashMap<Root, Root>,
     check_floor: usize,
     no_merge: bool,
     raised: usize,
@@ -401,11 +403,6 @@ fn offset_ids(l: &mut Lay) {
         Lay::Fun(kv) => kv.iter_mut().for_each(|(_, l)| offset_ids(l)),
         Lay::Map { dom, vals, .. } => dom.iter_mut().chain(vals).for_each(|p| p.id += BY),
     }
-}
-
-/// A name for generated code that lives as long as the generator
-fn leak(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
 }
 
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
@@ -555,7 +552,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     fn rec_read(
         &self,
         cx: &mut Cx,
-        src: &'static str,
+        src: super::ReadSource,
         lay: &Layout,
         at: &[Option<usize>],
         lts: &[Lt],
@@ -646,7 +643,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     ) -> R<Option<(Step, usize, Layout)>> {
         let (lay, at) = self.rec_layout(comps, lts)?;
         let source = self.fresh_n();
-        let src = leak(super::scalar::Binding::Scratch(source).symbol());
+        let src = super::ReadSource::Scratch(source);
         let outer = Outer::enter(cx);
         // a step that uses a runtime operator, such as TLCGet or Print, would run it once
         // rather than once per call, so it is staged with what it registered forgotten
@@ -667,7 +664,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Ok(None);
         }
         if pack && words.is_empty() {
-            words.push("0u64".to_string());
+            words.push(Root::u64(0));
         }
         Ok(Some((
             Step {
@@ -693,11 +690,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         vary: &[bool],
         comps: &[Comp],
         lts: &[Lt],
-        src: &'static str,
+        src: super::ReadSource,
         lay: &Layout,
         at: &[Option<usize>],
         pack: bool,
-    ) -> R<Option<(String, Vec<V>, Vec<(Kind, String)>, Vec<String>)>> {
+    ) -> R<Option<(Root, Vec<V>, Vec<(Kind, Root)>, Vec<Root>)>> {
         let cur = self.rec_read(cx, src, lay, at, lts)?;
         let env = self.rec_env(ps, scope, args, comps, &cur);
         let env = self.rec_wraps(cx, env, &plan.lets)?;
@@ -714,8 +711,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let ok = (|| -> R<Option<()>> {
                 // the step's guards hold below; `Outer::leave` drops the conds they push
                 if let V::B(cs) = &c {
-                    cx.conds
-                        .push(if want { cs.clone() } else { format!("!{cs}") });
+                    cx.conds.push(if want {
+                        cs.clone()
+                    } else {
+                        Root::from(&cs).not()
+                    });
                 }
                 let env2 = self.rec_wraps(cx, env.clone(), &plan.step_lets)?;
                 let mut left = Vec::new();
@@ -799,26 +799,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let fails = cx
             .checks
             .iter()
-            .map(|(code, kind)| (*kind, format!("!({code})")))
+            .map(|(code, kind)| (*kind, Root::from(&code).not()))
             .collect();
         Ok(Some((stop_code, next, fails, words)))
     }
 
     /// The words of a packed state from the leaves written into it
-    fn rec_words(n: usize, out: &[(usize, u32, u32, String)]) -> Vec<String> {
+    fn rec_words(n: usize, out: &[(usize, u32, u32, Root)]) -> Vec<Root> {
         (0..n)
             .map(|w| {
-                let parts: Vec<String> = out
+                let parts: Vec<Root> = out
                     .iter()
                     .filter(|(x, _, width, _)| *x == w && *width > 0)
                     .map(|(_, off, width, code)| {
-                        format!("((({code}) as u64) & {:#x}) << {off}", mask(*width))
+                        Root::from(&code)
+                            .cast(Int::U64)
+                            .binary(BinOp::BitAnd, Root::from(&mask(*width)))
+                            .binary(BinOp::Shl, Root::from(&off))
                     })
                     .collect();
                 if parts.is_empty() {
-                    "0u64".to_string()
+                    Root::u64(0)
                 } else {
-                    parts.join(" | ")
+                    Root::combine(&parts, BinOp::BitOr)
                 }
             })
             .collect()
@@ -863,13 +866,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // a loop needs a word to carry even when every value it carries is constant
             let w = lay.words.max(1);
             let first = if first.is_empty() {
-                vec!["0u64".to_string()]
+                vec![Root::u64(0)]
             } else {
                 first
             };
             let n = self.fresh_n();
             let res_temp = crate::stage::temp::Temp(self.fresh_n());
-            let res = res_temp.to_string();
+            let res = Root::from(res_temp);
             // only the first check that fails sets its bit, so an Assert TLC meets before
             // an error is the one reported, whichever kind comes first in the flag word
             let kinds = flag_kinds(step.fails.iter().map(|(k, _)| *k));
@@ -878,47 +881,61 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 .into_iter()
                 .map(|(kind, f)| {
                     (
-                        StageExpr::raw(f),
+                        StageExpr::from(f),
                         kinds.iter().position(|k| *k == kind).unwrap(),
                     )
                 })
                 .collect();
             let reach = if cx.conds.is_empty() {
-                "true".to_string()
+                Root::from(true)
             } else {
-                cx.conds.join(" && ")
+                Root::combine(&cx.conds, BinOp::And)
             };
-            let guard = (reach != "true").then(|| {
+            let guard = (!reach.is_true()).then(|| {
                 self.mark_guarded();
-                StageExpr::raw(reach)
+                StageExpr::from(reach)
             });
             let op = expr::RuntimeOp::Recur {
                 source: src,
                 id: n,
-                first: first.into_iter().map(StageExpr::raw).collect(),
+                first: first.into_iter().map(StageExpr::from).collect(),
                 body: step.stmts,
                 failures,
-                stop: StageExpr::raw(step.stop),
-                next: step.words.into_iter().map(StageExpr::raw).collect(),
+                stop: StageExpr::from(step.stop),
+                next: step.words.into_iter().map(StageExpr::from).collect(),
                 guard,
             };
             cx.stmts.push(crate::stage::Stmt::impure(
                 res_temp,
-                format!("[u64; {}]", w + 1),
+                BindTy::Words(w + 1),
                 StageExpr::runtime(op),
             ));
-            let fword = format!("{res}[{w}]");
+            let fword = Root::from(&res).index(Root::from(&w));
             for (bit, kind) in kinds.iter().enumerate() {
-                self.check(cx, format!("(({fword} >> {bit}) & 1) == 0"), *kind);
+                self.check(
+                    cx,
+                    Root::from(&fword)
+                        .binary(BinOp::Shr, Root::from(&bit))
+                        .binary(BinOp::BitAnd, Root::from(1))
+                        .binary(BinOp::Eq, Root::from(0)),
+                    *kind,
+                );
             }
             self.check(
                 cx,
-                format!("(({fword} >> {DEEP_BIT}) & 1) == 0"),
+                Root::from(&fword)
+                    .binary(BinOp::Shr, Root::from(&DEEP_BIT))
+                    .binary(BinOp::BitAnd, Root::from(1))
+                    .binary(BinOp::Eq, Root::from(0)),
                 Kind::Error(crate::stage::Raise::Core),
             );
             // the base arm and the accumulated sides, where the loop ended cleanly
-            let clean = self.t(cx, "bool", format!("{fword} == 0"));
-            let fin = self.rec_read(cx, leak(res.clone()), &lay, &at, lts)?;
+            let clean = self.t(
+                cx,
+                BindTy::Bool,
+                Root::from(&fword).binary(BinOp::Eq, Root::from(0)),
+            );
+            let fin = self.rec_read(cx, super::ReadSource::Result(res_temp), &lay, &at, lts)?;
             Self::under(cx, &clean, true, |cx| -> R<V> {
                 let n = cx.conds.len();
                 let env = self.rec_env(ps, scope, args, comps, &fin);

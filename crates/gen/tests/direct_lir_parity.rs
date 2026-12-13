@@ -2,11 +2,11 @@ use std::{
     collections::{HashSet, VecDeque},
     fs,
 };
-use warpspec_gen::direct_lir::{self, stage_model};
+use warpspec_gen::direct_lir::{self, lower, stage_model};
 use warpspec_lir::{
     Dialect,
     interp::{Interp, Sink, Value},
-    ir::{HostFn, Int, Module},
+    ir::{ArenaFn, HostFn, Int, Module},
 };
 
 #[derive(Debug, Default, PartialEq)]
@@ -851,6 +851,9 @@ impl Sink for CorpusHost {
         op: warpspec_lir::ir::ArenaFn,
         args: &[Value],
     ) -> Result<Value, warpspec_lir::interp::Error> {
+        if let Some(calls) = &mut self.rt.arena_calls {
+            calls.push(op);
+        }
         self.arena
             .as_ref()
             .unwrap()
@@ -947,6 +950,7 @@ fn compare_hooks(
 
 #[derive(Default)]
 struct TestRuntime {
+    arena_calls: Option<Vec<ArenaFn>>,
     calls: Vec<(HostFn, Vec<Value>)>,
     regs: std::collections::HashMap<i64, i64>,
     reads: std::collections::HashMap<u64, Option<i64>>,
@@ -1348,35 +1352,6 @@ fn packet_fields() {
     }
 }
 
-fn lower(m: &warpspec_gen::Model) -> Result<Module, direct_lir::DirectLowerUnsupported> {
-    let module = direct_lir::lower(m)?;
-    let statements = m
-        .slots
-        .iter()
-        .flat_map(|sl| {
-            sl.cx
-                .stmts
-                .iter()
-                .chain(sl.pruned.iter().flat_map(|p| &p.stmts))
-                .chain(sl.shown.iter().flat_map(|p| &p.stmts))
-        })
-        .chain(&m.invariants.stmts)
-        .chain(m.view.iter().flat_map(|v| &v.stmts))
-        .chain(
-            m.rt.iter()
-                .flat_map(|rt| &rt.constraint)
-                .flat_map(|c| &c.stmts),
-        )
-        .chain(&m.live.state_stmts)
-        .chain(m.live.step.iter().flat_map(|atom| &atom.0));
-    let raw: Vec<_> = statements
-        .filter(|s| s.expr().is_raw())
-        .map(|s| s.expr())
-        .collect();
-    assert!(raw.is_empty(), "opaque expressions: {raw:?}");
-    Ok(module)
-}
-
 #[test]
 fn interned_symmetry_compares_values_before_packed_ties() {
     use warpspec_intern::DynVal::{Model, Seq};
@@ -1531,4 +1506,132 @@ OK == s = <<8, 2, 5, 1, 7, 3, 4, 6>> \/ s = <<1, 2, 3, 4, 5, 6, 7, 8>>",
     );
     assert_eq!(model.layout.words, 3);
     assert_eq!(compare_staged(&model), (2, 0, 0));
+}
+
+#[test]
+fn interned_sequence_decodes_only_present_elements() {
+    check_arena_copy(
+        "SequenceCopy",
+        ArenaFn::Elems,
+        "src",
+        r"EXTENDS Naturals, Sequences
+VARIABLES src, dst
+TypeOK == /\ src \in Seq(1..3) /\ Len(src) <= 4
+          /\ dst \in Seq(Seq(1..3)) /\ Len(dst) <= 4
+Init == src = <<1, 3>> /\ dst = << <<1,2,3,1>> >>
+Next == dst' = [dst EXCEPT ![1] = src] /\ UNCHANGED src
+Inv == dst[1] # <<1, 3>>",
+    );
+}
+
+#[test]
+fn packed_function_lifts_only_keys_in_its_domain() {
+    check_arena_copy(
+        "FunctionCopy",
+        ArenaFn::FunOfVec,
+        "dst",
+        r"EXTENDS Integers
+VARIABLES src, dst
+TypeOK == src \in UNION {[0..(n - 1) -> 0..2] : n \in 0..4}
+Init == src = [k \in 0..1 |-> k + 1] /\ dst = [k \in {} |-> 0]
+Next == dst' = src /\ UNCHANGED src
+Inv == dst # [k \in 0..1 |-> k + 1]",
+    );
+}
+
+#[test]
+fn packed_variant_lifts_only_fields_of_its_shape() {
+    check_arena_copy(
+        "VariantCopy",
+        ArenaFn::RecOfVec,
+        "dst",
+        r"EXTENDS Naturals
+VARIABLES src, dst
+TypeOK == src \in ([a : Nat] \cup [b : Nat] \cup [c : Nat])
+Init == src = [b |-> 2] /\ dst = [a |-> 0]
+Next == dst' = src /\ UNCHANGED src
+Inv == dst # [b |-> 2]",
+    );
+}
+
+fn check_arena_copy(name: &str, operation: ArenaFn, handle: &str, body: &str) {
+    let d = tempfile::tempdir().unwrap();
+    let file = |ext: &str| d.path().join(format!("Main.{ext}"));
+    fs::write(file("tla"), format!("---- MODULE Main ----\n{body}\n====")).unwrap();
+    fs::write(file("cfg"), "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv").unwrap();
+    let (model, _) = direct_lir::stage_with_handles(
+        ["gen".into(), file("tla"), file("cfg"), file("rs")],
+        &[handle],
+    )
+    .unwrap();
+    let direct = lower(&model).unwrap();
+    let optimized = warpspec_lir::opt::optimize(&direct);
+    compare_backends(name, &direct, &optimized);
+    for module in [&direct, &optimized] {
+        let mut host = CorpusHost {
+            arena: Some(warpspec_cranelift::Arena::new(
+                module.intern.as_ref().unwrap(),
+            )),
+            events: Events::default(),
+            rt: TestRuntime::default(),
+        };
+        let it = Interp::new(module).unwrap();
+        let initial = state(&module.meta.init);
+        assert_eq!(
+            it.call("invariants_hold", &mut [initial.clone()], Some(&mut host))
+                .unwrap()
+                .bits(),
+            Some(0)
+        );
+        host.rt.arena_calls = Some(Vec::new());
+        it.call("successors", &mut [initial], Some(&mut host))
+            .unwrap();
+        assert_eq!(
+            (
+                host.events.generated,
+                host.events.overflow,
+                host.events.states.len()
+            ),
+            (1, 0, 1)
+        );
+        let calls = host.rt.arena_calls.take().unwrap();
+        assert!(calls.contains(&operation), "{name}: {calls:?}");
+        if operation == ArenaFn::FunOfVec {
+            assert_eq!(
+                calls.iter().filter(|op| **op == ArenaFn::VecPush2).count(),
+                2
+            );
+        }
+        let successor = host.events.states.pop().unwrap();
+        assert_eq!(
+            it.call("invariants_hold", &mut [successor], Some(&mut host))
+                .unwrap()
+                .bits(),
+            Some(2)
+        );
+        if operation == ArenaFn::RecOfVec {
+            // the fourth tag has no record shape and must report a failed construction
+            let mut positions = Vec::new();
+            model
+                .layout
+                .vars
+                .iter()
+                .find(|(n, _)| n == "src")
+                .unwrap()
+                .1
+                .positions(&mut positions);
+            let tag = positions[0];
+            let mut invalid = module.meta.init.clone();
+            invalid[tag.w] |= 3 << tag.off;
+            let s = state(&invalid);
+            let fault = it
+                .call(
+                    "fault",
+                    &mut [s.clone(), s, Value::int(Int::U32, 0)],
+                    Some(&mut host),
+                )
+                .unwrap();
+            assert_eq!(fault, Value::int(Int::U32, warpspec_abi::FAULT_EVAL.into()));
+        }
+    }
 }

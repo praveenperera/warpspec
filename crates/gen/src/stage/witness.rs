@@ -11,6 +11,7 @@
 //! does, and one past it is never raised
 
 use super::*;
+use crate::stage::BindTy;
 
 /// The witness loop's result when it found a witness. It stops at its first result, so a
 /// failed check's result is its own code past this one, one per kind of check it stops the
@@ -61,8 +62,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub fn loop_level(
         &self,
         site: usize,
-        cur: String,
-        has: String,
+        cur: Root,
+        has: Root,
         next: impl Into<StageExpr>,
     ) -> Level {
         let id = self.tmp.get();
@@ -71,7 +72,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             id,
             site,
             cur,
-            has: StageExpr::raw(has),
+            has: StageExpr::from(has),
             next: next.into(),
         }
     }
@@ -87,7 +88,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         group: &[Cx],
         seen: &HashSet<crate::stage::Stmt>,
         open: &V,
-    ) -> R<(V, Vec<(String, Kind)>)> {
+    ) -> R<(V, Vec<(Root, Kind)>)> {
         let first = group.first().ok_or("an empty witness search")?;
         let cur = first
             .cursor
@@ -101,20 +102,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // where the first `k` levels have a value: `fok{k-1}`
         let at = |k: usize| {
             if k == 0 {
-                "true".to_string()
+                Root::from(true)
             } else {
-                scalar::register(format!("fok{}", k - 1), scalar::Op::Reached(k - 1))
+                Root::reached(k - 1)
             }
         };
         let open_code = bv(open)?;
         // each branch's checks, then its witness, in the order TLC tries them at a value
-        let mut tests: Vec<Vec<(String, u64)>> = Vec::new();
+        let mut tests: Vec<Vec<(Root, u64)>> = Vec::new();
         let mut codes = Codes::default();
         for b in group {
             let mut mine = Vec::new();
             let mut guard = V::C(CV::Bool(true));
             for c in b.pre.iter().chain(&b.post) {
-                guard = self.and(&mut inner, guard, V::B(c.to_string()))?;
+                guard = self.and(&mut inner, guard, V::B(c.clone()))?;
             }
             let gd = bv(&guard)?;
             for (ok, np, nq, nf, _, k, _) in &b.err_at {
@@ -123,14 +124,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 let mut pg = V::C(CV::Bool(true));
                 for c in b.pre[..*np].iter().chain(&b.post[..*nq]) {
-                    pg = self.and(&mut inner, pg, V::B(c.to_string()))?;
+                    pg = self.and(&mut inner, pg, V::B(c.clone()))?;
                 }
                 mine.push((
-                    format!("{} && {open_code} && {} && !({ok})", at(*nf), bv(&pg)?),
+                    Root::from(&at(*nf))
+                        .binary(BinOp::And, Root::from(&open_code))
+                        .binary(BinOp::And, Root::from(&bv(&pg)?))
+                        .binary(BinOp::And, Root::from(&ok).not()),
                     codes.of(k.stopping()),
                 ));
             }
-            let all = format!("{} && {open_code} && {gd}", at(b.family.len()));
+            let all = Root::from(&at(b.family.len()))
+                .binary(BinOp::And, Root::from(&open_code))
+                .binary(BinOp::And, Root::from(&gd));
             if b.failed.is_some() {
                 mine.push((
                     all.clone(),
@@ -145,7 +151,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         .iter()
                         .any(|(eo, _, _, _, _, ek, _)| eo == ok && ek == k)
                 {
-                    mine.push((format!("{all} && !({ok})"), codes.of(*k)));
+                    mine.push((
+                        Root::from(&all).binary(BinOp::And, Root::from(&ok).not()),
+                        codes.of(*k),
+                    ));
                 }
             }
             if !(b.dead || b.failed.is_some()) {
@@ -172,17 +181,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             body: stmts,
             tests: tests
                 .iter()
-                .map(|xs| xs.iter().map(|(x, v)| (StageExpr::raw(x), *v)).collect())
+                .map(|xs| xs.iter().map(|(x, v)| (StageExpr::from(x), *v)).collect())
                 .collect(),
         };
-        let w = self.fresh_expr(out, "u64", StageExpr::runtime(op));
+        let w = self.fresh_expr(out, BindTy::U64, StageExpr::runtime(op));
         let found = if tests.iter().flatten().any(|(_, c)| *c == FOUND) {
-            V::B(self.t(out, "bool", format!("{w} == {FOUND}")))
+            V::B(self.t(
+                out,
+                BindTy::Bool,
+                Root::from(&w).binary(BinOp::Eq, Root::from(&FOUND)),
+            ))
         } else {
             V::C(CV::Bool(false))
         };
         let oks = (codes.0.iter().enumerate())
-            .map(|(i, &k)| (format!("{w} != {}", i + 2), k))
+            .map(|(i, &k)| (Root::from(&w).binary(BinOp::Ne, Root::from(&i + 2)), k))
             .collect();
         Ok((found, oks))
     }

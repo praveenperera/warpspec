@@ -4,7 +4,7 @@ mod loops;
 use crate::stage::{
     Stmt,
     expr::{ExprKind, StageExpr},
-    scalar::{Binding, Op, Root, Wide},
+    operand::{Binding, Op, Root, Wide},
     temp::Temp,
 };
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ impl Values {
         let mut n = 0;
         for st in stmts {
             if let Some(expr) = block.bind(st) {
-                let def = Stmt::pure(st.name(), st.ty(), expr);
+                let def = Stmt::pure(st.name(), st.ty().clone(), expr);
                 *self = std::mem::take(self).extend(b, s.clone(), None, &[def])?;
                 n += 1;
             } else if let Some(alias) = block.alias(st.name()) {
@@ -68,14 +68,14 @@ impl Values {
             if vars.temps.contains_key(&st.name()) {
                 continue;
             }
-            let ty = annotation(st.ty())?;
+            let ty = st.ty().lir();
             let v = match st.expr().kind() {
                 ExprKind::Loop { search, .. } => {
                     vars.quantifier(b, search, state.clone(), next.clone())?
                 }
                 ExprKind::Runtime(op, _) => vars.runtime(b, op, state.clone(), next.clone())?,
                 ExprKind::Temp(t) => vars.get(*t)?,
-                ExprKind::Scalar(_, ops) => vars.eval(ops, ty.clone(), Some(b))?,
+                ExprKind::Scalar(ops) => vars.eval(ops, ty.clone(), Some(b))?,
                 ExprKind::Read {
                     source,
                     word,
@@ -94,10 +94,9 @@ impl Values {
                         state::Leaf::new(words, *word as u64, *off, *width)?,
                     )?
                 }
-                _ => vars.operand(st.expr(), ty.clone())?,
             };
             if *v.ty() != ty {
-                return Err(unsupported(st.ty()));
+                return Err(unsupported(&st.ty().to_string()));
             }
             vars.temps
                 .insert(st.name(), b.let_val(&format!("v{}", st.name().0), v)?.get());
@@ -123,7 +122,7 @@ impl Values {
         self.value(s, Ty::Int(Int::U64))
     }
     pub(super) fn value(&self, s: &Root, ty: Ty) -> R<Val> {
-        self.eval(s.ops().ok_or_else(|| unsupported(s))?, ty, None)
+        self.eval(s, ty, None)
     }
     fn operand(&self, e: &StageExpr, ty: Ty) -> R<Val> {
         match e.kind() {
@@ -138,11 +137,13 @@ impl Values {
                 crate::stage::expr::RuntimeOp::Lazy(k) => Ok(Val::u32(k)),
                 _ => Err(unsupported("nested runtime")),
             },
-            ExprKind::Scalar(_, ops) => self.eval(ops, ty, None),
+            ExprKind::Scalar(ops) => self.eval(ops, ty, None),
             _ => Err(unsupported(&e.to_string())),
         }
     }
-    fn eval(&self, ops: &[Op], ty: Ty, mut block: Option<&mut BlockBuilder<'_, '_>>) -> R<Val> {
+    fn eval(&self, root: &Root, ty: Ty, mut block: Option<&mut BlockBuilder<'_, '_>>) -> R<Val> {
+        let mut ops = Vec::new();
+        root.walk(&mut |op| ops.push(op));
         let mut stack = Vec::new();
         let pop = |s: &mut Vec<Operand>| s.pop().ok_or_else(|| unsupported("scalar arity"));
         for (index, &op) in ops.iter().enumerate() {
@@ -169,28 +170,37 @@ impl Values {
                         .as_deref_mut()
                         .ok_or_else(|| unsupported("wide root without binding"))?;
                     let w = Carrier::new(n)?;
-                    let rhs = pop(&mut stack)?;
-                    match op {
-                        Wide::Not => w.not(b, rhs.resolve(None)?)?,
-                        Wide::Convert(to) => {
-                            Carrier::conv(w, Carrier::new(to)?, b, rhs.resolve(None)?)?
-                        }
-                        Wide::And => {
-                            w.and(b, pop(&mut stack)?.resolve(None)?, rhs.resolve(None)?)?
-                        }
-                        Wide::Or => w.or(b, pop(&mut stack)?.resolve(None)?, rhs.resolve(None)?)?,
-                        Wide::Shl => w.shl_dyn(
-                            b,
-                            pop(&mut stack)?.resolve(None)?,
-                            rhs.resolve(Some(Int::U32))?,
-                        )?,
-                        Wide::Shr => w.shr_dyn(
-                            b,
-                            pop(&mut stack)?.resolve(None)?,
-                            rhs.resolve(Some(Int::U32))?,
-                        )?,
-                    }
+                    let output = match op {
+                        Wide::Convert(to) => Carrier::new(to)?,
+                        _ => w,
+                    };
+                    b.block_val(output.ty(), |b| {
+                        let rhs = pop(&mut stack)?;
+                        Ok(match op {
+                            Wide::Not => w.not(b, rhs.resolve(None)?)?,
+                            Wide::Convert(to) => {
+                                Carrier::conv(w, Carrier::new(to)?, b, rhs.resolve(None)?)?
+                            }
+                            Wide::And => {
+                                w.and(b, pop(&mut stack)?.resolve(None)?, rhs.resolve(None)?)?
+                            }
+                            Wide::Or => {
+                                w.or(b, pop(&mut stack)?.resolve(None)?, rhs.resolve(None)?)?
+                            }
+                            Wide::Shl => w.shl_dyn(
+                                b,
+                                pop(&mut stack)?.resolve(None)?,
+                                rhs.resolve(Some(Int::U32))?,
+                            )?,
+                            Wide::Shr => w.shr_dyn(
+                                b,
+                                pop(&mut stack)?.resolve(None)?,
+                                rhs.resolve(Some(Int::U32))?,
+                            )?,
+                        })
+                    })?
                 }
+
                 Op::Local(id) => self
                     .bindings
                     .get(&id)
@@ -231,16 +241,6 @@ impl Values {
                         x.bit_not()?
                     }
                 }
-                Op::Neg => match pop(&mut stack)? {
-                    Operand::Literal(n) => {
-                        stack.push(Operand::Literal(
-                            n.checked_neg()
-                                .ok_or_else(|| unsupported("negative literal"))?,
-                        ));
-                        continue;
-                    }
-                    x => x.resolve(ty.int())?.wrapping_neg()?,
-                },
                 Op::Field(k) => pop(&mut stack)?.resolve(None)?.field(k)?,
                 Op::Index => {
                     let i = pop(&mut stack)?.resolve(Some(Int::U64))?;
@@ -276,25 +276,6 @@ impl Values {
         }
         Ok(v)
     }
-}
-
-fn annotation(s: &str) -> R<Ty> {
-    if s == "&[u32]" {
-        return Ok(Ty::Tuple(vec![super::U32, super::U64]));
-    }
-    if s == "bool" {
-        return Ok(Ty::Bool);
-    }
-    if let Some(xs) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
-        return Ok(Ty::Tuple(xs.split(", ").map(annotation).collect::<R<_>>()?));
-    }
-    if let Some(n) = s.strip_prefix("[u64; ").and_then(|x| x.strip_suffix(']')) {
-        return Ok(Ty::Array(
-            Box::new(super::U64),
-            n.parse().map_err(|_| unsupported(s))?,
-        ));
-    }
-    Ok(Ty::Int(Int::from_rust(s).ok_or_else(|| unsupported(s))?))
 }
 
 // an unsuffixed literal takes its width from the other operand or its binding
@@ -348,6 +329,19 @@ impl Values {
                     x.clone().eq(Val::i64(i64::MIN))?,
                     Val::i64(0),
                     x.wrapping_neg()?,
+                )
+            }
+            RuntimeOp::Elements(h) => {
+                Val::arena(ArenaFn::Elems, vec![self.operand(h, super::U32)?])
+            }
+            RuntimeOp::ElementAt(ms, k, fls) => {
+                let slice = self.operand(ms, ArenaFn::Elems.sig().1)?.field(0)?;
+                let at = Val::u64(*k as u64);
+                b.if_val(
+                    super::U32,
+                    at.clone().lt(slice.clone().field(1)?)?,
+                    |_| Val::arena(ArenaFn::At, vec![slice.field(0)?, at]),
+                    |_| self.operand(fls, super::U32),
                 )
             }
             RuntimeOp::Members(h) => {
@@ -754,22 +748,100 @@ mod tests {
     fn cast_resolves_unsuffixed_literals_at_target_width() {
         let values = Values::default();
         let n = Val::u64(3_000_000_000);
+        let cast = Root::from(3_000_000_000i64).cast(Int::U64);
+        assert_eq!(cast.as_str(), "(3000000000 as u64)");
         assert_eq!(
-            values.word(&Root::from("(1 + 2) as u64")).unwrap(),
+            values
+                .word(&Root::from(1).binary(BinOp::Add, 2).cast(Int::U64))
+                .unwrap(),
             Val::i32(1)
                 .binary(BinOp::Add, Val::i32(2))
                 .unwrap()
                 .cast(Int::U64)
                 .unwrap()
         );
-        assert_eq!(values.word(&Root::from("3000000000 as u64")).unwrap(), n);
+        assert_eq!(values.word(&cast).unwrap(), n);
         assert_eq!(
-            values.word(&Root::from("(!3000000000) as u64")).unwrap(),
+            values
+                .word(&Root::from(3_000_000_000i64).not().cast(Int::U64))
+                .unwrap(),
             n.bit_not().unwrap()
         );
         assert_eq!(
-            values.word(&Root::from("1i32 as u64")).unwrap(),
+            values
+                .word(&Root::literal(1, Some(Int::I32)).cast(Int::U64))
+                .unwrap(),
             Val::i32(1).cast(Int::U64).unwrap()
         );
+    }
+
+    #[test]
+    fn wide_operands_run_only_on_the_selected_path() {
+        use warpspec_lir::{
+            build::ModuleBuilder,
+            interp::{Interp, Value},
+        };
+        let mut module = ModuleBuilder::new();
+        let zero = Root::u64(0).fill(3);
+        let divisor = Temp(0);
+        let fault = Root::u64(1).binary(BinOp::Div, Root::from(divisor)).fill(3);
+        let wide = fault.wide(3, Wide::Not, None);
+        let guarded = Root::from(false).select(&wide, &zero);
+        assert_eq!(
+            crate::stage::temp::spell(guarded.as_str()),
+            "(if false { w3_not([(1u64 / v0); 3]) } else { [0u64; 3] })"
+        );
+        let mut values = Values::default();
+        let cast = Root::from(3_000_000_000i64).cast(Int::U64);
+        let mut rust = crate::stage::word_helpers();
+        rust.push_str(&format!(
+            "fn main() {{ let v0=std::hint::black_box(0u64);assert_eq!({cast},3000000000u64);"
+        ));
+        let rhs = wide.index(0).binary(BinOp::Eq, Root::u64(0));
+        for (name, expr, expected) in [
+            ("select", guarded.index(0).binary(BinOp::Ne, 0), false),
+            ("and", Root::from(false).binary(BinOp::And, &rhs), false),
+            ("or", Root::from(true).binary(BinOp::Or, rhs), true),
+        ] {
+            let code = crate::stage::temp::spell(expr.as_str());
+            rust.push_str(&format!("assert_eq!({code},{expected});"));
+            module
+                .func(name, Ty::Bool, false, |f| {
+                    let arg =
+                        f.param("divisor", Ty::Int(Int::U64), warpspec_lir::ir::Pass::Value)?;
+                    values.temps.insert(divisor, arg.get());
+                    let mut b = f.body();
+                    let value = values.eval(&expr, Ty::Bool, Some(&mut b))?;
+                    b.ret(value)
+                })
+                .unwrap();
+        }
+        rust.push('}');
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("guards.rs");
+        let bin = dir.path().join("guards");
+        std::fs::write(&src, rust).unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .arg(src)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        assert!(std::process::Command::new(bin).status().unwrap().success());
+        let module = module.finish().unwrap();
+        let interp = Interp::new(&module).unwrap();
+        for (name, expected) in [("select", false), ("and", false), ("or", true)] {
+            assert_eq!(
+                interp
+                    .call(name, &mut [Value::int(Int::U64, 0)], None)
+                    .unwrap(),
+                Value::Bool(expected)
+            );
+        }
     }
 }
