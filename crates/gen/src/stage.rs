@@ -11957,7 +11957,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// An enum over constant sets as a bitset over their elements; a member that is no set
-    /// gets an Overflow check, as `domain_of` gives it
+    /// raises TLC's evaluation error through `domain_of`
     fn enum_as_set(&self, cx: &mut Cx, v: V) -> R<V> {
         if !matches!(v, V::E(..)) {
             return Ok(v);

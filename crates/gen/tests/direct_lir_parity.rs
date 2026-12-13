@@ -1302,22 +1302,25 @@ fn packed_updates_from_interned_members() {
 #[test]
 fn packet_fields() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/specs");
-    let (model, _) = stage_model([
-        "gen".into(),
-        dir.join("PacketFields.tla"),
-        dir.join("PacketFields.cfg"),
-        "out.rs".into(),
-    ])
-    .unwrap();
-    assert!(model.layout.vars[0].1.holds_sparse());
-    assert_eq!(compare_staged(&model), (4, 0, 0));
-    let raw = lower(&model).unwrap();
-    for module in [&raw, &warpspec_lir::opt::optimize(&raw)] {
-        assert!(module.intern.is_none());
-        assert!(
-            !warpspec_ptx::emit(module, warpspec_ptx::Target::new(89).unwrap())
-                .unwrap()
-                .is_empty()
-        );
+    // fault tests each slot even when build skips it: an answer has no low field
+    for (name, distinct, slot_faults) in [("PacketFields", 4, 0), ("GuardedPacket", 2, 1)] {
+        let (model, _) = stage_model([
+            "gen".into(),
+            dir.join(format!("{name}.tla")),
+            dir.join(format!("{name}.cfg")),
+            "out.rs".into(),
+        ])
+        .unwrap();
+        assert!(model.layout.vars[0].1.holds_sparse());
+        assert_eq!(compare_staged(&model), (distinct, 0, slot_faults));
+        let raw = lower(&model).unwrap();
+        for module in [&raw, &warpspec_lir::opt::optimize(&raw)] {
+            assert!(module.intern.is_none());
+            assert!(
+                !warpspec_ptx::emit(module, warpspec_ptx::Target::new(89).unwrap())
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }
