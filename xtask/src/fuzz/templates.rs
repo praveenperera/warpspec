@@ -1100,6 +1100,24 @@ fn subseq_bound(rng: &mut Rng) -> &'static str {
 /// sequence, in `Init`, actions and invariants (#460)
 fn subseq_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["subseq"]);
+    if rng.chance(1, 5) {
+        features.insert("empty_tuple_enum");
+        let bound = rng.pick(&["0", "x", "x - x", "Len(logs[2]) + x"]);
+        let seq = rng.pick(&["logs[1]", "[i \\in 1..Len(logs[1]) |-> i]"]);
+        let body = format!(
+            r"VARIABLES logs, x
+Init == logs = [i \in 1..2 |-> <<>>] /\ x = 0
+Next == UNCHANGED logs /\ x' = 1 - x
+TypeOK == logs \in [1..2 -> {{<<>>}}] /\ x \in 0..1
+Inv == SubSeq({seq}, 1, {bound}) = <<>>
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", false),
+            features,
+        };
+    }
     let k = rng.range(2, 3);
     let m = rng.range(2, 3);
     let sub = |rng: &mut Rng| -> String {
@@ -1761,7 +1779,13 @@ mod tests {
             ),
             (
                 Template::Subseq,
-                &["subseq_init", "subseq_next", "subseq_inv", "subseq_ne"][..],
+                &[
+                    "subseq_init",
+                    "subseq_next",
+                    "subseq_inv",
+                    "subseq_ne",
+                    "empty_tuple_enum",
+                ][..],
             ),
             (
                 Template::Temporal,

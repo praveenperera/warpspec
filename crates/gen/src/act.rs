@@ -1482,24 +1482,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if br.init {
             return Ok(());
         }
-        let step_fallback = self.branch_cap.get() < usize::MAX;
-        let limit = if step_fallback {
-            self.branch_stmt_cap.get().saturating_mul(2)
-        } else {
-            crate::stage::MAX_BRANCH_WORK
-        };
-        let work = self.branch_work.get().saturating_add(br.stmts.len() + 1);
+        let work = self
+            .branch_work
+            .get()
+            .saturating_add(br.stmts.len().saturating_add(1));
         self.branch_work.set(work);
-        if work > limit {
-            if step_fallback {
+        if self.branch_cap.get() < usize::MAX {
+            // the speculative walk can still retry with a loop
+            let limit = self.branch_stmt_cap.get().saturating_mul(2);
+            if work > limit {
                 self.over_cap.set(true);
                 return Err(format!(
                     "a conjunction cloned over {limit} staged statements"
                 ));
             }
-            return Err(format!(
-                "staged code passed {limit} cloned temporaries across action branches: runtime set operations unroll per element"
-            ));
+        } else {
+            self.limits.check_branch_work(work)?;
         }
         if self.over_temps() {
             return Err(self.over_temps_err());
