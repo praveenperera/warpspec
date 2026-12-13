@@ -1,5 +1,6 @@
 //! Canonical TLC TLA+ value core shared across `warpspec-interp` and `warpspec-gen`.
 //!
+//! - [`cbor`]: CommunityModules CBOR encoding, decoding and comparison order
 //! - [`val`]: canonical `Value` representation (compact 2-word enum with thin-pointer shared
 //!   [`list::List`] backing, TLC `UniqueString` [`Atom`]s, lazy sets, intervals, records,
 //!   tuples, functions, and budgeted evaluation limits), TLC ordering (`cmp`), equality (`eq`),
@@ -18,6 +19,7 @@
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
 //!   (`BudgetedVec`, `BudgetedString`).
 
+pub mod cbor;
 pub mod draw;
 pub mod error;
 pub mod integer;

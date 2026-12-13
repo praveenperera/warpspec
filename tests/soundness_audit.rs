@@ -13,6 +13,9 @@ mod harness;
 #[path = "soundness_audit/support.rs"]
 mod support;
 
+#[path = "soundness_audit/cbor.rs"]
+mod cbor;
+
 #[path = "soundness_audit/runtime_effects.rs"]
 mod runtime_effects;
 

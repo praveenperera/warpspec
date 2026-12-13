@@ -387,7 +387,45 @@ fn continued_deadlock(rng: &mut Rng) -> TextSpec {
 
 fn community_io(rng: &mut Rng) -> TextSpec {
     let n = rng.range(1, 999);
-    let (module, effect, feature) = match rng.below(6) {
+    let (module, effect, feature) = match rng.below(8) {
+        7 => {
+            // both graphs share an asymmetric domain already normalized by the decoder
+            let value = rng.range(1, 23);
+            return small_case(
+                ", CBOR, Sequences",
+                format!(
+                    r"Init == x = 0
+Next == UNCHANGED x
+F(i) == <<217,128,232,130,130,162,97,97,1,97,98,2,0,130,129,1,i>>
+Inv == x # 0 \/ FromCBOR(<<217,1,2,130>> \o F(0) \o F({value})) = {{{{}}}}"
+                ),
+                "INVARIANT Inv\n",
+                false,
+                "cbor_domain",
+            );
+        }
+        6 => {
+            // vary the first incomparable pair across the TimSort boundary
+            let len = rng.range(31, 33);
+            let mut bytes = (0..len)
+                .map(|i| if i < 24 { i } else { i + 8 })
+                .collect::<Vec<_>>();
+            bytes[rng.range(1, len - 1) as usize] = 245;
+            let items = bytes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            return small_case(
+                ", CBOR",
+                format!(
+                    "Init == x = 0\nNext == UNCHANGED x\nInv == FromCBOR(<<217,1,2,152,{len},{items}>>) = {{}}"
+                ),
+                "INVARIANT Inv\n",
+                false,
+                "cbor_mixed_set",
+            );
+        }
         0 => (
             "Json",
             format!(
@@ -2644,7 +2682,16 @@ mod tests {
             (Template::ContinuedDeadlock, &["continued_deadlock"][..]),
             (
                 Template::CommunityIo,
-                &["csv", "csv_record", "json", "cbor", "io_exec", "io_utils"][..],
+                &[
+                    "csv",
+                    "csv_record",
+                    "json",
+                    "cbor",
+                    "cbor_mixed_set",
+                    "cbor_domain",
+                    "io_exec",
+                    "io_utils",
+                ][..],
             ),
             (
                 Template::StatementCache,

@@ -206,7 +206,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `runtime-class-set` | a filter over a state variable's set of pairs (`{p \in s : P}`), joined by `\cup`, `\cap` and `\` with built sets and products, under an `IF` that a cfg constant or the state decides, and assigned back to the variable. TLC builds the filter where the variable holds a built set and keeps it lazy where it holds an unbuilt one (an initial `{<<0, 0>>} \cup ({1} \X (0..1))` or a product), and merges a union or keeps its repeats the same way, so the predicate is pure, fails or prints, and the new set is enumerated, mapped or counted in the same step or left out of a `VIEW` |
 | `continued-deadlock` | A bounded counter violates an invariant before or at a deadlock. Both continuation checks must find both failures |
 | `mixed-failures` | A failing invariant and a deadlock compete with division by zero, integer overflow, an action property, or `_POSSIBLE` and `POSTCONDITION` |
-| `community-io` | `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, `CBORSerialize`, IOUtils text output and `IOExec` |
+| `community-io` | `JsonSerialize`, `CSVWrite`, `CSVWriteRecord`, `CBORSerialize`, `FromCBOR` with mixed sets and nested function domains, IOUtils text output and `IOExec` |
 | `statement-cache` | A definition writes a CSV row at startup. Repeated reads in `ASSUME`, `Init` and `Next` test memoization and write order |
 | `simulation-order` | Ordered successors, seeded `RandomElement`, bounded walks, finite traces and a deadlock with a liveness property |
 

@@ -1,52 +1,18 @@
-//! CBOR (RFC 8949) encoding and decoding of constant values, as the CommunityModules CBOR
-//! override for TLC (`tlc2/overrides/CBOR.java`) does it, byte for byte and error for error
-//!
-//! Integers, tags and lengths take their shortest form and all lengths are definite. A
-//! string is a UTF-8 text string, a model value tag 39 around its name, a set tag 258 around
-//! an array of its elements, a function with domain 1..n an array, a record a map, and any
-//! other function tag 33000 around an array of `[x, f[x]]` arrays. Set elements, map keys
-//! and the arguments of tag 33000 are sorted by the unsigned bytes of their encodings, so
-//! equal values give identical bytes
-//!
-//! The decoder reads exactly one data item. Besides what the encoder writes it accepts
-//! wider-than-necessary heads, any order of set elements, map keys and tag 33000 arguments,
-//! and maps whose keys are not strings, and it rejects whatever the Java rejects, naming the
-//! zero-based byte offset
-
+//! CBOR adapter for generator constants
 use std::cmp::Ordering;
+use warpspec_value::{
+    Fault, R,
+    cbor::{self, Build, Data, Expand, View},
+};
 
-use crate::cv::{CV, Sym, model_type, module_error as eval_error};
+use crate::cv::{CV, Sym, module_error as eval_error};
 use crate::stage::TlcOrder;
 use std::collections::HashMap;
-
-// major types, RFC 8949 section 3.1
-const UNSIGNED: u8 = 0;
-const NEGATIVE: u8 = 1;
-const BYTES: u8 = 2;
-const TEXT: u8 = 3;
-const ARRAY: u8 = 4;
-const MAP: u8 = 5;
-const TAG: u8 = 6;
-const SIMPLE: u8 = 7;
-
-/// IANA tag 39, "Identifier", around a model value's name
-const TAG_MODEL_VALUE: u64 = 39;
-/// IANA tag 258, "Mathematical finite set", around the array of a set's elements
-const TAG_SET: u64 = 258;
-/// IANA tag 33000, around the `[x, f[x]]` pairs of a function that is neither a sequence nor
-/// a record
-const TAG_FUNCTION: u64 = 33000;
-
-/// Below this many elements Java's `Arrays.sort` runs a binary insertion sort, whose
-/// comparisons `java_sort` repeats exactly
-const MIN_MERGE: usize = 32;
 
 /// The CBOR encoding of `v`, as `ToCBOR` gives it; `op` names the operator in error
 /// messages, such as `ToCBOR` or `CBORSerialize`
 pub fn encode(v: &CV, op: &str) -> Result<Vec<u8>, crate::cv::Fault> {
-    let mut out = Vec::new();
-    Encoder { op, out: &mut out }.value(v)?;
-    Ok(out)
+    cbor::encode(v, op, &Constants)
 }
 
 /// The value of the one CBOR data item in `bytes`, as `FromCBOR` gives it; `op` starts every
@@ -62,178 +28,74 @@ pub fn decode(
     order: &TlcOrder,
     keep: Option<crate::cv::MadeAt>,
 ) -> Result<CV, crate::cv::Fault> {
-    let mut d = Decoder {
-        input: bytes,
+    cbor::decode(
+        bytes,
         op,
         model,
-        ranks: Ranks {
+        Ranks {
             order,
             made: HashMap::new(),
             keep,
         },
-        pos: 0,
-        owed: 0,
-        depth: 0,
-    };
-    let v = d.item()?;
-    if d.pos != bytes.len() {
-        return Err(d.error(d.pos, "there are bytes after the first CBOR data item"));
+    )
+}
+
+impl Data for CV {
+    type Name = String;
+    const ENGINE: &'static str = "generator";
+    fn text(name: &Self::Name) -> &str {
+        name.as_str()
     }
-    Ok(v)
+    fn string(name: Self::Name) -> Self {
+        Self::Str(name)
+    }
+    fn error(message: String) -> Fault {
+        Fault::module(message)
+    }
+    fn view(&self) -> View<'_, Self> {
+        match self {
+            Self::Int(n) => View::Int(*n),
+            Self::Bool(b) => View::Bool(*b),
+            Self::Str(s) => View::Str(s),
+            Self::Model(s) => View::Model(s),
+            Self::Rec(fs) => View::Rec(fs),
+            Self::Set(xs) => View::Set(xs),
+            Self::Fun(kv) => View::Fun(kv),
+            Self::Tup(xs) => View::Seq(xs),
+            Self::Sym(_) => View::Lazy,
+        }
+    }
 }
 
-struct Encoder<'a> {
-    op: &'a str,
-    out: &'a mut Vec<u8>,
-}
-
-impl Encoder<'_> {
-    fn value(&mut self, v: &CV) -> Result<(), crate::cv::Fault> {
-        match v {
-            CV::Int(i) => {
-                let n = i32::try_from(*i).map_err(|_| {
-                    eval_error(format!(
-                        "{} cannot encode the integer {i}, outside TLC's range \
-                         -2147483648..2147483647",
-                        self.op
-                    ))
-                })?;
-                if n >= 0 {
-                    self.head(UNSIGNED, n as u64);
-                } else {
-                    self.head(NEGATIVE, (-1 - i64::from(n)) as u64);
-                }
+struct Constants;
+impl Expand<CV> for Constants {
+    fn expand(&self, v: &CV, op: &str) -> R<CV> {
+        let CV::Sym(s) = v else { unreachable!() };
+        Ok(match &**s {
+            // TLC holds these as special constants, which it never enumerates, even
+            // Seq({}) whose one member is <<>>
+            Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any => {
+                return Err(eval_error(format!(
+                    "{op} cannot encode a special set constant:\n{v}"
+                )));
             }
-            CV::Bool(b) => self.out.push(if *b { 0xf5 } else { 0xf4 }),
-            CV::Str(s) => self.text(s),
-            CV::Model(name) => {
-                self.head(TAG, TAG_MODEL_VALUE);
-                self.text(name);
-            }
-            CV::Tup(xs) => self.array(xs.iter())?,
-            CV::Rec(fs) => {
-                let kv: Vec<(CV, &CV)> = fs.iter().map(|(k, v)| (CV::Str(k.clone()), v)).collect();
-                self.function(&kv)?;
-            }
-            CV::Fun(kv) => {
-                let kv: Vec<(CV, &CV)> = kv.iter().map(|(k, v)| (k.clone(), v)).collect();
-                self.function(&kv)?;
-            }
-            CV::Set(xs) => self.set(xs)?,
-            CV::Sym(s) => match &**s {
-                // TLC holds these as special constants, which it never enumerates, even
-                // Seq({}) whose one member is <<>>
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any => {
-                    return Err(eval_error(format!(
-                        "{} cannot encode a special set constant:\n{v}",
-                        self.op
-                    )));
-                }
-                // TLC deems [D -> {x}] finite whatever D, then fails to enumerate D
-                Sym::FuncSet(d, c) if !d.finite()? && c.count() == Some(1) => {
-                    return Err(eval_error(format!(
-                        "Attempted to enumerate a set of the form [D -> R],but the domain D:\n\
+            // TLC deems [D -> {x}] finite whatever D, then fails to enumerate D
+            Sym::FuncSet(d, c) if !d.finite()? && c.count() == Some(1) => {
+                return Err(eval_error(format!(
+                    "Attempted to enumerate a set of the form [D -> R],but the domain D:\n\
                          {d}\ncannot be enumerated."
-                    )));
-                }
-                // a product with an empty factor is empty, whatever the other factors
-                Sym::RecSet(fs) if fs.iter().any(|(_, x)| is_empty(x)) => self.set(&[])?,
-                Sym::Product(xs) if xs.iter().any(is_empty) => self.set(&[])?,
-                _ if !v.finite()? => {
-                    return Err(eval_error(format!(
-                        "{} cannot encode an infinite set:\n{v}",
-                        self.op
-                    )));
-                }
-                _ => self.set(&v.elems()?)?,
-            },
-        }
-        Ok(())
-    }
-
-    /// A function by its graph, in the form TLC's domain selects: an array for domain 1..n
-    /// (including the empty domain), a map for strings, and tag 33000 otherwise
-    fn function(&mut self, kv: &[(CV, &CV)]) -> Result<(), crate::cv::Fault> {
-        // a graph keeps its keys in value order, so 1..n comes in order
-        let seq = kv
-            .iter()
-            .enumerate()
-            .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
-        if seq {
-            return self.array(kv.iter().map(|(_, v)| *v));
-        }
-        let record = kv.iter().all(|(k, _)| matches!(k, CV::Str(_)));
-        let mut keys = Vec::with_capacity(kv.len());
-        for (k, v) in kv {
-            keys.push((encode(k, self.op)?, *v));
-        }
-        keys.sort_by(|a, b| a.0.cmp(&b.0));
-        if record {
-            self.head(MAP, keys.len() as u64);
-        } else {
-            self.head(TAG, TAG_FUNCTION);
-            self.head(ARRAY, keys.len() as u64);
-        }
-        for (k, v) in keys {
-            if !record {
-                self.head(ARRAY, 2);
+                )));
             }
-            self.out.extend_from_slice(&k);
-            self.value(v)?;
-        }
-        Ok(())
-    }
-
-    fn array<'v>(
-        &mut self,
-        xs: impl ExactSizeIterator<Item = &'v CV>,
-    ) -> Result<(), crate::cv::Fault> {
-        self.head(ARRAY, xs.len() as u64);
-        for x in xs {
-            self.value(x)?;
-        }
-        Ok(())
-    }
-
-    /// Equal elements have equal encodings, so dropping equal neighbours after sorting
-    /// drops exactly the duplicates TLC would
-    fn set(&mut self, xs: &[CV]) -> Result<(), crate::cv::Fault> {
-        let mut items = Vec::with_capacity(xs.len());
-        for x in xs {
-            items.push(encode(x, self.op)?);
-        }
-        items.sort();
-        items.dedup();
-        self.head(TAG, TAG_SET);
-        self.head(ARRAY, items.len() as u64);
-        for item in items {
-            self.out.extend_from_slice(&item);
-        }
-        Ok(())
-    }
-
-    fn text(&mut self, s: &str) {
-        self.head(TEXT, s.len() as u64);
-        self.out.extend_from_slice(s.as_bytes());
-    }
-
-    /// The initial byte and the shortest argument
-    fn head(&mut self, major: u8, n: u64) {
-        let ib = major << 5;
-        if n < 24 {
-            self.out.push(ib | n as u8);
-        } else if n <= 0xff {
-            self.out.extend_from_slice(&[ib | 24, n as u8]);
-        } else if n <= 0xffff {
-            self.out.push(ib | 25);
-            self.out.extend_from_slice(&(n as u16).to_be_bytes());
-        } else if n <= 0xffff_ffff {
-            self.out.push(ib | 26);
-            self.out.extend_from_slice(&(n as u32).to_be_bytes());
-        } else {
-            self.out.push(ib | 27);
-            self.out.extend_from_slice(&n.to_be_bytes());
-        }
+            // a product with an empty factor is empty, whatever the other factors
+            Sym::RecSet(fs) if fs.iter().any(|(_, x)| is_empty(x)) => CV::Set(vec![]),
+            Sym::Product(xs) if xs.iter().any(is_empty) => CV::Set(vec![]),
+            _ if !v.finite()? => {
+                return Err(eval_error(format!(
+                    "{op} cannot encode an infinite set:\n{v}"
+                )));
+            }
+            _ => CV::Set(v.elems()?),
+        })
     }
 }
 
@@ -277,552 +139,34 @@ impl Ranks<'_> {
     }
 }
 
-struct Decoder<'a> {
-    input: &'a [u8],
-    op: &'a str,
-    model: &'a dyn Fn(&str) -> bool,
-    ranks: Ranks<'a>,
-    pos: usize,
-    /// The bytes that the unread items of the enclosing arrays and maps need, at one byte
-    /// an item, which a nested length may not claim
-    owed: i64,
-    /// How many items enclose the one being read
-    depth: usize,
-}
-
-/// The deepest nesting the decoder reads. TLC's recursive Java decoder overflows its stack
-/// somewhere past this (between 4500 and 5000 items on a default JVM stack), which depends
-/// on the JVM, so a deeper input is refused rather than decoded where TLC may fail
-pub const MAX_DEPTH: usize = 4096;
-
-impl Decoder<'_> {
-    fn item(&mut self) -> Result<CV, crate::cv::Fault> {
-        if self.depth == MAX_DEPTH {
-            return Err(format!(
-                "{}: CBOR nested more than {MAX_DEPTH} items deep at byte {}, which the generator does not decode",
-                self.op, self.pos
-            ).into());
-        }
-        self.depth += 1;
-        let v = self.item_at_depth();
-        self.depth -= 1;
-        v
+impl Build<CV> for Ranks<'_> {
+    fn intern(&mut self, s: &str) -> R<String> {
+        self.meet(s)?;
+        Ok(s.to_owned())
     }
-
-    fn item_at_depth(&mut self) -> Result<CV, crate::cv::Fault> {
-        let start = self.pos;
-        let ib = self.initial()?;
-        let major = ib >> 5;
-        if major == SIMPLE {
-            return self.simple(start, ib & 0x1f);
-        }
-        let arg = self.argument(start, major, ib & 0x1f)?;
-        match major {
-            UNSIGNED | NEGATIVE => self.integer(start, arg, major == NEGATIVE),
-            BYTES => Err(self.error(start, "a byte string has no TLA+ counterpart")),
-            TEXT => Ok(CV::Str(self.text(start, arg)?)),
-            ARRAY => {
-                let n = self.count(start, arg, 1)?;
-                Ok(CV::Tup(self.items(n)?))
-            }
-            MAP => {
-                let n = self.count(start, arg, 2)?;
-                let mut kv = Vec::with_capacity(n);
-                self.owed += 2 * n as i64;
-                for _ in 0..n {
-                    let k = self.member()?;
-                    let v = self.member()?;
-                    kv.push((k, v));
-                }
-                self.function(start, kv)
-            }
-            _ => self.tagged(start, arg),
-        }
+    fn compare(&self, a: &String, b: &String) -> Ordering {
+        self.cmp(a, b)
     }
-
-    fn simple(&self, start: usize, ai: u8) -> Result<CV, crate::cv::Fault> {
-        match ai {
-            20 => Ok(CV::Bool(false)),
-            21 => Ok(CV::Bool(true)),
-            22 => Err(self.error(start, "null has no TLA+ counterpart")),
-            23 => Err(self.error(start, "undefined has no TLA+ counterpart")),
-            25..=27 => Err(self.error(start, "TLC cannot represent a floating-point number")),
-            28..=31 => Err(self.not_well_formed(start)),
-            _ => Err(self.error(start, "a CBOR simple value has no TLA+ counterpart")),
-        }
+    fn model(&self, n: String) -> CV {
+        CV::Model(n)
     }
-
-    fn tagged(&mut self, start: usize, tag: u64) -> Result<CV, crate::cv::Fault> {
-        match tag {
-            TAG_MODEL_VALUE => {
-                let at = self.pos;
-                let ib = self.initial()?;
-                if ib >> 5 != TEXT {
-                    return Err(self.error(start, "tag 39 must enclose a text string"));
-                }
-                let len = self.argument(at, TEXT, ib & 0x1f)?;
-                let name = self.text(at, len)?;
-                if !(self.model)(&name) {
-                    return Err(eval_error(format!(
-                        "{}: the model value {name} is not defined in the model at byte \
-                         {start}. Declare it in the .cfg or create it with \
-                         TLCExt!TLCModelValue(\"{name}\").",
-                        self.op
-                    )));
-                }
-                Ok(CV::Model(name))
-            }
-            TAG_SET => {
-                let n = self.array_head(start, "tag 258 must enclose an array")?;
-                let xs = self.items(n)?;
-                self.distinct(start, &xs, "element")?;
-                Ok(CV::set(xs))
-            }
-            TAG_FUNCTION => {
-                let complaint = "tag 33000 must enclose an array of [key, value] arrays";
-                let n = self.array_head(start, complaint)?;
-                let mut kv = Vec::with_capacity(n);
-                self.owed += n as i64;
-                for _ in 0..n {
-                    self.owed -= 1;
-                    if self.array_head(start, complaint)? != 2 {
-                        return Err(self.error(start, complaint));
-                    }
-                    self.owed += 2;
-                    let k = self.member()?;
-                    let v = self.member()?;
-                    kv.push((k, v));
-                }
-                self.function(start, kv)
-            }
-            _ => Err(self.error(start, &format!("tag {tag} has no TLA+ counterpart"))),
-        }
+    fn boolean(&self, b: bool) -> CV {
+        CV::Bool(b)
     }
-
-    /// The length of the array that must follow the tag at `start`
-    fn array_head(&mut self, start: usize, complaint: &str) -> Result<usize, crate::cv::Fault> {
-        let at = self.pos;
-        let ib = self.initial()?;
-        if ib >> 5 != ARRAY {
-            return Err(self.error(start, complaint));
-        }
-        let n = self.argument(at, ARRAY, ib & 0x1f)?;
-        self.count(at, n, 1)
+    fn integer(&self, n: i64) -> CV {
+        CV::Int(n)
     }
-
-    /// The function of a map or tag 33000, as a sequence, record or function by its domain
-    fn function(&self, start: usize, kv: Vec<(CV, CV)>) -> Result<CV, crate::cv::Fault> {
-        let keys: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
-        self.distinct(start, &keys, "key")?;
+    fn sequence(&self, xs: Vec<CV>) -> R<CV> {
+        Ok(CV::Tup(xs))
+    }
+    fn set(&self, xs: Vec<CV>) -> R<CV> {
+        Ok(CV::set(xs))
+    }
+    fn function(&self, kv: Vec<(CV, CV)>) -> R<CV> {
         Ok(CV::fun(kv))
     }
-
-    /// Rejects two items TLC deems equal, such as 01 and 18 01, and two it cannot compare,
-    /// such as 1 and "a", by sorting them with TLC's comparison as the Java does: a pair TLC
-    /// compares one way but not the other, such as a tuple and a longer record, fails only
-    /// when the sort compares it that way, and the duplicate scan then compares neighbours
-    /// in sorted order outside the Java's catch, so its failure is TLC's own message
-    fn distinct(&self, start: usize, items: &[CV], what: &str) -> Result<(), crate::cv::Fault> {
-        let mut order: Vec<usize> = (0..items.len()).collect();
-        java_sort(&mut order, &mut |i, j| {
-            tlc_cmp(&self.ranks, &items[i], &items[j]).map_err(|_| {
-                let (lo, hi) = (i.min(j), i.max(j));
-                self.error(
-                    start,
-                    &format!(
-                        "TLC cannot compare the {what}s {} and {}",
-                        items[lo], items[hi]
-                    ),
-                )
-            })
-        })?;
-        for k in 1..order.len() {
-            let (a, b) = (&items[order[k - 1]], &items[order[k]]);
-            if tlc_cmp(&self.ranks, a, b)? == Ordering::Equal {
-                return Err(self.error(start, &format!("the {what} {b} occurs twice")));
-            }
-        }
-        Ok(())
-    }
-
-    fn integer(&self, start: usize, arg: u64, negative: bool) -> Result<CV, crate::cv::Fault> {
-        if arg > i32::MAX as u64 {
-            let n = if negative {
-                -1 - i128::from(arg)
-            } else {
-                i128::from(arg)
-            };
-            return Err(self.error(
-                start,
-                &format!("the integer {n} is outside TLC's range -2147483648..2147483647"),
-            ));
-        }
-        let n = arg as i64;
-        Ok(CV::Int(if negative { -1 - n } else { n }))
-    }
-
-    /// A strict decoder: malformed UTF-8 is an error, never U+FFFD
-    fn text(&mut self, start: usize, len: u64) -> Result<String, crate::cv::Fault> {
-        let n = self.count(start, len, 1)?;
-        let s = std::str::from_utf8(&self.input[self.pos..self.pos + n])
-            .map_err(|_| self.error(start, "a text string is not valid UTF-8"))?
-            .to_string();
-        self.pos += n;
-        self.ranks.meet(&s)?;
-        Ok(s)
-    }
-
-    fn items(&mut self, n: usize) -> Result<Vec<CV>, crate::cv::Fault> {
-        let mut xs = Vec::with_capacity(n);
-        self.owed += n as i64;
-        for _ in 0..n {
-            xs.push(self.member()?);
-        }
-        Ok(xs)
-    }
-
-    /// The next of the items that an array or a map has added to `owed`
-    fn member(&mut self) -> Result<CV, crate::cv::Fault> {
-        self.owed -= 1;
-        self.item()
-    }
-
-    fn initial(&mut self) -> Result<u8, crate::cv::Fault> {
-        let Some(&b) = self.input.get(self.pos) else {
-            return Err(self.error(self.pos, "the input ends inside a CBOR data item"));
-        };
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn argument(&mut self, start: usize, major: u8, ai: u8) -> Result<u64, crate::cv::Fault> {
-        if ai < 24 {
-            return Ok(u64::from(ai));
-        }
-        if ai == 31 && (BYTES..=MAP).contains(&major) {
-            return Err(self.error(start, "indefinite-length items are not supported"));
-        }
-        if ai > 27 {
-            return Err(self.not_well_formed(start));
-        }
-        let size = 1 << (ai - 24);
-        if self.input.len() - self.pos < size {
-            return Err(self.error(start, "the input ends inside a CBOR data item"));
-        }
-        let arg = self.input[self.pos..self.pos + size]
-            .iter()
-            .fold(0u64, |acc, &b| acc << 8 | u64::from(b));
-        self.pos += size;
-        Ok(arg)
-    }
-
-    /// Checked before anything is allocated: the bytes owed to the enclosing arrays and maps
-    /// are not available, or each nested array could claim the rest of the input and total
-    /// allocation would grow with nesting depth rather than with the input
-    fn count(
-        &self,
-        start: usize,
-        n: u64,
-        min_bytes_per_item: i64,
-    ) -> Result<usize, crate::cv::Fault> {
-        // truncating division, as Java's, when the owed bytes exceed what is left
-        let avail = (self.input.len() as i64 - self.pos as i64 - self.owed) / min_bytes_per_item;
-        if i128::from(n) > i128::from(avail) {
-            return Err(self.error(start, "the input ends inside a CBOR data item"));
-        }
-        Ok(n as usize)
-    }
-
-    fn not_well_formed(&self, start: usize) -> crate::cv::Fault {
-        self.error(
-            start,
-            &format!(
-                "the initial byte 0x{:02x} is not well-formed",
-                self.input[start]
-            ),
-        )
-    }
-
-    fn error(&self, offset: usize, problem: &str) -> crate::cv::Fault {
-        eval_error(format!("{}: {problem} at byte {offset}.", self.op))
-    }
-}
-
-/// Sorts `a` making the comparisons Java's `Arrays.sort` makes, in the same order and
-/// direction, for fewer than `MIN_MERGE` items; a longer slice is merge sorted, whose
-/// comparisons can differ from TimSort's only for pairs TLC compares one way but not the other
-fn java_sort(
-    a: &mut [usize],
-    cmp: &mut impl FnMut(usize, usize) -> Result<Ordering, crate::cv::Fault>,
-) -> Result<(), crate::cv::Fault> {
-    let n = a.len();
-    if n < 2 {
-        return Ok(());
-    }
-    if n >= MIN_MERGE {
-        return merge_sort(a, cmp);
-    }
-    // TimSort.countRunAndMakeAscending
-    let mut run = 2;
-    if cmp(a[1], a[0])?.is_lt() {
-        while run < n && cmp(a[run], a[run - 1])?.is_lt() {
-            run += 1;
-        }
-        a[..run].reverse();
-    } else {
-        while run < n && cmp(a[run], a[run - 1])?.is_ge() {
-            run += 1;
-        }
-    }
-    // TimSort.binarySort
-    for start in run..n {
-        let pivot = a[start];
-        let (mut left, mut right) = (0, start);
-        while left < right {
-            let mid = (left + right) / 2;
-            if cmp(pivot, a[mid])?.is_lt() {
-                right = mid;
-            } else {
-                left = mid + 1;
-            }
-        }
-        a.copy_within(left..start, left + 1);
-        a[left] = pivot;
-    }
-    Ok(())
-}
-
-/// A stable merge sort with a comparison that can fail, which `slice::sort_by` cannot take
-fn merge_sort(
-    a: &mut [usize],
-    cmp: &mut impl FnMut(usize, usize) -> Result<Ordering, crate::cv::Fault>,
-) -> Result<(), crate::cv::Fault> {
-    if a.len() < 2 {
-        return Ok(());
-    }
-    let mid = a.len() / 2;
-    merge_sort(&mut a[..mid], cmp)?;
-    merge_sort(&mut a[mid..], cmp)?;
-    let (left, right) = (a[..mid].to_vec(), a[mid..].to_vec());
-    let (mut i, mut j) = (0, 0);
-    for slot in a.iter_mut() {
-        let take_right = i == left.len() || (j < right.len() && cmp(right[j], left[i])?.is_lt());
-        if take_right {
-            *slot = right[j];
-            j += 1;
-        } else {
-            *slot = left[i];
-            i += 1;
-        }
-    }
-    Ok(())
-}
-
-/// A function as TLC's `toFcnRcd` gives it: its domain, none for a tuple's 1..n, and its
-/// values in domain order
-struct Fcn<'a> {
-    dom: Option<Vec<CV>>,
-    vals: Vec<&'a CV>,
-}
-
-fn to_fcn<'v>(r: &Ranks, v: &'v CV) -> Result<Option<Fcn<'v>>, crate::cv::Fault> {
-    let graph: Vec<(CV, &CV)> = match v {
-        CV::Tup(xs) => {
-            return Ok(Some(Fcn {
-                dom: None,
-                vals: xs.iter().collect(),
-            }));
-        }
-        CV::Rec(fs) => fs.iter().map(|(k, v)| (CV::Str(k.clone()), v)).collect(),
-        CV::Fun(kv) => kv.iter().map(|(k, v)| (k.clone(), v)).collect(),
-        _ => return Ok(None),
-    };
-    // TLC normalizes the domain by its own comparison, which differs from value order on
-    // strings and model values, also inside a key such as a tuple of strings
-    let mut ix: Vec<usize> = (0..graph.len()).collect();
-    merge_sort(&mut ix, &mut |i, j| tlc_cmp(r, &graph[i].0, &graph[j].0))?;
-    let (dom, vals) = ix.into_iter().map(|i| graph[i].clone()).unzip();
-    Ok(Some(Fcn {
-        dom: Some(dom),
-        vals,
-    }))
-}
-
-/// `a.compareTo(b)` as TLC's value classes run it, failing where TLC fails, which is not
-/// always symmetric: a record compares only with records (and `<<>>`), while a tuple or
-/// function compares with any function. Strings, record names and model values compare by
-/// when TLC interned each (`r`), which decides which of two incomparable positions is
-/// reached first
-fn tlc_cmp(r: &Ranks, a: &CV, b: &CV) -> Result<Ordering, crate::cv::Fault> {
-    match (a, b) {
-        (CV::Model(x), _) => model_cmp(r, x, b),
-        (CV::Int(x), CV::Int(y)) => Ok(x.cmp(y)),
-        (CV::Str(x), CV::Str(y)) => Ok(r.cmp(x, y)),
-        (CV::Bool(x), CV::Bool(y)) => Ok(x.cmp(y)),
-        (CV::Int(_) | CV::Str(_) | CV::Bool(_), CV::Model(m)) => model_vs_other(m, a),
-        (CV::Int(_), _) => Err(eval_error(format!(
-            "Attempted to compare integer {a} with non-integer:\n{b}"
-        ))),
-        (CV::Str(_), _) => Err(eval_error(format!(
-            "Attempted to compare string {a} with non-string:\n{b}"
-        ))),
-        (CV::Bool(_), _) => Err(eval_error(format!(
-            "Attempted to compare boolean {a} with non-boolean:\n{b}"
-        ))),
-        (CV::Tup(xs), CV::Tup(ys)) => xs.len().cmp(&ys.len()).then_try(|| lex(r, xs, ys)),
-        // TLC compares a tuple with a value that is no tuple as the function it is
-        (CV::Tup(_), _) => fcn_cmp(r, a, b),
-        (CV::Rec(fs), _) => {
-            let gs: &[(String, CV)] = match b {
-                CV::Rec(gs) => gs,
-                CV::Tup(ys) if ys.is_empty() => &[],
-                CV::Model(m) => return model_vs_other(m, a),
-                _ => {
-                    return Err(eval_error(format!(
-                        "Attempted to compare record:\n{a}\nwith non-record\n{b}"
-                    )));
-                }
-            };
-            // the names, then the values, each record's fields in TLC's order of their names
-            fn sorted<'f>(r: &Ranks, fs: &'f [(String, CV)]) -> Vec<&'f (String, CV)> {
-                let mut fs: Vec<&(String, CV)> = fs.iter().collect();
-                fs.sort_by(|a, b| r.cmp(&a.0, &b.0));
-                fs
-            }
-            let (fs, gs) = (sorted(r, fs), sorted(r, gs));
-            let names = fs.len().cmp(&gs.len()).then_with(|| {
-                fs.iter()
-                    .zip(&gs)
-                    .map(|(x, y)| r.cmp(&x.0, &y.0))
-                    .find(|o| o.is_ne())
-                    .unwrap_or(Ordering::Equal)
-            });
-            names.then_try(|| lex(r, fs.iter().map(|f| &f.1), gs.iter().map(|g| &g.1)))
-        }
-        (CV::Fun(_), _) => fcn_cmp(r, a, b),
-        (CV::Set(_) | CV::Sym(_), _) => {
-            let other = match b {
-                CV::Set(_) | CV::Sym(_) => b.elems()?,
-                CV::Model(m) => return model_vs_other(m, a),
-                _ => {
-                    return Err(eval_error(format!(
-                        "Attempted to compare the set {a} with the value:\n{b}"
-                    )));
-                }
-            };
-            let this = a.elems()?;
-            this.len()
-                .cmp(&other.len())
-                .then_try(|| lex(r, &this, &other))
-        }
-    }
-}
-
-/// TLC's `FcnRcdValue.compareTo`, for a tuple or function `a`: by size, then the domains,
-/// where a tuple's 1..n compares only with integers, then the values
-fn fcn_cmp(r: &Ranks, a: &CV, b: &CV) -> Result<Ordering, crate::cv::Fault> {
-    let this = to_fcn(r, a)?.expect("a tuple or function");
-    let Some(that) = to_fcn(r, b)? else {
-        if let CV::Model(m) = b {
-            return model_vs_other(m, a);
-        }
-        return Err(eval_error(format!(
-            "Attempted to compare the function {a} with the value:\n{b}"
-        )));
-    };
-    let size = this.vals.len().cmp(&that.vals.len());
-    if size.is_ne() || this.vals.is_empty() {
-        return Ok(size);
-    }
-    // an interval's ith element is i + 1
-    let interval = |d: &[CV], flip: bool| -> Result<Ordering, crate::cv::Fault> {
-        for (i, k) in d.iter().enumerate() {
-            let CV::Int(k) = k else {
-                return Err(eval_error(format!(
-                    "Attempted to compare integer with non-integer:\n{k}."
-                )));
-            };
-            let o = (i as i64 + 1).cmp(k);
-            let o = if flip { o.reverse() } else { o };
-            if o.is_ne() {
-                return Ok(o);
-            }
-        }
-        Ok(Ordering::Equal)
-    };
-    let dom = match (&this.dom, &that.dom) {
-        (None, None) => Ordering::Equal,
-        (None, Some(d)) => interval(d, false)?,
-        (Some(d), None) => interval(d, true)?,
-        (Some(x), Some(y)) => lex(r, x, y)?,
-    };
-    dom.then_try(|| lex(r, this.vals, that.vals))
-}
-
-/// TLC's `ModelValue.compareTo`: an untyped model value comes before any other value, and
-/// a typed one compares only with model values of its type or untyped ones
-fn model_cmp(r: &Ranks, x: &str, b: &CV) -> Result<Ordering, crate::cv::Fault> {
-    let Some(t) = model_type(x) else {
-        return Ok(match b {
-            CV::Model(y) => r.cmp(x, y),
-            _ => Ordering::Less,
-        });
-    };
-    match b {
-        CV::Model(y) if model_type(y).is_none_or(|u| u == t) => Ok(r.cmp(x, y)),
-        CV::Model(y) => Err(eval_error(format!(
-            "Attempted to compare the differently-typed model values {x} and {y}"
-        ))),
-        _ => Err(eval_error(format!(
-            "Attempted to compare the typed model value {x} and non-model value\n{b}"
-        ))),
-    }
-}
-
-/// TLC's `ModelValue.modelValueCompareTo`, by which a value other than a model value
-/// compares itself with model value `m`
-fn model_vs_other(m: &str, other: &CV) -> Result<Ordering, crate::cv::Fault> {
-    match model_type(m) {
-        Some(_) => Err(eval_error(format!(
-            "Attempted to compare the typed model value {m} and the non-model value\n{other}"
-        ))),
-        None => Ok(Ordering::Greater),
-    }
-}
-
-/// Two sequences of one length compared element by element, stopping at the first that
-/// differs, as TLC stops before reaching a later pair it cannot compare
-fn lex<'a, 'b>(
-    r: &Ranks,
-    xs: impl IntoIterator<Item = &'a CV>,
-    ys: impl IntoIterator<Item = &'b CV>,
-) -> Result<Ordering, crate::cv::Fault> {
-    for (x, y) in xs.into_iter().zip(ys) {
-        let o = tlc_cmp(r, x, y)?;
-        if o.is_ne() {
-            return Ok(o);
-        }
-    }
-    Ok(Ordering::Equal)
-}
-
-trait ThenTry {
-    /// `then_with` for a tie-breaker that can fail
-    fn then_try(
-        self,
-        f: impl FnOnce() -> Result<Ordering, crate::cv::Fault>,
-    ) -> Result<Ordering, crate::cv::Fault>;
-}
-
-impl ThenTry for Ordering {
-    fn then_try(
-        self,
-        f: impl FnOnce() -> Result<Ordering, crate::cv::Fault>,
-    ) -> Result<Ordering, crate::cv::Fault> {
-        match self {
-            Ordering::Equal => f(),
-            o => Ok(o),
-        }
+    fn listed(&self, v: &CV) -> R<CV> {
+        Ok(CV::Set(v.elems()?))
     }
 }
 
@@ -830,6 +174,7 @@ impl ThenTry for Ordering {
 mod tests {
     use super::*;
     use crate::cv::module_error;
+    use cbor::MAX_DEPTH;
 
     fn i(n: i64) -> CV {
         CV::Int(n)
@@ -1483,7 +828,7 @@ mod tests {
         );
     }
 
-    // sets of 32 or more elements take the merge sort rather than the binary insertion sort
+    // TimSort starts a new run only after comparing adjacent elements
     #[test]
     fn long_sets_sort_and_reject() {
         let mut bytes = vec![217, 1, 2, 152, 40];
@@ -1513,6 +858,16 @@ mod tests {
         assert!(
             matches!(&e, crate::cv::Fault::Module(m) if m.starts_with("FromCBOR: TLC cannot compare the elements")),
             "{e}"
+        );
+        // a pairwise merge would compare TRUE with 3 before reaching 1
+        let mut mixed = vec![217, 1, 2, 152, 32, 0, 1, 245];
+        mixed.extend(3..24);
+        mixed.extend(32..40);
+        assert_eq!(
+            dec(&mixed),
+            Err(Fault::Module(
+                "FromCBOR: TLC cannot compare the elements 1 and TRUE at byte 0.".into()
+            ))
         );
     }
 }
