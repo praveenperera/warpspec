@@ -361,6 +361,84 @@ const SANY_OPERATORS: &[&str] = &[
     "⁺",
 ];
 
+/// Byte offset of the outer module's closing delimiter, excluding comments and postamble
+pub fn module_end(src: &str) -> Option<usize> {
+    lexer::lex(src)
+        .tokens
+        .iter()
+        .rev()
+        .find(|t| t.kind == lexer::Tk::EndModule)
+        .map(|t| t.start as usize)
+}
+
+/// A LOCAL definition or instance that a module extending its module cannot see
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiddenDeclaration<'a> {
+    /// The defined name, or `None` for an unnamed `LOCAL INSTANCE`
+    pub name: Option<&'a str>,
+    /// The source text from `LOCAL` through its last token
+    pub text: &'a str,
+    /// Every identifier and canonical operator symbol in the text, which includes each name
+    /// it uses
+    pub mentions: Vec<&'a str>,
+}
+
+/// The outer module's LOCAL definitions and instances that a module extending it cannot see,
+/// in declaration order
+///
+/// SANY exports a LOCAL definition that a RECURSIVE declaration names, so it is not listed
+pub fn hidden_declarations<'a>(
+    module: &'a ast::Module,
+    src: &'a str,
+) -> Option<Vec<HiddenDeclaration<'a>>> {
+    let tokens = lexer::lex(src).tokens;
+    let recursive: std::collections::HashSet<&str> = module
+        .units
+        .iter()
+        .filter_map(|unit| match unit {
+            ast::Unit::Recursive(decls) => Some(decls),
+            _ => None,
+        })
+        .flatten()
+        .map(|d| &*d.name.name)
+        .collect();
+    module
+        .units
+        .iter()
+        .filter_map(|unit| match unit {
+            ast::Unit::Def(def) if def.local && !recursive.contains(&*def.name.name) => {
+                Some((Some(&*def.name.name), def.range))
+            }
+            ast::Unit::Instance {
+                local: true,
+                instance,
+            } => Some((None, instance.range)),
+            _ => None,
+        })
+        .map(|(name, r)| {
+            let start = tokens
+                .partition_point(|t| (t.begin_line, t.begin_col) < (r.begin_line, r.begin_col));
+            let end =
+                tokens.partition_point(|t| (t.end_line, t.end_col) <= (r.end_line, r.end_col));
+            let span = tokens.get(start..end)?;
+            let (first, last) = (span.first()?, span.last()?);
+            let mentions = span
+                .iter()
+                .filter_map(|t| match t.kind {
+                    lexer::Tk::Ident => Some(t.text(src)),
+                    lexer::Tk::Op { canon, .. } => Some(canon),
+                    _ => None,
+                })
+                .collect();
+            Some(HiddenDeclaration {
+                name,
+                text: src.get(first.start as usize..last.end as usize)?,
+                mentions,
+            })
+        })
+        .collect()
+}
+
 /// A file's tokens and string values in text order, from its first module's start through
 /// its last module's end. SANY's parser interns each token's text as it reads it, operator
 /// symbols, numbers and punctuation alike, except a string, whose value the semantic pass
@@ -463,6 +541,16 @@ impl Library {
     /// The search path, in order
     pub fn path(&self) -> &[SearchDir] {
         &self.path
+    }
+
+    /// This library with `dir` searched just before the root module's own directory, or last
+    /// when the path does not search that directory
+    pub fn with_dir_before_root(mut self, dir: PathBuf) -> Self {
+        let at = (self.path.iter())
+            .position(|d| *d == SearchDir::RootDir)
+            .unwrap_or(self.path.len());
+        self.path.insert(at, SearchDir::Dir(dir));
+        self
     }
 
     /// The in-memory modules' names and texts, in the order added
