@@ -35,6 +35,15 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/cpu-submit.sh` | `cargo xtask submit cpu` |
 | `scripts/gpu-submit.sh` | `cargo xtask submit gpu` |
 
+## TLC oracle results
+
+`cargo xtask tlc examples-oracle` writes a log for each model. An existing log never
+replaces a check. Set `WARPSPEC_TLC_NO_CACHE=1` to run TLC again and refresh stored
+results. The shared cache tracks embedded configs, all files beside the spec, Java
+overrides in library directories, and the dependencies listed in JAR manifests.
+Models that name `TLCGet` can read the installation path and run without the cache.
+The same applies if `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, or `JDK_JAVA_OPTIONS` is nonempty.
+
 ## Validating counterexamples against TLC
 
 `cargo xtask verify validate-traces` runs `warpspec check --cpu --json` on the regression

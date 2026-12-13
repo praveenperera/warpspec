@@ -6,13 +6,11 @@
 //!
 //! - this store's schema version and the `java -version` text,
 //! - every JVM option and TLC option, in order (only the `-metadir` path is left out),
-//! - the bytes of every classpath jar, and for a classpath directory its `.class` files,
-//!   its `META-INF` and `tla2sany` resources, and its top-level `.tla` modules,
-//! - for each `-DTLA-Library` directory, in order, its top-level `.tla` modules,
+//! - each classpath jar and its transitive manifest class path, plus Java overrides,
+//!   services, standard resources and modules in classpath and library directories,
 //! - the config's file name and the bytes of every file TLC could load by that name (in
 //!   the run's directory and in each library directory), and the root module's name,
 //! - every file in the directory TLC runs in (the spec's own modules, configs and data),
-//!   except the `<Spec>_TTrace_<n>.tla`/`.bin` files TLC writes there after a violation,
 //! - the environment the JVM gets: every variable when it is pinned
 //!   ([`ModelEnv::Exactly`]), else the variables that change JVM options or the locale.
 //!
@@ -25,8 +23,9 @@
 //! served run would skip the effect, and what it reads is outside the key. The
 //! CommunityModules that define those operators (`IOUtils`, `Json`, `CSV`, `CBOR`, `SVG`)
 //! do not count when their text is the one this checkout carries. Nor is a run cached when
-//! TLC cannot find its config in the places the key reads. The TLC options that read or
-//! write other files (`-recover`, `-loadTrace`, `-dump`, `-dumpTrace`, `-userFile`) are
+//! TLC cannot find its config in the places the key reads, JVM environment options can
+//! redirect lookup, or a model names `TLCGet`, which can reveal the installation path.
+//! The TLC options that read or write other files (`-recover`, `-loadTrace`, `-dump`, `-dumpTrace`, `-userFile`) are
 //! refused, so a served run never leaves a file unwritten. The key is computed again after
 //! a live run, and a run whose inputs changed meanwhile is not stored. A key that cannot
 //! be computed (an unreadable file, a missing run directory) makes the run live and
@@ -54,7 +53,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Cursor, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,9 +63,11 @@ use std::time::Instant;
 use color_eyre::eyre::{Context, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
+use zip::ZipArchive;
 
 /// The entry format; a change to the key or the entry bumps it
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The variable naming the store's directory
 pub const DIR_VAR: &str = "WARPSPEC_TLC_CACHE_DIR";
@@ -84,13 +85,14 @@ const VERDICT_EXIT_CODES: [i32; 12] = [0, 10, 11, 12, 13, 14, 75, 76, 77, 150, 1
 /// locale variables (`LANG`, `LC_*`) are keyed too
 const JVM_OPTION_VARS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
-/// Operators and modules that run a command, read a file or write one, whatever the
+/// Operators and modules that reveal the installation, run a command or access files in any
 /// environment: `IOExec`, `IOEnvExec` and their `Template` forms, every `*Serialize` and
 /// `*Deserialize` (`IOUtils`, `Json`, `CBOR`, `SVG`), the CSV readers and writers, and the
 /// trace modules in `tla2tools.jar` that read or write a trace file (`_TLCTracePlain` is
 /// named by `_TLCTrace`). A served run would skip the command or the write, and what they
 /// read is outside the key
-const OUTSIDE_EFFECTS: [&str; 14] = [
+const OUTSIDE_EFFECTS: [&str; 15] = [
+    "TLCGet",
     "IOExec",
     "IOEnvExec",
     "Serialize",
@@ -278,7 +280,9 @@ impl OracleInvocation {
         check_plain_name("root module", &self.spec)?;
         for arg in &self.tlc {
             if let TlcArg::Flag(flag) = arg
-                && REFUSED_TLC_FLAGS.contains(&flag.as_str())
+                && REFUSED_TLC_FLAGS
+                    .iter()
+                    .any(|option| flag.eq_ignore_ascii_case(option))
             {
                 bail!("an oracle run cannot pass TLC {flag}");
             }
@@ -457,10 +461,71 @@ impl Stamp {
 #[derive(Debug, Default)]
 struct Memo {
     /// Jar digests, by path and identity
-    jars: HashMap<PathBuf, (Stamp, [u8; 32])>,
+    jars: HashMap<PathBuf, (Stamp, Jar)>,
     /// Classpath directory digests, by path and whether the environment is inherited,
     /// reused only while the same files are there unchanged
     class_dirs: HashMap<(PathBuf, bool), ClassDir>,
+}
+
+#[derive(Clone, Debug)]
+struct Jar {
+    digest: [u8; 32],
+    dependencies: Vec<PathBuf>,
+}
+
+fn manifest_dependencies(jar: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let Some(name) = archive
+        .file_names()
+        .find(|name| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
+        .map(str::to_owned)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut manifest = Vec::new();
+    archive.by_name(&name)?.read_to_end(&mut manifest)?;
+    // a continuation can split even a multi-byte UTF-8 character
+    let mut headers: Vec<Vec<u8>> = Vec::new();
+    let mut remaining = manifest.as_slice();
+    while !remaining.is_empty() {
+        let end = remaining
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(remaining.len());
+        let (line, rest) = remaining.split_at(end);
+        remaining = rest
+            .strip_prefix(b"\r\n")
+            .unwrap_or_else(|| rest.get(1..).unwrap_or_default());
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b" ") {
+            headers
+                .last_mut()
+                .ok_or_else(|| eyre!("orphan manifest continuation"))?
+                .extend(rest);
+        } else {
+            headers.push(line.to_vec());
+        }
+    }
+    let mut paths = Vec::new();
+    let base =
+        Url::from_file_path(std::path::absolute(jar)?).map_err(|_| eyre!("invalid jar path"))?;
+    for header in headers {
+        let header = std::str::from_utf8(&header)?;
+        if let Some((name, value)) = header.split_once(": ")
+            && name.eq_ignore_ascii_case("Class-Path")
+        {
+            for reference in value.split_ascii_whitespace() {
+                let url = base.join(reference)?;
+                paths.push(
+                    url.to_file_path()
+                        .map_err(|_| eyre!("non-local jar dependency {url}"))?,
+                );
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// What a classpath directory adds to a key
@@ -620,6 +685,15 @@ impl TlcCache {
     /// The key of `invocation`, or why it has none
     fn key(&self, invocation: &OracleInvocation) -> Result<Keyed> {
         invocation.check()?;
+        for name in JVM_OPTION_VARS {
+            let set = match &invocation.env {
+                ModelEnv::Inherited => std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+                ModelEnv::Exactly(vars) => vars.iter().any(|(k, v)| k == name && !v.is_empty()),
+            };
+            if set {
+                return Ok(Keyed::Uncacheable(format!("{name} can change Java lookup")));
+            }
+        }
         let mut key = KeyHasher::default();
         let mut reads_outside: Option<String> = None;
         let inherited = invocation.env == ModelEnv::Inherited;
@@ -630,20 +704,40 @@ impl TlcCache {
             key.field("jvm", arg.as_bytes());
         }
 
-        let Some(tlc_jar) = invocation.classpath.first() else {
-            bail!("an oracle run's classpath is empty");
-        };
-        let tlc_jar_sha256 = hex(&self.jar_digest(&invocation.resolve(tlc_jar))?);
-        for entry in &invocation.classpath {
-            let entry = &invocation.resolve(entry);
-            match fs::metadata(entry) {
+        // URLClassPath canonicalizes explicit entries before resolving their manifests
+        let mut pending = Vec::new();
+        for path in invocation.classpath.iter().rev() {
+            let path = invocation.resolve(path);
+            pending.push(match fs::canonicalize(&path) {
+                Ok(real) => real,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => path,
+                Err(e) => return Err(e.into()),
+            });
+        }
+        let tlc_jar = pending
+            .last()
+            .ok_or_else(|| eyre!("an oracle run's classpath is empty"))?;
+        let tlc_jar_sha256 = hex(&self.jar(tlc_jar)?.digest);
+        // java searches a jar's manifest dependencies before the next classpath entry
+        let mut visited = HashMap::new();
+        while let Some(entry) = pending.pop() {
+            match fs::metadata(&entry) {
                 Ok(meta) if meta.is_dir() => {
-                    let dir = self.class_dir(entry, inherited)?;
+                    let dir = self.class_dir(&entry, inherited)?;
                     key.field("classdir", &dir.digest);
                     reads_outside = reads_outside.or(dir.reads_outside);
                 }
-                Ok(_) => key.field("jar", &self.jar_digest(entry)?),
-                // java skips a missing entry, so only its absence is part of the run
+                Ok(_) => {
+                    let index = visited.len();
+                    if let Some(previous) = visited.get(&entry) {
+                        key.field("repeat", format!("{previous}").as_bytes());
+                        continue;
+                    }
+                    visited.insert(entry.clone(), index);
+                    let jar = self.jar(&entry)?;
+                    key.field("jar", &jar.digest);
+                    pending.extend(jar.dependencies.into_iter().rev());
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => key.field("missing", b""),
                 Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", entry.display())),
             }
@@ -656,15 +750,14 @@ impl TlcCache {
             .collect();
         for dir in &library {
             key.field("library", b"");
-            if !dir.exists() {
+            if !dir.try_exists()? {
                 // TLC skips a missing library directory, so only its absence is part of the run
                 key.field("missing", b"");
                 continue;
             }
-            for (name, bytes) in top_level(dir, |n| has_ext(n, "tla"))? {
-                note_outside(&mut reads_outside, &dir.join(&name), &bytes, inherited);
-                key.file(&name, &bytes);
-            }
+            let contents = self.class_dir(dir, inherited)?;
+            key.field("library-contents", &contents.digest);
+            reads_outside = reads_outside.or(contents.reads_outside);
         }
 
         for arg in &invocation.tlc {
@@ -672,16 +765,23 @@ impl TlcCache {
                 TlcArg::Flag(flag) => key.field("tlc", flag.as_bytes()),
                 TlcArg::Metadir(_) => key.field("metadir", b""),
                 TlcArg::Config(config) => {
-                    // TLC drops a `.cfg` it is given and adds one back
-                    let mut name = config.as_os_str().to_owned();
-                    if !name.as_encoded_bytes().ends_with(b".cfg") {
-                        name.push(".cfg");
-                    }
-                    let name = PathBuf::from(name);
-                    key.field(
-                        "config",
-                        name.file_name().unwrap_or_default().as_encoded_bytes(),
-                    );
+                    // handleParameters strips one .cfg before MonolithSpecExtractor.getConfig
+                    let raw = config
+                        .to_str()
+                        .ok_or_else(|| eyre!("non-UTF-8 config path"))?;
+                    let stem = raw.strip_suffix(".cfg").unwrap_or(raw);
+                    let name = if stem.ends_with(".tla") {
+                        // the extractor matches the embedded section by the supplied path
+                        key.field("embedded-config", stem.as_bytes());
+                        PathBuf::from(stem)
+                    } else {
+                        let name = PathBuf::from(format!("{stem}.cfg"));
+                        key.field(
+                            "config",
+                            name.file_name().unwrap_or_default().as_encoded_bytes(),
+                        );
+                        name
+                    };
                     // TLC looks a relative config up beside the spec, then in the library,
                     // so every file it could load by that name is keyed
                     let candidates = std::iter::once(invocation.resolve(&name)).chain(
@@ -724,11 +824,7 @@ impl TlcCache {
         key.field("spec", invocation.spec.as_bytes());
 
         key.field("dir", b"");
-        let stem = invocation
-            .spec
-            .strip_suffix(".tla")
-            .unwrap_or(&invocation.spec);
-        for (name, bytes) in top_level(&invocation.dir, |name| !is_tlc_trace_file(name, stem))? {
+        for (name, bytes) in top_level(&invocation.dir)? {
             // every file here, not only modules, as a config or data file can name a reader
             note_outside(
                 &mut reads_outside,
@@ -817,19 +913,24 @@ impl TlcCache {
             .map_err(|e| eyre!("{e}"))
     }
 
-    fn jar_digest(&self, jar: &Path) -> Result<[u8; 32]> {
+    fn jar(&self, jar: &Path) -> Result<Jar> {
         let stamp =
             Stamp::of(&fs::metadata(jar).wrap_err_with(|| format!("reading {}", jar.display()))?);
-        if let Some((seen, digest)) = self.memo().jars.get(jar)
+        if let Some((seen, contents)) = self.memo().jars.get(jar)
             && *seen == stamp
         {
-            return Ok(*digest);
+            return Ok(contents.clone());
         }
-        let digest: [u8; 32] =
-            Sha256::digest(fs::read(jar).wrap_err_with(|| format!("reading {}", jar.display()))?)
-                .into();
-        self.memo().jars.insert(jar.to_path_buf(), (stamp, digest));
-        Ok(digest)
+        let bytes = fs::read(jar)?;
+        let contents = Jar {
+            digest: Sha256::digest(&bytes).into(),
+            dependencies: manifest_dependencies(jar, &bytes)
+                .wrap_err_with(|| format!("reading the manifest of {}", jar.display()))?,
+        };
+        self.memo()
+            .jars
+            .insert(jar.to_path_buf(), (stamp, contents.clone()));
+        Ok(contents)
     }
 
     fn class_dir(&self, dir: &Path, inherited: bool) -> Result<ClassDir> {
@@ -1010,16 +1111,16 @@ impl KeyHasher {
     }
 }
 
-/// The regular files directly in `dir` whose names `keep` takes, sorted by name, with
+/// The regular files directly in `dir`, sorted by name, with
 /// their bytes
-fn top_level(dir: &Path, keep: impl Fn(&OsStr) -> bool) -> Result<Vec<(OsString, Vec<u8>)>> {
+fn top_level(dir: &Path) -> Result<Vec<(OsString, Vec<u8>)>> {
     let entries = fs::read_dir(dir).wrap_err_with(|| format!("reading {}", dir.display()))?;
     let mut files = Vec::new();
     for e in entries {
         let e = e?;
         let name = e.file_name();
         // `metadata` follows a symlink, as TLC opening the file does
-        if keep(&name) && fs::metadata(e.path()).is_ok_and(|m| m.is_file()) {
+        if fs::metadata(e.path()).is_ok_and(|m| m.is_file()) {
             files.push(name);
         }
     }
@@ -1032,29 +1133,6 @@ fn top_level(dir: &Path, keep: impl Fn(&OsStr) -> bool) -> Result<Vec<(OsString,
             Ok((name, bytes))
         })
         .collect()
-}
-
-fn has_ext(name: &OsStr, ext: &str) -> bool {
-    Path::new(name).extension().is_some_and(|x| x == ext)
-}
-
-/// The trace spec TLC writes beside root module `stem` after a violation,
-/// `<stem>_TTrace_<seconds>.tla` and its `.bin`, which no run reads
-fn is_tlc_trace_file(name: &OsStr, stem: &str) -> bool {
-    let name = name.to_string_lossy();
-    let Some(rest) = name
-        .strip_prefix(stem)
-        .and_then(|r| r.strip_prefix("_TTrace_"))
-    else {
-        return false;
-    };
-    let Some(digits) = rest
-        .strip_suffix(".tla")
-        .or_else(|| rest.strip_suffix(".bin"))
-    else {
-        return false;
-    };
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The operator a text names whose effect the key cannot hold: one of [`OUTSIDE_EFFECTS`]
@@ -1131,6 +1209,15 @@ mod tests {
 
     use super::*;
 
+    fn jar_bytes(manifest: &str) -> Vec<u8> {
+        use zip::{ZipWriter, write::SimpleFileOptions};
+        let mut jar = ZipWriter::new(Cursor::new(Vec::new()));
+        jar.start_file("META-INF/MANIFEST.MF", SimpleFileOptions::default())
+            .unwrap();
+        jar.write_all(manifest.as_bytes()).unwrap();
+        jar.finish().unwrap().into_inner()
+    }
+
     /// A model in a directory of its own, with a jar and a library directory
     struct Fixture {
         tmp: tempfile::TempDir,
@@ -1143,8 +1230,16 @@ mod tests {
             for d in ["spec", "lib", "tools", "store"] {
                 fs::create_dir_all(root.join(d)).unwrap();
             }
-            fs::write(root.join("tools/tla2tools.jar"), b"tla2tools bytes").unwrap();
-            fs::write(root.join("tools/deps.jar"), b"deps bytes").unwrap();
+            fs::write(
+                root.join("tools/tla2tools.jar"),
+                jar_bytes("Manifest-Version: 1.0\r\n\r\n"),
+            )
+            .unwrap();
+            fs::write(
+                root.join("tools/deps.jar"),
+                jar_bytes("Manifest-Version: 1.0\n\n"),
+            )
+            .unwrap();
             fs::write(
                 root.join("spec/Spec.tla"),
                 "---- MODULE Spec ----\nEXTENDS Helper\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
@@ -1328,12 +1423,16 @@ mod tests {
             b"---- MODULE Lib ----\nY == 2\n====\n",
             &mut || differs("a library module", key(&cache, &fx.invocation())),
         );
-        edit("tools/tla2tools.jar", b"other tla2tools bytes", &mut || {
-            differs("tla2tools.jar", key(&cache, &fx.invocation()))
-        });
-        edit("tools/deps.jar", b"other deps", &mut || {
-            differs("the CommunityModules jar", key(&cache, &fx.invocation()))
-        });
+        edit(
+            "tools/tla2tools.jar",
+            &jar_bytes("Main-Class: Main\n"),
+            &mut || differs("tla2tools.jar", key(&cache, &fx.invocation())),
+        );
+        edit(
+            "tools/deps.jar",
+            &jar_bytes("Main-Class: Other\n"),
+            &mut || differs("the CommunityModules jar", key(&cache, &fx.invocation())),
+        );
 
         let mut inv = fx.invocation();
         inv.tlc.push(TlcArg::Flag("-continue".into()));
@@ -1366,14 +1465,6 @@ mod tests {
         assert!(cache.key(&inv).is_err(), "two configs");
         inv.tlc.retain(|a| !matches!(a, TlcArg::Config(_)));
         assert!(cache.key(&inv).is_err(), "no config");
-        fs::write(fx.path("spec/Spec_TTrace_1700000000.tla"), b"trace").unwrap();
-        fs::create_dir_all(fx.path("spec/states")).unwrap();
-        assert_eq!(
-            key(&cache, &fx.invocation()),
-            base,
-            "TLC's own trace files are not inputs"
-        );
-
         // paths the JVM resolves against the run's directory are read there too
         let mut inv = fx.invocation();
         inv.classpath = vec!["../tools/tla2tools.jar".into(), "../tools/deps.jar".into()];
@@ -1456,7 +1547,10 @@ mod tests {
         run_counted(&cache, &inv, &calls, exited(0, "live"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        for flag in REFUSED_TLC_FLAGS {
+        for flag in REFUSED_TLC_FLAGS
+            .into_iter()
+            .chain(["-LOADtrace", "-DumpTRACE"])
+        {
             let mut inv = fx.invocation();
             inv.tlc.push(TlcArg::Flag(flag.into()));
             inv.tlc.push(TlcArg::Flag("out".into()));
@@ -1553,6 +1647,155 @@ mod tests {
             cache.key(&inherited).unwrap(),
             Keyed::Uncacheable(_)
         ));
+    }
+
+    #[test]
+    fn a_library_override_and_its_resources_are_inputs() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        for name in [
+            "Lib.class",
+            "nested/Helper.class",
+            "META-INF/services/Overrides",
+            "tla2sany/StandardModules/Std.tla",
+        ] {
+            let path = fx.path("lib").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "old").unwrap();
+            let before = key(&cache, &fx.invocation());
+            fs::write(&path, "replacement").unwrap();
+            assert_ne!(key(&cache, &fx.invocation()), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn manifest_dependencies_are_transitive_and_rechecked_on_memo_hits() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let inv = fx.invocation();
+        let nested = fx.path("tools/sub dir");
+        fs::create_dir(&nested).unwrap();
+        fs::write(
+            &inv.classpath[0],
+            jar_bytes("Manifest-Version: 1.0\r\ncLaSs-PaTh: sub%20dir/dep\r\n endency.jar\r\n\r\n"),
+        )
+        .unwrap();
+        let classes = fx.path("classes");
+        fs::create_dir(&classes).unwrap();
+        let url = Url::from_directory_path(&classes).unwrap();
+        fs::write(
+            nested.join("dependency.jar"),
+            jar_bytes(&format!("Class-Path: ../tla2tools.jar other.jar {url}\n\n")),
+        )
+        .unwrap();
+        let missing = key(&cache, &inv);
+        let other = nested.join("other.jar");
+        fs::write(&other, jar_bytes("Manifest-Version: 1.0\n")).unwrap();
+        let found = key(&cache, &inv);
+        assert_ne!(missing, found);
+        fs::write(
+            &other,
+            jar_bytes("Manifest-Version: 1.0\nMain-Class: Test\n"),
+        )
+        .unwrap();
+        let edited = key(&cache, &inv);
+        assert_ne!(found, edited);
+        fs::write(classes.join("Helper.class"), "changed").unwrap();
+        assert_ne!(edited, key(&cache, &inv));
+        let mut linked = inv.clone();
+        linked.classpath[0] = fx.path("alias.jar");
+        std::os::unix::fs::symlink(&inv.classpath[0], &linked.classpath[0]).unwrap();
+        assert_eq!(key(&cache, &linked), key(&cache, &inv));
+    }
+
+    #[test]
+    fn embedded_config_uses_the_module_not_a_cfg_sidecar() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        let mut inv = fx.invocation();
+        fs::create_dir(fx.path("spec/sub")).unwrap();
+        let path = fx.path("spec/sub/Case.tla");
+        fs::write(fx.path("spec/sub/Case.tla.cfg"), "unchanged").unwrap();
+        fs::write(&path, "---- CONFIG sub/Case ----\nINIT Init\n====\n").unwrap();
+        inv.tlc[4] = TlcArg::Config("sub/Case.tla".into());
+        let before = key(&cache, &inv);
+        fs::write(&path, "---- CONFIG sub/Case ----\nINIT Other\n====\n").unwrap();
+        let after = key(&cache, &inv);
+        assert_ne!(before, after);
+        inv.tlc[4] = TlcArg::Config("sub/Case.tla.cfg".into());
+        assert_eq!(after, key(&cache, &inv));
+    }
+
+    #[test]
+    fn inherited_jvm_options_disable_reuse() {
+        // isolate the environment from other tests in this process
+        if let Some(name) = std::env::var_os("WARPSPEC_TEST_JVM_OPTION") {
+            let fx = Fixture::new();
+            let mut inv = fx.invocation();
+            inv.env = ModelEnv::Inherited;
+            assert!(
+                matches!(fx.cache(Reads::Use).key(&inv).unwrap(), Keyed::Uncacheable(why) if why.contains(name.to_str().unwrap()))
+            );
+            return;
+        }
+        for name in JVM_OPTION_VARS {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            for other in JVM_OPTION_VARS {
+                cmd.env_remove(other);
+            }
+            let output = cmd
+                .env("WARPSPEC_TEST_JVM_OPTION", name)
+                .env(name, "-DTLA-Library=/shared")
+                .args([
+                    "--exact",
+                    "tlc_cache::tests::inherited_jvm_options_disable_reuse",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jvm_environment_options_disable_reuse() {
+        let fx = Fixture::new();
+        let cache = fx.cache(Reads::Use);
+        for name in JVM_OPTION_VARS {
+            let mut inv = fx.invocation();
+            inv.env = ModelEnv::Exactly(vec![(name.into(), "-DTLA-Library=/shared".into())]);
+            assert!(
+                matches!(cache.key(&inv).unwrap(), Keyed::Uncacheable(why) if why.contains(name))
+            );
+            inv.env = ModelEnv::Exactly(vec![(name.into(), "".into())]);
+            assert!(matches!(cache.key(&inv).unwrap(), Keyed::Cacheable(_)));
+        }
+    }
+
+    #[test]
+    fn only_models_independent_of_the_installation_share_results() {
+        let a = Fixture::new();
+        let b = Fixture::new();
+        let cache = a.cache(Reads::Use);
+        let calls = AtomicUsize::new(0);
+        run_counted(&cache, &a.invocation(), &calls, exited(0, "first"));
+        let hit = run_counted(&cache, &b.invocation(), &calls, exited(12, "second"));
+        assert_eq!(exited_output(&hit).stdout, "first");
+        for fx in [&a, &b] {
+            fs::write(
+                fx.path("spec/Helper.tla"),
+                r#"Path == TLCGet("config").install"#,
+            )
+            .unwrap();
+            assert!(
+                matches!(cache.key(&fx.invocation()).unwrap(), Keyed::Uncacheable(why) if why.contains("TLCGet"))
+            );
+            run_counted(&cache, &fx.invocation(), &calls, exited(0, "live"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -1771,14 +2014,28 @@ mod tests {
     }
 
     #[test]
-    fn only_tlcs_own_trace_files_leave_the_key() {
+    fn trace_names_do_not_exclude_user_modules() {
         let fx = Fixture::new();
         let cache = fx.cache(Reads::Use);
+        fs::write(
+            fx.path("spec/Spec.tla"),
+            "---- MODULE Spec ----\nEXTENDS Spec_TTrace_123\n====\n",
+        )
+        .unwrap();
+        let module = fx.path("spec/Spec_TTrace_123.tla");
+        fs::write(
+            &module,
+            "---- MODULE Spec_TTrace_123 ----\nSafe == TRUE\n====\n",
+        )
+        .unwrap();
+        let before = key(&cache, &fx.invocation());
+        fs::write(
+            &module,
+            "---- MODULE Spec_TTrace_123 ----\nSafe == FALSE\n====\n",
+        )
+        .unwrap();
         let base = key(&cache, &fx.invocation());
-        for ignored in ["Spec_TTrace_1700000000.tla", "Spec_TTrace_1700000000.bin"] {
-            fs::write(fx.path("spec").join(ignored), b"trace").unwrap();
-            assert_eq!(key(&cache, &fx.invocation()), base, "{ignored}");
-        }
+        assert_ne!(base, before);
         for kept in [
             "Helper_TTrace_Lib.tla",
             "Spec_TTrace_Lib.tla",

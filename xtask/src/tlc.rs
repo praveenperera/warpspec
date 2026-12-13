@@ -593,7 +593,7 @@ fn examples_oracle(root: &RepoRoot, args: &OracleArgs) -> Result<()> {
                         break;
                     };
 
-                    let result = oracle_run(root, examples, out, model, args);
+                    let result = oracle_run(root, examples, out, model, args, run_with_limit);
                     if tx.send((index, result)).is_err() {
                         break;
                     }
@@ -634,16 +634,10 @@ fn oracle_run(
     out: &Path,
     model: &ExampleModel,
     args: &OracleSettings,
+    live: impl FnOnce(Command, Duration) -> Result<LiveRun>,
 ) -> Result<String> {
     let slug = oracle_slug(&model.cfg);
     let log = out.join(format!("{slug}-w1.log"));
-    if log.is_file() {
-        let text = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
-        if OracleLog::classify(&text) == OracleLog::Finished {
-            return Ok(format!("{}: cached", model.cfg));
-        }
-    }
-
     let spec = examples.join(&model.spec);
     let tools = root.join("tools");
     let mut jvm = vec![
@@ -678,7 +672,7 @@ fn oracle_run(
     let timeout = args.timeout;
     let served = args.cache.run(
         &invocation,
-        |cmd| run_with_limit(cmd, Duration::from_secs(timeout)),
+        |cmd| live(cmd, Duration::from_secs(timeout)),
         |out| OracleLog::classify(&universal_newlines(&out.both())) == OracleLog::Finished,
     )?;
     let text = match served.outcome {
@@ -757,6 +751,47 @@ fn run_with_limit(mut cmd: Command, limit: Duration) -> Result<LiveRun> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_examples_log_cannot_skip_a_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = RepoRoot::resolve(Some(tmp.path().to_owned())).unwrap();
+        let args = OracleSettings {
+            cfgs: None,
+            jobs: NonZeroUsize::MIN,
+            timeout: 10,
+            heap: "1g".into(),
+            cache: TlcCache::new(tlc_cache::CacheSettings {
+                dir: root.join("store"),
+                reads: tlc_cache::Reads::Refresh,
+            }),
+        };
+        let model = ExampleModel {
+            spec: "Spec.tla".into(),
+            cfg: "Spec.cfg".into(),
+            action_composition: false,
+        };
+        let log = root.join("spec-w1.log");
+        fs::write(
+            &log,
+            "13 states generated, 7 distinct states found, 0 states left on queue.\n",
+        )
+        .unwrap();
+        let result = oracle_run(&root, root.path(), root.path(), &model, &args, |_, _| {
+            Ok(LiveRun::Exited {
+                exit_code: Some(12),
+                stdout: "Error: Invariant Safe is violated.\n".into(),
+                stderr: String::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(result, "Spec.cfg: Error: Invariant Safe is violated.");
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .ends_with("Error: Invariant Safe is violated.\n")
+        );
+    }
 
     #[test]
     fn cfg_stem_matches_basename_suffix_strip() {
