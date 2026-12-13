@@ -108,7 +108,7 @@ fn random_wrapper_materializes_only_the_requested_entries() {
 EXTENDS Naturals, Randomization, TLC, Sequences
 VARIABLE x
 Draw(k, n, s) == Print(k, {{}})
-Init == x = <<Len(TestRandomSetOfSubsets(5, 0, {})), TestRandomSetOfSubsets(1, 0, {})[1]>>
+Init == x = <<(LET t == TestRandomSetOfSubsets(5, 0, {}) IN Len(t)), TestRandomSetOfSubsets(1, 0, {})[1]>>
 Next == UNCHANGED x
 Inv == x = <<5, 1>>
 ====
@@ -134,5 +134,60 @@ Inv == x = <<5, 1>>
             ],
             "{backend}: {out}"
         );
+    }
+}
+
+#[test]
+fn sequence_callback_and_source_body_each_evaluate_the_argument_once() {
+    use crate::support::{BACKENDS, tlc, write_spec};
+    let spec = r#"---- MODULE M ----
+EXTENDS SequencesExt, TLC
+VARIABLE x
+Init == x = ReplaceFirstSubSeq(<<1>>, <<1>>, <<Print(7, 1)>>)
+Next == UNCHANGED x
+Inv == x = <<1>>
+====
+"#;
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", spec, CFG);
+        let (code, out) = tlc(dir.path(), backend, &["M"]);
+        assert_eq!(code, Some(0), "{backend}: {out}");
+        assert!(
+            out.contains("2 states generated, 1 distinct"),
+            "{backend}: {out}"
+        );
+        assert_eq!(
+            out.lines().filter(|line| *line == "7  1").count(),
+            2,
+            "{backend}: {out}"
+        );
+    }
+}
+
+#[test]
+fn svg_wrapper_writes_an_unused_constant_at_startup() {
+    use crate::support::{BACKENDS, tlc, write_spec};
+    let spec = r#"---- MODULE M ----
+EXTENDS SVG
+VARIABLE x
+Frame == SVGSerialize(Svg(<<>>, [width |-> "10"]), "f_", 1)
+Init == x = 1
+Next == UNCHANGED x
+Inv == x = 1
+====
+"#;
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let dir = tempfile::tempdir().unwrap();
+        write_spec(dir.path(), "M", spec, CFG);
+        let (code, out) = tlc(dir.path(), backend, &["M"]);
+        assert_eq!(code, Some(0), "{backend}: {out}");
+        assert!(
+            out.contains("2 states generated, 1 distinct"),
+            "{backend}: {out}"
+        );
+        let svg = std::fs::read_to_string(dir.path().join("f_001.svg"))
+            .unwrap_or_else(|e| panic!("{backend}: {e}: {out}"));
+        assert_eq!(svg, "<svg width='10'></svg>", "{backend}: {out}");
     }
 }

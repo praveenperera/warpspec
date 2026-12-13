@@ -900,8 +900,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `"digraph MyGraph {"`, then each node `n \in G.node` as `{fp64(n)}[label={VL(n)}];`,
-    /// Builds the graph text in the order used by GraphViz
+    /// Builds GraphViz text with `"digraph MyGraph {"`, then each node `n \in G.node` as `{fp64(n)}[label={VL(n)}];`,
     /// then each edge `<<u, v>> \in G.edge` as `{fp64(u)}->{fp64(v)}[label={EL(e)}];`, then `"}"`.
     fn dot_di_graph(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let g = self.eval(&args[0], env, cx)?;

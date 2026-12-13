@@ -452,7 +452,17 @@ impl<'p> Machine<'p> {
         };
         let vals = args
             .iter()
-            .map(|a| self.eval(a, env, cx))
+            .map(|a| {
+                // Java evaluates the caller's expressions before TLC creates the
+                // source body's LazyValues, so leave the parameter memos untouched
+                if fallback.is_some()
+                    && let Expr::Local(slot) = a
+                    && let Binding::Arg(expr, outer, _) = lookup(env, *slot).0
+                {
+                    return self.eval(expr, outer, cx);
+                }
+                self.eval(a, env, cx)
+            })
             .collect::<R<Vec<Value>>>()?;
         match (op, vals.as_slice()) {
             (

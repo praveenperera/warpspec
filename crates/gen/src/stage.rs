@@ -20337,7 +20337,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 // one non-string guarantees Java returns null even when another input varies
                 if values.iter().flatten().any(|v| !matches!(v, CV::Str(_))) {
-                    return self.ev(cx, env, body);
+                    // TLC creates fresh LazyValues for the source body after Java
+                    // evaluates the arguments. Only its first use repeats each effect
+                    let mut scope = env.clone();
+                    for param in [r, s, t] {
+                        if let Ast::Ident(p) = param
+                            && let Some(Bind::Lazy(expr, outer, _)) = lookup(env, p)
+                        {
+                            scope = bind(
+                                &scope,
+                                p,
+                                Bind::Lazy(
+                                    expr,
+                                    outer.clone(),
+                                    LazyFrom::CallArg(Rc::new(RefCell::new(None))),
+                                ),
+                            );
+                        }
+                    }
+                    return self.ev(cx, &scope, body);
                 }
                 if let [Some(CV::Str(r)), Some(CV::Str(s)), Some(CV::Str(t))] = values.as_slice() {
                     let result = replace_string(id, r, s, t)
