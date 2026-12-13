@@ -731,6 +731,13 @@ pub struct Cutoff {
 }
 
 impl Cutoff {
+    /// Replaces the model-wide Init counts with the prefix the search actually reached
+    pub(crate) fn write_initial_counts(self, summary: &mut Value) {
+        summary["init_generated"] = json!(self.generated);
+        summary["init"] = json!(self.distinct);
+        summary["queue"] = json!(self.distinct);
+    }
+
     /// The runner's `stopped_bfs`: TLC's totals after an error inside Init, at depth 1 with
     /// the distinct states on the queue and no count of initial states, as Init never finished.
     pub fn stopped_bfs(self) -> Value {

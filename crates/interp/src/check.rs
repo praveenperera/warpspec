@@ -2727,15 +2727,9 @@ impl<'m, 'p> Search<'m, 'p> {
     /// The search, its counts left where it stopped
     fn search(&mut self, progress: &mut dyn FnMut(Progress)) -> R<(Verdict, Option<Trace>)> {
         let r = self.levels(progress);
-        // TLC prints no totals for a violation on an initial state, where the depth is 0 as
+        // an initial invariant violation has no totals and keeps depth zero, as
         // the compiled pipeline reports it
-        let at_init = matches!(
-            r,
-            Ok((
-                Verdict::Violated { .. } | Verdict::PropertyViolated { .. },
-                _
-            ))
-        ) && self.stats.init.is_none();
+        let at_init = matches!(r, Ok((Verdict::Violated { .. }, _))) && self.stats.init.is_none();
         self.stats.depth = if at_init { 0 } else { self.depth() };
         r
     }

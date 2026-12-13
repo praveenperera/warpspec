@@ -1184,6 +1184,11 @@ fn init_atom_overflow<P: Spec>(item: crate::init_order::Item, code: u32) -> Resu
 /// summary, which `report` builds from TLC's counts there and the status; when `text` asks
 /// for it, the failing state's trace goes there and into the summary
 pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>, report: impl FnOnce(Cutoff, Value) -> Value) -> Result<Option<Value>> {
+    let report = |cut: Cutoff, status| {
+        let mut out = report(cut, status);
+        cut.write_initial_counts(&mut out);
+        out
+    };
     let live = &P::meta().live;
     // the state TLC reports with its failure: the JSON's `trace`, and the text TLC prints
     let shown = |text: Option<&mut Option<String>>, out: &mut Value, rendered: Result<trace::Rendered>| {

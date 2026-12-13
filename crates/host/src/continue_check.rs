@@ -684,6 +684,9 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
         }
     }
     let mut out = summary::<P>("cpu", &tot, secs, extra);
+    if matches!(end, InitEnd::Fatal(_) | InitEnd::Raised(_)) {
+        crate::check_order::Cutoff { generated: tot.gen_all, distinct: tot.distinct }.write_initial_counts(&mut out);
+    }
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
     if !sites.is_empty() {

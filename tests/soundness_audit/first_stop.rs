@@ -1291,7 +1291,7 @@ fn interrupted_init_counts_only_the_states_reached() {
     let spec = r#"---- MODULE PartialInit ----
 EXTENDS Naturals
 VARIABLE x
-Init == x \in {0, 1}
+Init == x \in {0, 1, 2}
 Next == x' = x
 Inv1 == x /= 0
 Inv2 == IF x = 1 THEN 1 \div 0 = 0 ELSE TRUE
@@ -1323,6 +1323,10 @@ Prop == x = 0
             assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
             assert_eq!(v["stats"]["init_generated"], 2, "{backend}: {v}");
             assert_eq!(v["stats"]["distinct"], 2, "{backend}: {v}");
+            assert_eq!(v["stats"]["init"], 2, "{backend}: {v}");
+            assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
+            assert_eq!(v["stats"]["queue"], 2, "{backend}: {v}");
+            assert_eq!(v["stats"]["depth"], 1, "{backend}: {v}");
             if exit == 75 {
                 assert_eq!(v["violations"].as_array().unwrap().len(), 2, "{v}");
                 assert_eq!(v["violations"][0]["trace"][0]["vars"]["x"], 0);

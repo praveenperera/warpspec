@@ -3870,7 +3870,10 @@ fn stats_of(v: &Value) -> Option<Stats> {
             d => d,
         },
         search: SearchStats {
-            queue: 0,
+            queue: match v.get("queue") {
+                Some(queue) => queue.as_u64()?,
+                None => 0,
+            },
             init: InitTotals {
                 distinct: init,
                 generated: u("init_generated")?,

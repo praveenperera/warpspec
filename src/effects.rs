@@ -98,7 +98,7 @@ impl warpspec_interp::EffectObserver for CheckEffects {
                 _ => {
                     ledger.record(event);
                     if startup && ledger.cannot_replay_reads() {
-                        return Err("a speculative startup cannot replay this observation".into());
+                        return Err("a speculative check cannot replay its startup reads".into());
                     }
                 }
             }

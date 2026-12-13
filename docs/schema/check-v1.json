@@ -286,7 +286,7 @@
         "init": { "$ref": "#/$defs/count" },
         "init_generated": {
           "$ref": "#/$defs/count",
-          "description": "Every state Init generated, repeats and pruned ones included"
+          "description": "Every state Init generated up to the stop, including repeats and pruned states"
         },
         "queue": { "$ref": "#/$defs/count", "description": "States left on the BFS queue when the search ended" },
         "widest_level": { "$ref": "#/$defs/count" },
