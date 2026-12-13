@@ -323,6 +323,14 @@ impl Draft {
         self.trace_text = None;
     }
 
+    /// Drops the path and the information needed to render it when the verdict is discarded
+    fn discard_formatted_trace(&mut self) {
+        self.clear_trace();
+        self.trace_bare_end = false;
+        self.view_error = None;
+        self.alias = None;
+    }
+
     /// Drops every trace the report would show, the verdict's own and those of the failures a
     /// continued search found, once nothing after the search reads them
     pub fn hide_traces(&mut self, verdict: &mut Verdict) {
@@ -365,7 +373,7 @@ impl Draft {
         let reported = verdict.reported();
         match reported.as_ref() {
             Verdict::Stopped(stop) => {
-                self.clear_trace();
+                self.discard_formatted_trace();
                 if stop.kind != crate::outcome::StopKind::Capacity {
                     self.prints.truncate(self.startup_prints);
                 }
@@ -394,10 +402,7 @@ impl Draft {
         // only the typed fields below can describe a partial search
         self.runner = None;
         self.init_replay = 0;
-        self.trace_bare_end = false;
         self.rebuild = None;
-        self.view_error = None;
-        self.alias = None;
         self.trace_dumps.clear();
         self.stopped_dfid = None;
         if self
@@ -424,15 +429,12 @@ impl Draft {
     /// Drops the public verdict-derived outputs (traces, the rebuild and VIEW errors, stop
     /// totals, alias and postcondition reports, trace dumps) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
     pub fn clear_verdict_outputs(&mut self) {
-        self.clear_trace();
-        self.trace_bare_end = false;
+        self.discard_formatted_trace();
         self.rebuild = None;
         self.then_deadlocked = false;
-        self.view_error = None;
         self.stopped_bfs = None;
         self.init_diagnostic = None;
         self.init_replay = 0;
-        self.alias = None;
         self.postcondition = None;
         self.trace_dumps.clear();
     }
@@ -1639,10 +1641,16 @@ mod tests {
                 "violations": [{"name":"Late"}], "distinct": 600, "trace": [{"state":1}],
                 "checkpoint": {"dir":"pending"}, "simulation": {"states_generated":1}
             }));
+            draft.alias = Some(crate::alias::AliasReport {
+                name: "Display".into(),
+                ..Default::default()
+            });
+            draft.trace_bare_end = true;
             draft.set_startup_prints(vec!["startup".into()]);
             draft.prints.push("search".into());
             draft.close_stop(&mut Verdict::Stopped(Stop::new(kind, "stopped")));
             assert_eq!(draft.runner, None);
+            assert!(draft.alias.is_none() && !draft.trace_bare_end);
             if kind == StopKind::Capacity {
                 assert_eq!(draft.prints, ["startup", "search"]);
             } else {
@@ -1653,11 +1661,26 @@ mod tests {
 
     #[test]
     fn encoding_limit_keeps_the_path_and_prints_without_the_runner() {
+        use super::ViewError;
+        use crate::alias::AliasReport;
         use crate::outcome::OverflowSite;
+        use std::num::NonZeroUsize;
 
         let mut draft = Draft::new(None);
-        let path = serde_json::json!([{"state":1}]);
+        let path = serde_json::json!([{"state":1},{"state":2}]);
         draft.trace = Some(path.clone());
+        let alias = AliasReport {
+            name: "Display".into(),
+            error: Some("failed".into()),
+            warnings: Vec::new(),
+        };
+        let view_error = ViewError {
+            state: NonZeroUsize::MIN,
+            message: "undefined".into(),
+        };
+        draft.alias = Some(alias.clone());
+        draft.view_error = Some(view_error.clone());
+        draft.trace_bare_end = true;
         draft.runner = Some(serde_json::json!({"trace":path, "violation":{"name":"Late"}}));
         draft.prints.push("search".into());
         draft.close_stop(&mut Verdict::EncodingLimit(OverflowSite::Invariant(
@@ -1665,6 +1688,9 @@ mod tests {
         )));
         assert_eq!(draft.runner, None);
         assert_eq!(draft.trace, Some(path));
+        assert_eq!(draft.alias, Some(alias));
+        assert_eq!(draft.view_error, Some(view_error));
+        assert!(draft.trace_bare_end);
         assert_eq!(draft.prints, ["search"]);
     }
 

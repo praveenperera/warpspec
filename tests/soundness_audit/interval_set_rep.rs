@@ -1662,6 +1662,7 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
                 assert_eq!(totals["generated"], generated, "{at}");
                 assert_eq!(totals["queue"], queue, "{at}");
                 if !matches!(answer, Exit(..)) {
+                    assert_eq!(v["prints"], serde_json::json!([]), "{at}");
                     for k in ["violations", "stats", "postcondition", "auto_widen"] {
                         assert!(v[k].is_null(), "{at}");
                     }
