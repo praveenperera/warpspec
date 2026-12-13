@@ -162,6 +162,8 @@ pub struct Run {
     pub finite_trace: bool,
     /// With `-continue`: each violated invariant, and `deadlock`, with its shortest trace
     pub violations: Option<BTreeMap<String, u64>>,
+    /// A continued search stopped before it could report the full violation list
+    pub(super) before_stop: Option<Vec<String>>,
     /// The message behind the outcome, on one line
     pub detail: String,
     /// The CPU backend warpspec's report names
@@ -189,6 +191,7 @@ impl Run {
             trace: None,
             finite_trace: false,
             violations: None,
+            before_stop: None,
             detail: detail.into(),
             backend: None,
             model_dir: None,
@@ -567,7 +570,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         {
             last.1 = last.1.max(c[1].parse().unwrap_or(0));
         }
-        if mode == TlcMode::Continue && errors.len() > before {
+        if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) && errors.len() > before {
             starts.push(offset);
         }
         offset += raw.len();
@@ -662,6 +665,25 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
             run.continued_traces
                 .entry(name.clone())
                 .or_insert_with(|| Evidence::tlc(&out[range[0]..range[1]], code));
+        }
+        if run.outcome == Outcome::Deadlock {
+            run.before_stop = Some(
+                errors
+                    .iter()
+                    .take_while(|(name, _, _)| name != "deadlock")
+                    .map(|(name, _, _)| name.clone())
+                    .collect(),
+            );
+            run.trace = errors
+                .iter()
+                .find(|(name, _, _)| name == "deadlock")
+                .map(|(_, n, _)| *n);
+            run.finite_trace = true;
+            run.evidence = run
+                .continued_traces
+                .get("deadlock")
+                .cloned()
+                .unwrap_or_default();
         }
         let mut map = BTreeMap::new();
         for (name, n, _) in errors {
@@ -853,7 +875,7 @@ fn model_dirs(models: &Path) -> Result<std::collections::HashSet<std::ffi::OsStr
 struct Report {
     result: String,
     exit_code: i32,
-    stats: Option<ReportStats>,
+    invariants_before_stop: Option<Vec<String>>,
     violation: Option<ReportViolation>,
     error: Option<ReportError>,
     violations: Option<Vec<Found>>,
@@ -985,11 +1007,29 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     }
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
-    run.evidence = match Evidence::warpspec(raw, &raw["stats"]) {
+    run.before_stop = report.invariants_before_stop;
+    let totals = if run.before_stop.is_some() {
+        match (&raw["compiled_bfs"], &raw["stopped_bfs"]) {
+            (v @ Value::Object(_), Value::Null) | (Value::Null, v @ Value::Object(_)) => v,
+            _ => {
+                return Run::new(
+                    Outcome::Fault,
+                    "missing or ambiguous interrupted search counts",
+                );
+            }
+        }
+    } else {
+        &raw["stats"]
+    };
+    run.evidence = match Evidence::warpspec(raw, totals) {
         Ok(evidence) => evidence,
         Err(detail) => return Run::new(Outcome::Fault, detail),
     };
-    run.stats = report.stats.map(|s| Stats {
+    let counts = match Option::<ReportStats>::deserialize(totals) {
+        Ok(counts) => counts,
+        Err(e) => return Run::new(Outcome::Fault, format!("invalid search counts: {e}")),
+    };
+    run.stats = counts.map(|s| Stats {
         distinct: s.distinct,
         generated: s.generated,
         depth: run.evidence.depth,

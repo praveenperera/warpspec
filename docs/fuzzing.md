@@ -221,7 +221,7 @@ Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `s
 | `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states |
 | `jit`, `interp` | TLC | `--cpu-backend jit` or `--cpu-backend interp` | same as `bfs` |
 | `cold-auto` | TLC | default backend with one thread, tier 0 enabled and an empty cache | same as `bfs` |
-| `continue-deadlock` | TLC `-continue` | `check --continue` | counts and shortest trace for each invariant and deadlock. The native command ranks an invariant above a deadlock |
+| `continue-deadlock` | TLC `-continue` | `check --continue` | verdict, counts, depth, deadlock trace and the invariants reported before the deadlock |
 | `continue-tlc` | TLC `-continue` | `tlc -continue` | TLC's final verdict, counts and shortest traces |
 | `simulate`, `generate` | TLC `-simulate` or `-generate` | `warpspec tlc` with the same options | verdict, generated count and ordered counterexample states |
 

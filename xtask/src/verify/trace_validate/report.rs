@@ -282,12 +282,13 @@ fn safety_trace(
 fn parse_safety(report: &Value, witness: Witness) -> Result<Parsed, String> {
     let what = witness.to_string();
     let safety = witness.is_safety();
+    let search = if field(report, "invariants_before_stop").is_some_and(Value::is_array) {
+        Search::Continue
+    } else {
+        Search::FirstFailure
+    };
     Ok(
-        match safety_trace(
-            field(report, "trace"),
-            witness.clone(),
-            Search::FirstFailure,
-        )? {
+        match safety_trace(field(report, "trace"), witness.clone(), search)? {
             Some(t) => Parsed::Counterexamples(vec![Counterexample::Safety(t)]),
             None if safety => Parsed::UntracedSafety(witness, format!("{what} without a trace")),
             None => Parsed::NoTrace(format!("{what} without a trace")),

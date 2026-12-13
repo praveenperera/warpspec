@@ -449,7 +449,7 @@ impl<'a> Session<'a> {
     /// Runs one check
     pub fn check(&mut self, check: Check) -> Result<CheckResult> {
         let rules = Rules::for_check(check);
-        let mut reference = match check.mode().reference {
+        let reference = match check.mode().reference {
             Reference::TlcBfs => self.tlc(TlcMode::Bfs)?,
             Reference::WarpspecBfs => self.ws(WsMode::Bfs)?,
             Reference::TlcContinue => self.tlc(TlcMode::Continue)?,
@@ -458,17 +458,6 @@ impl<'a> Session<'a> {
             Reference::TlcSimulate => self.tlc(TlcMode::Walk(Walk::Simulate))?,
             Reference::TlcGenerate => self.tlc(TlcMode::Walk(Walk::Generate))?,
         };
-        // check --continue ranks an invariant above a deadlock, while tlc -continue
-        // exits on the deadlock. Both must still report the complete violation map
-        if check == Check::ContinueDeadlock
-            && reference.outcome == Outcome::Deadlock
-            && let Some(name) = reference
-                .violations
-                .as_ref()
-                .and_then(|v| v.keys().find(|n| *n != "deadlock"))
-        {
-            reference.outcome = Outcome::Invariant(name.clone());
-        }
         let ws = self.ws(ws_mode(check, self.dfid))?;
         let mut result = compare(check, &rules, &reference, &ws);
         // TLC and warpspec may meet different invariants violated at the same depth first;
@@ -732,7 +721,10 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
                 format!("finite: {}", reference.finite_trace),
                 format!("finite: {}", ws.finite_trace),
             ));
-        } else if rules.trace && reference.finite_trace && !walk {
+        } else if (rules.trace || (rules.violations && reference.outcome == Outcome::Deadlock))
+            && reference.finite_trace
+            && !walk
+        {
             if reference.trace.is_none()
                 || reference.trace != ws.trace
                 || reference.trace != Some(reference.evidence.trace_len() as u64)
@@ -745,7 +737,15 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     }
     // a run stopped before its search lists no violations, as TLC's lists none
     let listed = |r: &Run| r.violations.clone().unwrap_or_default();
-    if rules.violations && listed(reference) != listed(ws) {
+    if check == Check::ContinueDeadlock && reference.outcome == Outcome::Deadlock {
+        if reference.before_stop != ws.before_stop {
+            out.push(mismatch(
+                Field::Violations,
+                format!("{:?}", reference.before_stop),
+                format!("{:?}", ws.before_stop),
+            ));
+        }
+    } else if rules.violations && listed(reference) != listed(ws) {
         out.push(mismatch(
             Field::Violations,
             format!("{:?}", reference.violations),
@@ -2111,6 +2111,48 @@ mod tests {
             };
             assert_eq!(mismatches[0].field, Field::Fault);
             assert_eq!(mismatches[0].reference, "the runner crashed");
+        }
+    }
+
+    #[test]
+    fn continued_deadlock_checks_the_stop_and_the_path_past_an_invariant() {
+        use crate::fuzz::oracle::{parse_tlc, parse_warpspec};
+
+        let reference = parse_tlc(
+            "Error: Invariant Low is violated.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n\
+             Error: Deadlock reached.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\nState 3: <Next>\nx = 2\n\n\
+             3 states generated, 3 distinct states found, 0 states left on queue.\n\
+             The depth of the complete state graph search is 3.\n",
+            Some(11),
+            TlcMode::ContinueDeadlock,
+        );
+        let report = json!({
+            "result":"deadlock","exit_code":11,"cpu_backend":"rustc",
+            "compiled_bfs":{"generated":3,"distinct":3,"depth":3},
+            "invariants_before_stop":["Low"],
+            "trace":[{"action":"Initial predicate","tla":{"x":"0"}},
+                     {"action":"Next","tla":{"x":"1"}},
+                     {"action":"Next","tla":{"x":"2"}}]
+        });
+        let check = |report: &serde_json::Value| {
+            let ws = parse_warpspec(&report.to_string(), Some(11), CpuBackend::Rustc);
+            let mode = Check::ContinueDeadlock;
+            compare(mode, &Rules::for_check(mode), &reference, &ws)
+        };
+        assert_eq!(check(&report), CheckResult::Agree);
+        for (path, value, field) in [
+            ("/compiled_bfs/depth", json!(null), Field::Depth),
+            ("/invariants_before_stop", json!([]), Field::Violations),
+            ("/trace/1/tla/x", json!("7"), Field::Trace),
+        ] {
+            let mut broken = report.clone();
+            *broken.pointer_mut(path).unwrap() = value;
+            let CheckResult::Mismatch { mismatches } = check(&broken) else {
+                panic!("accepted {path}")
+            };
+            assert_eq!(mismatches[0].field, field);
         }
     }
 
