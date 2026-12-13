@@ -1011,6 +1011,13 @@ fn compile_staged(
                     .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
                 // the simulation worker walks concrete states without fingerprinting them
                 if args.simulate_depth.is_some() {
+                    // LiveCheck.checkTrace fingerprints the completed walk, while the
+                    // host's simulation checker compares concrete states
+                    if !live.temporal.is_empty() {
+                        bail!(
+                            "SYMMETRY {n} with temporal PROPERTIES in simulation is not supported: TLC fingerprints the trace under symmetry (--skip-liveness checks safety only)"
+                        );
+                    }
                     None
                 } else {
                     let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;

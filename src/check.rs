@@ -1117,9 +1117,9 @@ fn unsettled_error_class(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
         Stop::new(
             StopKind::Runner,
             format!(
-                "{what} raised a TLC evaluation error whose class (core exit 75 vs \
-                 standard-module exit 255) could not be settled, so the check stops rather than \
-                 guess TLC's exit code"
+                "{what} encountered an evaluation error. TLC's evaluation order may affect \
+                 whether it raises the error or which exit code it returns (core exit 75 vs \
+                 standard-module exit 255), so the check stops rather than guess TLC's exit code"
             ),
         )
         .with_hint("check this spec with --cpu-backend interp, or with TLC"),

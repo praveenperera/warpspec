@@ -984,3 +984,88 @@ fn symmetry_simulation_walks_concrete_queues() {
         assert_eq!(v["simulation"]["states_generated"], 101, "{backend}: {v}");
     }
 }
+
+/// LiveCheck fingerprints the trace, so TLC exits 255 instead of completing the walk
+#[test]
+fn symmetry_simulation_refuses_temporal_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = include_str!("../../specs/regress/SymWalk.tla")
+        .replace("MODULE SymWalk ", "MODULE SymWalkLive ")
+        .replace(
+            "====",
+            "Spec == Init /\\ [][Next]_q\nLive == []<>(Len(q) >= 0)\n====",
+        );
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "SymWalkLive",
+        &tla,
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nSPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, v) = check_with(
+            &spec,
+            &cfg,
+            &[
+                "--cpu-backend",
+                backend,
+                "--simulate",
+                "--num-traces",
+                "20",
+                "--depth",
+                "5",
+                "--seed",
+                "1",
+                "--no-cache",
+            ],
+            &[],
+        );
+        assert_report(backend, code, v, &Tlc::Refused);
+    }
+}
+
+/// TLC exits 75 sorting the swapped set. The arena sorts eagerly, so it must
+/// stop without guessing whether TLC would reach the sort, not widen the layout
+#[test]
+fn symmetry_set_sort_is_not_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "SetImg",
+        r#"---- MODULE SetImg ----
+EXTENDS Naturals, Sequences, TLC
+CONSTANTS p1, p2
+VARIABLE q
+F == (p1 :> 0) @@ (p2 :> FALSE)
+G == (p1 :> 1) @@ (p2 :> "s")
+Sym == Permutations({p1, p2})
+Init == q = << >>
+Next == Len(q) < 1 /\ q' = Append(q, {F, G})
+====
+"#,
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in [AUTO_COLD, "jit", "rustc"] {
+        let spill = dir.path().join(backend);
+        for storage in [
+            &[][..],
+            &["--compact", "1024"],
+            &[
+                "--compact",
+                "1024",
+                "--spill",
+                arg(&spill),
+                "--spill-ram",
+                "0",
+            ],
+        ] {
+            let mut args = vec!["--cpu-backend", backend];
+            if backend == AUTO_COLD {
+                args.push("--no-cache");
+            }
+            args.extend_from_slice(storage);
+            let (code, v) = check_with(&spec, &cfg, &args, &[]);
+            assert!(v["auto_widen"].is_null(), "{backend}: {v}");
+            assert_report(backend, code, v, &Tlc::Stopped("runner"));
+        }
+    }
+}

@@ -1964,7 +1964,10 @@ fn dyn_src(layout: &Layout, t: &Tables, group: &[Perm]) -> String {
     writeln!(o, "fn sym_fault(s: &State) -> u32 {{").unwrap();
     for (_, Pos { w, off, .. }) in handles(layout) {
         writeln!(o, "    let (comparable, built) = gm::orbit_ok(arena(), (s[{w}] >> {off}) as u32, sym_perms());
-    if !built {{ return FAULT_OVERFLOW; }}
+    if !built {{
+        if !comparable {{ return FAULT_EVAL | FAULT_UNKNOWN; }}
+        return FAULT_OVERFLOW;
+    }}
     if !comparable {{ return {fault}; }}").unwrap();
     }
     o.push_str("    0\n}\n");

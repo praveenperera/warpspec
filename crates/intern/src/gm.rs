@@ -858,8 +858,8 @@ fn aligned(a: &InternArena, x: Handle, perms: &[Perm]) -> bool {
 }
 
 /// Whether every pair of distinct images of this value compares in TLC, independent
-/// of the order in which TLC visits variables and group elements. The second flag
-/// distinguishes a failed permutation from a failed comparison
+/// of the order in which TLC visits variables and group elements. The flags say
+/// whether comparisons succeeded and whether all required images could be built
 pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     if !a.node(h(x)).has_model {
         return (true, true);
@@ -867,8 +867,11 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
     let check_pairs = perms.len() <= 1 || !aligned(a, h(x), perms);
     let mut images = vec![h(x)];
     for p in perms {
-        let Ok(img) = a.rt_permute_handle(h(x), p) else {
-            return (false, false);
+        let img = match a.rt_permute_handle(h(x), p) {
+            Ok(img) => img,
+            // TLC can defer sorting a nested set until comparison reaches it
+            Err(RtError::Incomparable { .. }) => return (false, false),
+            Err(_) => return (true, false),
         };
         if check_pairs && !images.contains(&img) {
             if images.iter().any(|&v| a.rt_cmp(img, v).is_err()) {

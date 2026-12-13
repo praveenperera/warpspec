@@ -26,8 +26,8 @@ pub const FAULT_MODULE: u32 = 16;
 /// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR` (exit 151 on an initial state's liveness atom).
 pub const FAULT_UNDEFINED: u32 = 32;
 
-/// Flag set beside [`FAULT_EVAL`] when the generator cannot tell whether TLC raises a core
-/// evaluator error (exit 75) or a standard-module `EvalException` (exit 255).
+/// Flag set beside [`FAULT_EVAL`] when the generator cannot prove whether TLC
+/// reaches an evaluation error or which exit code it returns
 pub const FAULT_UNKNOWN: u32 = 64;
 
 /// Mask of every defined bit in a wire `fault` code.
@@ -48,8 +48,7 @@ pub enum FaultCause {
     /// Unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, exit 151
     /// on an initial state's liveness atom, exit 75 in `Next`, exit 255 in non-initial liveness).
     UndefinedIdent,
-    /// TLC evaluation error whose class (core exit 75 vs standard-module exit 255) the
-    /// generator could not prove statically; BFS must settle or fail closed.
+    /// Evaluation error whose reachability or exit class BFS must settle or fail closed
     UnknownError,
 }
 
