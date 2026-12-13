@@ -121,7 +121,7 @@ impl TlcException {
     }
 }
 
-/// The class of a [`Fault`], one per variant, without its message: what callers match on to
+/// The class of a [`Fault`] without its operation or message: what callers match on to
 /// pick TLC's exit code, cause or report, in place of testing marker characters in a string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FaultClass {
@@ -131,7 +131,7 @@ pub enum FaultClass {
     Sourced,
     /// [`Fault::Undefined`]: an identifier evaluation reaches with no value.
     Undefined,
-    /// [`Fault::Module`]: a standard module's operator raises it.
+    /// [`Fault::Module`] or [`Fault::Arithmetic`]: a standard module's operator raises it.
     Module,
     /// [`Fault::Overflow`]: a standard module's result past TLC's 32-bit integers.
     Overflow,
@@ -232,9 +232,9 @@ pub enum Fault {
     /// Sequences, FiniteSets, TLC module ops, and direct membership in `Nat`/`Int`/`STRING`/`Seq`):
     /// TLC exits 75 in Init and Init invariants, 76 in Next invariants, and 255 in Next / VIEW.
     Module(String),
-    /// A standard-module `EvalException` for a result outside TLC's 32-bit integers, which
-    /// TLC raises as it does [`Fault::Module`] and `--tlc-ints` alone reports with TLC's exit
-    /// code: the compiled pipeline reports it as another error otherwise.
+    /// A standard module arithmetic error with its original operation
+    Arithmetic(ArithmeticFault, String),
+    /// Arithmetic overflow in a standard module (EvalException, code 2178)
     Overflow(String),
     /// An `Assert` whose first argument is `FALSE`, which TLC stops on with this message and,
     /// computing a successor, an exit code of its own.
@@ -258,6 +258,8 @@ pub enum DeferredFault {
     Undefined(String),
     /// A held [`Fault::Module`].
     Module(String),
+    /// A standard module arithmetic error with its original operation
+    Arithmetic(ArithmeticFault, String),
     /// A held [`Fault::Overflow`].
     Overflow(String),
     /// A held [`Fault::Assert`].
@@ -282,8 +284,18 @@ impl DeferredFault {
             Self::Sourced(m) => Fault::Sourced(m),
             Self::Undefined(m) => Fault::Undefined(m),
             Self::Module(m) => Fault::Module(m),
+            Self::Arithmetic(op, m) => Fault::Arithmetic(op, m),
             Self::Overflow(m) => Fault::Overflow(m),
             Self::Assert(m) => Fault::Assert(m),
+        }
+    }
+
+    /// The check kind retained by a deferred evaluation error
+    pub fn eval_error_kind(&self) -> EvalErrorKind {
+        match self {
+            Self::Eval(_) | Self::Undefined(_) | Self::Sourced(_) => EvalErrorKind::Core,
+            Self::Module(_) | Self::Arithmetic(..) | Self::Overflow(_) => EvalErrorKind::Module,
+            Self::Assert(_) => EvalErrorKind::Assert,
         }
     }
 
@@ -293,7 +305,7 @@ impl DeferredFault {
             Self::Eval(_) => FaultClass::Core,
             Self::Sourced(_) => FaultClass::Sourced,
             Self::Undefined(_) => FaultClass::Undefined,
-            Self::Module(_) => FaultClass::Module,
+            Self::Module(_) | Self::Arithmetic(..) => FaultClass::Module,
             Self::Overflow(_) => FaultClass::Overflow,
             Self::Assert(_) => FaultClass::Assert,
         }
@@ -306,6 +318,7 @@ impl DeferredFault {
             | Self::Sourced(m)
             | Self::Undefined(m)
             | Self::Module(m)
+            | Self::Arithmetic(_, m)
             | Self::Overflow(m)
             | Self::Assert(m) => m,
         }
@@ -414,7 +427,10 @@ impl Fault {
     /// set values that catch `RuntimeException` and wrap it in `FingerprintException` (exit 75).
     pub fn demote_module(self) -> Self {
         match self {
-            Fault::Module(m) | Fault::Overflow(m) | Fault::Undefined(m) => Fault::Eval(m),
+            Fault::Module(m)
+            | Fault::Arithmetic(_, m)
+            | Fault::Overflow(m)
+            | Fault::Undefined(m) => Fault::Eval(m),
             other => other,
         }
     }
@@ -425,7 +441,7 @@ impl Fault {
             Fault::Eval(_) => FaultClass::Core,
             Fault::Sourced(_) => FaultClass::Sourced,
             Fault::Undefined(_) => FaultClass::Undefined,
-            Fault::Module(_) => FaultClass::Module,
+            Fault::Module(_) | Fault::Arithmetic(..) => FaultClass::Module,
             Fault::Overflow(_) => FaultClass::Overflow,
             Fault::Assert(_) => FaultClass::Assert,
             Fault::MaybeEval(_) => FaultClass::MaybeEval,
@@ -451,6 +467,7 @@ impl Fault {
             Fault::Sourced(m) => Ok(DeferredFault::Sourced(m)),
             Fault::Undefined(m) => Ok(DeferredFault::Undefined(m)),
             Fault::Module(m) => Ok(DeferredFault::Module(m)),
+            Fault::Arithmetic(op, m) => Ok(DeferredFault::Arithmetic(op, m)),
             Fault::Overflow(m) => Ok(DeferredFault::Overflow(m)),
             Fault::Assert(m) => Ok(DeferredFault::Assert(m)),
             Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
@@ -492,7 +509,9 @@ impl Fault {
             Fault::Eval(m) | Fault::Undefined(m) => eval_error(m.clone()),
             Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
             Fault::Unsupported(m) => m.clone(),
-            Fault::Sourced(_) | Fault::Assert(_) | Fault::MaybeEval(_) => return Err(self),
+            Fault::Arithmetic(..) | Fault::Sourced(_) | Fault::Assert(_) | Fault::MaybeEval(_) => {
+                return Err(self);
+            }
         };
         if Fault::from_marked(s.clone()) == self {
             Ok(s)
@@ -508,6 +527,7 @@ impl Fault {
             | Fault::Sourced(m)
             | Fault::Undefined(m)
             | Fault::Module(m)
+            | Fault::Arithmetic(_, m)
             | Fault::Overflow(m)
             | Fault::Assert(m)
             | Fault::MaybeEval(m)
@@ -523,6 +543,7 @@ impl fmt::Display for Fault {
             | Fault::Sourced(m)
             | Fault::Undefined(m)
             | Fault::Module(m)
+            | Fault::Arithmetic(_, m)
             | Fault::Overflow(m)
             | Fault::Assert(m) => f.write_str(m),
             Fault::MaybeEval(m) | Fault::Unsupported(m) => write!(f, "unsupported: {m}"),
@@ -531,3 +552,28 @@ impl fmt::Display for Fault {
 }
 
 impl std::error::Error for Fault {}
+
+// descriptive failures from lowering are refusals. Only explicit constructors
+// can report a TLC error, even when input text looks like a diagnostic
+impl From<String> for Fault {
+    fn from(message: String) -> Self {
+        Self::Unsupported(message)
+    }
+}
+
+impl From<&str> for Fault {
+    fn from(message: &str) -> Self {
+        Self::unsupported(message)
+    }
+}
+
+/// The arithmetic error that a standard module raised before returning a result
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArithmeticFault {
+    /// Division by zero
+    DivisionByZero,
+    /// Nonpositive modulo divisor
+    InvalidModulo,
+    /// Negative exponent or zero raised to zero
+    InvalidPower,
+}

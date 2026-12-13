@@ -3062,6 +3062,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
             | Fault::Sourced(why)
             | Fault::Undefined(why)
             | Fault::Module(why)
+            | Fault::Arithmetic(_, why)
             | Fault::Overflow(why)
             | Fault::Assert(why),
         ) => {
@@ -3634,6 +3635,7 @@ fn unsorted(r: R<()>, what: &str) -> R<()> {
         | Fault::Sourced(why)
         | Fault::Undefined(why)
         | Fault::Module(why)
+        | Fault::Arithmetic(_, why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::maybe_eval(format!(
             "sorting {what}, which TLC sorts only when it must: {why}"
@@ -3768,9 +3770,11 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         // TLC's SetCupValue.toSetEnum / size wraps any RuntimeException from listing a
         // side (such as a SetPredValue dividing by zero) in FingerprintException (exit 75)
         let sourced = |f: Fault| match f {
-            Fault::Module(m) | Fault::Assert(m) | Fault::Overflow(m) | Fault::Undefined(m) => {
-                Fault::Sourced(m)
-            }
+            Fault::Module(m)
+            | Fault::Arithmetic(_, m)
+            | Fault::Assert(m)
+            | Fault::Overflow(m)
+            | Fault::Undefined(m) => Fault::Sourced(m),
             other => other,
         };
         let ma = a.members_for_enum(budget).map_err(sourced)?;
@@ -3804,9 +3808,11 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         // TLC's UnionValue.toSetEnum / convertAndCache wraps any RuntimeException from
         // enumerating `s` or any member of `s` in FingerprintException (exit 75)
         let sourced = |f: Fault| match f {
-            Fault::Module(m) | Fault::Assert(m) | Fault::Overflow(m) | Fault::Undefined(m) => {
-                Fault::Sourced(m)
-            }
+            Fault::Module(m)
+            | Fault::Arithmetic(_, m)
+            | Fault::Assert(m)
+            | Fault::Overflow(m)
+            | Fault::Undefined(m) => Fault::Sourced(m),
             other => other,
         };
         let ms = union_outer_members(s, budget).map_err(sourced)?;

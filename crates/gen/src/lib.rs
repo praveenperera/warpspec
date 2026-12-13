@@ -68,7 +68,9 @@ use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
 use warpspec_syntax::lower::pinst;
 use warpspec_syntax::lower::{Ast, Def, Module};
-use warpspec_trace::gen_meta::{GenFailure, GenHint, Site as MetaSite, Summary, TemporalFailure};
+use warpspec_trace::gen_meta::{
+    GenFailure, GenHint, IntError, Site as MetaSite, Summary, TemporalFailure,
+};
 
 #[derive(Clone, clap::Parser)]
 #[command(version)]
@@ -376,6 +378,8 @@ pub enum Rejected {
     /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an error
     /// TLC raises too, such as a false Assert or a division by zero: TLC's exit 75
     Init(String),
+    /// An integer error raised directly while computing Init
+    InitInteger(IntError),
     /// An ASSUME is false, or evaluating it fails as TLC's evaluation does
     Assumption(String),
     /// The cfg's INVARIANT names a definition above state level, with primes or temporal
@@ -399,7 +403,7 @@ impl Rejected {
             Self::Spec(_) => 150,
             Self::Config(_) => 151,
             Self::TooBig { .. } => 255,
-            Self::Init(_) => 75,
+            Self::Init(_) | Self::InitInteger(_) => 75,
             Self::Assumption(_) => 1,
             Self::InvariantLevel { .. } => 76,
             Self::Tautology => 77,
@@ -417,6 +421,7 @@ impl Rejected {
                 in_cfg: *in_cfg,
             },
             Self::Init(m) => GenFailure::Init(m.clone()),
+            Self::InitInteger(error) => GenFailure::InitInteger(error.clone()),
             Self::Assumption(m) => GenFailure::Assumption(m.clone()),
             Self::InvariantLevel { invariant } => GenFailure::InvariantLevel {
                 invariant: invariant.clone(),
@@ -466,6 +471,7 @@ impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spec(m) | Self::Config(m) | Self::Init(m) | Self::Assumption(m) => f.write_str(m),
+            Self::InitInteger(error) => write!(f, "{INIT_FAILED}{}", error.message()),
             Self::InvariantLevel { invariant } => {
                 write!(f, "{INVARIANT_LEVEL}{invariant}{INVARIANT_LEVEL_END}")
             }
@@ -571,7 +577,12 @@ pub(crate) fn too_big(m: &Module) -> Option<i64> {
 
 /// The error enumerating Init gave: TLC's evaluation error when it is one TLC raises too,
 /// otherwise what the generator could not lower, under `context`
-pub(crate) fn init_failed(context: &str, m: String) -> color_eyre::Report {
+pub(crate) fn init_failed(context: &str, m: cv::Fault) -> color_eyre::Report {
+    if stage::is_int_error(&m)
+        && let Some(error) = IntError::parse(m.message())
+    {
+        return Rejected::InitInteger(error).into();
+    }
     match crate::cv::eval_message(&m) {
         Some(why) => init_eval_error(why),
         None => eyre!("{context}{m}"),
@@ -1054,9 +1065,9 @@ fn to_failure(e: &color_eyre::Report) -> (GenFailure, Option<GenHint>) {
         return (r.failure(), None);
     }
     if let Some(h) = e.downcast_ref::<Hinted>() {
-        return (GenFailure::Other(cv::unmarked(&h.message)), Some(h.hint));
+        return (GenFailure::Other(h.message.clone()), Some(h.hint));
     }
-    (GenFailure::Other(cv::unmarked(&format!("{e:#}"))), None)
+    (GenFailure::Other(format!("{e:#}")), None)
 }
 
 /// Runs the generator in-process on a fresh `GEN_STACK` worker thread from `argv` (whose

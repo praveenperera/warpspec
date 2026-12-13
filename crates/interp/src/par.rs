@@ -20,10 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use warpspec_value::ArithmeticFault;
 
 use crate::action::{FannedState, Label, Sink, Succ, Window, WindowEnd, enumerate_named};
 use crate::check::{
-    Limits, NextCause, Pruner, check_view_symmetry_order, min_orbit, permutations_of,
+    Limits, NextCause, Pruner, Raised, check_view_symmetry_order, min_orbit, permutations_of,
 };
 use crate::early::{self, Decided, Known};
 use crate::error::{DeferredFault, Fault, R};
@@ -205,6 +206,9 @@ const DEFERRED_MODULE: u8 = 2;
 const DEFERRED_OVERFLOW: u8 = 3;
 const DEFERRED_ASSERT: u8 = 4;
 const DEFERRED_UNDEFINED: u8 = 5;
+const DEFERRED_DIVISION_BY_ZERO: u8 = 6;
+const DEFERRED_POWER: u8 = 7;
+const DEFERRED_MODULO: u8 = 8;
 
 const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
@@ -440,6 +444,14 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                             DeferredFault::Sourced(m) => (DEFERRED_SOURCED, m.as_str()),
                             DeferredFault::Undefined(m) => (DEFERRED_UNDEFINED, m.as_str()),
                             DeferredFault::Module(m) => (DEFERRED_MODULE, m.as_str()),
+                            DeferredFault::Arithmetic(op, m) => (
+                                match op {
+                                    ArithmeticFault::DivisionByZero => DEFERRED_DIVISION_BY_ZERO,
+                                    ArithmeticFault::InvalidPower => DEFERRED_POWER,
+                                    ArithmeticFault::InvalidModulo => DEFERRED_MODULO,
+                                },
+                                m.as_str(),
+                            ),
                             DeferredFault::Overflow(m) => (DEFERRED_OVERFLOW, m.as_str()),
                             DeferredFault::Assert(m) => (DEFERRED_ASSERT, m.as_str()),
                         };
@@ -784,6 +796,15 @@ impl<'a> WireReader<'a> {
                             DEFERRED_SOURCED => DeferredFault::Sourced(msg),
                             DEFERRED_UNDEFINED => DeferredFault::Undefined(msg),
                             DEFERRED_MODULE => DeferredFault::Module(msg),
+                            DEFERRED_DIVISION_BY_ZERO => {
+                                DeferredFault::Arithmetic(ArithmeticFault::DivisionByZero, msg)
+                            }
+                            DEFERRED_POWER => {
+                                DeferredFault::Arithmetic(ArithmeticFault::InvalidPower, msg)
+                            }
+                            DEFERRED_MODULO => {
+                                DeferredFault::Arithmetic(ArithmeticFault::InvalidModulo, msg)
+                            }
                             DEFERRED_OVERFLOW => DeferredFault::Overflow(msg),
                             _ => DeferredFault::Assert(msg),
                         };
@@ -1217,20 +1238,10 @@ pub(crate) struct WireLabel {
     pub args: Option<(Range<usize>, usize)>, // (byte range in ParentResult::buf, arg count)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum SendRaised {
-    Tlc,
-    Sourced,
-    Module,
-    Overflow,
-    Assert,
-    NotBoolean,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum SendBreach {
     False,
-    Error { message: String, raised: SendRaised },
+    Error { message: String, raised: Raised },
 }
 
 #[derive(Clone, Debug)]
@@ -2290,17 +2301,6 @@ fn fault_to_send(m: &Machine<'_>, f: Fault) -> SendFault {
     }
 }
 
-fn raised_of(f: &Fault) -> Option<SendRaised> {
-    match f {
-        Fault::Eval(_) | Fault::Undefined(_) => Some(SendRaised::Tlc),
-        Fault::Sourced(_) => Some(SendRaised::Sourced),
-        Fault::Module(_) => Some(SendRaised::Module),
-        Fault::Overflow(_) => Some(SendRaised::Overflow),
-        Fault::Assert(_) => Some(SendRaised::Assert),
-        Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
-    }
-}
-
 fn eval_invariants<'a>(
     m: &Machine<'a>,
     props: &crate::live::ResolvedProps<'a>,
@@ -2319,9 +2319,9 @@ fn eval_invariants<'a>(
                     inv.name,
                     v.describe()
                 ),
-                raised: SendRaised::NotBoolean,
+                raised: Raised::NotBoolean,
             },
-            Err(f) => match raised_of(&f) {
+            Err(f) => match Raised::of(&f) {
                 Some(raised) => SendBreach::Error {
                     message: f.to_string(),
                     raised,
@@ -2356,7 +2356,7 @@ fn eval_action_props<'a>(
                     prop.name
                 )));
             }
-            Err(f) => match raised_of(&f) {
+            Err(f) => match Raised::of(&f) {
                 Some(raised) => SendBreach::Error {
                     message: f.to_string(),
                     raised,
@@ -2701,7 +2701,9 @@ fn expand_one_parent<'p>(
                         Fault::Eval(_) | Fault::Sourced(_) | Fault::Undefined(_) => {
                             Some(NextCause::ConstraintEval(by))
                         }
-                        Fault::Module(_) => Some(NextCause::ConstraintModule(by)),
+                        Fault::Module(_) | Fault::Arithmetic(_, _) => {
+                            Some(NextCause::ConstraintModule(by))
+                        }
                         Fault::Overflow(_) => Some(NextCause::ConstraintOverflow(by)),
                         Fault::Unsupported(_) | Fault::MaybeEval(_) => None,
                     };
@@ -2891,8 +2893,10 @@ fn expand_one_parent<'p>(
                 (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), None) => {
                     (why, NextCause::Eval)
                 }
-                (Fault::Module(why), _) if f.in_compose => (why, NextCause::Composed),
-                (Fault::Module(why), _) => (why, NextCause::Module),
+                (Fault::Module(why) | Fault::Arithmetic(_, why), _) if f.in_compose => {
+                    (why, NextCause::Composed)
+                }
+                (Fault::Module(why) | Fault::Arithmetic(_, why), _) => (why, NextCause::Module),
                 (Fault::Overflow(why), _) => (why, NextCause::Overflow),
                 (Fault::Assert(why), _) => (why, NextCause::Assert),
                 _ => unreachable!("filtered above"),
@@ -3542,6 +3546,31 @@ mod tests {
             !snap_dir.exists(),
             "snap_dir must still be removed after peer workers are joined"
         );
+    }
+
+    #[test]
+    fn deferred_arithmetic_keeps_its_operation_across_workers() {
+        let budget = Budget::OUTSIDE_EVAL;
+        for op in [
+            ArithmeticFault::DivisionByZero,
+            ArithmeticFault::InvalidModulo,
+            ArithmeticFault::InvalidPower,
+        ] {
+            let err = DeferredFault::Arithmetic(op, "failure".into());
+            let value = Value::Lazy(Rc::new(Lazy::FailedFilter(
+                int_set(&[1]),
+                budget.items(vec![]).unwrap(),
+                err.clone(),
+            )));
+            let mut buf = Vec::new();
+            let mut fresh = false;
+            encode_value(&mut buf, &value, 0, &mut fresh);
+            let Value::Lazy(lazy) = decode_value(&buf, &[], &Interner::default(), budget).unwrap()
+            else {
+                panic!("expected a lazy filter")
+            };
+            assert!(matches!(lazy.as_ref(), Lazy::FailedFilter(_, _, decoded) if decoded == &err));
+        }
     }
 
     #[test]

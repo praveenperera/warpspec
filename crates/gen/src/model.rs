@@ -98,7 +98,7 @@ pub struct ShownSuccessor {
     /// Each variable's value, every runtime set literal placed in a universe so its members
     /// print once and in order, or why it cannot be printed, which costs only a trace ending
     /// in this successor
-    pub vars: BTreeMap<String, Result<V, String>>,
+    pub vars: BTreeMap<String, crate::cv::R<V>>,
     /// The slot's statements, then those `vars` add, which only the trace module runs
     pub stmts: Vec<stage::Stmt>,
 }
@@ -392,18 +392,14 @@ impl<'a> Gen<'a> {
     /// The members of a SYMMETRY set with fewer than two, which TLC warns of and checks
     /// without symmetry, or `None` when it has two or more; `Permutations(S)` is listed only
     /// for S of at most one element
-    pub(crate) fn sym_few(
-        &self,
-        env: &Env<'a>,
-        a: &'a Ast,
-    ) -> std::result::Result<Option<Vec<CV>>, String> {
-        let listed = |a: &'a Ast| -> std::result::Result<Option<Vec<CV>>, String> {
+    pub(crate) fn sym_few(&self, env: &Env<'a>, a: &'a Ast) -> crate::cv::R<Option<Vec<CV>>> {
+        let listed = |a: &'a Ast| -> crate::cv::R<Option<Vec<CV>>> {
             match self.ev(&mut Cx::default(), env, a)? {
                 V::C(s) => {
                     let xs = s.elems()?;
                     Ok((xs.len() < 2).then_some(xs))
                 }
-                v => Err(format!("not a constant set of permutations: {v:?}")),
+                v => Err(format!("not a constant set of permutations: {v:?}").into()),
             }
         };
         match a {
@@ -423,7 +419,7 @@ impl<'a> Gen<'a> {
                 match self.ev(&mut Cx::default(), env, &args[0])? {
                     V::C(s) if s.elems()?.len() >= 2 => Ok(None),
                     V::C(_) => listed(a),
-                    v => Err(format!("Permutations of a non-constant set {v:?}")),
+                    v => Err(format!("Permutations of a non-constant set {v:?}").into()),
                 }
             }
             Ast::Ident(n)
@@ -446,7 +442,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         a: &'a Ast,
         out: &mut Vec<sym::Perm>,
-    ) -> std::result::Result<(), String> {
+    ) -> crate::cv::R<()> {
         match a {
             Ast::Bin("\\cup", l, r) => {
                 self.sym_gens(env, l, out)?;
@@ -459,7 +455,7 @@ impl<'a> Gen<'a> {
                         out.extend(sym::generators(&s.elems()?)?);
                         Ok(())
                     }
-                    None => Err(format!("Permutations of a non-constant set {v:?}")),
+                    None => Err(format!("Permutations of a non-constant set {v:?}").into()),
                 }
             }
             Ast::Ident(n)
@@ -480,7 +476,7 @@ impl<'a> Gen<'a> {
                         }
                         Ok(())
                     }
-                    None => Err(format!("not a constant set of permutations: {v:?}")),
+                    None => Err(format!("not a constant set of permutations: {v:?}").into()),
                 }
             }
         }
@@ -763,7 +759,7 @@ pub(crate) fn bounded_seq_subset<'a>(
     inv_conj: &[(&'a Ast, Env<'a>)],
     v: &str,
     s: &CV,
-) -> std::result::Result<Option<Ty>, String> {
+) -> crate::cv::R<Option<Ty>> {
     let CV::Sym(sub) = s else { return Ok(None) };
     let cv::Sym::Subset(CV::Sym(seq)) = &**sub else {
         return Ok(None);
@@ -799,7 +795,8 @@ pub(crate) fn bounded_seq_subset<'a>(
         return Err(format!(
             "{v}: its members' lengths reach {hi}, past the {} a bitset can hold",
             ty::MAX_SET_BITS
-        ));
+        )
+        .into());
     }
     let es = elem.elems()?;
     let mut all = Vec::new();
@@ -815,7 +812,8 @@ pub(crate) fn bounded_seq_subset<'a>(
             return Err(format!(
                 "{v}: the sequences its members' length bounds allow are over {} values",
                 ty::MAX_SET_BITS
-            ));
+            )
+            .into());
         }
         layer = layer
             .iter()
@@ -931,7 +929,7 @@ pub(crate) fn bounded_rec_subset<'a>(
     inv_conj: &[(&'a Ast, Env<'a>)],
     v: &str,
     s: &CV,
-) -> std::result::Result<Option<Ty>, String> {
+) -> crate::cv::R<Option<Ty>> {
     let CV::Sym(sub) = s else { return Ok(None) };
     let cv::Sym::Subset(CV::Sym(rs)) = &**sub else {
         return Ok(None);
@@ -1249,8 +1247,8 @@ pub(crate) fn view_code<'a>(
             return failing_view(n, "TLC cannot fingerprint its value", notes);
         }
         Ok(v) => v,
-        Err(m) if m.starts_with(cv::EVAL_ERROR) => {
-            return failing_view(n, &cv::unmarked(&m), notes);
+        Err(m) if m.is_tlc_error() => {
+            return failing_view(n, m.message(), notes);
         }
         Err(m) => bail!("VIEW {n}: {m}"),
     };

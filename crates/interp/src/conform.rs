@@ -1164,6 +1164,7 @@ fn check_init_state<'p>(
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
+                    | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -1184,6 +1185,7 @@ fn check_init_state<'p>(
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
+                    | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -1236,6 +1238,7 @@ fn check_step_and_state<'a>(
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
+                    | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -1256,6 +1259,7 @@ fn check_step_and_state<'a>(
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
+                    | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {

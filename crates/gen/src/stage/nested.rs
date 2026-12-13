@@ -294,12 +294,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if reps.is_listed() {
             return Ok(x);
         }
-        let opaque = |x: &V| {
+        let opaque = |x: &V| -> R<V> {
             Err(format!(
                 "state variable {var} stores a set TLC holds otherwise than listed inside a \
                  value read as {:.120}, whose parts the generator does not follow",
                 format!("{x:?}")
-            ))
+            )
+            .into())
         };
         match reps {
             NestedReps::Unwritten | NestedReps::Listed => Ok(x),

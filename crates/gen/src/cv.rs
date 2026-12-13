@@ -69,12 +69,12 @@ pub enum Sym {
     Interval(i64, i64),
 }
 
-pub type R<T> = Result<T, String>;
+pub use warpspec_value::{Fault, FaultClass, R, TlcException};
 
 pub use warpspec_sema::{MadeAt, NameOrder, model_type, name_cmp, sort_fields};
 pub use warpspec_value::{
-    Clash, DEFAULT_MAX_SET_SIZE, EVAL_ERROR, EvalErrorKind, LISTED_SUBSET_BASE, MAX_LISTED,
-    MAX_SUBSET_BASE, SetRep, Top, clash, eval_error, eval_message, module_error, unmarked,
+    Clash, DEFAULT_MAX_SET_SIZE, EvalErrorKind, LISTED_SUBSET_BASE, MAX_LISTED, MAX_SUBSET_BASE,
+    SetRep, Top, clash,
 };
 
 impl warpspec_value::HasSetRep for CV {
@@ -114,50 +114,6 @@ fn interval_within(lo: i64, hi: i64, s: &CV) -> Option<bool> {
 
 /// The most members a described finite set may have for a SUBSET of it to list it as its base
 const MAX_LISTED_BASE: u128 = 1 << 16;
-
-/// Which evaluator raised the error `m` reports
-pub fn raise_of(m: &str) -> crate::stage::Raise {
-    if crate::stage::is_unassigned_prime(m) {
-        return crate::stage::Raise::Undefined;
-    }
-    match EvalErrorKind::of(m) {
-        EvalErrorKind::Module => crate::stage::Raise::Module,
-        EvalErrorKind::Core | EvalErrorKind::Assert => crate::stage::Raise::Core,
-    }
-}
-
-/// Demotes a standard-module `EvalException` string to a core `eval_error`, matching TLC's
-/// composite set values (`SubsetValue`, `SetOfFcnsValue`, `SetOfRcdsValue`, `SetOfTuplesValue`,
-/// `SetCupValue`, `SetDiffValue`) that wrap inner exceptions in `FingerprintException` (exit 75)
-pub(crate) fn demote_module_err(m: String) -> String {
-    if m.starts_with(EVAL_ERROR) && EvalErrorKind::of(&m) == EvalErrorKind::Module {
-        let stripped = unmarked(&m);
-        if crate::stage::is_int_error(&stripped) {
-            eval_error(format!("evaluating set membership: {stripped}"))
-        } else {
-            eval_error(stripped)
-        }
-    } else {
-        m
-    }
-}
-
-/// Demotes any TLC evaluation error (`Module`, `Assert`, `Undefined`, or `Core`) to a core
-/// `eval_error`, matching TLC's `FcnLambdaValue.toFcnRcd` and `SetPredValue.member` wrapping
-/// inner exceptions in `FingerprintException` / core `EvalException` (exit 75)
-pub(crate) fn demote_all_err(m: String) -> String {
-    if m.starts_with(EVAL_ERROR) {
-        let stripped = unmarked(&m);
-        if crate::stage::is_unassigned_prime_msg(&stripped) || crate::stage::is_int_error(&stripped)
-        {
-            eval_error(format!("evaluating function body: {stripped}"))
-        } else {
-            eval_error(stripped)
-        }
-    } else {
-        m
-    }
-}
 
 /// The kind of the constant `c`
 pub fn top_cv(c: &CV) -> Top {
@@ -444,7 +400,7 @@ pub(crate) fn in_forms<T: PartialEq>(op: impl Fn() -> R<T>) -> R<T> {
     }
     let same = |a: &R<T>, b: &R<T>| match (a, b) {
         (Ok(x), Ok(y)) => x == y,
-        (Err(x), Err(y)) => x == y || x.starts_with(EVAL_ERROR) && y.starts_with(EVAL_ERROR),
+        (Err(x), Err(y)) => x == y || x.is_tlc_error() && y.is_tlc_error(),
         _ => false,
     };
     for (f, r) in [
@@ -452,7 +408,7 @@ pub(crate) fn in_forms<T: PartialEq>(op: impl Fn() -> R<T>) -> R<T> {
         (Forms::INTERVAL, FcnRepr::IntervalFcn),
     ] {
         if forms.union(f) == forms && !same(&first, &run(r)) {
-            return Err(unknown_form("in a constant"));
+            return Err(unknown_form("in a constant").into());
         }
     }
     first
@@ -726,7 +682,8 @@ impl CV {
             // TLC sizes a lazy set by listing it, which fails past -maxSetSize
             Sym::Unlisted(_) => Err(format!(
                 "the number of elements in {self}, which TLC lists past -maxSetSize to count"
-            )),
+            )
+            .into()),
             // the generator keeps a union described when a side is infinite, which TLC
             // cannot list, or too large for it to list
             Sym::Cup(xs) => {
@@ -737,12 +694,12 @@ impl CV {
                         )));
                     }
                 }
-                Err(format!("the number of elements in the large union {self}"))
+                Err(format!("the number of elements in the large union {self}").into())
             }
             // TLC lists Permutations(S) when it builds it
             Sym::Perms(_) => match self.count() {
                 Some(n) if n <= MAX as u128 => Ok(n as u64),
-                _ => Err(format!("the number of elements in {self}")),
+                _ => Err(format!("the number of elements in {self}").into()),
             },
             Sym::Subset(b) => match b.tlc_size_in(ord)? {
                 n if n >= 31 => Err(over()),
@@ -793,7 +750,7 @@ impl CV {
                         return Err(if any_empty {
                             format!(
                                 "the number of elements in {self}, whose field order decides whether an empty field masks an error"
-                            )
+                            ).into()
                         } else {
                             e
                         });
@@ -888,7 +845,7 @@ impl CV {
                         return Err(if any_empty {
                             format!(
                                 "whether {self} is empty, whose field order decides whether an empty field masks an error"
-                            )
+                            ).into()
                         } else {
                             e
                         });
@@ -906,7 +863,8 @@ impl CV {
             }
             Sym::Cup(_) | Sym::Diff(..) | Sym::Unlisted(_) => Err(format!(
                 "whether {self} is empty, which TLC answers by listing it as it built it"
-            )),
+            )
+            .into()),
         }
     }
 
@@ -1028,7 +986,7 @@ impl CV {
                         parts.push(s);
                     }
                 }
-                _ => return Err(format!("union of a non-set {s}")),
+                _ => return Err(format!("union of a non-set {s}").into()),
             }
         }
         let mut deduped = Vec::with_capacity(parts.len());
@@ -1076,7 +1034,7 @@ impl CV {
     pub fn as_int(&self) -> R<i64> {
         match self {
             CV::Int(i) => Ok(*i),
-            _ => Err(format!("expected an integer, got {self}")),
+            _ => Err(format!("expected an integer, got {self}").into()),
         }
     }
 
@@ -1102,7 +1060,7 @@ impl CV {
     pub fn as_bool(&self) -> R<bool> {
         match self {
             CV::Bool(b) => Ok(*b),
-            _ => Err(format!("expected a boolean, got {self}")),
+            _ => Err(format!("expected a boolean, got {self}").into()),
         }
     }
 
@@ -1174,7 +1132,8 @@ impl CV {
                         return Err(format!(
                             "SUBSET of {} elements is too large to enumerate",
                             base.len()
-                        ));
+                        )
+                        .into());
                     }
                     let mut out = Vec::new();
                     for m in 0u64..(1 << base.len()) {
@@ -1194,13 +1153,15 @@ impl CV {
                 Sym::Perms(b) => Err(format!(
                     "Permutations of {} elements is too large to list",
                     b.elems()?.len()
-                )),
+                )
+                .into()),
                 Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Cup(_) | Sym::Diff(..) => {
-                    Err(format!("cannot enumerate the infinite set {self}"))
+                    Err(format!("cannot enumerate the infinite set {self}").into())
                 }
                 Sym::Unlisted(_) => Err(format!(
                     "listing {self}, which TLC keeps lazy and fails to list past -maxSetSize"
-                )),
+                )
+                .into()),
                 // TLC stops on any use of Any that lists it, such as its emptiness
                 Sym::Any => Err(eval_error("Shouldn't enumerate the value ANY".into())),
                 // TLC walks an interval without a `ValueVec`, so listing one is no error of
@@ -1209,9 +1170,10 @@ impl CV {
                 Sym::Interval(lo, hi) => Err(format!(
                     "listing the interval {lo}..{hi}, past -maxSetSize, which the generator keeps \
                      described"
-                )),
+                )
+                .into()),
             },
-            _ => Err(format!("expected a set, got {self}")),
+            _ => Err(format!("expected a set, got {self}").into()),
         }
     }
 }
@@ -1301,7 +1263,8 @@ impl CV {
             return Err(format!(
                 "walking the interval {lo}..{hi} of {n} members, past the {MAX_INTERVAL_WALK} \
                  the generator walks"
-            ));
+            )
+            .into());
         }
         Ok((lo..=hi).map(CV::Int).collect())
     }
@@ -1341,9 +1304,9 @@ impl CV {
         }
         let n = (hi as i128 - lo as i128 + 1) as u128;
         if n > MAX_INTERVAL_WALK {
-            return Err(format!(
-                "{self} \\subseteq {s}, which tests each of its {n} members"
-            ));
+            return Err(
+                format!("{self} \\subseteq {s}, which tests each of its {n} members").into(),
+            );
         }
         for i in lo..=hi {
             if !CV::Int(i).member(s, ord)? {
@@ -1371,11 +1334,13 @@ impl CV {
                     "{} has {} members, too many to enumerate",
                     self.brief(),
                     grouped(n)
-                ),
+                )
+                .into(),
                 None => format!(
                     "{} has more than 2^128 members, too many to enumerate",
                     self.brief()
-                ),
+                )
+                .into(),
             });
         }
         // each choice of one member per part, the last part stepping first, comes in value
@@ -1662,7 +1627,7 @@ impl CV {
                             return Err(if any_empty {
                                 format!(
                                     "IsFiniteSet of {self}, whose field order decides whether an empty field masks an error"
-                                )
+                                ).into()
                             } else {
                                 e
                             });
@@ -1733,7 +1698,8 @@ impl CV {
         {
             return Err(format!(
                 "membership of {self} in {s}, which compares an interval TLC cannot size"
-            ));
+            )
+            .into());
         }
         match s {
             CV::Set(xs) => {
@@ -1774,7 +1740,7 @@ impl CV {
                 }
                 Err(format!(
                     "{self} \\in {s}: whether TLC compares {self} with a member it cannot compare it with depends on the order the spec wrote the set in, which the generator does not keep"
-                ))
+                ).into())
             }
             CV::Sym(sym) => match &**sym {
                 Sym::Any => Ok(true),
@@ -1833,7 +1799,7 @@ impl CV {
                         match v.member(c, ord).map_err(demote_module_err) {
                             Ok(true) => {}
                             Ok(false) => missing = true,
-                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                            Err(m) if m.is_tlc_error() => {
                                 failed.get_or_insert(m);
                             }
                             Err(m) => return Err(m),
@@ -1842,7 +1808,7 @@ impl CV {
                     match (failed, missing) {
                         (Some(_), true) => Err(format!(
                             "{self} \\in {s}: whether TLC finds a value outside the codomain before one whose test stops it depends on TLC's domain order, which the generator does not know"
-                        )),
+                        ).into()),
                         (Some(m), false) => Err(m),
                         (None, missing) => Ok(!missing),
                     }
@@ -1885,7 +1851,7 @@ impl CV {
                         match x.member(b, ord).map_err(demote_module_err) {
                             Ok(true) => {}
                             Ok(false) => missing = true,
-                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                            Err(m) if m.is_tlc_error() => {
                                 failed.get_or_insert(m);
                             }
                             Err(m) => return Err(m),
@@ -1894,7 +1860,7 @@ impl CV {
                     match (failed, missing) {
                         (Some(_), true) => Err(format!(
                             "{self} \\in {s}: whether TLC finds an element outside {b} before one whose test stops it depends on TLC's element order, which the generator does not know"
-                        )),
+                        ).into()),
                         (Some(m), false) => Err(m),
                         (None, missing) => Ok(!missing),
                     }
@@ -1941,7 +1907,7 @@ impl CV {
                             match v.member(fset, ord).map_err(demote_module_err) {
                                 Ok(true) => {}
                                 Ok(false) => missing = true,
-                                Err(e) if e.starts_with(EVAL_ERROR) => {
+                                Err(e) if e.is_tlc_error() => {
                                     failed.get_or_insert(e);
                                 }
                                 Err(e) => return Err(e),
@@ -1950,7 +1916,7 @@ impl CV {
                         match (failed, missing) {
                             (Some(_), true) => Err(format!(
                                 "{self} \\in {s}: whether TLC tests a field whose membership stops it before one that differs depends on TLC's string interning order, which the generator does not know"
-                            )),
+                            ).into()),
                             (Some(e), false) => Err(e),
                             (None, missing) => Ok(!missing),
                         }
@@ -2383,9 +2349,9 @@ pub fn set_eq(a: &CV, b: &CV) -> R<bool> {
     // TLC sizes or lists an interval it compares, which stops it past 2^31 - 1 members even
     // where the two are the same value
     if a.holds_unsized_interval() || b.holds_unsized_interval() {
-        return Err(format!(
-            "comparing {a} with {b}, which holds an interval TLC cannot size"
-        ));
+        return Err(
+            format!("comparing {a} with {b}, which holds an interval TLC cannot size").into(),
+        );
     }
     // TLC's Any compares with nothing, itself included; Any against another value fails
     // below, as the generator cannot list Any
@@ -2663,7 +2629,7 @@ impl PartialEq for Univ {
 /// of each in order until one is, and otherwise their product, failing past 32 bits
 fn tlc_product_size<'a>(
     parts: impl Iterator<Item = &'a CV> + Clone,
-    over: &dyn Fn() -> String,
+    over: &dyn Fn() -> Fault,
     ord: Option<&TlcOrder>,
 ) -> R<u64> {
     for s in parts.clone() {
@@ -2777,6 +2743,50 @@ impl CV {
                 }
             },
         }
+    }
+}
+
+/// A core evaluation error from TLC
+pub fn eval_error(message: String) -> Fault {
+    Fault::eval(message)
+}
+/// An exception from a standard module operator
+pub fn module_error(message: String) -> Fault {
+    Fault::module(message)
+}
+/// Only errors that TLC raises can supply a verdict
+pub fn eval_message(fault: &Fault) -> Option<&str> {
+    fault.is_tlc_error().then(|| fault.message())
+}
+
+/// Exception class for a staged runtime check
+pub fn raise_of(fault: &Fault) -> crate::stage::Raise {
+    use crate::stage::Raise;
+    match fault.class() {
+        FaultClass::Undefined => Raise::Undefined,
+        FaultClass::Assert => Raise::Core,
+        class => match class.tlc_exception() {
+            Some(TlcException::Eval) => Raise::Module,
+            Some(TlcException::Runtime | TlcException::Fingerprint) => Raise::Core,
+            None => Raise::Unknown,
+        },
+    }
+}
+
+/// A sourced composite wraps a module exception during membership
+pub(crate) fn demote_module_err(fault: Fault) -> Fault {
+    match fault {
+        Fault::Module(m) | Fault::Arithmetic(_, m) | Fault::Overflow(m) => Fault::Sourced(m),
+        other => other,
+    }
+}
+
+/// A sourced function wraps any evaluation error during materialization
+pub(crate) fn demote_all_err(fault: Fault) -> Fault {
+    if fault.is_tlc_error() {
+        Fault::Sourced(fault.message().to_owned())
+    } else {
+        fault
     }
 }
 

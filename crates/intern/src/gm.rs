@@ -951,7 +951,7 @@ mod tests {
                 size: usize::MAX,
             })
         ));
-        // Empty and small intervals continue to succeed.
+        // empty and small intervals remain representable
         assert_eq!(interval(&arena, 5, -5), (arena.empty_set().raw(), true));
         let (s, ok) = interval(&arena, -2, 2);
         assert!(ok);

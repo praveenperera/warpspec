@@ -128,9 +128,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             _ => {}
         }
         let Some(od) = self.fn_domain(other) else {
-            return Err(format!(
-                "comparing a function over a runtime domain with {other:?}"
-            ));
+            return Err(
+                format!("comparing a function over a runtime domain with {other:?}").into(),
+            );
         };
         let same = self.eq(cx, dom, &od)?;
         if matches!(same, V::C(CV::Bool(false))) {
@@ -259,7 +259,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 // a value staging finds outside the range's kind is TLC's error only where
                 // the guards say the test is reached
                 let inside = Self::under_all(cx, &guards, |cx| match self.mem(cx, v, &c) {
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && !guards.is_empty() => {
+                    Err(m) if m.is_tlc_error() && !guards.is_empty() => {
                         self.check(cx, "false".into(), Kind::Error(crate::stage::Raise::Core));
                         Ok(V::C(CV::Bool(false)))
                     }
@@ -287,7 +287,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Err(format!(
                 "IF between a function over a runtime domain and {:?}",
                 if matches!(a, V::RtFun(..)) { b } else { a }
-            ));
+            )
+            .into());
         };
         // two functions over one sparse set: one entry per slot of it in each, whose
         // members are the same values staged twice, so only the bodies differ

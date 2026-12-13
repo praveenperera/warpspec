@@ -15,6 +15,7 @@
 //! exploring, printing a state's value) is refused here with the operator's name
 
 use crate::cbor;
+use crate::cv::module_error as eval_error;
 use crate::cv::{CV, R, Sym};
 use crate::stage::TlcOrder;
 use std::cell::RefCell;
@@ -28,7 +29,6 @@ use warpspec_sema::jvm::JvmPropertyError;
 pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
-use warpspec_value::{EVAL_ERROR, module_error as eval_error};
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
@@ -209,7 +209,7 @@ impl<'k> GetKey<'k> {
 /// TLC's error for a `TLCGet` argument that is no string or nonnegative integer
 /// (`EC.TLC_MODULE_ARGUMENT_ERROR`), the core EvalException `TLCGetEval` throws, which a
 /// search exits 75 on
-pub(crate) fn invalid_get_key(k: impl std::fmt::Display) -> String {
+pub(crate) fn invalid_get_key(k: impl std::fmt::Display) -> crate::cv::Fault {
     crate::cv::eval_error(format!(
         "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{k}"
     ))
@@ -296,7 +296,7 @@ pub struct Finished {
     pub named_unknown: Option<String>,
     /// Final numeric TLC registers (`TLCSet`/`TLCGet`) kept by an exhaustive interpreter run;
     /// each entry holds the parsed value or why it could not be parsed
-    pub regs: Option<BTreeMap<i64, Result<CV, String>>>,
+    pub regs: Option<BTreeMap<i64, crate::cv::R<CV>>>,
 }
 
 /// `TLCGet("stats")` of a finished run: each field of TLC's record, in no order, with its
@@ -304,11 +304,11 @@ pub struct Finished {
 /// whole, as its domain or a printed copy would show the field missing, but its known
 /// fields still read one at a time (`TLCGet("stats").levelmean`)
 #[derive(Clone, Debug, Default)]
-pub struct StatsRecord(Vec<(String, Result<CV, String>)>);
+pub struct StatsRecord(Vec<(String, crate::cv::R<CV>)>);
 
 impl StatsRecord {
     /// The record of `fields`
-    pub fn new(fields: Vec<(String, Result<CV, String>)>) -> Self {
+    pub fn new(fields: Vec<(String, crate::cv::R<CV>)>) -> Self {
         Self(fields)
     }
 
@@ -321,7 +321,8 @@ impl StatsRecord {
                 Err(why) => {
                     return Err(format!(
                         "TLCGet(\"stats\") in a POSTCONDITION: its field {name} is not known: {why}"
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -332,8 +333,9 @@ impl StatsRecord {
     fn field(&self, name: &str) -> Option<R<CV>> {
         let (_, v) = self.0.iter().find(|(k, _)| k == name)?;
         Some(
-            v.clone()
-                .map_err(|why| format!("TLCGet(\"stats\").{name} in a POSTCONDITION: {why}")),
+            v.clone().map_err(|why| {
+                format!("TLCGet(\"stats\").{name} in a POSTCONDITION: {why}").into()
+            }),
         )
     }
 }
@@ -345,7 +347,7 @@ impl Finished {
         match &self.possible {
             None => Ok(CV::Tup(Vec::new())),
             Some(Ok(w)) => Ok(w.counts.clone()),
-            Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}")),
+            Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}").into()),
         }
     }
 
@@ -354,7 +356,7 @@ impl Finished {
         match &self.possible {
             None => Ok(None),
             Some(Ok(w)) => Ok(Some(&w.registers)),
-            Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}")),
+            Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}").into()),
         }
     }
 }
@@ -499,7 +501,7 @@ impl Record {
             "probed": self.probed,
             "times": self.times,
         });
-        serde_json::to_string(&v).map_err(|e| e.to_string())
+        serde_json::to_string(&v).map_err(|e| e.to_string().into())
     }
 
     /// A record [`Record::to_json`] wrote, where a part that is missing is empty, as a run
@@ -507,7 +509,7 @@ impl Record {
     pub fn from_json(text: &str) -> R<Record> {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let serde_json::Value::Object(mut m) = v else {
-            return Err(format!("an I/O record that is not a JSON object: {text}"));
+            return Err(format!("an I/O record that is not a JSON object: {text}").into());
         };
         let mut part = |k: &str| m.remove(k).unwrap_or_else(|| serde_json::json!({}));
         let (files, ran, seen, probed, times) = (
@@ -520,7 +522,7 @@ impl Record {
         if let Some(k) = m.keys().next() {
             return Err(format!(
                 "an I/O record with the field {k:?}, which is none of files, ran, seen, probed and times"
-            ));
+            ).into());
         }
         let parse = |what: &str, e: serde_json::Error| format!("the I/O record's {what}: {e}");
         Ok(Record {
@@ -1065,13 +1067,14 @@ impl Builtins {
     /// lists the sets inside `v` too, as `ToString` does writing them
     pub fn within_listing_bound(&self, v: &CV, op: &str, nested: bool) -> R<()> {
         let bound = u128::from(self.value_vec_bound());
-        let refuse = |n: Option<u128>| {
+        let refuse = |n: Option<u128>| -> R<()> {
             let n = n.map_or_else(|| "too many".to_string(), |n| n.to_string());
             Err(format!(
                 "{op} of a set of {n} members, past -maxSetSize {}, which TLC lists or not \
                  depending on how it built the set",
                 self.max_set_size()
-            ))
+            )
+            .into())
         };
         match v {
             CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
@@ -1162,7 +1165,7 @@ impl Builtins {
         match self.printer(f) {
             (_, Some(names)) => Err(format!(
                 "a value holding a record with the fields {names:?}, which TLC may hold in the order it was built or sorted by name, as the spec builds one with those fields out of TLC's order of names: the generator cannot tell which TLC prints"
-            )),
+            ).into()),
             (out, None) => Ok(out),
         }
     }
@@ -1242,7 +1245,7 @@ impl Builtins {
         if matches!(self.made_at(), Some(crate::cv::MadeAt::Startup))
             && self.order.rank(&s).is_none()
         {
-            return Err(PURE_EFFECT_REFUSAL.to_string());
+            return Err(PURE_EFFECT_REFUSAL.to_string().into());
         }
         Ok(CV::Str(s))
     }
@@ -1294,7 +1297,8 @@ impl Builtins {
                 &format!(
                     "a new value each time TLC evaluates {name}, whose value depends on the state"
                 ),
-            ));
+            )
+            .into());
         }
         if let Some(op) = f.drawn
             && settled
@@ -1474,7 +1478,7 @@ impl Builtins {
         let secs = match known {
             Some(t) => t,
             None if self.mode == Replay::Startup => {
-                return Err(self.miss(format!("JavaTime in {frame}")));
+                return Err(self.miss(format!("JavaTime in {frame}")).into());
             }
             None => {
                 let secs = std::time::SystemTime::now()
@@ -1517,8 +1521,8 @@ impl Builtins {
     }
 
     /// `m`, recorded as a failure of TLC's evaluation when it is one
-    pub fn fail(&mut self, m: String) -> String {
-        if m.starts_with(EVAL_ERROR) {
+    pub fn fail(&mut self, m: crate::cv::Fault) -> crate::cv::Fault {
+        if m.is_tlc_error() {
             self.failed = true;
         }
         m
@@ -1534,7 +1538,8 @@ impl Builtins {
                 &format!(
                     "a new value each time TLC evaluates {c}, which the cfg substitutes by {def}"
                 ),
-            )),
+            )
+            .into()),
             _ => Ok(()),
         }
     }
@@ -1819,7 +1824,7 @@ impl Builtins {
                 if matches!(self.made_at(), Some(crate::cv::MadeAt::Startup))
                     && self.order.rank(&s).is_none()
                 {
-                    return Err(PURE_EFFECT_REFUSAL.to_string());
+                    return Err(PURE_EFFECT_REFUSAL.to_string().into());
                 }
                 Ok(CV::Str(s))
             }),
@@ -1838,13 +1843,15 @@ impl Builtins {
             ("RandomElement", [_]) if !self.in_frame() => Err(per_state(
                 "RandomElement",
                 "a new value each time TLC evaluates it, for each state",
-            )),
+            )
+            .into()),
             ("TLCSet", [_, _]) if !self.in_assume() && !self.in_post() => Err(per_state(
                 "TLCSet",
                 "a register TLC writes for each worker as it explores",
-            )),
+            )
+            .into()),
             ("RandomElement", [_]) | ("TLCGet", [_]) | ("TLCSet", [_, _]) => {
-                Err(PURE_EFFECT_REFUSAL.to_string())
+                Err(PURE_EFFECT_REFUSAL.to_string().into())
             }
             _ => return None,
         })
@@ -1878,8 +1885,9 @@ impl Builtins {
             "JavaTime" if !self.in_frame() => Some(Err(per_state(
                 "JavaTime",
                 "the wall-clock time TLC reads for each state",
-            ))),
-            "JavaTime" => Some(Err(PURE_EFFECT_REFUSAL.to_string())),
+            )
+            .into())),
+            "JavaTime" => Some(Err(PURE_EFFECT_REFUSAL.to_string().into())),
             _ => None,
         }
     }
@@ -1895,10 +1903,7 @@ impl Builtins {
                 self.mark_drawn("JavaTime");
                 self.java_time().map(CV::Int)
             } else {
-                Err(per_state(
-                    "JavaTime",
-                    "the wall-clock time TLC reads for each state",
-                ))
+                Err(per_state("JavaTime", "the wall-clock time TLC reads for each state").into())
             }),
             _ => None,
         }
@@ -1942,7 +1947,8 @@ impl Builtins {
             return Err(per_state(
                 "RandomElement",
                 "a new value each time TLC evaluates it, for each state",
-            ));
+            )
+            .into());
         }
         self.seeded("RandomElement")?;
         let v = self.draw(s)?;
@@ -2054,7 +2060,8 @@ impl Builtins {
                     return Err(per_state(
                         "TLCGet",
                         "a register TLC keeps for each worker as it explores",
-                    ));
+                    )
+                    .into());
                 }
                 self.volatile();
                 self.fails_at_startup();
@@ -2076,7 +2083,8 @@ impl Builtins {
                         return Err(per_state(
                             &format!("TLCGet(\"{s}\")"),
                             "a count of the search TLC keeps as it explores",
-                        ));
+                        )
+                        .into());
                     }
                     self.volatile();
                     Ok(CV::Int(0))
@@ -2086,7 +2094,8 @@ impl Builtins {
                         return Err(per_state(
                             &format!("TLCGet(\"{s}\")"),
                             "a count of the search TLC keeps as it explores",
-                        ));
+                        )
+                        .into());
                     }
                     self.volatile();
                     // ModelChecker's ConcurrentTLCTrace.getLevel() starts at 1, DFIDModelChecker
@@ -2103,7 +2112,8 @@ impl Builtins {
                         return Err(per_state(
                             &format!("TLCGet(\"{s}\")"),
                             "a count of the search TLC keeps as it explores",
-                        ));
+                        )
+                        .into());
                     }
                     self.volatile();
                     // ModelChecker starts all three at 0, DFIDModelChecker inherits
@@ -2122,7 +2132,8 @@ impl Builtins {
                         return Err(per_state(
                             &format!("TLCGet(\"{s}\")"),
                             "a register TLC keeps for each worker as it explores",
-                        ));
+                        )
+                        .into());
                     }
                     self.volatile();
                     self.fails_at_startup();
@@ -2132,7 +2143,7 @@ impl Builtins {
                 }
                 _ if s.starts_with("-D") => self.jvm_get(s),
                 "action" if self.in_assume() => Ok(unnamed_action()),
-                _ => Err(format!("TLCGet(\"{s}\") is not supported")),
+                _ => Err(format!("TLCGet(\"{s}\") is not supported").into()),
             },
             GetKey::Invalid => Err(invalid_get_key(k)),
         }
@@ -2152,7 +2163,7 @@ impl Builtins {
                 "action" => Ok(unnamed_action()),
                 // TLC answers it before its checker exists, with its build, which warpspec
                 // does not know
-                "revision" => Err(format!("TLCGet(\"{s}\") is not supported")),
+                "revision" => Err(format!("TLCGet(\"{s}\") is not supported").into()),
                 // a counter, the run's records, a register or a key TLC does not know
                 _ => undefined(s),
             },
@@ -2171,13 +2182,15 @@ impl Builtins {
             GetKey::Register(i) => match &run.regs {
                 Some(regs) => match regs.get(&i) {
                     Some(Ok(v)) => return Ok(v.clone()),
-                    Some(Err(why)) => return Err(format!("TLCGet({i}) in a POSTCONDITION: {why}")),
+                    Some(Err(why)) => {
+                        return Err(format!("TLCGet({i}) in a POSTCONDITION: {why}").into());
+                    }
                     None => return Err(eval_error(format!("TLCGet({i}) was undefined."))),
                 },
                 None => {
                     return Err(format!(
                         "TLCGet({k}) in a POSTCONDITION reads TLC's registers as the run left them, which warpspec does not keep"
-                    ));
+                    ).into());
                 }
             },
             GetKey::Invalid => return Err(invalid_get_key(k)),
@@ -2193,7 +2206,7 @@ impl Builtins {
                 let unknown =
                     |why: &str| format!("TLCGet(\"all:named\") in a POSTCONDITION: {why}");
                 if let Some(why) = &run.named_unknown {
-                    return Err(unknown(why));
+                    return Err(unknown(why).into());
                 }
                 let workers = self.workers().get();
                 let mut named_regs: BTreeMap<CV, CV> = self
@@ -2231,7 +2244,7 @@ impl Builtins {
                 if copies.is_none() {
                     return Err(unknown(&format!(
                         "it holds a copy of each of the {registers} named registers for each of TLC's {workers} workers, more than the {MAX_NAMED_COPIES} copies warpspec builds"
-                    )));
+                    )).into());
                 }
                 let mut named: Vec<(CV, CV)> = named_regs
                     .into_iter()
@@ -2244,7 +2257,7 @@ impl Builtins {
                         let Some(idle) = &regs.idle else {
                             return Err(unknown(&format!(
                                 "no _POSSIBLE state predicate was evaluated on an initial state, so the register is unset on those of TLC's {workers} workers that took no step, which TLC's tuple holds no value for"
-                            )));
+                            )).into());
                         };
                         copies.extend(std::iter::repeat_n(idle.clone(), workers as usize - 1));
                     }
@@ -2257,7 +2270,9 @@ impl Builtins {
             }
             "stats" => match (&run.stats, &run.missing) {
                 (Some(v), _) => v.whole(),
-                (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
+                (None, Some(why)) => {
+                    Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}").into())
+                }
                 (None, None) => Err(crate::cv::module_error(format!(
                     "TLCGet({s}) was undefined."
                 ))),
@@ -2266,12 +2281,12 @@ impl Builtins {
             _ => match (run.counters.get(s), &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) if COUNTERS.contains(&s) => {
-                    Err(format!("TLCGet(\"{s}\") in a POSTCONDITION: {why}"))
+                    Err(format!("TLCGet(\"{s}\") in a POSTCONDITION: {why}").into())
                 }
                 (None, _) if COUNTERS.contains(&s) => Err(crate::cv::module_error(format!(
                     "TLCGet({s}) was undefined."
                 ))),
-                (None, _) => Err(format!("TLCGet(\"{s}\") is not supported")),
+                (None, _) => Err(format!("TLCGet(\"{s}\") is not supported").into()),
             },
         }
     }
@@ -2343,7 +2358,8 @@ impl Builtins {
             return Err(per_state(
                 "TLCSet",
                 "a register TLC writes for each worker as it explores",
-            ));
+            )
+            .into());
         }
         // TLC computes each definition without parameters at startup, before a checker exists
         // to hold a named register, so the write goes nowhere and each use reads the TRUE it
@@ -2399,7 +2415,7 @@ impl Builtins {
             Err(JvmPropertyError::EmptyKey) => {
                 Err(crate::cv::eval_error("key can't be empty".into()))
             }
-            Err(JvmPropertyError::Unsupported(why)) => Err(why),
+            Err(JvmPropertyError::Unsupported(why)) => Err(why.into()),
         }
     }
 
@@ -2413,7 +2429,7 @@ impl Builtins {
             GetPhase::Post | GetPhase::Run => {}
         }
         match self.config_fields().into_iter().find(|(k, _)| *k == name) {
-            Some((_, v)) => Some(v.map_err(Unknown::why)),
+            Some((_, v)) => Some(v.map_err(|e| e.why().into())),
             None => Some(Err(crate::cv::eval_error(format!(
                 "Attempted to select nonexistent field \"{name}\" from TLCGet(\"config\")"
             )))),
@@ -2526,6 +2542,7 @@ impl Builtins {
                 }
                 self.order.sort(&xs).map(CV::Tup).ok_or_else(|| {
                     format!("SetToSeq of {s}, whose members' TLC order the generator does not know")
+                        .into()
                 })
             }),
             ("IOUtils!atoi", [CV::Str(s)]) => s
@@ -2568,7 +2585,8 @@ impl Builtins {
                 Err(per_state(
                     short,
                     "a new value each time TLC evaluates it, for each state",
-                ))
+                )
+                .into())
             }
             (
                 "IOUtils!IOExec"
@@ -2581,7 +2599,7 @@ impl Builtins {
                 Err(per_state(
                     short,
                     "a process TLC runs each time it evaluates the call, which the generator does only in an ASSUME",
-                ))
+                ).into())
             }
             (
                 "IOUtils!IOEnv"
@@ -2611,7 +2629,7 @@ impl Builtins {
                 | "TLCExt!CounterExample"
                 | "_Possible!_Counts",
                 _,
-            ) => Err(PURE_EFFECT_REFUSAL.to_string()),
+            ) => Err(PURE_EFFECT_REFUSAL.to_string().into()),
             (op, args) if JAVA_TYPED.contains(&op) => Err(eval_error(format!(
                 "{op} of {}, an argument of a type TLC's Java rejects",
                 args.iter()
@@ -2650,6 +2668,7 @@ impl Builtins {
                 }
                 self.order.sort(&xs).map(CV::Tup).ok_or_else(|| {
                     format!("SetToSeq of {s}, whose members' TLC order the generator does not know")
+                        .into()
                 })
             }),
             ("IOUtils!IOEnv", []) => Ok(self.env()),
@@ -2758,7 +2777,7 @@ impl Builtins {
             CV::Model(m) => {
                 return Err(tlc_fp_refusal(&format!(
                     "and TLC fingerprints model value {m} by the number SANY's parser gave its name, which the generator does not know"
-                )));
+                )).into());
             }
             CV::Set(xs) => {
                 if crate::stage::sort_stops(xs, &self.order) {
@@ -2812,7 +2831,7 @@ impl Builtins {
             CV::Sym(_) => {
                 return Err(tlc_fp_refusal(&format!(
                     "and the generator does not list {v}, which TLC lists, or fails to list, to fingerprint it"
-                )));
+                )).into());
             }
         })
     }
@@ -3019,7 +3038,7 @@ impl Builtins {
             Err(per_state(
                 op,
                 "a file TLC writes each time it evaluates the call, which the generator does only before the search",
-            ))
+            ).into())
         }
     }
 
@@ -3131,7 +3150,7 @@ impl Builtins {
     fn read_bytes(&mut self, path: &str, op: &str) -> R<Vec<u8>> {
         let p = self.path(path, op)?;
         if is_special(&p) {
-            return Err(special_refusal(&p, op));
+            return Err(special_refusal(&p, op).into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
         match self.view(&p) {
@@ -3210,7 +3229,7 @@ impl Builtins {
             return Err(eval_error(format!("{op}: the file does not exist.")));
         }
         if is_special(&p) {
-            return Err(special_refusal(&p, "CBORDeserialize"));
+            return Err(special_refusal(&p, "CBORDeserialize").into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
         let bytes = match self.view(&p) {
@@ -3368,7 +3387,7 @@ impl Builtins {
                     "CSVRead of a line with {} fields for {} columns, which TLC's Java leaves malformed",
                     vals.len(),
                     names.len()
-                ));
+                ).into());
             }
             out.push(CV::rec(
                 names
@@ -3398,7 +3417,7 @@ impl Builtins {
             return Err(per_state(
                 op,
                 "a process TLC runs each time it evaluates the call, which the generator does only in an ASSUME",
-            ));
+            ).into());
         }
         let strings = |v: &CV, what: &str| -> R<Vec<String>> {
             let CV::Tup(xs) = v else {
@@ -3419,7 +3438,8 @@ impl Builtins {
         if let Some(ps) = params {
             let ps = strings(ps, "strings")?;
             for a in &mut argv {
-                *a = java_format(a, &ps).map_err(|m| m.replacen("CSVWrite", op, 1))?;
+                *a = java_format(a, &ps)
+                    .map_err(|m| eval_error(m.message().replacen("CSVWrite", op, 1)))?;
             }
         }
         let vars: Vec<(String, String)> = match env {
@@ -3463,14 +3483,15 @@ impl Builtins {
         let ran = match known {
             Some(r) => r,
             None if self.mode == Replay::Startup => {
-                return Err(self.miss(format!("{op} running {}", argv.join(" "))));
+                return Err(self.miss(format!("{op} running {}", argv.join(" "))).into());
             }
             None if self.effects == Effects::Withhold => {
                 crate::meta::withheld();
                 return Err(format!(
                     "{op} runs {}, which --no-effects forbids and no --io-replay record holds",
                     argv.join(" ")
-                ));
+                )
+                .into());
             }
             None => {
                 self.flush_writes()?;
@@ -3633,7 +3654,7 @@ impl Builtins {
         };
         // Java writes without reading what was there, where reading a pipe would take it
         if is_special(&p) {
-            return Err(special_refusal(&p, "Serialize"));
+            return Err(special_refusal(&p, "Serialize").into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
         let was = self.view(&p);
@@ -3660,7 +3681,7 @@ impl Builtins {
                 return Err(format!(
                     "Serialize over part of {}, which the generator cannot read to keep the rest: {e}",
                     p.display()
-                ));
+                ).into());
             }
         };
         let missing_dir = p
@@ -3727,7 +3748,7 @@ impl Builtins {
         };
         let p = match self.path(path, "Deserialize") {
             Ok(p) => p,
-            Err(m) if m.starts_with(EVAL_ERROR) => {
+            Err(m) if m.is_tlc_error() => {
                 return Some(Ok(failed(
                     self,
                     format!("java.nio.file.NoSuchFileException: {path}"),
@@ -3736,7 +3757,7 @@ impl Builtins {
             Err(m) => return Some(Err(m)),
         };
         if is_special(&p) {
-            return Some(Err(special_refusal(&p, "Deserialize")));
+            return Some(Err(special_refusal(&p, "Deserialize").into()));
         }
         self.effect(Effect::Reads(p.display().to_string()));
         let viewed = self.view(&p);
@@ -3930,10 +3951,9 @@ impl Builtins {
     /// frame as drawing
     fn drawing(&mut self, op: &'static str) -> R<()> {
         if !self.in_frame() {
-            return Err(per_state(
-                op,
-                "a new value each time TLC evaluates it, for each state",
-            ));
+            return Err(
+                per_state(op, "a new value each time TLC evaluates it, for each state").into(),
+            );
         }
         self.seeded(op)?;
         if matches!(self.config.seed, Seed::Random) {
@@ -3950,7 +3970,7 @@ impl Builtins {
             Seed::Given(s) => Err(format!(
                 "{op} under -seed {}: TLC draws from its own random sequence for that seed, which warpspec's draws do not reproduce; without -seed TLC draws at random too",
                 s as i64
-            )),
+            ).into()),
             Seed::Random | Seed::Picked(_) => Ok(()),
         }
     }
@@ -3967,7 +3987,8 @@ impl Builtins {
             return Err(per_state(
                 "TLCGetOrDefault",
                 "a register TLC keeps for each worker as it explores",
-            ));
+            )
+            .into());
         }
         self.volatile();
         Ok(self.register(k).unwrap_or_else(|| d.clone()))
@@ -4061,7 +4082,7 @@ impl Builtins {
             )
             | (HeldFields::Function, SvgRead::Children) => self
                 .printed(|p| record_in_order(v, &fs, Some(p), held))
-                .map_err(|e| format!("SVGElemToString of {e}")),
+                .map_err(|e| format!("SVGElemToString of {e}").into()),
         }
     }
 
@@ -4207,7 +4228,7 @@ fn chi_square(expected: &CV, actual: &CV, alpha: &str, ord: &TlcOrder) -> R<CV> 
     let Some(below) = regularized_gamma_p(df / 2.0, stat / 2.0) else {
         return Err(format!(
             "ChiSquare's continued fraction for the statistic {stat} fails to converge, which commons-math raises in words of its own"
-        ));
+        ).into());
     };
     let p = 1.0 - below;
     // commons-math's log-gamma and FastMath round otherwise than these, by far less than
@@ -4216,7 +4237,7 @@ fn chi_square(expected: &CV, actual: &CV, alpha: &str, ord: &TlcOrder) -> R<CV> 
     if (p - alpha).abs() <= 1e-9 * alpha + 1e-15 {
         return Err(format!(
             "ChiSquare's p-value {p} lies within the rounding error of the significance {alpha}, where commons-math's own arithmetic decides the test"
-        ));
+        ).into());
     }
     // the Java answers FALSE only when the test rejects, so a p-value that is NaN, as when
     // every observed count is 0, answers TRUE
@@ -4523,7 +4544,8 @@ fn java_parse_double(s: &str) -> Option<R<f64>> {
             return Some(Err(format!(
                 "a hexadecimal significance of {} digits, which the generator does not round",
                 digits.len()
-            )));
+            )
+            .into()));
         }
         let m = u64::from_str_radix(if digits.is_empty() { "0" } else { digits }, 16).ok()?;
         let e: i32 = exp.parse().ok()?;
@@ -4577,7 +4599,8 @@ fn java_split(line: &str, delim: &str) -> R<Vec<String>> {
     if delim.is_empty() || delim.chars().any(|c| META.contains(c)) {
         return Err(format!(
             "CSVRead with the delimiter \"{delim}\", which Java reads as a regular expression"
-        ));
+        )
+        .into());
     }
     if line.is_empty() {
         return Ok(vec![String::new()]);
@@ -4723,13 +4746,13 @@ impl GraphScalars {
             return Err(format!(
                 "UndirectedGraphs!ConnectedComponents of {}, whose {v} is no integer, Boolean, string or model value",
                 what()
-            ));
+            ).into());
         };
         match self.0 {
             Some(k) if k != kind => Err(format!(
                 "UndirectedGraphs!ConnectedComponents of {}, whose {v} is another kind of value than its other nodes and endpoints",
                 what()
-            )),
+            ).into()),
             _ => {
                 self.0 = Some(kind);
                 Ok(())
@@ -4779,7 +4802,8 @@ impl UndirectedNodes {
             return Err(format!(
                 "UndirectedGraphs!ConnectedComponents of {}, which mix sets and other values",
                 what()
-            ));
+            )
+            .into());
         }
         let position = |x: &CV| self.list.iter().position(|n| n == x);
         edges
@@ -4815,9 +4839,9 @@ impl UndirectedNodes {
 /// function whose keys are all strings is a `CV::Rec`, so any other value is refused
 pub fn connected_components(g: &CV) -> R<CV> {
     let CV::Rec(fields) = g else {
-        return Err(format!(
-            "UndirectedGraphs!ConnectedComponents of {g}, which is no record"
-        ));
+        return Err(
+            format!("UndirectedGraphs!ConnectedComponents of {g}, which is no record").into(),
+        );
     };
     let field = |name: &str| {
         fields
@@ -4931,10 +4955,10 @@ const TLC_LISTED_SUBSET_BASE: usize = 7;
 /// is small, and fails where counting or listing it fails
 fn check_strict_string(v: &CV) -> R<()> {
     let members = |v: &CV| v.elems()?.iter().try_for_each(check_strict_string);
-    let as_written = || {
+    let as_written = || -> R<()> {
         Err(
             "ToString of a large set of functions, records, tuples or subsets, which TLC writes as an expression the generator does not reproduce"
-                .to_string(),
+                .into(),
         )
     };
     let sym = match v {
@@ -4990,9 +5014,9 @@ fn check_strict_string(v: &CV) -> R<()> {
         ))),
         Sym::Perms(_) => members(v),
         // TLC lists a lazy set to write it, which fails past -maxSetSize
-        Sym::Unlisted(_) => Err(format!(
-            "ToString of {v}, which TLC lists past -maxSetSize to write"
-        )),
+        Sym::Unlisted(_) => {
+            Err(format!("ToString of {v}, which TLC lists past -maxSetSize to write").into())
+        }
         Sym::Subset(b) => {
             if b.tlc_size()? < TLC_LISTED_SUBSET_BASE as u64 {
                 members(v)
@@ -5851,7 +5875,7 @@ mod tests {
         );
         let refused = |g: CV| {
             let err = connected_components(&g).unwrap_err();
-            assert!(!err.starts_with(EVAL_ERROR), "{err}");
+            assert!(!err.is_tlc_error(), "{err}");
         };
         let rec = |a: CV| CV::rec(vec![("a".into(), a)]);
         // a record node beside a tuple endpoint of another size
@@ -5969,21 +5993,27 @@ mod tests {
             )
             .unwrap()
             .unwrap_err();
-        assert!(err.contains("RandomElement under -seed 7"), "{err}");
+        assert!(
+            err.message().contains("RandomElement under -seed 7"),
+            "{err}"
+        );
 
         let mut b = Builtins::default();
         let err = b
             .tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
             .unwrap()
             .unwrap_err();
-        assert!(err.contains("for each state"), "{err}");
+        assert!(err.message().contains("for each state"), "{err}");
         // a draw in a frame whose value turns out to depend on the state is refused
         b.enter(FrameKind::Def, "D");
         b.tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
             .unwrap()
             .unwrap();
         let err = b.leave(false, "Pick").err().unwrap();
-        assert!(err.contains("each time TLC evaluates Pick"), "{err}");
+        assert!(
+            err.message().contains("each time TLC evaluates Pick"),
+            "{err}"
+        );
         assert_eq!(
             refused_call(&format!("invariant Inv: {err}")).as_deref(),
             Some("RandomElement")
@@ -6111,8 +6141,8 @@ mod tests {
             let Some(Err(e)) = b.tlc("TLCEval", std::slice::from_ref(&v), &[]) else {
                 panic!("TLCEval({v}) is refused");
             };
-            assert!(!e.starts_with(EVAL_ERROR), "{e}");
-            assert!(e.contains("past -maxSetSize 11"), "{e}");
+            assert!(!e.is_tlc_error(), "{e}");
+            assert!(e.message().contains("past -maxSetSize 11"), "{e}");
         }
         // ToString writes the sets inside a value too
         assert_eq!(
@@ -6122,7 +6152,7 @@ mod tests {
         let Some(Err(e)) = b.tlc("ToString", &[CV::Tup(vec![ints(12)])], &[]) else {
             panic!("ToString(<<1..12 listed>>) is refused");
         };
-        assert!(!e.starts_with(EVAL_ERROR), "{e}");
+        assert!(!e.is_tlc_error(), "{e}");
         // the default bound lists them
         let mut b = Builtins::new(Config::default(), TlcOrder::default());
         assert_eq!(b.tlc("TLCEval", &[ints(12)], &[]), Some(Ok(ints(12))));
@@ -6150,10 +6180,10 @@ mod tests {
         assert!(
             iv(0, 12)
                 .subseteq(&first_str)
-                .is_err_and(|e| e.starts_with(EVAL_ERROR))
+                .is_err_and(|e| e.is_tlc_error())
         );
         let listing = iv(1, 12).elems().unwrap_err();
-        assert!(!listing.starts_with(EVAL_ERROR), "{listing}");
+        assert!(!listing.is_tlc_error(), "{listing}");
     }
 
     #[test]
@@ -6282,9 +6312,9 @@ mod tests {
             i32::MAX as i64,
         )
         .unwrap_err();
-        assert!(err.starts_with(EVAL_ERROR), "{err}");
+        assert!(err.is_tlc_error(), "{err}");
         assert!(
-            err.contains("Size of interval value exceeds the maximum representable size (32bits): 0..2147483647."),
+            err.message().contains("Size of interval value exceeds the maximum representable size (32bits): 0..2147483647."),
             "{err}"
         );
 
@@ -6365,7 +6395,7 @@ mod tests {
         // Pure read-only queries work through PureBuiltins (&Builtins).
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure("ToString", &[CV::Int(42)], &[])),
-            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+            Some(Err(PURE_EFFECT_REFUSAL.into()))
         );
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure("TLCEval", &[CV::Int(7)], &[])),
@@ -6379,7 +6409,7 @@ mod tests {
         // Effectful operations are refused with PURE_EFFECT_REFUSAL and never mutate Builtins.
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure("TLCSet", &[CV::Int(1), CV::Int(2)], &[])),
-            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+            Some(Err(PURE_EFFECT_REFUSAL.into()))
         );
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure(
@@ -6387,11 +6417,11 @@ mod tests {
                 &[CV::set(vec![CV::Int(1), CV::Int(2)])],
                 &[]
             )),
-            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+            Some(Err(PURE_EFFECT_REFUSAL.into()))
         );
         assert_eq!(
             pure.read_builtins(|b| b.tlc_name_pure("JavaTime")),
-            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+            Some(Err(PURE_EFFECT_REFUSAL.into()))
         );
         assert_eq!(
             pure.read_builtins(|b| b.java_pure(
@@ -6400,7 +6430,7 @@ mod tests {
                 &[false],
                 &[]
             )),
-            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+            Some(Err(PURE_EFFECT_REFUSAL.into()))
         );
         assert_eq!(
             pure.read_builtins(|b| b.java_pure(
@@ -6413,7 +6443,7 @@ mod tests {
                 &[false, false, false],
                 &[]
             )),
-            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+            Some(Err(PURE_EFFECT_REFUSAL.into()))
         );
         assert_eq!(pure.read_builtins(|b| b.uncached()), 0);
         b.leave(true, "ASSUME").unwrap();
@@ -6498,7 +6528,7 @@ mod tests {
             fp(CV::Tup(vec![CV::Int(10), CV::Int(20)]))
         );
         let err = fp(CV::set(vec![CV::Int(1), st("zeta")])).unwrap_err();
-        assert!(err.starts_with(EVAL_ERROR), "{err}");
+        assert!(err.is_tlc_error(), "{err}");
         for v in [
             CV::set(vec![CV::Model("m".into())]),
             sym(Sym::Nat),
@@ -6508,8 +6538,11 @@ mod tests {
             CV::set(vec![st("zeta"), st("unranked")]),
         ] {
             let err = fp(v.clone()).unwrap_err();
-            assert!(!err.starts_with(EVAL_ERROR), "TLCFP({v}): {err}");
-            assert!(crate::bundled::is_override_error(&err), "TLCFP({v}): {err}");
+            assert!(!err.is_tlc_error(), "TLCFP({v}): {err}");
+            assert!(
+                crate::bundled::is_override_error(err.message()),
+                "TLCFP({v}): {err}"
+            );
         }
     }
 }

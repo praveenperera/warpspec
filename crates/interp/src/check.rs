@@ -26,7 +26,7 @@ use crate::live::{
 };
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::memory::{BudgetedTable, BudgetedVec};
-use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SendRaised, SuccEntry};
+use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SuccEntry};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
 
 pub use crate::memory::MemoryLimit;
@@ -275,7 +275,7 @@ pub enum InitTotals {
 
 /// What kind of error TLC raises checking an initial state, which decides its totals
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Raised {
+pub(crate) enum Raised {
     /// TLC's own error, such as comparing values of different kinds, which TLC may raise as a
     /// `FingerprintException` where a composite value's operation raises it, which the
     /// interpreter does not tell apart
@@ -289,8 +289,7 @@ enum Raised {
     /// A standard module's error, such as `x \div 0`, which those operations never raise as a
     /// `FingerprintException`, as their operands are values already
     Module,
-    /// A standard module's integer overflow (`Fault::Overflow`), which only `--tlc-ints`
-    /// reports as a module error on a step
+    /// A standard module raised integer overflow (`Fault::Overflow`)
     Overflow,
     /// A false `Assert`, which TLC raises with its own code (exit 14), and never as a
     /// `FingerprintException` either
@@ -303,16 +302,17 @@ enum Raised {
 
 impl Raised {
     /// The kind of error `f` is, none for a fault TLC does not raise
-    fn of(f: &Fault) -> Option<Raised> {
-        match f {
-            Fault::Eval(_) => Some(Raised::Tlc),
-            Fault::Sourced(_) => Some(Raised::Sourced),
-            Fault::Undefined(_) => Some(Raised::Undefined),
-            Fault::Module(_) => Some(Raised::Module),
-            Fault::Overflow(_) => Some(Raised::Overflow),
-            Fault::Assert(_) => Some(Raised::Assert),
-            Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
-        }
+    pub(crate) fn of(f: &Fault) -> Option<Raised> {
+        use warpspec_value::{FaultClass, TlcException};
+        let class = f.class();
+        Some(match class.tlc_exception()? {
+            TlcException::Fingerprint => Self::Sourced,
+            TlcException::Runtime if class == FaultClass::Undefined => Self::Undefined,
+            TlcException::Runtime => Self::Tlc,
+            TlcException::Eval if class == FaultClass::Overflow => Self::Overflow,
+            TlcException::Eval if class == FaultClass::Assert => Self::Assert,
+            TlcException::Eval => Self::Module,
+        })
     }
 
     /// The class of TLC's exception, which gives the exit where TLC's replay raises it; none
@@ -366,8 +366,7 @@ pub enum NextCause {
     /// A standard-module `EvalException` inside an action composition `A \cdot B` (TLC's exit
     /// 255), traced up to the state it was expanding
     Composed,
-    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers, which only
-    /// `--tlc-ints` reports with TLC's exit code
+    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers
     Overflow,
     /// A false Assert evaluating Next (exit 14), traced up to the state it was expanding
     Assert,
@@ -386,8 +385,7 @@ pub enum NextCause {
     /// A standard-module `EvalException` evaluating a CONSTRAINT or ACTION_CONSTRAINT on a
     /// successor (exit 255), traced up to that successor
     ConstraintModule(Pruner),
-    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers, which only
-    /// `--tlc-ints` reports with TLC's exit code
+    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers
     ConstraintOverflow(Pruner),
 }
 
@@ -414,11 +412,6 @@ impl NextCause {
                 | Self::ConstraintModule(_)
                 | Self::ConstraintOverflow(_)
         )
-    }
-
-    /// Whether leaving TLC's 32-bit integers raised it
-    pub fn overflow(self) -> bool {
-        matches!(self, Self::Overflow | Self::ConstraintOverflow(_))
     }
 
     /// The CONSTRAINT or ACTION_CONSTRAINT that raised it on a successor, which TLC traces up
@@ -1061,6 +1054,7 @@ pub(crate) fn run_startup<'a>(
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
+                    | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -1113,6 +1107,7 @@ pub(crate) fn run_startup<'a>(
                 | Fault::Sourced(why)
                 | Fault::Undefined(why)
                 | Fault::Module(why)
+                | Fault::Arithmetic(_, why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why),
             ) => {
@@ -1134,6 +1129,7 @@ fn stop(f: Fault) -> Stop {
         | Fault::Sourced(w)
         | Fault::Undefined(w)
         | Fault::Module(w)
+        | Fault::Arithmetic(_, w)
         | Fault::Overflow(w)
         | Fault::Assert(w) => Stop::MaybeEval(format!("an evaluation error outside a state: {w}")),
     }
@@ -1177,6 +1173,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
+                    | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -1252,6 +1249,7 @@ fn run_with<'a>(
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
+                    | Fault::Arithmetic(_, _)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
@@ -1383,6 +1381,7 @@ fn run_with<'a>(
                 | Fault::Sourced(why)
                 | Fault::Undefined(why)
                 | Fault::Module(why)
+                | Fault::Arithmetic(_, why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why),
             ) => {
@@ -2097,17 +2096,7 @@ enum ParStep {
 fn send_breach_to_breach(sb: SendBreach) -> Breach {
     match sb {
         SendBreach::False => Breach::False,
-        SendBreach::Error { message, raised } => Breach::Error {
-            message,
-            raised: match raised {
-                SendRaised::Tlc => Raised::Tlc,
-                SendRaised::Sourced => Raised::Sourced,
-                SendRaised::Module => Raised::Module,
-                SendRaised::Overflow => Raised::Overflow,
-                SendRaised::Assert => Raised::Assert,
-                SendRaised::NotBoolean => Raised::NotBoolean,
-            },
-        },
+        SendBreach::Error { message, raised } => Breach::Error { message, raised },
     }
 }
 
@@ -2929,6 +2918,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 | Fault::Sourced(message)
                 | Fault::Undefined(message)
                 | Fault::Module(message)
+                | Fault::Arithmetic(_, message)
                 | Fault::Overflow(message)
                 | Fault::Assert(message) => {
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
@@ -3241,8 +3231,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), None) => {
                     (why, NextCause::Eval)
                 }
-                (Fault::Module(why), _) if f.in_compose => (why, NextCause::Composed),
-                (Fault::Module(why), _) => (why, NextCause::Module),
+                (Fault::Module(why) | Fault::Arithmetic(_, why), _) if f.in_compose => {
+                    (why, NextCause::Composed)
+                }
+                (Fault::Module(why) | Fault::Arithmetic(_, why), _) => (why, NextCause::Module),
                 (Fault::Overflow(why), _) => (why, NextCause::Overflow),
                 (Fault::Assert(why), _) => (why, NextCause::Assert),
             };
@@ -4983,6 +4975,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 | Fault::Sourced(msg)
                 | Fault::Undefined(msg)
                 | Fault::Module(msg)
+                | Fault::Arithmetic(_, msg)
                 | Fault::Overflow(msg)
                 | Fault::Assert(msg) => {
                     self.stats.generated = pass2_gen;
@@ -5093,7 +5086,9 @@ impl<'m, 'p> Search<'m, 'p> {
             Err((by, Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why))) => {
                 return broken(why, NextCause::ConstraintEval(by));
             }
-            Err((by, Fault::Module(why))) => return broken(why, NextCause::ConstraintModule(by)),
+            Err((by, Fault::Module(why) | Fault::Arithmetic(_, why))) => {
+                return broken(why, NextCause::ConstraintModule(by));
+            }
             Err((by, Fault::Overflow(why))) => {
                 return broken(why, NextCause::ConstraintOverflow(by));
             }
@@ -5351,7 +5346,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 (Fault::Eval(_) | Fault::Sourced(_) | Fault::Undefined(_), None) => {
                     Some(RaisedKind::Core)
                 }
-                (Fault::Module(_), _) => Some(RaisedKind::Module),
+                (Fault::Module(_) | Fault::Arithmetic(_, _), _) => Some(RaisedKind::Module),
                 (Fault::Assert(_), _) => Some(RaisedKind::Assert),
                 // an incomplete successor, or a result outside TLC's integers, which no run
                 // against TLC has shown the replay's exit for

@@ -152,7 +152,10 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             };
             if s[v].is_null() {
                 unknown.push(named());
-                unreadable.insert(v.clone(), format!("{} could not be printed", named()));
+                unreadable.insert(
+                    v.clone(),
+                    format!("{} could not be printed", named()).into(),
+                );
                 continue;
             }
             let text = s[v]
@@ -171,7 +174,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             };
             unreadable.insert(
                 v,
-                format!("{named} cannot be read as the model holds it: {why}"),
+                format!("{named} cannot be read as the model holds it: {why}").into(),
             );
             unknown.push(named);
         }
@@ -255,13 +258,13 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
 }
 
 /// A staging error: TLC's error when it is one, else what the staging could not do
-fn from_err(m: String) -> Found {
+fn from_err(m: crate::cv::Fault) -> Found {
     match crate::cv::eval_message(&m) {
         Some(msg) => Found::Error {
             message: msg.to_string(),
-            kind: EvalErrorKind::of(&m),
+            kind: m.class().eval_error_kind().expect("TLC fault"),
         },
-        None => Found::Refused(m),
+        None => Found::Refused(m.message().to_owned()),
     }
 }
 
@@ -385,8 +388,8 @@ fn next_error<'a>(
         }
         if let Some(f) = b.failed {
             return Found::Error {
-                message: f.message,
-                kind: f.kind,
+                message: f.message().to_owned(),
+                kind: f.kind(),
             };
         }
         // A's successor in `A \cdot B` is not explored, so no constraint applies
@@ -484,8 +487,8 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
         let v = v.map_err(from_err)?;
         if let Some(f) = cx.failed.take() {
             return Err(Found::Error {
-                message: f.message,
-                kind: f.kind,
+                message: f.message().to_owned(),
+                kind: f.kind(),
             });
         }
         // TLC expects a Boolean, and a value that is none is its error
@@ -566,8 +569,8 @@ fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> F
     }
     if let Some(f) = cx.failed.take() {
         return Found::Error {
-            message: f.message,
-            kind: f.kind,
+            message: f.message().to_owned(),
+            kind: f.kind(),
         };
     }
     Found::Nothing

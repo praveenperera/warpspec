@@ -14,7 +14,7 @@
 //! value, so each assignment becomes a test of `t`. `WF_v(A)` and `SF_v(A)` each take the state
 //! atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
 
-use crate::cv::{CV, EVAL_ERROR, R};
+use crate::cv::{CV, R};
 use crate::stage::Raise;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::cell::RefCell;
@@ -27,6 +27,7 @@ use warpspec_tableau::frontend::{
 };
 use warpspec_tableau::tlc_schedule::Compound;
 use warpspec_trace::gen_meta::UnderSymmetry;
+use warpspec_value::ArithmeticFault;
 
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_tableau::tlc_schedule::{Fair, Solution};
@@ -41,14 +42,14 @@ fn not_boolean(g: &Gen<'_>, a: &Ast, v: &CV) -> TableauError {
 }
 
 /// An evaluation error the generator raised, as TLC reports it building the tableau
-fn eval_error(m: String) -> TableauError {
-    let div = crate::cv::eval_message(&m)
-        .and_then(|r| r.strip_prefix(crate::stage::INT_UNDEFINED))
-        .is_some_and(|r| r.ends_with(" \\div 0"));
-    if div {
+fn eval_error(m: crate::cv::Fault) -> TableauError {
+    if matches!(
+        m,
+        crate::cv::Fault::Arithmetic(ArithmeticFault::DivisionByZero, _)
+    ) {
         TableauError::DivisionByZero
     } else {
-        TableauError::Eval(m)
+        TableauError::Eval(m.to_string())
     }
 }
 
@@ -63,7 +64,7 @@ enum PureConst {
     Bool(bool),
     /// Evaluated cleanly to a non-Boolean constant (TLC's `TLC_EXPECTED_VALUE`)
     NotBool(CV),
-    /// Raised a TLC evaluation error (`EVAL_ERROR` or a constant-false error check)
+    /// Raised a TLC evaluation error (a fault or a constant-false error check)
     EvalError(TableauError),
     /// Reaches an effectful or TLC runtime operator (`reaches_rt_ops`, `pure_probe` runtime hit,
     /// or `PURE_EFFECT_REFUSAL`)
@@ -81,11 +82,11 @@ fn eval_pure_const<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> PureConst {
     }
     let mut cx = Cx::default();
     let (v, runs) = g.pure_probe(|p| p.ev(&mut cx, env, a));
-    if runs || matches!(&v, Err(m) if m == crate::const_eval::PURE_EFFECT_REFUSAL) {
+    if runs || matches!(&v, Err(m) if m.message() == crate::const_eval::PURE_EFFECT_REFUSAL) {
         return PureConst::Effect;
     }
     if let Err(m) = &v
-        && m.starts_with(EVAL_ERROR)
+        && m.is_tlc_error()
     {
         return PureConst::EvalError(eval_error(m.clone()));
     }
@@ -202,7 +203,7 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     type Node = Ast;
     type Binds = [Bound];
     type Env = Env<'a>;
-    type Error = String;
+    type Error = crate::cv::Fault;
     type CallKey = GenCallKey;
 
     fn shape(&self, e: &'a Ast, env: &Env<'a>) -> Shape<'a, Ast, [Bound]> {
@@ -277,7 +278,7 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
         match TlcGuard::of(self.g, c, env) {
             TlcGuard::Picks(b) => Ok(Some(b)),
             TlcGuard::Both => Ok(None),
-            TlcGuard::Refused(why) => Err(why.to_string()),
+            TlcGuard::Refused(why) => Err(why.to_string().into()),
         }
     }
 
@@ -285,12 +286,12 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
         crate::stage::frame_id(env) as usize
     }
 
-    fn refuse(&self, why: String) -> String {
-        why
+    fn refuse(&self, why: String) -> Self::Error {
+        why.into()
     }
 
-    fn tableau_error(&self, name: &str, error: TableauError) -> String {
-        format!("PROPERTY {name}: {error}")
+    fn tableau_error(&self, name: &str, error: TableauError) -> Self::Error {
+        crate::cv::Fault::eval(format!("PROPERTY {name}: {error}"))
     }
 
     fn recursive_call_key(&self, e: &'a Ast, env: &Env<'a>) -> Option<GenCallKey> {
@@ -328,6 +329,7 @@ pub fn conjunct_name(g: &Gen<'_>, property: &str, a: &Ast) -> R<String> {
             "PROPERTY {property}: one of its conjuncts has no source location, which TLC names \
              a violation of it by"
         )
+        .into()
     })
 }
 
@@ -532,7 +534,7 @@ pub fn implied_step<'a>(
 ) -> R<(String, Vec<(String, Kind)>)> {
     match at.kind {
         AtomKind::Implied { sub: v, .. } => action(g, at, v, base, Form::Square, out, seen),
-        _ => Err(format!("{}: not a [][A]_v conjunct", at.label)),
+        _ => Err(format!("{}: not a [][A]_v conjunct", at.label).into()),
     }
 }
 
@@ -575,7 +577,7 @@ fn action<'a>(
                 // TLC compares v first, so an unchanged v makes <<A>>_v false without evaluating A
                 let same = match g.ev(&mut b, &at.env, unch) {
                     Ok(sv) => Some(sv),
-                    Err(m) if m.starts_with(EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         g.check(
                             &mut b,
                             "false".into(),
@@ -598,7 +600,7 @@ fn action<'a>(
                             }) {
                                 Ok(Some(av)) => av,
                                 Ok(None) => V::C(CV::Bool(false)),
-                                Err(m) if m.starts_with(EVAL_ERROR) => {
+                                Err(m) if m.is_tlc_error() => {
                                     g.check(
                                         &mut b,
                                         "false".into(),
@@ -619,7 +621,7 @@ fn action<'a>(
                     .and_then(|v| g.expect_bool(&mut b, v))
                 {
                     Ok(av) => Some(av),
-                    Err(m) if m.starts_with(EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         g.check(
                             &mut b,
                             "false".into(),
@@ -637,7 +639,7 @@ fn action<'a>(
                             match g.reached_with(&mut b, &av, false, |b| g.ev(b, &at.env, unch)) {
                                 Ok(Some(sv)) => sv,
                                 Ok(None) => V::C(CV::Bool(false)),
-                                Err(m) if m.starts_with(EVAL_ERROR) => {
+                                Err(m) if m.is_tlc_error() => {
                                     g.check(
                                         &mut b,
                                         "false".into(),
@@ -1035,7 +1037,7 @@ fn code(v: V) -> R<String> {
     match v {
         V::C(CV::Bool(b)) => Ok(b.to_string()),
         V::B(c) => Ok(c),
-        v => Err(format!("not a boolean: {v:?}")),
+        v => Err(format!("not a boolean: {v:?}").into()),
     }
 }
 
@@ -1318,7 +1320,8 @@ impl<'a> Live<'a> {
         if at.depth > MAX_SPLIT_DEPTH {
             return Err(format!(
                 "PROPERTY {name}: its definitions name each other more than {MAX_SPLIT_DEPTH} deep"
-            ));
+            )
+            .into());
         }
         let level = Self::bound(g, a, env);
         match a {
@@ -1343,7 +1346,7 @@ impl<'a> Live<'a> {
                 }
                 Err(m) if level == Level::Temporal => {
                     // TLC computes the domain as it builds the tableau, and stops on its error
-                    if m.starts_with(crate::cv::EVAL_ERROR) {
+                    if m.is_tlc_error() {
                         self.tlc_error
                             .get_or_insert_with(|| (name.to_string(), eval_error(m.clone())));
                     }
@@ -1424,7 +1427,8 @@ impl<'a> Live<'a> {
                     "{CONFIG_ERROR}The formula {by} at {loc} is an action-level formula (i.e., \
                      it contains no temporal operators). Only temporal-level (or state-level) \
                      formulas are allowed under PROPERTY or PROPERTIES. {advice}"
-                ));
+                )
+                .into());
             }
             Level::Temporal => match a {
                 Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
@@ -1501,7 +1505,7 @@ impl<'a> Live<'a> {
                 self.tlc_error.get_or_insert_with(|| (name.to_string(), m));
             }
             Err(TlcLiveStop::Refused(why)) => {
-                return Err(format!("PROPERTY {name}: {why}"));
+                return Err(format!("PROPERTY {name}: {why}").into());
             }
         }
         if self.classify {
@@ -1519,7 +1523,7 @@ impl<'a> Live<'a> {
                 .get_or_insert_with(|| (name.to_string(), TableauError::ActionForm));
             return Err(format!(
                 "PROPERTY {name}: temporal formulas containing actions must be of forms <>[]A or []<>A"
-            ));
+            ).into());
         }
         self.temporal.push(Temporal {
             name: name.to_string(),
@@ -1736,7 +1740,7 @@ impl<'a> Live<'a> {
                     Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
                     Err(m) => Err(m),
                 },
-                Err(m) if m.starts_with(EVAL_ERROR) => Err(TlcLiveStop::Tableau(eval_error(m))),
+                Err(m) if m.is_tlc_error() => Err(TlcLiveStop::Tableau(eval_error(m))),
                 Err(_) => atom(a, env),
             },
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => {
@@ -1869,7 +1873,16 @@ impl<'a> Live<'a> {
                 .into_iter()
                 .try_for_each(|(a, env)| tr.fairness(a, &env, &mut fair, &mut assume));
             self.put_atoms(atoms);
-            r.map_err(|m| format!("unsupported fairness conjunct in SPECIFICATION: {m}"))?;
+            r.map_err(|m| {
+                if m.is_tlc_error() {
+                    m
+                } else {
+                    crate::cv::Fault::unsupported(format!(
+                        "unsupported fairness conjunct in SPECIFICATION: {}",
+                        m.message()
+                    ))
+                }
+            })?;
         }
 
         let effectful = self.state.iter().chain(&self.step).find_map(|at| {
@@ -1926,7 +1939,7 @@ impl<'a> Live<'a> {
                     }
                     // an error TLC raises evaluating the predicate, which stops the run on the
                     // state where the predicate is evaluated; keep earlier checks ahead of it
-                    Err(m) if m.starts_with(EVAL_ERROR) => {
+                    Err(m) if m.is_tlc_error() => {
                         let mut oks: Vec<(String, Kind)> = cx.checks[first..]
                             .iter()
                             .filter(|(_, k)| *k != Kind::Constrained)
@@ -2195,8 +2208,8 @@ fn compound(atoms: &[StateAtom], c: &Compound) -> StateAtom {
 /// still unknown is left to the formula
 fn raised(cx: &Cx) -> R<()> {
     if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
-        return Err(format!(
-            "{EVAL_ERROR}evaluating a constant part of the formula raises TLC's error"
+        return Err(crate::cv::Fault::eval(
+            "evaluating a constant part of the formula raises TLC's error",
         ));
     }
     Ok(())

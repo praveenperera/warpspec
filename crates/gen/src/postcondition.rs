@@ -558,7 +558,7 @@ fn dump_upto(
                     );
                 }
                 Err(m) => {
-                    Some(crate::cv::eval_message(&m).map_or_else(|| m.clone(), str::to_string))
+                    Some(crate::cv::eval_message(&m).map_or_else(|| m.to_string(), str::to_string))
                 }
             },
             Err(m) => Some(m.clone()),
@@ -602,7 +602,7 @@ fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
     g.builtins.enter(FrameKind::Postcondition, &frame);
     let v = g.ev(&mut cx, &None, body);
     if let Err(m) = g.builtins.leave(true, &frame) {
-        return Outcome::Refused(m);
+        return Outcome::Refused(m.message().to_owned());
     }
     // a POSTCONDITION is constant, so every guard folds away and an error check that is
     // simply false, such as `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
@@ -624,8 +624,8 @@ fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
         ),
         Err(m) => match crate::cv::eval_message(&m) {
             Some(m) => Outcome::Error(m.to_string()),
-            None if g.builtins.take_failed() => Outcome::Error(m),
-            None => Outcome::Refused(m),
+            None if g.builtins.take_failed() => Outcome::Error(m.message().to_owned()),
+            None => Outcome::Refused(m.message().to_owned()),
         },
     }
 }
@@ -855,14 +855,14 @@ fn stats_record(known: &Value, unknown: &Value) -> Result<Option<const_eval::Sta
     if known.is_null() {
         return Ok(None);
     }
-    let mut fields: Vec<(String, Result<CV, String>)> =
+    let mut fields: Vec<(String, crate::cv::R<CV>)> =
         ints(known)?.into_iter().map(|(k, v)| (k, Ok(v))).collect();
     if let Some(o) = unknown.as_object() {
         for (k, why) in o {
             let why = why
                 .as_str()
                 .ok_or_else(|| eyre!("why the run's {k} is not known is not a string: {why}"))?;
-            fields.push((k.clone(), Err(why.to_string())));
+            fields.push((k.clone(), Err(why.to_string().into())));
         }
     }
     Ok(Some(const_eval::StatsRecord::new(fields)))
@@ -888,7 +888,7 @@ fn parse_regs(
     v: &Value,
     models: &HashSet<String>,
     value_vec_bound: u64,
-) -> Result<Option<BTreeMap<i64, Result<CV, String>>>> {
+) -> Result<Option<BTreeMap<i64, crate::cv::R<CV>>>> {
     if v.is_null() {
         return Ok(None);
     }

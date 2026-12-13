@@ -176,7 +176,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 #[derive(Clone, Debug, Default)]
 pub struct Over {
     pub vals: BTreeMap<String, V>,
-    pub unreadable: BTreeMap<String, String>,
+    pub unreadable: BTreeMap<String, crate::cv::Fault>,
 }
 
 impl Over {

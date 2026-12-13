@@ -2,6 +2,7 @@
 //! that the report and the exit code read
 
 use std::path::PathBuf;
+pub use warpspec_trace::gen_meta::IntError;
 
 use crate::report::Mode;
 use serde::ser::{SerializeMap, Serializer};
@@ -498,59 +499,6 @@ impl EvalError {
             | Self::Tautology
             | Self::Temporal { .. }
             | Self::Spec(_) => PossibleBefore::Nothing,
-        }
-    }
-}
-
-/// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IntError {
-    /// A result outside TLC's integers, `Overflow when computing <computing>`
-    /// (`EC.TLC_MODULE_OVERFLOW`)
-    Overflow { computing: String },
-    /// `0^0 is undefined.` (`EC.TLC_MODULE_NULL_POWER_NULL`)
-    ZeroPowZero,
-    /// A negative exponent (`EC.TLC_MODULE_ARGUMENT_ERROR`)
-    NegativeExponent(String),
-}
-
-impl IntError {
-    const OVERFLOW: &str = "Overflow when computing ";
-    const ZERO_POW: &str = "0^0 is undefined.";
-    const NEG_EXPONENT: &str =
-        "The second argument of ^ should be a natural number, but instead it is:";
-
-    /// The error TLC's message `m` reports, as the generator words it (gen/src/stage.rs's
-    /// `is_int_error`), if it is one
-    pub fn parse(m: &str) -> Option<Self> {
-        if let Some(computing) = m.strip_prefix(Self::OVERFLOW) {
-            let computing = computing.lines().next().unwrap_or_default().trim();
-            return Some(Self::Overflow {
-                computing: computing.to_string(),
-            });
-        }
-        if m.trim() == Self::ZERO_POW {
-            return Some(Self::ZeroPowZero);
-        }
-        m.strip_prefix(Self::NEG_EXPONENT)
-            .map(|e| Self::NegativeExponent(e.trim().to_string()))
-    }
-
-    /// TLC's message
-    pub fn message(&self) -> String {
-        match self {
-            Self::Overflow { computing } => format!("{}{computing}", Self::OVERFLOW),
-            Self::ZeroPowZero => Self::ZERO_POW.to_string(),
-            Self::NegativeExponent(e) => format!("{}\n{e}", Self::NEG_EXPONENT),
-        }
-    }
-
-    /// TLC's code for it under `-tool`
-    pub fn code(&self) -> u16 {
-        match self {
-            Self::Overflow { .. } => 2178,
-            Self::ZeroPowZero => 2180,
-            Self::NegativeExponent(_) => 2169,
         }
     }
 }
@@ -1681,6 +1629,12 @@ pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> 
             });
         }
         Some(GenFailure::Init(m)) => return Verdict::Error(EvalError::Init(m.clone())),
+        Some(GenFailure::InitInteger(error)) => {
+            return Verdict::Error(EvalError::Init(format!(
+                "Evaluating Init failed: {}",
+                error.message()
+            )));
+        }
         Some(GenFailure::Assumption(m)) => return Verdict::Error(EvalError::Assumption(m.clone())),
         Some(GenFailure::InvariantLevel { invariant }) => {
             return Verdict::Error(EvalError::InvariantLevel(invariant.clone()));

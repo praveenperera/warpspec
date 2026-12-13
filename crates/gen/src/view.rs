@@ -166,10 +166,10 @@ impl View {
         }
         let v = v.map_err(|m| match crate::cv::eval_message(&m) {
             Some(m) => Unprinted::Fails(m.to_string()),
-            None => cannot(&m),
+            None => cannot(m.message()),
         })?;
         if let Some(f) = cx.failed.take() {
-            return Err(Unprinted::Fails(f.message));
+            return Err(Unprinted::Fails(f.message().to_owned()));
         }
         if !cx
             .checks

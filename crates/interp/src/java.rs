@@ -2469,6 +2469,7 @@ impl<'p> Machine<'p> {
                 | Fault::Sourced(m)
                 | Fault::Undefined(m)
                 | Fault::Module(m)
+                | Fault::Arithmetic(_, m)
                 | Fault::Overflow(m)
                 | Fault::Assert(m),
             ) => {

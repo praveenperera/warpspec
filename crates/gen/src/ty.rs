@@ -258,11 +258,11 @@ pub const DEFAULT_SET_CAP: usize = 16;
 pub const MAX_SET_CAP: usize = 65;
 
 /// The error for a type `bits` wide, past any layout
-fn too_wide(bits: u64) -> String {
+fn too_wide(bits: u64) -> crate::cv::Fault {
     if bits == u64::MAX {
-        "a value needs more bits than any state layout holds".to_string()
+        "a value needs more bits than any state layout holds".into()
     } else {
-        format!("a value needs {bits} bits, more than any state layout holds")
+        format!("a value needs {bits} bits, more than any state layout holds").into()
     }
 }
 
@@ -350,7 +350,7 @@ impl Ty {
             Ty::Seq { cap: Some(c), .. } if *c > MAX_SEQ_LEN => {
                 return Err(format!(
                     "a sequence of up to {c} elements, past the {MAX_SEQ_LEN} a packed sequence holds"
-                ));
+                ).into());
             }
             Ty::Seq {
                 elem, cap: Some(c), ..
@@ -463,14 +463,15 @@ impl Ty {
                         _ => {
                             return Err(format!(
                                 "{s} mixes an infinite set with other values and has no encoding of its own"
-                            ));
+                            ).into());
                         }
                     }
                 }
                 Sym::Diff(..) => {
                     return Err(format!(
                         "{s} mixes an infinite set with other values and has no encoding of its own"
-                    ));
+                    )
+                    .into());
                 }
                 Sym::Product(ss) => {
                     let mut out = Vec::new();
@@ -734,7 +735,7 @@ impl Ty {
                 .find(|(n, _)| n == f)
                 .map(|(_, t)| t)
                 .ok_or_else(|| format!("no field {f}"))?,
-            (t, s) => return Err(format!("path step {s:?} into {t:?}")),
+            (t, s) => return Err(format!("path step {s:?} into {t:?}").into()),
         };
         next.at_mut(rest)
     }
@@ -800,7 +801,7 @@ impl Ty {
             }
         };
         let Some(first) = vals.first() else {
-            return Err(format!("{path}: Init gives it no value"));
+            return Err(format!("{path}: Init gives it no value").into());
         };
         if matches!(first, CV::Fun(_) | CV::Tup(_))
             && !promote.stay.contains(path)
@@ -898,7 +899,7 @@ impl Ty {
             CV::Fun(_) | CV::Tup(_) => {
                 // a function (or 1..n tuple) with the same domain in every initial state; all
                 // its values share one inferred type, so a value any key gets widens them all
-                let graphs: Vec<Vec<(CV, CV)>> = vals.iter().map(|v| v.graph().ok_or_else(|| format!("{path}: mixed initial values"))).collect::<R<_>>()?;
+                let graphs: Vec<Vec<(CV, CV)>> = vals.iter().map(|v| v.graph().ok_or_else(|| format!("{path}: mixed initial values").into())).collect::<R<_>>()?;
                 let dom: Vec<CV> = graphs[0].iter().map(|(k, _)| k.clone()).collect();
                 if graphs.iter().any(|g| !g.iter().map(|(k, _)| k).eq(dom.iter())) {
                     // domains that differ between initial states, as a bag's or a zero-based
@@ -912,19 +913,19 @@ impl Ty {
                     keys.dedup();
                     let col: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
                     if col.is_empty() {
-                        return Err(format!("{path}: Init gives only empty functions; give it a TypeOK conjunct"));
+                        return Err(format!("{path}: Init gives only empty functions; give it a TypeOK conjunct").into());
                     }
                     let val = Ty::infer(&format!("{path}[_]"), &col, extra, slack, promote)?;
                     return Ok(Ty::Map { keys: Rc::new(Univ::roomed(keys, t, r)), val: Box::new(val) });
                 }
                 if dom.is_empty() {
-                    return Err(format!("{path}: Init gives an empty function or sequence; give it a TypeOK conjunct"));
+                    return Err(format!("{path}: Init gives an empty function or sequence; give it a TypeOK conjunct").into());
                 }
                 let col: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
                 let t = Ty::infer(&format!("{path}[_]"), &col, extra, slack, promote)?;
                 Ty::Fun(dom.into_iter().map(|k| (k, t.clone())).collect())
             }
-            CV::Sym(_) => return Err(format!("{path}: Init gives it a set with no finite listing")),
+            CV::Sym(_) => return Err(format!("{path}: Init gives it a set with no finite listing").into()),
             _ if vals.iter().all(|v| !matches!(v, CV::Int(_) | CV::Bool(_) | CV::Set(_) | CV::Fun(_) | CV::Tup(_) | CV::Sym(_))) => {
                 let mut all: Vec<CV> = vals.iter().cloned().chain(more(path)).collect();
                 all.sort();
@@ -934,7 +935,7 @@ impl Ty {
                     None => atoms(path, vals.to_vec()),
                 }
             }
-            _ => return Err(format!("{path}: Init gives it values of different kinds")),
+            _ => return Err(format!("{path}: Init gives it values of different kinds").into()),
         })
     }
 
@@ -1413,7 +1414,7 @@ impl Ty {
                     if fit == 0 {
                         return Err(format!(
                             "{path}.{n}: a sequence needs a length bound, such as `Len(...) <= k` in an invariant or CONSTRAINT; the record's other fields leave its {ew}-bit elements no room in a word"
-                        ));
+                        ).into());
                     }
                     *cap = Some(fit);
                     notes.push(format!(
@@ -1461,7 +1462,7 @@ impl Ty {
                     if fit == 0 || (fit == 1 && nested) {
                         return Err(format!(
                             "{path}: a sequence needs a length bound, such as `Len(...) <= k` in an invariant or CONSTRAINT; its {ew}-bit elements leave no room for one in a word"
-                        ));
+                        ).into());
                     }
                     *cap = Some(fit);
                     notes.push(format!(
@@ -1625,7 +1626,7 @@ impl Ty {
                 };
                 Ty::Set(Rc::new(Univ::new(all)))
             }
-            _ => return Err(format!("{first} and its kind of members")),
+            _ => return Err(format!("{first} and its kind of members").into()),
         };
         t.key_segments()?;
         Ok(t)
@@ -1714,21 +1715,22 @@ impl Ty {
                 Ty::Sparse { .. } => {
                     return Err(format!(
                         "a set whose members are sets over more than {MAX_SET_BITS} values"
-                    ));
+                    )
+                    .into());
                 }
-                _ => return Err(format!("{t:?} has no order-preserving packing")),
+                _ => return Err(format!("{t:?} has no order-preserving packing").into()),
             }
             Ok(())
         }
         // first, so the walk's offsets stay within the word
         if self.width()? > 64 {
-            return Err(format!("{} bits do not fit one word", self.width()?));
+            return Err(format!("{} bits do not fit one word", self.width()?).into());
         }
         let mut out = Vec::new();
         walk(self, 0, &mut out)?;
         let kw: u32 = out.iter().map(KeySeg::width).sum();
         if kw > 64 {
-            return Err(format!("an order key of {kw} bits does not fit one word"));
+            return Err(format!("an order key of {kw} bits does not fit one word").into());
         }
         Ok(out)
     }
@@ -1940,13 +1942,13 @@ impl Layout {
                         return Err(format!(
                             "{path}: a function over a universe of {} keys is too wide to pack (limit {MAX_SET_BITS})",
                             keys.len()
-                        ));
+                        ).into());
                     }
                     let vw = val.width()?;
                     if vw > 64 {
                         return Err(format!(
                             "{path}: a function whose domain varies, with {vw}-bit values that do not fit one word"
-                        ));
+                        ).into());
                     }
                     let mut dom = Vec::new();
                     for c in 0..keys.words() {
@@ -1988,7 +1990,7 @@ impl Layout {
                         return Err(format!(
                             "{path}: a set over a universe of {} values is too wide to pack as a bitset (limit {MAX_SET_BITS})",
                             u.len()
-                        ));
+                        ).into());
                     }
                     let mut ps = Vec::new();
                     for c in 0..u.words() {
@@ -2011,13 +2013,15 @@ impl Layout {
                     if width > MAX_SEQ_BITS {
                         return Err(format!(
                             "{path}: a sequence of {width} bits does not fit {MAX_SEQ_WORDS} words"
-                        ));
+                        )
+                        .into());
                     }
                     let ew = elem.width()?;
                     if ew > 64 {
                         return Err(format!(
                             "{path}: a sequence of {ew}-bit elements, which do not fit one word"
-                        ));
+                        )
+                        .into());
                     }
                     let mut part = |from: u32, to: u32| {
                         let p = Pos {
@@ -2041,7 +2045,7 @@ impl Layout {
                         return Err(format!(
                             "{path}: a sparse set of {cap} slots is over the {MAX_SET_CAP} one may have, a `Cardinality` bound of at most {}",
                             MAX_SET_CAP - 1
-                        ));
+                        ).into());
                     }
                     // a slot holds a member's order key, which key_segments fits in a word
                     let ew = elem.key_width().map_err(|m| format!("{path}: {m}"))?;
@@ -2064,7 +2068,7 @@ impl Layout {
                 _ => {
                     let width = t.width()?;
                     if width > 64 {
-                        return Err(format!("{path}: {width} bits do not fit one word"));
+                        return Err(format!("{path}: {width} bits do not fit one word").into());
                     }
                     let p = Pos {
                         id: leaves.len(),

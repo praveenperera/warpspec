@@ -1213,7 +1213,7 @@ pub fn describe(v: &Verdict) -> String {
         },
         Verdict::Deadlock => "Error: Deadlock reached.".to_string(),
         Verdict::PostconditionFailed { message, .. } => format!("Error: {message}"),
-        Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::Assumption(m)) => format!("Error: {}.", m.trim_end_matches('.')),
         Verdict::Error(EvalError::Invariant { name: n, .. } | EvalError::ContinuedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed."),
         Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
         Verdict::Error(EvalError::PrunedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed on a successor CONSTRAINT or ACTION_CONSTRAINT prunes."),
@@ -1285,7 +1285,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Tautology) => "Error: Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
         Verdict::Error(EvalError::Temporal { property, failure }) => format!("Error: Evaluating a constant part of the temporal property {property} failed as TLC builds its tableau: {}", failure.message()),
         Verdict::Error(EvalError::Spec(m)) => format!("Error: {m}"),
-        Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::Init(m)) => format!("Error: {}.", m.trim_end_matches('.')),
         Verdict::Error(EvalError::InitIncomplete(m) | EvalError::InitUnexpected(m)) => {
             format!("Error: {m}")
         }

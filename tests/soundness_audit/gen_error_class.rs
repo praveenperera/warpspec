@@ -566,3 +566,69 @@ fn except_bag_updates_keep_eager_domain_and_lazy_except_update_still_refuses() {
         assert_eq!(v["result"], "stopped", "KeepLazyMulti on {b}: {v}");
     }
 }
+
+/// A checked bag argument keeps its domain through local names, calls and selection
+#[test]
+fn rebound_bag_domains_are_eager_on_all_storage_modes() {
+    use crate::support::{Expect, Tlc, assert_every_run};
+    assert_every_run("Rebound", &[], &Expect::everywhere(Tlc::Passed((3, 3, 3))));
+}
+
+/// The failing arithmetic operation has the module's exit even without integer diagnostics
+#[test]
+fn integer_module_faults_keep_the_source_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, expr) in [
+        ("AddOverflow", "x + 1"),
+        ("DivZero", "x \\div (x - x)"),
+        ("DivMinimum", "(-x - 1) \\div (-1)"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 2147483647 /\\ y = 0\nNext == x' = x /\\ y' = {expr}\n====\n"
+        );
+        let (spec, cfg) = write_spec(dir.path(), name, &tla, "INIT Init\nNEXT Next\n");
+        for (backend, flags) in ALL_BACKENDS
+            .into_iter()
+            .map(|b| (b, &[][..]))
+            .chain([("interp", &["--tlc-ints".to_string()][..])])
+        {
+            let (code, v) = check(&spec, &cfg, backend, flags);
+            assert_eq!(code, Some(255), "{name} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"],
+                if !flags.is_empty() && name != "DivZero" {
+                    "int_overflow"
+                } else {
+                    "next_evaluation"
+                },
+                "{name} on {backend}: {v}"
+            );
+            assert_eq!(xs(&v), [2147483647], "{name} on {backend}: {v}");
+            assert_eq!(v["trace"][0]["vars"]["y"], 0);
+        }
+    }
+}
+
+/// The unused branch reaches the machine minimum when evaluated speculatively
+#[test]
+fn unused_division_and_modulo_do_not_trap() {
+    use crate::support::{Tlc, assert_report, check_modes};
+    let tla = r#"---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, d, y
+Init == x = 1073741824 /\ d \in {-1, 1} /\ y = 0
+Next == /\ UNCHANGED <<x, d>>
+        /\ y' = IF y = 1 THEN (((x * x) * (-8)) \div d) + (((x * x) * (-8)) % d) ELSE 0
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\n";
+    for backend in [AUTO_COLD, "jit", "rustc"] {
+        for (at, (code, report)) in check_modes(tla, cfg, &[], backend) {
+            assert_report(&at, code, report, &Tlc::Passed((2, 4, 1)));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(dir.path(), "M", tla, cfg);
+    let (code, report) = check(&spec, &cfg, "interp", &[]);
+    assert_report("interp", code, report, &Tlc::Passed((2, 4, 1)));
+}

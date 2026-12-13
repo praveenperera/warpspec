@@ -278,7 +278,8 @@ impl<'a> Alias<'a> {
                 return Err(format!(
                     "ALIAS {name}: the cfg's substitutions {} loop",
                     seen.join(" <- ")
-                ));
+                )
+                .into());
             }
             seen.push(r);
             op = r;
@@ -297,14 +298,15 @@ impl<'a> Alias<'a> {
             });
         };
         if !def.params.is_empty() {
-            return Err(format!(
-                "ALIAS {named}: {op} takes parameters, and an ALIAS must not"
-            ));
+            return Err(
+                format!("ALIAS {named}: {op} takes parameters, and an ALIAS must not").into(),
+            );
         }
         if levels.get(op) == Some(&Level::Temporal) {
             return Err(format!(
                 "ALIAS {named}: {op} is a temporal formula, which TLC cannot evaluate on a state"
-            ));
+            )
+            .into());
         }
         // TLC tells a constant ALIAS by the level of the definition the cfg names, and one it
         // substitutes is evaluated whatever its level
@@ -368,11 +370,11 @@ impl<'a> Alias<'a> {
         // went on to
         match first_stop(&cx.checks) {
             Some(FirstStop::Raises(_)) => return Ok(Aliased::EvalError(ALIAS_CHECK_FAILS.into())),
-            Some(FirstStop::Unsure(_)) => return Err(self.refusal(ALIAS_BEYOND)),
+            Some(FirstStop::Unsure(_)) => return Err(self.refusal(ALIAS_BEYOND).into()),
             Some(FirstStop::Placeholder(c)) => {
                 return Err(self.refusal(&format!(
                     "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
-                )));
+                )).into());
             }
             None => {}
         }
@@ -381,12 +383,12 @@ impl<'a> Alias<'a> {
             Err(m) => {
                 return match crate::cv::eval_message(&m) {
                     Some(m) => Ok(Aliased::EvalError(m.to_string())),
-                    None => Err(self.refusal(&m)),
+                    None => Err(self.refusal(m.message()).into()),
                 };
             }
         };
         if let Some(f) = cx.failed.take() {
-            return Ok(Aliased::EvalError(f.message));
+            return Ok(Aliased::EvalError(f.message().to_owned()));
         }
         // over constants each check the stager raised is a constant too: one that fails is an
         // error TLC raises on this state, such as a failed Assert under ENABLED
@@ -396,7 +398,7 @@ impl<'a> Alias<'a> {
                 (Some(false), Kind::Error(_) | Kind::Assert) => {
                     return Ok(Aliased::EvalError(ALIAS_CHECK_FAILS.into()));
                 }
-                _ => return Err(self.refusal(ALIAS_BEYOND)),
+                _ => return Err(self.refusal(ALIAS_BEYOND).into()),
             }
         }
         let Some(fields) = v.clone().fields() else {
@@ -429,11 +431,11 @@ impl<'a> Alias<'a> {
     ) -> Value {
         let aliased = self
             .eval(g, cur, next, levels)
-            .unwrap_or_else(Aliased::Refused);
+            .unwrap_or_else(|m| Aliased::Refused(m.message().to_owned()));
         let (aliased, p) = match print(&aliased, state) {
             Ok(p) => (aliased, p),
             Err(m) => {
-                let refused = Aliased::Refused(format!("ALIAS {}: {m}", self.name));
+                let refused = Aliased::Refused(format!("ALIAS {}: {}", self.name, m.message()));
                 let p = print(&refused, state).expect("a state's variables print");
                 (refused, p)
             }
@@ -531,7 +533,7 @@ fn shaped<'a>(
     // evaluated, so an effectful condition or argument runs once
     let leaf_after = |cx: &mut Cx, known: Vec<(&'a Ast, V)>| -> R<CV> {
         fold(g.with_known(known, || g.ev(cx, env, e))?).ok_or_else(|| {
-            "its value depends on more than the state's variables and their successors".to_string()
+            "its value depends on more than the state's variables and their successors".into()
         })
     };
     let leaf = |cx: &mut Cx| leaf_after(cx, Vec::new());
@@ -905,7 +907,8 @@ pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
             return Err(format!(
                 "its {FORMAT} field is {}, where TLC needs a string",
                 v.to_tla()
-            ));
+            )
+            .into());
         }
     };
     let shown: Vec<(&str, String)> = fields
@@ -968,7 +971,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
         d.parse::<i32>()
             .ok()
             .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| bad(spec))
+            .ok_or_else(|| bad(spec).into())
     };
     let mut out = String::new();
     let mut next = 0;
@@ -1001,7 +1004,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
         let width = digits(&mut cs);
         let precision = cs.next_if(|(_, c)| *c == '.').map(|_| digits(&mut cs));
         let Some((_, conv)) = cs.next() else {
-            return Err(bad(&f[i..]));
+            return Err(bad(&f[i..]).into());
         };
         let spec = &f[i..spec_end(&mut cs)];
         let bare = index.is_none() && flags.is_empty() && width.is_empty() && precision.is_none();
@@ -1014,7 +1017,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
                 let previous = flags.contains('<');
                 let flags: String = flags.chars().filter(|c| *c != '<').collect();
                 if !(flags.is_empty() || flags == "-" && !width.is_empty()) {
-                    return Err(bad(spec));
+                    return Err(bad(spec).into());
                 }
                 let precision = match precision {
                     Some(p) => Some(int(&p, spec)?),
@@ -1022,7 +1025,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
                 };
                 let k = match (previous, index) {
                     (true, _) => last.ok_or_else(|| bad(spec))?,
-                    (false, Some(0)) => return Err(bad(spec)),
+                    (false, Some(0)) => return Err(bad(spec).into()),
                     (false, Some(k)) => k - 1,
                     (false, None) => {
                         next += 1;
@@ -1048,7 +1051,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
                 if width > MAX_PAD {
                     return Err(format!(
                         "the ALIAS's {FORMAT} {f:?} pads a field to {width} characters, past warpspec's {MAX_PAD}"
-                    ));
+                    ).into());
                 }
                 let pad = " ".repeat(width.saturating_sub(arg.chars().count()));
                 if flags == "-" {
@@ -1059,7 +1062,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
                     out.push_str(&arg);
                 }
             }
-            _ => return Err(bad(spec)),
+            _ => return Err(bad(spec).into()),
         }
     }
     Ok(out)
@@ -1119,7 +1122,7 @@ pub fn parse_value_with_bound(text: &str, models: &HashSet<String>, value_vec_bo
     let v = p.value()?;
     p.ws();
     if p.at != p.s.len() {
-        return Err(p.err("the end of the value"));
+        return Err(p.err("the end of the value").into());
     }
     Ok(v)
 }
@@ -1160,7 +1163,7 @@ impl Parser<'_> {
         if self.eat(t) {
             Ok(())
         } else {
-            Err(self.err(&format!("{t:?}")))
+            Err(self.err(&format!("{t:?}")).into())
         }
     }
 
@@ -1189,7 +1192,7 @@ impl Parser<'_> {
             self.at += 1;
         }
         if start == self.at {
-            return Err(self.err("a name"));
+            return Err(self.err("a name").into());
         }
         Ok(self.text[start..self.at].to_string())
     }
@@ -1197,7 +1200,7 @@ impl Parser<'_> {
     fn value(&mut self) -> R<CV> {
         self.ws();
         let Some(&c) = self.s.get(self.at) else {
-            return Err(self.err("a value"));
+            return Err(self.err("a value").into());
         };
         match c {
             b'{' => {
@@ -1256,7 +1259,7 @@ impl Parser<'_> {
                             "cannot read the state value {:?}: the interval {lo}..{hi} has {span} members, more than the {} warpspec lists",
                             self.text,
                             warpspec_value::LIST_LIMIT
-                        ))
+                        ).into())
                     } else {
                         Ok(CV::Set((lo..=hi).map(CV::Int).collect()))
                     }
@@ -1278,7 +1281,7 @@ impl Parser<'_> {
                         return Err(format!(
                             "cannot read the state value {:?}: it holds a set printed as its description",
                             self.text
-                        ));
+                        ).into());
                     }
                     _ => CV::Model(n),
                 })
@@ -1297,11 +1300,11 @@ impl Parser<'_> {
             self.at += 1;
         }
         if self.at == digits {
-            return Err(self.err("an integer"));
+            return Err(self.err("an integer").into());
         }
         self.text[start..self.at]
             .parse()
-            .map_err(|_| self.err("an integer"))
+            .map_err(|_| self.err("an integer").into())
     }
 
     fn string(&mut self) -> R<CV> {
@@ -1321,12 +1324,12 @@ impl Parser<'_> {
                     Some('t') => '\t',
                     Some('r') => '\r',
                     Some('f') => '\x0c',
-                    _ => return Err(self.err("an escape such as \\n")),
+                    _ => return Err(self.err("an escape such as \\n").into()),
                 }),
                 c => out.push(c),
             }
         }
-        Err(self.err("the closing quote"))
+        Err(self.err("the closing quote").into())
     }
 }
 

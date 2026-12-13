@@ -1188,22 +1188,6 @@ const CASES: &[Case] = &[
         &[
             "-config",
             "M.cfg",
-            "tests/specs/tlc/cases/tautology_print/M",
-        ],
-        77,
-    ),
-    case(
-        &[
-            "-config",
-            "M.cfg",
-            "tests/specs/tlc/cases/tableau_print_checked/M",
-        ],
-        0,
-    ),
-    case(
-        &[
-            "-config",
-            "M.cfg",
             "tests/specs/tlc/cases/tautology_let_unused_state/M",
         ],
         77,
@@ -1845,6 +1829,26 @@ const TABLEAU_CASES: &[Case] = &[
             "tests/specs/tlc/Counter",
         ],
         12,
+    ),
+];
+
+/// TLC evaluates these prints once. A speculative tableau probe must refuse them without output
+const EFFECTFUL_TABLEAU: &[Case] = &[
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "tests/specs/tlc/cases/tautology_print/M",
+        ],
+        77,
+    ),
+    case(
+        &[
+            "-config",
+            "M.cfg",
+            "tests/specs/tlc/cases/tableau_print_checked/M",
+        ],
+        0,
     ),
 ];
 
@@ -3412,7 +3416,7 @@ fn view_printing_stops_at_a_state_whose_view_fails() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
         assert!(
-            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: integer overflow or division by zero in 1 \\div 0\n"),
+            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: The second argument of \\div is 0.\n"),
             "{backend:?}: {text}"
         );
         assert!(!text.contains("State 2:"), "{backend:?}: {text}");
@@ -4129,6 +4133,7 @@ fn the_codes_are_tlcs() {
         .iter()
         .chain(CONTINUE_CASES)
         .chain(TABLEAU_CASES)
+        .chain(EFFECTFUL_TABLEAU)
         .collect();
     for batch in cases.chunks(AT_ONCE) {
         codes_are_tlcs(&jar, meta.path(), batch);
@@ -4700,28 +4705,22 @@ fn tool_frames_tableau_errors_as_tlc_does() {
         "{out}"
     );
 
-    let (exit, out) = run("tautology_print");
-    assert_eq!(exit, Some(77), "{out}");
-    assert!(
-        out.contains(concat!(
-            "@!@!@ENDMSG 2185 @!@!@\n",
-            "\"RUN-ONCE\"\n",
-            "@!@!@STARTMSG 2253:1 @!@!@\n",
-            "Temporal formula is a tautology (its negation is unsatisfiable).\n",
-            "@!@!@ENDMSG 2253 @!@!@\n",
-            "@!@!@STARTMSG 2186:0 @!@!@\n",
-        )),
-        "{out}"
-    );
-    assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
-
-    let (exit, out) = run("tableau_print_checked");
-    assert_eq!(exit, Some(0), "{out}");
-    assert!(
-        out.contains("@!@!@ENDMSG 2185 @!@!@\n\"RUN-ONCE\"\n"),
-        "{out}"
-    );
-    assert_eq!(out.matches("RUN-ONCE").count(), 1, "{out}");
+    for case in EFFECTFUL_TABLEAU {
+        let mut args = vec!["-tool"];
+        args.extend_from_slice(case.args);
+        let output = tlc(&args);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains("@!@!@STARTMSG 1000:1 @!@!@"), "{text}");
+        assert!(text.contains("a constant part of it runs TLC"), "{text}");
+        assert!(!text.contains("RUN-ONCE"), "{text}");
+        for out in [check(case.args), check_with(case.args, Tier0::Cold)] {
+            let report = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{report}");
+            assert_eq!(report["result"], "stopped", "{report}");
+            assert_eq!(report["prints"], serde_json::json!([]), "{report}");
+        }
+    }
 }
 
 #[test]

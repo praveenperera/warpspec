@@ -30,9 +30,7 @@ impl Intv {
             V::C(CV::Bool(false)) => Ok(Self::No),
             V::C(CV::Bool(true)) => Ok(Self::Yes),
             V::B(c) => Ok(Self::Cond(c)),
-            other => Err(format!(
-                "expected a boolean for interval flag, got {other:?}"
-            )),
+            other => Err(format!("expected a boolean for interval flag, got {other:?}").into()),
         }
     }
 

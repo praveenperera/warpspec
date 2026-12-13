@@ -4930,7 +4930,7 @@ fn runtime_range_checked_subtraction_handles_extreme_bounds() {
         stage::DEFAULT_MAX_TEMPS,
     );
 
-    // Non-interned: overflowing signed spans return Err instead of panicking or unrolling
+    // non-interned ranges must reject spans past the enumeration limit
     for (alo, bhi) in [(-10, i64::MAX - 7), (i64::MIN, i64::MAX)] {
         let mut cx = Cx::default();
         let a = g.ti(&mut cx, "a".into(), Some((alo, alo)));
@@ -4939,12 +4939,12 @@ fn runtime_range_checked_subtraction_handles_extreme_bounds() {
             .runtime_range(&mut cx, &a, &b)
             .expect_err("overflowing runtime_range span must be rejected when non-interned");
         assert!(
-            err.contains("runtime bounds spanning"),
+            err.message().contains("runtime bounds spanning"),
             "unexpected error for {alo}..{bhi}: {err}"
         );
     }
 
-    // Small alo..bhi with overflowing ahi - alo or bhi - blo must not overflow split check
+    // small alo..bhi with overflowing ahi - alo or bhi - blo must not overflow split check
     {
         let mut cx = Cx::default();
         let a = g.ti(&mut cx, "a".into(), Some((-10, i64::MAX - 7)));
@@ -4954,4 +4954,22 @@ fn runtime_range_checked_subtraction_handles_extreme_bounds() {
             .expect("small alo..bhi with wide ahi/blo must succeed without overflow");
         assert!(matches!(set, V::Set(..)), "expected bitset, got {set:?}");
     }
+}
+
+#[test]
+fn only_a_direct_init_overflow_is_an_integer_diagnostic() {
+    use warpspec_trace::gen_meta::{GenFailure, IntError};
+    use warpspec_value::Fault;
+    let error = Fault::integer_overflow("2147483647+1");
+    let wrapped = crate::cv::demote_all_err(error.clone());
+    assert_eq!(
+        crate::to_failure(&crate::init_failed("", error)).0,
+        GenFailure::InitInteger(IntError::Overflow {
+            computing: "2147483647+1".into()
+        })
+    );
+    assert_eq!(
+        crate::to_failure(&crate::init_failed("", wrapped)).0,
+        GenFailure::Init("Evaluating Init failed: Overflow when computing 2147483647+1".into())
+    );
 }
