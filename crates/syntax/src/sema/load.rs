@@ -581,12 +581,15 @@ impl Spec {
             ancestor = parent;
         }
         self.mods[current].context = context;
-        self.handle_extensions(current, current);
+        self.handle_extensions(current, current, &mut HashSet::new());
     }
 
     /// `handleExtensions`: the inner modules of a module `other` extends become visible to
     /// `current`, and so do those of the modules it extends in turn
-    fn handle_extensions(&mut self, current: ModId, other: ModId) {
+    fn handle_extensions(&mut self, current: ModId, other: ModId, visited: &mut HashSet<ModId>) {
+        if !visited.insert(other) {
+            return;
+        }
         for extendee in self.mods[other].extends.clone() {
             let Some(&resolved) = self.mods[current].context.get(&extendee) else {
                 continue;
@@ -594,7 +597,7 @@ impl Spec {
             for inner in self.mods[resolved].inner.clone() {
                 let name = self.mods[inner].name.clone();
                 bind_if_not_bound(&mut self.mods[current].context, &name, inner);
-                self.handle_extensions(current, resolved);
+                self.handle_extensions(current, resolved, visited);
             }
         }
     }

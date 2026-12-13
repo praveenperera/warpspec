@@ -722,6 +722,28 @@ fn a_diamond_of_extends_loads_each_file_once_in_sany_order() {
 }
 
 #[test]
+fn a_diamond_of_inner_modules_resolves_the_inherited_instance_once() {
+    let mut root = String::from("---- MODULE Inner ----\n");
+    for n in 0..39 {
+        root.push_str(&format!("---- MODULE D{n} ----\n"));
+        match n {
+            0 => {}
+            1 => root.push_str("EXTENDS D0\n"),
+            _ => root.push_str(&format!("EXTENDS D{}, D{}\n", n - 1, n - 2)),
+        }
+        // each peer must export an inner module to exercise context inheritance
+        root.push_str(&format!("---- MODULE L{n} ----\nV{n} == {n}\n====\n====\n"));
+    }
+    root.push_str("---- MODULE Last ----\nEXTENDS D38\nINSTANCE L0\n====\n====\n");
+    let dir = write_modules("sema-inner-diamond", &[("Inner".into(), root)]);
+    let start = std::time::Instant::now();
+    let checked = check_file(&dir.join("Inner.tla"), &Library::new(Vec::new()));
+    assert!(checked.accepted(), "{:?}", checked.errors());
+    assert_eq!(checked.sources().len(), 1);
+    assert!(start.elapsed().as_secs() < 5);
+}
+
+#[test]
 fn a_diamond_of_extends_copies_assumptions_as_sany_does() {
     // SANY's `copyAssumes` appends an extendee's assumptions without dropping repeats, so TLC
     // evaluates an ASSUME once per path it arrives by: for this spec TLC 2026.11.28 prints

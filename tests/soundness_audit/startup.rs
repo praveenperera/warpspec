@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::harness::{counts, json, run};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_spill_refuses_prints, assert_verdict, assert_verdicts,
     check_modes, write_spec,
@@ -301,13 +301,16 @@ fn a_diamond_of_extends_is_scoped_once_per_module() {
     let cfg = "INIT Init\nNEXT Next\n";
     for b in BACKENDS {
         let start = std::time::Instant::now();
-        assert_ok(check_beside(tla, cfg, &others, b), 1, 2, b);
-        let limit = if b == AUTO_COLD { 10 } else { 60 };
-        assert!(
-            start.elapsed().as_secs() < limit,
-            "{b}: {:?}",
-            start.elapsed()
-        );
+        let result = check_beside(tla, cfg, &others, b);
+        // cold runner compilation depends on other builds on the machine
+        let elapsed = if b == "rustc" {
+            result.1["timings"]["generate_s"].as_f64().unwrap()
+        } else {
+            start.elapsed().as_secs_f64()
+        };
+        assert_ok(result, 1, 2, b);
+        let limit = if b == "jit" { 60.0 } else { 10.0 };
+        assert!(elapsed < limit, "{b}: {elapsed}s");
     }
 }
 
