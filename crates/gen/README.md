@@ -16,6 +16,9 @@ Metal and CUDA. A backend never needs to parse generated Rust.
 `--emit-msl model.metal` or `--emit-cuda model.cu` writes the kernel source,
 `model.json` and `model.gpu.lir`. The GPU module supplies direct PTX and trace
 decoding. Each module includes the digest of its companion Rust output.
+Use different file stems for different targets so their metadata and modules
+do not overwrite each other. The CLI uses the same stem for the GPU output
+and its companion Rust file.
 
 Run `cargo test --locked -p warpspec-gen --test direct_lir_parity` to compare
 raw and optimized execution. Add `regression_corpus -- --ignored --nocapture`

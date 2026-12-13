@@ -16,4 +16,4 @@ warpspec-lir = { workspace = true }
 host = []
 
 [dev-dependencies]
-warpspec-gen = { workspace = true, features = ["fixtures"] }
+warpspec-gen = { path = "../gen", features = ["fixtures"] }

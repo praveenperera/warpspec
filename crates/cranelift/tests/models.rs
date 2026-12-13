@@ -372,3 +372,59 @@ fn bfs_search_respects_init_at_order() {
     let pruned = fixture("init_order_pruned");
     assert_eq!(bfs::search(&pruned).stop, Some(Stop::Pruned(2)));
 }
+
+#[test]
+fn discarded_successor_visits_match_the_rust_runner() {
+    use trace_pruned::trace::{self, Kind, Visit};
+    use warpspec_abi as abi;
+    use warpspec_lir::{ir::VisitOp, opt::optimize, pruned::Decoder};
+
+    struct Visits(Vec<VisitOp>);
+    impl Visit for Visits {
+        fn int(&mut self, v: i64) {
+            self.0.push(VisitOp::Int(v));
+        }
+        fn boolean(&mut self, v: bool) {
+            self.0.push(VisitOp::Bool(v));
+        }
+        fn string(&mut self, v: &'static str) {
+            self.0.push(VisitOp::String(v.into()));
+        }
+        fn model_value(&mut self, v: &'static str) {
+            self.0.push(VisitOp::ModelValue(v.into()));
+        }
+        fn open(&mut self, k: Kind) {
+            self.0.push(VisitOp::Open(match k {
+                Kind::Set => abi::KIND_SET,
+                Kind::Seq => abi::KIND_SEQ,
+                Kind::Rec => abi::KIND_REC,
+                Kind::Fun => abi::KIND_FUN,
+            }));
+        }
+        fn field(&mut self, name: &'static str) {
+            self.0.push(VisitOp::Field(name.into()));
+        }
+        fn close(&mut self) {
+            self.0.push(VisitOp::Close);
+        }
+    }
+
+    let raw = model("trace_pruned");
+    for module in [&raw, &optimize(&raw)] {
+        let decoder = Decoder::new(module).unwrap();
+        let mut compared = Vec::new();
+        trace::successors(&trace_pruned::INIT[0], |_, parent| {
+            trace::pruned(parent, |slot, _, cursor| {
+                for (i, name) in trace_pruned::VAR_NAMES.iter().enumerate() {
+                    let mut rust = Visits(Vec::new());
+                    trace::pruned_var(parent, slot, cursor, i, &mut rust);
+                    let direct = decoder.successor_var(parent, slot, cursor, i).unwrap();
+                    assert_eq!(direct, rust.0, "{name}");
+                    assert!(!direct.is_empty());
+                    compared.push(*name);
+                }
+            });
+        });
+        assert_eq!(compared, ["x", "pair", "r"]);
+    }
+}

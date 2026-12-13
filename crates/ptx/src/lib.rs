@@ -7,8 +7,8 @@
 //! The kernels keep cu/bfs.cuh's names, parameters, counters and table layouts, so the host
 //! search runs them unchanged ([`kernels`] has the details), its counterexample kernels
 //! included; [`emit_simulation`] writes cu/sim.cuh's simulation kernels the same way. A model
-//! that checks the states its CONSTRAINT prunes needs the lowering that keeps those checks
-//!, whose failures the kernels report as TLC does. [`emit_live`]
+//! that checks the states its CONSTRAINT prunes needs the lowering that keeps those checks.
+//! The kernels report failures as TLC does. [`emit_live`]
 //! writes the liveness pass's kernels ([`live`]), which check the cfg's temporal PROPERTIES
 //! on the state graph they record
 //!

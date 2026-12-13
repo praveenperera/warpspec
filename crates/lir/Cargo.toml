@@ -18,4 +18,4 @@ serde_json = { version = "1", features = ["unbounded_depth"] }
 sha2 = "0.10"
 
 [dev-dependencies]
-warpspec-gen = { workspace = true, features = ["fixtures"] }
+warpspec-gen = { path = "../gen", features = ["fixtures"] }

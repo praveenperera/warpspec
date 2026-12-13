@@ -3020,6 +3020,10 @@ fn symmetry_factors_only_when_exact() {
 /// traced successors of Metal and CUDA read the 0 as one copy and an overflow
 #[test]
 fn wide_branch_counts_pack_as_zero_on_every_dialect() {
+    use warpspec_lir::{
+        interp::{Interp, Value},
+        ir::Int,
+    };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let fork = |n: u32, body: &str| {
         (0..3)
@@ -3085,8 +3089,19 @@ fn wide_branch_counts_pack_as_zero_on_every_dialect() {
             "{case}: {:?}",
             r.notes
         );
+        let module = crate::direct_lir::lower(&m).unwrap();
+        for ir in [&module, &warpspec_lir::opt::optimize(&module)] {
+            let s = Value::Array(vec![Value::int(Int::U64, 0)]);
+            let result = Interp::new(ir)
+                .unwrap()
+                .call("build", &mut [s.clone(), s, Value::int(Int::U32, 0)], None)
+                .unwrap();
+            let copies = if noted { 0 } else { 1023u32.pow(3) };
+            let expected = (copies << warpspec_abi::COUNT_SHIFT) | warpspec_abi::BUILT;
+            assert_eq!(result.bits(), Some(u128::from(expected)), "{case}");
+        }
         for d in [Dialect::Msl, Dialect::Cuda] {
-            let low = warpspec_lir::lower_module(crate::direct_lir::lower(&m).unwrap(), case, d)
+            let low = warpspec_lir::lower_module(module.clone(), case, d)
                 .unwrap_or_else(|e| panic!("{case} {d:?}: {}", e.reason));
             assert!(!low.code.is_empty(), "{case} {d:?}");
         }
