@@ -271,7 +271,7 @@ fn compile_staged(
         cdot,
         order.clone(),
         builtins.clone(),
-        args.temps_limit(),
+        args.limits,
     );
     g.shared_sets
         .scan_defs(cfg_written.values().chain(&view_written).map(|d| &**d));
@@ -329,7 +329,7 @@ fn compile_staged(
                 },
                 order.clone(),
                 builtins.clone(),
-                args.temps_limit(),
+                args.limits,
             );
             og.tlc_ints = args.tlc_ints;
             og
@@ -3383,7 +3383,7 @@ fn intern_until_generated(
                 // staging an action's `\E` per member can pass the limit where a loop stays
                 // within it
                 args.member_loops = true;
-                loops_why = Some(format!("passes {} temporaries", args.temps_limit()));
+                loops_why = Some(format!("passes {} temporaries", args.limits.temps()));
             } else if let Some((v, why)) = dyn_candidate(&format!("{e:#}"))
                 && !args.dyn_vars.contains_key(&v)
             {

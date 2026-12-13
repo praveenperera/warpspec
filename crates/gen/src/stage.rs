@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
 
@@ -643,9 +644,6 @@ const MEMBER_REP_DEPTH: u32 = 32;
 /// The most elements ranging over a described runtime set may enumerate
 const MAX_RANGE: usize = 1 << 16;
 
-/// The most candidates a liveness atom (`Cx::live`) unrolls a runtime domain into
-const LIVE_UNROLL: usize = 256;
-
 /// The widest sequence `[j \in 1..n |-> e]` builds, which shifts and ors its elements in a
 /// u64 or u128 natively rather than through a wider carrier's helpers
 const TWO_WORDS: u32 = 128;
@@ -666,9 +664,9 @@ pub const FAMILY_LEVELS: usize = 4;
 /// than this becomes a loop level of a family slot, walking S's members at run time; smaller
 /// ones unroll, as each unrolled member is a constant the slot body folds, which costs less
 /// code and infers tighter bounds than a loop's member read at run time (PaxosCommit's 188
-/// messages triple in size as a loop), as many as a liveness atom unrolls. A model whose
-/// code is then too large is generated again with `WITNESS_ELEMS` (`Gen::action_unroll`)
-pub const FAMILY_ELEMS: u32 = LIVE_UNROLL as u32;
+/// messages triple in size as a loop). A model whose code is then too large is generated
+/// again with `WITNESS_ELEMS` (`Gen::action_unroll`)
+pub const FAMILY_ELEMS: u32 = 256;
 
 /// `FAMILY_ELEMS` for a search with its own cursor (`ENABLED` and the liveness atoms), whose
 /// loop only decides whether some member makes the action hold, so no successor's bounds are
@@ -1502,8 +1500,7 @@ pub struct Cx {
     /// argument bound by one of them was written outside it, where the instance's
     /// substitution reached its primes, so its fresh variables do not apply to it
     pub enabled_at: u64,
-    /// Staging a liveness atom, which unrolls each runtime domain into at most `LIVE_UNROLL`
-    /// branches
+    /// Staging a liveness atom, which unrolls runtime domains up to the candidate limit
     pub live: bool,
     /// Inside an `ENABLED`, or a first action of `A \\cdot B` one reaches, where Print, PrintT
     /// and TLCSet are refused, as a liveness atom refuses them: the search for a witness is
@@ -3551,9 +3548,8 @@ pub struct GenCore<'a> {
     pub expr_loc: Option<ExprLoc<'a>>,
     /// The definitions a use may build in place before a walk enumerates them
     pub shared_sets: crate::act::shared::SharedSetUses,
-    /// The most `let` temporaries staging makes before it stops (`--max-temps`,
-    /// `DEFAULT_MAX_TEMPS` when not given, `usize::MAX` for no limit)
-    pub max_temps: usize,
+    /// Staging limits for this generation
+    pub limits: StageLimits,
 }
 
 /// Generator parameterized by its evaluation effect capability `B`
@@ -3715,16 +3711,71 @@ pub const RUNTIME_RECURSION: &str = "RECURSIVE over a runtime value";
 const MAX_H_RECURSION: u32 = 8;
 /// The most constant cases a recursive call's runtime arguments are split into
 const MAX_SPLIT: usize = 256;
-/// The most `let` temporaries one generation stages before it gives up, unless
-/// `--max-temps` says otherwise (`GenCore::max_temps`)
-pub const DEFAULT_MAX_TEMPS: usize = 4_000_000;
+/// The temporary budget determines both limits on work duplicated during staging
+#[derive(Clone, Copy, Debug)]
+pub struct StageLimits(Option<NonZeroUsize>);
+
+impl Default for StageLimits {
+    fn default() -> Self {
+        Self(NonZeroUsize::new(Self::DEFAULT_TEMPS))
+    }
+}
+
+impl std::str::FromStr for StageLimits {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(NonZeroUsize::new).map(Self)
+    }
+}
+
+impl std::fmt::Display for StageLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.map_or(0, NonZeroUsize::get).fmt(f)
+    }
+}
+
+impl StageLimits {
+    /// Default temporary budget
+    const DEFAULT_TEMPS: usize = 4_000_000;
+    const DEFAULT_COPIES: usize = 2_500_000;
+    const DEFAULT_CANDIDATES: usize = 256;
+
+    /// Maximum temporaries staged per generation
+    pub fn temps(self) -> usize {
+        self.0.map_or(usize::MAX, NonZeroUsize::get)
+    }
+
+    /// Keep the usual member-loop retry threshold unless the budget was raised
+    pub fn check_branch_work(self, work: usize) -> R<()> {
+        let limit = if self.temps() > Self::DEFAULT_TEMPS {
+            self.temps()
+        } else {
+            Self::DEFAULT_COPIES
+        };
+        if work > limit {
+            return Err(format!(
+                "staged code passed {limit} cloned temporaries across action branches: runtime set operations unroll per element (raise --max-temps above {} to allow more copies)",
+                limit.max(Self::DEFAULT_TEMPS)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Maximum candidates in one inline runtime domain, independent of family slots
+    pub fn candidates(self) -> usize {
+        self.0.map_or(usize::MAX, |temps| {
+            Self::DEFAULT_CANDIDATES
+                .max(temps.get() / (Self::DEFAULT_TEMPS / Self::DEFAULT_CANDIDATES))
+        })
+    }
+}
+
 /// The most non-volatile staged memo entries kept on one branch context; volatile
 /// expression-LET entries are always kept for TLC semantics
 const MAX_CX_MEMO: usize = 1024;
 /// The most staged statements held simultaneously across branches of an action walk
 pub const MAX_BRANCH_STMTS: usize = 1_000_000;
-/// Cumulative statements cloned across branches during one action walk before stopping
-pub const MAX_BRANCH_WORK: usize = 2_500_000;
 
 /// Whether a sequence type's elements fit a word each, as reading one into a u64 needs
 fn elem_fits_word(t: &Ty) -> bool {
@@ -5292,6 +5343,23 @@ fn rec_fields(v: &V) -> Option<Vec<(String, V)>> {
     }
     crate::cv::sort_fields(&mut fs);
     Some(fs)
+}
+
+/// Sequence operators need no element type for the unique empty tuple, whether
+/// stored as a singleton enum or built as a function on an empty interval
+fn sequence_operand(v: &mut V) {
+    let empty = match v {
+        V::E(u, _) => matches!(u.list.as_slice(), [CV::Tup(xs)] if xs.is_empty()),
+        V::Map {
+            keys,
+            repr: Repr::Interval,
+            ..
+        } => keys.list.is_empty(),
+        _ => false,
+    };
+    if empty {
+        *v = V::C(CV::Tup(Vec::new()));
+    }
 }
 
 /// The graph of `v` when its domain is 1..n, so it is a sequence
@@ -20728,6 +20796,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             self.record_set_sort_norm(cx, s, orig)?;
         }
         let seq_propagate = matches!(n, "Head" | "Tail" | "SubSeq" | "Append");
+        if (seq_propagate || n == "Len")
+            && let Some(s) = a.first_mut()
+        {
+            sequence_operand(s);
+        }
         // a sequence held as one of a set of constant tuples, such as a variable typed by
         // {<<>>, <<1>>, <<1, 2>>}: the result for each, chosen by the value's index
         if let ("Len" | "Head" | "Tail", [V::E(u, c)]) = (n, a.as_slice())
@@ -21300,10 +21373,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn domain_of(&self, cx: &mut Cx, s: &V) -> R<Vec<(CV, V)>> {
         let dom = self.domain_all(cx, s)?;
         // a liveness atom stages every branch inline, with no family slot to loop at run time
-        if cx.live && !matches!(s, V::C(_)) && dom.len() > LIVE_UNROLL {
+        if cx.live && !matches!(s, V::C(_)) && dom.len() > self.limits.candidates() {
             return Err(format!(
-                "a liveness atom ranges over a runtime set of {} candidates, over the {LIVE_UNROLL} it unrolls",
-                dom.len()
+                "a liveness atom ranges over a runtime set of {} candidates, over the {} it unrolls (raise --max-temps to allow more)",
+                dom.len(),
+                self.limits.candidates()
             ));
         }
         Ok(dom)
@@ -24484,14 +24558,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Whether staging has passed `--max-temps` temporaries, after which every `ev` fails, so
     /// staging a value another way fails too
     pub fn over_temps(&self) -> bool {
-        self.tmp.get() > self.max_temps
+        self.tmp.get() > self.limits.temps()
     }
 
     /// The refusal message when staging passes `--max-temps` temporaries
     pub fn over_temps_err(&self) -> String {
         format!(
             "staged code passed {} temporaries: runtime set operations unroll per element (--max-temps raises the limit, 0 removes it)",
-            self.max_temps
+            self.limits.temps()
         )
     }
 
@@ -25217,7 +25291,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Stages `\E x \in lo..hi : body` or `\A x \in lo..hi : body` in a liveness atom as a
-    /// runtime loop when `lo..hi` has a runtime bound spanning more than `LIVE_UNROLL`
+    /// runtime loop when `lo..hi` has a runtime bound spanning more than `FAMILY_ELEMS`
     /// integers. Evaluates `lo..hi` in ascending order and stops at the first witness,
     /// counterexample, or failed check, matching TLC's left-to-right order.
     fn ev_quant_range_loop(
@@ -25243,7 +25317,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let (Some((alo, _)), Some((_, bhi))) = (self.irange(&lo), self.irange(&hi)) else {
             return Ok(None);
         };
-        if i128::from(bhi) - i128::from(alo) < LIVE_UNROLL as i128 {
+        if i128::from(bhi) - i128::from(alo) < FAMILY_ELEMS as i128 {
             return Ok(None);
         }
         *cx = probe;

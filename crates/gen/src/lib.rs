@@ -154,10 +154,10 @@ pub(crate) struct Args {
     /// rustc's build time down; the default CPU backend's JIT compiles the model without rustc
     #[arg(long, value_name = "MB")]
     pub(crate) max_code_mb: Option<u64>,
-    /// The most temporaries staging may make before it stops, as staging unrolls runtime set
-    /// operations per element. 0 sets no limit
-    #[arg(long, value_name = "N", default_value_t = stage::DEFAULT_MAX_TEMPS)]
-    pub(crate) max_temps: usize,
+    /// Maximum staged temporaries. Above the default, also increase the branch copy
+    /// and liveness atom limits. 0 removes all three limits
+    #[arg(long = "max-temps", value_name = "N", default_value_t)]
+    pub(crate) limits: stage::StageLimits,
     /// TLC's -maxSetSize bound on constructed enumerated sets (default 1,000,000)
     #[arg(long, default_value_t = cv::DEFAULT_MAX_SET_SIZE, value_name = "N")]
     pub(crate) max_set_size: u64,
@@ -342,14 +342,6 @@ impl Args {
                     hard: bytes,
                 }
             }
-        }
-    }
-
-    /// The most temporaries staging makes (`--max-temps`), `usize::MAX` for no limit
-    pub(crate) fn temps_limit(&self) -> usize {
-        match self.max_temps {
-            0 => usize::MAX,
-            n => n,
         }
     }
 }
@@ -704,7 +696,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         cdot,
         order.clone(),
         builtins.clone(),
-        args.temps_limit(),
+        args.limits,
     );
     let mut opt_gens: Vec<Gen<'_>> = option_scopes
         .iter()
@@ -721,7 +713,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
                 },
                 order.clone(),
                 builtins.clone(),
-                args.temps_limit(),
+                args.limits,
             )
         })
         .collect();

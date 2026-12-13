@@ -1697,3 +1697,59 @@ fn init_liveness_undefined_prime_exits_151() {
         }
     }
 }
+
+/// TLC finds the violation at the last candidate, just beyond the default inline limit
+#[test]
+fn a_raised_staging_budget_checks_the_last_step_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "Step",
+        r"---- MODULE Step ----
+EXTENDS Naturals
+VARIABLE s
+Init == s = {}
+Next == s' = {257}
+TypeOK == s \subseteq 1..257
+Check == [][\A i \in s' : i # 257]_s
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY Check\n",
+    );
+    for backend in ["jit", "rustc"] {
+        let args = [
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ];
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("257 candidates, over the 256"),
+            "{v}"
+        );
+        for budget in ["8000000", "0"] {
+            let out = run(&[&args[..], &["--max-temps", budget]].concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(13), "{backend} {budget}: {v}");
+            assert_eq!(v["violation"]["property"], "Check", "{v}");
+            assert_eq!(crate::support::stopped_counts(&v), (2, 2, 2), "{v}");
+            let trace: Vec<_> = v["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| &s["tla"]["s"])
+                .collect();
+            assert_eq!(trace, ["{}", "{257}"], "{v}");
+        }
+    }
+}

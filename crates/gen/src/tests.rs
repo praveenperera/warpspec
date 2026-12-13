@@ -63,9 +63,36 @@ fn generated_code_retries_past_16_mb_and_stops_past_64_mb() {
             hard: Some(32 << 20),
         }
     );
-    assert_eq!(parsed(&[]).temps_limit(), crate::stage::DEFAULT_MAX_TEMPS);
-    assert_eq!(parsed(&["--max-temps", "0"]).temps_limit(), usize::MAX);
-    assert_eq!(parsed(&["--max-temps", "1000"]).temps_limit(), 1000);
+    assert_eq!(parsed(&[]).limits.temps(), 4_000_000);
+    assert_eq!(parsed(&["--max-temps", "0"]).limits.temps(), usize::MAX);
+    assert_eq!(parsed(&["--max-temps", "1000"]).limits.temps(), 1000);
+}
+
+/// A smaller budget retains the default retry threshold. Only a larger budget
+/// raises it, and zero removes both limits
+#[test]
+fn staging_limits_include_the_last_branch_copy() {
+    use crate::stage::StageLimits;
+    for (temps, copies, candidates) in [
+        ("1000", 2_500_000, 256),
+        ("3999999", 2_500_000, 256),
+        ("4000000", 2_500_000, 256),
+        ("4000001", 4_000_001, 256),
+        ("8000000", 8_000_000, 512),
+    ] {
+        let limits = temps.parse::<StageLimits>().unwrap();
+        assert_eq!(limits.candidates(), candidates);
+        assert_eq!(limits.check_branch_work(copies - 1), Ok(()));
+        assert_eq!(limits.check_branch_work(copies), Ok(()));
+        let err = limits.check_branch_work(copies + 1).unwrap_err();
+        assert!(
+            err.contains(&format!("{copies} cloned temporaries")),
+            "{err}"
+        );
+    }
+    let unlimited = "0".parse::<StageLimits>().unwrap();
+    assert_eq!(unlimited.check_branch_work(usize::MAX), Ok(()));
+    assert_eq!(unlimited.candidates(), usize::MAX);
 }
 
 /// --emit-lir takes only a .lir path, where the JIT looks for the IR beside the .json
@@ -4295,7 +4322,7 @@ fn interval_difference_at_i64_endpoints_is_exact() {
         true,
         order,
         builtins,
-        stage::DEFAULT_MAX_TEMPS,
+        stage::StageLimits::default(),
     );
     let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
 
@@ -4376,7 +4403,7 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         true,
         stage::TlcOrder::default(),
         const_eval::EffectBuiltins::default(),
-        stage::DEFAULT_MAX_TEMPS,
+        stage::StageLimits::default(),
     );
 
     // never_equal: symbolic interval {1, 2} equals listed set {1, 2}, so must NOT claim unequal
@@ -4525,6 +4552,58 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     ));
 }
 
+/// A function into {<<>>} has one possible value per key. The empty tuple
+/// packs exactly, while a genuinely empty set still supplies no element type
+#[test]
+fn an_empty_tuple_needs_no_element_type() {
+    use crate::cv::CV;
+    assert!(Ty::of_set(&CV::set(vec![])).is_err());
+    let empty = CV::Tup(vec![]);
+    let Ty::Enum(u) = Ty::of_set(&CV::set(vec![empty.clone()])).unwrap() else {
+        panic!("an exact singleton");
+    };
+    assert_eq!(u.list, [empty]);
+    let main = r"EXTENDS Naturals, Sequences
+VARIABLES logs, x
+Init == logs = [i \in 1..2 |-> <<>>] /\ x = 0
+Next == logs' = logs /\ x' = 1 - x
+TypeOK == logs \in [1..2 -> {<<>>}] /\ x \in 0..1
+Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
+         /\ SubSeq([i \in 1..Len(logs[2]) |-> i], 1, 0) = <<>>";
+    let (model, report) = compile_model(
+        "empty-logs",
+        &[("Main", main)],
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK Empty\n",
+    )
+    .unwrap();
+    use warpspec_lir::{
+        interp::{Interp, Value},
+        ir::Int,
+    };
+    let states = reachable_states(&model, &report, 3);
+    assert_eq!(states.len(), 2);
+    let module = crate::direct_lir::lower(&model).unwrap();
+    for ir in [&module, &warpspec_lir::opt::optimize(&module)] {
+        let interp = Interp::new(ir).unwrap();
+        for state in &states {
+            let words = state
+                .iter()
+                .map(|&w| Value::int(Int::U64, i128::from(w)))
+                .collect();
+            let result = interp
+                .call("invariants_hold", &mut [Value::Array(words)], None)
+                .unwrap();
+            assert_eq!(result.bits(), Some(0));
+        }
+    }
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let low = warpspec_lir::lower_module(module.clone(), "empty_logs", d).unwrap();
+        assert!(!low.code.is_empty());
+    }
+    let target = warpspec_ptx::Target::new(80).unwrap();
+    assert!(!warpspec_ptx::emit(&module, target).unwrap().is_empty());
+}
+
 #[test]
 fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     use crate::cv::{CV, Univ};
@@ -4569,7 +4648,7 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
         true,
         stage::TlcOrder::default(),
         const_eval::EffectBuiltins::default(),
-        stage::DEFAULT_MAX_TEMPS,
+        stage::StageLimits::default(),
     );
 
     let u_empty = Rc::new(Univ::new(vec![]));
@@ -4707,7 +4786,7 @@ fn with_enabled_sub_restores_slot_on_unwind() {
         true,
         stage::TlcOrder::default(),
         const_eval::EffectBuiltins::default(),
-        stage::DEFAULT_MAX_TEMPS,
+        stage::StageLimits::default(),
     );
 
     // Top-level unwind with a shorter-lived AST node must restore `None` before the node drops

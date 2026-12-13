@@ -447,7 +447,7 @@ pub fn check_modes(
     .into_iter()
     // tier 0 runs no compact or spilled search, so a cold default check of either is the
     // JIT's, which the JIT's own runs cover
-    .filter(|(mode, _)| backend != AUTO_COLD || *mode == "exact")
+    .filter(|(mode, _)| !matches!(backend, AUTO_COLD | "interp") || *mode == "exact")
     .map(|(mode, extra)| {
         let mut args = vec![
             "check",
