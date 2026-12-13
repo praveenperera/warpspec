@@ -101,13 +101,12 @@ fn sweep_one(opts: &PtxSweepOpts, model: &util::ManifestModel, k: usize) -> Resu
     if !cu.is_file() {
         return Ok(Outcome::NotLowerable);
     }
-    let src = fs::read_to_string(&rs)?;
-    let wide = warpspec_lir::lower(&src).is_ok_and(|m| m.widest_int() > 64);
+    let module = warpspec_lir::wire::read_gpu(&rs).map_err(|e|eyre!("{e}"))?; let wide = module.widest_int() > 64;
     let mut bytes = 0;
     for arch in &opts.archs {
         let target = warpspec_ptx::Target::parse(arch)
             .ok_or_else(|| eyre!("{arch}: not an arch the PTX emitter targets"))?;
-        let ptx = match warpspec_ptx::emit_model(&src, target) {
+        let ptx = match warpspec_ptx::emit(&module, target) {
             Ok(p) => p,
             Err(b) => return Ok(Outcome::Failed(format!("{arch}: {b}"))),
         };

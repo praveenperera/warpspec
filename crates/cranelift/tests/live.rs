@@ -127,12 +127,7 @@ fn reachable(m: &CompiledModel, limit: usize) -> Vec<(Vec<u64>, Vec<Vec<u64>>)> 
 
 /// Compares the two builds on `name`; the states, steps and calls that set a bit compared
 fn compare(name: &str, rustc: Rustc) -> (u32, u32, u32) {
-    let src = std::fs::read_to_string(format!(
-        "{}/../../model/gen/{name}.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .expect("read the model");
-    let module = warpspec_lir::lower(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let module = warpspec_gen::fixtures::probe(name);
     let m = CompiledModel::compile(&module).unwrap_or_else(|e| panic!("{name}: {e}"));
     let live = LiveModel::compile(&module)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -237,12 +232,7 @@ fn live_atoms_agree_with_rustc() {
 /// is false there and y unchanged
 #[test]
 fn a_square_atom_evaluates_its_action_before_its_subscript() {
-    let src = std::fs::read_to_string(format!(
-        "{}/../../model/gen/live_square_order.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .expect("read the model");
-    let module = warpspec_lir::lower(&src).expect("the module");
+    let module = warpspec_gen::fixtures::module("live_square_order");
     let live = LiveModel::compile(&module)
         .expect("the atoms compile")
         .expect("a model with liveness PROPERTIES");
@@ -257,11 +247,6 @@ fn a_square_atom_evaluates_its_action_before_its_subscript() {
 /// A model without liveness PROPERTIES has no atoms to compile
 #[test]
 fn a_model_without_liveness_has_no_atoms() {
-    let src = std::fs::read_to_string(format!(
-        "{}/../../model/gen/voting.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .expect("read the model");
-    let module = warpspec_lir::lower(&src).expect("lowers");
+    let module = warpspec_gen::fixtures::module("voting");
     assert!(LiveModel::compile(&module).expect("compiles").is_none());
 }

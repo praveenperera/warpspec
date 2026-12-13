@@ -38,5 +38,9 @@ warpspec-trace = { workspace = true }
 warpspec-intern = { workspace = true }
 
 [dev-dependencies]
+warpspec-ptx = { workspace = true }
 warpspec-cranelift = { workspace = true }
 tempfile = "3"
+
+[features]
+fixtures = []

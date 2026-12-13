@@ -8,7 +8,7 @@
 //! search runs them unchanged ([`kernels`] has the details), its counterexample kernels
 //! included; [`emit_simulation`] writes cu/sim.cuh's simulation kernels the same way. A model
 //! that checks the states its CONSTRAINT prunes needs the lowering that keeps those checks
-//! ([`lower_model`] picks it), whose failures the kernels report as TLC does. [`emit_live`]
+//!, whose failures the kernels report as TLC does. [`emit_live`]
 //! writes the liveness pass's kernels ([`live`]), which check the cfg's temporal PROPERTIES
 //! on the state graph they record
 //!
@@ -119,7 +119,7 @@ impl fmt::Display for Target {
 /// first, as for Cranelift, since the driver's JIT does less of that folding than NVVM.
 /// Liveness is not checked here, so `m.live` is ignored. A model that checks the states
 /// CONSTRAINT or ACTION_CONSTRAINT prunes (`Meta::pruned_checks`) must come lowered with those
-/// checks ([`warpspec_lir::rust::lower_checking_pruned`], `Meta::pruned_lowered`), and the
+/// checks (`Meta::pruned_lowered`), and the
 /// kernels fold their failures into the error bits as a kept state's; lowered without them it
 /// is refused, as a search on the kernels would pass a violation only a pruned state shows
 pub fn emit(m: &Module, target: Target) -> Result<String, Blocker> {
@@ -163,24 +163,6 @@ pub fn emit_live(m: &Module, target: Target) -> Result<String, Blocker> {
     }
     let ptx = live::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
-}
-
-/// [`emit`] for the generator's Rust model `src`, lowered first, with the checks on pruned
-/// states when it makes them
-pub fn emit_model(src: &str, target: Target) -> Result<String, Blocker> {
-    emit(&lower_model(src)?, target)
-}
-
-/// The generator's Rust model `src` lowered for these kernels: with the checks on the states
-/// CONSTRAINT or ACTION_CONSTRAINT prunes when it makes them, which [`emit`] and
-/// [`emit_simulation`] need, and without them otherwise, as those checks would only cost
-/// a model that has none
-pub fn lower_model(src: &str) -> Result<Module, Blocker> {
-    let m = warpspec_lir::lower(src)?;
-    if m.meta.pruned_checks {
-        return warpspec_lir::rust::lower_checking_pruned(src);
-    }
-    Ok(m)
 }
 
 /// Refuses a model whose lowering dropped the checks on pruned states it makes

@@ -31,3 +31,6 @@ windows-sys = { version = "0.61", features = [
 # the checked-in models its tests compile mark pruned-state code for the GPU build's cfg
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(warpspec_gpu_pruned_checks)"] }
+
+[dev-dependencies]
+warpspec-gen = { workspace = true, features = ["fixtures"] }

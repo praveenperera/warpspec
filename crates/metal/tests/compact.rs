@@ -4,16 +4,14 @@
 //! memory budget of 0 puts every run and frontier chunk in a file
 #![cfg(target_os = "macos")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use warpspec_metal::Model;
 use warpspec_metal::bfs::{self, Options as Plain};
 use warpspec_metal::compact::{self, Options, Outcome, SpillOptions};
 
 fn lowered(name: &str) -> Model {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../model/gen/{name}.rs"));
-    let src = std::fs::read_to_string(&path).expect("read the model");
-    let low = warpspec_lir::lower_model(&src, name, warpspec_lir::Dialect::Msl)
+    let low = warpspec_gen::fixtures::gpu(name, warpspec_lir::Dialect::Msl)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     Model {
         meta: low.meta,
@@ -182,9 +180,8 @@ fn forced_spills_stop_where_the_plain_search_stops() {
 /// themselves, in the CPU runner's words, whoever calls them
 #[test]
 fn a_view_model_is_refused_by_the_compact_search_and_the_simulator() {
-    let src = include_str!("fixtures/view_init_grow.rs");
-    let low = warpspec_lir::lower_model(src, "view_init_grow", warpspec_lir::Dialect::Msl)
-        .expect("lowers");
+    let low =
+        warpspec_gen::fixtures::gpu("view_init_grow", warpspec_lir::Dialect::Msl).expect("lowers");
     let model = Model {
         meta: low.meta,
         msl: low.code,

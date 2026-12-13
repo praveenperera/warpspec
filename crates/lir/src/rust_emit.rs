@@ -146,7 +146,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
 
     if m.meta.pruned_checks && !m.meta.pruned_lowered && !opts.allow_skipped_pruned_checks {
         return Err(
-            "model has pruned-state checks that were not lowered (lower with lower_checking_pruned or set allow_skipped_pruned_checks=true for non-verdict emission)"
+            "model has pruned-state checks that were not lowered (retain discarded-state checks or set allow_skipped_pruned_checks=true for non-verdict emission)"
                 .into(),
         );
     }

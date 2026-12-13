@@ -27,8 +27,17 @@ thread_local! {
     static SYMBOLS: RefCell<HashMap<String, Op>> = RefCell::default();
 }
 
-pub(super) fn reset() {
-    SYMBOLS.with_borrow_mut(HashMap::clear);
+/// Scope shared scalar names to one staging pass, including nested or failed runs
+pub(crate) struct Scope(HashMap<String, Op>);
+
+pub(crate) fn scope() -> Scope {
+    Scope(SYMBOLS.take())
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        SYMBOLS.set(std::mem::take(&mut self.0));
+    }
 }
 
 pub(super) fn register(name: String, op: Op) -> String {
@@ -399,7 +408,7 @@ mod tests {
 
     #[test]
     fn nested_loop_operands_retain_their_owners() {
-        reset();
+        let scope = scope();
         let owners = [
             Binding::Family,
             Binding::Witness(3),
@@ -409,7 +418,7 @@ mod tests {
         ];
         let expr = owners.map(|id| format!("{}[0]", id.symbol())).join(" + ");
         let ops = parse(&expr).unwrap();
-        reset();
+        drop(scope);
         assert!(parse(&expr).is_none());
         let ids = ops
             .iter()

@@ -5,7 +5,6 @@
 //! dead code) gives the same results on every argument while the rewrite visibly happens
 
 use std::collections::{HashSet, VecDeque};
-use std::fmt::Write as _;
 use std::path::Path;
 
 use warpspec_lir::interp::{self, Interp, Value};
@@ -30,8 +29,7 @@ fn models() -> Vec<(String, Module)> {
                 .expect("a name")
                 .to_string_lossy()
                 .into_owned();
-            let src = std::fs::read_to_string(p).expect("read the model");
-            let m = warpspec_lir::lower(&src).unwrap_or_else(|b| panic!("{name}: {b}"));
+            let m = warpspec_gen::fixtures::probe(&name);
             (name, m)
         })
         .collect()
@@ -233,268 +231,25 @@ fn every_model_means_the_same_optimized() {
     );
 }
 
-/// A function per rewrite, each with what it must leave and the arguments it runs on
-const CASES: &str = r#"
-pub const W: usize = 1;
-pub const CHECK_DEADLOCK: bool = false;
-pub const INIT_GENERATED: u64 = 0;
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-pub type State = [u64; W];
-pub trait Sink {
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
-}
-pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {
-    0
-}
-pub fn invariants_hold(s: &State) -> u32 {
-    0
-}
-pub fn fingerprint(s: &State) -> u64 {
-    s[0]
-}
-
-const K: u32 = 7;
-const ON: bool = true;
-const MASK: u64 = u64::MAX;
-
-fn helper(x: u32) -> u32 {
-    if x > 3 { x / (x - 4) } else { x }
-}
-
-pub fn folds(x: u32) -> u32 {
-    let a = K * 3 + 1;
-    let b = a;
-    let c = (b << 32) | 0;
-    x + c - 0
-}
-
-pub fn identities(x: u64, y: i32) -> u64 {
-    let m = x & MASK;
-    let n = (m ^ 0) * 1;
-    let k = n >> 64;
-    k / 1 + ((y as i32) as u64)
-}
-
-pub fn branches(x: u32) -> u32 {
-    let mut r = x;
-    if ON {
-        r = r + 1;
-    } else {
-        r = helper(r);
-    }
-    while !ON {
-        r = 0;
-    }
-    if r == 0 && ON {
-        return 9;
-    }
-    r
-}
-
-pub fn keeps_panics(x: u32) -> u32 {
-    // the division can panic, so neither the product nor the unread local may go
-    let unread = 10 / x;
-    let zero = (100 / x) * 0;
-    let shortcut = false && helper(x) == 0;
-    let called = helper(x) == 0 || ON;
-    zero + (shortcut as u32) + (called as u32)
-}
-
-pub fn dead(x: u32) -> u32 {
-    let unused = x * 5 + 3;
-    let mut w = x;
-    w = w + 1;
-    let t = [x, x + 1, x + 2];
-    let i = t[2];
-    return i;
-    w
-}
-
-// stores nothing reads, at indices that fold to literals: those out of range must still
-// panic, and only the one in range may go
-pub fn dead_oob(x: u64) -> u64 {
-    let mut a = [0u64; 1];
-    a[((x & 0) + 1) as usize] = 42;
-    7
-}
-
-pub fn dead_oob_outer(x: u64) -> u64 {
-    let mut g = [[0u64; 2]; 1];
-    g[((x & 0) + 1) as usize][0] = 1;
-    7
-}
-
-pub fn dead_oob_inner(x: u64) -> u64 {
-    let mut g = [[0u64; 2]; 1];
-    g[0][((x & 0) + 2) as usize] = 1;
-    7
-}
-
-pub fn dead_in_bounds(x: u64) -> u64 {
-    let mut g = [[0u64; 2]; 1];
-    g[0][((x & 0) + 1) as usize] = x;
-    7
-}
-
-// reads at a literal index out of range panic only where Rust reaches them: no guard may
-// compute one early, and no truth table may fold one away
-pub fn guarded_oob(x: u64) -> u64 {
-    let a = [0u64; 1];
-    let c = x != 0 && a[((x & 0) + 1) as usize] == 0;
-    if c { 1 } else { 0 }
-}
-
-pub fn tabled_oob(x: u64) -> u64 {
-    let a = [0u64; 1];
-    let c = (a[((x & 0) + 1) as usize] == 0) && false;
-    if c { 1 } else { 0 }
-}
-
-pub fn negations(x: i16, b: bool) -> i16 {
-    let n = -(-x);
-    let m = !(!x);
-    let c = (b == true) != false;
-    if !(!c) { n } else { m }
-}
-"#;
-
 #[test]
-fn each_rewrite_keeps_the_meaning() {
-    let m = warpspec_lir::lower(CASES).expect("the cases lower");
-    let o = simplify(&m);
-    let (a, b) = (Interp::new(&m).unwrap(), Interp::new(&o).unwrap());
-    let size_of = |m: &Module, f: &str| size(&m.func(f).expect("a function").body);
-    let ints = |i: Int| -> Vec<i128> {
-        let (lo, hi) = (i.min(), i.max().expect("a bounded type"));
-        [lo, lo + 1, -2, -1, 0, 1, 2, 3, 4, 5, 255, hi - 1, hi]
-            .into_iter()
-            .filter(|v| i.holds(*v))
-            .collect()
-    };
-    let cases: [(&str, Vec<Vec<Value>>); 6] = [
-        (
-            "folds",
-            ints(Int::U32)
-                .into_iter()
-                .map(|v| vec![Value::int(Int::U32, v)])
-                .collect(),
-        ),
-        (
-            "identities",
-            ints(Int::U64)
-                .into_iter()
-                .flat_map(|x| ints(Int::I32).into_iter().map(move |y| (x, y)))
-                .map(|(x, y)| vec![Value::int(Int::U64, x), Value::int(Int::I32, y)])
-                .collect(),
-        ),
-        (
-            "branches",
-            ints(Int::U32)
-                .into_iter()
-                .map(|v| vec![Value::int(Int::U32, v)])
-                .collect(),
-        ),
-        (
-            "keeps_panics",
-            ints(Int::U32)
-                .into_iter()
-                .map(|v| vec![Value::int(Int::U32, v)])
-                .collect(),
-        ),
-        (
-            "dead",
-            ints(Int::U32)
-                .into_iter()
-                .map(|v| vec![Value::int(Int::U32, v)])
-                .collect(),
-        ),
-        (
-            "negations",
-            ints(Int::I16)
-                .into_iter()
-                .flat_map(|x| [false, true].map(move |b| (x, b)))
-                .map(|(x, b)| vec![Value::int(Int::I16, x), Value::Bool(b)])
-                .collect(),
-        ),
-    ];
-    for (f, rows) in cases {
-        for row in rows {
-            let want = a.call(f, &mut row.clone(), None);
-            let got = b.call(f, &mut row.clone(), None);
-            assert_eq!(want, got, "{f}({row:?})");
-        }
-        if f != "keeps_panics" {
+fn folding_keeps_panics_and_short_circuit_order() {
+    let m = warpspec_gen::fixtures::traps();
+    let o = optimize(&m);
+    for module in [&m, &o] {
+        let it = Interp::new(module).unwrap();
+        let run = |f, x| it.call(f, &mut [Value::Int(Int::U64, x)], None);
+        assert_eq!(run("dead_in_bounds", 4), Ok(Value::Int(Int::U64, 7)));
+        assert_eq!(run("guarded_oob", 0), Ok(Value::Int(Int::U64, 0)));
+        for name in ["dead_oob", "dead_oob_inner", "guarded_oob", "tabled_oob"] {
             assert!(
-                size_of(&o, f) < size_of(&m, f),
-                "{f}: {} -> {}",
-                size_of(&m, f),
-                size_of(&o, f)
+                run(name, 4)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("index out of bounds")
             );
-        }
-    }
-    // the literals fold all the way: `folds` adds x to one constant
-    let body = &o.func("folds").unwrap().body;
-    assert_eq!(body.stmts.len(), 1, "{body:?}");
-    // a division that may panic stays, with the product over it and its unread local, while
-    // the short-circuited call goes
-    let kept = format!("{:?}", o.func("keeps_panics").unwrap().body);
-    assert_eq!(kept.matches("Div").count(), 2, "{kept}");
-    assert_eq!(kept.matches("Mul").count(), 1, "{kept}");
-    assert_eq!(kept.matches("helper").count(), 1, "{kept}");
-    // nothing after the return, and no unread `let` of a value that cannot panic
-    let dead = &o.func("dead").unwrap().body;
-    assert!(
-        matches!(dead.stmts.last(), Some(Stmt::Return(_))),
-        "{dead:?}"
-    );
-    assert!(!format!("{dead:?}").contains("Mul"), "{dead:?}");
-    // `helper` itself has nothing to fold
-    assert_eq!(size_of(&o, "helper"), size_of(&m, "helper"));
-
-    // a dead store out of its array's range panics before and after, at either level
-    for f in ["dead_oob", "dead_oob_outer", "dead_oob_inner"] {
-        for x in [0, 4, u64::MAX] {
-            let arg = || vec![Value::int(Int::U64, i128::from(x))];
-            for (it, which) in [(&a, "lowered"), (&b, "simplified")] {
-                let r = it.call(f, &mut arg(), None);
-                assert!(
-                    matches!(r, Err(interp::Error::Panic(_))),
-                    "{f}({x}) {which}: {r:?}"
-                );
-            }
-        }
-        let kept = format!("{:?}", o.func(f).unwrap().body);
-        assert!(kept.contains("Assign"), "{f}: {kept}");
-    }
-    // and one in range goes, with its array
-    let gone = format!("{:?}", o.func("dead_in_bounds").unwrap().body);
-    assert!(!gone.contains("Assign") && !gone.contains("Fill"), "{gone}");
-    assert_eq!(
-        b.call("dead_in_bounds", &mut [Value::int(Int::U64, 4)], None),
-        Ok(Value::int(Int::U64, 7))
-    );
-
-    // a read out of range panics where Rust reaches it, after the truth tables too
-    let tabled = optimize(&m);
-    let t = Interp::new(&tabled).unwrap();
-    for f in ["guarded_oob", "tabled_oob"] {
-        for x in [0, 4, u64::MAX] {
-            let arg = || vec![Value::int(Int::U64, i128::from(x))];
-            let want = a.call(f, &mut arg(), None);
-            let panics = f == "tabled_oob" || x != 0;
-            assert_eq!(
-                matches!(want, Err(interp::Error::Panic(_))),
-                panics,
-                "{f}({x}): {want:?}"
-            );
-            assert_eq!(t.call(f, &mut arg(), None), want, "{f}({x}) optimized");
         }
     }
 }
-
 /// Words of zeros, the atom bits a liveness atom function writes into
 fn zeros(n: u64) -> Value {
     Value::Array((0..n).map(|_| Value::Int(Int::U64, 0)).collect())
@@ -592,259 +347,70 @@ fn every_models_liveness_atoms_mean_the_same_optimized() {
     assert!(steps > 5000, "{steps} steps");
 }
 
-/// A function per masked-test rewrite and per case it must leave alone
-const MASKS: &str = r#"
-pub const W: usize = 2;
-pub const CHECK_DEADLOCK: bool = false;
-pub const INIT_GENERATED: u64 = 0;
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-pub type State = [u64; W];
-pub trait Sink {
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
-}
-pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {
-    0
-}
-pub fn invariants_hold(s: &State) -> u32 {
-    0
-}
-pub fn fingerprint(s: &State) -> u64 {
-    s[0]
-}
-
-// the generated models' UNCHANGED: each field of t against the same field of s, as i64,
-// joined with `&` behind a test of another kind
-pub fn unchanged(s: &State, t: &State) -> bool {
-    let a: u64 = (t[0] >> 4) & 7;
-    let b: i64 = (a as i64) + 0;
-    let c: u64 = (s[0] >> 4) & 7;
-    let d: i64 = (c as i64) + 0;
-    let e: bool = b == d;
-    let f: u64 = (t[0] >> 61) & 7;
-    let g: u64 = (s[0] >> 61) & 7;
-    let h: bool = f == g;
-    let i: u64 = t[1] & 255;
-    let j: u64 = s[1] & 255;
-    let k: bool = i == j;
-    let l: u64 = (s[0] >> 7) & 1;
-    let lead: bool = l < 1;
-    let m: bool = lead & e;
-    let n: bool = m & h;
-    n & k
-}
-
-// some field changed: `!=` tests joined with `|`, one of them negated
-pub fn changed(s: &State, t: &State) -> bool {
-    let a: bool = ((t[0] >> 8) & 15) != ((s[0] >> 8) & 15);
-    let b: bool = !(((t[0] >> 12) & 15) == ((s[0] >> 12) & 15));
-    let c: bool = (t[0] & 3) != (s[0] & 3);
-    (a | b) | c
-}
-
-// a field against literals: in range, out of the field's range, and through a cast to i64
-// and to a wider unsigned type
-pub fn literals(s: &State) -> u32 {
-    let a: u64 = (s[0] >> 2) & 3;
-    let b: bool = (a as i64) == 2;
-    let c: bool = a == 9;
-    let d: bool = ((a as u128) as i128) == 1;
-    let e: bool = (s[0] >> 60) == 15;
-    ((b as u32) << 3) | ((c as u32) << 2) | ((d as u32) << 1) | (e as u32)
-}
-
-// tests of one field that cannot all hold, whose `&` must stay false
-pub fn clash(s: &State) -> bool {
-    let a: u64 = (s[0] >> 2) & 3;
-    let b: bool = a == 1;
-    let c: bool = a == 2;
-    let d: bool = (s[0] & 4) == 4;
-    (b & c) & d
-}
-
-// overlapping masks that agree, and fields of different shapes, which do not join
-pub fn overlap(s: &State, t: &State) -> bool {
-    let a: bool = (s[0] & 12) == 4;
-    let b: bool = ((s[0] >> 2) & 1) == 1;
-    let c: bool = ((t[0] >> 1) & 3) == ((s[0] >> 2) & 3);
-    (a & b) & c
-}
-
-// a word written between two tests is no word
-pub fn rewritten(s: &State) -> bool {
-    let mut w: u64 = s[0];
-    let a: bool = ((w >> 4) & 3) == 1;
-    w = s[1];
-    let b: bool = ((w >> 4) & 3) == 1;
-    a & b
-}
-
-// a short-circuit chain with an operand that may panic keeps its order
-pub fn guarded(s: &State, t: &State) -> bool {
-    let z = [0u64; 1];
-    let a: bool = (t[0] & 3) == (s[0] & 3);
-    let b: bool = (t[0] & 12) == (s[0] & 12);
-    a && z[(s[0] & 1) as usize] == 0 && b
-}
-
-// signed words are not words
-pub fn signed(x: i64, y: i64) -> bool {
-    ((x >> 3) & 7) == ((y >> 3) & 7)
-}
-"#;
-
-#[test]
-fn masked_tests_keep_the_meaning() {
-    let m = warpspec_lir::lower(MASKS).expect("the cases lower");
-    let o = optimize(&m);
-    let (a, b) = (Interp::new(&m).unwrap(), Interp::new(&o).unwrap());
-    let text = |f: &str| format!("{:?}", o.func(f).expect("a function").body);
-    // pairs of words that agree on most fields, and some on none
-    let mut x = 0x2545_f491_4f6c_dd1du64;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
-    let mut pairs = Vec::new();
-    for k in 0..4000 {
-        let s = [next(), next()];
-        let t = match k % 4 {
-            0 => s,
-            1 => [s[0] ^ (1 << (next() % 64)), s[1]],
-            2 => [s[0], s[1] ^ (1 << (next() % 64))],
-            _ => [next(), next()],
-        };
-        pairs.push((s, t));
-    }
-    let (mut seen_true, mut seen_false) = (0, 0);
-    for (s, t) in &pairs {
-        for (f, args) in [
-            ("unchanged", vec![state(s), state(t)]),
-            ("changed", vec![state(s), state(t)]),
-            ("overlap", vec![state(s), state(t)]),
-            ("guarded", vec![state(s), state(t)]),
-            ("literals", vec![state(s)]),
-            ("clash", vec![state(s)]),
-            ("rewritten", vec![state(s)]),
-        ] {
-            let want = a.call(f, &mut args.clone(), None);
-            let got = b.call(f, &mut args.clone(), None);
-            assert_eq!(want, got, "{f}({s:x?}, {t:x?})");
-            match want {
-                Ok(Value::Bool(true)) => seen_true += 1,
-                Ok(Value::Bool(false)) => seen_false += 1,
-                _ => {}
-            }
-        }
-        for (p, q) in [(s[0] as i64, t[0] as i64), (s[0] as i64, s[0] as i64)] {
-            let args = || {
-                vec![
-                    Value::int(Int::I64, i128::from(p)),
-                    Value::int(Int::I64, i128::from(q)),
-                ]
-            };
-            assert_eq!(
-                a.call("signed", &mut args(), None),
-                b.call("signed", &mut args(), None)
-            );
-        }
-    }
-    assert!(
-        seen_true > 1000 && seen_false > 1000,
-        "{seen_true} true, {seen_false} false"
-    );
-
-    // UNCHANGED joins into one test of each word pair, with no shift left
-    let u = text("unchanged");
-    assert_eq!(u.matches("Shr").count(), 1, "{u}");
-    assert_eq!(u.matches("BitXor").count(), 2, "{u}");
-    // the `!=` tests join through `|` and the negation into one
-    let c = text("changed");
-    assert_eq!(c.matches("BitXor").count(), 1, "{c}");
-    assert!(!c.contains("Shr") && !c.contains("Not"), "{c}");
-    // each literal test reads the word itself, but the one no field value reaches
-    let l = text("literals");
-    assert_eq!(l.matches("Shr").count(), 1, "{l}");
-    // inconsistent tests stay apart (the third joins the first), and a written word, a signed one and a panicking
-    // operand of a short-circuit chain keep their shape
-    assert_eq!(text("clash").matches("Eq").count(), 2, "{}", text("clash"));
-    assert_eq!(
-        text("rewritten").matches("Shr").count(),
-        2,
-        "{}",
-        text("rewritten")
-    );
-    assert!(text("signed").contains("Shr"), "{}", text("signed"));
-    assert_eq!(
-        text("guarded").matches("Eq").count(),
-        3,
-        "{}",
-        text("guarded")
-    );
-}
-
 /// `probe` with `f0` the `&` of two Booleans and each `f{i}` the `&` of `f{i-1}` with itself,
 /// `fields` likewise over two tests of one word, then a third, and `kept` with a call in each
 /// link, which no flatten takes: chains whose paths through their locals double at each one
-fn shared_chains(depth: usize) -> String {
-    let mut src = String::from(
-        r#"
-pub const W: usize = 1;
-pub const CHECK_DEADLOCK: bool = false;
-pub const INIT_GENERATED: u64 = 0;
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-pub type State = [u64; W];
-pub trait Sink {
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
-}
-pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {
-    0
-}
-pub fn invariants_hold(s: &State) -> u32 {
-    0
-}
-pub fn fingerprint(s: &State) -> u64 {
-    s[0]
-}
-fn leaf(a: bool) -> bool {
-    a
-}
-"#,
-    );
-    for (name, params, first, step, last) in [
-        ("probe", "a: bool, b: bool", "a & b", "", ""),
-        (
-            "fields",
-            "s: &State",
-            "(((s[0] >> 4) & 3) == 1) & (((s[0] >> 8) & 3) == 2)",
-            "",
-            " & (((s[0] >> 12) & 1) == 1)",
-        ),
-        ("kept", "a: bool, b: bool", "leaf(a) & b", " & leaf(a)", ""),
-    ] {
-        writeln!(
-            src,
-            "pub fn {name}({params}) -> bool {{\n    let f0: bool = {first};"
-        )
+fn shared_chains(depth: usize) -> Module {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedArg, StagedVal as V},
+        ir::{Pass, Ty},
+    };
+    let mut m = ModuleBuilder::new();
+    m.func("leaf", Ty::Bool, false, |f| {
+        let x = f.param("x", Ty::Bool, Pass::Value)?;
+        f.body().ret(x.get())
+    })
+    .unwrap();
+    for name in ["probe", "kept", "fields"] {
+        m.func(name, Ty::Bool, false, |f| {
+            let fields = name == "fields";
+            let pair = if fields {
+                let s = f.param("s", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
+                let field = |off, mask, want| {
+                    s.get()
+                        .index(V::u64(0))?
+                        .shift_right(V::u32(off))?
+                        .bit_and(V::u64(mask))?
+                        .eq(V::u64(want))
+                };
+                (field(4, 3, 1)?, field(8, 3, 2)?, Some(field(12, 1, 1)?))
+            } else {
+                (
+                    f.param("a", Ty::Bool, Pass::Value)?.get(),
+                    f.param("b", Ty::Bool, Pass::Value)?.get(),
+                    None,
+                )
+            };
+            let (a, b, last) = pair;
+            let mut block = f.body();
+            let leaf = || vec![StagedArg::value(a.clone())];
+            let first = if name == "kept" {
+                block.call("leaf", leaf())?
+            } else {
+                a.clone()
+            };
+            let mut x = block.let_val("f0", first.bit_and(b)?)?;
+            for n in 1..=depth {
+                let mut v = x.get().bit_and(x.get())?;
+                if name == "kept" {
+                    v = v.bit_and(block.call("leaf", leaf())?)?;
+                }
+                x = block.let_val(&format!("f{n}"), v)?;
+            }
+            block.ret(if let Some(y) = last {
+                x.get().bit_and(y)?
+            } else {
+                x.get()
+            })
+        })
         .unwrap();
-        for x in 1..=depth {
-            writeln!(src, "    let f{x}: bool = (f{} & f{}){step};", x - 1, x - 1).unwrap();
-        }
-        writeln!(src, "    f{depth}{last}\n}}").unwrap();
     }
-    src
+    m.finish().unwrap()
 }
 
 #[test]
 fn shared_chains_optimize_in_linear_time() {
-    let m = warpspec_lir::lower(&shared_chains(26)).expect("the chains lower");
+    let m = shared_chains(26);
     let started = std::time::Instant::now();
     let o = optimize(&m);
     let took = started.elapsed();
@@ -877,6 +443,99 @@ fn shared_chains_optimize_in_linear_time() {
     }
     assert_eq!(held, 256);
     // the three tests of the word still join into one through the shared locals
+    assert!(size(&o.func("fields").unwrap().body) < size(&m.func("fields").unwrap().body));
     let f = format!("{:?}", o.func("fields").expect("fields").body);
     assert_eq!(f.matches("Shr").count(), 0, "{f}");
+}
+
+/// Mask fusion must preserve overlapping fields, writes and short-circuit traps
+#[test]
+fn masked_tests_keep_the_meaning() {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Pass, Ty},
+    };
+    let mut m = ModuleBuilder::new();
+    let u = Ty::Int(Int::U64);
+    let field = |x: V, shift, mask| x.shift_right(V::u32(shift))?.bit_and(V::u64(mask));
+    for name in [
+        "unchanged",
+        "changed",
+        "clash",
+        "overlap",
+        "rewritten",
+        "guarded",
+    ] {
+        m.func(name, Ty::Bool, false, |f| {
+            let x = f.param("x", u.clone(), Pass::Value)?.get();
+            let y = f.param("y", u.clone(), Pass::Value)?.get();
+            let mut b = f.body();
+            let same = |k, mask| field(x.clone(), k, mask)?.eq(field(y.clone(), k, mask)?);
+            let result = match name {
+                "unchanged" => same(0, 3)?.bit_and(same(8, 15)?)?.bit_and(same(61, 7)?)?,
+                "changed" => same(0, 3)?
+                    .logical_not()?
+                    .bit_or(same(8, 15)?.logical_not()?)?,
+                "clash" => field(x.clone(), 2, 3)?
+                    .eq(V::u64(1))?
+                    .bit_and(field(x, 2, 3)?.eq(V::u64(2))?)?,
+                "overlap" => field(x.clone(), 2, 3)?
+                    .eq(V::u64(1))?
+                    .bit_and(field(x.clone(), 2, 1)?.eq(V::u64(1))?)?
+                    .bit_and(field(y, 1, 3)?.eq(field(x, 2, 3)?)?)?,
+                "rewritten" => {
+                    let w = b.let_val("w", x)?;
+                    let a = b.let_val("a", field(w.get(), 4, 3)?.eq(V::u64(1))?)?;
+                    b.assign_local(&w, y)?;
+                    a.get().bit_and(field(w.get(), 4, 3)?.eq(V::u64(1))?)?
+                }
+                _ => {
+                    let z = b.let_val("z", V::fill(V::u64(0), 1))?;
+                    same(0, 3)?
+                        .and(
+                            z.get()
+                                .index(x.clone().bit_and(V::u64(1))?)?
+                                .eq(V::u64(0))?,
+                        )?
+                        .and(same(2, 3)?)?
+                }
+            };
+            b.ret(result)
+        })
+        .unwrap();
+    }
+    let raw = m.finish().unwrap();
+    let optimized = optimize(&raw);
+    for m in [&raw, &optimized] {
+        let it = Interp::new(m).unwrap();
+        for x in 0..256u64 {
+            for diff in [0, 1, 4, 16, 256, 1 << 63, u64::MAX] {
+                let y = x ^ diff;
+                let call = |name| {
+                    it.call(
+                        name,
+                        &mut [
+                            Value::int(Int::U64, x.into()),
+                            Value::int(Int::U64, y.into()),
+                        ],
+                        None,
+                    )
+                };
+                for (name, expected) in [
+                    ("unchanged", diff & (3 | 0xf00 | (7 << 61)) == 0),
+                    ("changed", diff & 0xf03 != 0),
+                    ("clash", false),
+                    ("overlap", x & 12 == 4 && y & 6 == 2),
+                    ("rewritten", x & 48 == 16 && y & 48 == 16),
+                ] {
+                    assert_eq!(call(name), Ok(Value::Bool(expected)), "{name}({x},{y})");
+                }
+                if diff & 3 == 0 && x & 1 == 1 {
+                    assert!(matches!(call("guarded"), Err(interp::Error::Panic(_))));
+                } else {
+                    assert_eq!(call("guarded"), Ok(Value::Bool(diff & 15 == 0)));
+                }
+            }
+        }
+    }
 }

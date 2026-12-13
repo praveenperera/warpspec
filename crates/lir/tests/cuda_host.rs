@@ -10,7 +10,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use warpspec_lir::{Dialect, ModelMeta, lower_model, lower_model_skipping_pruned_checks};
+use warpspec_gen::fixtures::{gpu, gpu_probe};
+use warpspec_lir::{Dialect, ModelMeta};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -18,10 +19,6 @@ fn root() -> PathBuf {
 
 fn host_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host")
-}
-
-fn model(name: &str) -> String {
-    std::fs::read_to_string(root().join(format!("model/gen/{name}.rs"))).expect("read the model")
 }
 
 /// Init's states and the host BFS, after the model
@@ -65,16 +62,9 @@ fn cuda_tu(code: &str, meta: &ModelMeta) -> String {
 /// The translation unit of `d`'s walks (cuda/cu/sim.cuh, or metal/msl/sim.metal's behind the
 /// MSL shim) over the model `src`, built for the host, which walks `traces` behaviors of at
 /// most `depth` steps from `seed`
-fn sim_tu(
-    src: &str,
-    name: &str,
-    d: Dialect,
-    traces: u64,
-    depth: u64,
-    seed: u64,
-) -> (String, ModelMeta) {
+fn sim_tu(name: &str, d: Dialect, traces: u64, depth: u64, seed: u64) -> (String, ModelMeta) {
     // the walks check the states the CONSTRAINT prunes, as the CPU's do
-    let low = lower_model(src, name, d).unwrap_or_else(|b| panic!("{name}: {b}"));
+    let low = gpu(name, d).unwrap_or_else(|e| panic!("{name}: {e}"));
     let meta = low.meta;
     let words = meta.words as u64;
     let init: Vec<String> = meta.init.iter().map(|w| format!("{w}ull")).collect();
@@ -182,11 +172,10 @@ fn build_run(tag: &str, tu: &str, flags: &[&str]) -> Result<String, String> {
 /// on pruned states where both dialects keep them, else (Metal's liveness pass refuses them)
 /// without, so both search the same way
 fn lowering(name: &str, d: Dialect) -> Result<warpspec_lir::Lowered, String> {
-    let src = model(name);
-    let low = if lower_model(&src, name, Dialect::Msl).is_ok() {
-        lower_model(&src, name, d)
+    let low = if gpu(name, Dialect::Msl).is_ok() {
+        gpu(name, d)
     } else {
-        lower_model_skipping_pruned_checks(&src, name, d)
+        gpu_probe(name, d)
     };
     low.map_err(|b| format!("{name}: {b}"))
 }
@@ -240,7 +229,7 @@ fn cuda_stops_where_tlc_does_on_the_host() {
         cuda_search("trace_deadlock").unwrap(),
         line(7, 8, 3, "deadlock", 0)
     );
-    let low = lower_model(&model("trace_values"), "trace_values", Dialect::Cuda).unwrap();
+    let low = gpu("trace_values", Dialect::Cuda).unwrap();
     // invariants_hold numbers the cfg's invariants from 1
     let code = 1 + low
         .meta
@@ -262,7 +251,7 @@ fn cuda_stops_where_tlc_does_on_the_host() {
 fn pruned_states_fail_their_checks_on_the_host() {
     for dialect in [Dialect::Cuda, Dialect::Msl] {
         let search = |name: &str| {
-            let low = lower_model(&model(name), name, dialect).unwrap_or_else(|b| panic!("{b}"));
+            let low = gpu(name, dialect).unwrap_or_else(|b| panic!("{b}"));
             assert!(low.meta.pruned.codes().is_some(), "{name}");
             let (tu, flags): (String, &[&str]) = match dialect {
                 Dialect::Cuda => (cuda_tu(&low.code, &low.meta), &[]),
@@ -283,8 +272,7 @@ fn pruned_states_fail_their_checks_on_the_host() {
             "{dialect:?}"
         );
         // the same models with those checks left out pass
-        let low = lower_model_skipping_pruned_checks(&model("trace_pruned"), "p", dialect)
-            .expect("lowers");
+        let low = gpu_probe("trace_pruned", dialect).expect("lowers");
         assert!(!low.code.contains("sink.pruned"), "{dialect:?}");
     }
 }
@@ -296,7 +284,7 @@ fn pruned_states_fail_their_checks_on_the_host() {
 fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
     let sanitize = ["-fsanitize=undefined,address", "-fno-sanitize-recover=all"];
     let run = |name: &str, traces, depth, seed| {
-        let (tu, meta) = sim_tu(&model(name), name, Dialect::Cuda, traces, depth, seed);
+        let (tu, meta) = sim_tu(name, Dialect::Cuda, traces, depth, seed);
         let out =
             build_run(&format!("{name}.sim"), &tu, &sanitize).unwrap_or_else(|e| panic!("{e}"));
         let v: serde_json::Value =
@@ -368,10 +356,8 @@ fn cuda_simulates_the_cpu_s_behaviors_on_the_host() {
 /// match the CUDA walks on the CPU's seeded counts
 #[test]
 fn simulation_stops_on_a_pruned_branch_s_first_copy_on_the_host() {
-    let src = std::fs::read_to_string(root().join("crates/ptx/fixtures/sim_pruned_copies.rs"))
-        .expect("the fixture");
     for d in [Dialect::Cuda, Dialect::Msl] {
-        let (tu, meta) = sim_tu(&src, "sim_pruned_copies", d, 1, 2, 1);
+        let (tu, meta) = sim_tu("sim_pruned_copies", d, 1, 2, 1);
         let flags: &[&str] = match d {
             Dialect::Cuda => &[],
             Dialect::Msl => &["-fsigned-char"],
@@ -398,7 +384,7 @@ fn simulation_stops_on_a_pruned_branch_s_first_copy_on_the_host() {
     for (name, traces, depth, seed) in [("trace_diehard", 2000, 30, 7), ("trace_pruned", 50, 10, 7)]
     {
         let walk = |d| {
-            let (tu, _) = sim_tu(&model(name), name, d, traces, depth, seed);
+            let (tu, _) = sim_tu(name, d, traces, depth, seed);
             let flags: &[&str] = if d == Dialect::Msl {
                 &["-fsigned-char"]
             } else {

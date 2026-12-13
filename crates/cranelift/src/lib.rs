@@ -707,27 +707,7 @@ pub struct CompiledModel {
     compile_time: Duration,
 }
 
-fn lower(src: &str) -> Result<Module, Error> {
-    warpspec_lir::lower(src).map_err(|e| Error::new("module", e.to_string()))
-}
-
-fn lower_checking_pruned(src: &str) -> Result<Module, Error> {
-    warpspec_lir::rust::lower_checking_pruned(src).map_err(|e| Error::new("module", e.to_string()))
-}
-
 impl CompiledModel {
-    /// Lowers the generated model `src` (model/gen/*.rs) with the checks TLC makes on the
-    /// states CONSTRAINT or ACTION_CONSTRAINT prunes, and compiles it
-    pub fn from_source(src: &str) -> Result<Self, Error> {
-        Self::compile(&lower_checking_pruned(src)?)
-    }
-
-    /// [`Self::from_source`] for a model that may check pruned states, leaving those checks out,
-    /// as [`Self::compile_skipping_pruned_checks`] does
-    pub fn from_source_skipping_pruned_checks(src: &str) -> Result<Self, Error> {
-        Self::compile_skipping_pruned_checks(&lower(src)?)
-    }
-
     /// Compiles `m`'s entry points. A model that checks the states CONSTRAINT or
     /// ACTION_CONSTRAINT prunes (`Meta::pruned_checks`) is refused unless it was lowered with
     /// those checks (`Meta::pruned_lowered`): without them a search on the code would pass a
@@ -748,7 +728,7 @@ impl CompiledModel {
             return Err(Error::new(
                 "module",
                 "the module was lowered without the checks TLC makes on the states CONSTRAINT or \
-                 ACTION_CONSTRAINT prunes; lower it with warpspec_lir::rust::lower_checking_pruned",
+                 ACTION_CONSTRAINT prunes; include the pruned checks",
             ));
         }
         Self::compile_skipping_pruned_checks_with(m, hosts)
@@ -864,7 +844,7 @@ impl ModelImage {
             return Err(Error::new(
                 "module",
                 "the module was lowered without the checks TLC makes on the states CONSTRAINT or \
-                 ACTION_CONSTRAINT prunes; lower it with warpspec_lir::rust::lower_checking_pruned",
+                 ACTION_CONSTRAINT prunes; include the pruned checks",
             ));
         }
         Self::compile_skipping_pruned_checks(m, runtime)

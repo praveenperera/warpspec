@@ -1,14 +1,4 @@
-//! A lowered model as a file holds it: the generator writes the module it lowered the model
-//! to for the CPU (`--emit-lir`, `model.lir`), its liveness atoms and tables and its pruned
-//! states' decoders included, and the CPU JIT loads it rather than parsing the generated Rust
-//! again, which took most of a small spec's check and most of a warm check of a large one
-//!
-//! The file names the IR it holds by [`format`], a hash of the source that defines the IR's
-//! types, so a file another build of this crate wrote reads only when its IR is this one's, and
-//! the generated Rust it was lowered from by that source's SHA-256, so a file beside another
-//! model's Rust never stands in for it; a reader that gets an error lowers the Rust model instead.
-//! A model whose values are interned carries its arena's seed ([`Intern`]) with the code, so
-//! the JIT seeds the same handles without reading the Rust model's tables
+//! Serialized typed modules bound to the companion Rust output by SHA-256
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,7 +35,7 @@ struct Out<'a> {
     consts: &'a [Const],
     funcs: &'a [Func],
     meta: &'a Meta,
-    live: Option<LiveOut<'a>>,
+    live: WireLive<LiveOut<'a>, &'a str>,
     pruned_trace: Option<&'a Result<PrunedTrace, String>>,
     intern: Option<&'a Intern>,
 }
@@ -60,6 +50,13 @@ struct LiveOut<'a> {
     tables: &'a BTreeMap<String, Table>,
 }
 
+#[derive(Serialize, Deserialize)]
+enum WireLive<T, S> {
+    Off,
+    Unsupported(S),
+    Lowered(T),
+}
+
 #[derive(Deserialize)]
 struct In {
     format: String,
@@ -67,7 +64,7 @@ struct In {
     consts: Vec<Const>,
     funcs: Vec<Func>,
     meta: Meta,
-    live: Option<LiveIn>,
+    live: WireLive<LiveIn, String>,
     pruned_trace: Option<Result<PrunedTrace, String>>,
     intern: Option<Intern>,
 }
@@ -84,31 +81,16 @@ struct LiveIn {
 /// text), for keying caches on typed IR directly.
 pub fn module_digest(module: &Module) -> Result<String, String> {
     #[derive(Serialize)]
-    enum LiveDigest<'a> {
-        Off,
-        Unsupported(&'a str),
-        Lowered(LiveOut<'a>),
-    }
-    #[derive(Serialize)]
     struct DigestOut<'a> {
         format: String,
         consts: &'a [Const],
         funcs: &'a [Func],
         meta: &'a Meta,
-        live: LiveDigest<'a>,
+        live: WireLive<LiveOut<'a>, &'a str>,
         pruned_trace: Option<&'a Result<PrunedTrace, String>>,
         intern: Option<&'a Intern>,
     }
-    let live = match &module.live {
-        Liveness::Off => LiveDigest::Off,
-        Liveness::Unsupported(why) => LiveDigest::Unsupported(why),
-        Liveness::Lowered(l) => LiveDigest::Lowered(LiveOut {
-            state_atoms: l.state_atoms,
-            step_atoms: l.step_atoms,
-            funcs: &l.funcs,
-            tables: &l.tables,
-        }),
-    };
+    let live = wire_live(module);
     let out = DigestOut {
         format: format(),
         consts: &module.consts,
@@ -125,36 +107,35 @@ pub fn module_digest(module: &Module) -> Result<String, String> {
         .collect())
 }
 
-/// The file's text for `module`, lowered from the generated Rust `src`, or `None` for a module
-/// whose liveness atoms did not lower, which a reader must lower again to learn why
-pub fn to_string(module: &Module, src: &str) -> Option<String> {
-    let live = match &module.live {
-        Liveness::Off => None,
-        Liveness::Lowered(l) => Some(LiveOut {
+fn wire_live(module: &Module) -> WireLive<LiveOut<'_>, &str> {
+    match &module.live {
+        Liveness::Off => WireLive::Off,
+        Liveness::Unsupported(why) => WireLive::Unsupported(why),
+        Liveness::Lowered(l) => WireLive::Lowered(LiveOut {
             state_atoms: l.state_atoms,
             step_atoms: l.step_atoms,
             funcs: &l.funcs,
             tables: &l.tables,
         }),
-        Liveness::Unsupported(_) => return None,
-    };
+    }
+}
+
+/// Serialize the typed module with its companion output identity
+pub fn to_string(module: &Module, src: &str) -> Result<String, serde_json::Error> {
     let out = Out {
         format: format(),
         source: source_digest(src),
         consts: &module.consts,
         funcs: &module.funcs,
         meta: &module.meta,
-        live,
+        live: wire_live(module),
         pruned_trace: module.pruned_trace.as_ref(),
         intern: module.intern.as_ref(),
     };
-    serde_json::to_string(&out).ok()
+    serde_json::to_string(&out)
 }
 
-/// The module a file's `text` holds for the generated Rust `src`, or why it cannot be read:
-/// another build's IR, a lowering of other Rust, or text that is not such a file. Reading
-/// recurses as deeply as the module's expressions nest, as lowering `src` does, so it needs
-/// the stack lowering that model takes
+/// Decode a module only when its format and companion output match
 pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
     // a set copied member by member between two universes ORs up to 64 terms, which nest past
     // serde_json's default limit of 128 levels
@@ -177,15 +158,25 @@ pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
         consts: wire.consts,
         funcs: wire.funcs,
         meta: wire.meta,
-        live: wire.live.map_or(Liveness::Off, |l| {
-            Liveness::Lowered(Live {
+        live: match wire.live {
+            WireLive::Off => Liveness::Off,
+            WireLive::Unsupported(reason) => Liveness::Unsupported(reason),
+            WireLive::Lowered(l) => Liveness::Lowered(Live {
                 state_atoms: l.state_atoms,
                 step_atoms: l.step_atoms,
                 funcs: l.funcs,
                 tables: l.tables,
-            })
-        }),
+            }),
+        },
         pruned_trace: wire.pruned_trace,
         intern: wire.intern,
     })
+}
+
+/// Read the GPU module next to the companion Rust file
+pub fn read_gpu(path: &std::path::Path) -> Result<Module, String> {
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))
+    };
+    from_str(&read(&path.with_extension("gpu.lir"))?, &read(path)?)
 }

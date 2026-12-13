@@ -6,7 +6,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::Path;
 
 use warpspec_cuda::live::{self, Arg, Device, LiveError, Options, Verdict};
 use warpspec_cuda::search::Totals;
@@ -81,20 +80,11 @@ unsafe impl Device for Sim<'_> {
     }
 }
 
-/// model/gen's `name`, or ptx/fixtures' when model/gen has none
-fn source(name: &str) -> String {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = here.join(format!("../../model/gen/{name}.rs"));
-    let path = if path.exists() {
-        path
-    } else {
-        here.join(format!("../ptx/fixtures/{name}.rs"))
-    };
-    std::fs::read_to_string(&path).expect("read the model")
-}
+use warpspec_gen::fixtures::module as source;
+use warpspec_lir::ir::Module;
 
-fn lowered(name: &str, src: &str) -> Model {
-    let low = warpspec_lir::lower_model(src, name, Dialect::Cuda)
+fn lowered(name: &str, src: &Module) -> Model {
+    let low = warpspec_lir::lower_module(src.clone(), name, Dialect::Cuda)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(low.live_off, None, "{name}");
     assert!(
@@ -153,9 +143,8 @@ impl interp::Sink for Rec {
 /// The safety search's counts, as the interpreter runs the model: TLC's totals, and the
 /// steps Next generated past Init. It stops after a level where computing a successor failed,
 /// as the safety search stops on the spec
-fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
-    let m = warpspec_lir::lower(src).expect("the module");
-    let it = Interp::new(&m).expect("an interpreter");
+fn safety(meta: &ModelMeta, src: &Module) -> (Totals, u64) {
+    let it = Interp::new(src).expect("an interpreter");
     let w = meta.words;
     let mut seen = HashSet::new();
     let mut level: Vec<Vec<u64>> = meta
@@ -198,7 +187,7 @@ fn safety(meta: &ModelMeta, src: &str) -> (Totals, u64) {
 
 /// The safety search, then the liveness pass sized by it on `dev`, checking deadlock as the
 /// cfg says
-fn check_on<D: Device>(dev: &D, name: &str, model: &Model, src: &str) -> live::Outcome {
+fn check_on<D: Device>(dev: &D, name: &str, model: &Model, src: &Module) -> live::Outcome {
     check_on_with(dev, name, model, src, model.meta.check_deadlock)
 }
 
@@ -206,7 +195,7 @@ fn check_on_with<D: Device>(
     dev: &D,
     name: &str,
     model: &Model,
-    src: &str,
+    src: &Module,
     deadlock: bool,
 ) -> live::Outcome {
     let (pre, edges) = safety(&model.meta, src);
@@ -236,7 +225,7 @@ fn check(name: &str) -> live::Outcome {
 fn check_with(name: &str, deadlock: Option<bool>) -> live::Outcome {
     let src = source(name);
     let model = lowered(name, &src);
-    let m = warpspec_lir::lower(&src).expect("the module");
+    let m = src.clone();
     let prog = Program::live(&m, Target::new(89).expect("sm_89"))
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let sim = Sim(RefCell::new(prog.machine()));
@@ -540,7 +529,7 @@ fn launch_parameter_counts_are_the_kernels() {
 /// `live_step` of `name` through the LIR interpreter, on the step `s -> t` Next generated:
 /// its code and its atom bits
 fn interp_step(name: &str, s: u64, t: u64) -> (Value, Vec<Value>) {
-    let m = warpspec_lir::lower(&source(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let m = source(name);
     let warpspec_lir::ir::Liveness::Lowered(l) = &m.live else {
         panic!("{name}: no lowered liveness pass");
     };
@@ -603,11 +592,9 @@ fn an_atom_tlc_evaluates_on_expansion_is_the_cpus_to_order() {
 #[test]
 fn init_order_and_initial_properties_match_tlc() {
     let run_fixture = |name: &str| {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../ptx/fixtures/live/{name}.rs"));
-        let src = std::fs::read_to_string(&path).expect("read fixture");
+        let src = source(name);
         let model = lowered(name, &src);
-        let m = warpspec_lir::lower(&src).expect("the module");
+        let m = src;
         let prog = Program::live(&m, Target::new(89).expect("sm_89"))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let sim = Sim(RefCell::new(prog.machine()));
@@ -663,7 +650,10 @@ fn init_order_and_initial_properties_match_tlc() {
     // PropCounts: x = 1, Init's second state, is the first P's initial predicate is false on,
     // so CUDA liveness reports TLC's cutoff counts (2 generated, 2 distinct, depth 1)
     let prop_counts = run_fixture("prop_counts");
-    assert_eq!(prop_counts.verdict, Verdict::InitialViolated("P".into()));
+    assert_eq!(
+        prop_counts.verdict,
+        Verdict::InitialViolated("line 6, col 7 to line 6, col 11 of module PropCounts".into())
+    );
     assert_eq!(
         (
             prop_counts.totals.gen_all,
@@ -675,11 +665,7 @@ fn init_order_and_initial_properties_match_tlc() {
 
     // PropPruned: CUDA liveness refuses models whose CONSTRAINT prunes states checked against
     // PROPERTIES, routing them to the CPU liveness pass instead
-    let prop_pruned = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/live/prop_pruned.rs"),
-    )
-    .expect("read prop_pruned");
-    let err = warpspec_lir::lower_model(&prop_pruned, "prop_pruned", Dialect::Cuda)
+    let err = warpspec_gen::fixtures::gpu("prop_pruned", Dialect::Cuda)
         .expect_err("GPU lowering refuses pruned property checks");
     assert_eq!(err.kind, warpspec_lir::gpu::Kind::PrunedChecks);
 

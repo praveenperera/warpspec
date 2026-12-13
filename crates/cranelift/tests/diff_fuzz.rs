@@ -21,7 +21,7 @@ mod curated;
 #[path = "../../lir/tests/diff_fuzz/random.rs"]
 mod random;
 
-use case::{Case, PRELUDE, Ret, rust_name};
+use case::Case;
 use warpspec_cranelift::compile_functions;
 use warpspec_lir::interp::{Interp, Value};
 
@@ -46,31 +46,32 @@ fn row_words(c: &Case) -> usize {
     (2 * c.params.len()).max(1)
 }
 
-/// The wrapper of case `c`, over its arguments' halves
-fn wrapper(c: &Case) -> String {
-    let args: Vec<String> = c
-        .params
-        .iter()
-        .enumerate()
-        .map(|(j, p)| {
-            format!(
-                "(((r[{}] as u128) << 64 | r[{}] as u128) as {})",
-                2 * j,
-                2 * j + 1,
-                rust_name(*p)
-            )
-        })
-        .collect();
-    let bits = match c.ret {
-        Ret::Int(i) if i.signed() => "v as i128 as u128",
-        _ => "v as u128",
+/// Adapt the packed input and result halves to a typed scalar function
+fn wrapper(m: &mut warpspec_lir::build::ModuleBuilder, c: &Case) {
+    use warpspec_lir::{
+        build::{StagedArg as Arg, StagedVal as V},
+        ir::{Int, Pass, Ty},
     };
-    format!(
-        "fn x_{name}(r: &[u64; {k}], out: &mut [u64; 2]) {{\n    let v = {name}({args});\n    let b = {bits};\n    out[0] = (b >> 64) as u64;\n    out[1] = b as u64;\n}}\n",
-        name = c.name,
-        k = row_words(c),
-        args = args.join(", "),
-    )
+    let words = |n| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
+    m.func(format!("x_{}", c.name), Ty::Unit, false, |f| {
+        let r = f.param("r", words(row_words(c) as u64), Pass::Ref)?;
+        let out = f.param("out", words(2), Pass::RefMut)?;
+        let mut b = f.body();
+        let mut args = vec![];
+        for (i, t) in c.params.iter().enumerate() {
+            let word = |n| r.get().index(V::u64(n))?.cast(Int::U128);
+            let hi = word(2 * i as u64)?.shift_left(V::u32(64))?;
+            args.push(Arg::value(hi.bit_or(word(2 * i as u64 + 1)?)?.cast(*t)?));
+        }
+        let result = b.let_val("bits", b.call(&c.name, args)?.cast(Int::U128)?)?;
+        b.assign(
+            out.place().index(V::u64(0))?,
+            result.get().shift_right(V::u32(64))?.cast(Int::U64)?,
+        )?;
+        b.assign(out.place().index(V::u64(1))?, result.get().cast(Int::U64)?)?;
+        b.ret_unit()
+    })
+    .unwrap();
 }
 
 /// A row's arguments as their 64-bit halves
@@ -88,14 +89,11 @@ fn halves(c: &Case, row: &[i128]) -> Vec<u64> {
 
 /// Compiles one batch with Cranelift and gives every disagreement with the interpreter
 fn differ(cases: &[Case]) -> Vec<String> {
-    let mut src = String::from(PRELUDE);
+    let mut builder = case::builder(cases);
     for c in cases {
-        src.push('\n');
-        src.push_str(&c.src);
-        src.push('\n');
-        src.push_str(&wrapper(c));
+        wrapper(&mut builder, c);
     }
-    let m = warpspec_lir::lower(&src).unwrap_or_else(|e| panic!("the cases do not lower: {e}"));
+    let m = builder.finish().unwrap();
     let it = Interp::new(&m).expect("the module's constants evaluate");
     let mut bad = Vec::new();
     let names = exports(cases);

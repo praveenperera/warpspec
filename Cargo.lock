@@ -1475,6 +1475,7 @@ dependencies = [
  "libc",
  "serde_json",
  "warpspec-abi",
+ "warpspec-gen",
  "warpspec-intern",
  "warpspec-lir",
  "windows-sys",
@@ -1490,6 +1491,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "warpspec-cachefile",
+ "warpspec-gen",
  "warpspec-gpu",
  "warpspec-lir",
  "warpspec-ptx",
@@ -1511,6 +1513,7 @@ dependencies = [
  "warpspec-intern",
  "warpspec-lir",
  "warpspec-modules",
+ "warpspec-ptx",
  "warpspec-sema",
  "warpspec-syntax",
  "warpspec-tableau",
@@ -1569,12 +1572,11 @@ dependencies = [
 name = "warpspec-lir"
 version = "0.4.0"
 dependencies = [
- "quote",
  "serde",
  "serde_json",
  "sha2",
- "syn 2.0.119",
  "warpspec-abi",
+ "warpspec-gen",
 ]
 
 [[package]]
@@ -1589,6 +1591,7 @@ dependencies = [
  "sha2",
  "warpspec-abi",
  "warpspec-cachefile",
+ "warpspec-gen",
  "warpspec-gpu",
  "warpspec-lir",
  "warpspec-store",
@@ -1616,6 +1619,7 @@ name = "warpspec-ptx"
 version = "0.4.0"
 dependencies = [
  "warpspec-abi",
+ "warpspec-gen",
  "warpspec-lir",
 ]
 

@@ -20,7 +20,7 @@ fn initial(f: InitFail) -> R<u32> {
     Ok(tag | index(at)? | if error { abi::INV_EVAL_ERROR } else { 0 })
 }
 
-fn visit(c: &CV, out: &mut Vec<Op>) {
+pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
     match c {
         CV::Int(x) => out.push(Op::Int(*x)),
         CV::Bool(x) => out.push(Op::Bool(*x)),
@@ -77,6 +77,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64, depth: u64) 
             trace.init.push(((j, i), ops));
         }
     }
+    super::decoder::build(m, words, depth, &mut trace)?;
     out.set_pruned_trace(Ok(trace));
     out.func("pruned", U32, false, |f| {
         let s = f.param("s", array(words), Pass::Ref)?;

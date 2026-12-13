@@ -11,11 +11,11 @@ build = "build.rs"
 
 [dependencies]
 warpspec-abi = { workspace = true }
-quote = "1"
 serde = { version = "1", features = ["derive"] }
 # the IR nests as deeply as a model's expressions, past serde_json's default of 128 levels
 serde_json = { version = "1", features = ["unbounded_depth"] }
-# a lowered model file names the generated Rust it was lowered from by its SHA-256
+# a module file identifies its companion output by SHA-256
 sha2 = "0.10"
-syn = { version = "2", features = ["full", "visit-mut"] }
 
+[dev-dependencies]
+warpspec-gen = { workspace = true, features = ["fixtures"] }

@@ -2,7 +2,6 @@
 //! emitter, and CUDA emitter preserve TLC's initial generation count, repeated successors,
 //! operand-swap first failing successor, and lazy-filter `ENABLED` witness
 
-use std::path::Path;
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int};
@@ -37,15 +36,9 @@ impl Sink for Capture {
     }
 }
 
-fn lazy_union_src() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/lazy_union.rs");
-    std::fs::read_to_string(&path).expect("read ptx/fixtures/lazy_union.rs")
-}
-
 #[test]
 fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
-    let src = lazy_union_src();
-    let m = warpspec_lir::lower(&src).expect("lowers to LIR");
+    let m = warpspec_gen::fixtures::module("lazy_union");
 
     // Init: {<<0,0>>, <<2,2>>} \cup ((0..0) \X (0..0)) generates 3 initial states, 2 distinct
     assert_eq!(m.meta.init_generated, 3);
@@ -112,25 +105,16 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
 
     // Both GPU dialects (MSL for Metal, CUDA C++ for NVRTC) lower and keep init_generated = 3
     for dialect in [Dialect::Msl, Dialect::Cuda] {
-        let low = warpspec_lir::lower_model(&src, "LazyUnion", dialect)
+        let low = warpspec_lir::lower_module(m.clone(), "LazyUnion", dialect)
             .unwrap_or_else(|e| panic!("{dialect:?}: {}", e.reason));
         assert_eq!(low.meta.init_generated, 3, "{dialect:?}");
         assert_eq!(low.meta.init, [0, 66], "{dialect:?}");
     }
 }
 
-fn pruned_cup_src() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/pruned_cup.rs");
-    std::fs::read_to_string(&path).expect("read ptx/fixtures/pruned_cup.rs")
-}
-
-/// TLC 2026.11.28 on ptx/fixtures/PrunedCup.tla: 4 generated, 2 distinct, depth 2, exit 0.
-/// The CONSTRAINT prunes `Lazy \cup {}` and `{} \cup Lazy` before their fingerprints would
-/// list the lazy intersection, so neither raises its error, and only `Kept`'s x = 2 is kept
 #[test]
 fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
-    let src = pruned_cup_src();
-    let m = warpspec_lir::lower(&src).expect("lowers to LIR");
+    let m = warpspec_gen::fixtures::module("pruned_cup");
     assert_eq!(m.meta.init_generated, 1);
     assert_eq!(m.meta.init, [0]);
 
@@ -158,7 +142,7 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
     assert_eq!(cap.kept, [2]);
 
     for dialect in [Dialect::Msl, Dialect::Cuda] {
-        let low = warpspec_lir::lower_model(&src, "PrunedCup", dialect)
+        let low = warpspec_lir::lower_module(m.clone(), "PrunedCup", dialect)
             .unwrap_or_else(|e| panic!("{dialect:?}: {}", e.reason));
         assert_eq!(low.meta.init_generated, 1, "{dialect:?}");
         assert_eq!(low.meta.init, [0], "{dialect:?}");

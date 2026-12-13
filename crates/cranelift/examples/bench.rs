@@ -214,10 +214,8 @@ fn fastest<T: PartialEq + std::fmt::Debug>(runs: usize, mut f: impl FnMut() -> T
 }
 
 fn run<R: Model>(name: &str, rustc: &R, runs: usize) {
-    let path = format!("{}/../../model/gen/{name}.rs", env!("CARGO_MANIFEST_DIR"));
-    let src = std::fs::read_to_string(&path).expect("read the model");
     let start = Instant::now();
-    let module = warpspec_lir::lower(&src).expect("lowers");
+    let module = warpspec_gen::fixtures::probe(name);
     let lower_ms = start.elapsed().as_secs_f64() * 1e3;
     let jit = CompiledModel::compile_skipping_pruned_checks(&module)
         .unwrap_or_else(|e| panic!("{name}: {e}"));

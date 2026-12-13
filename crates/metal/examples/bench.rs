@@ -5,7 +5,6 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use std::path::Path;
     use warpspec_lir::Dialect;
     use warpspec_metal::Model;
     use warpspec_metal::bfs::{self, Options};
@@ -25,9 +24,7 @@ fn main() {
         progress: None,
     };
     let runs = arg(4, 3);
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../model/gen/{name}.rs"));
-    let src = std::fs::read_to_string(&path).expect("read the model");
-    let low = warpspec_lir::lower_model(&src, name, Dialect::Msl).expect("lower");
+    let low = warpspec_gen::fixtures::gpu(name, Dialect::Msl).expect("lower");
     let model = Model {
         meta: low.meta,
         msl: low.code,

@@ -1,19 +1,23 @@
 # Staged model lowering
 
-The CLI still uses the generated Rust model. The library can also lower a staged model
-directly to LIR without writing a file or running its effects.
+The generator stages the specification and configuration once. It produces Rust for
+the rustc runner and builds a typed module directly for the interpreter, Cranelift,
+Metal and CUDA. A backend never needs to parse generated Rust.
 
-- `direct_lir::lower` matches `warpspec_lir::lower`. Both mark omitted checks on
-  states that constraints discard. A checker must not use that result for a verdict
-  when `meta.pruned_checks` is true.
-- `direct_lir::lower_checking_pruned` retains those checks, the original positions of
-  discarded initial states, and the visitor operations for their values. It does not
-  provide a decoder for discarded successors.
+- `direct_lir::lower` keeps the checks on states that constraints discard. It keeps
+  the original positions of discarded initial states and the visitor operations
+  that decode a discarded successor from its parent, slot and family cursor.
+- `direct_lir::lower_skipping_pruned_checks` is for probes only. Verdict backends
+  reject a module that omits required checks.
 - Runtime calls require a CPU host. An interpreter sink can implement `runtime` to
   supply the calls. Without that hook, the interpreter returns an error on the first call.
 
-Run the backend comparisons with
-`cargo test --locked -p warpspec-gen --test direct_lir_parity`.
-To compare all same-name regression pairs, add `regression_corpus -- --ignored --nocapture`.
-The corpus test compares metadata, arena seeds, and calls on the first initial state.
-It reports staging failures separately from refusals by either lowering.
+`--emit-lir model.lir` writes the optimized CPU module and `model.json`.
+`--emit-msl model.metal` or `--emit-cuda model.cu` writes the kernel source,
+`model.json` and `model.gpu.lir`. The GPU module supplies direct PTX and trace
+decoding. Each module includes the digest of its companion Rust output.
+
+Run `cargo test --locked -p warpspec-gen --test direct_lir_parity` to compare
+raw and optimized execution. Add `regression_corpus -- --ignored --nocapture`
+to check all same-name regression pairs. Staging failures and lowering refusals
+are reported separately.

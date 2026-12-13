@@ -7,38 +7,29 @@ use warpspec_cranelift::{CompiledModel, StateBuf};
 /// More than the 64 states a fresh buffer holds, so the code grows it twice
 const FANOUT: u64 = 200;
 
-/// A model whose state 0 generates `0, 1, ..., FANOUT - 1`, each a successor of its own
-fn src() -> String {
-    let emits: String = (0..FANOUT)
-        .map(|k| format!("        sink.generated();\n        sink.emit(&[s[0] + {k}]);\n"))
-        .collect();
-    format!(
-        r#"
-pub const W: usize = 1;
-pub const CHECK_DEADLOCK: bool = false;
-pub const INIT_GENERATED: u64 = 0;
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-pub type State = [u64; W];
-pub trait Sink {{
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
-}}
-pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {{
-    if s[0] == 0 {{
-{emits}        return {FANOUT};
-    }}
-    0
-}}
-pub fn invariants_hold(s: &State) -> u32 {{
-    0
-}}
-pub fn fingerprint(s: &State) -> u64 {{
-    s[0]
-}}
-"#
-    )
+fn fanout() -> warpspec_lir::ir::Module {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Int, Pass, Ty},
+    };
+    let mut m = warpspec_gen::fixtures::width(1);
+    let mut b = ModuleBuilder::new();
+    b.set_init(1, vec![0], 1);
+    b.func("successors", Ty::Int(Int::U32), true, |f| {
+        let s = f.param("s", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
+        let mut b = f.body();
+        let x = s.get().index(V::u64(0))?;
+        b.guard(x.clone().eq(V::u64(0))?, |b| b.ret(V::u32(0)))?;
+        for i in 0..FANOUT {
+            b.sink_generated()?;
+            b.sink_emit(V::fill(x.clone().wrapping_add(V::u64(i))?, 1))?;
+        }
+        b.ret(V::u32(FANOUT as u32))
+    })
+    .unwrap();
+    *m.funcs.iter_mut().find(|f| f.name == "successors").unwrap() =
+        b.finish().unwrap().funcs.remove(0);
+    m
 }
 
 /// The states in `buf`, as their one word
@@ -48,7 +39,7 @@ fn states(buf: &StateBuf) -> Vec<u64> {
 
 #[test]
 fn a_wide_fanout_grows_the_buffer() {
-    let m = warpspec_lir::lower(&src()).expect("lowers");
+    let m = fanout();
     let want: Vec<u64> = (0..FANOUT).collect();
     let model = CompiledModel::compile(&m).unwrap_or_else(|e| panic!("{e}"));
     let mut buf = StateBuf::new(1);

@@ -10,12 +10,10 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn model(name: &str) -> String {
-    std::fs::read_to_string(root().join(format!("model/gen/{name}.rs"))).expect("read the model")
-}
+use warpspec_gen::fixtures::module as model;
 
 fn compile(name: &str) -> CompiledModel {
-    CompiledModel::from_source_skipping_pruned_checks(&model(name))
+    CompiledModel::compile_skipping_pruned_checks(&warpspec_gen::fixtures::probe(name))
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
@@ -51,7 +49,7 @@ fn every_model_compiles() {
     assert!(names.len() >= 38, "{names:?}");
     let mut failed = Vec::new();
     for name in &names {
-        match CompiledModel::from_source_skipping_pruned_checks(&model(name)) {
+        match CompiledModel::compile_skipping_pruned_checks(&warpspec_gen::fixtures::probe(name)) {
             Ok(m) => eprintln!("{name}: {:.1} ms", m.compile_time().as_secs_f64() * 1e3),
             Err(e) => failed.push(format!("{name}: {e}")),
         }
@@ -294,7 +292,7 @@ macro_rules! rustc_step {
 /// successors, overflows and failed pruned checks as the rustc build from every reachable state,
 /// and the same `INIT_PRUNED`
 fn pruned_checks_match(name: &str, (rustc, init, init_pruned): RustcBuild) {
-    let m = CompiledModel::from_source(&model(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let m = CompiledModel::compile(&model(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert!(m.meta().pruned_checks && m.meta().pruned_lowered, "{name}");
     assert_eq!(m.meta().init_pruned, init_pruned, "{name}");
     let w = m.words();
@@ -338,17 +336,17 @@ fn pruned_state_checks_match_rustc() {
     pruned_checks_match("pruned_seq_guard_elem", rustc_step!(pruned_seq_guard_elem));
     pruned_checks_match("spill_all_pruned", rustc_step!(spill_all_pruned));
     // the search stops on Inv at pruned x = 4, and at the pruned initial state x = 3
-    let m = CompiledModel::from_source(&model("trace_pruned")).expect("compiles");
+    let m = CompiledModel::compile(&model("trace_pruned")).expect("compiles");
     assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
-    let m = CompiledModel::from_source(&model("trace_pruned_init")).expect("compiles");
+    let m = CompiledModel::compile(&model("trace_pruned_init")).expect("compiles");
     assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)));
-    let module = warpspec_lir::lower(&model("trace_pruned")).expect("lowers");
+    let module = warpspec_gen::fixtures::probe("trace_pruned");
     let err = CompiledModel::compile(&module)
         .err()
         .expect("pruned checks refused");
     assert!(err.reason.contains("lowered without the checks"), "{err}");
     assert!(CompiledModel::compile_skipping_pruned_checks(&module).is_ok());
-    assert!(CompiledModel::from_source(&model("trace_diehard")).is_ok());
+    assert!(CompiledModel::compile(&model("trace_diehard")).is_ok());
 }
 
 /// `invariant_failed` checks one invariant alone: ContinueAll's initial state fails both of
@@ -367,11 +365,7 @@ fn each_invariant_is_checked_alone() {
 /// (`init_at`), reporting invariant B (code 2) at x = 0 before invariant A (code 1) at x = 1
 #[test]
 fn bfs_search_respects_init_at_order() {
-    let fixture = |name: &str| {
-        let src = std::fs::read_to_string(root().join(format!("crates/ptx/fixtures/{name}.rs")))
-            .expect("read fixture");
-        CompiledModel::from_source(&src).expect("compile fixture")
-    };
+    let fixture = |name: &str| CompiledModel::compile(&model(name)).expect("compile fixture");
     let kept = fixture("init_order_gpu");
     assert_eq!(bfs::search(&kept).stop, Some(Stop::Invariant(2)));
 

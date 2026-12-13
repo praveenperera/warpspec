@@ -15,7 +15,7 @@ pub trait ArenaHost {
     fn visit(&self, h: u32, out: &mut Vec<VisitOp>) -> Result<(), String>;
 }
 
-/// A model's pruned-state decoders, lowered with `rust::lower_checking_pruned`
+/// A model's decoders for discarded states
 pub struct Decoder {
     /// The model's functions with the decoders', which call the model's
     module: Module,

@@ -43,12 +43,7 @@ fn compare(
     limit: usize,
     rust: impl Fn(&[u64]) -> (Edges, Option<(u32, u32, u64, Vec<u64>)>),
 ) -> usize {
-    let src = std::fs::read_to_string(format!(
-        "{}/../../model/gen/{name}.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .expect("read the model");
-    let m = warpspec_lir::lower(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let m = warpspec_gen::fixtures::probe(name);
     let traced = TracedModel::compile(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
     let mut seen: HashSet<Vec<u64>> = init.iter().cloned().collect();
     let mut queue: VecDeque<Vec<u64>> = init.iter().cloned().collect();
@@ -129,8 +124,7 @@ fn overflow_slot_matches_rustc() {
     let init: Vec<Vec<u64>> = trace_overflow::INIT.iter().map(|s| s.to_vec()).collect();
     let n = compare("trace_overflow", &init, 100, rust_edges!(trace_overflow));
     assert_eq!(n, 4, "x = 0 to 3");
-    let m =
-        warpspec_lir::lower(include_str!("../../../model/gen/trace_overflow.rs")).expect("lower");
+    let m = warpspec_gen::fixtures::module("trace_overflow");
     let traced = TracedModel::compile(&m).expect("compile");
     let names = trace_overflow::SLOT_NAMES;
     let at = |x: u64| {
@@ -152,13 +146,7 @@ fn overflow_slot_matches_rustc() {
         )
     );
     // FAULT_UNKNOWN round-trips identically through LIR lowering and Cranelift TracedModel
-    let unk_src = include_str!("../../ptx/fixtures/abi_faults.rs")
-        .replace(
-            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
-            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;\n#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;",
-        )
-        .replace("FAULT_EVAL | FAULT_MODULE;", "FAULT_EVAL | FAULT_UNKNOWN;");
-    let unk_m = warpspec_lir::lower(&unk_src).expect("lower abi_faults with FAULT_UNKNOWN");
+    let unk_m = warpspec_gen::fixtures::unknown_fault();
     let unk_traced = TracedModel::compile(&unk_m).expect("compile abi_faults with FAULT_UNKNOWN");
     let Some(FirstFailure::Overflow { fault, site, .. }) = unk_traced.first_failure(&[3], None)
     else {
@@ -189,8 +177,7 @@ fn pruning_fault_matches_rustc() {
         rust_edges!(trace_constraint_fault),
     );
     assert!(n >= 4, "compared {n} states");
-    let m =
-        warpspec_lir::lower(include_str!("../../ptx/fixtures/pruning_fault.rs")).expect("lower");
+    let m = warpspec_gen::fixtures::module("pruning_fault");
     let traced = TracedModel::compile(&m).expect("compile");
     let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[0], None) else {
         panic!("state constraint fails from x = 0");
@@ -233,7 +220,7 @@ fn pruning_fault_matches_rustc() {
 #[test]
 fn a_value_past_its_encoding_stops_before_pruning() {
     let init: Vec<Vec<u64>> = pruned_wrap::INIT.iter().map(|s| s.to_vec()).collect();
-    let m = warpspec_lir::lower(include_str!("../../ptx/fixtures/pruned_wrap.rs")).expect("lower");
+    let m = warpspec_gen::fixtures::probe("pruned_wrap");
     let traced = TracedModel::compile(&m).expect("compile");
     let want = FirstFailure::Overflow {
         slot: 0,

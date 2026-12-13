@@ -1,8 +1,6 @@
 //! The Metal liveness pass on the checked-in liveness models in model/gen, lowered by
-//! `warpspec_lir::lower_model`, against the CPU pass's verdicts (host/src/liveness.rs)
+//! `warpspec_lir::lower_module`, against the CPU pass's verdicts (host/src/liveness.rs)
 #![cfg(target_os = "macos")]
-
-use std::path::Path;
 
 use warpspec_lir::Dialect;
 use warpspec_metal::bfs::{self, Options};
@@ -10,10 +8,8 @@ use warpspec_metal::live::{self, Verdict};
 use warpspec_metal::{Liveness, Model};
 
 fn lowered(name: &str) -> Model {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../model/gen/{name}.rs"));
-    let src = std::fs::read_to_string(&path).expect("read the model");
-    let low = warpspec_lir::lower_model(&src, name, Dialect::Msl)
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let low =
+        warpspec_gen::fixtures::gpu(name, Dialect::Msl).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(low.live_off, None, "{name}");
     Model {
         meta: low.meta,

@@ -1,7 +1,7 @@
 //! A lowered model for the CPU host drivers' model ABI (host/src/model_abi.rs), which the
 //! Cranelift JIT compiles in-process from the IR, so checking it runs no rustc
 //!
-//! [`lower_cpu`] lowers the generated Rust model and gives the IR with the metadata the drivers
+//! [`lower_cpu_module`] packages the typed module and gives the IR with the metadata the drivers
 //! need, or the blocker that sends the model to the rustc runner: liveness atoms the lowering
 //! cannot translate (the rustc runner runs the Rust atoms, so a liveness check is never
 //! dropped), a state wider than the drivers hold, or invariant flags not at the ABI's bits
@@ -26,15 +26,12 @@ pub struct CpuLowered {
     pub meta: ModelMeta,
 }
 
-/// Lowers the generator's Rust model `src`, named `name` in reports, for the CPU host drivers,
-/// or gives what keeps it off them
-pub fn lower_cpu(src: &str, name: &str) -> Result<CpuLowered, Blocker> {
-    lower_cpu_module(crate::lower(src)?, name)
-}
-
 /// Validates and packages an already-constructed [`ir::Module`] for the CPU host drivers
 /// without re-parsing Rust source.
 pub fn lower_cpu_module(module: ir::Module, name: &str) -> Result<CpuLowered, Blocker> {
+    if module.meta.pruned_checks && !module.meta.pruned_lowered {
+        return Err(Blocker::pruned_checks("CPU"));
+    }
     let liveness = match &module.live {
         ir::Liveness::Off => None,
         ir::Liveness::Unsupported(why) => return Err(no_atoms(why)),

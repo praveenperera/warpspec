@@ -349,10 +349,8 @@ fn refuses_a_target_nvrtc_does_not_support() {
 fn compiles_a_model_that_checks_its_pruned_states() {
     let Some(nvrtc) = nvrtc() else { return };
     let (_, virt) = targets(&nvrtc);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for name in ["trace_pruned", "trace_pruned_init", "lm_c6"] {
-        let src = std::fs::read_to_string(root.join(format!("model/gen/{name}.rs"))).unwrap();
-        let low = warpspec_lir::lower_model(&src, name, warpspec_lir::Dialect::Cuda)
+        let low = warpspec_gen::fixtures::gpu(name, warpspec_lir::Dialect::Cuda)
             .unwrap_or_else(|b| panic!("{name}: {b}"));
         assert!(low.code.contains(".pruned("), "{name}");
         let model = Model {

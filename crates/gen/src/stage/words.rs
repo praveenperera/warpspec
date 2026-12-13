@@ -45,7 +45,6 @@ fn need(h: Helper) {
 
 /// Starts a staging with no helpers used
 pub fn reset() {
-    scalar::reset();
     USED.with(|u| u.borrow_mut().clear());
 }
 

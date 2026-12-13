@@ -2,21 +2,11 @@
 //! exactly as the code compiled in-process does, and a file for another CPU target, of another
 //! key, a cut-short one or a corrupted one is refused rather than run
 
-use std::path::{Path, PathBuf};
+use warpspec_gen::fixtures::module;
 
 use warpspec_cranelift::bfs::{self, Counts};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_cranelift::{LiveImage, ModelImage, StateBuf};
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn module(name: &str) -> warpspec_lir::ir::Module {
-    let src = std::fs::read_to_string(root().join(format!("model/gen/{name}.rs")))
-        .expect("read the model");
-    warpspec_lir::rust::lower_checking_pruned(&src).unwrap_or_else(|e| panic!("{name}: {e}"))
-}
 
 /// `bytes` read back under `key`
 fn decode(bytes: &[u8], key: &[u8]) -> Result<Artifact, String> {

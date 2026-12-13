@@ -1069,7 +1069,7 @@ fn run(
     let summary = meta.summary.map(|s| s.to_string());
     let gpu_blockers = gpu.map(eligibility::read).transpose()?;
     let lowered = match lowering {
-        // the description says the lowering succeeded; a model with a liveness pass has no IR
+        // a successful lowering always has both files
         Some((Lowering::Lir, lir)) if lir.with_extension("json").is_file() => Some(
             lowering_hash(&lir.with_extension("json"), lir)
                 .map_err(|e| Stop::new(StopKind::Generation, e))?,
@@ -1521,33 +1521,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The SHA-256 a CPU lowering's description `desc` and its IR `lir` are cached under
-/// ([`Generated::lowered`]); a lowering without IR, of a model with a liveness pass, hashes
-/// apart from one with it
+/// ([`Generated::lowered`])
 pub fn lowering_hash(desc: &Path, lir: &Path) -> Result<String, String> {
     let read = |p: &Path, e: std::io::Error| format!("read the CPU lowering {}: {e}", p.display());
     let desc_file = std::fs::File::open(desc).map_err(|e| read(desc, e))?;
-    let lir_file = match std::fs::File::open(lir) {
-        Ok(f) => Some(f),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(read(lir, e)),
-    };
+    let lir_file = std::fs::File::open(lir).map_err(|e| read(lir, e))?;
     lowering_hash_files(desc_file, lir_file)
         .map_err(|e| format!("hash the CPU lowering {}: {e}", desc.display()))
 }
 
 /// Streams the lowering digest from the open description `desc` and IR `lir`, so a large
 /// IR is never held in memory whole
-pub fn lowering_hash_files(
-    desc: std::fs::File,
-    lir: Option<std::fs::File>,
-) -> std::io::Result<String> {
+pub fn lowering_hash_files(desc: std::fs::File, lir: std::fs::File) -> std::io::Result<String> {
     let mut h = Sha256::new();
     // each file's length first, so no two pairs hash alike
     hash_sized(&mut h, desc)?;
-    if let Some(file) = lir {
-        h.update(b"lir");
-        hash_sized(&mut h, file)?;
-    }
+    h.update(b"lir");
+    hash_sized(&mut h, lir)?;
     Ok(hex(&h.finalize()))
 }
 
@@ -1588,11 +1578,12 @@ mod tests {
 
     /// The digest of reading both files whole: each length, then its bytes, the IR's after a
     /// `lir` tag
-    fn whole_digest(desc: &[u8], lir: Option<&[u8]>) -> String {
+    fn whole_digest(desc: &[u8], lir: &[u8]) -> String {
         let mut h = Sha256::new();
         h.update((desc.len() as u64).to_le_bytes());
         h.update(desc);
-        if let Some(bytes) = lir {
+        {
+            let bytes = lir;
             h.update(b"lir");
             h.update((bytes.len() as u64).to_le_bytes());
             h.update(bytes);
@@ -1601,7 +1592,7 @@ mod tests {
     }
 
     /// Streaming an IR many read chunks long gives the digest reading it whole does, and a
-    /// lowering without IR, or with an empty one, hashes apart from it
+    /// missing module is not a cacheable lowering
     #[test]
     fn streamed_lowering_hash_matches_whole_files() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -1613,18 +1604,15 @@ mod tests {
         std::fs::write(&lir, &lir_bytes).expect("write model.lir");
 
         let with_ir = lowering_hash(&desc, &lir).expect("hash the lowering");
-        assert_eq!(with_ir, whole_digest(desc_bytes, Some(&lir_bytes)));
+        assert_eq!(with_ir, whole_digest(desc_bytes, &lir_bytes));
 
         std::fs::write(&lir, b"").expect("empty model.lir");
         let empty_ir = lowering_hash(&desc, &lir).expect("hash the lowering");
-        assert_eq!(empty_ir, whole_digest(desc_bytes, Some(b"")));
+        assert_eq!(empty_ir, whole_digest(desc_bytes, b""));
 
         std::fs::remove_file(&lir).expect("remove model.lir");
-        let without_ir = lowering_hash(&desc, &lir).expect("hash the lowering");
-        assert_eq!(without_ir, whole_digest(desc_bytes, None));
-
-        assert_ne!(with_ir, without_ir);
-        assert_ne!(empty_ir, without_ir);
+        assert!(lowering_hash(&desc, &lir).is_err());
+        assert_ne!(with_ir, empty_ir);
     }
 
     #[test]

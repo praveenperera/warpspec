@@ -4,7 +4,7 @@
 //! their amount to the width, `as` truncates or extends, division and remainder truncate, and
 //! what a release build panics on (a zero divisor, `MIN / -1`, an index out of bounds) is a
 //! [`Error::Panic`]. It is an oracle independent of every emitter: when a backend's result
-//! differs from rustc's, the interpreter's tells whether the lowering ([`crate::rust`]) or the
+//! differs from rustc's, the interpreter's tells whether the staged model or the
 //! backend went wrong.
 //!
 //! It also holds the module to the rules a C-family backend relies on, reporting a breach as

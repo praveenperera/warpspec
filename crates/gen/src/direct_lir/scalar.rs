@@ -72,7 +72,9 @@ impl Values {
             let v = match st.expr().kind() {
                 ExprKind::Runtime(op, _) => vars.runtime(b, op, state.clone(), next.clone())?,
                 ExprKind::Temp(t) => vars.get(*t)?,
-                ExprKind::Scalar(_, ops) => vars.eval(ops, ty.clone(), Some(b))?,
+                ExprKind::Scalar(_, ops) => vars
+                    .eval(ops, ty.clone(), Some(b))
+                    .map_err(|e| BuildError::InvalidMeta(format!("{}: {e}", st.expr())))?,
                 ExprKind::Read {
                     source,
                     word,
@@ -119,8 +121,9 @@ impl Values {
     pub fn word(&self, s: &Root) -> R<Val> {
         self.value(s, Ty::Int(Int::U64))
     }
-    fn value(&self, s: &Root, ty: Ty) -> R<Val> {
+    pub(super) fn value(&self, s: &Root, ty: Ty) -> R<Val> {
         self.eval(s.ops().ok_or_else(|| unsupported(s))?, ty, None)
+            .map_err(|e| BuildError::InvalidMeta(format!("{s}: {e}")))
     }
     fn operand(&self, e: &StageExpr, ty: Ty) -> R<Val> {
         match e.kind() {

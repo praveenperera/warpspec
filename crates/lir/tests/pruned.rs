@@ -4,10 +4,7 @@
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{HostFn, Int, Module, VisitOp};
 
-fn model(name: &str) -> String {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::read_to_string(root.join(format!("model/gen/{name}.rs"))).expect("read the model")
-}
+use warpspec_gen::fixtures::module as model;
 
 /// Records the visitor calls a decoder makes
 struct Calls<'a>(Vec<VisitOp>, &'a [String]);
@@ -41,7 +38,7 @@ impl Sink for Calls<'_> {
 /// The visitor calls `pruned_var` makes for variable `i` of the successor slot `k` builds from
 /// the initial state, the cursor unused
 fn decode(name: &str, k: u32, i: usize) -> Vec<VisitOp> {
-    let m = warpspec_lir::rust::lower_checking_pruned(&model(name)).expect("lowers");
+    let m = model(name);
     let t = m
         .pruned_trace
         .clone()
@@ -105,7 +102,7 @@ fn trace_pruned_decoders_run() {
 
 #[test]
 fn init_pruned_decoders_lower() {
-    let m = warpspec_lir::rust::lower_checking_pruned(&model("trace_pruned_init")).expect("lowers");
+    let m = model("trace_pruned_init");
     let t = m.pruned_trace.expect("decoders").expect("decoders lower");
     assert_eq!(m.meta.init_pruned, [1]);
     assert_eq!(t.init, [((0, 0), vec![VisitOp::Int(3)])]);

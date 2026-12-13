@@ -16,18 +16,6 @@ pub const INTS: [Int; 10] = [
     Int::U128,
 ];
 
-/// The integer types every dialect has natively, without MSL's two-word 128-bit structs
-pub const NARROW_INTS: [Int; 8] = [
-    Int::I8,
-    Int::I16,
-    Int::I32,
-    Int::I64,
-    Int::U8,
-    Int::U16,
-    Int::U32,
-    Int::U64,
-];
-
 pub fn rust_name(i: Int) -> &'static str {
     match i {
         Int::I8 => "i8",
@@ -50,23 +38,15 @@ pub enum Ret {
     Bool,
 }
 
-impl Ret {
-    pub fn rust(self) -> &'static str {
-        match self {
-            Ret::Int(i) => rust_name(i),
-            Ret::Bool => "bool",
-        }
-    }
-}
-
 /// One device function and its argument rows, each argument wrapped to its parameter's type
 /// (a u128 above i128::MAX as its two's-complement twin)
 #[derive(Clone, Debug)]
 pub struct Case {
     /// The function's name, unique in the batch
     pub name: String,
-    /// Its Rust source, with any constants or helpers only it uses
+    /// Independent rustc oracle, with any constants or helpers only it uses
     pub src: String,
+    pub program: Program,
     pub params: Vec<Int>,
     pub ret: Ret,
     pub rows: Vec<Vec<i128>>,
@@ -149,79 +129,235 @@ pub fn cross(lists: &[Vec<i128>], cap: usize) -> Vec<Vec<i128>> {
     rows
 }
 
-/// A Rust literal of type `i` with value `v`, suffixed
-pub fn rust_lit(i: Int, v: i128) -> String {
-    let t = rust_name(i);
-    if i.signed() && v == i.min() {
-        format!("{t}::MIN")
-    } else if v == max(i) {
-        format!("{t}::MAX")
-    } else if i == Int::U128 && v < 0 {
-        format!("{}{t}", v as u128)
-    } else if v < 0 {
-        format!("(-{}{t})", v.unsigned_abs())
-    } else {
-        format!("{v}{t}")
+/// Standalone rustc oracle prelude
+pub const PRELUDE: &str = r#"#![allow(dead_code, unused_parens, unused_variables, unused_labels, unused_mut, unused_assignments, unused_braces, unreachable_code, arithmetic_overflow, overflowing_literals, unconditional_panic, clippy::all)]
+"#;
+
+use warpspec_lir::{
+    build::{BlockBuilder, BuildResult as R, ModuleBuilder, StagedVal as V},
+    ir::{Intrinsic, Module, Pass, Ty},
+};
+
+#[derive(Clone, Debug)]
+pub enum Program {
+    Chain(Vec<Step>),
+    Custom(fn(&mut BlockBuilder<'_, '_>, &[V]) -> R<V>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    DivEuclid,
+    RemEuclid,
+    Shl,
+    Shr,
+    And,
+    Or,
+    Xor,
+    Not,
+    Neg,
+    Reverse,
+    Pop,
+    Leading,
+    Trailing,
+    Min,
+    Max,
+    Cast(Int),
+    Select,
+    Array,
+    Less,
+}
+
+impl Step {
+    fn rust(self, t: Int) -> String {
+        use Step::*;
+        let ty = rust_name(t);
+        match self {
+            Add => "x.wrapping_add(b)",
+            Sub => "x.wrapping_sub(b)",
+            Mul => "x.wrapping_mul(b)",
+            Div | Rem | DivEuclid | RemEuclid => {
+                let expr = match self {
+                    Div => "x / b",
+                    Rem => "x % b",
+                    DivEuclid => "x.div_euclid(b)",
+                    _ => "x.rem_euclid(b)",
+                };
+                let guard = if t.signed() {
+                    format!(" || (x == {ty}::MIN && b == -1)")
+                } else {
+                    String::new()
+                };
+                return format!("if b == 0{guard} {{7}} else {{ {expr} }}");
+            }
+            Shl => "x.wrapping_shl(b as u32)",
+            Shr => "x.wrapping_shr(b as u32)",
+            And => "x & b",
+            Or => "x | b",
+            Xor => "x ^ b",
+            Not => "!x",
+            Neg => "x.wrapping_neg()",
+            Reverse => "x.reverse_bits()",
+            Pop => return format!("x.count_ones() as {ty}"),
+            Leading => return format!("x.leading_zeros() as {ty}"),
+            Trailing => return format!("x.trailing_zeros() as {ty}"),
+            Min => "x.min(b)",
+            Max => "x.max(b)",
+            Cast(i) => return format!("x as {} as {ty}", rust_name(i)),
+            Select => "if x < b {x.wrapping_mul(b)} else {x ^ b}",
+            Array => "[x,b,!x,!b][(x as usize) & 3]",
+            Less => return format!("(x < b) as {ty}"),
+        }
+        .into()
+    }
+
+    fn build(self, block: &mut BlockBuilder<'_, '_>, t: Int, x: V, b: V) -> R<V> {
+        use Step::*;
+        match self {
+            Add => x.wrapping_add(b),
+            Sub => x.wrapping_sub(b),
+            Mul => x.wrapping_mul(b),
+            Div | Rem | DivEuclid | RemEuclid => {
+                let mut guard = b.clone().eq(V::try_int(t, 0)?)?;
+                if t.signed() {
+                    guard = guard.or(x
+                        .clone()
+                        .eq(V::try_int(t, t.min())?)?
+                        .and(b.clone().eq(V::try_int(t, -1)?)?)?)?;
+                }
+                block.if_val(
+                    Ty::Int(t),
+                    guard,
+                    |_| V::try_int(t, 7),
+                    |_| match self {
+                        Div => x.div_trunc(b),
+                        Rem => x.rem_trunc(b),
+                        DivEuclid => V::intrinsic(Intrinsic::DivEuclid, vec![x, b]),
+                        _ => V::intrinsic(Intrinsic::RemEuclid, vec![x, b]),
+                    },
+                )
+            }
+            Shl => x.shift_left(b.cast(Int::U32)?),
+            Shr => x.shift_right(b.cast(Int::U32)?),
+            And => x.bit_and(b),
+            Or => x.bit_or(b),
+            Xor => x.bit_xor(b),
+            Not => x.bit_not(),
+            Neg => x.wrapping_neg(),
+            Reverse => V::intrinsic(Intrinsic::ReverseBits, vec![x]),
+            Pop | Leading | Trailing => V::intrinsic(
+                match self {
+                    Pop => Intrinsic::CountOnes,
+                    Leading => Intrinsic::LeadingZeros,
+                    _ => Intrinsic::TrailingZeros,
+                },
+                vec![x],
+            )?
+            .cast(t),
+            Min | Max => V::intrinsic(
+                if matches!(self, Min) {
+                    Intrinsic::Min
+                } else {
+                    Intrinsic::Max
+                },
+                vec![x, b],
+            ),
+            Cast(i) => x.cast(i)?.cast(t),
+            Select => block.if_val(
+                Ty::Int(t),
+                x.clone().lt(b.clone())?,
+                |_| x.clone().wrapping_mul(b.clone()),
+                |_| x.clone().bit_xor(b.clone()),
+            ),
+            Array => {
+                let a = block.let_val(
+                    "array",
+                    V::array(
+                        Ty::Int(t),
+                        vec![x.clone(), b.clone(), x.clone().bit_not()?, b.bit_not()?],
+                    )?,
+                )?;
+                a.get().index(x.cast(Int::U64)?.bit_and(V::u64(3))?)
+            }
+            Less => x.lt(b)?.cast(t),
+        }
     }
 }
 
-/// What every batch's model has besides its cases: the items the lowering requires, and
-/// the constants and helpers cases share. Every backend builds this text; rustc also gets
-/// the driver
-pub const PRELUDE: &str = r#"#![allow(dead_code, unused_parens, unused_variables, unused_labels, unused_mut, unused_assignments, unused_braces, unreachable_code, arithmetic_overflow, overflowing_literals, unconditional_panic, clippy::all)]
-
-pub const W: usize = 1;
-pub const CHECK_DEADLOCK: bool = false;
-pub const INIT_GENERATED: u64 = 0;
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-pub type State = [u64; W];
-
-pub trait Sink {
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
+pub fn chain(name: String, t: Int, steps: Vec<Step>, rows: Vec<Vec<i128>>) -> Case {
+    let ty = rust_name(t);
+    let mut src = format!("fn {name}(x:{ty},b:{ty})->{ty} {{\n");
+    for step in &steps {
+        src.push_str(&format!("let x:{ty}={};\n", step.rust(t)));
+    }
+    src.push_str("x\n}");
+    Case {
+        name,
+        src,
+        params: vec![t, t],
+        ret: Ret::Int(t),
+        rows,
+        program: Program::Chain(steps),
+    }
 }
 
-pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {
-    0
+pub fn builder(cases: &[Case]) -> ModuleBuilder {
+    let mut m = ModuleBuilder::new();
+    m.set_init(1, vec![0], 1);
+    m.add_u64_const("W", 1).unwrap();
+    for (name, ret) in [
+        ("fingerprint", Int::U64),
+        ("invariants_hold", Int::U32),
+        ("successors", Int::U32),
+    ] {
+        m.func(name, Ty::Int(ret), name == "successors", |f| {
+            let s = f.param("s", Ty::Array(Box::new(Ty::Int(Int::U64)), 1), Pass::Ref)?;
+            f.body().ret(if ret == Int::U64 {
+                s.get().index(V::u64(0))?
+            } else {
+                V::u32(0)
+            })
+        })
+        .unwrap();
+    }
+    for c in cases {
+        let ty = match c.ret {
+            Ret::Int(i) => Ty::Int(i),
+            Ret::Bool => Ty::Bool,
+        };
+        m.func(&c.name, ty, false, |f| {
+            let args = c
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    f.param(&format!("arg{i}"), Ty::Int(*t), Pass::Value)
+                        .map(|x| x.get())
+                })
+                .collect::<R<Vec<_>>>()?;
+            let mut block = f.body();
+            let result = match &c.program {
+                Program::Chain(steps) => {
+                    let mut x = args[0].clone();
+                    for step in steps {
+                        let value = step.build(&mut block, c.params[0], x, args[1].clone())?;
+                        x = block.let_val("value", value)?.get();
+                    }
+                    x
+                }
+                Program::Custom(build) => build(&mut block, &args)?,
+            };
+            block.ret(result)
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    }
+    m
 }
 
-pub fn invariants_hold(s: &State) -> u32 {
-    0
+pub fn module(cases: &[Case]) -> Module {
+    builder(cases).finish().unwrap()
 }
-
-pub fn fingerprint(s: &State) -> u64 {
-    s[0]
-}
-
-const TABLE: [u32; 8] = [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX, 12345, 0xdead_beef, 3];
-const GRID: [[i16; 3]; 2] = [[-32768, -1, 0], [1, 255, i16::MAX]];
-const STEP: u64 = u64::MAX / 3;
-const NEG: i8 = -100;
-const FLAG: bool = !false;
-
-fn h_bump(x: &mut u32, by: u32) {
-    *x = x.wrapping_add(by) ^ (by >> 3);
-}
-
-fn h_put(a: &mut [u64; 4], i: u64, v: u64) {
-    a[(i % 4) as usize] ^= v;
-}
-
-fn h_mix(a: u64, b: u64) -> u64 {
-    (a ^ (b << 7) ^ (b >> 3)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
-
-fn h_sum(a: &[u64; 4]) -> u64 {
-    a[0].wrapping_add(a[1]).wrapping_add(a[2]).wrapping_add(a[3])
-}
-
-fn h_pair(x: i32) -> (i32, bool) {
-    (x.wrapping_mul(3), x < 0)
-}
-
-fn h_neg8(x: &mut i8) {
-    *x = x.wrapping_neg();
-}
-"#;

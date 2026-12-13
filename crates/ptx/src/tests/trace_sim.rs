@@ -17,9 +17,8 @@ fn models_checking_pruned() -> Vec<(String, Module)> {
         .map(|e| e.expect("an entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .filter_map(|p| {
-            let src = std::fs::read_to_string(&p).expect("read the model");
-            let m = crate::lower_model(&src).expect("lowers");
             let name = p.file_stem()?.to_string_lossy().into_owned();
+            let m = model(&name);
             m.meta.pruned_lowered.then_some((name, m))
         })
         .collect();
@@ -29,15 +28,7 @@ fn models_checking_pruned() -> Vec<(String, Module)> {
 
 /// model/gen's `name`, or ptx/fixtures' when model/gen has none
 fn model(name: &str) -> Module {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let generated = here.join(format!("../../model/gen/{name}.rs"));
-    let path = if generated.is_file() {
-        generated
-    } else {
-        here.join(format!("fixtures/{name}.rs"))
-    };
-    let src = std::fs::read_to_string(path).expect("read the model");
-    crate::lower_model(&src).expect("lowers")
+    warpspec_gen::fixtures::module(name)
 }
 
 /// The u32s of the u32 array `a` of `n` elements
@@ -57,12 +48,8 @@ fn u32s(mc: &Machine, a: u64, n: u64) -> Vec<u32> {
 /// are refused, and every model that checks pruned states searches as the interpreter does
 #[test]
 fn pruned_checks_fold_into_the_search() {
-    let src = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/gen/trace_pruned.rs"),
-    )
-    .expect("read the model");
     let target = Target::new(89).expect("sm_89");
-    let dropped = warpspec_lir::lower(&src).expect("lowers");
+    let dropped = warpspec_gen::fixtures::probe("trace_pruned");
     let b = crate::emit(&dropped, target).expect_err("a blocker");
     assert_eq!(b.kind, warpspec_lir::gpu::Kind::PrunedChecks);
     assert!(crate::emit_skipping_pruned_checks(&dropped, target).is_ok());
@@ -177,7 +164,9 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
             }
         }
     }
+    let mut sink_overflow = false;
     for (k, r, t, from) in builds {
+        let mut representative_failed = false;
         // a count past MULT_MAX packs as 0: one copy, and an overflow
         let dec = warpspec_abi::decode_build(r);
         let j = dec.copies;
@@ -187,6 +176,7 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         if dec.outcome == warpspec_abi::BuildOutcome::Built {
             let fp = one("fingerprint", &t)?;
             let code = one("invariants_hold", &t)? as u32;
+            representative_failed = code != 0;
             for _ in 0..j {
                 out.kept.push((k, t.clone(), fp, code));
             }
@@ -201,6 +191,7 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         if dec.outcome == warpspec_abi::BuildOutcome::Constrained && has("pruned") {
             let kv = Value::Int(Int::U32, i128::from(k));
             let code = scalar(&call("pruned", &mut [words(s), kv, words(&from)])?) as u32;
+            representative_failed = code != 0;
             if trunc != 0 && code == trunc {
                 if out.over == warpspec_abi::NO_SLOT {
                     out.over = k;
@@ -215,7 +206,11 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
                 });
             }
         }
+        // traces keep the fork site even when the failing representative settles the verdict
+        sink_overflow |= dec.outcome == warpspec_abi::BuildOutcome::Overflow
+            || (dec.fork_overflow && !representative_failed);
     }
+    agrees_with_successors(m, it, s, &out, sink_overflow).unwrap_or_else(|e| panic!("{s:x?}: {e}"));
     Some(out)
 }
 
@@ -310,7 +305,13 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
 
 /// The oracle's builds give what `successors` gives: the same successors in the same order,
 /// its count, an overflow where it overflows and each pruned failure once per copy
-fn agrees_with_successors(m: &Module, it: &Interp, s: &[u64], t: &Traced) -> Result<(), String> {
+fn agrees_with_successors(
+    m: &Module,
+    it: &Interp,
+    s: &[u64],
+    t: &Traced,
+    sink_overflow: bool,
+) -> Result<(), String> {
     let mut rec = Rec::default();
     let Some(n) = interp_call(it, "successors", s, Some(&mut rec)) else {
         return Ok(());
@@ -335,9 +336,11 @@ fn agrees_with_successors(m: &Module, it: &Interp, s: &[u64], t: &Traced) -> Res
     if inv != mine {
         return Err(format!("pruned codes {inv:?} vs {mine:?}"));
     }
-    let truncated = rec.pruned.iter().any(|&c| trunc != 0 && c == trunc);
-    if (rec.overflow || truncated) != (t.over != u32::MAX) {
-        return Err(format!("overflow {} vs slot {}", rec.overflow, t.over));
+    if rec.overflow != sink_overflow {
+        return Err(format!(
+            "overflow {} vs expected {sink_overflow}",
+            rec.overflow
+        ));
     }
     Ok(())
 }
@@ -360,9 +363,6 @@ fn trace_kernels_match_the_slot_functions() {
         for s in sample(&m, &it, 25) {
             let want = interp_traced(&m, &it, &s);
             if let Some(t) = &want {
-                if let Err(e) = agrees_with_successors(&m, &it, &s, t) {
-                    panic!("{name} {s:x?}: the oracle and successors differ: {e}");
-                }
                 with_pruned += usize::from(!t.pruned.is_empty());
                 cursors += t
                     .pruned
@@ -423,7 +423,6 @@ fn trace_kernels_cover_pruning_faults() {
     let want0 = interp_traced(&m, &it, &s0).expect("interp x = 0");
     let got0 = ptx_traced(&p, m.meta.words, 1, &s0).expect("ptx x = 0");
     assert_eq!(got0, want0);
-    agrees_with_successors(&m, &it, &s0, &want0).expect("successors agree on x = 0");
     // the host's `generated::GENERATED_SITE`
     const GENERATED_SITE: u64 = u64::MAX - 5;
     assert_eq!(
@@ -441,7 +440,6 @@ fn trace_kernels_cover_pruning_faults() {
     let want1 = interp_traced(&m, &it, &s1).expect("interp x = 1");
     let got1 = ptx_traced(&p, m.meta.words, 1, &s1).expect("ptx x = 1");
     assert_eq!(got1, want1);
-    agrees_with_successors(&m, &it, &s1, &want1).expect("successors agree on x = 1");
     assert_eq!(
         (got1.kept.len(), got1.generated, got1.site),
         (0, 2, GENERATED_SITE)
@@ -474,7 +472,6 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
     let want0 = interp_traced(&m, &it, &s0).expect("interp x = 0");
     let got0 = ptx_traced(&p, m.meta.words, 1, &s0).expect("ptx x = 0");
     assert_eq!(got0, want0);
-    agrees_with_successors(&m, &it, &s0, &want0).expect("successors agree on x = 0");
     assert_eq!(
         (got0.kept.len(), got0.over, got0.site),
         (1, NO_SLOT, NO_SITE)
@@ -501,7 +498,6 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
         let want = interp_traced(&m, &it, &s).expect("interp");
         let got = ptx_traced(&p, m.meta.words, 1, &s).expect("ptx");
         assert_eq!(got, want, "x = {x}");
-        agrees_with_successors(&m, &it, &s, &want).expect("successors agree");
         assert_ne!(got.over, NO_SLOT, "x = {x}");
         let code = fault_code(&s, got.over);
         assert_eq!(
@@ -526,13 +522,7 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
 
     // Verify FAULT_UNKNOWN round-trips identically through LIR lowering, LIR interpreter, and PTX
     // trace kernels alongside FAULT_MODULE.
-    let unk_src = include_str!("../../fixtures/abi_faults.rs")
-        .replace(
-            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
-            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;\n#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;",
-        )
-        .replace("FAULT_EVAL | FAULT_MODULE;", "FAULT_EVAL | FAULT_UNKNOWN;");
-    let unk_m = warpspec_lir::lower(&unk_src).expect("lower abi_faults with FAULT_UNKNOWN");
+    let unk_m = warpspec_gen::fixtures::unknown_fault();
     let unk_it = Interp::new(&unk_m).expect("an interpreter");
     let unk_p = ptx(&unk_m);
     let s3 = [3u64];
@@ -551,7 +541,7 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
 
 /// wide_fork from x = 0 and from x = 2 forks 2^30 copies of one successor, past what `build`
 /// packs: the kernels keep or check one copy and name the slot as the overflow, as
-/// `successors` emits one copy and overflows
+/// `successors` emits one copy and reports overflow only if the representative passes
 #[test]
 fn trace_kernels_count_a_wide_fork_once_and_overflow() {
     let m = model("wide_fork");
@@ -575,7 +565,7 @@ fn trace_kernels_count_a_wide_fork_once_and_overflow() {
         assert_eq!(got.site, FORK_SITE, "x = {at}");
         let mut rec = Rec::default();
         interp_call(&it, "successors", s, Some(&mut rec)).expect("successors runs");
-        assert_eq!((rec.generated, rec.overflow), (1, true), "x = {at}");
+        assert_eq!((rec.generated, rec.overflow), (1, pruned == 0), "x = {at}");
     }
 }
 
@@ -589,9 +579,7 @@ fn trace_kernels_count_a_wide_fork_once_and_overflow() {
 /// could expand 2^32 successors
 #[test]
 fn trace_count_saturates_kept_successors_past_a_u32() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/count_only/sum_count.rs");
-    let src = std::fs::read_to_string(path).expect("read the model");
-    let m = crate::lower_model(&src).expect("lowers");
+    let m = model("sum_count");
     let p = ptx(&m);
     let mut mc = Machine::new(&p);
     // the model's one initial state, x = 0

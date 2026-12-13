@@ -13,6 +13,8 @@
 mod act;
 mod alias;
 mod bundled;
+#[cfg(feature = "fixtures")]
+mod catalog;
 mod cbor;
 mod cfg;
 mod compile;
@@ -21,6 +23,8 @@ mod cv;
 pub mod direct_lir;
 mod emit;
 mod explain;
+#[cfg(feature = "fixtures")]
+pub mod fixtures;
 mod fp64;
 mod frontend;
 mod gpu;
@@ -163,18 +167,18 @@ pub(crate) struct Args {
     #[arg(long, conflicts_with = "all_init")]
     pub(crate) emitted_init: bool,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
-    /// metadata beside it as .json, unless the lowering refuses the model, which
+    /// typed module and metadata beside it as .gpu.lir and .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
     #[arg(long)]
     pub(crate) emit_msl: Option<PathBuf>,
     /// Also lower the model to CUDA C++ for the NVRTC backend: writes this .cu file and its
-    /// metadata beside it as .json, unless the lowering refuses the model, which
+    /// typed module and metadata beside it as .gpu.lir and .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
     #[arg(long)]
     pub(crate) emit_cuda: Option<PathBuf>,
     /// Also lower the model for the CPU runner's Cranelift JIT, which checks it with no rustc:
     /// writes the IR to this .lir file, liveness atoms and the checks of pruned states included,
-    /// so the JIT never parses the Rust model again, and its metadata and state layout beside
+    /// and its metadata and state layout beside
     /// it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why. The path must end in .lir, where the JIT looks for
     /// the IR beside the .json
@@ -998,6 +1002,11 @@ fn with_outputs<R>(args: &Args, f: impl FnOnce(&[(&str, &Path)]) -> R) -> R {
         .iter()
         .map(|(_, p)| p.with_extension("json"))
         .collect();
+    let modules: Vec<_> = lowerings
+        .iter()
+        .filter(|(t, _)| matches!(t, Target::Gpu(_)))
+        .map(|(_, p)| p.with_extension("gpu.lir"))
+        .collect();
     let mut outputs: Vec<(&str, &Path)> = vec![("OUT", args.out.as_path())];
     for ((target, code), meta) in lowerings.iter().zip(&metas) {
         let (flag, of_meta) = match target {
@@ -1007,6 +1016,7 @@ fn with_outputs<R>(args: &Args, f: impl FnOnce(&[(&str, &Path)]) -> R) -> R {
         };
         outputs.extend([(flag, code.as_path()), (of_meta, meta.as_path())]);
     }
+    outputs.extend(modules.iter().map(|p| ("GPU module", p.as_path())));
     outputs.extend(
         args.gpu_eligibility
             .as_deref()
@@ -1377,6 +1387,9 @@ fn run(args: &Args) -> Result<()> {
         }
         if !before.is_empty() {
             stale()?;
+            if matches!(target, Target::Gpu(_)) {
+                remove_stale(&path.with_extension("gpu.lir"))?;
+            }
             refused.push((*target, before));
             continue;
         }
@@ -1475,7 +1488,7 @@ fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Writes the GPU lowering of the generated Rust `src` to `dialect` at `path`, its metadata
+/// Writes the staged model to `dialect` at `path`, its metadata
 /// and the state layout `described` beside it as .json, and gives its blockers: what the
 /// lowering refused or, when it lowered the model, the PROPERTIES whose liveness pass that
 /// backend cannot run
@@ -1489,8 +1502,15 @@ fn lower_gpu(
     spec_src: Option<&locate::Source>,
 ) -> Result<Vec<Blocker>> {
     // a model the lowering refuses still checks on the CPU, and the blockers say why
-    match warpspec_lir::lower_model(src, name, dialect) {
+    let ir_path = path.with_extension("gpu.lir");
+    remove_stale(&ir_path)?;
+    match direct_lir::lower(model)
+        .map_err(|e| Blocker::construct(dialect.backend(), e))
+        .and_then(|module| warpspec_lir::lower_module(module, name, dialect))
+    {
         Ok(low) => {
+            let ir = warpspec_lir::wire::to_string(&low.module, src)?;
+            std::fs::write(ir_path, ir)?;
             std::fs::write(path, &low.code)?;
             let mut meta = serde_json::to_value(&low.meta)?;
             // the state layout rides along, so a GPU backend decodes a counterexample without
@@ -1519,10 +1539,7 @@ fn lower_gpu(
     }
 }
 
-/// Writes the CPU lowering of the generated Rust `src` at `path`: its IR there, which only
-/// saves the JIT a lowering (with its liveness atoms and its checks of pruned states), and its metadata and the state layout `described` beside it as
-/// .json, which the JIT reads for everything but the code; gives its blockers, which send the
-/// model to the rustc runner
+/// Write the optimized CPU module and its state layout, or return blockers for the JIT
 fn lower_cpu(
     src: &str,
     name: &str,
@@ -1543,7 +1560,9 @@ fn lower_cpu(
             )
         })
         .and_then(|layout| {
-            let low = warpspec_lir::lower_cpu(src, name)?;
+            let module = direct_lir::lower(model)
+                .map_err(|e| Blocker::construct(Target::Cpu.backend(), e))?;
+            let low = warpspec_lir::lower_cpu_module(module, name)?;
             if layout.words() != low.meta.words {
                 return Err(Blocker::new(
                     Kind::UnsupportedConstruct,
@@ -1559,22 +1578,9 @@ fn lower_cpu(
         });
     match lowered {
         Ok((low, layout)) => {
-            // the JIT runs a model that checks pruned states with those checks, which the
-            // lowering above leaves out; a module the file cannot hold, or a lowering with the
-            // checks that fails, leaves none, and the JIT lowers the Rust model itself
-            let checking;
-            let module = if low.module.meta.pruned_checks {
-                checking = warpspec_lir::rust::lower_checking_pruned(src).ok();
-                checking.as_ref()
-            } else {
-                Some(&low.module)
-            };
-            // optimized here once, so the JIT compiles it without optimizing on each check
-            let module = module.map(warpspec_lir::opt::optimize_lowered);
-            match module.and_then(|m| warpspec_lir::wire::to_string(&m, src)) {
-                Some(text) => std::fs::write(path, text)?,
-                None => remove_stale(path)?,
-            }
+            let module = warpspec_lir::opt::optimize_lowered(&low.module);
+            let text = warpspec_lir::wire::to_string(&module, src)?;
+            std::fs::write(path, text)?;
             let mut meta = serde_json::to_value(&low.meta)?;
             meta["layout"] = serde_json::to_value(layout)?;
             std::fs::write(&meta_path, serde_json::to_string(&meta)?)?;

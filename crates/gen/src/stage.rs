@@ -14650,6 +14650,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     None => e,
                     Some(rest) => format!("(if {hit} {{ {e} }} else {{ {rest} }})"),
                 });
+                // bound the scalar tree for large enumerations without changing arm order
+                if i != 0 && i % 64 == 0 {
+                    acc = acc.map(|e| self.t(cx, &Word::of(t).ty(), e));
+                }
             }
             // an inferred universe Next has not widened yet holds no value
             return Ok(acc.unwrap_or_else(|| Word::of(t).zero()));

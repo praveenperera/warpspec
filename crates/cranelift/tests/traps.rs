@@ -8,53 +8,6 @@ use std::process::{Command, ExitStatus};
 
 use warpspec_cranelift::compile_functions;
 
-const SRC: &str = r#"
-pub const W: usize = 1;
-pub const CHECK_DEADLOCK: bool = false;
-pub const INIT_GENERATED: u64 = 0;
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-pub type State = [u64; W];
-pub trait Sink {
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
-}
-pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {
-    0
-}
-pub fn invariants_hold(s: &State) -> u32 {
-    0
-}
-pub fn fingerprint(s: &State) -> u64 {
-    s[0]
-}
-
-pub fn dead_oob(x: u64) -> u64 {
-    let mut a = [0u64; 1];
-    a[((x & 0) + 1) as usize] = 42;
-    7
-}
-
-pub fn dead_in_bounds(x: u64) -> u64 {
-    let mut g = [[0u64; 2]; 1];
-    g[0][((x & 0) + 1) as usize] = x;
-    7
-}
-
-pub fn guarded_oob(x: u64) -> u64 {
-    let a = [0u64; 1];
-    let c = x != 0 && a[((x & 0) + 1) as usize] == 0;
-    if c { 1 } else { 0 }
-}
-
-pub fn tabled_oob(x: u64) -> u64 {
-    let a = [0u64; 1];
-    let c = (a[((x & 0) + 1) as usize] == 0) && false;
-    if c { 1 } else { 0 }
-}
-"#;
-
 const NAMES: [&str; 4] = ["dead_oob", "dead_in_bounds", "guarded_oob", "tabled_oob"];
 
 /// The child's side: `name:x`, the call to make
@@ -62,7 +15,7 @@ const CALL: &str = "WARPSPEC_CRANELIFT_TRAP_CALL";
 
 /// Calls `name(x)`, saying on stdout once every function has compiled
 fn call(name: &str, x: u64) -> u64 {
-    let m = warpspec_lir::lower(SRC).expect("lowers");
+    let m = warpspec_gen::fixtures::traps();
     let jit = compile_functions(&m, &NAMES).unwrap_or_else(|e| panic!("{e}"));
     println!("compiled");
     let ptr = jit.ptr(name).expect("compiled");
