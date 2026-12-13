@@ -199,6 +199,9 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         .flat_map(|d| d.params.iter().map(String::as_str))
         .collect();
     let qs: Vec<String> = ps.iter().map(|p| param_name(inst, p, &taken)).collect();
+    let param_arities: Vec<usize> = (0..ps.len())
+        .map(|i| inst.param_arity.get(i).copied().unwrap_or(0))
+        .collect();
     let mut defs = Vec::new();
     for d in &x.defs {
         if constant_subs.contains(&d.name) {
@@ -217,7 +220,9 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         defs.push(Rc::new(Def {
             name: d.name.clone(),
             params: qs.iter().cloned().chain(d.params.iter().cloned()).collect(),
-            op_arity: std::iter::repeat_n(0, ps.len())
+            op_arity: param_arities
+                .iter()
+                .copied()
                 .chain(d.op_arity.iter().copied())
                 .collect(),
             body,

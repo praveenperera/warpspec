@@ -223,6 +223,9 @@ pub struct Instance {
     pub name: String,
     /// The parameters of a parameterized instance `I(p) == INSTANCE M`, in order
     pub params: Vec<String>,
+    /// The arity of each parameter in `params`: 0 for a value parameter, k for a k-ary operator
+    /// parameter such as `F(_, _)` or `_ ++ _`
+    pub param_arity: Vec<usize>,
     /// The instantiated module
     pub module: String,
     /// The explicit substitutions `x <- e`, in order
