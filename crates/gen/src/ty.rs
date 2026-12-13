@@ -524,7 +524,9 @@ impl Ty {
             let e = elems.elems()?.len();
             let full =
                 (0..=cap as u32).try_fold(0usize, |acc, n| acc.checked_add(e.checked_pow(n)?));
-            if full == Some(xs.len()) || xs.len() > MAX_SEQ_ENUM {
+            // {<<>>} is a singleton, with no element to type. Keep the exact
+            // tuple in the finite enum below, as for other fixed-length tuples.
+            if cap != 0 && (full == Some(xs.len()) || xs.len() > MAX_SEQ_ENUM) {
                 return Ok(Ty::Seq {
                     elem: Box::new(Ty::of_set(&elems)?),
                     cap: Some(cap),
