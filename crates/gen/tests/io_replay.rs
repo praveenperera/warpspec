@@ -318,7 +318,15 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
             req["counters"] = json!({"generated": 2});
             std::fs::write(dir.join("req.json"), req.to_string()).unwrap();
             Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
-                .args(["Rp.tla", "Rp.cfg", "out.json", flag, "req.json"])
+                .args([
+                    "Rp.tla",
+                    "Rp.cfg",
+                    "out.json",
+                    flag,
+                    "req.json",
+                    "--meta-out",
+                    "meta.json",
+                ])
                 .current_dir(dir)
                 .output()
                 .unwrap()
@@ -348,6 +356,15 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
                 Some(1),
                 "{projection} {flag} {bad}: {}",
                 text(&out)
+            );
+            let meta: warpspec_trace::gen_meta::GenMeta =
+                serde_json::from_str(&read(dir, "meta.json")).unwrap();
+            assert!(
+                matches!(
+                    meta.failure,
+                    Some(warpspec_trace::gen_meta::GenFailure::DrawReplay(_))
+                ),
+                "{meta:?}"
             );
             assert!(!dir.join("out.json").exists());
         }

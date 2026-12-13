@@ -760,3 +760,49 @@ Post == PrintT(<<Low, High, TLCGet("generated")>>)
         }
     }
 }
+
+/// TLC can select Nat without listing it and keeps both power set draws through the trace
+#[test]
+fn symbolic_startup_draws_survive_replay() {
+    let tla = r#"---- MODULE LazyDraw ----
+EXTENDS Naturals, TLC
+VARIABLE x
+D == RandomElement({Nat})
+ASSUME 1 \in D
+P == RandomElement(SUBSET {1,2})
+Q == RandomElement({1,2} \X SUBSET {1})
+ASSUME PrintT(<<P, Q>>)
+Init == x = 0
+Next == x = 0 /\ x' = 1
+A == [pick |-> <<P, Q>>, state |-> x]
+Post == PrintT(<<P, Q, TLCGet("generated")>>)
+====
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    write_spec(
+        dir.path(),
+        "LazyDraw",
+        tla,
+        "INIT Init\nNEXT Next\nALIAS A\nPOSTCONDITION Post\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, text) = tlc(dir.path(), backend, &["LazyDraw"]);
+        assert_eq!(code, Some(11), "{backend}: {text}");
+        assert!(
+            text.contains("2 states generated, 2 distinct states found, 0 states left on queue."),
+            "{backend}: {text}"
+        );
+        let pair = text.lines().find(|s| s.starts_with("<<")).unwrap();
+        for state in [0, 1] {
+            assert!(
+                text.contains(&format!("/\\ pick = {pair}\n/\\ state = {state}")),
+                "{backend}: {text}"
+            );
+        }
+        let prefix = pair.strip_suffix(">>").unwrap();
+        assert!(
+            text.lines().any(|s| s == format!("{prefix}, 2>>")),
+            "{backend}: {text}"
+        );
+    }
+}

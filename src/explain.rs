@@ -416,11 +416,6 @@ pub fn apply(
     };
     let found = match evaluate(run, &request) {
         Ok(v) => v,
-        // a diagnostic replay cannot invalidate an already classified module error
-        Err(EvalFailure::Generator(stop)) if !tlc_ints && !needs_class(verdict) => {
-            draft.notes.push(stop.message);
-            return Ok(());
-        }
         Err(EvalFailure::Generator(stop)) => return Err(stop),
         Err(EvalFailure::Failed(e)) => {
             if let Site::Invariant { name, pruned: true } = &site {

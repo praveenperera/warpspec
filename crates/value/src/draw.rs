@@ -1,6 +1,6 @@
 //! Startup random calls shared by the interpreter and replay evaluator
 
-use crate::{Budget, Fault, Lazy, R, Value};
+use crate::{Budget, Fault, LISTED_SUBSET_BASE, Lazy, R, Value, is_unlisted, set_len};
 use serde::{Deserialize, Serialize};
 
 /// A startup draw with its evaluated arguments and printed or parsed result
@@ -75,6 +75,14 @@ enum Key {
     Tuple(Vec<Key>),
     Record(Vec<(String, Key)>),
     Function(Vec<(Key, Key)>),
+    Nat,
+    Integers,
+    Strings,
+    Sequences(Box<Key>),
+    Cup(Box<(Key, Key)>),
+    Cap(Box<(Key, Key)>),
+    Difference(Box<(Key, Key)>),
+    Union(Box<Key>),
     Interval(i64, i64),
     Product(Vec<Key>),
     Subset(Box<Key>),
@@ -85,6 +93,10 @@ enum Key {
 impl Input {
     /// Keep symbolic sampling domains compact even when their members cannot be listed
     pub fn new(value: &Value, budget: Budget<'_>) -> R<Self> {
+        // recording must never invoke predicates or functions the draw did not evaluate
+        if value.has_opaque_lazy() {
+            return Err(Fault::unsupported("opaque input to a startup draw"));
+        }
         Key::new(value, budget).map(Self)
     }
 }
@@ -118,11 +130,31 @@ impl Key {
             Value::Lazy(l) => match &**l {
                 Lazy::Interval(a, b) if a > b => Self::Set(Vec::new()),
                 Lazy::Interval(a, b) => Self::Interval(*a, *b),
+                Lazy::Nat => Self::Nat,
+                Lazy::Int => Self::Integers,
+                Lazy::Strings => Self::Strings,
+                Lazy::Seq(s) => Self::Sequences(Box::new(key(s)?)),
+                Lazy::Diff(a, b) => Self::Difference(Box::new((key(a)?, key(b)?))),
+                Lazy::Cup(a, b, _) if is_unlisted(l) => Self::Cup(Box::new((key(a)?, key(b)?))),
+                Lazy::Cap(a, b) if is_unlisted(l) => Self::Cap(Box::new((key(a)?, key(b)?))),
+                Lazy::Union(s) if is_unlisted(l) => Self::Union(Box::new(key(s)?)),
+                // CV lists small power sets, including those nested in other domains
+                Lazy::Subset(s)
+                    if set_len(s, budget)?.is_some_and(|n| n <= LISTED_SUBSET_BASE as u64) =>
+                {
+                    Self::set(list(&value.members_for_enum(budget)?)?)
+                }
                 Lazy::Product(xs) => Self::Product(list(xs)?),
                 Lazy::Subset(s) => Self::Subset(Box::new(key(s)?)),
                 Lazy::RecSet(xs) => Self::Records(fields(xs)?),
                 Lazy::FunSet(a, b) => Self::Functions(Box::new((key(a)?, key(b)?))),
-                _ => Self::set(list(&value.members(budget)?)?),
+                Lazy::Held(xs, _) | Lazy::Unreduced(xs, ..) => Self::set(list(xs)?),
+                Lazy::Filter(_) | Lazy::FailedFilter(..) => {
+                    return Err(Fault::unsupported("opaque filter in a startup draw"));
+                }
+                Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Union(_) => {
+                    Self::set(list(&value.members_for_enum(budget)?)?)
+                }
             },
             Value::Set(xs) => Self::set(list(xs)?),
         })
@@ -130,6 +162,7 @@ impl Key {
 
     fn set(mut xs: Vec<Self>) -> Self {
         xs.sort_unstable();
+        xs.dedup();
         // the generator lists small intervals while the interpreter keeps their bounds
         if let (Some(Self::Int(lo)), Some(Self::Int(hi))) = (xs.first(), xs.last())
             && xs.iter().enumerate().all(

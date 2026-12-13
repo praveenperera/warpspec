@@ -430,7 +430,7 @@ fn after_check(
     generator: &mut generator::CheckGenerator,
     inputs: &Inputs,
     replay: Replay,
-    draws: Vec<warpspec_interp::StartupDraw>,
+    draws: Result<Vec<warpspec_interp::StartupDraw>, String>,
     regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
     match replay {
@@ -454,7 +454,7 @@ fn after_check(
         bundled,
         cache,
         assumed_io: None,
-        startup_draws: Some(draws),
+        startup_draws: Some(draws.map_err(|m| Stop::new(StopKind::Generation, m))?),
         stored_sets: None,
         regs,
     }))

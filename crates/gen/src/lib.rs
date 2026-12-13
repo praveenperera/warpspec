@@ -1048,6 +1048,9 @@ pub struct RunOutput {
 
 /// Converts a generator error into the typed failure and optional hint written into `GenMeta`
 fn to_failure(e: &color_eyre::Report) -> (GenFailure, Option<GenHint>) {
+    if e.downcast_ref::<postcondition::DrawReplayError>().is_some() {
+        return (GenFailure::DrawReplay(format!("{e:#}")), None);
+    }
     if let Some(r) = e.downcast_ref::<Rejected>() {
         return (r.failure(), None);
     }

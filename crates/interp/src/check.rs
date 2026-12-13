@@ -529,8 +529,8 @@ pub struct Report {
     pub draws: Draws,
     /// Additional messages from TLC's replay of an initial-state error
     pub init_diagnostic: Option<InitDiagnostic>,
-    /// Startup draw results in evaluation order for after-check replay
-    pub startup_draws: Vec<crate::StartupDraw>,
+    /// Complete startup draw stream or the reason it cannot be replayed
+    pub startup_draws: Result<Vec<crate::StartupDraw>, String>,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set
@@ -984,7 +984,7 @@ pub fn run<F: FnMut(Progress)>(
         under_symmetry,
         draws: m.draws.get(),
         init_diagnostic: m.init_diagnostic.take(),
-        startup_draws: m.startup_draws.take(),
+        startup_draws: m.take_startup_draws(),
         coverage,
         dump,
         possible: prog.possible.then(|| possible_registers(&m)),

@@ -458,6 +458,8 @@ pub enum GenFailure {
         property: String,
         failure: TemporalFailure,
     },
+    /// The startup draw stream cannot reproduce the check's evaluated calls
+    DrawReplay(String),
     /// Anything else, such as a construct the generator does not support
     Other(String),
 }

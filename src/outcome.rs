@@ -1927,7 +1927,7 @@ pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> 
                 failure: failure.clone(),
             });
         }
-        Some(GenFailure::Other(m)) => m.clone(),
+        Some(GenFailure::DrawReplay(m) | GenFailure::Other(m)) => m.clone(),
         None => {
             let tail = EyreReport::parse(&String::from_utf8_lossy(stderr)).message();
             match status {

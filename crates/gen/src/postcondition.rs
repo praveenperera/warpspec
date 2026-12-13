@@ -39,7 +39,7 @@ use std::path::Path;
 use std::rc::Rc;
 use warpspec_value::draw::StartupDraw;
 
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde_json::{Value, json};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
@@ -51,6 +51,16 @@ use crate::{
     CfgValues, Front, OptionScope, alias, builtins_config, front, new_gen, new_option_gen,
     possible, postcondition_scope,
 };
+
+/// A bad draw record invalidates the check even where a projection could otherwise fall back
+#[derive(Debug)]
+pub(crate) struct DrawReplayError;
+
+impl std::fmt::Display for DrawReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot replay startup draws")
+    }
+}
 
 /// How one POSTCONDITION came out
 enum Outcome {
@@ -129,7 +139,8 @@ pub(crate) fn replay_startup<'a>(
     };
     if let Some(draws) = req.get("startup_draws") {
         let models = alias::model_values(g);
-        let draws: Vec<StartupDraw> = serde_json::from_value(draws.clone())?;
+        let draws: Vec<StartupDraw> =
+            serde_json::from_value(draws.clone()).wrap_err(DrawReplayError)?;
         let values = draws
             .into_iter()
             .map(|StartupDraw { call, result }| {
@@ -137,7 +148,8 @@ pub(crate) fn replay_startup<'a>(
                     .map(|result| StartupDraw { call, result })
                     .map_err(|m| eyre!(m))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .wrap_err(DrawReplayError)?;
         g.builtins.replay_draws(values);
     }
     let performed = g.builtins.replaying(seen);
@@ -145,12 +157,15 @@ pub(crate) fn replay_startup<'a>(
     let assumed = crate::check_assumes(g, modules, option_scopes, opt_gens);
     g.builtins.replace_io(printed);
     g.builtins.replayed(performed);
-    // a draw, read or process the record lacks is one TLC did once, before its search, which no
+    g.builtins
+        .finish_draws()
+        .map_err(|m| eyre!(m))
+        .wrap_err(DrawReplayError)?;
+    // a read or process the record lacks is one TLC did once, before its search, which no
     // evaluation now reproduces
     if let Some(m) = g.builtins.take_missed() {
         bail!("{m}");
     }
-    g.builtins.finish_draws().map_err(|m| eyre!(m))?;
     assumed?;
     g.close_startup().map_err(|m| eyre!(m))?;
     for og in opt_gens.iter() {

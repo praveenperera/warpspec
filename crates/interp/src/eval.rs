@@ -774,7 +774,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) draws: Cell<Draws>,
     pub(crate) enumerable: Cell<warpspec_sema::jvm::EnumerableRandom>,
     pub(crate) init_diagnostic: RefCell<Option<crate::check::InitDiagnostic>>,
-    pub(crate) startup_draws: RefCell<Vec<crate::StartupDraw>>,
+    startup_draws: RefCell<Result<Vec<crate::StartupDraw>, String>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
@@ -969,7 +969,7 @@ impl<'p> Machine<'p> {
             draws: Cell::new(Draws::None),
             enumerable: Cell::new(warpspec_sema::jvm::EnumerableRandom::new(run_seed)),
             init_diagnostic: RefCell::default(),
-            startup_draws: RefCell::default(),
+            startup_draws: RefCell::new(Ok(Vec::new())),
             lazy_depth: Cell::new(0),
             cyclic_frames: RefCell::new(Vec::new()),
             lazy_funs: RefCell::new(BudgetedVec::new()),
@@ -1014,13 +1014,29 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn record_draw(&self, call: DrawCall<&Value>, value: Value) -> R<Value> {
-        if self.stage.get() == Stage::Startup {
-            self.startup_draws.borrow_mut().push(crate::StartupDraw {
-                call: call.identity(|v| warpspec_value::draw::Input::new(v, self.budget()))?,
-                result: value.to_tla_string(self.budget())?,
-            });
+        // a recording failure belongs to replay, never to the spec's ASSUME
+        if self.stage.get() == Stage::Startup && self.startup_draws.borrow().is_ok() {
+            let draw = call
+                .identity(|v| warpspec_value::draw::Input::new(v, self.budget()))
+                .and_then(|call| {
+                    value
+                        .to_tla_string(self.budget())
+                        .map(|result| crate::StartupDraw { call, result })
+                });
+            let mut record = self.startup_draws.borrow_mut();
+            match (record.as_mut(), draw) {
+                (Ok(draws), Ok(draw)) => draws.push(draw),
+                (Ok(_), Err(e)) => {
+                    *record = Err(format!("cannot record startup draw {}: {e}", call.name()))
+                }
+                (Err(_), _) => {}
+            }
         }
         Ok(value)
+    }
+
+    pub(crate) fn take_startup_draws(&self) -> Result<Vec<crate::StartupDraw>, String> {
+        self.startup_draws.replace(Ok(Vec::new()))
     }
 
     /// A later search choice must not hide an earlier startup draw
