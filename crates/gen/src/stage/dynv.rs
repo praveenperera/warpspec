@@ -13,7 +13,36 @@
 //! generator's own arena, in order; the model replays the same steps (`seed`) when its
 //! arena is created, so the ids written into the generated code name the same values
 
+use super::expr::Collection;
 use super::*;
+use warpspec_lir::ir::LazySet;
+
+fn lazy_code(s: &LazySet) -> String {
+    let boxed = |x| format!("Box::new({})", lazy_code(x));
+    let body = match s {
+        LazySet::Fin(h) => format!("Fin({h}u32)"),
+        LazySet::Int => "Int".into(),
+        LazySet::Nat => "Nat".into(),
+        LazySet::Str => "Str".into(),
+        LazySet::Any => "Any".into(),
+        LazySet::Subset(x) => format!("Subset({})", boxed(x)),
+        LazySet::Seq(x) => format!("Seq({})", boxed(x)),
+        LazySet::FuncSet(x, y) => format!("FuncSet({}, {})", boxed(x), boxed(y)),
+        LazySet::Cup(x, y) => format!("Cup({}, {})", boxed(x), boxed(y)),
+        LazySet::Product(xs) => format!(
+            "Product(vec![{}])",
+            xs.iter().map(lazy_code).collect::<Vec<_>>().join(", ")
+        ),
+        LazySet::RecSet(fs) => format!(
+            "RecSet(vec![{}])",
+            fs.iter()
+                .map(|(id, x)| format!("({id}u32, {})", lazy_code(x)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    format!("gm::Lazy::{body}")
+}
 use warpspec_intern::gm::{SeedOp, encode_seed, seed_op};
 use warpspec_intern::{InternArena, NameOrder};
 
@@ -28,7 +57,7 @@ pub struct Seeds {
     /// Each universe whose members a model looks up as handles, with its table's index
     pub tables: Vec<(Rc<Univ>, Vec<u32>)>,
     /// Each lazily tested constant set, with its index
-    pub lazies: Vec<(CV, String)>,
+    pub lazies: Vec<(CV, LazySet)>,
 }
 
 impl Default for Seeds {
@@ -79,7 +108,7 @@ pub struct Prelude {
     pub order: Vec<String>,
     pub ops: Vec<(SeedOp, u32)>,
     pub tables: Vec<Vec<u32>>,
-    pub lazies: Vec<String>,
+    pub lazies: Vec<LazySet>,
 }
 
 impl Seeds {
@@ -160,6 +189,7 @@ fn seed(a: &InternArena) {
             ));
         }
         for (k, c) in p.lazies.iter().enumerate() {
+            let c = lazy_code(c);
             o.push_str(&format!(
                 "\n/// A set tested for membership without listing it\nfn lazy{k}() -> &'static gm::Lazy {{\n    static L: std::sync::OnceLock<gm::Lazy> = std::sync::OnceLock::new();\n    L.get_or_init(|| {c})\n}}\n"
             ));
@@ -182,7 +212,7 @@ fn tlc_levels(bounds: &[Bound], hs: Vec<String>) -> Vec<(&Bound, String)> {
 }
 
 /// How a loop over a handle's members combines its body's values
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fold {
     /// `\A`: TRUE until a member fails the body, where it stops
     All,
@@ -206,7 +236,7 @@ pub enum Fold {
 }
 
 /// The order a loop over a handle's members walks them in
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Walk {
     /// TLC's order of the set's members
     InOrder,
@@ -232,22 +262,33 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         cx.arena_calls += 1;
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
         let it = cx.cursor.clone().unwrap_or_else(|| "it".into());
-        let ms = self.t(cx, "(&[u32], bool)", format!("gm::members(arena(), {h})"));
+        let ms = self.bind_expr(
+            cx,
+            "(&[u32], bool)",
+            StageExpr::runtime(expr::RuntimeOp::Members(StageExpr::raw(h))),
+        );
         self.check(
             cx,
             format!("{ms}.1"),
             Kind::Error(crate::stage::Raise::Core),
         );
-        let n = self.t(cx, "u64", format!("{ms}.0.len() as u64"));
+        let n = self.bind_expr(
+            cx,
+            "u64",
+            StageExpr::runtime(expr::RuntimeOp::MemberCount(StageExpr::raw(&ms))),
+        );
         let at = self.t(
             cx,
             "u64",
             format!("if {it}[{j}] == 0 {{ 0 }} else {{ {it}[{j}] - 1 }}"),
         );
-        let cur = self.t(
+        let cur = self.bind_expr(
             cx,
             "u32",
-            format!("{ms}.0.get({at} as usize).copied().unwrap_or(0)"),
+            StageExpr::runtime(expr::RuntimeOp::MemberAt(
+                StageExpr::raw(ms),
+                StageExpr::raw(&at),
+            )),
         );
         let level = self.loop_level(
             site,
@@ -326,7 +367,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// The model's table of each member of `u` as a handle, by universe index
-    fn h_table(&self, u: &Rc<Univ>) -> R<String> {
+    fn h_table(&self, u: &Rc<Univ>) -> R<usize> {
         if let Some(k) = self
             .seeds
             .borrow()
@@ -334,7 +375,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             .iter()
             .position(|(w, _)| Rc::ptr_eq(w, u) || **w == **u)
         {
-            return Ok(format!("UH{k}"));
+            return Ok(k);
         }
         let mut hs = Vec::new();
         for x in &u.list {
@@ -343,7 +384,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let mut s = self.seeds.borrow_mut();
         s.tables.push((u.clone(), hs));
-        Ok(format!("UH{}", s.tables.len() - 1))
+        Ok(s.tables.len() - 1)
     }
 
     /// Calls `gm::f` with the arena, binding `(value, ok)` and raising TLC's error where the
@@ -405,11 +446,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         Some(ty),
                         "{op:?}"
                     );
-                    StageExpr::runtime(expr::RuntimeOp::Call {
-                        op,
-                        args: args.into_iter().map(StageExpr::raw).collect(),
-                        guard,
-                    })
+                    StageExpr::runtime(expr::RuntimeOp::Call { op, args, guard })
                 }
                 _ => {
                     let unread = match ty {
@@ -419,7 +456,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     };
                     StageExpr::raw(expr::arena_call(
                         f,
-                        &args.join(", "),
+                        &args
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         guard.as_ref(),
                         unread,
                     ))
@@ -444,6 +485,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         r
     }
 
+    fn construct(&self, cx: &mut Cx, c: Collection) -> String {
+        cx.arena_calls += 1;
+        let guard = self.conds_guard(cx).map(StageExpr::raw);
+        if guard.is_some() {
+            self.mark_guarded();
+        }
+        let t = self.bind_expr(
+            cx,
+            "(u32, bool)",
+            StageExpr::runtime(expr::RuntimeOp::Construct(c, guard)),
+        );
+        self.check(cx, format!("{t}.1"), Kind::Error(Raise::Core));
+        self.t(cx, "u32", format!("{t}.0"))
+    }
+
     /// `v` as a handle expression: a constant's seeded id, or code that interns it
     pub fn lift(&self, cx: &mut Cx, v: &V) -> R<String> {
         self.lose_forms(v);
@@ -461,31 +517,43 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::E(u, code) => {
                 let tab = self.h_table(u)?;
                 // in an arm TLC may skip the code may be any bits, so it stays in the table
-                if cx.conds.is_empty() {
-                    self.t(cx, "u32", format!("{tab}[({code}) as usize]"))
-                } else {
-                    let last = u.len().saturating_sub(1);
-                    self.t(cx, "u32", format!("{tab}[(({code}) as usize).min({last})]"))
-                }
+                self.bind_expr(
+                    cx,
+                    "u32",
+                    StageExpr::runtime(expr::RuntimeOp::Lookup {
+                        table: tab,
+                        code: StageExpr::raw(code),
+                        last: (!cx.conds.is_empty()).then(|| u.len().saturating_sub(1)),
+                    }),
+                )
             }
             V::Tup(xs) => {
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
-                self.h_call(cx, "u32", "seq_of", &format!("&[{}]", hs.join(", ")))
+                self.construct(
+                    cx,
+                    Collection::Seq(hs.into_iter().map(StageExpr::raw).collect(), None),
+                )
             }
             V::Rec(fs) => {
                 let mut parts = Vec::new();
                 for (n, x) in fs {
                     let id = self.h_str(n)?;
-                    parts.push(format!("({id}u32, {})", self.lift(cx, x)?));
+                    parts.push((
+                        StageExpr::raw(format!("{id}u32")),
+                        StageExpr::raw(self.lift(cx, x)?),
+                    ));
                 }
-                self.h_call(cx, "u32", "rec_of", &format!("&[{}]", parts.join(", ")))
+                self.construct(cx, Collection::Record(parts))
             }
             V::Fun(kv) => {
                 let mut parts = Vec::new();
                 for (k, x) in kv {
-                    parts.push(format!("({}, {})", self.h_const(k)?, self.lift(cx, x)?));
+                    parts.push((
+                        StageExpr::raw(self.h_const(k)?),
+                        StageExpr::raw(self.lift(cx, x)?),
+                    ));
                 }
-                self.h_call(cx, "u32", "fun_of", &format!("&[{}]", parts.join(", ")))
+                self.construct(cx, Collection::Function(parts))
             }
             V::Seq(t, code, _) => {
                 let Ty::Seq { cap, .. } = &**t else {
@@ -504,7 +572,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 } else {
                     format!("(({n}).max(0) as usize).min({})", hs.len())
                 };
-                self.h_call(cx, "u32", "seq_of", &format!("&[{}][..{n}]", hs.join(", ")))
+                self.construct(
+                    cx,
+                    Collection::Seq(
+                        hs.into_iter().map(StageExpr::raw).collect(),
+                        Some(StageExpr::raw(n)),
+                    ),
+                )
             }
             V::Set(u, ws) => {
                 let tab = self.h_table(u)?;
@@ -514,7 +588,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         continue;
                     }
                     pushes.push_str(&format!(
-                        "let mut b = ({code}) & {may:#x}u64; while b != 0 {{ let i = b.trailing_zeros() as usize; b &= b - 1; m.push({tab}[{} + i]); }} ",
+                        "let mut b = ({code}) & {may:#x}u64; while b != 0 {{ let i = b.trailing_zeros() as usize; b &= b - 1; m.push(UH{tab}[{} + i]); }} ",
                         64 * c
                     ));
                 }
@@ -527,7 +601,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             V::Elems(xs) => {
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
-                self.h_call(cx, "u32", "set_of", &format!("&[{}]", hs.join(", ")))
+                self.construct(
+                    cx,
+                    Collection::Set(hs.into_iter().map(StageExpr::raw).collect()),
+                )
             }
             V::X(sx) if let SetX::Guarded(ms) = &**sx => {
                 let V::H(h) = self.h_guarded(cx, ms.clone())? else {
@@ -645,7 +722,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     cx,
                     "u64",
                     format!(
-                        "{{ let mut i = 0usize; let mut at = u64::MAX; while at == u64::MAX && i < {tab}.len() {{ if {tab}[i] == {h} {{ at = i as u64; }} i += 1; }} at }}"
+                        "{{ let mut i = 0usize; let mut at = u64::MAX; while at == u64::MAX && i < UH{tab}.len() {{ if UH{tab}[i] == {h} {{ at = i as u64; }} i += 1; }} at }}"
                     ),
                 );
                 let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
@@ -658,7 +735,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Ty::Set(u) => {
                 cx.arena_calls += 1;
                 let tab = self.h_table(u)?;
-                let ms = self.t(cx, "(&[u32], bool)", format!("gm::members(arena(), {h})"));
+                let ms = self.bind_expr(
+                    cx,
+                    "(&[u32], bool)",
+                    StageExpr::runtime(expr::RuntimeOp::Members(StageExpr::raw(h))),
+                );
                 self.check(
                     cx,
                     format!("{ms}.1"),
@@ -673,7 +754,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         cx,
                         "(u64, bool)",
                         format!(
-                            "{{ let mut w = 0u64; let mut all = true; for &x in {ms}.0 {{ let mut i = 0usize; let mut found = false; while !found && i < {tab}.len() {{ if {tab}[i] == x {{ found = true; }} else {{ i += 1; }} }} if !found {{ all = false; }} else if i / 64 == {c} {{ w |= 1u64 << (i % 64); }} }} (w, all) }}"
+                            "{{ let mut w = 0u64; let mut all = true; for &x in {ms}.0 {{ let mut i = 0usize; let mut found = false; while !found && i < UH{tab}.len() {{ if UH{tab}[i] == x {{ found = true; }} else {{ i += 1; }} }} if !found {{ all = false; }} else if i / 64 == {c} {{ w |= 1u64 << (i % 64); }} }} (w, all) }}"
                         ),
                     );
                     let k = overflow(Why::EncodingLimit, "set", "members of its universe");
@@ -800,7 +881,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         for (v, g) in picked {
             let add = |cx: &mut Cx, acc: &str| -> R<String> {
                 let h = self.lift(cx, &v)?;
-                let one = self.h_call(cx, "u32", "set_of", &format!("&[{h}]"));
+                let one = self.construct(cx, Collection::Set(vec![StageExpr::raw(h)]));
                 Ok(self.h_call(cx, "u32", "union", [acc.to_string(), one.to_string()]))
             };
             acc = match &g {
@@ -864,7 +945,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 cx,
                 "bool",
                 "mem_lazy",
-                [xh.to_string(), l.to_string()],
+                [StageExpr::raw(xh), l],
                 raise,
             )));
         }
@@ -901,7 +982,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 cx,
                 "bool",
                 "subseteq_lazy",
-                [a.to_string(), l.to_string()],
+                [StageExpr::raw(a), l],
             )));
         }
         let b = self.lift(cx, y)?;
@@ -914,51 +995,50 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// A constant set as the model's lazily tested set
-    pub(super) fn h_lazy(&self, c: &CV) -> R<String> {
-        if let Some(k) = self.seeds.borrow().lazies.iter().position(|(x, _)| x == c) {
-            return Ok(format!("lazy{k}()"));
-        }
-        let code = self.lazy_code(c)?;
-        let mut s = self.seeds.borrow_mut();
-        s.lazies.push((c.clone(), code));
-        Ok(format!("lazy{}()", s.lazies.len() - 1))
+    pub(super) fn h_lazy(&self, c: &CV) -> R<StageExpr> {
+        let index = self.seeds.borrow().lazies.iter().position(|(x, _)| x == c);
+        let k = match index {
+            Some(k) => k,
+            None => {
+                let set = self.lazy_set(c)?;
+                let mut s = self.seeds.borrow_mut();
+                s.lazies.push((c.clone(), set));
+                s.lazies.len() - 1
+            }
+        };
+        Ok(StageExpr::runtime(expr::RuntimeOp::Lazy(
+            u32::try_from(k).map_err(|_| "too many lazy sets")?,
+        )))
     }
 
-    fn lazy_code(&self, c: &CV) -> R<String> {
-        let b = |c: &CV| -> R<String> { Ok(format!("Box::new({})", self.lazy_code(c)?)) };
+    fn lazy_set(&self, c: &CV) -> R<LazySet> {
+        let b = |x| self.lazy_set(x).map(Box::new);
         Ok(match c {
             CV::Sym(s) => match &**s {
-                Sym::Nat => "gm::Lazy::Nat".into(),
-                Sym::Int => "gm::Lazy::Int".into(),
-                Sym::Str => "gm::Lazy::Str".into(),
-                Sym::Any => "gm::Lazy::Any".into(),
-                Sym::Seq(x) => format!("gm::Lazy::Seq({})", b(x)?),
-                Sym::Subset(x) => format!("gm::Lazy::Subset({})", b(x)?),
-                Sym::FuncSet(d, r) => format!("gm::Lazy::FuncSet({}, {})", b(d)?, b(r)?),
-                Sym::Product(xs) => format!(
-                    "gm::Lazy::Product(vec![{}])",
-                    xs.iter()
-                        .map(|x| self.lazy_code(x))
-                        .collect::<R<Vec<_>>>()?
-                        .join(", ")
-                ),
+                Sym::Nat => LazySet::Nat,
+                Sym::Int => LazySet::Int,
+                Sym::Str => LazySet::Str,
+                Sym::Any => LazySet::Any,
+                Sym::Seq(x) => LazySet::Seq(b(x)?),
+                Sym::Subset(x) => LazySet::Subset(b(x)?),
+                Sym::FuncSet(d, r) => LazySet::FuncSet(b(d)?, b(r)?),
+                Sym::Product(xs) => {
+                    LazySet::Product(xs.iter().map(|x| self.lazy_set(x)).collect::<R<_>>()?)
+                }
                 Sym::RecSet(fs) => {
                     let mut fs = fs.clone();
                     crate::cv::sort_fields(&mut fs);
-                    let mut parts = Vec::new();
-                    for (n, x) in &fs {
-                        parts.push(format!("({}u32, {})", self.h_str(n)?, self.lazy_code(x)?));
-                    }
-                    format!("gm::Lazy::RecSet(vec![{}])", parts.join(", "))
+                    LazySet::RecSet(
+                        fs.iter()
+                            .map(|(n, x)| Ok((self.h_str(n)?, self.lazy_set(x)?)))
+                            .collect::<R<_>>()?,
+                    )
                 }
                 Sym::Cup(xs) => {
                     let mut it = xs.iter().rev();
-                    let mut acc = self.lazy_code(it.next().ok_or("an empty union")?)?;
+                    let mut acc = self.lazy_set(it.next().ok_or("an empty union")?)?;
                     for x in it {
-                        acc = format!(
-                            "gm::Lazy::Cup(Box::new({}), Box::new({acc}))",
-                            self.lazy_code(x)?
-                        );
+                        acc = LazySet::Cup(b(x)?, Box::new(acc));
                     }
                     acc
                 }
@@ -968,7 +1048,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     ));
                 }
             },
-            _ => format!("gm::Lazy::Fin({})", self.h_const(c)?),
+            _ => LazySet::Fin(self.h_seed(c)?),
         })
     }
 
@@ -1031,11 +1111,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // the loop raises the body's checks again in its own predicate scope, which maps them
         sub.pred_scopes = Vec::new();
         // each iteration evaluates the body's effects again, so each has numbers of its own
-        let it = format!("it{n}");
-        sub.fx_salt = Some(match &cx.fx_salt {
-            Some(outer) => format!("rt::fx_at({outer}, {it} as u64)"),
-            None => format!("{it} as u64"),
-        });
+        sub.fx_salt = Some(StageExpr::runtime(expr::RuntimeOp::Iteration(
+            n,
+            cx.fx_salt.clone(),
+        )));
         let r = body(&mut sub, V::H(elem.clone()))?;
         // a map's or function's value is interned inside the loop, with its checks
         let image = match fold {
@@ -1054,7 +1133,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         cx.vars_read.extend(sub.vars_read);
         // one flag for each kind the body raises, so an overflow keeps its own site; flag 0 is
         // reserved for `step_raise` (`Raise::Module` for `SelectSeq`, `Raise::Core` otherwise),
-        // which `loop_int` and `loop_bool` clear
+        // which a failed handle conversion clears
         let step_raise = if fold == Fold::Select {
             crate::stage::Raise::Module
         } else {
@@ -1068,139 +1147,39 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
         }
         let has_post_check = !matches!(fold, Fold::All | Fold::Any | Fold::Sum | Fold::Prod(_));
-        let (ty, t) = if matches!(fold, Fold::All | Fold::Any) && !matches!(r, V::H(_)) {
-            let checks = sub
-                .checks
-                .iter()
-                .map(|(c, k)| {
-                    (
-                        StageExpr::raw(c.code()),
-                        oks.iter().position(|(kind, _)| kind == k).unwrap(),
-                    )
-                })
-                .collect();
-            let op = expr::RuntimeOp::Quantify {
-                all: fold == Fold::All,
-                domain: StageExpr::raw(s),
-                elem: Temp(n),
-                body: sub.stmts.into_vec(),
-                checks,
-                flags: oks.len(),
-                predicate: StageExpr::raw(bv(&r)?),
-            };
-            let annotation = format!("(bool, bool, bool, {})", vec!["bool"; oks.len()].join(", "));
-            (
-                "bool",
-                self.fresh_expr(cx, &annotation, StageExpr::runtime(op)),
-            )
-        } else {
-            // check in exact `sub.checks` evaluation order so the first failing check (e.g. a
-            // standard-module error before a core error, or an Assert before an error) breaks the
-            // loop and sets only its own flag
-            let mut stmts = crate::stage::Stmt::join_rendered(&sub.stmts);
-            let mut run_idx: Option<usize> = None;
-            let mut run_cs: Vec<String> = Vec::new();
-            let flush_run = |stmts: &mut String, idx: &mut Option<usize>, cs: &mut Vec<String>| {
-                if let Some(k) = idx.take() {
-                    stmts.push_str(&format!(
-                        " if !({}) {{ ok{k} = false; break; }}",
-                        cs.join(" && ")
-                    ));
-                    cs.clear();
-                }
-            };
-            for (c, k) in &sub.checks {
-                let idx = oks.iter().position(|(kind, _)| kind == k).unwrap();
-                if run_idx != Some(idx) {
-                    flush_run(&mut stmts, &mut run_idx, &mut run_cs);
-                    run_idx = Some(idx);
-                }
-                run_cs.push(format!("({c})"));
-            }
-            flush_run(&mut stmts, &mut run_idx, &mut run_cs);
-            let src = if fold == Fold::Select {
-                "elems"
-            } else {
-                "members"
-            };
-            let walk = match fold {
-                Fold::Prod(Walk::FirstThenReverse) => "gm::forall_walk(ms)",
-                _ => "ms.iter()",
-            };
-            let (init, step, out) = match fold {
-                Fold::All => (
-                    "true",
-                    format!("if !({}) {{ acc = false; break; }}", self.loop_bool(&r)?),
-                    "",
-                ),
-                Fold::Any => (
-                    "false",
-                    format!("if {} {{ acc = true; break; }}", self.loop_bool(&r)?),
-                    "",
-                ),
-                Fold::Choose => (
-                    "u32::MAX",
-                    format!("if {} {{ acc = {elem}; break; }}", self.loop_bool(&r)?),
-                    "",
-                ),
-                Fold::Filter => (
-                    "Vec::new()",
-                    format!("if {} {{ acc.push({elem}); }}", self.loop_bool(&r)?),
-                    "gm::set_of(arena(), &acc)",
-                ),
-                Fold::Select => (
-                    "Vec::new()",
-                    format!("if {} {{ acc.push({elem}); }}", self.loop_bool(&r)?),
-                    "gm::seq_of(arena(), &acc)",
-                ),
-                Fold::Map => (
-                    "Vec::new()",
-                    format!("acc.push({});", image.as_deref().unwrap()),
-                    "gm::set_of(arena(), &acc)",
-                ),
-                Fold::Fun => (
-                    "Vec::new()",
-                    format!("acc.push(({elem}, {}));", image.as_deref().unwrap()),
-                    "gm::fun_of(arena(), &acc)",
-                ),
-                Fold::Sum => (
-                    "0i64",
-                    format!("acc = acc.saturating_add({});", self.loop_int(&r)?),
-                    "",
-                ),
-                // an instance with no branch ends the action, as TLC stops evaluating `\A` there
-                Fold::Prod(_) => (
-                    "1i64",
-                    format!(
-                        "acc = acc.saturating_mul({}); if acc == 0 {{ break; }}",
-                        self.loop_int(&r)?
-                    ),
-                    "",
-                ),
-            };
-            let (ty, ret) = match fold {
-                Fold::All | Fold::Any => ("bool", "(acc, true)".to_string()),
-                Fold::Sum | Fold::Prod(_) => ("i64", "(acc, true)".to_string()),
-                Fold::Choose => (
-                    "u32",
-                    // no member satisfies the body: TLC's error
-                    "if acc == u32::MAX { (0u32, false) } else { (acc, true) }".to_string(),
-                ),
-                _ => ("u32", out.to_string()),
-            };
-            let flags = (0..oks.len()).map(|k| format!("ok{k}")).collect::<Vec<_>>();
-            let annotation = format!("({ty}, bool, bool, {})", vec!["bool"; oks.len()].join(", "));
-            let code = format!(
-                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm, okr, {}) }}",
-                flags
-                    .iter()
-                    .map(|f| format!("let mut {f} = true;"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                flags.join(", ")
-            );
-            (ty, self.fresh(cx, &annotation, code))
+        let checks = sub
+            .checks
+            .iter()
+            .map(|(c, k)| {
+                (
+                    StageExpr::raw(c.code()),
+                    oks.iter().position(|(kind, _)| kind == k).unwrap(),
+                )
+            })
+            .collect();
+        let ty = match fold {
+            Fold::All | Fold::Any => "bool",
+            Fold::Sum | Fold::Prod(_) => "i64",
+            _ => "u32",
         };
+        let (value, decode) = match (image, &r) {
+            (Some(h), _) => (h, false),
+            (_, V::H(h)) => (h.clone(), true),
+            _ if ty == "i64" => (self.loop_int(&r)?, false),
+            _ => (bv(&r)?, false),
+        };
+        let op = expr::RuntimeOp::Fold {
+            fold,
+            decode,
+            domain: StageExpr::raw(s),
+            elem: Temp(n),
+            body: sub.stmts.into_vec(),
+            checks,
+            flags: oks.len(),
+            value: StageExpr::raw(value),
+        };
+        let annotation = format!("({ty}, bool, bool, {})", vec!["bool"; oks.len()].join(", "));
+        let t = self.fresh_expr(cx, &annotation, StageExpr::runtime(op));
         // check in TLC's exact evaluation order:
         // 1. opening the domain set/sequence (`okm`, before the loop)
         // 2. the body's own checks (`ok0..`, raised during iteration before any post-loop sentinel)
@@ -1231,25 +1210,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         })
     }
 
-    /// A loop body's integer as code, read from the arena when it is a handle
+    /// A non-handle loop body as an integer
     fn loop_int(&self, r: &V) -> R<String> {
         match r {
-            V::H(h) => Ok(format!(
-                "{{ let (i, ok) = gm::get_int(arena(), {h}); if !ok {{ ok0 = false; break; }} i }}"
-            )),
             V::C(CV::Int(i)) => Ok(format!("{i}i64")),
             V::I(c) => Ok(c.clone()),
             _ => Err(format!("a fork count that is no integer: {r:?}")),
-        }
-    }
-
-    /// A loop body's Boolean as code, read from the arena when it is a handle
-    fn loop_bool(&self, r: &V) -> R<String> {
-        match r {
-            V::H(h) => Ok(format!(
-                "{{ let (b, ok) = gm::get_bool(arena(), {h}); if !ok {{ ok0 = false; break; }} b }}"
-            )),
-            _ => bv(r),
         }
     }
 }
@@ -1642,7 +1608,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let V::H(h) = x else { unreachable!() };
         // TLC binds `<<a, b>>` only to a tuple of exactly as many elements
         let n = b.names.len();
-        let fits = self.t(cx, "bool", format!("gm::is_tuple(arena(), {h}, {n})"));
+        let fits = self.bind_expr(
+            cx,
+            "bool",
+            StageExpr::runtime(expr::RuntimeOp::IsTuple(StageExpr::raw(h), n)),
+        );
         self.check(cx, fits, Kind::Error(crate::stage::Raise::Core));
         let mut env2 = env.clone();
         for (i, n) in b.names.iter().enumerate() {
@@ -1655,19 +1625,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 }
 
 /// Arena operands kept separate until the Rust backend renders the call
-pub struct ArenaArgs(Vec<String>);
+pub struct ArenaArgs(Vec<StageExpr>);
+impl<const N: usize> From<[StageExpr; N]> for ArenaArgs {
+    fn from(xs: [StageExpr; N]) -> Self {
+        Self(xs.into())
+    }
+}
 impl From<&str> for ArenaArgs {
     fn from(x: &str) -> Self {
-        Self(vec![x.into()])
+        Self(vec![StageExpr::raw(x)])
     }
 }
 impl From<&String> for ArenaArgs {
     fn from(x: &String) -> Self {
-        Self(vec![x.clone()])
+        Self(vec![StageExpr::raw(x)])
     }
 }
 impl<const N: usize> From<[String; N]> for ArenaArgs {
     fn from(xs: [String; N]) -> Self {
-        Self(xs.into())
+        Self(xs.map(StageExpr::raw).into())
     }
 }

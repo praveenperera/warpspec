@@ -1830,7 +1830,7 @@ fn compile_staged(
             }
             let fkey: Vec<(String, String, String)> = b.family[..nf]
                 .iter()
-                .map(|l| (l.cur.clone(), l.has.clone(), l.next.clone()))
+                .map(|l| (l.cur.clone(), l.has.to_string(), l.next.to_string()))
                 .collect();
             let key = (
                 b.pre[..np].to_vec(),
@@ -2271,8 +2271,8 @@ fn compile_staged(
         let effects = cx.effects.take_run();
         Some(rt::RtConstraint {
             stmts: cx.stmts.into_vec(),
-            holds: expr,
-            checks: ovf,
+            holds: expr.into(),
+            checks: ovf.into_iter().map(|(c, k)| (c.into(), k)).collect(),
             effects,
         })
     } else {

@@ -755,9 +755,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 };
                 let sub = self.t(&mut b0, "u64", format!("{it}[{j}] & !(1u64 << 63)"));
                 self.subset_walk.set(true);
-                let next = format!(
-                    "if {sub} == {walked} {{ 0 }} else {{ subset_next({sub}, {walked}) | (1u64 << 63) }}"
-                );
+                let next =
+                    crate::stage::StageExpr::runtime(crate::stage::expr::RuntimeOp::NextSubset(
+                        crate::stage::StageExpr::raw(&sub),
+                        crate::stage::StageExpr::raw(walked),
+                    ));
                 let value = match &perm {
                     None => sub.clone(),
                     Some(perm) => {
@@ -1928,19 +1930,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 // on an earlier bound
                 match &v {
                     V::H(h) => {
-                        let ms = self.t(
+                        let ms = self.bind_expr(
                             &mut b0,
                             "(&[u32], bool)",
-                            format!("gm::members(arena(), {h})"),
+                            crate::stage::StageExpr::runtime(
+                                crate::stage::expr::RuntimeOp::Members(
+                                    crate::stage::StageExpr::raw(h),
+                                ),
+                            ),
                         );
                         self.check(&mut b0, format!("{ms}.1"), Kind::Error(Raise::Core));
                     }
                     V::X(sx) if let SetX::Subset(V::H(h)) = &**sx => {
                         let p = self.h_call(&mut b0, "u32", "powerset", h);
-                        let ms = self.t(
+                        let ms = self.bind_expr(
                             &mut b0,
                             "(&[u32], bool)",
-                            format!("gm::members(arena(), {p})"),
+                            crate::stage::StageExpr::runtime(
+                                crate::stage::expr::RuntimeOp::Members(
+                                    crate::stage::StageExpr::raw(p),
+                                ),
+                            ),
                         );
                         self.check(&mut b0, format!("{ms}.1"), Kind::Error(Raise::Core));
                     }

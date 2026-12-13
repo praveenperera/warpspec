@@ -137,6 +137,13 @@ pub trait Sink {
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes on
     /// it, with this code; only a module lowered with its pruned checks calls it
     fn pruned(&mut self, code: u32);
+    /// A checker runtime call, in evaluation order, with the result type from [`HostFn::sig`]
+    fn runtime(&mut self, f: HostFn, _args: &[Value]) -> R<Value> {
+        malformed(format!(
+            "rt::{}: the interpreter has no checker runtime",
+            f.name()
+        ))
+    }
     /// A trace decoder's visitor call ([`HostFn::is_visit`]) with its arguments; a sink that
     /// decodes nothing refuses it
     fn visit(&mut self, f: HostFn, _args: &[Value]) -> R<()> {
@@ -779,11 +786,15 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                 sink.visit(*f, &vs)?;
                 Value::Unit
             }
-            ExprKind::Host(f, _) => {
-                return malformed(format!(
-                    "rt::{}: the interpreter has no checker runtime",
-                    f.name()
-                ));
+            ExprKind::Host(f, xs) => {
+                let args = xs.iter().map(|x| self.expr(fr, x)).collect::<R<Vec<_>>>()?;
+                let sink = self.sink.as_deref_mut().ok_or_else(|| {
+                    Error::Malformed(format!(
+                        "rt::{}: the interpreter has no checker runtime",
+                        f.name()
+                    ))
+                })?;
+                sink.runtime(*f, &args)?
             }
             // the model's arena is the sink's, as only a host that keeps one can answer
             ExprKind::Arena(f, xs) => {

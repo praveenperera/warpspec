@@ -59,6 +59,27 @@ pub fn emitting<T>(staged: &Helpers, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// Resolve a scalar operand only against the helpers this staging registered
+pub(super) fn operation(name: &str) -> Option<(u32, super::scalar::Wide)> {
+    use super::scalar::Wide;
+    USED.with(|u| {
+        u.borrow().iter().find_map(|h| match *h {
+            Helper::Ops(n) => [
+                ("and", Wide::And),
+                ("or", Wide::Or),
+                ("not", Wide::Not),
+                ("shl", Wide::Shl),
+                ("shr", Wide::Shr),
+            ]
+            .into_iter()
+            .find_map(|(key, op)| (name == format!("w{n}_{key}")).then_some((n, op))),
+            Helper::Conv { from, to } => {
+                (name == format!("w{from}_to{to}")).then_some((from, Wide::Convert(to)))
+            }
+        })
+    })
+}
+
 /// The names of the helpers in use, for a module that imports them
 pub fn names() -> Vec<String> {
     USED.with(|u| {

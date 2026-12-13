@@ -27,7 +27,7 @@ use super::*;
 
 /// The most iterations a recursion loop runs: past it the run stops with TLC's error, as
 /// TLC's evaluation overflows its stack on recursion that deep
-pub(super) const MAX_ITERS: u64 = 1 << 20;
+pub(crate) const MAX_ITERS: u64 = 1 << 20;
 
 /// What `rec_loop_in` fails with, inside a memoized staging, to leave a call to unrolling
 const UNROLL: &str = "recursion that is no loop";
@@ -373,7 +373,7 @@ fn flags(k: Kind) -> bool {
     )
 }
 /// The flag bit set when the loop runs past `MAX_ITERS`, above every kind's
-const DEEP_BIT: u32 = 63;
+pub(crate) const DEEP_BIT: u32 = 63;
 
 /// The kinds a loop's flag word holds, one bit each, in the order the step first raises them
 fn flag_kinds(ks: impl Iterator<Item = Kind>) -> Vec<Kind> {
@@ -867,48 +867,44 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 first
             };
             let n = self.fresh_n();
-            let (fl, it) = (format!("rf{n}"), format!("ri{n}"));
             let res_temp = crate::stage::temp::Temp(self.fresh_n());
             let res = res_temp.to_string();
             // only the first check that fails sets its bit, so an Assert TLC meets before
             // an error is the one reported, whichever kind comes first in the flag word
-            let mut flags = String::new();
             let kinds = flag_kinds(step.fails.iter().map(|(k, _)| *k));
-            for (kind, f) in &step.fails {
-                let bit = kinds.iter().position(|k| k == kind).unwrap();
-                flags.push_str(&format!("if {f} {{ {fl} |= 1 << {bit}; }} else "));
-            }
-            if !flags.is_empty() {
-                flags.push_str("{} ");
-            }
-            let words = |ws: &[String]| ws.join(", ");
-            let outs: Vec<String> = (0..w)
-                .map(|i| format!("{src}[{i}]"))
-                .chain([fl.clone()])
+            let failures = step
+                .fails
+                .into_iter()
+                .map(|(kind, f)| {
+                    (
+                        StageExpr::raw(f),
+                        kinds.iter().position(|k| *k == kind).unwrap(),
+                    )
+                })
                 .collect();
-            let looped = format!(
-                "{{ let mut {src}: [u64; {w}] = [{first}]; let mut {fl}: u64 = 0; let mut {it}: u64 = 0; loop {{ {body} {flags}if {fl} != 0 || {stop} {{ break; }} {it} += 1; if {it} >= {MAX_ITERS} {{ {fl} |= 1 << {DEEP_BIT}; break; }} {src} = [{next}]; }} [{outs}] }}",
-                first = words(&first),
-                body = crate::stage::Stmt::join_rendered(&step.stmts),
-                stop = step.stop,
-                next = words(&step.words),
-                outs = outs.join(", "),
-            );
             let reach = if cx.conds.is_empty() {
                 "true".to_string()
             } else {
                 cx.conds.join(" && ")
             };
-            let rhs = if reach == "true" {
-                looped
-            } else {
+            let guard = (reach != "true").then(|| {
                 self.mark_guarded();
-                format!("if {reach} {looped} else {{ [0u64; {}] }}", w + 1)
+                StageExpr::raw(reach)
+            });
+            let op = expr::RuntimeOp::Recur {
+                source: src,
+                id: n,
+                first: first.into_iter().map(StageExpr::raw).collect(),
+                body: step.stmts,
+                failures,
+                stop: StageExpr::raw(step.stop),
+                next: step.words.into_iter().map(StageExpr::raw).collect(),
+                guard,
             };
             cx.stmts.push(crate::stage::Stmt::impure(
                 res_temp,
                 format!("[u64; {}]", w + 1),
-                crate::stage::StageExpr::raw(rhs),
+                StageExpr::runtime(op),
             ));
             let fword = format!("{res}[{w}]");
             for (bit, kind) in kinds.iter().enumerate() {

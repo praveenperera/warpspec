@@ -1,0 +1,146 @@
+//! Checks on states that constraints discard, including Init's original order
+use super::{BuildError, Model, ModuleBuilder, Pass, R, U32, Val, Values, array, emit, stage};
+use crate::{InitFail, cv::CV, emit::Shape};
+use warpspec_abi as abi;
+use warpspec_lir::ir::{PrunedTrace, VisitOp as Op};
+
+fn index(i: usize) -> R<u32> {
+    u32::try_from(i)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .filter(|&n| n <= abi::PRUNED_PROPERTY_INDEX_MASK)
+        .ok_or_else(|| BuildError::InvalidMeta("too many pruned checks".into()))
+}
+
+fn initial(f: InitFail) -> R<u32> {
+    let (tag, at, error) = match f {
+        InitFail::Invariant { at, error } => (0, at, error),
+        InitFail::Property { at, error } => (abi::PRUNED_PROPERTY, at, error),
+    };
+    Ok(tag | index(at)? | if error { abi::INV_EVAL_ERROR } else { 0 })
+}
+
+fn visit(c: &CV, out: &mut Vec<Op>) {
+    match c {
+        CV::Int(x) => out.push(Op::Int(*x)),
+        CV::Bool(x) => out.push(Op::Bool(*x)),
+        CV::Model(x) => out.push(Op::ModelValue(x.clone())),
+        CV::Str(x) => out.push(Op::String(x.clone())),
+        CV::Set(xs) | CV::Tup(xs) => {
+            out.push(Op::Open(if matches!(c, CV::Set(_)) {
+                abi::KIND_SET
+            } else {
+                abi::KIND_SEQ
+            }));
+            for x in xs {
+                visit(x, out);
+            }
+            out.push(Op::Close);
+        }
+        CV::Fun(_) | CV::Rec(_) => {
+            let kv = c.graph().expect("function graph");
+            let shape = Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>());
+            out.push(Op::Open(match shape {
+                Shape::Seq => abi::KIND_SEQ,
+                Shape::Rec => abi::KIND_REC,
+                Shape::Fun => abi::KIND_FUN,
+            }));
+            for (k, x) in &kv {
+                match (shape, k) {
+                    (Shape::Seq, _) => {}
+                    (Shape::Rec, CV::Str(n)) => out.push(Op::Field(n.clone())),
+                    _ => visit(k, out),
+                }
+                visit(x, out);
+            }
+            out.push(Op::Close);
+        }
+        CV::Sym(_) => match emit::listed(c) {
+            Some(xs) => visit(&CV::Set(xs), out),
+            None => out.push(Op::ModelValue(emit::cv_tla(c))),
+        },
+    }
+}
+
+pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64, depth: u64) -> R<()> {
+    let meta = out.meta_mut();
+    meta.pruned_lowered = true;
+    meta.pruned_property = abi::PRUNED_PROPERTY;
+    meta.pruned_truncated = abi::PRUNED_TRUNCATED;
+    let mut trace = PrunedTrace::default();
+    for (j, p) in m.init_pruned.iter().enumerate() {
+        meta.init_at.push(p.at);
+        meta.init_pruned.push(initial(p.fail)?);
+        for (i, c) in p.vals.iter().enumerate() {
+            let mut ops = vec![];
+            visit(c, &mut ops);
+            trace.init.push(((j, i), ops));
+        }
+    }
+    out.set_pruned_trace(Ok(trace));
+    out.func("pruned", U32, false, |f| {
+        let s = f.param("s", array(words), Pass::Ref)?;
+        let k = f.param("k", U32, Pass::Value)?;
+        let cursor = f.param("it", array(depth.max(1)), Pass::Ref)?;
+        f.body().switch(k.get(), |sw| {
+            for (slot, sl) in m.slots.iter().enumerate() {
+                let Some(p) = &sl.pruned else { continue };
+                sw.arm(&[slot as i128], |b| {
+                    let trunc: Vec<_> = sl
+                        .cx
+                        .checks
+                        .iter()
+                        .filter(|(_, k)| *k == stage::Kind::Truncated)
+                        .map(|(c, _)| c)
+                        .collect();
+                    let mut roots: Vec<_> = trunc.iter().map(|c| c.code()).collect();
+                    for i in &p.invs {
+                        roots.push(i.holds.code());
+                        roots.extend(i.errors.iter().chain(&i.overflows).map(stage::Root::as_str));
+                    }
+                    for (h, checks) in &p.actions {
+                        roots.push(h.code());
+                        roots.extend(checks.iter().map(|(c, _)| c.code()));
+                    }
+                    let vars = Values::with_cursor(Some(cursor.get())).extend(
+                        b,
+                        s.get(),
+                        None,
+                        &emit::needed(&p.stmts, &roots),
+                    )?;
+                    for c in trunc {
+                        b.guard(vars.check(c)?, |b| b.ret(Val::u32(abi::PRUNED_TRUNCATED)))?;
+                    }
+                    for (j, i) in p.invs.iter().enumerate() {
+                        let code = index(j)?;
+                        for (cs, flag) in [
+                            (&i.overflows, abi::INV_OVERFLOW),
+                            (&i.errors, abi::INV_EVAL_ERROR),
+                        ] {
+                            for c in cs {
+                                b.guard(vars.cond(c)?, |b| b.ret(Val::u32(code | flag)))?;
+                            }
+                        }
+                        b.guard(vars.check(&i.holds)?, |b| b.ret(Val::u32(code)))?;
+                    }
+                    for (j, (h, checks)) in p.actions.iter().enumerate() {
+                        let code = abi::PRUNED_PROPERTY | index(j)?;
+                        for (c, kind) in checks {
+                            let flag = match kind.stopping() {
+                                stage::Kind::Assert => abi::INV_EVAL_ERROR | abi::INV_OVERFLOW,
+                                stage::Kind::Overflow(_) | stage::Kind::Incomplete => {
+                                    abi::INV_OVERFLOW
+                                }
+                                _ => abi::INV_EVAL_ERROR,
+                            };
+                            b.guard(vars.check(c)?, |b| b.ret(Val::u32(code | flag)))?;
+                        }
+                        b.guard(vars.check(h)?, |b| b.ret(Val::u32(code)))?;
+                    }
+                    b.ret(Val::u32(0))
+                })?;
+            }
+            sw.default(|b| b.ret(Val::u32(0)))
+        })
+    })
+}

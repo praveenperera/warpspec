@@ -179,6 +179,7 @@ fn lazy(l: &LazySet) -> gm::Lazy {
     match l {
         LazySet::Fin(h) => gm::Lazy::Fin(*h),
         LazySet::Int => gm::Lazy::Int,
+        LazySet::Any => gm::Lazy::Any,
         LazySet::Nat => gm::Lazy::Nat,
         LazySet::Str => gm::Lazy::Str,
         LazySet::Subset(s) => gm::Lazy::Subset(b(s)),

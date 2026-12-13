@@ -2,10 +2,27 @@
 use super::temp::{self, Temp};
 use warpspec_lir::ir::{BinOp, Int, Intrinsic};
 
+/// Operation on a packed sequence wider than two words
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Wide {
+    And,
+    Or,
+    Not,
+    Shl,
+    Shr,
+    Convert(u32),
+}
+
 /// One postfix operation on staged scalar values
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     Temp(Temp),
+    Cursor,
+    Array(usize),
+    Fill(u64),
+    Wide(u32, Wide),
+    Scratch,
+    Reached(usize),
     Number(i128, Option<Int>),
     Bool(bool),
     Cast(Int),
@@ -59,6 +76,49 @@ impl Operands<'_> {
     }
     fn atom(&mut self, depth: usize) -> R<()> {
         self.rest = self.rest.trim_start();
+        if self.take("[") {
+            self.expr(0, depth)?;
+            if self.take(";") {
+                let n = self.rest.trim_start();
+                let (len, rest) = n.split_once(']').ok_or(())?;
+                self.rest = rest;
+                return self.push(Op::Fill(len.parse().map_err(|_| ())?));
+            }
+            let mut n = 1;
+            while self.take(",") {
+                self.expr(0, depth)?;
+                n += 1;
+            }
+            self.expect("]")?;
+            return self.push(Op::Array(n));
+        }
+        if self.rest.starts_with('w') {
+            let (name, rest) = self.rest.split_once('(').ok_or(())?;
+            let (width, op) = super::words::operation(name).ok_or(())?;
+            self.rest = rest;
+            self.expr(0, depth)?;
+            if !matches!(op, Wide::Not | Wide::Convert(_)) {
+                self.expect(",")?;
+                self.expr(0, depth)?;
+            }
+            self.expect(")")?;
+            return self.push(Op::Wide(width, op));
+        }
+        if self.take("it") {
+            return self.push(Op::Cursor);
+        }
+        for (prefix, op) in [
+            ("lc", Op::Cursor),
+            ("rl", Op::Scratch),
+            ("fok", Op::Reached(0)),
+        ] {
+            if self.take(prefix) {
+                let n = self.rest.bytes().take_while(u8::is_ascii_digit).count();
+                let k = self.rest[..n].parse().map_err(|_| ())?;
+                self.rest = &self.rest[n..];
+                return self.push(if prefix == "fok" { Op::Reached(k) } else { op });
+            }
+        }
         if self.take("(") {
             self.expr(0, depth)?;
             self.expect(")")?;
@@ -70,9 +130,14 @@ impl Operands<'_> {
             self.expr(0, depth)?;
             self.expect("}")?;
             self.expect("else")?;
-            self.expect("{")?;
-            self.expr(0, depth)?;
-            self.expect("}")?;
+            if self.take("{") {
+                self.expr(0, depth)?;
+                self.expect("}")?;
+            } else if self.rest.trim_start().starts_with("if ") {
+                self.expr(0, depth)?;
+            } else {
+                return Err(());
+            }
             return self.push(Op::Select);
         }
         if self.take("true") {
@@ -94,6 +159,7 @@ impl Operands<'_> {
             return self.push(Op::Temp(t));
         }
         for (name, ty, n) in [
+            ("u128::MAX", Int::U128, -1),
             ("u64::MAX", Int::U64, i128::from(u64::MAX)),
             ("u32::MAX", Int::U32, i128::from(u32::MAX)),
             ("i64::MAX", Int::I64, i128::from(i64::MAX)),
@@ -108,9 +174,16 @@ impl Operands<'_> {
             .rest
             .find(|c: char| !c.is_digit(radix) && c != '_')
             .unwrap_or(self.rest.len());
-        let n = i128::from_str_radix(&self.rest[..end].replace('_', ""), radix).map_err(|_| ())?;
+        let n = u128::from_str_radix(&self.rest[..end].replace('_', ""), radix).map_err(|_| ())?;
         self.rest = &self.rest[end..];
-        let ty = self.int();
+        let ty = self
+            .int()
+            .or_else(|| (n > i128::MAX as u128).then_some(Int::U128));
+        let n = if ty == Some(Int::U128) {
+            n as i128
+        } else {
+            i128::try_from(n).map_err(|_| ())?
+        };
         self.push(Op::Number(n, ty))
     }
     fn push(&mut self, op: Op) -> R<()> {
@@ -120,7 +193,7 @@ impl Operands<'_> {
     fn expr(&mut self, min: u8, depth: usize) -> R<()> {
         use BinOp::*;
 
-        if depth > 96 {
+        if depth > 512 {
             return Err(());
         }
         self.atom(depth + 1)?;

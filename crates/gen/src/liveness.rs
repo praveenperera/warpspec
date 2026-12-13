@@ -440,15 +440,12 @@ enum Split {
 
 /// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
 /// error its failure raises
-pub type StepAtom = (
-    Vec<crate::stage::Stmt>,
-    crate::stage::Root,
-    Vec<(String, Kind)>,
-);
+pub type AtomChecks = Vec<(crate::stage::Root, Kind)>;
+pub type StepAtom = (Vec<crate::stage::Stmt>, crate::stage::Root, AtomChecks);
 
 /// A state atom over `LiveCode::state_stmts`: its value, and the checks that must hold for it
 /// to be defined, each with the kind of failure it stands for, in the order it evaluates them
-pub type StateAtom = (crate::stage::Root, Vec<(String, Kind)>);
+pub type StateAtom = (crate::stage::Root, AtomChecks);
 
 /// The lowered liveness section of a model
 #[derive(Default)]
@@ -1969,7 +1966,12 @@ impl<'a> Live<'a> {
                 _ => unreachable!("a step atom among the state atoms"),
             };
             let (h, oks) = lowered.map_err(|m| format!("{}: {m}", at.label))?;
-            state.push((crate::stage::Root::from(h), oks));
+            state.push((
+                crate::stage::Root::from(h),
+                oks.into_iter()
+                    .map(|(c, k)| (c.into(), k))
+                    .collect::<AtomChecks>(),
+            ));
         }
         let state_stmts = cx.stmts.into_vec();
 
@@ -1996,7 +1998,13 @@ impl<'a> Live<'a> {
             let mut seen = Default::default();
             let (h, oks) = action(g, at, v, base, form, &mut acc_cx, &mut seen)
                 .map_err(|m| format!("{}: {m}", at.label))?;
-            step.push((acc_cx.stmts.into_vec(), h.into(), oks));
+            step.push((
+                acc_cx.stmts.into_vec(),
+                h.into(),
+                oks.into_iter()
+                    .map(|(c, k)| (c.into(), k))
+                    .collect::<AtomChecks>(),
+            ));
         }
 
         let temporal: Vec<(String, Tf)> = self
@@ -2168,7 +2176,7 @@ impl<'a> Live<'a> {
 /// before it: the left literal's value and checks, then the right's, whose checks hold only
 /// where the left does not decide the junction, as TLC skips its evaluation there
 fn compound(atoms: &[StateAtom], c: &Compound) -> StateAtom {
-    let lit = |l: u32| -> (String, &[(String, Kind)]) {
+    let lit = |l: u32| -> (String, &[(crate::stage::Root, Kind)]) {
         let (h, oks) = &atoms[(l >> 1) as usize];
         let v = if l & 1 == 1 {
             format!("({h})")
@@ -2186,10 +2194,10 @@ fn compound(atoms: &[StateAtom], c: &Compound) -> StateAtom {
     } else {
         format!("(!{lv})")
     };
-    let mut oks: Vec<(String, Kind)> = loks.to_vec();
+    let mut oks: AtomChecks = loks.to_vec();
     oks.extend(
         roks.iter()
-            .map(|(ok, k)| (format!("(!{reached} || {ok})"), *k)),
+            .map(|(ok, k)| (format!("(!{reached} || {ok})").into(), *k)),
     );
     let op = if c.and { "&&" } else { "||" };
     (format!("({lv} {op} {rv})").into(), oks)
