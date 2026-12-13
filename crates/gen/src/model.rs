@@ -303,15 +303,18 @@ impl<'a> Gen<'a> {
                 self.expr_loc(x)
                     .is_some_and(|by| self.boxed_state_preds(&by, x, out, depth + 1))
             }),
-            Ast::Temporal("[]", xs) if xs.len() == 1 => {
-                // TLC checks `[][]P`, also through a name such as `Q == []P` in `[]Q`,
-                // through its tableau as it expands each state, which the liveness split
-                // refuses
-                let (_, x) = self.unfold_named(inner, &xs[0]);
-                if self.temporal(x) || !self.is_state_bounded(&xs[0], &None) {
+            Ast::Temporal("[]", _) => {
+                use warpspec_sema::liveness::{Property, always_name, property};
+                let Property::Invariant(p) =
+                    property(a, |x| crate::level::Levels(self).bound(x, &None))
+                else {
+                    return false;
+                };
+                // the fast path cannot stage action syntax, even inside ENABLED
+                if self.temporal(p) {
                     return false;
                 }
-                out.push((liveness::always_name(inner, &xs[0]).to_string(), &xs[0]));
+                out.push((always_name(inner, p).to_string(), p));
                 true
             }
             Ast::Ident(_) => {

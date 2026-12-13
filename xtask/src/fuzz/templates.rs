@@ -1471,6 +1471,14 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
                 "const_raise_under_box",
             ),
         },
+        27 => (
+            format!("[][x' = x]_vars /\\ <>(x = {hit})"),
+            "mixed_step_eventuality",
+        ),
+        28 => (
+            "<>(1 \\div 0 = 0)".to_string(),
+            "assumption_before_property",
+        ),
         24..=26 => match rng.below(3) {
             0 => (format!("L :: <>(x = {hit})"), "labeled_dia"),
             1 => (
@@ -1506,7 +1514,9 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
     // fairness over an action whose ENABLED raises on the one state its CASE has no arm for,
     // where Next may raise too: TLC's liveness step evaluates it on every state it expands,
     // one an error stopped included. Drawn last, so the draws before it are the seed's own
-    let fairness = if weak {
+    let fairness = if prop_feat == "assumption_before_property" {
+        " /\\ WF_vars(Next) /\\ SF_vars(Next) /\\ <>(<<1>>[2] = 0)".to_string()
+    } else if weak {
         features.insert("weak_fairness");
         " /\\ WF_vars(Next)".to_string()
     } else {
@@ -1748,6 +1758,8 @@ mod tests {
                     "labeled_dia",
                     "labeled_conjuncts",
                     "labeled_leads_to",
+                    "mixed_step_eventuality",
+                    "assumption_before_property",
                     "wf_raising_enabled",
                     "sf_raising_enabled",
                 ][..],

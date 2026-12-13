@@ -10,6 +10,8 @@ An explicit-state model checker for TLA+ that runs on every CPU core, Apple sili
 
 `warpspec` matches TLC's distinct states, generated states, depth, traces, and exit codes. On `PaxosCommit`, with ~1.36 billion distinct states, search drops from 4 h 40 min in TLC to 74.9 s on a 24-core CPU and 3.65 s on an RTX 5090. See [docs/benchmarks.md](docs/benchmarks.md) for benchmarks and TLC parity results.
 
+For a temporal property, warpspec checks specification assumptions before it checks the property. See [Liveness](docs/architecture.md#liveness) for when each type of property runs.
+
 Beta. The CLI and supported TLA+ subset are still changing.
 
 ## Install

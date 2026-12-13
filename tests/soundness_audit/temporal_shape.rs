@@ -1561,3 +1561,106 @@ fn many_infinitely_often_promises_and_lasso_length_match_tlc() {
         );
     }
 }
+
+#[test]
+fn configuration_then_assumptions_then_properties_precede_initial_states() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, prop, assumption, exit, expected) in [
+        (
+            "BareBeforeSetup",
+            "x' = x",
+            " /\\ <>(1 \\div 0 = 0)",
+            151,
+            "action-level",
+        ),
+        (
+            "SpecBeforeProp",
+            "<>(1 \\div 0 = 0)",
+            " /\\ WF_x(Next) /\\ SF_x(Next) /\\ <>(<<1>>[2] = 0)",
+            255,
+            "<<1>>",
+        ),
+        (
+            "PropBeforeInit",
+            "<>(1 \\div 0 = 0)",
+            " /\\ WF_x(Next) /\\ SF_x(Next)",
+            255,
+            "\\div",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {{}}\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x{assumption}\nProp == {prop}\n====\n"
+        );
+        let (p, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&p),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            // the interpreter refuses tableau errors that require source locations
+            let refused = backend == "interp" && exit == 255;
+            let want = if refused { 1 } else { exit };
+            assert_eq!(out.status.code(), Some(want), "{name} {backend}: {v}");
+            assert_eq!(v["exit_code"], want, "{name} {backend}: {v}");
+            if refused {
+                assert_eq!(v["error"]["kind"], "generation", "{v}");
+            }
+            assert!(
+                v["error"]["message"].as_str().unwrap().contains(expected),
+                "{name} {backend}: {v}"
+            );
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
+        }
+    }
+}
+
+#[test]
+fn mixed_action_and_eventuality_check_the_first_step_before_the_lasso() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, cfg) = write_spec(
+        dir.path(),
+        "MixedStep",
+        "---- MODULE MixedStep ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x\nProp == [][x' = x]_x /\\ <>(x = 1)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&p),
+            arg(&cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "action", "{v}");
+        assert_eq!(
+            v["violation"]["property"],
+            "line 7, col 9 to line 7, col 20 of module MixedStep"
+        );
+        assert_eq!(counts(&v), (2, 2, 2));
+        let xs: Vec<_> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().unwrap())
+            .collect();
+        assert_eq!(xs, [0, 1]);
+        assert!(v["lasso_trace"].is_null());
+    }
+}

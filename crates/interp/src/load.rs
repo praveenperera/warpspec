@@ -21,6 +21,7 @@ use warpspec_sema::cfg::cfg_names;
 use warpspec_sema::level::{
     self, AstLevelContext, Global, JavaOp, Level, LevelSemantics, LexScope, ModuleNames, Resolved,
 };
+use warpspec_sema::liveness::{self, Property, SpecBox};
 use warpspec_sema::scopes::{
     DeclId, Node, Scopes, local_names, sany_levels, unkept_modules, visible_names,
 };
@@ -465,9 +466,8 @@ enum Part<'a> {
     Init(String, &'a Ast),
     /// `[A]_v` of a `[][A]_v`, which TLC checks on every step it generates
     Action(String, &'a Ast),
-    /// A temporal conjunct beyond these, which only a liveness check decides, whether it
-    /// is the PROPERTY's whole formula, and whether it was wrapped in `Ast::Label`
-    Live(bool, bool, &'a Ast),
+    /// A temporal conjunct that only a liveness check decides
+    Live(&'a Ast),
     /// A conjunct under a quantifier, an operator's application, a LET or another form the
     /// split does not see through, resolved at startup by `SpecProcessor.processConfigProps`
     Opaque {
@@ -3468,7 +3468,7 @@ impl<'a> Loader<'a> {
                         prop_parts.push(PropPart::Action { name, expr: e });
                         n_actions += 1;
                     }
-                    Part::Live(_whole, _labeled, a) => {
+                    Part::Live(a) => {
                         prop_parts.push(PropPart::Live {
                             property: n.name.clone(),
                             expr: top(a),
@@ -4133,52 +4133,39 @@ impl<'a> Loader<'a> {
                 }
                 Ok(())
             }
-            Ast::Temporal("[]", xs) => match xs.as_slice() {
-                [Ast::BoxAction(n, sub)] => {
-                    if next.is_some() {
-                        return Err(unsupported("a SPECIFICATION with two [][Next]_vars parts"));
+            Ast::Temporal("[]", xs) if xs.len() == 1 => {
+                match liveness::spec_box(&xs[0], |x| self.spec_level(x, &None)) {
+                    SpecBox::Next(step) => {
+                        if next.is_some() {
+                            return Err(unsupported(
+                                "a SPECIFICATION with two [][Next]_vars parts",
+                            ));
+                        }
+                        *next = Some(step.action);
+                        items.push(SpecItem::BoxSub(step.subscript));
                     }
-                    *next = Some(&**n);
-                    items.push(SpecItem::BoxSub(sub));
-                    Ok(())
+                    // defer the error until preceding constant conjuncts have run
+                    SpecBox::Invalid(inner) => {
+                        *spec_err = Some(
+                            self.locate(inner)
+                                .unwrap_or_else(|| "[]P in SPECIFICATION".into()),
+                        );
+                    }
+                    SpecBox::Assumption => fair.push(a),
                 }
-                // TLC rejects `[]P` in SPECIFICATION when `P` is a SANY `OpApplNode` at
-                // constant or state level (`SpecProcessor.processConfigSpec`,
-                // `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255). Stop walking further
-                // conjuncts so preceding constant checks still run first in TLC order.
-                [inner]
-                    if !matches!(
-                        inner,
-                        Ast::Num(_) | Ast::Str(_) | Ast::At | Ast::Label(_) | Ast::Let(..)
-                    ) && self.spec_level(inner, &None) <= Level::State =>
-                {
-                    let loc = self
-                        .locate(inner)
-                        .unwrap_or_else(|| "[]P in SPECIFICATION".into());
-                    *spec_err = Some(loc);
-                    Ok(())
-                }
-                [inner] if self.has_temporal(inner) => {
-                    // `[]<>P`, `[](P => <>Q)`, `[](WF_v(A))`, etc.: TLC accepts temporal
-                    // formulas under `[]` as SPECIFICATION assumptions while rejecting `[]P`
-                    // for a state predicate `P`.
-                    fair.push(a);
-                    Ok(())
-                }
-                // Non-OpApplNode state/constant operand (`[]LET ...`, `[]L:: ...`): TLC adds
-                // it to `temporalVec`, which is ignored when no temporal PROPERTY is checked.
-                _ => {
-                    fair.push(a);
-                    Ok(())
-                }
-            },
+                Ok(())
+            }
             // ENABLED makes a state predicate, which TLC conjoins into Init
             // (`SpecProcessor.processConfigSpec` falls through to `getLevelBound <= 1`)
             Ast::Temporal("ENABLED", _) => {
                 items.push(SpecItem::Conjunct(a));
                 Ok(())
             }
-            Ast::Temporal("WF" | "SF" | "<>" | "~>", _) => {
+            Ast::Temporal(..) if liveness::fairness(a).is_some() => {
+                fair.push(a);
+                Ok(())
+            }
+            Ast::Temporal("<>" | "~>", _) => {
                 fair.push(a);
                 Ok(())
             }
@@ -4652,26 +4639,6 @@ impl<'a> Loader<'a> {
             return Err(cyclic("PROPERTY"));
         }
         match a {
-            // `L :: e` is a `LabelNode`, not an `OpApplNode`, so TLC's `processConfigProps`
-            // does not hoist `[]P` into an invariant or split conjunctions: route state-level
-            // labeled formulas (including `L :: ENABLED A`) to initial properties, temporal
-            // labeled formulas directly to liveness (`Part::Live(_, true, _)`), and action-level
-            // ones to `Part::Opaque`
-            Ast::Label(inner) => {
-                if self.state_level(inner) {
-                    out.push(Part::Init(name.to_string(), inner));
-                } else if level::module_level(self, inner, LevelSemantics::TlcBound)
-                    == Level::Temporal
-                {
-                    out.push(Part::Live(whole, true, inner));
-                } else {
-                    out.push(Part::Opaque {
-                        name: name.to_string(),
-                        whole,
-                        ast: a,
-                    });
-                }
-            }
             // TLC names each conjunct by where it is written (SpecProcessor.processConfigProps)
             Ast::And(xs) => {
                 for x in xs {
@@ -4684,37 +4651,9 @@ impl<'a> Loader<'a> {
                     self.safety_parts(&by, x, false, out, depth + 1)?;
                 }
             }
-            Ast::Temporal("[]", xs) if xs.len() == 1 => {
-                match self.unfold(&xs[0]) {
-                    // TLC checks `[][]P` through its tableau as it expands each state, so a
-                    // deadlock or an error there comes first; it is not the invariant `[]P`
-                    Ast::Temporal("[]", _) => out.push(Part::Live(whole, false, a)),
-                    x @ Ast::BoxAction(..) => out.push(Part::Action(name.to_string(), x)),
-                    // TLC checks `[]P` as an invariant wherever P is of state level, an
-                    // ENABLED in it too (`Spec.getLevel` below 2)
-                    _ if self.state_level(&xs[0]) => {
-                        // TLC names a violated []P by P when P is a bare name, one step only,
-                        // be it a definition, variable, constant or TRUE and FALSE, and
-                        // otherwise by the name the `[]` was reached under
-                        let by = match &xs[0] {
-                            Ast::Ident(n) => n.as_str(),
-                            Ast::Bool(true) => "TRUE",
-                            Ast::Bool(false) => "FALSE",
-                            _ => name,
-                        };
-                        out.push(Part::Always(by.to_string(), &xs[0]));
-                    }
-                    _ => out.push(Part::Live(whole, false, a)),
-                }
-            }
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
                 let (inner, x) = self.unfold_named(a);
                 self.safety_parts(inner.unwrap_or(name), x, whole, out, depth + 1)?
-            }
-            // ENABLED is of state level whatever its action (`getLevelBound`), so TLC checks a
-            // conjunct that is one on the initial states, as any state predicate
-            Ast::Temporal(..) | Ast::BoxAction(..) if !self.state_level(a) => {
-                out.push(Part::Live(whole, false, a))
             }
             // TLC splits a conjunction an applied operator holds into conjuncts, through its
             // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
@@ -4724,21 +4663,30 @@ impl<'a> Loader<'a> {
                 whole,
                 ast: a,
             }),
-            _ if self.state_level(a) => match self.init_name(name, a, &None, 0) {
-                Some(by) => out.push(Part::Init(by, a)),
-                None => out.push(Part::Opaque {
+            _ => {
+                let opaque = || Part::Opaque {
                     name: name.to_string(),
                     whole,
                     ast: a,
-                }),
-            },
-            // TLC expands `\A k \in S: [](x # k)`, `Check(0)` and `LET P == .. IN []P`
-            // into the invariants they hold, scoped as written
-            _ => out.push(Part::Opaque {
-                name: name.to_string(),
-                whole,
-                ast: a,
-            }),
+                };
+                let part = liveness::property(a, |x| {
+                    level::module_level(self, x, LevelSemantics::TlcBound)
+                });
+                out.push(match part {
+                    Property::Invariant(p) => {
+                        Part::Always(liveness::always_name(name, p).to_string(), p)
+                    }
+                    Property::Step(step) => Part::Action(name.to_string(), step.expr),
+                    Property::Initial(Ast::Label(inner)) => Part::Init(name.to_string(), inner),
+                    Property::Initial(p) => self
+                        .init_name(name, p, &None, 0)
+                        .map_or_else(opaque, |by| Part::Init(by, p)),
+                    Property::Temporal(Ast::Label(inner)) => Part::Live(inner),
+                    Property::Temporal(p @ Ast::Temporal(..)) => Part::Live(p),
+                    // calls, LETs and bounded universals still need their scoped expansion
+                    Property::Temporal(_) | Property::BareAction => opaque(),
+                });
+            }
         }
         Ok(())
     }
@@ -4920,14 +4868,6 @@ impl<'a> Loader<'a> {
             }
         }
         (name, a)
-    }
-
-    /// Whether TLC bounds the level of `a` at state level at most (`getLevelBound`), as
-    /// `SpecProcessor.processConfigProps` sorts a PROPERTY's parts: an ENABLED is of state
-    /// level, and every argument and LET definition counts; the compiled predicate's level is
-    /// checked again after
-    fn state_level(&self, a: &Ast) -> bool {
-        level::module_level(self, a, LevelSemantics::TlcBound) <= Level::State
     }
 }
 
