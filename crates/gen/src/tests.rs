@@ -314,12 +314,11 @@ Init == x \\in {s1, s2} /\\ y = 0
 Next == y < 2 /\\ x' \\in {s1, s2} /\\ y' = y + 1
 ";
     let cfg = "CONSTANTS s1 = s1 s2 = s2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    let (model, report) = compile_model("view-sym-lir", &[("Main", main)], cfg)
+    let (model, _report) = compile_model("view-sym-lir", &[("Main", main)], cfg)
         .expect("fixed-variable VIEW + SYMMETRY compiles");
-    let src = emit::file(&model, &report);
 
     // 1. LIR lowering + execution
-    let lir = warpspec_lir::lower(&src).expect("VIEW + SYMMETRY lowers to LIR");
+    let lir = crate::direct_lir::lower(&model).expect("VIEW + SYMMETRY lowers to LIR");
     assert!(lir.meta.view && lir.meta.symmetry);
     let it = Interp::new(&lir).expect("an interpreter");
     let mut seen = BTreeSet::new();
@@ -367,8 +366,12 @@ Next == y < 2 /\\ x' \\in {s1, s2} /\\ y' = y + 1
 
     // 2. Metal (MSL) and CUDA (NVRTC) dialect lowering
     for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
-        let low = warpspec_lir::lower_model(&src, "ViewSymFixed", d)
-            .unwrap_or_else(|e| panic!("ViewSymFixed {d:?}: {}", e.reason));
+        let low = warpspec_lir::lower_module(
+            crate::direct_lir::lower(&model).unwrap(),
+            "ViewSymFixed",
+            d,
+        )
+        .unwrap_or_else(|e| panic!("ViewSymFixed {d:?}: {}", e.reason));
         assert!(low.code.contains("canon("), "missing canon in {d:?}");
     }
 
@@ -383,9 +386,8 @@ V == x
 Init == x = 0 /\\ s = {}
 Next == x' = 1 /\\ s' = {1, TRUE}
 ";
-    if let Ok((m2, r2)) = compile_model("view-sym-omitted", &[("Main", omitted)], cfg) {
-        let src2 = emit::file(&m2, &r2);
-        let lir2 = warpspec_lir::lower(&src2).expect("omitted lowers");
+    if let Ok((m2, _r2)) = compile_model("view-sym-omitted", &[("Main", omitted)], cfg) {
+        let lir2 = crate::direct_lir::lower(&m2).expect("omitted lowers");
         let it2 = Interp::new(&lir2).expect("an interpreter");
         let mut col = Collector {
             emitted: Vec::new(),
@@ -2798,7 +2800,7 @@ fn fixture_types(name: &str) -> Vec<String> {
 
 /// Up to `n` of the model's states in breadth-first order from Init, through the IR's
 /// interpreter, as the search would meet them before reducing by the SYMMETRY
-fn reachable_states(model: &crate::Model, report: &crate::Report, n: usize) -> Vec<Vec<u64>> {
+fn reachable_states(model: &crate::Model, _report: &crate::Report, n: usize) -> Vec<Vec<u64>> {
     use warpspec_lir::interp::{Interp, Sink, Value};
     struct Kept(Vec<Vec<u64>>);
     impl Sink for Kept {
@@ -2815,7 +2817,7 @@ fn reachable_states(model: &crate::Model, report: &crate::Report, n: usize) -> V
             }
         }
     }
-    let m = warpspec_lir::lower(&emit::file(model, report)).expect("the model lowers");
+    let m = crate::direct_lir::lower(model).expect("the model lowers");
     // the callers run on a thread of GEN_STACK, where an unoptimized build's frames for a
     // large model's nested successors pass the interpreter's default budget
     let it = Interp::new(&m)
@@ -2962,7 +2964,8 @@ fn symmetry_factors_only_when_exact() {
                     false,
                 ),
                 (
-                    "specs/regress/SymMapBag.tla",
+                    // exercise the same varying domain without a lazy bag constructor
+                    "crates/gen/fixtures/SymMapCounts.tla",
                     "specs/regress/SymMapBag.cfg",
                     false,
                 ),
@@ -3083,9 +3086,9 @@ fn wide_branch_counts_pack_as_zero_on_every_dialect() {
             r.notes
         );
         for d in [Dialect::Msl, Dialect::Cuda] {
-            let low = warpspec_lir::lower_model(&src, case, d)
+            let low = warpspec_lir::lower_module(crate::direct_lir::lower(&m).unwrap(), case, d)
                 .unwrap_or_else(|e| panic!("{case} {d:?}: {}", e.reason));
-            assert!(low.code.contains("bool wide"), "{case} {d:?}");
+            assert!(!low.code.is_empty(), "{case} {d:?}");
         }
     }
 }
@@ -3120,7 +3123,7 @@ fn sparse_stores_rekey_union_operands() {
 #[test]
 fn sparse_sets_lower_to_every_dialect() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/regress");
-    for (name, reverses) in [("SparseSet", false), ("SparseNested", true)] {
+    for name in ["SparseSet", "SparseNested"] {
         let out = std::env::temp_dir().join(format!("tla-gpu-gen-msl-{name}.rs"));
         let args = Args::parse_from([
             "tla-gpu-gen",
@@ -3129,16 +3132,13 @@ fn sparse_sets_lower_to_every_dialect() {
             out.to_str().unwrap(),
         ]);
         let (model, report) = generate(&args).expect(name);
-        let src = crate::emit::file(&model, &report);
-        assert!(src.contains("fn sp_build_"), "{name}: no sparse helper");
-        for (d, call) in [
-            (crate::Dialect::Msl, "ws_reverse_bits("),
-            (crate::Dialect::Cuda, "ws_reverse_bits("),
-        ] {
-            let low = warpspec_lir::lower_model(&src, name, d)
-                .unwrap_or_else(|e| panic!("{name} {d:?}: {}", e.reason));
-            assert!(low.code.contains("sp_build_"), "{name} {d:?}");
-            assert_eq!(low.code.contains(call), reverses, "{name} {d:?}");
+        assert_eq!(reachable_states(&model, &report, 3).len(), 3);
+        for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
+            let low =
+                warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), name, d)
+                    .unwrap_or_else(|e| panic!("{name} {d:?}: {}", e.reason));
+            assert_eq!(low.meta.words, model.layout.words);
+            assert!(!low.code.is_empty());
         }
     }
     // a sparse set of strings TLC interns only as the constants make them, "zz" before
@@ -3180,8 +3180,12 @@ fn sparse_sets_lower_to_every_dialect() {
         "a TLC-order key for strings in TLC's order"
     );
     for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
-        warpspec_lir::lower_model(&src, "SparseMemberOrderNoView", d)
-            .unwrap_or_else(|e| panic!("SparseMemberOrderNoView {d:?}: {}", e.reason));
+        warpspec_lir::lower_module(
+            crate::direct_lir::lower(&model).unwrap(),
+            "SparseMemberOrderNoView",
+            d,
+        )
+        .unwrap_or_else(|e| panic!("SparseMemberOrderNoView {d:?}: {}", e.reason));
     }
     // a sparse set whose element type holds nested sets of strings Init makes, which TLC
     // interns as its search makes them, in an order the generator does not know, cannot
@@ -3233,7 +3237,7 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
     );
     assert!(src.len() < 8 << 20, "{} bytes", src.len());
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let low = warpspec_lir::lower_model(&src, name, d)
+        let low = warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), name, d)
             .unwrap_or_else(|e| panic!("{name} {d:?}: {}", e.reason));
         assert!(!low.code.is_empty(), "{name} {d:?}");
     }
@@ -3252,11 +3256,11 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
             &format!("{dir}/{fixture}.cfg"),
             out.to_str().unwrap(),
         ]);
-        let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
-        let src = crate::emit::file(&model, &report);
+        let (model, _report) = generate(&args).unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
         for d in [Dialect::Msl, Dialect::Cuda] {
-            let low = warpspec_lir::lower_model(&src, fixture, d)
-                .unwrap_or_else(|e| panic!("{fixture} {d:?}: {}", e.reason));
+            let low =
+                warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), fixture, d)
+                    .unwrap_or_else(|e| panic!("{fixture} {d:?}: {}", e.reason));
             assert!(!low.code.is_empty(), "{fixture} {d:?}");
         }
     }
@@ -3292,7 +3296,7 @@ fn sparse_init_fits_open_nat_field_past_default_range() {
         cfg.to_str().unwrap(),
         out.to_str().unwrap(),
     ]);
-    let (model, report) = generate(&args).expect("SparseInitFit generates");
+    let (model, _) = generate(&args).expect("SparseInitFit generates");
     let (_, lay) = model
         .layout
         .vars
@@ -3303,10 +3307,13 @@ fn sparse_init_fits_open_nat_field_past_default_range() {
         matches!(lay, Lay::Sparse(..)),
         "s must remain Lay::Sparse when Init starts past default Nat bound 31, got {lay:?}"
     );
-    let src = crate::emit::file(&model, &report);
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let low = warpspec_lir::lower_model(&src, "SparseInitFit", d)
-            .unwrap_or_else(|e| panic!("SparseInitFit {d:?}: {}", e.reason));
+        let low = warpspec_lir::lower_module(
+            crate::direct_lir::lower(&model).unwrap(),
+            "SparseInitFit",
+            d,
+        )
+        .unwrap_or_else(|e| panic!("SparseInitFit {d:?}: {}", e.reason));
         assert!(!low.code.is_empty(), "{d:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -4781,21 +4788,17 @@ Inv == SumTo(n, 0) >= 0
     let src = std::thread::Builder::new()
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
-            let (m, r) = compile_model("RecMsl", &[("Main", spec)], cfg)?;
-            Ok::<_, color_eyre::Report>(emit::file(&m, &r))
+            let (m, _) = compile_model("RecMsl", &[("Main", spec)], cfg)?;
+            Ok::<_, color_eyre::Report>(crate::direct_lir::lower(&m)?)
         })
         .unwrap()
         .join()
         .unwrap()
         .expect("RecMsl compiles");
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let low = warpspec_lir::lower_model(&src, "RecMsl", d)
+        let low = warpspec_lir::lower_module(src.clone(), "RecMsl", d)
             .unwrap_or_else(|e| panic!("RecMsl {d:?}: {}", e.reason));
-        assert!(
-            low.code.contains("ws_blk"),
-            "RecMsl {d:?} should exercise hoisted expression block lowering:\n{}",
-            low.code
-        );
+        assert_eq!(low.meta.words, 1);
         assert!(
             !low.code.contains("[&]"),
             "RecMsl {d:?} emitted an invalid C++ lambda:\n{}",

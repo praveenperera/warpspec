@@ -281,34 +281,22 @@ pub fn compile_program(
     })
 }
 
-/// The search kernels of `model` for `arch` written as PTX by warpspec-ptx from `rs`, the
-/// generator's Rust model, with no NVRTC: [`compile_direct_program`] for
-/// [`Program::Search`]
-pub fn compile_direct(
-    model: &Model,
-    rs: &str,
-    arch: &str,
-    cache: Option<&CacheDir>,
-) -> Result<Kernels, CompileError> {
-    compile_direct_program(model, rs, Program::Search, arch, cache)
-}
-
 /// Direct PTX compilation of [`Program::Search`] directly from an [`warpspec_lir::ir::Module`]
 /// without re-parsing Rust source.
-pub fn compile_direct_from_module(
+pub fn compile_direct(
     model: &Model,
     lir: &warpspec_lir::ir::Module,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
-    compile_direct_program_from_module(model, lir, Program::Search, arch, cache)
+    compile_direct_program(model, lir, Program::Search, arch, cache)
 }
 
 /// Direct PTX compilation of `program` from an already-constructed [`warpspec_lir::ir::Module`],
-/// avoiding Rust-source re-parsing when `.lir` or direct IR is already available. The cache is
+/// keyed by the typed input rather than generated source. The cache is
 /// keyed on a deterministic digest of `lir` in a dedicated IR namespace after validating that
 /// `lir.meta` agrees with `model.meta`.
-pub fn compile_direct_program_from_module(
+pub fn compile_direct_program(
     model: &Model,
     lir: &warpspec_lir::ir::Module,
     program: Program,
@@ -384,88 +372,7 @@ pub fn compile_direct_program_from_module(
     Ok(kernels(ptx, false, cache_written))
 }
 
-/// The kernels `program` names of `model` for `arch` written as PTX by warpspec-ptx from
-/// `rs`, the generator's Rust model, with no NVRTC; the driver compiles the PTX when the
-/// search or the simulator loads it. A model that checks the states its CONSTRAINT prunes is
-/// lowered with those checks ([`warpspec_ptx::lower_model`]), which both programs make. The
-/// PTX goes into `cache`, a directory, under a hash of what decides it: the program, the Rust,
-/// the arch, the emitter's sources ([`warpspec_ptx::SOURCES`]) and what the metadata must
-/// agree with the IR on (the state's width, the VIEW, `INIT_ERROR`, the SYMMETRY, the pruned
-/// checks and the dense key's width), so a second check of the same model and metadata reads it
-/// back without lowering or emitting again, and metadata that disagrees with the Rust misses
-/// the cache and is refused. Lowering and emitting recurse as deeply as the model's expressions nest, so a large model needs a
-/// thread with a large stack
-pub fn compile_direct_program(
-    model: &Model,
-    rs: &str,
-    program: Program,
-    arch: &str,
-    cache: Option<&CacheDir>,
-) -> Result<Kernels, CompileError> {
-    let start = Instant::now();
-    let target = target(arch)?;
-    let agreed = format!(
-        "words={} view={} init_error={} symmetry={} pruned={:?} dense_key_bits={}",
-        model.meta.words,
-        model.meta.view,
-        model.meta.view_init_error,
-        model.meta.symmetry,
-        model.meta.pruned,
-        model.meta.dense_key_bits
-    );
-    let which = match program {
-        Program::Search => "search",
-        Program::Simulate => "simulate",
-    };
-    let key = {
-        let mut h = Sha256::new();
-        for part in [
-            "warpspec-ptx",
-            warpspec_ptx::SOURCES,
-            which,
-            arch,
-            &agreed,
-            rs,
-        ] {
-            h.update((part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
-        let d = h.finalize();
-        d.iter()
-            .take(10)
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    let kernels = |ptx: String, cached: bool, cache_written: bool| Kernels {
-        model: model.clone(),
-        program,
-        arch: arch.to_string(),
-        cubin: None,
-        ptx: Some(ptx),
-        key: key.clone(),
-        cached,
-        cache_written,
-        compile_s: start.elapsed().as_secs_f64(),
-        compiler: Compiler::DirectPtx,
-    };
-    if let Some(dir) = cache
-        && let Some((_, Some(ptx))) = read_cached(dir, &key)
-    {
-        return Ok(kernels(ptx, true, false));
-    }
-    let lir = warpspec_ptx::lower_model(rs).map_err(CompileError::Direct)?;
-    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
-    let ptx = match program {
-        Program::Search => warpspec_ptx::emit(&lir, target),
-        Program::Simulate => warpspec_ptx::emit_simulation(&lir, target),
-    }
-    .map_err(CompileError::Direct)?;
-    // a cache that cannot be written costs nothing: the PTX is in hand
-    let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
-    Ok(kernels(ptx, false, cache_written))
-}
-
-/// Whether the IR lowered from the Rust model agrees with the metadata the host runs it by:
+/// Whether the typed module agrees with the metadata the host runs it by:
 /// the state's width, and the VIEW and `INIT_ERROR`, since the host stops after Init by the
 /// metadata's, and the dense key's width, which sizes the bitmap the kernels set bits in
 fn agrees(
@@ -819,10 +726,11 @@ mod tests {
     }
 
     /// VariantMsgs, whose 124-bit state variable the model holds in 128-bit integers
-    fn wide_model() -> (Model, &'static str) {
-        let rs = include_str!("../../ptx/fixtures/variant_msgs.rs");
-        let low = warpspec_lir::lower_model(rs, "variant_msgs", warpspec_lir::Dialect::Cuda)
-            .expect("the CUDA lowering takes 128-bit integers on every platform");
+    fn wide_model() -> (Model, warpspec_lir::ir::Module) {
+        let rs = warpspec_gen::fixtures::module("variant_msgs");
+        let low =
+            warpspec_lir::lower_module(rs.clone(), "variant_msgs", warpspec_lir::Dialect::Cuda)
+                .expect("the CUDA lowering takes 128-bit integers on every platform");
         let model = Model {
             meta: low.meta,
             cu: low.code,
@@ -854,9 +762,10 @@ mod tests {
     /// kernels and the search's, its counterexample kernels included, cached apart
     #[test]
     fn direct_ptx_writes_each_program_with_its_pruned_checks() {
-        let rs = include_str!("../../../model/gen/trace_pruned.rs");
-        let low = warpspec_lir::lower_model(rs, "trace_pruned", warpspec_lir::Dialect::Cuda)
-            .expect("the CUDA lowering");
+        let rs = warpspec_gen::fixtures::module("trace_pruned");
+        let low =
+            warpspec_lir::lower_module(rs.clone(), "trace_pruned", warpspec_lir::Dialect::Cuda)
+                .expect("the CUDA lowering");
         let model = Model {
             meta: low.meta,
             cu: low.code,
@@ -864,8 +773,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
         let at = Some(&cache);
-        let search = compile_direct(&model, rs, "sm_89", at).expect("the search's PTX");
-        let sim = compile_direct_program(&model, rs, Program::Simulate, "sm_89", at)
+        let search = compile_direct(&model, &rs, "sm_89", at).expect("the search's PTX");
+        let sim = compile_direct_program(&model, &rs, Program::Simulate, "sm_89", at)
             .expect("the simulation's PTX");
         assert_eq!(
             (search.program(), sim.program()),
@@ -885,7 +794,7 @@ mod tests {
             assert!(mp.contains(&format!(".entry {k}(")), "{k}");
             assert!(!sp.contains(&format!(".entry {k}(")), "{k}");
         }
-        let again = compile_direct_program(&model, rs, Program::Simulate, "sm_89", at)
+        let again = compile_direct_program(&model, &rs, Program::Simulate, "sm_89", at)
             .expect("the simulation's PTX");
         assert!(again.cached());
         assert_eq!(
@@ -902,14 +811,14 @@ mod tests {
         let (model, rs) = wide_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
-        let first = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+        let first = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(!first.cached);
         assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
         let whole = first.ptx.clone().expect("the compiled PTX");
         let on_disk = std::fs::read_to_string(&path).expect("the cached PTX");
         assert!(on_disk.starts_with(PTX_CACHE_HEADER), "{on_disk:.80}");
-        let again = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+        let again = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(again.cached);
         assert!(!again.cache_written());
         for foreign in [
@@ -918,7 +827,7 @@ mod tests {
             ".version 8.0\n.target sm_89\n// foreign PTX\n",
         ] {
             std::fs::write(&path, foreign).expect("plant the file");
-            let k = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+            let k = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
             assert!(!k.cached, "{foreign:?} read as a cache hit");
             assert!(!k.cache_written(), "{foreign:?} replaced");
             assert_eq!(k.ptx.as_deref(), Some(whole.as_str()));
@@ -927,10 +836,11 @@ mod tests {
     }
 
     /// A VIEW model whose view fails on an initial state
-    fn view_model() -> (Model, &'static str) {
-        let rs = include_str!("../../ptx/fixtures/view_init_error.rs");
-        let low = warpspec_lir::lower_model(rs, "view_init_error", warpspec_lir::Dialect::Cuda)
-            .expect("the CUDA lowering takes a VIEW");
+    fn view_model() -> (Model, warpspec_lir::ir::Module) {
+        let rs = warpspec_gen::fixtures::module("view_init_error");
+        let low =
+            warpspec_lir::lower_module(rs.clone(), "view_init_error", warpspec_lir::Dialect::Cuda)
+                .expect("the CUDA lowering takes a VIEW");
         assert!(low.meta.view && low.meta.view_init_error);
         let model = Model {
             meta: low.meta,
@@ -946,10 +856,10 @@ mod tests {
         let (model, rs) = view_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
-        let first = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+        let first = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(!first.cached);
         assert!(
-            compile_direct(&model, rs, "sm_89", Some(&cache))
+            compile_direct(&model, &rs, "sm_89", Some(&cache))
                 .expect("PTX")
                 .cached
         );
@@ -957,7 +867,7 @@ mod tests {
             let mut other = model.clone();
             other.meta.view = view;
             other.meta.view_init_error = init_error;
-            match compile_direct(&other, rs, "sm_89", Some(&cache)) {
+            match compile_direct(&other, &rs, "sm_89", Some(&cache)) {
                 Err(CompileError::Direct(b)) => {
                     assert!(b.reason.contains("VIEW"), "{b:?}")
                 }
@@ -971,9 +881,10 @@ mod tests {
     /// after the PTX of the agreeing pair is cached, since that width sizes the bitmap
     #[test]
     fn a_cached_ptx_never_runs_by_metadata_of_another_dense_key() {
-        let rs = include_str!("../../../model/gen/trace_diehard.rs");
-        let low = warpspec_lir::lower_model(rs, "trace_diehard", warpspec_lir::Dialect::Cuda)
-            .expect("the CUDA lowering");
+        let rs = warpspec_gen::fixtures::module("trace_diehard");
+        let low =
+            warpspec_lir::lower_module(rs.clone(), "trace_diehard", warpspec_lir::Dialect::Cuda)
+                .expect("the CUDA lowering");
         assert_eq!(low.meta.dense_key_bits, 10);
         let model = Model {
             meta: low.meta,
@@ -984,7 +895,7 @@ mod tests {
         let narrow = |m: &Model| {
             let mut other = m.clone();
             other.meta.dense_key_bits = 6;
-            match compile_direct(&other, rs, "sm_89", Some(&cache)) {
+            match compile_direct(&other, &rs, "sm_89", Some(&cache)) {
                 Err(CompileError::Direct(b)) => assert!(b.reason.contains("dense key"), "{b:?}"),
                 Ok(k) => panic!("a 6-bit key compiled, cached {}", k.cached),
                 Err(e) => panic!("{e:?}"),
@@ -992,12 +903,12 @@ mod tests {
         };
         narrow(&model);
         assert!(
-            !compile_direct(&model, rs, "sm_89", Some(&cache))
+            !compile_direct(&model, &rs, "sm_89", Some(&cache))
                 .expect("PTX")
                 .cached
         );
         assert!(
-            compile_direct(&model, rs, "sm_89", Some(&cache))
+            compile_direct(&model, &rs, "sm_89", Some(&cache))
                 .expect("PTX")
                 .cached
         );
@@ -1011,13 +922,13 @@ mod tests {
         let (model, rs) = wide_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
-        let first = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+        let first = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
 
         // fresh hit: mtime unchanged
         let fresh_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let warm_fresh = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+        let warm_fresh = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(warm_fresh.cached() && !warm_fresh.cache_written());
         assert_eq!(
             std::fs::metadata(&path).unwrap().modified().unwrap(),
@@ -1032,7 +943,7 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let warm_stale = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
+        let warm_stale = compile_direct(&model, &rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(warm_stale.cached() && !warm_stale.cache_written());
         let after = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(
@@ -1045,7 +956,7 @@ mod tests {
         let not_a_dir = dir.path().join("blocked");
         std::fs::write(&not_a_dir, b"x").unwrap();
         let blocked = CacheDir::under(dir.path(), "blocked");
-        let uncached = compile_direct(&model, rs, "sm_89", Some(&blocked)).expect("PTX");
+        let uncached = compile_direct(&model, &rs, "sm_89", Some(&blocked)).expect("PTX");
         assert!(!uncached.cached() && !uncached.cache_written());
     }
 
@@ -1060,7 +971,7 @@ mod tests {
         let t = tempfile::tempdir().expect("a temporary directory");
         let external = t.path().join("external");
         let ext_dir = CacheDir::root(&external);
-        let warm = compile_direct(&model, rs, "sm_89", Some(&ext_dir)).expect("PTX");
+        let warm = compile_direct(&model, &rs, "sm_89", Some(&ext_dir)).expect("PTX");
         let ext_ptx = external.join(format!("{}.ptx", warm.key));
         let old = SystemTime::now() - Duration::from_secs(7200);
         File::options()
@@ -1075,7 +986,7 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         symlink(&external, cache.join("ptx")).unwrap();
         let anchored = CacheDir::under(&cache, "ptx");
-        let res = compile_direct(&model, rs, "sm_89", Some(&anchored)).expect("PTX");
+        let res = compile_direct(&model, &rs, "sm_89", Some(&anchored)).expect("PTX");
         assert!(!res.cached(), "followed symlinked ptx/ for a cache hit");
         assert!(!res.cache_written(), "wrote through symlinked ptx/");
         assert_eq!(
@@ -1105,45 +1016,18 @@ mod tests {
 
     #[test]
     fn direct_module_compile_rejects_mismatched_pruned_metadata() {
-        let pruned_rs = include_str!("../../../model/gen/trace_pruned.rs");
-        let ovf_rs = include_str!("../../../model/gen/trace_overflow.rs");
         let pruned_low =
-            warpspec_lir::lower_model(pruned_rs, "trace_pruned", warpspec_lir::Dialect::Cuda)
-                .expect("trace_pruned lowers");
-        let ovf_ir = warpspec_ptx::lower_model(ovf_rs).expect("trace_overflow lowers");
+            warpspec_gen::fixtures::gpu("trace_pruned", warpspec_lir::Dialect::Cuda).unwrap();
+        let ovf_ir = warpspec_gen::fixtures::module("trace_overflow");
         let pruned_model = Model {
             meta: pruned_low.meta,
             cu: pruned_low.code,
         };
-        let err = compile_direct_from_module(&pruned_model, &ovf_ir, "sm_89", None)
+        let err = compile_direct(&pruned_model, &ovf_ir, "sm_89", None)
             .expect_err("pruned metadata paired with non-pruned IR must be refused");
         assert!(
             matches!(err, CompileError::Direct(ref b) if b.reason.contains("pruned")),
             "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn direct_module_compile_matches_rust_source_ptx() {
-        let rs = include_str!("../../../model/gen/trace_pruned.rs");
-        let low = warpspec_lir::lower_model(rs, "trace_pruned", warpspec_lir::Dialect::Cuda)
-            .expect("trace_pruned lowers");
-        let model = Model {
-            meta: low.meta,
-            cu: low.code,
-        };
-        let from_rs = compile_direct(&model, rs, "sm_89", None).expect("from Rust");
-        let from_ir =
-            compile_direct_from_module(&model, &low.module, "sm_89", None).expect("from IR");
-        assert_eq!(
-            from_rs.ptx(),
-            from_ir.ptx(),
-            "typed IR and Rust PTX must match byte-for-byte"
-        );
-        assert_ne!(
-            from_rs.key(),
-            from_ir.key(),
-            "typed IR cache namespace must stay distinct from Rust-source namespace"
         );
     }
 }

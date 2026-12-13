@@ -100,10 +100,9 @@ impl Description {
 
 /// The model files a zero-rustc check reads, in the model's cache directory
 pub struct ModelFiles {
-    /// The generated Rust model, which the JIT lowers when the generator wrote no IR
+    /// Companion Rust output used to verify the module identity
     pub rust: PathBuf,
-    /// The IR the generator lowered it to (`--emit-lir`), liveness atoms included, which the
-    /// JIT loads rather than lowering the Rust model again
+    /// Required CPU module, including liveness atoms
     pub lir: PathBuf,
     /// The description beside it: the metadata and the state layout
     pub description: PathBuf,
@@ -143,10 +142,8 @@ impl ModelFiles {
         let Ok(desc) = dir.open_regular("model.json") else {
             return false;
         };
-        let lir = match dir.open_regular("model.lir") {
-            Ok(f) => Some(f),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return false,
+        let Ok(lir) = dir.open_regular("model.lir") else {
+            return false;
         };
         crate::generator::lowering_hash_files(desc, lir).is_ok_and(|h| h == lowered)
     }

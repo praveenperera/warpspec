@@ -123,12 +123,7 @@ fn reachable(m: &CompiledModel, limit: usize) -> Vec<Vec<u64>> {
 }
 
 fn compare(name: &str, rustc: impl Fn(&[u64]) -> Option<Outcome>) {
-    let src = std::fs::read_to_string(format!(
-        "{}/../../model/gen/{name}.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .expect("read the model");
-    let m = CompiledModel::from_source_skipping_pruned_checks(&src)
+    let m = CompiledModel::compile_skipping_pruned_checks(&warpspec_gen::fixtures::probe(name))
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let states = reachable(&m, 3000);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);

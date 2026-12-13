@@ -5,11 +5,14 @@
 //! interpreter's for every row
 #![cfg(target_os = "macos")]
 
-use std::path::Path;
+use warpspec_lir::{
+    build::{BlockBuilder, BuildResult as R, ModuleBuilder, StagedVal as V},
+    ir::{ConstVal, Intrinsic, Pass, Ty},
+};
 
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_lir::{Dialect, emit, lower};
+use warpspec_lir::{Dialect, emit};
 use warpspec_metal::PRELUDE;
 use warpspec_metal::runtime::{Arg, Gpu};
 
@@ -39,10 +42,11 @@ impl Bits for bool {
 struct Case {
     name: &'static str,
     params: [&'static str; 2],
+    ret: &'static str,
     native: fn(u128, u128) -> u128,
 }
 
-/// Defines each case natively, its source for the lowering, and its table entry
+/// Defines each case natively, its signature for the builder, and its table entry
 macro_rules! cases {
     ($(fn $name:ident($a:ident: $ta:ident, $b:ident: $tb:ident) -> $r:ident $body:block)*) => {
         #[allow(clippy::all)]
@@ -50,8 +54,8 @@ macro_rules! cases {
             use super::{K_MIX, K_TABLE};
             $(pub fn $name($a: $ta, $b: $tb) -> $r $body)*
         }
-        const SRC: &str = concat!($(stringify!(fn $name($a: $ta, $b: $tb) -> $r $body), "\n"),*);
         const CASES: &[Case] = &[$(Case {
+            ret:stringify!($r),
             name: stringify!($name),
             params: [stringify!($ta), stringify!($tb)],
             native: |x, y| native::$name(x as $ta, y as $tb).bits(),
@@ -61,7 +65,6 @@ macro_rules! cases {
 
 const K_MIX: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
 const K_TABLE: [i128; 3] = [i128::MIN, -1, 0x7fff_ffff_ffff_ffff_ffff];
-const CONSTS: &str = "const K_MIX: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;\nconst K_TABLE: [i128; 3] = [i128::MIN, -1, 0x7fff_ffff_ffff_ffff_ffff];\n";
 
 // a division guards a zero divisor and MIN / -1 itself, as the IR's Div and Rem exclude them
 // and a generated model checks for them before it divides
@@ -250,12 +253,7 @@ kernel void ws_wide_cases(device const ulong* rows [[buffer(0)]], device ulong* 
 
 #[test]
 fn wide_integers_match_rustc_and_the_interpreter_on_the_gpu() {
-    let base = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/gen/ewd998_n3.rs"),
-    )
-    .expect("read the model");
-    let src = format!("{base}\n{CONSTS}\n{SRC}");
-    let m = lower(&src).unwrap_or_else(|e| panic!("the cases lower: {e}"));
+    let m = wide_module();
     assert_eq!(m.widest_int(), 128);
     let code = emit(&m, Dialect::Msl).unwrap_or_else(|b| panic!("MSL takes them: {b}"));
     let program = format!(
@@ -335,4 +333,205 @@ fn wide_integers_match_rustc_and_the_interpreter_on_the_gpu() {
         bad.is_empty()
     );
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+fn wide_module() -> warpspec_lir::ir::Module {
+    let mut m = warpspec_gen::fixtures::probe("ewd998_n3");
+    let mut builder = ModuleBuilder::new();
+    builder
+        .add_const(
+            "K_TABLE",
+            Ty::Array(Box::new(Ty::Int(Int::I128)), 3),
+            ConstVal::Array(K_TABLE.map(ConstVal::Int).to_vec()),
+        )
+        .unwrap();
+    for case in CASES {
+        let ret = if case.ret == "bool" {
+            Ty::Bool
+        } else {
+            Ty::Int(int(case.ret))
+        };
+        builder
+            .func(case.name, ret, false, |f| {
+                let a = f
+                    .param("a", Ty::Int(int(case.params[0])), Pass::Value)?
+                    .get();
+                let b = f
+                    .param("b", Ty::Int(int(case.params[1])), Pass::Value)?
+                    .get();
+                let mut block = f.body();
+                let v = build(&mut block, case.name, a, b)?;
+                block.ret(v)
+            })
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+    }
+    let cases = builder.finish().unwrap();
+    m.consts.extend(cases.consts);
+    m.funcs.extend(cases.funcs);
+    m
+}
+
+fn build(block: &mut BlockBuilder<'_, '_>, name: &str, a: V, b: V) -> R<V> {
+    use Int::*;
+    use Intrinsic::*;
+    let u = |n| V::int_wrapping(U128, n);
+    let i = |n| V::int_wrapping(I128, n);
+    let shl = |v: V, n| v.shift_left(V::u32(n));
+    let shr = |v: V, n| v.shift_right(V::u32(n));
+    let op = |k| V::intrinsic(k, vec![a.clone(), b.clone()]);
+    match name {
+        "u_add" | "i_add" => a.wrapping_add(b),
+        "u_sub" | "i_sub" => a.wrapping_sub(b),
+        "u_mul" | "i_mul" => a.wrapping_mul(b),
+        "u_div" | "u_div_small" | "u_rem" | "u_div_euclid" | "i_div" | "i_rem" | "i_div_euclid"
+        | "i_rem_euclid" => {
+            let t = a.ty().int().unwrap();
+            let b = b.clone().cast(t)?;
+            let mut guard = b.clone().eq(V::int_wrapping(t, 0))?;
+            if t == I128 {
+                guard = guard.bit_or(a.clone().eq(i(i128::MIN))?.bit_and(b.clone().eq(i(-1))?)?)?;
+            }
+            block.if_val(
+                Ty::Int(t),
+                guard,
+                |_| Ok(V::int_wrapping(t, 7)),
+                |_| match name {
+                    "u_div" | "u_div_small" | "i_div" => a.clone().div_trunc(b),
+                    "u_rem" | "i_rem" => a.clone().rem_trunc(b),
+                    "i_div_euclid" => op(DivEuclid),
+                    "i_rem_euclid" => op(RemEuclid),
+                    _ => op(DivEuclid)?.bit_xor(op(RemEuclid)?),
+                },
+            )
+        }
+        "u_bits" => a
+            .clone()
+            .bit_and(b.clone())?
+            .bit_xor(a.clone().bit_or(b.bit_not()?)?)?
+            .bit_xor(a.bit_not()?),
+        "u_shl" | "i_shl" => op(WrappingShl),
+        "u_shr" | "i_shr" => op(WrappingShr),
+        "u_shl_masked" => a.shift_left(b.cast(U32)?.rem_trunc(V::u32(128))?),
+        "u_shifts_const" => shl(a.clone(), 64)?
+            .bit_xor(shr(b.clone(), 64)?)?
+            .bit_xor(shl(a.clone(), 1)?)?
+            .bit_xor(shr(b.clone(), 127)?)?
+            .bit_xor(shl(a.clone(), 63)?)?
+            .bit_xor(shr(b, 65)?)?
+            .bit_xor(shr(a, 0)?),
+        "i_shifts_const" => shr(a.clone(), 64)?
+            .bit_xor(shr(b.clone(), 127)?)?
+            .bit_xor(shr(a.clone(), 1)?)?
+            .bit_xor(shr(b, 63)?)?
+            .bit_xor(shr(a, 65)?),
+        "u_cmp" | "i_cmp" => {
+            let mut result = V::u32(0);
+            for (k, cmp) in [V::lt, V::le, V::gt, V::ge, V::eq, V::ne]
+                .into_iter()
+                .take(if name == "u_cmp" { 6 } else { 5 })
+                .enumerate()
+            {
+                result = result.bit_or(shl(cmp(a.clone(), b.clone())?.cast(U32)?, k as u32)?)?;
+            }
+            Ok(result)
+        }
+        "u_lt" => a.lt(b),
+        "u_min_max" => op(Min)?.bit_xor(op(Max)?.wrapping_mul(u(3))?),
+        "i_min_max" => op(Min)?.bit_xor(op(Max)?),
+        "u_counts" | "i_counts" => V::intrinsic(CountOnes, vec![a.clone()])?
+            .wrapping_add(shl(V::intrinsic(LeadingZeros, vec![a])?, 8)?)?
+            .wrapping_add(shl(V::intrinsic(TrailingZeros, vec![b])?, 16)?),
+        "u_reverse" | "i_reverse" => V::intrinsic(ReverseBits, vec![a])?.bit_xor(b),
+        "u_neg" => a.wrapping_neg()?.bit_xor(u(0).wrapping_sub(b)?),
+        "i_neg" => a.wrapping_neg()?.bit_xor(b),
+        "i_abs" => block.if_val(
+            Ty::Int(I128),
+            a.clone().eq(i(i128::MIN))?,
+            |_| Ok(b),
+            |_| V::intrinsic(Abs, vec![a]),
+        ),
+        "u_narrow" => a
+            .clone()
+            .cast(U64)?
+            .bit_xor(b.clone().cast(U32)?.cast(U64)?)?
+            .bit_xor(a.cast(U8)?.cast(U64)?)?
+            .bit_xor(b.cast(I64)?.cast(U64)?),
+        "i_narrow" => a
+            .clone()
+            .cast(I64)?
+            .bit_xor(b.cast(I8)?.cast(I64)?)?
+            .bit_xor(a.cast(U32)?.cast(I64)?),
+        "u_widen" => a
+            .clone()
+            .cast(U128)?
+            .bit_xor(shl(b.cast(U128)?, 1)?)?
+            .bit_xor(shl(a.cast(U32)?.cast(U128)?, 100)?),
+        "i_widen" => a
+            .cast(I128)?
+            .wrapping_mul(i(-3))?
+            .bit_xor(shl(b.cast(I128)?, 70)?),
+        "u_pack" => {
+            let w = a.cast(U128)?.bit_or(shl(b.cast(U128)?, 64)?)?;
+            shr(w.clone(), 60)?.bit_or(shl(w, 68)?)
+        }
+        "u_unpack" => a
+            .shift_right(
+                V::u32(4).wrapping_add(V::u32(8).wrapping_mul(b.rem_trunc(V::u32(15))?)?)?,
+            )?
+            .bit_and(u(255))?
+            .cast(U64),
+        "u_field" => {
+            let shift = V::u32(4).wrapping_add(
+                V::u32(8).wrapping_mul(shr(b.clone(), 8)?.rem_trunc(V::u64(15))?.cast(U32)?)?,
+            )?;
+            a.bit_and(u(!15))?
+                .bit_or(V::intrinsic(
+                    WrappingShl,
+                    vec![b.clone().bit_and(V::u64(255))?.cast(U128)?, shift],
+                )?)?
+                .bit_or(b.rem_trunc(V::u64(15))?.cast(U128)?)?
+                .bit_and(u(0xfffffffffffffffffffffffffffffff))
+        }
+        "u_const" => a
+            .bit_xor(u(K_MIX as i128))?
+            .bit_xor(b.clone().wrapping_mul(u(K_MIX as i128))?)?
+            .bit_xor(
+                block
+                    .const_val("K_TABLE")?
+                    .index(b.rem_trunc(u(3))?.cast(U64)?)?
+                    .cast(U128)?,
+            ),
+        "u_match" => block.switch_val(Ty::Int(U32), a.clone(), |s| {
+            for (key, val) in [(0, 1), (5, 2), (1 << 64, 3), (-1, 4)] {
+                s.arm(&[key], |_| Ok(V::u32(val)))?;
+            }
+            s.default(|_| V::select(b.eq(a)?, V::u32(5), V::u32(6)))
+        }),
+        "i_match" => block.switch_val(Ty::Int(I32), a.clone(), |s| {
+            for (key, val) in [(-1, 1), (0, 2), (i128::MIN, 3)] {
+                s.arm(&[key], |_| Ok(V::int_wrapping(I32, val)))?;
+            }
+            s.default(|_| V::select(a.lt(b)?, V::int_wrapping(I32, 4), V::int_wrapping(I32, 5)))
+        }),
+        "u_loop" => {
+            let x = block.let_val("x", a)?;
+            let k = block.let_val("k", V::u32(0))?;
+            block.while_loop(k.get().lt(b.rem_trunc(V::u32(9))?)?, |body| {
+                body.assign_local(
+                    &x,
+                    x.get()
+                        .wrapping_mul(x.get())?
+                        .wrapping_add(k.get().cast(U128)?)?
+                        .bit_xor(shr(x.get(), 17)?)?,
+                )?;
+                body.assign_local(&k, k.get().wrapping_add(V::u32(1))?)
+            })?;
+            Ok(x.get())
+        }
+        "u_to_i" => a.cast(I128)?.wrapping_sub(b.cast(I128)?),
+        "i_to_u" => a
+            .cast(U128)?
+            .shift_right(b.cast(U32)?.bit_and(V::u32(127))?),
+        _ => panic!("missing case {name}"),
+    }
 }

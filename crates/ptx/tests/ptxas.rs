@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use warpspec_ptx::{Target, emit, emit_simulation, lower_model};
+use warpspec_ptx::{Target, emit, emit_simulation};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -44,12 +44,16 @@ const SIMULATION: [&str; 4] = [
 
 /// Assembles the search's and the simulation's modules of the model `src` for every arch in
 /// [`ARCHS`], giving ptxas's errors
-fn assemble(ptxas: &Path, dir: &Path, name: &str, src: &str) -> Result<(), String> {
-    let m = lower_model(src).map_err(|b| b.to_string())?;
+fn assemble(
+    ptxas: &Path,
+    dir: &Path,
+    name: &str,
+    m: &warpspec_lir::ir::Module,
+) -> Result<(), String> {
     for arch in ARCHS {
         let target = Target::parse(arch).expect("a known arch");
-        let search = emit(&m, target).map_err(|b| format!("{arch}: {b}"))?;
-        let simulation = emit_simulation(&m, target).map_err(|b| format!("{arch}: {b}"))?;
+        let search = emit(m, target).map_err(|b| format!("{arch}: {b}"))?;
+        let simulation = emit_simulation(m, target).map_err(|b| format!("{arch}: {b}"))?;
         for (what, ptx, entries) in [
             ("search", &search, &SEARCH[..]),
             ("sim", &simulation, &SIMULATION[..]),
@@ -116,8 +120,14 @@ fn every_model_assembles() {
         .iter()
         .filter_map(|path| {
             let name = path.file_stem()?.to_string_lossy().into_owned();
-            let src = std::fs::read_to_string(path).expect("read the model");
-            assemble(&ptxas, &dir, &name, &src)
+            let module = if path.starts_with(root().join("model/gen"))
+                || path.starts_with(root().join("crates/ptx/fixtures"))
+            {
+                warpspec_gen::fixtures::module(&name)
+            } else {
+                warpspec_lir::wire::read_gpu(path).unwrap()
+            };
+            assemble(&ptxas, &dir, &name, &module)
                 .err()
                 .map(|e| format!("{name}: {e}"))
         })
@@ -125,110 +135,7 @@ fn every_model_assembles() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
-/// A model of `w` words, in the generator's form, with a slot per word that bumps that word
-/// through an index known only at run time, so the state lives in registers and in local
-/// memory both
-pub fn wide_model(w: u64) -> String {
-    let init = vec!["0x0"; w as usize].join(", ");
-    format!(
-        r#"
-pub const W: usize = {w};
-pub const SLOTS: usize = {w};
-pub const MASK_WORDS: usize = 1;
-pub const CHECK_DEADLOCK: bool = false;
-pub const VAR_NAMES: &[&str] = &["x"];
-pub const SLOT_NAMES: &[&str] = &["Bump"];
-pub type State = [u64; W];
-#[derive(Clone, Copy)]
-pub struct Params;
-pub trait Sink {{
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
-}}
-const BUILT: u32 = 0;
-const CONSTRAINED: u32 = 1;
-const DISABLED: u32 = 2;
-const OVERFLOW: u32 = 3;
-pub const INIT: [State; 1] = [[{init}]];
-pub const INIT_GENERATED: u64 = 1;
-
-#[inline(always)]
-pub fn enabled(s: &State) -> [u64; MASK_WORDS] {{
-    let mut m = [0u64; MASK_WORDS];
-    let mut i = 0;
-    while i < W {{
-        m[0] |= ((s[i] < 2) as u64) << i;
-        i += 1;
-    }}
-    m
-}}
-
-#[inline(always)]
-fn build(s: &State, t: &mut State, k: u32) -> u32 {{
-    let i = k as usize;
-    t[i] = s[i].wrapping_add(1);
-    (1 << 2) | BUILT
-}}
-
-#[inline(always)]
-pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {{
-    let m = enabled(s);
-    let mut n = 0u32;
-    let mut w = 0;
-    while w < MASK_WORDS {{
-        let mut b = m[w];
-        while b != 0 {{
-            let k = (w as u32) * 64 + b.trailing_zeros();
-            b &= b - 1;
-            let mut t = *s;
-            let r = build(s, &mut t, k);
-            let c = r & 3;
-            if c != DISABLED {{
-                let mut j = r >> 2;
-                while j > 0 {{
-                    j -= 1;
-                    n += 1;
-                    sink.generated();
-                    if c == BUILT {{
-                        sink.emit(&t);
-                    }} else if c == OVERFLOW {{
-                        sink.overflow();
-                    }}
-                }}
-            }}
-        }}
-        w += 1;
-    }}
-    n
-}}
-
-pub const INVARIANT_NAMES: &[&str] = &["Small"];
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-
-#[inline(always)]
-pub fn invariants_hold(s: &State, p: &Params) -> u32 {{
-    if !(s[W - 1] < 3) {{
-        return 1;
-    }}
-    0
-}}
-
-#[inline(always)]
-pub fn fingerprint(s: &State) -> u64 {{
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < W {{
-        h = (h ^ s[i]).wrapping_mul(0x0100_0000_01b3);
-        i += 1;
-    }}
-    h | 1
-}}
-"#
-    )
-}
-
+use warpspec_gen::fixtures::width as wide_model;
 #[test]
 fn every_width_assembles() {
     let Some(ptxas) = ptxas() else {
@@ -244,4 +151,15 @@ fn every_width_assembles() {
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn width_fixtures_emit_without_an_assembler() {
+    let target = Target::new(89).unwrap();
+    for words in [1, 12, 18, 64] {
+        let m = wide_model(words);
+        assert_eq!(m.meta.words, words);
+        assert!(!emit(&m, target).unwrap().is_empty());
+        assert!(!emit_simulation(&m, target).unwrap().is_empty());
+    }
 }

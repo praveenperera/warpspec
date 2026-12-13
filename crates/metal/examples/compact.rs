@@ -7,7 +7,7 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use warpspec_metal::Model;
     use warpspec_metal::compact::{self, Options, SpillOptions};
 
@@ -40,9 +40,7 @@ fn main() {
                     .map(|s| s.parse().expect("bytes")),
             }),
     };
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../model/gen/{name}.rs"));
-    let src = std::fs::read_to_string(&path).expect("read the model");
-    let low = warpspec_lir::lower_model(&src, name, warpspec_lir::Dialect::Msl).expect("lower");
+    let low = warpspec_gen::fixtures::gpu(name, warpspec_lir::Dialect::Msl).expect("lower");
     let model = Model {
         meta: low.meta,
         msl: low.code,

@@ -343,7 +343,7 @@ pub fn walk<X: Expand>(
     finish(layout, &path, failure, rs)
 }
 
-/// `path` rendered, the pruned state it ends in decoded from the generated Rust model at `rs`
+/// `path` rendered, the pruned state it ends in decoded from the typed module beside `rs`
 pub fn finish(
     layout: &Layout,
     path: &TracePath,
@@ -387,17 +387,12 @@ pub fn finish(
 }
 
 /// The `FAULT_*` code of what stops the first slot that overflows from `s`, from the model's
-/// Rust at `src` compiled for the CPU, as the kernels leave the model's `fault` out; `None`
+/// IR beside `src` compiled for the CPU, as the kernels leave the model's `fault` out; `None`
 /// when that cannot be had, which leaves the failure an overflow. A build whose pruned
 /// successor has a sequence its slot cut short counts, as the kernels count it, so an error
 /// a later build raises is never taken for the cut
 fn cpu_fault(src: &Path, s: &[u64]) -> Option<u32> {
-    let text = std::fs::read_to_string(src).ok()?;
-    // with the checks on pruned states, as the kernels ran them, so a cut shows
-    let mut module = warpspec_lir::lower(&text).ok()?;
-    if module.meta.pruned_checks {
-        module = warpspec_lir::rust::lower_checking_pruned(&text).ok()?;
-    }
+    let module = warpspec_lir::wire::read_gpu(src).ok()?;
     warpspec_cranelift::TracedModel::compile(&module)
         .ok()?
         .first_failure(s, Some(warpspec_host::model_abi::PRUNED_TRUNCATED))
@@ -412,24 +407,21 @@ fn cpu_fault(src: &Path, s: &[u64]) -> Option<u32> {
 const DECODE_STACK: usize = 256 << 20;
 
 /// The values of the pruned state `end` past `path`'s states, one per variable of `layout`,
-/// from the generated Rust model at `rs`, whose `trace` module decodes it from its parent
+/// from the typed module beside `rs`, whose `trace` module decodes it from its parent
 fn pruned_vals(
     layout: &Layout,
     path: &TracePath,
     end: &PrunedEnd,
     rs: &Path,
 ) -> Result<Vec<Val>, NoTrace> {
-    let src = std::fs::read_to_string(rs).map_err(|e| {
-        NoTrace::Gpu(format!(
-            "the pruned state it ends in cannot be decoded: read the generated model {}: {e}",
-            rs.display()
-        ))
-    })?;
     let names: Vec<&str> = layout.var_names().collect();
     let decoded = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(DECODE_STACK)
-            .spawn_scoped(s, || decode_pruned(&src, &names, path, end))
+            .spawn_scoped(s, || {
+                let module = warpspec_lir::wire::read_gpu(rs).map_err(NoTrace::Gpu)?;
+                decode_pruned(&module, &names, path, end)
+            })
             .map(|h| h.join())
     });
     match decoded {
@@ -444,7 +436,7 @@ fn pruned_vals(
 }
 
 fn decode_pruned(
-    src: &str,
+    module: &warpspec_lir::ir::Module,
     names: &[&str],
     path: &TracePath,
     end: &PrunedEnd,
@@ -454,9 +446,7 @@ fn decode_pruned(
             "the pruned state it ends in cannot be decoded: {why}"
         ))
     };
-    let module = warpspec_lir::rust::lower_checking_pruned(src)
-        .map_err(|b| undecoded(format!("lower the model: {}", b.reason)))?;
-    let decoder = warpspec_lir::pruned::Decoder::new(&module).map_err(undecoded)?;
+    let decoder = warpspec_lir::pruned::Decoder::new(module).map_err(undecoded)?;
     names
         .iter()
         .enumerate()
@@ -572,21 +562,32 @@ mod tests {
         ));
     }
 
+    fn fixture(dir: &Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(format!("{name}.rs"));
+        let module = warpspec_gen::fixtures::module(name);
+        std::fs::write(&path, name).unwrap();
+        std::fs::write(
+            path.with_extension("gpu.lir"),
+            warpspec_lir::wire::to_string(&module, name).unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
     /// FamilyCut's first copy of Next cuts s short at its CONSTRAINT cap and its second
     /// divides by zero: the fault the CPU finds for a GPU trace is the cut's, which TLC never
     /// raises, not the later error, while TraceOverflow's division by zero from x = 2 is
     /// TLC's error
     #[test]
     fn the_cpu_fault_of_a_cut_is_no_error_tlc_raises() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/gen");
-        let family = dir.join("trace_familycut.rs");
-        let text = std::fs::read_to_string(&family).expect("read the model");
-        let m = warpspec_lir::lower(&text).expect("lowers");
+        let dir = tempfile::tempdir().unwrap();
+        let family = fixture(dir.path(), "trace_familycut");
+        let m = warpspec_lir::wire::read_gpu(&family).unwrap();
         assert!(m.meta.pruned_checks);
         let init = m.meta.init[..m.meta.words as usize].to_vec();
         assert_eq!(cpu_fault(&family, &init), None);
         assert_eq!(
-            cpu_fault(&dir.join("trace_overflow.rs"), &[2]),
+            cpu_fault(&fixture(dir.path(), "trace_overflow"), &[2]),
             Some(warpspec_trace::FAULT_EVAL | warpspec_trace::FAULT_MODULE)
         );
     }
@@ -596,9 +597,7 @@ mod tests {
     /// trace; an overflow in Next always needs its trace
     #[test]
     fn only_a_one_code_model_skips_the_settling_trace() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("model/gen");
-        let text = std::fs::read_to_string(dir.join("trace_familycut.rs")).expect("read the model");
-        let m = warpspec_lir::lower(&text).expect("lowers");
+        let m = warpspec_gen::fixtures::module("trace_familycut");
         let mut meta = ModelMeta::new("familycut", &m, None);
         let violated = Verdict::Violated {
             property: "Inv".into(),
@@ -660,14 +659,8 @@ mod tests {
 
     #[test]
     fn decodes_a_pruned_successor_and_initial_state() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let read =
-            |n: &str| std::fs::read_to_string(root.join(format!("model/gen/{n}.rs"))).unwrap();
-        // Up(2) from x = 0: x' = 2, pair' = {2, 0}, r' = [a |-> 2, b |-> "lo"]
-        let words = warpspec_lir::rust::lower_checking_pruned(&read("trace_pruned"))
-            .unwrap()
-            .meta
-            .words as usize;
+        use warpspec_gen::fixtures::module as read;
+        let words = read("trace_pruned").meta.words as usize;
         let path = TracePath {
             states: vec![vec![0; words]],
             slots: vec![],
@@ -693,7 +686,8 @@ mod tests {
 
     #[test]
     fn pruning_fault_triggers_gpu_trace_fallback_for_both_constraint_stages() {
-        let rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/ptx/fixtures/pruning_fault.rs");
+        let dir = tempfile::tempdir().unwrap();
+        let rs = fixture(dir.path(), "pruning_fault");
         let layout = Layout::new(
             1,
             vec![warpspec_trace::layout::Var {

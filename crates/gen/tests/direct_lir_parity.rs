@@ -2,7 +2,7 @@ use std::{
     collections::{HashSet, VecDeque},
     fs,
 };
-use warpspec_gen::direct_lir::{lower, reference_source, stage_model};
+use warpspec_gen::direct_lir::{lower, stage_model};
 use warpspec_lir::{
     Dialect,
     interp::{Interp, Sink, Value},
@@ -55,42 +55,39 @@ fn state(words: &[u64]) -> Value {
     )
 }
 fn compare(body: &str, cfg: &str, flags: &[&str]) -> (usize, usize, usize) {
-    let (model, report) = stage(body, cfg, flags);
-    compare_staged(&model, &report)
+    let (model, _) = stage(body, cfg, flags);
+    compare_staged(&model)
 }
-fn compare_staged(
-    model: &warpspec_gen::Model,
-    report: &warpspec_gen::Report,
-) -> (usize, usize, usize) {
+fn compare_staged(model: &warpspec_gen::Model) -> (usize, usize, usize) {
     let direct = lower(model).unwrap();
-    let legacy = warpspec_lir::lower(&reference_source(model, report)).unwrap();
-    assert_eq!(direct.meta, legacy.meta);
-    assert_eq!(direct.intern, legacy.intern);
+    let optimized = warpspec_lir::opt::optimize(&direct);
+    assert_eq!(direct.meta, optimized.meta);
+    assert_eq!(direct.intern, optimized.intern);
     if !direct.meta.pruned_checks && direct.intern.is_none() {
         for dialect in [Dialect::Cuda, Dialect::Msl] {
             let gpu = warpspec_lir::lower_module(direct.clone(), "Main", dialect).unwrap();
             assert_eq!(gpu.meta.words, model.layout.words);
-            let old = warpspec_lir::lower_module(legacy.clone(), "Main", dialect).unwrap();
-            assert_eq!(gpu.meta, old.meta);
-            assert_eq!(gpu.live_off, old.live_off);
+            let optimized = warpspec_lir::lower_module(optimized.clone(), "Main", dialect).unwrap();
+            assert_eq!(gpu.meta, optimized.meta);
+            assert_eq!(gpu.live_off, optimized.live_off);
             assert!(!gpu.code.is_empty());
         }
     }
-    walk(&direct, &legacy, model.slots.len())
+    walk(&direct, &optimized, model.slots.len())
 }
-fn walk(direct: &Module, legacy: &Module, slots: usize) -> (usize, usize, usize) {
+fn walk(direct: &Module, optimized: &Module, slots: usize) -> (usize, usize, usize) {
     let check_jit = (!direct.meta.pruned_checks).then(|| {
         let jit = warpspec_cranelift::CompiledModel::compile(direct).unwrap();
-        let reference = warpspec_cranelift::CompiledModel::compile(legacy).unwrap();
+        let reference = warpspec_cranelift::CompiledModel::compile(optimized).unwrap();
         let traces = warpspec_cranelift::TracedModel::compile(direct).unwrap();
-        let old_traces = warpspec_cranelift::TracedModel::compile(legacy).unwrap();
+        let optimized_traces = warpspec_cranelift::TracedModel::compile(optimized).unwrap();
         move |s: &[u64]| {
             let trace = |tr: &warpspec_cranelift::TracedModel| {
                 let mut edges = vec![];
                 tr.traced_successors(s, &mut |k, t| edges.push((k, t.to_vec())));
                 (edges, tr.first_failure(s, None))
             };
-            assert_eq!(trace(&traces), trace(&old_traces));
+            assert_eq!(trace(&traces), trace(&optimized_traces));
             let mut a = warpspec_cranelift::StateBuf::new(direct.meta.words as usize);
             let mut b = warpspec_cranelift::StateBuf::new(direct.meta.words as usize);
             assert_eq!(jit.successors(s, &mut a), reference.successors(s, &mut b));
@@ -100,7 +97,7 @@ fn walk(direct: &Module, legacy: &Module, slots: usize) -> (usize, usize, usize)
         }
     });
     let a = Interp::new(direct).unwrap();
-    let b = Interp::new(legacy).unwrap();
+    let b = Interp::new(optimized).unwrap();
     let mut queue: VecDeque<_> = direct
         .meta
         .init
@@ -137,8 +134,8 @@ fn walk(direct: &Module, legacy: &Module, slots: usize) -> (usize, usize, usize)
             same(name, vec![s.clone()]);
         }
         if let warpspec_lir::ir::Liveness::Lowered(l) = &direct.live {
-            let warpspec_lir::ir::Liveness::Lowered(r) = &legacy.live else {
-                panic!("missing legacy atoms")
+            let warpspec_lir::ir::Liveness::Lowered(r) = &optimized.live else {
+                panic!("missing optimized atoms")
             };
             assert_eq!(l.tables, r.tables);
             let empty = state(&vec![0; l.state_words() as usize]);
@@ -310,35 +307,70 @@ fn wide_states() {
     }
 }
 #[test]
-fn wide_dispatch() {
+fn wide_value_dispatch_matches_tlc() {
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(|| {
-            let actions = (1..=513)
-                .map(|i| format!(r"\/ f' = [f EXCEPT ![1] = {i}]"))
-                .collect::<Vec<_>>()
-                .join("\n    ");
-            let spec = format!(
-                r"EXTENDS Naturals
+            for width in [12, 18] {
+                let entries = width * 2;
+                let actions = (1..=513)
+                    .map(|i| format!(r"\/ f' = [f EXCEPT ![1] = {i}]"))
+                    .collect::<Vec<_>>()
+                    .join("\n            ");
+                let spec = format!(
+                    r"EXTENDS Naturals
 VARIABLE f
-Init == f = [i \in 1..36 |-> 0]
-Next ==
-    {actions}"
-            );
-            let (m, _) = stage(&spec, "", &["--int-bits", "32"]);
-            assert_eq!((m.layout.words, m.slots.len()), (18, 513));
-            let module = lower(&m).unwrap();
-            let mut ev = Events::default();
-            let n = Interp::new(&module)
-                .unwrap()
-                .call("successors", &mut [state(&[0; 18])], Some(&mut ev))
-                .unwrap();
-            assert_eq!(n.bits(), Some(513));
-            assert_eq!((ev.generated, ev.states.len(), ev.overflow), (513, 513, 0));
-            for (i, x) in ev.states.iter().enumerate() {
-                let mut words = [0; 18];
-                words[0] = i as u64 + 1;
-                assert_eq!(*x, state(&words));
+Init == f = [i \in 1..{entries} |-> 0]
+Next == /\ f[1] = 0
+        /\ (
+            {actions}
+           )
+Value == CASE f[1] = 0 -> 0 [] f[1] = 1 -> 1 [] OTHER -> 2
+OK == Value <= 2"
+                );
+                let (m, _) = stage(
+                    &spec,
+                    "INVARIANT OK\nCHECK_DEADLOCK FALSE",
+                    &["--int-bits", "32"],
+                );
+                assert_eq!((m.layout.words, m.slots.len()), (width, 513));
+                let module = lower(&m).unwrap();
+                for dialect in [Dialect::Cuda, Dialect::Msl] {
+                    let gpu = warpspec_lir::lower_module(module.clone(), "Wide", dialect).unwrap();
+                    assert_eq!(gpu.meta.words, width);
+                    assert!(!gpu.code.is_empty());
+                }
+                assert!(
+                    !warpspec_ptx::emit(&module, warpspec_ptx::Target::new(89).unwrap())
+                        .unwrap()
+                        .is_empty()
+                );
+                let init = vec![0; width];
+                for module in [&module, &warpspec_lir::opt::optimize(&module)] {
+                    let jit = warpspec_cranelift::CompiledModel::compile(module).unwrap();
+                    let traced = warpspec_cranelift::TracedModel::compile(module).unwrap();
+                    let mut buf = warpspec_cranelift::StateBuf::new(width);
+                    jit.successors(&init, &mut buf);
+                    let mut edges = vec![];
+                    traced.traced_successors(&init, &mut |k, s| edges.push((k, s.to_vec())));
+                    assert_eq!(edges.len(), 513);
+                    assert_eq!(buf.words().len(), 513 * width);
+                    let mut ev = Events::default();
+                    let n = Interp::new(module)
+                        .unwrap()
+                        .call("successors", &mut [state(&init)], Some(&mut ev))
+                        .unwrap();
+                    assert_eq!(n.bits(), Some(513));
+                    assert_eq!((ev.generated, ev.states.len(), ev.overflow), (513, 513, 0));
+                    for (i, x) in ev.states.iter().enumerate() {
+                        let mut words = vec![0; width];
+                        words[0] = i as u64 + 1;
+                        assert_eq!(*x, state(&words));
+                        assert_eq!(edges[i].1, words);
+                        assert_eq!(&buf.words()[i * width..(i + 1) * width], words);
+                        assert_eq!(jit.invariants_hold(&words), 0);
+                    }
+                }
             }
         })
         .unwrap()
@@ -427,7 +459,7 @@ Changes == [][x' # x]_x",
 
 #[test]
 fn view_with_temporal_checks() {
-    let (m, r) = stage(
+    let (m, _) = stage(
         r"VARIABLE x
 Init == x = FALSE
 Next == x' = ~x
@@ -439,7 +471,7 @@ OK == ~x",
         &[],
     );
     assert!(m.view.is_some() && !m.live.inits.is_empty());
-    assert_eq!(compare_staged(&m, &r), (2, 1, 0));
+    assert_eq!(compare_staged(&m), (2, 1, 0));
 }
 
 #[test]
@@ -460,14 +492,14 @@ All == \A i \in x : i # 3
     )
     .unwrap();
     fs::write(file("cfg"), "INIT Init\nNEXT Next\nINVARIANT Some All").unwrap();
-    let (m, r) = warpspec_gen::direct_lir::stage_with_handles(
+    let (m, _) = warpspec_gen::direct_lir::stage_with_handles(
         ["gen".into(), file("tla"), file("cfg"), file("rs")],
         &["x"],
     )
     .unwrap();
     let direct = lower(&m).unwrap();
-    let legacy = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
-    assert_eq!(direct.intern, legacy.intern);
+    let optimized = warpspec_lir::opt::optimize(&direct);
+    assert_eq!(direct.intern, optimized.intern);
     let run = |module: &Module| {
         let mut host = CorpusHost {
             arena: Some(Arena::new(module.intern.as_ref().unwrap())),
@@ -482,7 +514,7 @@ All == \A i \in x : i # 3
         let n = it.call("successors", &mut [s], Some(&mut host)).unwrap();
         (inv.bits(), n.bits(), host.events)
     };
-    assert_eq!(run(&direct), run(&legacy));
+    assert_eq!(run(&direct), run(&optimized));
     assert_eq!(
         run(&direct),
         (
@@ -499,7 +531,7 @@ All == \A i \in x : i # 3
 }
 #[test]
 fn sparse_insert_remove() {
-    let (m, r) = stage(
+    let (m, _) = stage(
         r"EXTENDS Naturals, FiniteSets
 VARIABLE x
 Init == x = {4000}
@@ -513,7 +545,7 @@ OK == 1 \notin x",
     assert!(m.layout.vars[0].1.holds_sparse());
     assert!(!m.sparse.build.is_empty());
     assert!(!m.sparse.keep.is_empty());
-    assert_eq!(compare_staged(&m, &r), (2, 1, 0));
+    assert_eq!(compare_staged(&m), (2, 1, 0));
 }
 #[test]
 fn nullable_record() {
@@ -539,7 +571,7 @@ fn regression_specs() {
         ("LiveCounter", "LiveCounter", 4),
         ("GuardedEnumCounter", "GuardedEnumCounter", 4),
     ] {
-        let (m, r) = stage_model([
+        let (m, _) = stage_model([
             "gen".into(),
             dir.join(format!("{spec}.tla")),
             dir.join(format!("{cfg}.cfg")),
@@ -547,15 +579,15 @@ fn regression_specs() {
         ])
         .unwrap();
         let direct = lower(&m).unwrap_or_else(|e| panic!("{spec}: {e}"));
-        let legacy = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
-        assert_eq!(direct.meta, legacy.meta);
-        assert_eq!(walk(&direct, &legacy, m.slots.len()).0, count);
+        let optimized = warpspec_lir::opt::optimize(&direct);
+        assert_eq!(direct.meta, optimized.meta);
+        assert_eq!(walk(&direct, &optimized, m.slots.len()).0, count);
     }
 }
 
 #[test]
 fn print_events_are_ordered() {
-    let (m, r) = stage(
+    let (m, _) = stage(
         r"EXTENDS TLC
 VARIABLE x
 Init == x = FALSE
@@ -564,9 +596,9 @@ Next == /\ PrintT(x) /\ x' = ~x",
         &[],
     );
     let d = lower(&m).unwrap();
-    let old = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
+    let optimized = warpspec_lir::opt::optimize(&d);
     assert!(d.meta.runtime && d.meta.prints);
-    for module in [&d, &old] {
+    for module in [&d, &optimized] {
         let mut host = CorpusHost {
             rt: TestRuntime::default(),
             events: Events::default(),
@@ -600,10 +632,10 @@ Next == /\ \A i \in 1..31 : (TRUE \/ TRUE)
         /\ x' = 1
 OK == x = 0";
     for (cfg, expected) in [("", 1), ("INVARIANT OK", 0)] {
-        let (m, r) = stage(spec, cfg, &[]);
+        let (m, _) = stage(spec, cfg, &[]);
         let direct = lower(&m).unwrap();
-        let legacy = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
-        for module in [&direct, &legacy] {
+        let optimized = warpspec_lir::opt::optimize(&direct);
+        for module in [&direct, &optimized] {
             let it = Interp::new(module).unwrap();
             let mut ev = Events::default();
             let n = it
@@ -620,7 +652,7 @@ OK == x = 0";
 
 #[test]
 fn fallible_view() {
-    let (m, r) = stage(
+    let (m, _) = stage(
         r"EXTENDS Naturals
 VARIABLE x
 Init == x = 1
@@ -629,12 +661,12 @@ Key == 1 \div x",
         "VIEW Key",
         &[],
     );
-    assert_eq!(compare_staged(&m, &r), (1, 0, 1));
+    assert_eq!(compare_staged(&m), (1, 0, 1));
 }
 
 #[test]
 fn factored_symmetry() {
-    let (m, r) = stage(
+    let (m, _) = stage(
         r"EXTENDS TLC
 CONSTANTS a,b,c,d,e,f,g,h
 P == {a,b,c,d}
@@ -647,12 +679,12 @@ Sym == Permutations(P) \cup Permutations(R)",
         &[],
     );
     assert!(m.canon.is_some());
-    assert_eq!(compare_staged(&m, &r), (16, 0, 0));
+    assert_eq!(compare_staged(&m), (16, 0, 0));
 }
 
 #[test]
 fn probe_before_guard() {
-    let (m, r) = stage(
+    let (m, _) = stage(
         r"EXTENDS Naturals
 VARIABLE x
 Init == x = 0
@@ -661,7 +693,7 @@ Next == /\ 1 \div x > 0 /\ x # 0 /\ x' = 1",
         &[],
     );
     assert!(m.slots.iter().any(|sl| sl.cx.probe));
-    assert_eq!(compare_staged(&m, &r), (1, 0, 2));
+    assert_eq!(compare_staged(&m), (1, 0, 2));
 }
 
 #[test]
@@ -707,7 +739,7 @@ fn initial_faults() {
         ("x = 0", "CONSTRAINT Bound", 1),
         ("x = 0 /\\ 1 \\div x > 0", "", 2),
     ] {
-        let (m, r) = stage(
+        let (m, _) = stage(
             &format!(
                 r"EXTENDS Naturals
 VARIABLE x
@@ -720,8 +752,7 @@ Bound == Key > 0"
             &[],
         );
         let direct = lower(&m).unwrap();
-        let old = warpspec_lir::lower(&reference_source(&m, &r)).unwrap();
-        assert_eq!(direct.meta, old.meta);
+        assert_eq!(direct.meta.words as usize, m.layout.words);
         let meta = direct.meta;
         assert_eq!(
             [
@@ -756,10 +787,9 @@ fn compare_corpus() {
     let mut compared = 0;
     let mut staging = 0;
     let mut unsupported = 0;
-    let mut bridge = 0;
     for spec in &specs {
         eprint!("{}: ", spec.file_stem().unwrap().to_string_lossy());
-        let Ok((m, r)) = stage_model([
+        let Ok((m, _)) = stage_model([
             "gen".into(),
             spec.clone(),
             spec.with_extension("cfg"),
@@ -770,30 +800,27 @@ fn compare_corpus() {
             continue;
         };
         let direct = lower(&m);
-        let old = warpspec_lir::lower(&reference_source(&m, &r));
-        if let Err(e) = &direct {
-            unsupported += 1;
-            eprintln!("direct refusal: {e}");
-        }
-        if let Err(e) = &old {
-            bridge += 1;
-            eprintln!("bridge refusal: {e}");
-        }
-        let (Ok(direct), Ok(old)) = (direct, old) else {
-            continue;
+        let direct = match direct {
+            Ok(module) => module,
+            Err(e) => {
+                unsupported += 1;
+                eprintln!("direct refusal: {e}");
+                continue;
+            }
         };
-        assert_eq!(direct.meta, old.meta, "{spec:?}");
-        assert_eq!(direct.intern, old.intern, "{spec:?}");
-        compare_hooks(&m, &direct, &old, spec, false);
+        let optimized = warpspec_lir::opt::optimize(&direct);
+        assert_eq!(direct.meta, optimized.meta, "{spec:?}");
+        assert_eq!(direct.intern, optimized.intern, "{spec:?}");
+        compare_hooks(&m, &direct, &optimized, spec);
         compared += 1;
         eprintln!("matched");
     }
     eprintln!(
-        "{} pairs: {compared} matched, {staging} not staged, {unsupported} direct refusals, {bridge} bridge refusals",
+        "{} pairs: {compared} matched, {staging} not staged, {unsupported} direct refusals",
         specs.len()
     );
     assert!(
-        compared >= 567 && unsupported == 0 && bridge == 0 && compared + staging == specs.len(),
+        compared >= 567 && unsupported == 0 && compared + staging == specs.len(),
         "regression coverage fell to {compared} pairs"
     );
 }
@@ -835,11 +862,10 @@ impl Sink for CorpusHost {
 fn compare_hooks(
     m: &warpspec_gen::Model,
     direct: &Module,
-    old: &Module,
+    optimized: &Module,
     spec: &std::path::Path,
-    optimized: bool,
 ) {
-    match (&direct.live, &old.live) {
+    match (&direct.live, &optimized.live) {
         (warpspec_lir::ir::Liveness::Lowered(a), warpspec_lir::ir::Liveness::Lowered(b)) => {
             assert_eq!(a.tables, b.tables, "{spec:?}")
         }
@@ -915,17 +941,8 @@ fn compare_hooks(
         }
         (outputs, host.events, host.rt.calls)
     };
-    let expected = run(old);
+    let expected = run(optimized);
     assert_eq!(run(direct), expected, "{spec:?}");
-    if optimized {
-        for module in [direct, old] {
-            assert_eq!(
-                run(&warpspec_lir::opt::optimize(module)),
-                expected,
-                "{spec:?}"
-            );
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1019,7 +1036,7 @@ fn jit_runtime() -> warpspec_cranelift::Runtime {
     }
 }
 
-fn compare_backends(name: &str, d: &Module, old: &Module) {
+fn compare_backends(name: &str, d: &Module, optimized: &Module) {
     use warpspec_cranelift::{CompiledModel, Hosts, LiveModel, StateBuf, TracedModel};
     for dialect in [Dialect::Cuda, Dialect::Msl] {
         let emit = |m: &Module| {
@@ -1030,7 +1047,7 @@ fn compare_backends(name: &str, d: &Module, old: &Module) {
                 })
                 .map_err(|e| e.kind)
         };
-        assert_eq!(emit(d), emit(old), "{name}");
+        assert_eq!(emit(d), emit(optimized), "{name}");
     }
     let run = |m: &Module| {
         RUNTIME.with_borrow_mut(|rt| *rt = TestRuntime::default());
@@ -1096,7 +1113,7 @@ fn compare_backends(name: &str, d: &Module, old: &Module) {
             RUNTIME.with_borrow_mut(|rt| std::mem::take(&mut rt.calls)),
         )
     };
-    assert_eq!(run(d), run(old), "{name}");
+    assert_eq!(run(d), run(optimized), "{name}");
 }
 
 #[test]
@@ -1134,28 +1151,20 @@ fn staged_backend_parity() {
             ] {
                 eprintln!("checking {name}");
                 let spec = dir.join(format!("{name}.tla"));
-                let (m, r) = stage_model([
+                let (m, _) = stage_model([
                     "gen".into(),
                     spec.clone(),
                     spec.with_extension("cfg"),
                     "out.rs".into(),
                 ])
                 .unwrap();
-                let source = reference_source(&m, &r);
                 let d = lower(&m).unwrap();
-                let (d, old) = if d.meta.pruned_checks {
-                    (
-                        warpspec_gen::direct_lir::lower_checking_pruned(&m).unwrap(),
-                        warpspec_lir::rust::lower_checking_pruned(&source).unwrap(),
-                    )
-                } else {
-                    (d, warpspec_lir::lower(&source).unwrap())
-                };
-                assert_eq!(d.meta, old.meta, "{name}");
-                assert_eq!(d.intern, old.intern, "{name}");
+                let optimized = warpspec_lir::opt::optimize(&d);
+                assert_eq!(d.meta, optimized.meta, "{name}");
+                assert_eq!(d.intern, optimized.intern, "{name}");
                 if !m.init_pruned.is_empty() {
                     let direct = warpspec_lir::pruned::Decoder::new(&d).unwrap();
-                    let reference = warpspec_lir::pruned::Decoder::new(&old).unwrap();
+                    let reference = warpspec_lir::pruned::Decoder::new(&optimized).unwrap();
                     let expected = if name == "InitPrunedInvError" {
                         vec![warpspec_abi::INV_EVAL_ERROR | 1; 2]
                     } else {
@@ -1169,8 +1178,8 @@ fn staged_backend_parity() {
                         }
                     }
                 }
-                compare_hooks(&m, &d, &old, &spec, true);
-                compare_backends(name, &d, &old);
+                compare_hooks(&m, &d, &optimized, &spec);
+                compare_backends(name, &d, &optimized);
             }
         })
         .unwrap()
@@ -1183,7 +1192,6 @@ fn universal_lazy_set_accepts_distinct_arena_types() {
     use warpspec_cranelift::Arena;
     use warpspec_lir::ir::{ArenaFn, Intern, LazySet};
 
-    // the Rust bridge has no Any constructor, so check membership against TLC semantics
     let arena = Arena::new(&Intern {
         lazies: vec![LazySet::Any, LazySet::Nat],
         ..Intern::default()

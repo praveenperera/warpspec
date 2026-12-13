@@ -2850,21 +2850,10 @@ fn zero_rustc_stage(
         lowering_cache
             .ensure_dir()
             .map_err(|e| build(format!("create {}: {e}", files.lowering_dir().display())))?;
-        // the IR, which the lowering's hash covers when the generator wrote one, goes first:
-        // the description in place says the lowering is whole
-        if lowered.lir.is_file() {
-            lowering_cache
-                .copy_atomic(&lowered.lir, "model.lir", MODEL_FILE)
-                .map_err(|e| build(format!("copy {}: {e}", files.lir.display())))?;
-        } else {
-            // a lowering without IR leaves none of an earlier one's for the JIT to read
-            match lowering_cache.remove_regular("model.lir") {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(build(format!("remove {}: {e}", files.lir.display())));
-                }
-                _ => {}
-            }
-        }
+        // publish the description last so it marks a complete lowering
+        lowering_cache
+            .copy_atomic(&lowered.lir, "model.lir", MODEL_FILE)
+            .map_err(|e| build(format!("copy {}: {e}", files.lir.display())))?;
         lowering_cache
             .copy_atomic(&lowered.description, "model.json", MODEL_FILE)
             .map_err(|e| build(format!("copy {}: {e}", files.description.display())))?;

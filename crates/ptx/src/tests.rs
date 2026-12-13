@@ -62,8 +62,13 @@ fn models() -> Vec<(String, Module)> {
                 .expect("a name")
                 .to_string_lossy()
                 .into_owned();
-            let src = std::fs::read_to_string(p).expect("read the model");
-            let m = warpspec_lir::lower(&src).unwrap_or_else(|b| panic!("{name}: {b}"));
+            let m = if p.starts_with(here.join("../../model/gen"))
+                || p.starts_with(here.join("fixtures"))
+            {
+                warpspec_gen::fixtures::probe(&name)
+            } else {
+                warpspec_lir::wire::read_gpu(p).expect("external GPU module")
+            };
             (name, m)
         })
         .collect()
@@ -999,13 +1004,9 @@ fn targets_parse_to_the_nearest_known_arch() {
 /// through register pairs; the fixture keeps the model tests above covering them
 #[test]
 fn wide_integer_models_emit() {
-    let src = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/variant_msgs.rs"),
-    )
-    .expect("read the fixture");
-    let m = warpspec_lir::lower(&src).expect("lowers");
+    let m = warpspec_gen::fixtures::module("variant_msgs");
     assert_eq!(m.widest_int(), 128);
-    let ptx = crate::emit_model(&src, Target::new(89).expect("sm_89")).expect("PTX");
+    let ptx = crate::emit(&m, Target::new(89).unwrap()).unwrap();
     assert!(ptx.contains("shl.b64"), "128-bit shifts of both halves");
 }
 
@@ -1109,7 +1110,13 @@ fn fuzz_cases_match_the_interpreter() {
     let count = env_num("WARPSPEC_LIR_FUZZ_CASES").unwrap_or(300) as usize;
     let mut cases = curated::all();
     cases.extend(random::cases(seed, count, "r", 24));
-    let wide_cases = cases.iter().filter(|c| c.src.contains("128")).count();
+    let wide_cases = cases
+        .iter()
+        .filter(|c| {
+            c.params.iter().any(|i| i.bits() == 128)
+                || matches!(c.ret, case::Ret::Int(i) if i.bits()==128)
+        })
+        .count();
     assert!(wide_cases > 100, "{wide_cases} cases with 128-bit integers");
     let (rows, wide_rows, helpers) = run_cases(&cases, "fuzz");
     assert!(rows > 2000, "{rows} rows");
@@ -1138,42 +1145,42 @@ fn wide_values_in_memory_match_the_interpreter() {
     let cases = [
         wm(
             "wm_table",
-            WM_TABLE,
+            wide_cases::table,
             &[Int::U64],
             Int::U128,
             small.iter().map(|&a| vec![a]).collect(),
         ),
         wm(
             "wm_local",
-            WM_LOCAL,
+            wide_cases::local,
             &[Int::U64, Int::U128],
             Int::U128,
             cross(&[small.clone(), u.clone()], 200),
         ),
         wm(
             "wm_tuple",
-            WM_TUPLE,
+            wide_cases::tuple,
             &[Int::U64, Int::I128],
             Int::I128,
             cross(&[small.clone(), i.clone()], 200),
         ),
         wm(
             "wm_match",
-            WM_MATCH,
+            wide_cases::r#match,
             &[Int::U128],
             Int::U32,
             scrutinees.iter().chain(&u).map(|&v| vec![v]).collect(),
         ),
         wm(
             "wm_cmp",
-            WM_CMP,
+            wide_cases::cmp,
             &[Int::I128, Int::I128],
             Int::U32,
             cross(&[i.clone(), i], 200),
         ),
         wm(
             "wm_rev",
-            WM_REV,
+            wide_cases::rev,
             &[Int::U128],
             Int::U128,
             u.iter().chain(&small).map(|&v| vec![v]).collect(),
@@ -1183,87 +1190,29 @@ fn wide_values_in_memory_match_the_interpreter() {
     assert!(rows >= 300, "{rows} rows");
 }
 
-/// A case `name` of the Rust `src`, which takes `params` and gives `ret`, run on `rows`
-fn wm(name: &str, src: &str, params: &[Int], ret: Int, rows: Vec<Vec<i128>>) -> case::Case {
+mod wide_cases;
+fn wm(
+    name: &str,
+    build: wide_cases::Build,
+    params: &[Int],
+    ret: Int,
+    rows: Vec<Vec<i128>>,
+) -> case::Case {
     case::Case {
         name: name.to_string(),
-        src: src.to_string(),
+        src: name.to_owned(),
+        program: case::Program::Custom(build),
         params: params.to_vec(),
         ret: case::Ret::Int(ret),
         rows,
     }
 }
 
-const WM_REV: &str = "
-fn wm_rev(a: u128) -> u128 {
-    let n = (a as i128).reverse_bits() as u128;
-    let w = ((a as u64).reverse_bits() as u128) << 3;
-    let s = ((a as u32).reverse_bits() as u128) << 70;
-    let b = ((a as u8).reverse_bits() as u128) << 120;
-    a.reverse_bits() ^ (n >> 1) ^ w ^ s ^ b
-}";
-
-const WM_TABLE: &str = "
-const WT: [u128; 4] = [0, 1, u128::MAX, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210];
-const WS: [(u8, i128); 3] = [(1, -5), (2, i128::MIN), (3, i128::MAX)];
-fn wm_table(a: u64) -> u128 {
-    let (k, v) = WS[(a % 3) as usize];
-    WT[(a % 4) as usize] ^ (v as u128) ^ (k as u128)
-}";
-
-const WM_LOCAL: &str = "
-fn wm_local(a: u64, b: u128) -> u128 {
-    let mut v = [b, !b, b.wrapping_mul(3), b >> 7, 5u128, b ^ 0xffu128, b << 100, 9u128];
-    v[(a % 8) as usize] = v[((a + 1) % 8) as usize].wrapping_add(b);
-    let mut s = 0u128;
-    let mut k = 0;
-    while k < 8 {
-        s = s ^ (v[k] << k);
-        k += 1;
-    }
-    s ^ v[((a * 3) % 8) as usize]
-}";
-
-const WM_TUPLE: &str = "
-fn wm_tuple(a: u64, b: i128) -> i128 {
-    let mut t: [(i128, u64); 3] = [(b, a), (b.wrapping_neg(), a ^ 1), (b >> 3, 7u64)];
-    t[(a % 3) as usize].0 = t[((a + 2) % 3) as usize].0 ^ (a as i128);
-    t[0].0 ^ t[1].0.wrapping_add(t[2].0) ^ (t[(a % 3) as usize].1 as i128)
-}";
-
-const WM_MATCH: &str = "
-fn wm_match(b: u128) -> u32 {
-    match b {
-        0 => 1,
-        1 | 2 => 2,
-        0xffff_ffff_ffff_ffff_ffff => 3,
-        340282366920938463463374607431768211455 => 4,
-        _ => 5,
-    }
-}";
-
-const WM_CMP: &str = "
-fn wm_cmp(a: i128, b: i128) -> u32 {
-    let x: (i128, [i128; 2]) = (a, [b, a]);
-    let y: (i128, [i128; 2]) = (b, [a, b]);
-    let lt = (x < y) as u32;
-    let eq = (x == y) as u32;
-    let ge = (x >= y) as u32;
-    let gt = (x.1 > y.1) as u32;
-    lt | eq << 1 | ge << 2 | gt << 3
-}";
-
 /// Runs each row of `cases` through the PTX on the simulator against the interpreter, then
 /// assembles the batch with ptxas where there is one; gives the rows run, those of cases with
 /// 128-bit integers, and the division helpers the batch needed
 fn run_cases(cases: &[case::Case], tag: &str) -> (usize, usize, usize) {
-    let mut src = String::from(case::PRELUDE);
-    for c in cases {
-        src.push('\n');
-        src.push_str(&c.src);
-        src.push('\n');
-    }
-    let m = warpspec_lir::lower(&src).expect("the cases lower");
+    let m = case::module(cases);
     let it = Interp::new(&m).expect("an interpreter");
     let cx = ModuleCx::new(&m).expect("a context");
     let mut data = DataSet::default();
@@ -1315,7 +1264,9 @@ fn run_cases(cases: &[case::Case], tag: &str) -> (usize, usize, usize) {
                 Err(e) => panic!("{}: {e:?}\n{}", c.name, c.src),
             };
             rows += 1;
-            if c.src.contains("128") {
+            if c.params.iter().any(|i| i.bits() == 128)
+                || matches!(c.ret, case::Ret::Int(i) if i.bits()==128)
+            {
                 wide_rows += 1;
             }
             if want != got {
@@ -1365,38 +1316,7 @@ fn assembles(p: &Ptx, tag: &str) {
 /// traps where Rust reaches it and nowhere else
 #[test]
 fn literal_indices_out_of_range_trap_where_reached() {
-    let src = format!(
-        "{}\n{}",
-        case::PRELUDE,
-        r#"
-pub fn dead_oob(x: u64) -> u64 {
-    let mut a = [0u64; 1];
-    a[((x & 0) + 1) as usize] = 42;
-    7
-}
-pub fn dead_oob_inner(x: u64) -> u64 {
-    let mut g = [[0u64; 2]; 1];
-    g[0][((x & 0) + 2) as usize] = 1;
-    7
-}
-pub fn dead_in_bounds(x: u64) -> u64 {
-    let mut g = [[0u64; 2]; 1];
-    g[0][((x & 0) + 1) as usize] = x;
-    7
-}
-pub fn guarded_oob(x: u64) -> u64 {
-    let a = [0u64; 1];
-    let c = x != 0 && a[((x & 0) + 1) as usize] == 0;
-    if c { 1 } else { 0 }
-}
-pub fn tabled_oob(x: u64) -> u64 {
-    let a = [0u64; 1];
-    let c = (a[((x & 0) + 1) as usize] == 0) && false;
-    if c { 1 } else { 0 }
-}
-"#
-    );
-    let m = warpspec_lir::opt::optimize(&warpspec_lir::lower(&src).expect("lowers"));
+    let m = warpspec_lir::opt::optimize(&warpspec_gen::fixtures::traps());
     let cx = ModuleCx::new(&m).expect("a context");
     let mut data = DataSet::default();
     let names = [
@@ -1412,6 +1332,7 @@ pub fn tabled_oob(x: u64) -> u64 {
             let c = case::Case {
                 name: name.to_string(),
                 src: String::new(),
+                program: case::Program::Chain(vec![]),
                 params: vec![Int::U64],
                 ret: case::Ret::Int(Int::U64),
                 rows: Vec::new(),
@@ -1671,9 +1592,7 @@ fn deferred_invariants_and_a_full_table_stop_the_probes() {
 /// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
 #[test]
 fn membership_guards_match_tlc_on_interp_and_ptx() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/membership_guards.rs");
-    let src = std::fs::read_to_string(&path).expect("read membership_guards fixture");
-    let m = warpspec_lir::lower(&src).expect("membership_guards lowers");
+    let m = warpspec_gen::fixtures::module("membership_guards");
     let it = Interp::new(&m).expect("interpreter");
     let p = ptx(&m);
 
@@ -1701,9 +1620,7 @@ fn membership_guards_match_tlc_on_interp_and_ptx() {
 /// interpreter and the direct PTX search kernels agree on the levels, counts, and error code
 #[test]
 fn normalized_fn_matches_tlc_on_interp_and_ptx() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/normalized_fn.rs");
-    let src = std::fs::read_to_string(&path).expect("read normalized_fn fixture");
-    let m = warpspec_lir::lower(&src).expect("normalized_fn lowers");
+    let m = warpspec_gen::fixtures::module("normalized_fn");
     let it = Interp::new(&m).expect("interpreter");
     let p = ptx(&m);
 
@@ -1729,9 +1646,7 @@ fn normalized_fn_matches_tlc_on_interp_and_ptx() {
 /// winner selection, ordered frontier writes, and idempotent commit retry.
 #[test]
 fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/gen/voting.rs");
-    let src = std::fs::read_to_string(&path).expect("read voting.rs");
-    let m = warpspec_lir::lower(&src).expect("voting lowers");
+    let m = warpspec_gen::fixtures::module("voting");
     assert!(m.meta.symmetry, "voting.rs is a SYMMETRY model");
     let target = Target::parse("sm_89").expect("target");
     let p = crate::kernels::module(&warpspec_lir::opt::optimize(&m), target, true)

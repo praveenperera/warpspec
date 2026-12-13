@@ -57,11 +57,10 @@ pub struct Key {
 }
 
 impl Key {
-    /// The key of a model: its generated Rust `model`, its IR `lir` when the generator wrote
-    /// one, and its `description`, compiled by this build for this CPU
-    pub fn of(model: &[u8], lir: Option<&[u8]>, description: &[u8]) -> Result<Self, String> {
+    /// Key the CPU artifact by both outputs, their description, this build and the CPU
+    pub fn of(model: &[u8], lir: &[u8], description: &[u8]) -> Result<Self, String> {
         let mut h = Sha256::new();
-        for part in [model, lir.unwrap_or(b"\0no lir"), description] {
+        for part in [model, lir, description] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part);
         }

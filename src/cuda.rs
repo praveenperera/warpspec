@@ -455,7 +455,7 @@ fn unloadable(e: &str, kernels: &warpspec_cuda::Kernels) -> Blocker {
 }
 
 /// Runs the CUDA search of a check on `backend`, from the generator's lowering at `cu` and,
-/// for the direct PTX emitter, its Rust model at `rs`, which the check's GPU eligibility
+/// for direct PTX, the typed module beside `rs`, which the check's GPU eligibility
 /// already cleared. Kernels the compiler refuses, a machine whose driver or device the search
 /// cannot use, and tables too large for the GPU go to the CPU under the auto choice; `--gpu`
 /// refuses them
@@ -667,7 +667,7 @@ fn program(opts: &CheckOptions) -> Program {
 /// The stack the direct PTX emitter runs on
 const PTX_STACK: usize = 256 << 20;
 
-/// The model's kernels written as PTX by warpspec-ptx from the generator's Rust model at
+/// The model's kernels written as PTX by warpspec-ptx from the typed module beside
 /// `rs`, the search's or with `--simulate` the simulation's, cached under `ptx/`, apart from
 /// NVRTC's; or the blocker that sends the check to the CPU
 fn compile_ptx(
@@ -684,18 +684,14 @@ fn compile_ptx(
             tc.arch
         ));
     }
-    let src = std::fs::read_to_string(rs).map_err(|e| {
-        Stop::new(
-            StopKind::Generation,
-            format!("read the generated model {}: {e}", rs.display()),
-        )
-    })?;
     // lowering and emitting recurse as deeply as the model's expressions nest, which a large
     // model takes past a main thread's stack (1 MiB on Windows)
     let compiled = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(PTX_STACK)
             .spawn_scoped(s, || {
+                let src = warpspec_lir::wire::read_gpu(rs)
+                    .map_err(|e| CompileError::Direct(Blocker::construct("PTX", e)))?;
                 let kernels = warpspec_cuda::compile_direct_program(
                     model,
                     &src,
@@ -2057,11 +2053,8 @@ mod tests {
     /// is no cache hit, and its build time counts both
     #[test]
     fn the_cache_hit_and_build_time_cover_the_liveness_kernels() {
-        let src = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("model/gen/live_weak.rs"),
-        )
-        .expect("the model");
-        let low = warpspec_lir::lower_model(&src, "live_weak", warpspec_lir::Dialect::Cuda)
+        let src = warpspec_gen::fixtures::module("live_weak");
+        let low = warpspec_lir::lower_module(src.clone(), "live_weak", warpspec_lir::Dialect::Cuda)
             .expect("the lowering");
         let model = Model {
             meta: low.meta,

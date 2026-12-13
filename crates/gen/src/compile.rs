@@ -49,6 +49,7 @@ pub(crate) fn compile(
         cv::reset_empty_read();
         stage::SITES.with(|t| *t.borrow_mut() = Default::default());
         stage::reset_word_helpers();
+        let _symbols = stage::scalar::scope();
         promoted.clear();
         let staged = Rc::new(RefCell::new(seen.clone()));
         let mut init_seen = None;
@@ -3102,6 +3103,22 @@ fn stage_shown(g: &Gen, b: &Cx, after: &[stage::Stmt]) -> ShownSuccessor {
         }
         vars.insert(n.clone(), v);
     }
+    let vars = vars
+        .into_iter()
+        .map(|(name, value)| {
+            let shown = value.map(|value| {
+                let at = cx.stmts.len();
+                let mut ops = vec![];
+                let calls =
+                    crate::direct_lir::decoder::stage(g, &mut cx, &value, &mut ops).map(|()| ops);
+                if calls.is_err() {
+                    cx.stmts.truncate(at);
+                }
+                crate::model::ShownValue { value, calls }
+            });
+            (name, shown)
+        })
+        .collect();
     ShownSuccessor {
         vars,
         stmts: cx.stmts.into_vec(),

@@ -116,7 +116,7 @@ pub fn frontier_too_small(meta: &ModelMeta, o: &Options) -> Option<Blocker> {
 /// the GPU
 pub fn compile(
     model: &Model,
-    src: &str,
+    src: &warpspec_lir::ir::Module,
     tc: &GpuToolchain,
     cache: Option<&warpspec_cachefile::CacheDir>,
 ) -> Result<Result<LiveKernels, Blocker>, Stop> {

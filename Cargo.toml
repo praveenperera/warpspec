@@ -190,6 +190,7 @@ sha2 = "0.10"
 toml = "1"
 
 [dev-dependencies]
+warpspec-gen = { workspace = true, features = ["fixtures"] }
 tempfile = "3"
 # validates the --json reports against docs/schema/check-v1.json, offline
 jsonschema = { version = "0.56", default-features = false }

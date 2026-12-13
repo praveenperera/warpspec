@@ -1038,7 +1038,7 @@ pub enum Stage {
 }
 
 /// The shortest counterexample to `failure`, found and decoded on the GPU with no rustc, a
-/// pruned state it ends in decoded from the generated Rust model at `rs`; returns [`NoTrace`]
+/// pruned state it ends in decoded from the typed module beside `rs`; returns [`NoTrace`]
 /// when the GPU cannot trace it so the caller can hand off to the CPU runner
 fn trace(
     model: &Model,

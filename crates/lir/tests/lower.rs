@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 
+use warpspec_gen::fixtures::{gpu, gpu_probe, module, probe};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::Pruned;
-use warpspec_lir::{Dialect, emit, lower, lower_model, lower_model_skipping_pruned_checks};
+use warpspec_lir::{Dialect, emit};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -28,24 +29,22 @@ fn every_model_lowers_to_both_dialects() {
     assert!(names.len() >= 30, "{names:?}");
     let mut failed = Vec::new();
     for name in &names {
-        let res = lower(&model(name))
-            .map_err(|b| b.to_string())
-            .and_then(|m| {
-                for d in [Dialect::Msl, Dialect::Cuda] {
-                    let code = emit(&m, d).map_err(|b| b.to_string())?;
-                    if !code.contains("fingerprint(") {
-                        return Err(format!("{d:?}: no fingerprint"));
-                    }
+        let res = Ok::<_, String>(probe(name)).and_then(|m| {
+            for d in [Dialect::Msl, Dialect::Cuda] {
+                let code = emit(&m, d).map_err(|b| b.to_string())?;
+                if !code.contains("fingerprint(") {
+                    return Err(format!("{d:?}: no fingerprint"));
                 }
-                Ok(())
-            });
+            }
+            Ok(())
+        });
         if let Err(e) = res {
             failed.push(format!("{name}: {e}"));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
-    let m = lower(&model("ewd998_n3")).expect("lowers");
+    let m = probe("ewd998_n3");
     assert_eq!(m.meta.words, 1);
     assert_eq!(m.meta.init.len(), 192);
     // pending and token.pos are encoded from -1, since Next steps past TypeOK's lower bounds,
@@ -67,7 +66,7 @@ fn every_model_lowers_to_both_dialects() {
 /// stays out of the GPU kernels, whose tables key on the 64-bit hash alone
 #[test]
 fn gpu_kernels_leave_out_the_high_fingerprint_hash() {
-    let m = lower(&model("ewd998_n3")).expect("lowers");
+    let m = probe("ewd998_n3");
     assert!(m.func("fingerprint_hi").is_some());
     for d in [Dialect::Msl, Dialect::Cuda] {
         let code = emit(&m, d).expect("emits");
@@ -92,10 +91,9 @@ fn pruned_state_checks_lower_for_the_gpu() {
         ("trace_pruned_init", &[1][..]),
         ("lm_c6", &[][..]),
     ] {
-        let src = model(name);
-        assert!(lower(&src).expect("lowers").meta.pruned_checks, "{name}");
+        assert!(module(name).meta.pruned_checks);
         for d in [Dialect::Msl, Dialect::Cuda] {
-            let low = lower_model(&src, name, d).expect(name);
+            let low = gpu(name, d).expect(name);
             let Pruned::Checked(codes) = &low.meta.pruned else {
                 panic!("{name} {d:?}: {:?}", low.meta.pruned)
             };
@@ -103,21 +101,19 @@ fn pruned_state_checks_lower_for_the_gpu() {
             assert_eq!((codes.property, codes.cursor_words), (1 << 28, 1));
             // the model reports its pruned successors, and the trace kernels' successors too
             assert!(low.code.contains(".pruned("), "{name} {d:?}");
-            let skipped = lower_model_skipping_pruned_checks(&src, name, d).expect(name);
+            let skipped = gpu_probe(name, d).unwrap();
             assert!(!skipped.code.contains(".pruned("), "{name} {d:?}");
         }
     }
     // without a constraint nothing is pruned, and the model lowers as before
-    let src = model("trace_diehard");
-    assert!(!lower(&src).expect("lowers").meta.pruned_checks);
-    let low = lower_model(&src, "trace_diehard", Dialect::Cuda).expect("lowers");
+    assert!(!module("trace_diehard").meta.pruned_checks);
+    let low = gpu("trace_diehard", Dialect::Cuda).expect("lowers");
     assert_eq!(low.meta.pruned, Pruned::None);
 
     // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
     // stays off both
-    let src = model("pruned_seq_prop");
     for (d, backend) in [(Dialect::Msl, "Metal"), (Dialect::Cuda, "CUDA")] {
-        let b = lower_model(&src, "pruned_seq_prop", d).expect_err(backend);
+        let b = gpu("pruned_seq_prop", d).expect_err(backend);
         assert_eq!(b.kind, Kind::PrunedChecks);
         assert!(
             b.reason
@@ -131,7 +127,7 @@ fn pruned_state_checks_lower_for_the_gpu() {
 /// Builds the model's MSL for the host with `tests/host/bfs.h` and gives the search's JSON line
 #[cfg(unix)]
 fn host_search(name: &str) -> String {
-    let m = lower(&model(name)).expect("lowers");
+    let m = probe(name);
     let msl = emit(&m, Dialect::Msl).expect("emits MSL");
     let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
     let words = m.meta.words;
@@ -203,115 +199,6 @@ fn msl_searches_to_tlc_counts_on_the_host() {
     }
 }
 
-/// Defines each probe as Rust and keeps its source, so a test compares the lowering's result
-/// with rustc's
-macro_rules! probes {
-    ($($item:item)*) => {
-        // rustc runs them only where the host build runs, on Unix
-        $(#[cfg(unix)] $item)*
-        const PROBES: &str = concat!($(stringify!($item), "\n"),*);
-    };
-}
-
-probes! {
-    const FLAG: bool = !true;
-    const HALF: u64 = (u64::MAX / 2) >> 3;
-    fn p_cast_untyped() -> u64 { ((1 << 8) as u8) as u64 }
-    fn p_mul_u16() -> u64 { let a: u16 = 65535; let b: u16 = 65535; a.wrapping_mul(b) as u64 }
-    fn p_mul_u8() -> u64 { let a: u8 = 255; let b: u8 = 255; a.wrapping_mul(b) as u64 }
-    fn p_not_flag() -> u64 { FLAG as u64 }
-    fn p_unsigned_const() -> u64 { HALF }
-    fn p_ref_const() -> u64 { let r = &u32::MAX; *r as u64 }
-    fn p_reverse_u64() -> u64 { let x: u64 = 0x0123_4567_89ab_cdef; x.reverse_bits() }
-    fn p_reverse_u32() -> u64 { let x: u32 = 0x8000_0003; x.reverse_bits() as u64 }
-}
-
-const PROBE_NAMES: [&str; 8] = [
-    "p_cast_untyped",
-    "p_mul_u16",
-    "p_mul_u8",
-    "p_not_flag",
-    "p_unsigned_const",
-    "p_ref_const",
-    "p_reverse_u64",
-    "p_reverse_u32",
-];
-
-#[test]
-fn constants_and_casts_keep_rust_semantics() {
-    let src = format!("{}\n{PROBES}", model("ewd998_n3"));
-    let m = lower(&src).expect("lowers");
-    for name in PROBE_NAMES {
-        assert!(m.func(name).is_some(), "{name} not lowered");
-    }
-
-    // a 128-bit constant evaluates unsigned, and a reference return has no C-family twin
-    let wide = format!("{src}\nconst MASK: u128 = u128::MAX / 2;\n");
-    let m = lower(&wide).expect("lowers");
-    let mask = m.consts.iter().find(|c| c.name == "MASK").expect("MASK");
-    assert_eq!(
-        mask.value,
-        warpspec_lir::ir::ConstVal::Int(i128::MAX),
-        "u128::MAX / 2"
-    );
-    let aliasing = format!("{src}\nfn id(x: &mut u64) -> &mut u64 {{ x }}\n");
-    let err = lower(&aliasing).expect_err("a reference return");
-    assert_eq!(err.kind, warpspec_lir::gpu::Kind::UnsupportedConstruct);
-    assert!(err.reason.contains("id: returns a reference"), "{err}");
-}
-
-#[cfg(unix)]
-#[test]
-fn probes_match_rustc_on_the_host() {
-    let src = format!("{}\n{PROBES}", model("ewd998_n3"));
-    let m = lower(&src).expect("lowers");
-    let msl = emit(&m, Dialect::Msl).expect("emits MSL");
-    let calls: String = PROBE_NAMES
-        .iter()
-        // the emitter prefixes the model's function names with m_
-        .map(|n| format!("    std::printf(\"%llu\\n\", (unsigned long long)m_{n}());\n"))
-        .collect();
-    let main = format!("int main() {{\n{calls}    return 0;\n}}\n");
-    let got = host_run("probes", m.meta.words, &msl, &main);
-    let want: Vec<String> = [
-        p_cast_untyped(),
-        p_mul_u16(),
-        p_mul_u8(),
-        p_not_flag(),
-        p_unsigned_const(),
-        p_ref_const(),
-        p_reverse_u64(),
-        p_reverse_u32(),
-    ]
-    .iter()
-    .map(u64::to_string)
-    .collect();
-    assert_eq!(got.lines().collect::<Vec<_>>(), want);
-}
-
-#[test]
-fn msl_lowers_wide_integers_to_its_two_word_structs() {
-    let src = format!(
-        "{}\nfn wide(x: u64) -> u64 {{ ((x as u128) << 64 >> 64) as u64 }}\nfn swide(x: i64) -> i128 {{ (x as i128).wrapping_mul(-3) }}\n",
-        model("ewd998_n3")
-    );
-    let m = lower(&src).expect("lowers");
-    assert_eq!(m.widest_int(), 128);
-    let msl = emit(&m, Dialect::Msl).expect("Metal takes 128-bit integers");
-    assert!(
-        msl.contains("ulong(ws_lo(((ws_u128_of(ulong(x)) << 64) >> 64)))"),
-        "{msl}"
-    );
-    assert!(
-        msl.contains(
-            "ws_wmul(ws_i128_of(long(x)), ws_i128(18446744073709551613ul, 18446744073709551615ul))"
-        ),
-        "{msl}"
-    );
-    assert!(emit(&m, Dialect::Cuda).is_ok());
-    assert_eq!(lower(&model("ewd998_n3")).unwrap().widest_int(), 64);
-}
-
 /// Every checked-in model reads back from the file the generator writes beside its CPU
 /// lowering as the module it lowered to, its liveness atoms and tables and, lowered with the
 /// checks of pruned states, their decoders included, and a file of another IR, or lowered
@@ -327,17 +214,8 @@ fn every_model_round_trips_through_the_wire_format() {
     let mut failed = Vec::new();
     for name in &names {
         let src = model(name);
-        for m in [
-            lower(&src).expect("lowers"),
-            warpspec_lir::rust::lower_checking_pruned(&src).expect("lowers with pruned checks"),
-        ] {
-            let Some(text) = warpspec_lir::wire::to_string(&m, &src) else {
-                assert!(
-                    matches!(m.live, warpspec_lir::ir::Liveness::Unsupported(_)),
-                    "{name}: only atoms that did not lower stay off the file"
-                );
-                continue;
-            };
+        for m in [probe(name), module(name)] {
+            let text = warpspec_lir::wire::to_string(&m, &src).unwrap();
             match warpspec_lir::wire::from_str(&text, &src) {
                 Ok(back) if back == m => {
                     read += 1;
@@ -358,7 +236,7 @@ fn every_model_round_trips_through_the_wire_format() {
     );
 
     let src = model("ewd998_n3");
-    let text = warpspec_lir::wire::to_string(&lower(&src).unwrap(), &src).unwrap();
+    let text = warpspec_lir::wire::to_string(&module("ewd998_n3"), &src).unwrap();
     let other = text.replacen(&warpspec_lir::wire::format(), "0000000000000000", 1);
     let e = warpspec_lir::wire::from_str(&other, &src).unwrap_err();
     assert!(e.contains("IR 0000000000000000"), "{e}");
@@ -372,9 +250,7 @@ fn every_model_round_trips_through_the_wire_format() {
 /// `<<1, 2>>` ahead of `<<2, 1>>`
 #[test]
 fn membership_guards_lower_to_cuda_and_msl_and_interp_matches_tlc() {
-    let src = std::fs::read_to_string(root().join("crates/ptx/fixtures/membership_guards.rs"))
-        .expect("read membership_guards fixture");
-    let m = lower(&src).expect("membership_guards lowers to LIR");
+    let m = module("membership_guards");
     let cuda = emit(&m, Dialect::Cuda).expect("membership_guards emits CUDA");
     let msl = emit(&m, Dialect::Msl).expect("membership_guards emits MSL");
     assert!(cuda.contains("invariants_hold"), "{cuda}");
@@ -403,9 +279,7 @@ fn membership_guards_lower_to_cuda_and_msl_and_interp_matches_tlc() {
 /// `INV_EVAL_ERROR | 1` (`0x4000_0001`) because `F = F` normalized `F` before `F[<<1,1,2>>]`
 #[test]
 fn normalized_fn_lowers_to_cuda_and_msl_and_interp_matches_tlc() {
-    let src = std::fs::read_to_string(root().join("crates/ptx/fixtures/normalized_fn.rs"))
-        .expect("read normalized_fn fixture");
-    let m = lower(&src).expect("normalized_fn lowers to LIR");
+    let m = module("normalized_fn");
     let cuda = emit(&m, Dialect::Cuda).expect("normalized_fn emits CUDA");
     let msl = emit(&m, Dialect::Msl).expect("normalized_fn emits MSL");
     assert!(cuda.contains("invariants_hold"), "{cuda}");

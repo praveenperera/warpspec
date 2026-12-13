@@ -11,11 +11,11 @@ fn main() {
         eprintln!("{arch}: not an arch the PTX emitter targets");
         std::process::exit(2);
     };
-    let src = std::fs::read_to_string(model).unwrap_or_else(|e| {
+    let src = warpspec_lir::wire::read_gpu(std::path::Path::new(model)).unwrap_or_else(|e| {
         eprintln!("{model}: {e}");
         std::process::exit(2);
     });
-    match warpspec_ptx::emit_model(&src, target) {
+    match warpspec_ptx::emit(&src, target) {
         Ok(ptx) => print!("{ptx}"),
         Err(b) => {
             eprintln!("{}: {b}", b.kind_name());

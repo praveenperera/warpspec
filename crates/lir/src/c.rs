@@ -350,7 +350,7 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
     }
     entry_points(m)?;
 
-    let mut out = String::from("// lowered from the generated Rust model by warpspec-lir\n\n");
+    let mut out = String::from("// emitted from typed model IR by warpspec-lir\n\n");
     for i in 0..e.tuples.len() {
         let ts = e.tuples[i].clone();
         write!(out, "struct ws_tup{i} {{").unwrap();

@@ -99,9 +99,15 @@ pub struct ShownSuccessor {
     /// Each variable's value, every runtime set literal placed in a universe so its members
     /// print once and in order, or why it cannot be printed, which costs only a trace ending
     /// in this successor
-    pub vars: BTreeMap<String, crate::cv::R<V>>,
+    pub(crate) vars: BTreeMap<String, crate::cv::R<ShownValue>>,
     /// The slot's statements, then those `vars` add, which only the trace module runs
     pub stmts: Vec<stage::Stmt>,
+}
+
+/// Both backends use the same printable variable and its staging bindings
+pub(crate) struct ShownValue {
+    pub value: V,
+    pub calls: Result<Vec<crate::direct_lir::decoder::Call>, String>,
 }
 
 impl Pruned {

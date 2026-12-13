@@ -4432,7 +4432,9 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
     );
     assert!(Path::new(msl).exists() && meta.exists());
 
-    // only the CPU lowering writes the IR, so a refused MSL lowering leaves a `.lir` beside it
+    let gpu_ir = Path::new(msl).with_extension("gpu.lir");
+    assert!(gpu_ir.is_file());
+    // a refused MSL lowering must not remove the CPU module
     let lir = Path::new(msl).with_extension("lir");
     std::fs::write(&lir, "not the generator's").expect("write the file");
 
@@ -4465,10 +4467,7 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         "CONSTRAINT Small prunes states TLC still checks (Low), which the Metal liveness pass skips",
         "{v}"
     );
-    assert!(
-        !Path::new(msl).exists() && !meta.exists(),
-        "no MSL, not even the last model's, for a model Metal cannot check"
-    );
+    assert!(!Path::new(msl).exists() && !meta.exists() && !gpu_ir.exists(),);
     assert_eq!(
         std::fs::read_to_string(&lir).expect("the file beside the MSL"),
         "not the generator's"
@@ -12563,11 +12562,9 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     );
 }
 
-/// The JIT loads the IR the generator wrote (`--emit-lir`) instead of lowering the Rust model
-/// again, and lowers the model itself, to the same counts, when the file is of another
-/// build's IR, was lowered from other generated Rust, or is not IR at all
+/// The cache regenerates corrupt files, but a runner takes only the exact typed module
 #[test]
-fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
+fn the_jit_requires_the_generators_matching_module() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cache = dir.path().join("cache");
     let check = || {
@@ -12615,10 +12612,7 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
     assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
     std::fs::write(&lir, ir.to_string()).expect("restore the IR");
 
-    // the runner, given the files directly, compiles what the IR file holds, so IR with no
-    // functions fails; another build's IR, IR lowered from other generated Rust (the broken
-    // IR, which would fail if the JIT ran it), and a file that is not IR leave the JIT to
-    // lower the model
+    // a direct invocation has no staging inputs to rebuild a damaged module
     let model = model_dir.join("model.rs");
     let files = tempfile::tempdir().expect("temp dir");
     std::fs::copy(lowering.join("model.json"), files.path().join("model.json"))
@@ -12653,14 +12647,14 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
     other["format"] = Value::String("0000000000000000".into());
     let mut foreign = empty.clone();
     foreign["source"] = Value::String("0".repeat(64));
-    for text in [
-        other.to_string(),
-        foreign.to_string(),
-        "not the IR".to_string(),
+    for (text, reason) in [
+        (other.to_string(), "IR 0000000000000000"),
+        (foreign.to_string(), "other generated Rust"),
+        ("not the IR".to_string(), "read the lowered model"),
     ] {
         let (code, out) = runner(&text);
-        assert_eq!(code, Some(0), "{out}");
-        assert!(out.contains("\"distinct\":216"), "{out}");
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains(reason), "{out}");
     }
 }
 

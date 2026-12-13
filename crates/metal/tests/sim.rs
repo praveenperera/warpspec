@@ -3,8 +3,6 @@
 //! are host/src/simulate.rs `seeded_counts_are_fixed`'s, whatever the chunk size
 #![cfg(target_os = "macos")]
 
-use std::path::Path;
-
 use warpspec_lir::Dialect;
 use warpspec_metal::Model;
 use warpspec_metal::sim::{CHUNK, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Options, Simulator};
@@ -12,11 +10,9 @@ use warpspec_metal::trace::Tracer;
 use warpspec_trace::{End, Target, label};
 
 fn lowered(name: &str) -> Model {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../model/gen/{name}.rs"));
-    let src = std::fs::read_to_string(&path).expect("read the model");
     // with the checks on the states a constraint prunes, as the CPU runner walks them
-    let low = warpspec_lir::lower_model(&src, name, Dialect::Msl)
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let low =
+        warpspec_gen::fixtures::gpu(name, Dialect::Msl).unwrap_or_else(|e| panic!("{name}: {e}"));
     Model {
         meta: low.meta,
         msl: low.code,

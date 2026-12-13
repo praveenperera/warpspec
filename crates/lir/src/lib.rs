@@ -1,18 +1,4 @@
-//! warpspec-lir: the typed, structured IR between the generator's Rust model and every
-//! backend that does not compile Rust
-//!
-//! The generator writes its model as Rust (gen/src/emit.rs), which the CPU backend and the
-//! cuda-oxide kernels compile as is. Backends in other languages read it through this crate:
-//! [`rust::lower`] parses the model's device subset into a [`ir::Module`], in which every
-//! expression is typed and every integer operation has Rust's release semantics, and
-//! [`c::emit`] writes that module in a C-family [`c::Dialect`] (MSL for Metal, CUDA C++ for
-//! NVRTC). [`cpu::lower_cpu`] gives the module and its metadata to the CPU host drivers, whose
-//! Cranelift JIT compiles the IR directly. A backend that needs a new language adds a dialect
-//! or an emitter over the IR, not another reading of the Rust. [`interp`] evaluates the IR
-//! directly with the same semantics, an oracle to test a backend against
-//!
-//! Both steps fail with a [`gpu::Blocker`], the structured reason a model cannot run on that
-//! backend, which the generator and the CLI extend and report
+//! Typed model IR shared by the interpreter, native compiler and GPU emitters
 
 pub mod analysis;
 pub mod build;
@@ -24,16 +10,14 @@ pub mod ir;
 pub mod meta;
 pub mod opt;
 pub mod pruned;
-pub mod rust;
 pub mod rust_emit;
 mod traced;
 pub mod wire;
 
 pub use c::{Dialect, emit};
-pub use cpu::{CpuLowered, lower_cpu, lower_cpu_module};
+pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
-pub use rust::lower;
 pub use rust_emit::{EmittedFeatures, EmittedRust, RustOptions, emit_rust, emit_rust_with};
 
 /// A model lowered to a dialect, with the facts its host needs
@@ -74,33 +58,13 @@ impl LiveOff {
 }
 
 /// Whether `dialect`'s backend runs the liveness pass: Metal's runs msl/live.metal, and
-/// CUDA's the liveness kernels warpspec-ptx writes from the Rust model (NVRTC's kernels have
+/// CUDA's the liveness kernels warpspec-ptx writes from typed IR (NVRTC's kernels have
 /// none, so a model with liveness PROPERTIES that NVRTC compiles checks on the CPU)
 pub fn has_liveness_pass(dialect: Dialect) -> bool {
     matches!(dialect, Dialect::Msl | Dialect::Cuda)
 }
 
-/// Lowers the generator's Rust model `src`, named `name` in reports, to `dialect`, or gives
-/// what keeps it off that backend. Metal and CUDA run the liveness pass, and atoms the dialect cannot
-/// write leave the safety lowering intact, saying why in [`Lowered::live_off`]. Metal's text
-/// and CUDA's carry the traced successors their counterexample traces are rebuilt from. A model that
-/// checks the states CONSTRAINT or ACTION_CONSTRAINT prunes is lowered with those checks
-/// ([`rust::lower_checking_pruned`]), each failure reported to the kernels' `sink.pruned`;
-/// Metal's and CUDA's liveness passes, which do not check pruned steps, refuse such a model with a
-/// [`gpu::Kind::PrunedChecks`] blocker, as a search on it would pass a violation only a pruned
-/// state shows
-pub fn lower_model(src: &str, name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
-    let mut module = lower(src)?;
-    if module.meta.pruned_checks {
-        module = rust::lower_checking_pruned(src)?;
-    }
-    lower_module(module, name, dialect)
-}
-
-/// Lowers a typed [`ir::Module`] directly to `dialect` without re-parsing Rust source, enforcing
-/// the same soundness rules as [`lower_model`]: a model with pruned-state checks whose checks were
-/// omitted (`pruned_checks && !pruned_lowered`) is refused, and Metal/CUDA liveness passes refuse
-/// models with pruned-state checks.
+/// Emit a model with all required checks and trace entry points
 pub fn lower_module(module: ir::Module, name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
     if module.meta.pruned_checks {
         if !module.meta.pruned_lowered {
@@ -111,21 +75,11 @@ pub fn lower_module(module: ir::Module, name: &str, dialect: Dialect) -> Result<
             return Err(Blocker::pruned_checks_in_liveness(dialect.backend()));
         }
     }
-    lower_module_unchecked(module, name, dialect)
+    lower_module_skipping_pruned_checks(module, name, dialect)
 }
 
-/// [`lower_model`] for a model that may check pruned states, leaving those checks out: for a
-/// caller that only compares code or counts kept states and never reports a verdict on the
-/// model. Metal's and CUDA's searches refuse what it lowers (`Pruned::Skipped`)
-pub fn lower_model_skipping_pruned_checks(
-    src: &str,
-    name: &str,
-    dialect: Dialect,
-) -> Result<Lowered, Blocker> {
-    lower_module_unchecked(lower(src)?, name, dialect)
-}
-
-fn lower_module_unchecked(
+/// Emit for non-verdict probes, even when pruned checks are absent
+pub fn lower_module_skipping_pruned_checks(
     mut module: ir::Module,
     name: &str,
     dialect: Dialect,

@@ -1,10 +1,10 @@
-//! Direct `warpspec_lir::build` tests (zero `lir::rust` / `syn` involvement):
+//! Direct model builder tests:
 //!
 //! 1. Builds a complete TLA+-style model (constants, static tables, ABI constants, `enabled`,
 //!    `build`, `successors`, `invariants_hold`, `fingerprint`, `live_state`, `live_step`, and
 //!    `ModelMeta`) directly via `ModuleBuilder` and verifies identical execution across
 //!    `lir::interp`, `opt::optimize` + `lir::interp`, `lir::c` (MSL & CUDA), and compiled
-//!    `lir::rust_emit` (`rustc --edition 2024 -D warnings -C overflow-checks=on`).
+//!    `rust_emit` (`rustc --edition 2024 -D warnings -C overflow-checks=on`).
 //! 2. Exercises every typed operator, intrinsic, control-flow construct (`for_range`,
 //!    `while_loop`, `infinite_loop`, `labeled`, `expr_block`, `switch` with reordered default
 //!    and without default, `let_ref`, `Pass::Ref`/`RefMut`), and `warpspec_abi` packing helper
@@ -793,9 +793,9 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
     assert_eq!(sel_snap_val, 7 * 1000 + 107);
     want_lines.push(format!("selsnap {sel_snap_val:08x}"));
 
-    // Confirm `emit_rust -> lower -> Interp` preserves snapshot semantics AND `wrapping_abs()`.
-    let standalone_rs = warpspec_lir::emit_rust(&m).expect("standalone emit");
-    let rt_mod = warpspec_lir::lower(&standalone_rs).expect("round-trip lower");
+    // the wire format must preserve snapshots and wrapping arithmetic
+    let wire = warpspec_lir::wire::to_string(&m, "builder").unwrap();
+    let rt_mod = warpspec_lir::wire::from_str(&wire, "builder").unwrap();
     let it_rt = Interp::new(&rt_mod).expect("round-trip interp");
     assert_eq!(
         it_rt
@@ -839,7 +839,7 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
         assert_eq!(orig, rt, "round-trip arith_all mismatch for ({a}, {b})");
     }
 
-    // Verify `lir::rust_emit` matches every single line under `-D warnings -C overflow-checks=on`.
+    // Verify `rust_emit` matches every single line under `-D warnings -C overflow-checks=on`.
     let dir = scratch("ops-abi");
     let emitted = emit_rust_with(
         &m,
@@ -2195,6 +2195,12 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
 
     // Soundness guard: direct GPU lowering must refuse omitted pruned checks.
     let skipped = build_base(true, false);
+    assert_eq!(
+        lower_cpu_module(skipped.clone(), "direct_skipped")
+            .unwrap_err()
+            .kind,
+        Kind::PrunedChecks
+    );
     for d in [Dialect::Msl, Dialect::Cuda] {
         let err = lower_module(skipped.clone(), "direct_skipped", d).unwrap_err();
         assert_eq!(err.kind, Kind::PrunedChecks);

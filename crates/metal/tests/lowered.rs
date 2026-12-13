@@ -1,6 +1,6 @@
 //! The generator's MSL lowering of the checked-in models in model/gen, run on Metal against
 //! TLC's counts, lowered as the CLI lowers them, with the checks on the states a constraint
-//! prunes (`warpspec_lir::lower_model`)
+//! prunes (`warpspec_lir::lower_module`)
 #![cfg(target_os = "macos")]
 
 use std::path::Path;
@@ -14,10 +14,8 @@ use warpspec_metal::trace::{MAX_RUN, Tracer};
 use warpspec_trace::Target;
 
 fn lowered(name: &str) -> Model {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../model/gen/{name}.rs"));
-    let src = std::fs::read_to_string(&path).expect("read the model");
-    let low = warpspec_lir::lower_model(&src, name, Dialect::Msl)
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let low =
+        warpspec_gen::fixtures::gpu(name, Dialect::Msl).unwrap_or_else(|e| panic!("{name}: {e}"));
     Model {
         meta: low.meta,
         msl: low.code,
@@ -59,14 +57,11 @@ fn every_model_lowers_and_compiles() {
     names.sort();
     let mut failed = Vec::new();
     for name in &names {
-        let src = std::fs::read_to_string(dir.join(format!("{name}.rs"))).unwrap();
         // a model the Metal liveness pass cannot check with its pruned states still compiles
         // without those checks, which is the MSL it would otherwise run
-        let res = warpspec_lir::lower_model(&src, name, Dialect::Msl)
+        let res = warpspec_gen::fixtures::gpu(name, Dialect::Msl)
             .or_else(|b| match b.kind {
-                Kind::PrunedChecks => {
-                    warpspec_lir::lower_model_skipping_pruned_checks(&src, name, Dialect::Msl)
-                }
+                Kind::PrunedChecks => warpspec_gen::fixtures::gpu_probe(name, Dialect::Msl),
                 _ => Err(b),
             })
             .map_err(|b| b.to_string())
@@ -168,10 +163,9 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
     let mut failed = Vec::new();
     let mut compared = 0;
     for name in names {
-        let src = std::fs::read_to_string(dir.join(format!("{name}.rs"))).expect("read the model");
         // a liveness model with pruned states never reaches the Metal search, and liveness
         // keeps the table anyway
-        let low = match warpspec_lir::lower_model(&src, &name, Dialect::Msl) {
+        let low = match warpspec_gen::fixtures::gpu(&name, Dialect::Msl) {
             Ok(low) => low,
             Err(b) if matches!(b.kind, Kind::PrunedChecks) => continue,
             Err(b) => panic!("{name}: {b}"),
@@ -292,8 +286,7 @@ fn gpu_trace_takes_tlc_actions() {
 /// ViewInitGrow's Next breaks Inv at depth 1, which TLC never reaches
 #[test]
 fn init_error_stops_after_inits_level_through_a_growth() {
-    let src = include_str!("fixtures/view_init_grow.rs");
-    let low = warpspec_lir::lower_model(src, "view_init_grow", Dialect::Msl).expect("lowers");
+    let low = warpspec_gen::fixtures::gpu("view_init_grow", Dialect::Msl).expect("lowers");
     assert!(low.meta.view && low.meta.view_init_error);
     let model = Model {
         meta: low.meta,

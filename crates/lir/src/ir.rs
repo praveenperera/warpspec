@@ -911,10 +911,9 @@ pub struct Meta {
     #[serde(default)]
     pub dense_key_bits: u32,
     /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
-    /// (a `pruned_<k>` function or a nonempty `INIT_PRUNED`). [`crate::lower`] leaves those
-    /// checks out, so [`crate::lower_model`] refuses such a model
+    /// A verdict backend must retain these checks
     pub pruned_checks: bool,
-    /// Whether the lowering kept those checks ([`crate::rust::lower_checking_pruned`]): the
+    /// Whether the module contains those checks: the
     /// slots' `pruned_<k>`, their [`SinkCall::Pruned`] calls and `init_pruned`
     #[serde(default)]
     pub pruned_lowered: bool,

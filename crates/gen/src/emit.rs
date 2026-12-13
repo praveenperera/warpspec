@@ -300,7 +300,7 @@ impl<'s> Lossy<'s> {
         };
         let mut temps = Vec::new();
         for v in sh.vars.values().flatten() {
-            crate::stage::v_temps(v, &mut temps);
+            crate::stage::v_temps(&v.value, &mut temps);
         }
         reached(&sh.stmts, temps)
     }
@@ -3463,13 +3463,17 @@ fn trace_module(m: &Model, families: bool) -> String {
                 .expect("a built successor assigns every variable");
             // a value the trace cannot print visits nothing, which the host reports as such
             if let Ok(x) = x {
-                depth = depth.max(v_calls(x, 0, &mut us, &mut calls));
+                depth = depth.max(v_calls(&x.value, 0, &mut us, &mut calls));
             }
             vars.push(calls);
         }
-        let roots: Vec<&str> = vars.iter().map(|c| c.as_str()).collect();
+        let mut roots = Vec::new();
+        for v in p.vars.values().flatten() {
+            crate::stage::v_temps(&v.value, &mut roots);
+        }
         writeln!(pruned_arms, "            {k} => {{").unwrap();
-        for st in needed(&p.stmts, &roots) {
+        for ix in needed_ix(&p.stmts, roots) {
+            let st = &p.stmts[ix];
             writeln!(pruned_arms, "                {st}").unwrap();
         }
         writeln!(pruned_arms, "                match i {{").unwrap();

@@ -7,58 +7,57 @@
 use warpspec_cranelift::{CompiledModel, Error, TracedModel, compile_functions};
 use warpspec_lir::ir::{Arg, Expr, ExprKind, Func, Int, Local, Module, Stmt, Ty};
 
-const SRC: &str = r#"
-pub const W: usize = 1;
-pub const CHECK_DEADLOCK: bool = false;
-pub const INIT_GENERATED: u64 = 0;
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-pub const INV_OVERFLOW: u32 = 1 << 29;
-pub type State = [u64; W];
-pub trait Sink {
-    fn generated(&mut self);
-    fn emit(&mut self, s: &State);
-    fn overflow(&mut self);
+use warpspec_lir::{
+    build::{ModuleBuilder, StagedArg as A, StagedVal as V},
+    ir::Pass,
+};
+fn with_hash(width: u64) -> Module {
+    let mut m = warpspec_gen::fixtures::width(1);
+    let mut b = ModuleBuilder::new();
+    let u = Ty::Int(Int::U64);
+    b.func("fingerprint_hi", u.clone(), false, |f| {
+        let s = f.param("s", u64_array(width), Pass::Ref)?;
+        f.body()
+            .ret(s.get().index(V::u64(width - 1))?.wrapping_add(V::u64(7))?)
+    })
+    .unwrap();
+    b.func("g", u.clone(), false, |f| {
+        let a = f.param("a", u64_array(2), Pass::Ref)?;
+        f.body().ret(a.get().index(V::u64(0))?)
+    })
+    .unwrap();
+    b.func("h", Ty::Unit, false, |f| {
+        let a = f.param("a", u.clone(), Pass::RefMut)?;
+        let mut b = f.body();
+        b.assign(a.place(), V::u64(1))?;
+        b.ret_unit()
+    })
+    .unwrap();
+    for name in NAMES {
+        b.func(name, u.clone(), false, |f| {
+            let x = f.param("x", u.clone(), Pass::Value)?;
+            let mut b = f.body();
+            if name == "ret" {
+                return b.ret(x.get());
+            }
+            let a = b.let_val("b", V::fill(x.get(), 2))?;
+            if name == "let_ref" {
+                let r = b.let_ref("r", a.place(), false)?;
+                return b.ret(r.get().index(V::u64(1))?);
+            }
+            let y = b.let_val("y", x.get())?;
+            b.call_stmt("h", vec![A::local_ref(&y)])?;
+            b.ret(b.call("g", vec![A::local_ref(&a)])?.wrapping_add(y.get())?)
+        })
+        .unwrap();
+    }
+    m.funcs.extend(b.finish().unwrap().funcs);
+    m
 }
-pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 {
-    0
-}
-pub fn invariants_hold(s: &State) -> u32 {
-    0
-}
-pub fn fingerprint(s: &State) -> u64 {
-    s[0]
-}
-
-fn g(a: &[u64; 2]) -> u64 {
-    a[0]
-}
-
-fn h(a: &mut u64) {
-    *a = 1;
-}
-
-pub fn call_ref(x: u64) -> u64 {
-    let b = [x; 2];
-    let mut y = x;
-    h(&mut y);
-    g(&b) + y
-}
-
-pub fn let_ref(x: u64) -> u64 {
-    let b = [x; 2];
-    let r = &b;
-    r[1]
-}
-
-pub fn ret(x: u64) -> u64 {
-    return x;
-}
-"#;
-
 const NAMES: [&str; 3] = ["call_ref", "let_ref", "ret"];
 
 fn model() -> Module {
-    warpspec_lir::lower(SRC).expect("lowers")
+    with_hash(1)
 }
 
 fn func_mut<'a>(m: &'a mut Module, name: &str) -> &'a mut Func {
@@ -171,8 +170,7 @@ fn undeclared_entry_point_parameter_is_refused() {
 /// refused when it reads more than a state, and compiles when it reads one
 #[test]
 fn second_hash_of_another_state_width_is_refused() {
-    let src = format!("{SRC}\npub fn fingerprint_hi(s: &[u64; 2]) -> u64 {{\n    s[1]\n}}\n");
-    let wide = warpspec_lir::lower(&src).expect("lowers");
+    let wide = with_hash(2);
     let e = match CompiledModel::compile(&wide) {
         Ok(_) => panic!("compiled a fingerprint_hi that reads past the state"),
         Err(e) => e,
@@ -180,19 +178,12 @@ fn second_hash_of_another_state_width_is_refused() {
     assert_eq!(e.item, "fingerprint_hi");
     assert!(e.reason.contains("fn(&State) -> U64"), "{e}");
 
-    let src = format!("{SRC}\npub fn fingerprint_hi(s: &State) -> u64 {{\n    s[0] + 7\n}}\n");
-    let jit = CompiledModel::compile(&warpspec_lir::lower(&src).expect("lowers"))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let jit = CompiledModel::compile(&with_hash(1)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.fingerprint_hi(&[5]), Some(12));
 }
 
 fn traced_model() -> Module {
-    let src = std::fs::read_to_string(format!(
-        "{}/../../model/gen/trace_hanoi.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .expect("read the model");
-    warpspec_lir::lower(&src).expect("lowers")
+    warpspec_gen::fixtures::module("trace_hanoi")
 }
 
 fn traced_refused(m: &Module) -> Error {

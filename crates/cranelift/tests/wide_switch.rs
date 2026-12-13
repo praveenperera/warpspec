@@ -2,10 +2,6 @@
 //! compiled by rustc into this test and from its source through the lowering and Cranelift,
 //! and on every edge value the two builds and the LIR interpreter must agree bit for bit
 
-#[path = "../../lir/tests/diff_fuzz/case.rs"]
-#[allow(dead_code)]
-mod case;
-
 use warpspec_cranelift::compile_functions;
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Stmt};
@@ -15,10 +11,6 @@ use warpspec_lir::ir::{Int, Stmt};
 macro_rules! probes {
     ($(fn $name:ident($hi:ident: u64, $lo:ident: u64) -> u64 $body:block)*) => {
         $(fn $name($hi: u64, $lo: u64) -> u64 $body)*
-        const PROBES: &str = concat!(
-            $("fn ", stringify!($name), "(", stringify!($hi), ": u64, ", stringify!($lo),
-              ": u64) -> u64 ", stringify!($body), "\n",)*
-        );
         const NAMES: &[&str] = &[$(stringify!($name)),*];
         const FNS: &[fn(u64, u64) -> u64] = &[$($name),*];
     };
@@ -117,7 +109,81 @@ fn edges() -> Vec<(u64, u64)> {
 
 #[test]
 fn wide_matches_agree_with_rustc_and_the_interpreter() {
-    let m = warpspec_lir::lower(&format!("{}\n{PROBES}", case::PRELUDE)).expect("lowers");
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Pass, Ty},
+    };
+    let mut builder = ModuleBuilder::new();
+    let u = Ty::Int(Int::U64);
+    for &name in NAMES {
+        builder
+            .func(name, u.clone(), false, |f| {
+                let hi = f.param("hi", u.clone(), Pass::Value)?.get();
+                let lo = f.param("lo", u.clone(), Pass::Value)?.get();
+                let mut b = f.body();
+                let x = hi
+                    .clone()
+                    .cast(Int::U128)?
+                    .shift_left(V::u32(64))?
+                    .bit_or(lo.clone().cast(Int::U128)?)?;
+                let y = x.clone().cast(Int::I128)?;
+                let fallback = |k| hi.clone().bit_xor(lo.clone())?.bit_xor(V::u64(k));
+                let limb = 1i128 << 64;
+                let v = match name {
+                    "w_u128" => b.switch_val(u.clone(), x, |sw| {
+                        for (n, k) in [0, limb - 1, limb, -1, i128::MIN].into_iter().enumerate() {
+                            sw.arm(&[k], |_| Ok(V::u64(n as u64 + 1)))?;
+                        }
+                        sw.arm(&[1, 5, 7], |_| Ok(V::u64(6)))?;
+                        sw.default(|_| fallback(0xdead))
+                    })?,
+                    "w_i128" => b.switch_val(u.clone(), y, |sw| {
+                        for (n, k) in [0, -1, limb - 1, limb, i128::MIN, i128::MAX]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            sw.arm(&[k], |_| Ok(V::u64(n as u64 + 10)))?;
+                        }
+                        sw.arm(&[-limb, 2, -2], |_| Ok(V::u64(16)))?;
+                        sw.default(|_| fallback(0xbeef))
+                    })?,
+                    "w_effects" => {
+                        let acc = b.let_val("acc", V::u64(3))?;
+                        let r = b.switch_val(u.clone(), x, |sw| {
+                            sw.arm(&[limb], |b| {
+                                b.assign(acc.place(), acc.get().wrapping_mul(V::u64(7))?)?;
+                                Ok(acc.get())
+                            })?;
+                            sw.default(|b| {
+                                b.assign(acc.place(), acc.get().wrapping_add(lo.clone())?)?;
+                                acc.get().bit_xor(V::u64(1))
+                            })
+                        })?;
+                        let r = b.let_val("r", r)?;
+                        r.get().wrapping_add(acc.get())?
+                    }
+                    _ => b.switch_val(u.clone(), x, |sw| {
+                        sw.arm(&[0], |_| Ok(V::u64(100)))?;
+                        sw.arm(&[1, -1], |b| {
+                            b.switch_val(u.clone(), y.clone(), |s| {
+                                s.arm(&[-1], |_| Ok(V::u64(101)))?;
+                                s.default(|_| Ok(V::u64(102)))
+                            })
+                        })?;
+                        sw.default(|b| {
+                            b.switch_val(u.clone(), y, |s| {
+                                s.arm(&[i128::MIN], |_| Ok(V::u64(103)))?;
+                                s.arm(&[i128::MAX], |_| Ok(V::u64(104)))?;
+                                s.default(|_| Ok(V::u64(105)))
+                            })
+                        })
+                    })?,
+                };
+                b.ret(v)
+            })
+            .unwrap();
+    }
+    let m = builder.finish().unwrap();
     // every probe must reach the backend as a switch on a 128-bit integer
     for name in NAMES {
         let f = m.func(name).expect("a probe");

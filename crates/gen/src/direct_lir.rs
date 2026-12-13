@@ -1,5 +1,6 @@
-//! Opt-in lowering from a staged model, independent of the generated Rust file
+//! Lowering from a staged model, independent of the generated Rust file
 
+pub(crate) mod decoder;
 mod hashes;
 mod live;
 mod pruned;
@@ -55,20 +56,14 @@ pub fn stage_with_handles(
     crate::compile::generate_nullable(&args).map(|(m, r, _)| (m, r))
 }
 
-/// Render the reference model from exactly the same staging decisions
-#[doc(hidden)]
-pub fn reference_source(model: &Model, report: &crate::Report) -> String {
-    emit::file(model, report)
-}
-
-/// Lower without rendering or parsing a Rust model, or refuse the entire model
-pub fn lower(m: &Model) -> Result<Module, DirectLowerUnsupported> {
+/// Build a non-verdict probe without discarded-state checks
+pub fn lower_skipping_pruned_checks(m: &Model) -> Result<Module, DirectLowerUnsupported> {
     stage::emitting_sites(&m.sites, || build(m, Pruned::Omit))
         .map_err(|e| DirectLowerUnsupported(e.to_string()))
 }
 
-/// Keep the failures TLC checks on discarded states and the decoders of discarded Init values
-pub fn lower_checking_pruned(m: &Model) -> Result<Module, DirectLowerUnsupported> {
+/// Build a verdict module with discarded-state checks and trace decoders
+pub fn lower(m: &Model) -> Result<Module, DirectLowerUnsupported> {
     stage::emitting_sites(&m.sites, || build(m, Pruned::Keep))
         .map_err(|e| DirectLowerUnsupported(e.to_string()))
 }
@@ -305,6 +300,10 @@ fn build(m: &Model, pruned: Pruned) -> R<Module> {
     let checking = pruned == Pruned::Keep && out.meta().pruned_checks;
     if checking {
         pruned::build(&mut out, m, words, depth)?;
+    } else if pruned == Pruned::Keep && m.slots.iter().any(|s| s.shown.is_some()) {
+        let mut trace = warpspec_lir::ir::PrunedTrace::default();
+        decoder::build(m, words, depth, &mut trace)?;
+        out.set_pruned_trace(Ok(trace));
     }
     out.func("successors", U32, true, |f| {
         let s = f.param("s", array(words), Pass::Ref)?;

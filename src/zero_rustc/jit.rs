@@ -1,13 +1,9 @@
 //! A model Cranelift compiles in this process, installed into the host drivers through the
 //! model ABI's table (`warpspec_host::model_abi`)
 //!
-//! The code is the generated Rust model lowered to warpspec-lir and compiled by
-//! warpspec-cranelift; the names, Init's states and the state decoder come from the
-//! description the generator wrote beside its CPU lowering ([`Description`]). The liveness
-//! pass's tables, when the PROPERTIES need one, come from the generated model's `live` module,
-//! as the generator's `.lir` holds it or as lowered here from the Rust, with the atoms
-//! `live_state` and `live_step` Cranelift compiles, and the description's must match them. Every table and the compiled code are leaked: the process runs
-//! this one model until it exits
+//! Cranelift compiles the staged module in the generator's IR file. The description
+//! provides names, initial states and the layout for decoding traces. Its liveness
+//! tables must match the module's atoms. The tables and code live until exit
 //!
 //! A model whose states hold handles into an interned-value arena gets one arena
 //! (`warpspec_cranelift::Arena`), which its search, traced successors and liveness atoms all
@@ -61,7 +57,7 @@ struct JitModel {
     _live: Option<LiveModel>,
     /// The generated model and its IR's text, which a trace lowers the IR from
     src: &'static str,
-    lir: Option<String>,
+    lir: String,
     /// The IR: this process's lowering, or lowered the first time a trace needs it
     module: OnceLock<Option<Module>>,
     /// For `traced_successors`, compiled the first time a trace asks
@@ -80,7 +76,7 @@ impl JitModel {
     /// The model's IR, lowered on a large stack the first time it is needed
     fn module(&self) -> Option<&Module> {
         self.module
-            .get_or_init(|| on_big_stack(|| module(self.src, self.lir.as_deref())).ok())
+            .get_or_init(|| on_big_stack(|| module(self.src, &self.lir)).ok())
             .as_ref()
     }
 
@@ -102,18 +98,10 @@ impl JitModel {
         self.pruned_trace.get_or_init(|| match self.module() {
             // the decoders clone the module's functions, which recurses as deeply as compiling
             // them, on a search or trace thread
-            Some(module) if module.pruned_trace.is_some() => {
+            Some(module) => {
                 on_big_stack(|| Ok(Decoder::new(module))).unwrap_or_else(|e| Err(format!("{e:#}")))
             }
-            // a model that checks no pruned state lowers without the decoders, which a
-            // successor its CONSTRAINT raised an error on still needs
-            Some(_) => on_big_stack(|| {
-                let m = warpspec_lir::rust::lower_checking_pruned(self.src)
-                    .map_err(|b| eyre!("lower the model: {b}"))?;
-                Ok(Decoder::new(&m))
-            })
-            .unwrap_or_else(|e| Err(format!("{e:#}"))),
-            None => Err("the model's IR did not lower again for the trace".into()),
+            None => Err("cannot load the model's IR for the trace".into()),
         })
     }
 }
@@ -146,17 +134,13 @@ fn leak_names<'a>(names: impl Iterator<Item = &'a str>) -> (*const StrRef, usize
     (v.as_ptr(), v.len())
 }
 
-/// The IR of the generated model `src`: the generator's, from the `.lir` text `lir` it wrote
-/// beside its description, when this build reads it, it was lowered from `src` and it keeps the
-/// checks of pruned states the model makes, else lowered here with them
-fn module(src: &str, lir: Option<&str>) -> Result<Module> {
-    if let Some(text) = lir
-        && let Ok(m) = warpspec_lir::wire::from_str(text, src)
-        && (!m.meta.pruned_checks || m.meta.pruned_lowered)
-    {
-        return Ok(m);
+/// Read only the matching IR with all verdict checks intact
+fn module(src: &str, text: &str) -> Result<Module> {
+    let module = warpspec_lir::wire::from_str(text, src).map_err(|e| eyre!("{e}"))?;
+    if module.meta.pruned_checks && !module.meta.pruned_lowered {
+        return Err(eyre!("model IR omits pruned-state checks"));
     }
-    warpspec_lir::rust::lower_checking_pruned(src).map_err(|b| eyre!("lower the model: {b}"))
+    Ok(module)
 }
 
 /// The stack lowering, compiling, cloning and dropping a model's IR run on: they recurse as
@@ -180,7 +164,7 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 /// its IR, and its code with its liveness atoms when the PROPERTIES need them
 ///
 /// A module it refuses is dropped there too, as dropping it recurses as deeply as building it
-fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Artifact)> {
+fn build(src: &str, lir: &str, desc: &Description) -> Result<(Module, Artifact)> {
     on_big_stack(|| {
         let module = module(src, lir)?;
         check_codes(&module)?;
@@ -323,7 +307,7 @@ pub struct Ready {
     /// The IR, when this process lowered it
     module: Option<Module>,
     src: String,
-    lir: Option<String>,
+    lir: String,
     desc: Description,
     /// The description, which names the model in this process
     description: PathBuf,
@@ -361,17 +345,11 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
         .wrap_err_with(|| format!("read the generated model {}", model_rs.display()))?;
     let text = std::fs::read_to_string(description)
         .wrap_err_with(|| format!("read the model description {}", description.display()))?;
-    let lir = std::fs::read_to_string(super::ModelFiles::lir_of(description)).ok();
+    let lir = std::fs::read_to_string(super::ModelFiles::lir_of(description))
+        .wrap_err("read the model IR")?;
     let desc = Description::parse(&text, description)?;
     // a key needs the CPU target, which a host Cranelift cannot compile for has none of
-    let key = code.and_then(|_| {
-        Key::of(
-            src.as_bytes(),
-            lir.as_deref().map(str::as_bytes),
-            text.as_bytes(),
-        )
-        .ok()
-    });
+    let key = code.and_then(|_| Key::of(src.as_bytes(), lir.as_bytes(), text.as_bytes()).ok());
     if let (Some(code), Some(key)) = (code, &key)
         && let Some(artifact) = code.get(key)
     {
@@ -387,7 +365,7 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
         });
     }
     let (module, artifact) =
-        build(&src, lir.as_deref(), &desc).wrap_err("compile the model with Cranelift")?;
+        build(&src, &lir, &desc).wrap_err("compile the model with Cranelift")?;
     if let (Some(code), Some(key)) = (code, &key) {
         // only spares the next check this compile, so failing to file it fails nothing
         let _ = code.put(key, &artifact);
