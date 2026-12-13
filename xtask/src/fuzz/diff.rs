@@ -52,6 +52,7 @@ use super::oracle::{CpuBackend, Outcome, Run, Tlc, TlcMode, Unanswered, Walk, Wa
 use super::spec::{self, MODULE, Spec};
 use super::templates::Template;
 use crate::util;
+use crate::verify::trace_validate::oracle::Failure;
 use coverage::{Shortfall, Tally, Terminal, Threshold};
 
 /// One comparison between a reference run and a warpspec run
@@ -137,7 +138,6 @@ impl Check {
             requested_backend: ws.backend(),
             threads: match ws {
                 WsMode::Threads(n) => Some(n),
-                WsMode::Backend(CpuBackend::Auto) => None,
                 _ => Some(1),
             },
         }
@@ -482,9 +482,14 @@ impl<'a> Session<'a> {
                 (&ws.outcome, reference.trace, &cont.violations)
                 && found.get(name) == Some(&depth)
                 && ws.trace == Some(depth)
-                && ws.trace_check == Some(super::oracle::TraceCheck::Safety)
+                && ws.replay_failure.is_none()
+                && (ws.trace_check == Some(super::oracle::TraceCheck::Safety)
+                    || cont.continued_traces.get(name).is_some_and(|trace| {
+                        trace.trace_len() as u64 == depth
+                            && trace.trace_difference(&ws.evidence).is_none()
+                    }))
             {
-                // the replay proved this path, which may end at a different failing state
+                // replay or the continued trace proved this path to another failing state
                 mismatches.retain(|m| !matches!(m.field, Field::Invariant | Field::Trace));
             }
             if mismatches.is_empty() {
@@ -747,11 +752,29 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             format!("{:?}", ws.violations),
         ));
     }
-    if out.is_empty() {
-        CheckResult::Agree
-    } else {
-        CheckResult::Mismatch { mismatches: out }
+    // missing replay evidence cannot erase a disagreement already established
+    if let Some(Failure::Refuted(why)) = &reference.replay_failure {
+        out.push(mismatch(Field::Trace, why.clone(), ws.outcome.to_string()));
     }
+    if let Some(Failure::Refuted(why)) = &ws.replay_failure {
+        out.push(mismatch(
+            Field::Trace,
+            reference.outcome.to_string(),
+            why.clone(),
+        ));
+    }
+    if !out.is_empty() {
+        return CheckResult::Mismatch { mismatches: out };
+    }
+    for run in [reference, ws] {
+        if let Some(Failure::Unavailable(detail)) = &run.replay_failure {
+            return CheckResult::Unanswered {
+                why: Unanswered::Tlc,
+                detail: detail.clone(),
+            };
+        }
+    }
+    CheckResult::Agree
 }
 
 /// `cargo xtask fuzz diff`
@@ -1905,7 +1928,37 @@ mod tests {
             compare(Check::Bfs, &Rules::for_check(Check::Bfs), &reference, &ws)
         };
         assert_eq!(check(&report), CheckResult::Agree);
+        let mut unavailable = parse_warpspec(&report.to_string(), Some(12), CpuBackend::Rustc);
+        unavailable.replay_failure = Some(Failure::Unavailable("missing JVM".into()));
+        let bfs = Rules::for_check(Check::Bfs);
+        assert!(matches!(
+            compare(Check::Bfs, &bfs, &reference, &unavailable),
+            CheckResult::Unanswered {
+                why: Unanswered::Tlc,
+                ..
+            }
+        ));
+        assert!(matches!(
+            compare(
+                Check::Bfs,
+                &bfs,
+                &run(Outcome::EvalError(Some(75)), None, None),
+                &unavailable
+            ),
+            CheckResult::Mismatch { .. }
+        ));
+        unavailable.replay_failure = Some(Failure::Refuted("invalid step".into()));
+        assert!(matches!(
+            compare(Check::Bfs, &bfs, &reference, &unavailable),
+            CheckResult::Mismatch { .. }
+        ));
         report["trace"][1]["tla"]["x"] = json!("9");
+        let mut wrong = parse_warpspec(&report.to_string(), Some(12), CpuBackend::Rustc);
+        wrong.replay_failure = Some(Failure::Unavailable("missing JVM".into()));
+        assert!(matches!(
+            compare(Check::Bfs, &bfs, &reference, &wrong),
+            CheckResult::Mismatch { .. }
+        ));
         let CheckResult::Mismatch { mismatches } = check(&report) else {
             panic!("accepted a different middle state")
         };

@@ -133,7 +133,8 @@ impl fmt::Display for RowVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Pass => "PASS",
-            Self::Fail | Self::Unavailable => "FAIL",
+            Self::Fail => "FAIL",
+            Self::Unavailable => "UNAVAILABLE",
             Self::Skip => "SKIP",
         })
     }

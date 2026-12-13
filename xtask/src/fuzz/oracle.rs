@@ -21,7 +21,7 @@ use crate::util::{self, Waited};
 use crate::verify::conformance::Evidence;
 use crate::verify::trace_validate::{
     Expect, RowVerdict,
-    oracle::Oracle,
+    oracle::{Failure, Oracle},
     report::{Counterexample, Parsed, parse_report},
     validate_report,
 };
@@ -148,6 +148,10 @@ pub struct Run {
     pub(super) evidence: Evidence,
     #[serde(skip)]
     pub(super) trace_check: Option<TraceCheck>,
+    #[serde(skip)]
+    pub(super) replay_failure: Option<Failure>,
+    #[serde(skip)]
+    pub(super) continued_traces: BTreeMap<String, Evidence>,
     /// The counts, meaningful for a search that went to its end
     pub stats: Option<Stats>,
     /// The counterexample's length in states
@@ -179,6 +183,8 @@ impl Run {
             outcome,
             evidence: Evidence::default(),
             trace_check: None,
+            replay_failure: None,
+            continued_traces: BTreeMap::new(),
             stats: None,
             trace: None,
             finite_trace: false,
@@ -365,12 +371,11 @@ impl Tlc {
             expect,
             &dir.join("replay"),
         );
-        run.outcome = match row.verdict {
-            RowVerdict::Pass => return run,
-            RowVerdict::Unavailable => Outcome::Unanswered(Unanswered::Tlc),
-            RowVerdict::Fail | RowVerdict::Skip => Outcome::Fault,
+        run.replay_failure = match row.verdict {
+            RowVerdict::Pass => None,
+            RowVerdict::Unavailable => Some(Failure::Unavailable(row.detail)),
+            RowVerdict::Fail | RowVerdict::Skip => Some(Failure::Refuted(row.detail)),
         };
-        run.detail = row.detail;
         run
     }
 
@@ -536,7 +541,11 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
     let mut errors: Vec<(String, u64, bool)> = Vec::new();
     let mut plural_temporal = false;
     let mut action_prop_eval_err = false;
-    for line in out.lines() {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for raw in out.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let before = errors.len();
         if let Some(c) = VIOLATED.captures(line) {
             // an initial state's violation prints the state with no `State 1:` line
             let initial = u64::from(line.contains("violated by the initial state"));
@@ -558,6 +567,10 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         {
             last.1 = last.1.max(c[1].parse().unwrap_or(0));
         }
+        if mode == TlcMode::Continue && errors.len() > before {
+            starts.push(offset);
+        }
+        offset += raw.len();
     }
     let first_error = out
         .lines()
@@ -643,6 +656,13 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
             *finite || matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock);
     }
     if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
+        // a tied finite property needs its own TLC prefix, not the first failure's
+        starts.push(out.len());
+        for ((name, _, _), range) in errors.iter().zip(starts.windows(2)) {
+            run.continued_traces
+                .entry(name.clone())
+                .or_insert_with(|| Evidence::tlc(&out[range[0]..range[1]], code));
+        }
         let mut map = BTreeMap::new();
         for (name, n, _) in errors {
             let e = map.entry(name).or_insert(n);
@@ -700,6 +720,7 @@ impl Warpspec {
             .arg(format!("{module}.cfg"))
             .arg("--json");
         if mode == WsMode::Backend(CpuBackend::Auto) {
+            cmd.args(["--threads", "1"]);
             cmd.env("WARPSPEC_CACHE_DIR", dir.join("cold-cache"));
             return cmd;
         }

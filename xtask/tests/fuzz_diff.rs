@@ -643,7 +643,6 @@ fn with_report(dir: &Path, code: i32) -> Oracles {
 fn a_tied_invariant_needs_a_real_path_to_its_own_failure() {
     use serde_json::json;
     use std::fs;
-    use xtask::fuzz::oracle::Unanswered;
 
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
@@ -696,8 +695,35 @@ Second == x # 2
             .ws(WsMode::Bfs)
             .unwrap()
             .outcome,
-        Outcome::Unanswered(Unanswered::Tlc)
+        Outcome::Invariant("Second".into())
     );
+
+    oracles.tlc.java = "java".into();
+    let spec = fs::read_to_string(dir.join("Fork.tla")).unwrap();
+    fs::write(
+        dir.join("Fork.tla"),
+        spec.replace("== x # 1", "== [](x # 1)")
+            .replace("== x # 2", "== [](x # 2)"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Fork.cfg"),
+        "INIT Init\nNEXT Next\nPROPERTY First Second\n",
+    )
+    .unwrap();
+    for (x, valid) in [("2", true), ("3", false)] {
+        let mut prefix = report(x);
+        prefix["violation"]["kind"] = json!("safety_temporal");
+        fs::write(dir.join("report.json"), prefix.to_string()).unwrap();
+        let result = Session::new(&oracles, dir, "Fork", 3)
+            .check(Check::Bfs)
+            .unwrap();
+        if valid {
+            assert_eq!(result, CheckResult::Agree);
+        } else {
+            assert!(matches!(result, CheckResult::Mismatch { .. }));
+        }
+    }
 }
 
 #[test]

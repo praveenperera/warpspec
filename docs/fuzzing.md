@@ -220,12 +220,12 @@ Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `s
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
 | `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states |
 | `jit`, `interp` | TLC | `--cpu-backend jit` or `--cpu-backend interp` | same as `bfs` |
-| `cold-auto` | TLC | default check with tier 0 enabled and an empty cache | same as `bfs` |
+| `cold-auto` | TLC | default backend with one thread, tier 0 enabled and an empty cache | same as `bfs` |
 | `continue-deadlock` | TLC `-continue` | `check --continue` | counts and shortest trace for each invariant and deadlock. The native command ranks an invariant above a deadlock |
 | `continue-tlc` | TLC `-continue` | `tlc -continue` | TLC's final verdict, counts and shortest traces |
 | `simulate`, `generate` | TLC `-simulate` or `-generate` | `warpspec tlc` with the same options | verdict, generated count and ordered counterexample states |
 
-Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If the replay tool cannot run the check, the comparison has no reference.
+Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If replay cannot run, the comparison still reports any difference in verdicts, states or counts. Otherwise it counts as unanswered.
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 

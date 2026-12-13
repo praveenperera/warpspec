@@ -101,7 +101,7 @@ impl Oracle {
         })
     }
 
-    /// Replay with the same JVM and module paths as the original search
+    /// Replay with the search JVM, classpath, timeout and cache
     pub(crate) fn for_search(
         java: PathBuf,
         classpath: Vec<PathBuf>,
@@ -278,17 +278,8 @@ fn classify(out: &str, module: &str) -> TlcError {
 
 impl Oracle {
     fn run(&self, model: &Model, dir: &Path, module: &str, cfg: &str) -> Result<TlcRun, Failure> {
-        let run = self
-            .execute(model, dir, module, cfg)
-            .map_err(Failure::Unavailable)?;
-        if let TlcError::Other(detail) = &run.error {
-            return Err(Failure::Unavailable(format!(
-                "TLC: {}{}",
-                short(detail, 300),
-                location(&run)
-            )));
-        }
-        Ok(run)
+        self.execute(model, dir, module, cfg)
+            .map_err(Failure::Unavailable)
     }
 
     fn execute(
@@ -350,6 +341,17 @@ impl Oracle {
             }
         };
         fs::write(dir.join("tlc.out"), &out).map_err(|e| format!("writing tlc.out: {e}"))?;
+        // a wrapper that never loaded gives no evidence about the reported behavior
+        if !out.contains("TLC2 Version ")
+            || out
+                .lines()
+                .any(|line| line.starts_with("Error: Parsing or semantic analysis failed"))
+        {
+            return Err(format!(
+                "TLC could not load the replay in {}",
+                dir.display()
+            ));
+        }
         let trace = parse_tlc_trace(&out);
         let initial = out.contains("While working on the initial state:");
         Ok(TlcRun {
@@ -416,6 +418,7 @@ impl Checks {
 }
 
 /// The distinction between an invalid counterexample and an incomplete replay
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The report contradicts the model
     Refuted(String),

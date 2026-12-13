@@ -330,7 +330,10 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
         if !on {
             continue;
         }
-        if line.starts_with(|c: char| c.is_ascii_digit()) || line.starts_with("Finished") {
+        if line.starts_with(|c: char| c.is_ascii_digit())
+            || line.starts_with("Finished")
+            || line.starts_with("Model checking completed.")
+        {
             break;
         }
         if line.starts_with("State ") {
