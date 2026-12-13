@@ -445,6 +445,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Download the record and release bytes
         env:
@@ -467,8 +468,16 @@ jobs:
         id: verify
         run: |
           record="$RUNNER_TEMP/release-record.json"
-          cargo xtask verify release-record verify "$record" --version "${TAG#v}" \
-            --commit "$CANDIDATE" --archives-dir "$RUNNER_TEMP/dist"
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$CANDIDATE^")
+          # use the tag's reference data with the current verifier on a manual retry
+          for file in results/tlc-suite/baseline.tsv results/examples-models.tsv \
+            results/examples-oracle.tsv results/release-inventory.json scripts/fetch_test_corpus.sh
+          do
+            git show "$CANDIDATE:$file" > "$file"
+          done
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- verify release-record verify "$record" --version "${TAG#v}" \
+            --commit "$CANDIDATE" --previous-commit "$(git rev-parse "$previous^{commit}")" \
+            --archives-dir "$RUNNER_TEMP/dist"
           archives=$(jq -ce 'INDEX(.archives[]; .filename)' "$record")
           echo "archives=$archives" >> "$GITHUB_OUTPUT"
 

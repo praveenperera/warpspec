@@ -314,62 +314,91 @@ unless `--allow-new` is given.
 
 ## Release records
 
-A release record is one JSON file that ties a release candidate's version and full commit SHA
-to the evidence that it can ship:
+Use a clean checkout of the candidate with full history and release tags.
+Run `scripts/fetch_test_corpus.sh` to fetch the pinned Examples checkout and its
+submodules. Install Java, `tla2tools.jar`, `CommunityModules-deps.jar` and the GitHub CLI. Use a new input directory for each commit. Run long jobs and
+all GPU checks through the homebased queue.
 
-- `schema_version` (1), `version` (no leading `v`), `commit_sha`, `created_at_utc`
-  (`YYYY-MM-DDTHH:MM:SSZ`)
-- `tlc_version` and `corpus_revisions` (corpus name to commit SHA)
-- `archives`: each release archive's `filename`, `sha256` and `size_bytes`
-- `workflows`: one finished GitHub Actions run per workflow, with its `name`, `run_id`, `attempt`,
-  `head_sha` and `conclusion`
-- `soundness_audit`: `total_shards` and each shard's `index` (from 1), `passed`, `failed` and
-  `status`
-- `comparisons`: `matched`, `mismatched`, `refused`, `timed_out` and `harness_error` for each of
-  `tlc_suite`, `fuzz_diff`, `fuzztla` and `cross_product`. The compared count is always
-  `matched + mismatched` and is never stored
-- `hardware_checks`: `commit_sha` and `passed` for each of `cuda_rtx5090`, `metal_macos`,
-  `cargo_less_smoke` and `perf_rss`
+Collect these inputs in `$inputs` on the candidate commit.
+
+- `metadata.json` contains `tlc_version` and `workflows`. Each workflow object has
+  `name`, positive `run_id` and `attempt`, full `head_sha` and `conclusion`. Include
+  CI, Soundness audit and FuzzTLA stock matrix. Every recorded run must have
+  concluded `success`. Publication checks the tag and latest attempts against GitHub.
+- Run the stock matrix with the pinned FuzzTLA revision, 1,600 entries, eight
+  shards and seed 1. The collector downloads the report for the recorded run and
+  checks its SHA and attempt. Collect it before GitHub expires the artifact.
+- Save each queued check as `<check>.json`. For `cargo_less_smoke` and `perf_rss`,
+  supply the run object with `check`, `commit_sha` and `status` (`passed` or `failed`).
+  For `direct_ptx`, `nvrtc` and `metal_macos`, supply `run` with those same fields,
+  `table_full_error` and positive integer `elapsed_ms`. Every check must pass on
+  the candidate. Each GPU must return `ERR_TABLE_FULL` in less than 15,000 ms.
+- Run each command below from the candidate checkout. The collector builds and
+  passes the candidate binary explicitly to each fuzz and TLC run. It writes
+  `commit_sha` into each result and refuses to overwrite an existing result.
 
 ```bash
-cargo xtask verify release-record generate --version 0.5.0 --commit <sha> \
-  --evidence evidence.json --archives-dir dist --out release-record.json
-cargo xtask verify release-record verify release-record.json --version 0.5.0 --commit <sha> \
-  --archives-dir dist
+set -e
+inputs=_scratch/release-inputs
+mkdir -p "$inputs/fuzz"
+python3 scripts/release_evidence.py "$inputs" --run tlc-suite
+for family in random override symmetry hostile-text multiplicity runtime-set-tuple \
+  lazy-function infinite-compare subseq temporal tlcget-key runtime-class-set \
+  continued-deadlock community-io statement-cache mixed-failures simulation-order
+do
+  python3 scripts/release_evidence.py "$inputs/fuzz" --run "$family"
+done
+python3 scripts/release_evidence.py "$inputs" --run cross-product
+for k in {1..18}
+do
+  python3 scripts/release_evidence.py "$inputs" --run "audit-$k"
+done
+previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^)
+previous_sha=$(git rev-parse "$previous^{commit}")
+python3 scripts/release_evidence.py "$inputs" > evidence.json
+cargo xtask verify release-record generate --version 0.5.0 --commit "$(git rev-parse HEAD)" \
+  --previous-commit "$previous_sha" --evidence evidence.json --archives-dir dist --out release-record.json
+cargo xtask verify release-record verify release-record.json --version 0.5.0 \
+  --commit "$(git rev-parse HEAD)" --previous-commit "$previous_sha" --archives-dir dist
 ```
 
-`generate` reads every field except the version, commit, time and archives from the evidence
-file. It hashes each archive in `--archives-dir` (every file except `SHA256SUMS.txt` and the
-`.sha256` files), writes the record and then verifies it. `--created-at` sets the recorded time.
+The collector checks the exact test list of each audit shard. It builds the previous
+release and candidate from Git archives and runs every exhaustive Examples model
+with the default cold backend and with JIT. Allow 120 seconds per invocation.
+The record uses schema 2. It contains `version` without a leading v, `commit_sha`,
+`created_at_utc`, `schema_version`, `tlc_version`, `workflows`, `hardware_checks`,
+`soundness_audit`, `summaries` and `archives`. The audit has `total_shards` and
+`shards` with `index` (1 through 18), `commit_sha`, `tests_sha256`, `passed`, `failed`
+and `status`. Every shard must pass with zero failures. The verifier checks counts
+and SHA-256 digests of sorted test names (one per line with a final newline) for a
+single platform. When the test list changes, regenerate the reference with
+`python3 scripts/release_evidence.py . --inventory > results/release-inventory.json`
+and review it with the test changes.
 
-Parsing rejects a record that couldn't describe a real release. That covers malformed JSON, an
-unknown or missing field, a schema other than 1, a SHA or digest that isn't lowercase hex of
-full length, a malformed version or time, an archive name that is a path or a checksum file,
-an archive or workflow listed twice, and a repeated JSON key. It also covers any `total_shards` other than 18,
-a shard index outside `1..=total_shards` or listed twice, a shard marked `passed` with failed
-tests, and an unfinished workflow run or an unknown conclusion, status or hardware check.
+The verifier checks `summaries.candidate` against the release SHA. It applies these
+rules to the other summary fields.
 
-`verify` then lists every violation and exits nonzero when there is any:
+| Field | Required evidence |
+| --- | --- |
+| `tlc_suite` | `revision` and `models` mapping every pinned baseline model to its TLC suite class. Require at least 324 matches, all previous matches, no new mismatches, no harness errors and no lost matches. A recorded mismatch may remain or improve. |
+| `fuzz_diff` | One `summary.json` per family, including random. Retain `template`, `specs`, `passed`, `failures`, `comparisons` and `per_check`. Each check has `mode`, `mandatory`, `threshold`, `outcomes`, `actual_backend`, `matched_backend` and `cache`. Require 100 specs per family, 1,000 comparisons overall, and 25 matches and 25% coverage per runnable check or its stricter threshold. Require 25 backend matches each for BFS (rustc), JIT, forced interpreter and cold auto when selected by the template. Cold auto cannot reuse a cached runner. Only template-defined skips are allowed. |
+| `fuzztla` | Complete stock `AggregateSummary` including every shard. The sibling fields `matrix_run_id` and `matrix_attempt` identify the recorded GitHub run. Require at least two comparisons per shard, 100 overall and 25% coverage of attempted TLC-valid entries. Reject faults, unchecked entries, TLC-valid mismatches and soundness disagreements on rejected inputs. |
+| `cross_product` | The full sorted `tests` list includes all 12 combinations of packed, sparse, interned and nullable values with cold auto, JIT and rustc. |
+| `corpus` | Pinned `examples` and `previous` SHAs, plus `default` and `jit` maps keyed by configuration. Each has `baseline` and `candidate` outcomes of `timeout`, `stopped` or an `answer` object. Compare `verdict`, `exit_code`, `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals) and `trace_sha256` over the violation, trace, lasso and error. Require at least 25 matching answers per backend and no lost or changed answer. A correction is accepted if the candidate alone matches a complete success in `results/examples-oracle.tsv`. Diagnostic wording is excluded from the digest. |
 
-- the record names another commit or version, lists no archive, or lists an archive not named
-  `warpspec-v<version>-...`
-- CI, Soundness audit or FuzzTLA stock matrix (plus any `--require-workflow NAME`) has no run
-  recorded, or any recorded run ran on another commit or didn't conclude `success`
-- a soundness-audit shard is missing, isn't `passed`, or passed without running a test
-- a suite has a mismatch or a harness error, or compared fewer cases than its minimum (1, raised
-  with `--min-compared SUITE=N`)
-- a hardware check is missing, ran on another commit, or failed
-- with `--archives-dir`: an archive is missing, has a different size or SHA-256 from the record,
-  or the directory holds an archive the record doesn't list. `SHA256SUMS.txt` and each archive's
-  `.sha256`, when present, must list each archive exactly once with the hash of its bytes on
-  disk, not the hash the record or the other checksum file claims
+Every fuzz tally includes `attempted`, `compared`, `matched`, `mismatched`, `refused`,
+`unsupported`, `timed_out`, `no_reference` and `skipped`. The verifier recomputes
+both totals. Skips do not count as attempts. Only matches and mismatches count
+as comparisons.
 
-Both tag and manual publication require `release-record.json` on the release.
-The workflow supplies `--archives-dir` and confirms each run against GitHub.
-See [Releasing](../docs/releasing.md) for the draft upload procedure.
+`generate` hashes all five release archives and records each `filename`, `sha256`
+and `size_bytes`. It writes the record and verifies it. Use `--created-at` to set
+the UTC timestamp. With `--archives-dir`, verification checks the exact files and
+their bytes, including any `SHA256SUMS.txt` and `.sha256` sidecars. Both publication
+paths require this check. See [Releasing](../docs/releasing.md) for the upload procedure.
 
-Flags can only make the policy stricter. `--report out.json` also writes the verdict and each
-violation, tagged with its `kind`, as JSON.
+`--min-compared SUITE=N` and `--require-workflow NAME` can only increase requirements.
+Use `--report out.json` to save the verdict and violations. Any violation fails verification.
 
 ## PlusCal translation parity
 
@@ -412,7 +441,7 @@ nightly toolchain with `rust-src` and says how to install whichever is missing.
 `memcheck`, `racecheck` and `synccheck`, each into `<gate>-<tool>-....txt` (such as
 `gen-racecheck-lm_c6-mask.txt`), echoing `<tool> clean (...)` or `<tool> failed (...)`.
 `--sanitizers memcheck` (`GPU_SANITIZERS`, which `verify gpu-run` reads too) runs a subset.
-The suite's dry pass checks each tool's flags on `/bin/true` before the suite runs anything
+The suite's dry pass checks each tool's flags on `/usr/bin/true` before the suite runs anything
 on the GPU, and `verify gpu-run` refuses a bad `GPU_SANITIZERS` before its corpus pass.
 `verify gpu-modal --sanitizers` (or `GPU_SANITIZERS`) passes the list to the Modal
 container's `verify gpu-run`.

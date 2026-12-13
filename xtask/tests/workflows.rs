@@ -1,5 +1,7 @@
 //! Exercise the same planner and release commands as the workflows
 
+#[path = "fixtures/release.rs"]
+mod release;
 use std::fs;
 use std::process::Command;
 
@@ -20,11 +22,12 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     let plan: Value = serde_json::from_str(matrix.trim().strip_prefix("matrix=").unwrap()).unwrap();
     let jobs = plan["include"].as_array().unwrap();
     assert_eq!(jobs.len(), 18);
-    let mut shards = Vec::new();
+    let sha = "a".repeat(40);
+    let shards = release::shards(&sha);
     for (index, job) in (1..=18).zip(jobs) {
         assert_eq!(job["part"], "soundness_audit");
         assert_eq!(job["shard"], format!("{index}/18"));
-        shards.push(json!({"index": index, "passed": 1, "failed": 0, "status": "passed"}));
+        assert_eq!(shards[index - 1]["index"], index);
     }
 
     let tmp = tempfile::tempdir().unwrap();
@@ -39,17 +42,7 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     ] {
         fs::write(dir.join(format!("dist/warpspec-v1.2.3-{suffix}")), suffix).unwrap();
     }
-    let sha = "a".repeat(40);
-    let check = json!({"commit_sha":sha,"passed":true});
-    let counts = json!({"matched":1,"mismatched":0,"refused":0,"timed_out":0,"harness_error":0});
-    let workflows: Vec<_> = ["CI","Soundness audit","FuzzTLA stock matrix"].iter().enumerate()
-        .map(|(i,name)| json!({"name":name,"run_id":i+1,"attempt":1,"head_sha":sha,"conclusion":"success"})).collect();
-    let evidence = json!({
-        "tlc_version":"2.20","corpus_revisions":{"Examples":sha},"workflows":workflows,
-        "soundness_audit":{"total_shards":jobs.len(),"shards":shards},
-        "comparisons":{"tlc_suite":counts,"fuzz_diff":counts,"fuzztla":counts,"cross_product":counts},
-        "hardware_checks":{"cuda_rtx5090":check,"metal_macos":check,"cargo_less_smoke":check,"perf_rss":check}
-    });
+    let evidence = release::evidence(&sha, shards.clone());
     fs::write(dir.join("evidence.json"), evidence.to_string()).unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -59,6 +52,8 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
             .args([
                 "--commit",
                 &sha,
+                "--previous-commit",
+                release::PREVIOUS,
                 "--version",
                 "1.2.3",
                 "--archives-dir",
@@ -98,4 +93,59 @@ fn release_requires_the_whole_audit_matrix_and_the_candidate_bytes() {
     )
     .unwrap();
     assert_eq!(verify().status.code(), Some(1));
+}
+
+#[test]
+fn collector_reads_the_producers_check_summary_and_libtest_output() {
+    use std::collections::BTreeMap;
+    use xtask::fuzz::diff::{
+        Check, CheckSummary,
+        coverage::{Terminal, Threshold},
+    };
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let row = CheckSummary {
+        threshold: Threshold {
+            min_compared: 25,
+            min_coverage_pct: 50,
+        },
+        mode: Check::Jit.mode(),
+        mandatory: true,
+        outcomes: std::iter::repeat_n(Terminal::Matched, 100).collect(),
+        reasons: BTreeMap::new(),
+        actual_backend: BTreeMap::from([("jit".into(), 100)]),
+        matched_backend: BTreeMap::from([("jit".into(), 100)]),
+        cache: BTreeMap::from([("built", 100)]),
+        shortfall: None,
+    };
+    let raw = json!({"template":"random","specs":100,"passed":true,"failures":[],"mismatches":[],
+                     "comparisons":row.outcomes,"per_check":{"jit":row}});
+    fs::write(tmp.path().join("summary.json"), raw.to_string()).unwrap();
+    fs::write(tmp.path().join("audit.log"),"test a::b ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out\n").unwrap();
+    let output = Command::new("python3")
+        .current_dir(root.join("scripts"))
+        .args([
+            "-c",
+            r#"
+import json, sys
+from pathlib import Path
+from release_evidence import campaign, tests
+base = Path(sys.argv[1])
+print(json.dumps([campaign(base / "summary.json"), tests(base / "audit.log", 17)]))
+"#,
+        ])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let fixture = release::evidence(&"a".repeat(40), vec![]);
+    assert_eq!(
+        result[0]["per_check"]["jit"],
+        fixture["summaries"]["fuzz_diff"][0]["per_check"]["jit"]
+    );
+    assert_eq!(result[1], json!(["a::b"]));
 }

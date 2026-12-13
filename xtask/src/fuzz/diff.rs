@@ -55,7 +55,19 @@ use crate::util;
 use coverage::{Shortfall, Tally, Terminal, Threshold};
 
 /// One comparison between a reference run and a warpspec run
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ValueEnum)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    serde::Deserialize,
+    ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Check {
     Bfs,
@@ -71,6 +83,12 @@ pub enum Check {
     ContinueTlc,
     Simulate,
     Generate,
+}
+
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 impl Check {
@@ -145,7 +163,7 @@ impl Check {
 }
 
 /// The run a check compares warpspec's against
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reference {
     TlcBfs,
@@ -159,7 +177,7 @@ pub enum Reference {
 }
 
 /// How a check's warpspec run searches
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Search {
     Bfs,
@@ -171,7 +189,7 @@ pub enum Search {
 }
 
 /// Where a check's warpspec run keeps its visited set
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Storage {
     None,
@@ -181,12 +199,14 @@ pub enum Storage {
 }
 
 /// A check's mode, reported beside its outcomes
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModeSpec {
     pub reference: Reference,
     pub search: Search,
     pub storage: Storage,
     pub requested_backend: CpuBackend,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub threads: Option<u32>,
 }
 
@@ -1054,6 +1074,8 @@ pub struct CheckSummary {
     pub reasons: BTreeMap<String, u64>,
     /// The CPU backend each warpspec run of the check reported
     pub actual_backend: BTreeMap<String, u64>,
+    /// Matches by backend, excluding refusals and runs without a reference
+    pub matched_backend: BTreeMap<String, u64>,
     pub cache: BTreeMap<&'static str, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shortfall: Option<Shortfall>,
@@ -1090,6 +1112,7 @@ impl Accounting {
                         outcomes: Tally::default(),
                         reasons: BTreeMap::new(),
                         actual_backend: BTreeMap::new(),
+                        matched_backend: BTreeMap::new(),
                         cache: BTreeMap::new(),
                         shortfall: None,
                     },
@@ -1106,6 +1129,11 @@ impl Accounting {
                     *s.reasons.entry(why).or_default() += 1;
                 }
                 *s.actual_backend.entry(rec.run.backend_label()).or_default() += 1;
+                if rec.result.terminal() == Terminal::Matched {
+                    *s.matched_backend
+                        .entry(rec.run.backend_label())
+                        .or_default() += 1;
+                }
                 *s.cache.entry(rec.run.cache_label()).or_default() += 1;
             }
         }
@@ -2462,6 +2490,7 @@ mod tests {
         let jit = &acc.per_check[&Check::Jit];
         assert_eq!(jit.mode.requested_backend, CpuBackend::Jit);
         assert_eq!(jit.actual_backend, BTreeMap::from([("jit".to_string(), 1)]));
+        assert_eq!(jit.matched_backend, jit.actual_backend);
         assert_eq!(jit.cache, BTreeMap::from([("reused", 1)]));
     }
 

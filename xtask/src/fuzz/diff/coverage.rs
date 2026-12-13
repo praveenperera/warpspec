@@ -159,7 +159,8 @@ impl FromIterator<Terminal> for Tally {
 }
 
 /// A tally as written to JSON: the stored counts with the derived totals beside them
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TallyOut {
     attempted: u64,
     compared: u64,
@@ -169,27 +170,6 @@ struct TallyOut {
     unsupported: u64,
     timed_out: u64,
     no_reference: u64,
-    skipped: u64,
-}
-
-/// A tally as read from JSON, whose derived totals, when present, must match its counts
-#[derive(Deserialize)]
-struct TallyIn {
-    attempted: Option<u64>,
-    compared: Option<u64>,
-    #[serde(default)]
-    matched: u64,
-    #[serde(default)]
-    mismatched: u64,
-    #[serde(default)]
-    refused: u64,
-    #[serde(default)]
-    unsupported: u64,
-    #[serde(default)]
-    timed_out: u64,
-    #[serde(default)]
-    no_reference: u64,
-    #[serde(default)]
     skipped: u64,
 }
 
@@ -212,7 +192,7 @@ impl Serialize for Tally {
 
 impl<'de> Deserialize<'de> for Tally {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let j = TallyIn::deserialize(d)?;
+        let j = TallyOut::deserialize(d)?;
         let t = Tally {
             matched: j.matched,
             mismatched: j.mismatched,
@@ -222,17 +202,15 @@ impl<'de> Deserialize<'de> for Tally {
             no_reference: j.no_reference,
             skipped: j.skipped,
         };
-        if let Some(c) = j.compared
-            && c != t.compared()
-        {
+        let c = j.compared;
+        if c != t.compared() {
             return Err(D::Error::custom(format!(
                 "compared {c} is not matched {} + mismatched {}",
                 t.matched, t.mismatched
             )));
         }
-        if let Some(a) = j.attempted
-            && a != t.attempted()
-        {
+        let a = j.attempted;
+        if a != t.attempted() {
             return Err(D::Error::custom(format!(
                 "attempted {a} is not the {} the outcome counts sum to",
                 t.attempted()
@@ -357,7 +335,8 @@ mod tests {
 
     #[test]
     fn a_tally_whose_totals_disagree_with_its_counts_is_refused() {
-        let forged = serde_json::json!({"compared": 40, "matched": 0, "refused": 40});
+        let mut forged = serde_json::to_value(Tally::default()).unwrap();
+        forged["compared"] = 40.into();
         let err = serde_json::from_value::<Tally>(forged).unwrap_err();
         assert!(err.to_string().contains("compared 40"), "{err}");
         let forged = serde_json::json!({"attempted": 1, "matched": 2});

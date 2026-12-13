@@ -5,9 +5,10 @@ A version tag runs `.github/workflows/release.yml`. It builds the release archiv
 ## Verify the candidate
 
 Run CI, Soundness audit and FuzzTLA stock matrix on the exact release commit.
-Complete the TLC comparisons and hardware checks. Put the results in `evidence.json`
-as described in [Release records](../xtask/README.md#release-records). Record each
-of the 18 audit shards once, including its passed and failed test counts.
+Follow [Release records](../xtask/README.md#release-records) to collect the suite
+outputs and separate direct PTX, NVRTC and Metal measurements. Run the collector
+on the candidate checkout to compare both CPU modes with the previous release
+and write `evidence.json`. Schema 2 requires the complete suite inventories.
 
 Push the version tag. Wait for all five archives and their checksum files on the
 draft. From a clean checkout with the tag fetched, use an empty directory for the assets.
@@ -15,12 +16,14 @@ draft. From a clean checkout with the tag fetched, use an empty directory for th
 ```bash
 tag=v0.5.0
 sha=$(git rev-parse "refs/tags/$tag^{commit}")
+previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$sha^")
+previous_sha=$(git rev-parse "$previous^{commit}")
 mkdir dist
 gh release download "$tag" -p 'warpspec-*' -D dist
 cargo xtask verify release-record generate --version "${tag#v}" --commit "$sha" \
-  --evidence evidence.json --archives-dir dist --out release-record.json
+  --previous-commit "$previous_sha" --evidence evidence.json --archives-dir dist --out release-record.json
 cargo xtask verify release-record verify release-record.json --version "${tag#v}" \
-  --commit "$sha" --archives-dir dist
+  --commit "$sha" --previous-commit "$previous_sha" --archives-dir dist
 gh release upload "$tag" release-record.json
 ```
 
@@ -31,7 +34,9 @@ replaces the draft and requires a new record for the new archive bytes.
 The workflow checks the tag commit, version, archive sizes and SHA-256 hashes,
 shard results, and the latest attempt of each recorded GitHub run. A manual run
 uses the published tag and its assets, including the record and `SHA256SUMS.txt`.
-A missing record, changed archive, skipped shard or stale run stops publication.
+Manual publication reads reference data from the tag and uses the current verifier.
+The verifier refuses earlier schemas. A missing record, changed archive, skipped
+shard or stale run stops publication.
 
 Before tagging or publishing by hand, run `cargo test --locked -p warpspec-gen --lib` on the final commit. Proceed only after the full suite passes. Repeat the check if the commit changes or the run is skipped, cancelled or incomplete. The workflow repeats the test on the release source, including for manual runs that publish an existing tag.
 

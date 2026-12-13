@@ -337,11 +337,14 @@ pub enum ReleaseRecordCmd {
 /// what is required
 #[derive(Debug, Args)]
 pub struct ReleaseRecordPolicyArgs {
+    /// Full commit SHA of the preceding release tag
+    #[arg(long)]
+    pub previous_commit: CommitSha,
     /// Also require a successful run of this workflow (by its `name:`) on the commit; CI,
     /// Soundness audit and FuzzTLA stock matrix are always required. Repeatable
     #[arg(long = "require-workflow", value_name = "NAME")]
     pub require_workflows: Vec<Label>,
-    /// Require SUITE to have compared at least N cases with TLC (every suite needs at least 1):
+    /// Raise the built-in minimum for SUITE to N comparisons:
     /// tlc_suite, fuzz_diff, fuzztla or cross_product. Repeatable
     #[arg(long = "min-compared", value_name = "SUITE=N")]
     pub min_compared: Vec<MinCompared>,
@@ -396,7 +399,7 @@ pub struct ReleaseRecordGenerateArgs {
     /// The full SHA of the release commit
     #[arg(long)]
     pub commit: CommitSha,
-    /// JSON with tlc_version, corpus_revisions, workflows, soundness_audit, comparisons and
+    /// JSON with tlc_version, workflows, soundness_audit, summaries and
     /// hardware_checks
     #[arg(long)]
     pub evidence: PathBuf,
@@ -826,6 +829,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         let accepted = match cmd {
             ReleaseRecordCmd::Generate(a) => release_record::generate(&GenerateOpts {
                 expected: Expected {
+                    previous: a.policy.previous_commit.clone(),
                     commit: a.commit.clone(),
                     version: a.version.clone(),
                 },
@@ -839,6 +843,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             ReleaseRecordCmd::Verify(a) => release_record::verify_file(&VerifyOpts {
                 record: a.record.clone(),
                 expected: Expected {
+                    previous: a.policy.previous_commit.clone(),
                     commit: a.commit.clone(),
                     version: a.version.clone(),
                 },

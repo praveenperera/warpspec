@@ -218,7 +218,8 @@ pub enum Run {
 }
 
 /// One model's class; see the module docs
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Class {
     Match,
     ExpectedUnsupported,
@@ -484,8 +485,9 @@ struct WarpspecError {
 /// The `result` of a `warpspec check` report, as `Verdict::label` names it. `built`,
 /// `paused` and a simulation's `ok` are no verdict of an exhaustive check, so they are not
 /// among them
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WarpspecResult {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WarpspecResult {
     Ok,
     Violation,
     Deadlock,
@@ -520,7 +522,7 @@ impl WarpspecResult {
     /// a POSTCONDITION's 10 and TLC's 12 and 13 for a violation; for an error, TLC's code for
     /// what raised it, or warpspec's refusal exit 1 where the class of an invariant's error is
     /// unsettled; for a stop, 150 for a spec and 151 for a cfg TLC rejects too, else 1
-    fn exits(self) -> &'static [i32] {
+    pub(super) fn exits(self) -> &'static [i32] {
         match self {
             Self::Ok => &[0],
             Self::Violation => &[10, 12, 13, 255],
@@ -727,6 +729,11 @@ fn judge(was: Option<Recorded>, now: Class, detail: &str) -> Judged {
         (None | Some(Recorded::Timeout), Class::ExpectedUnsupported)
         | (None | Some(Recorded::ExpectedUnsupported), Class::Timeout) => Changed(moved),
     }
+}
+
+/// Apply the same baseline rules to a saved model result
+pub(super) fn regression(was: Recorded, now: Class) -> bool {
+    matches!(judge(Some(was), now, ""), Judged::Failed(_))
 }
 
 /// The gate over `rows` against `baseline`

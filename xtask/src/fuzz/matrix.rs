@@ -210,6 +210,7 @@ impl AggregateArgs {
 
 /// One disagreement or fault captured with its reproducer location
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BugRecord {
     pub hash: String,
     pub shard_index: u32,
@@ -228,6 +229,7 @@ pub struct BugRecord {
 
 /// Structured summary written by one shard (`shard-summary.json`)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShardSummary {
     pub shard_index: u32,
     pub shard_count: u32,
@@ -257,7 +259,6 @@ pub struct ShardSummary {
     pub tlc_rejected: usize,
     /// Disagreements on TLC-rejected entries other than TLC's benign pre-search rejection of a
     /// constantly-FALSE invariant or property (e.g., warpspec passing when TLC rejected).
-    #[serde(default)]
     pub tlc_rejected_soundness_disagree: usize,
     pub disagree: usize,
     pub disagree_by_triage: BTreeMap<String, usize>,
@@ -270,6 +271,7 @@ pub struct ShardSummary {
 
 /// Aggregated summary across all shards (`aggregate-summary.json`)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AggregateSummary {
     pub fuzztla_ref: String,
     pub shards_expected: u32,
@@ -340,9 +342,44 @@ pub fn terminal(class: &Class) -> Terminal {
 }
 
 impl ShardSummary {
+    /// Require one class per entry and a consistent TLC-valid subset
+    pub(crate) fn complete_counts(&self) -> bool {
+        let sum =
+            |map: &BTreeMap<String, usize>| map.values().try_fold(0usize, |n, &v| n.checked_add(v));
+        let Some(refused) = sum(&self.refused) else {
+            return false;
+        };
+        let classes = [
+            (self.agree, self.tlc_valid_agree),
+            (refused, self.tlc_valid_refused),
+            (
+                self.encoding_unconfirmed,
+                self.tlc_valid_encoding_unconfirmed,
+            ),
+            (self.timeout, self.tlc_valid_timeout),
+            (self.tlc_inconclusive, 0),
+            (self.disagree, self.tlc_valid_disagree),
+            (self.fault, self.tlc_valid_fault),
+            (self.unchecked, self.tlc_valid_unchecked),
+        ];
+        classes.iter().all(|(all, valid)| valid <= all)
+            && classes
+                .iter()
+                .try_fold(0usize, |n, &(all, _)| n.checked_add(all))
+                == Some(self.entries)
+            && classes.iter().map(|&(_, valid)| valid).sum::<usize>() == self.tlc_valid_entries
+            && self.tlc_rejected <= self.entries - self.tlc_valid_entries
+            && self.tlc_rejected_soundness_disagree <= self.tlc_rejected
+            && sum(&self.agree_by_basis) == Some(self.agree)
+            && sum(&self.disagree_by_triage) == Some(self.disagree)
+            && sum(&self.tlc_valid_disagree_by_triage) == Some(self.tlc_valid_disagree)
+            && self.candidate_bugs == self.disagree + self.fault
+            && self.bugs.len() == self.candidate_bugs
+    }
+
     /// How the shard's comparisons disagree with its per-class TLC-valid counts, if they do.
     /// A summary [`summarize_entries`] wrote never does
-    fn inconsistency(&self) -> Option<String> {
+    pub(crate) fn inconsistency(&self) -> Option<String> {
         let c = &self.comparisons;
         let as_u64 = |n: usize| n as u64;
         let pairs = [
@@ -874,17 +911,66 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         fs::create_dir_all(repros_dir)?;
     }
 
-    let threshold = args.threshold();
+    let mut shards = Vec::with_capacity(by_index.len());
+    for (shard_dir, mut shard) in by_index.into_values() {
+        for bug in &mut shard.bugs {
+            if let (Some(repros_dir), Some(rel_dir)) = (&args.repros_dir, &bug.dir) {
+                let src = shard_dir.join(rel_dir);
+                if src.is_dir() {
+                    let short = &bug.hash[..bug.hash.len().min(12)];
+                    let dest_name = format!("shard-{}-{short}", shard.shard_index);
+                    let dest = repros_dir.join(&dest_name);
+                    if dest.exists() {
+                        fs::remove_dir_all(&dest)?;
+                    }
+                    copy_dir_all(&src, &dest)?;
+                    bug.dir = Some(dest_name);
+                }
+            }
+        }
+        shards.push(shard);
+    }
+    let agg = combine(
+        fuzztla_ref,
+        expected,
+        missing_shards,
+        args.threshold(),
+        shards,
+    );
+
+    if let Some(parent) = args.out_json.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&args.out_json, serde_json::to_string_pretty(&agg)? + "\n")
+        .wrap_err_with(|| format!("write {}", args.out_json.display()))?;
+
+    let md = render_markdown(&agg);
+    if let Some(parent) = args.out_markdown.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&args.out_markdown, md)
+        .wrap_err_with(|| format!("write {}", args.out_markdown.display()))?;
+
+    Ok(agg)
+}
+
+/// Derive the aggregate from the shard results for both publication and verification
+pub(crate) fn combine(
+    fuzztla_ref: String,
+    expected: u32,
+    missing_shards: Vec<u32>,
+    threshold: Threshold,
+    shards: Vec<ShardSummary>,
+) -> AggregateSummary {
     let mut agg = AggregateSummary {
         fuzztla_ref,
         threshold: Some(threshold),
         shards_expected: expected,
-        shards_found: by_index.len() as u32,
+        shards_found: u32::try_from(shards.len()).expect("shards are indexed by the plan"),
         missing_shards,
         ..AggregateSummary::default()
     };
-
-    for (shard_dir, mut shard) in by_index.into_values() {
+    for shard in shards {
         agg.total_entries += shard.entries;
         agg.comparisons.merge(&shard.comparisons);
         agg.tlc_valid_entries += shard.tlc_valid_entries;
@@ -921,20 +1007,7 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
                 .or_default() += v;
         }
 
-        for bug in &mut shard.bugs {
-            if let (Some(repros_dir), Some(rel_dir)) = (&args.repros_dir, &bug.dir) {
-                let src = shard_dir.join(rel_dir);
-                if src.is_dir() {
-                    let short = &bug.hash[..bug.hash.len().min(12)];
-                    let dest_name = format!("shard-{}-{short}", shard.shard_index);
-                    let dest = repros_dir.join(&dest_name);
-                    if dest.exists() {
-                        fs::remove_dir_all(&dest)?;
-                    }
-                    copy_dir_all(&src, &dest)?;
-                    bug.dir = Some(dest_name);
-                }
-            }
+        for bug in &shard.bugs {
             if bug.tlc_valid {
                 agg.tlc_valid_bugs.push(bug.clone());
             }
@@ -947,20 +1020,7 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
     agg.failures = failures(&agg);
     agg.passed = agg.failures.is_empty();
 
-    if let Some(parent) = args.out_json.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&args.out_json, serde_json::to_string_pretty(&agg)? + "\n")
-        .wrap_err_with(|| format!("write {}", args.out_json.display()))?;
-
-    let md = render_markdown(&agg);
-    if let Some(parent) = args.out_markdown.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&args.out_markdown, md)
-        .wrap_err_with(|| format!("write {}", args.out_markdown.display()))?;
-
-    Ok(agg)
+    agg
 }
 
 /// Why `agg` fails, from its merged counts and comparisons

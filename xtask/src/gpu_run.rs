@@ -8,7 +8,7 @@
 //! host's args-only mode (`TLAGPU_ARGS_ONLY`: parse and validate, then exit), so a command
 //! line the host refuses fails here rather than after the queue has handed over the GPU. In
 //! it, host calls are logged and always succeed so every branch runs, nvidia-smi only
-//! queries, compute-sanitizer and ncu check their own flags on /bin/true (once per distinct
+//! queries, compute-sanitizer and ncu check their own flags on /usr/bin/true (once per distinct
 //! set) before the host command they wrap, outputs go to a scratch directory, and the gates
 //! and summaries see empty outputs, so their results are ignored
 
@@ -809,7 +809,7 @@ impl Suite<'_> {
 
     /// Runs a GPU tool (compute-sanitizer, ncu) wrapping the host, both outputs into
     /// `path`; returns whether it succeeded. In the dry pass the tool checks its flags on
-    /// /bin/true once per distinct set and the host command runs as any other
+    /// /usr/bin/true once per distinct set and the host command runs as any other
     fn tool(&mut self, tool: &str, opts: &[String], a: &[String], path: &Path) -> Result<bool> {
         Ok(self.tool_code(tool, opts, a, path)? == Some(0))
     }
@@ -829,11 +829,11 @@ impl Suite<'_> {
                 d.tools.push(key.clone());
                 let mut cmd = Command::new(tool);
                 if tool == "compute-sanitizer" {
-                    // /bin/true makes no CUDA call, which compute-sanitizer otherwise reports as an error
+                    // /usr/bin/true makes no CUDA call, which compute-sanitizer otherwise reports as an error
                     cmd.args(["--require-cuda-init", "no"]);
                 }
 
-                cmd.args(opts).arg("/bin/true");
+                cmd.args(opts).arg("/usr/bin/true");
                 match merged_now(&mut cmd) {
                     Ok((status, msg)) if !status.success() => d.refused.push(format!(
                         "refused: {key}\n  exit {}: {}",

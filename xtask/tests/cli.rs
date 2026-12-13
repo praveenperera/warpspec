@@ -412,7 +412,7 @@ printf '{"spec": "%s", "distinct": %s, "generated_all": %s, "generated_in_model"
 
 /// A compute-sanitizer that runs the program it wraps, appends its own flags to
 /// `$FAKE_SANITIZER_LOG`, and reports a finding (exit 9) under the `--tool` named by
-/// `$FAKE_SANITIZER_FAIL` once the program is not the dry pass's `/bin/true`
+/// `$FAKE_SANITIZER_FAIL` once the program is not the dry pass's `/usr/bin/true`
 const FAKE_SANITIZER: &str = r#"#!/bin/sh
 tool=memcheck
 prev=
@@ -427,7 +427,7 @@ while [ $# -gt 0 ] && case "$1" in */*) false;; *) true;; esac; do shift; done
 [ $# -eq 0 ] && exit 0
 "$@"
 rc=$?
-if [ "$tool" = "${FAKE_SANITIZER_FAIL:-}" ] && [ "$1" != /bin/true ]; then
+if [ "$tool" = "${FAKE_SANITIZER_FAIL:-}" ] && [ "$1" != /usr/bin/true ]; then
   echo "========= ERROR SUMMARY: 1 error"
   exit 9
 fi
@@ -674,7 +674,7 @@ fn gpu_suite_fails_gencheck_on_a_sanitizer_finding() {
     let log = fs::read_to_string(&log).unwrap();
     for tool in ["memcheck", "racecheck", "synccheck"] {
         let flags = format!("--tool {tool} --error-exitcode 9 \n");
-        // 2 variants x 2 models, and the dry pass's one check of the flags on /bin/true
+        // 2 variants x 2 models, and the dry pass's one check of the flags on /usr/bin/true
         assert_eq!(log.matches(&flags).count(), 4 + 1, "{tool}: {log}");
         let dry = format!("--require-cuda-init no {flags}");
         assert_eq!(log.matches(&dry).count(), 1, "{tool}: {log}");

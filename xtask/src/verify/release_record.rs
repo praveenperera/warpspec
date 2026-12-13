@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The only record layout this module reads and writes
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The release asset listing every archive's SHA-256, as `warpspec upgrade` reads it
 pub const SUMS_FILE: &str = "SHA256SUMS.txt";
@@ -38,6 +38,17 @@ pub const SIDECAR_SUFFIX: &str = ".sha256";
 
 // scripts/ci_tests.py partitions the release audit into exactly 18 jobs
 const AUDIT_SHARDS: u32 = 18;
+#[derive(Deserialize)]
+struct TestInventory {
+    cross_product: Vec<String>,
+    audits: Vec<[AuditTests; AUDIT_SHARDS as usize]>,
+}
+
+#[derive(Deserialize)]
+struct AuditTests {
+    passed: u64,
+    tests_sha256: Sha256Digest,
+}
 
 // serde's derived structs also accept positional arrays; require a map before
 // forwarding to the derived reader, preserving duplicate keys for it to reject
@@ -72,9 +83,9 @@ json_objects!(
     WorkflowRun,
     ShardResult,
     RawShardInventory,
-    ComparisonCounts,
-    Comparisons,
     HardwareCheck,
+    GpuCheck,
+    HardwareChecks,
     ReleaseEvidence,
     ReleaseRecord
 );
@@ -571,6 +582,8 @@ impl fmt::Display for ShardStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ShardResult {
+    pub commit_sha: CommitSha,
+    pub tests_sha256: Sha256Digest,
     pub index: u32,
     pub passed: u64,
     pub failed: u64,
@@ -650,24 +663,8 @@ impl From<ShardInventory> for RawShardInventory {
     }
 }
 
-/// One suite's comparison against TLC. Only `matched` and `mismatched` were compared; the
-/// compared count is derived from them, never stored
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(remote = "Self", deny_unknown_fields)]
-pub struct ComparisonCounts {
-    pub matched: u64,
-    pub mismatched: u64,
-    pub refused: u64,
-    pub timed_out: u64,
-    pub harness_error: u64,
-}
-
-impl ComparisonCounts {
-    /// The cases warpspec and TLC both decided, so a verdict could be compared
-    pub fn compared(&self) -> u64 {
-        self.matched.saturating_add(self.mismatched)
-    }
-}
+mod summaries;
+use summaries::Summaries;
 
 /// A comparison suite a release must report
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -726,34 +723,14 @@ impl FromStr for ComparisonSuite {
     }
 }
 
-/// Every comparison suite's counts; a record missing one does not parse
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(remote = "Self", deny_unknown_fields)]
-pub struct Comparisons {
-    pub tlc_suite: ComparisonCounts,
-    pub fuzz_diff: ComparisonCounts,
-    pub fuzztla: ComparisonCounts,
-    pub cross_product: ComparisonCounts,
-}
-
-impl Comparisons {
-    /// Each suite with its counts
-    pub fn iter(&self) -> [(ComparisonSuite, &ComparisonCounts); 4] {
-        [
-            (ComparisonSuite::TlcSuite, &self.tlc_suite),
-            (ComparisonSuite::FuzzDiff, &self.fuzz_diff),
-            (ComparisonSuite::Fuzztla, &self.fuzztla),
-            (ComparisonSuite::CrossProduct, &self.cross_product),
-        ]
-    }
-}
-
 /// A check that runs on dedicated hardware through the queue rather than in GitHub Actions
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareCheckName {
-    /// The CUDA verification bundle on an RTX 5090
-    CudaRtx5090,
+    /// CUDA with directly emitted PTX
+    DirectPtx,
+    /// CUDA with runtime compilation
+    Nvrtc,
     /// The Metal backend on macOS
     MetalMacos,
     /// The single release binary on a machine without cargo
@@ -762,20 +739,11 @@ pub enum HardwareCheckName {
     PerfRss,
 }
 
-impl HardwareCheckName {
-    /// Every check a release needs
-    pub const ALL: [Self; 4] = [
-        Self::CudaRtx5090,
-        Self::MetalMacos,
-        Self::CargoLessSmoke,
-        Self::PerfRss,
-    ];
-}
-
 impl fmt::Display for HardwareCheckName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::CudaRtx5090 => "cuda_rtx5090",
+            Self::DirectPtx => "direct_ptx",
+            Self::Nvrtc => "nvrtc",
             Self::MetalMacos => "metal_macos",
             Self::CargoLessSmoke => "cargo_less_smoke",
             Self::PerfRss => "perf_rss",
@@ -783,12 +751,37 @@ impl fmt::Display for HardwareCheckName {
     }
 }
 
-/// One hardware check's result on one commit
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Passed,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
-pub struct HardwareCheck {
-    pub commit_sha: CommitSha,
-    pub passed: bool,
+struct HardwareCheck {
+    check: HardwareCheckName,
+    commit_sha: CommitSha,
+    status: Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct GpuCheck {
+    run: HardwareCheck,
+    table_full_error: Label,
+    elapsed_ms: NonZeroU64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct HardwareChecks {
+    direct_ptx: GpuCheck,
+    nvrtc: GpuCheck,
+    metal_macos: GpuCheck,
+    cargo_less_smoke: HardwareCheck,
+    perf_rss: HardwareCheck,
 }
 
 /// Everything a record holds besides what `generate` derives itself: the version, commit,
@@ -797,13 +790,10 @@ pub struct HardwareCheck {
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ReleaseEvidence {
     pub tlc_version: Label,
-    #[serde(deserialize_with = "unique_map")]
-    pub corpus_revisions: BTreeMap<Label, CommitSha>,
     pub workflows: WorkflowRuns,
     pub soundness_audit: ShardInventory,
-    pub comparisons: Comparisons,
-    #[serde(deserialize_with = "unique_map")]
-    pub hardware_checks: BTreeMap<HardwareCheckName, HardwareCheck>,
+    summaries: Summaries,
+    hardware_checks: HardwareChecks,
 }
 
 /// A release record, parsed: every field present, well formed and free of duplicates. Whether
@@ -816,14 +806,11 @@ pub struct ReleaseRecord {
     pub commit_sha: CommitSha,
     pub created_at_utc: UtcTimestamp,
     pub tlc_version: Label,
-    #[serde(deserialize_with = "unique_map")]
-    pub corpus_revisions: BTreeMap<Label, CommitSha>,
     pub archives: Archives,
     pub workflows: WorkflowRuns,
     pub soundness_audit: ShardInventory,
-    pub comparisons: Comparisons,
-    #[serde(deserialize_with = "unique_map")]
-    pub hardware_checks: BTreeMap<HardwareCheckName, HardwareCheck>,
+    summaries: Summaries,
+    hardware_checks: HardwareChecks,
 }
 
 impl ReleaseRecord {
@@ -843,6 +830,7 @@ impl ReleaseRecord {
 /// The release a record must describe
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Expected {
+    pub previous: CommitSha,
     pub commit: CommitSha,
     pub version: Version,
 }
@@ -856,18 +844,14 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// The release gate: [`DEFAULT_REQUIRED_WORKFLOWS`], and at least one compared case in
-    /// every comparison suite
+    /// Require every workflow and enforce the minimum for each suite
     pub fn release() -> Self {
         Self {
             required_workflows: DEFAULT_REQUIRED_WORKFLOWS
                 .iter()
-                .map(|n| n.parse().expect("the default workflow names parse"))
+                .map(|n| n.parse().expect("workflow name"))
                 .collect(),
-            min_compared: ComparisonSuite::ALL
-                .into_iter()
-                .map(|s| (s, NonZeroU64::MIN))
-                .collect(),
+            min_compared: BTreeMap::new(),
         }
     }
 
@@ -888,11 +872,15 @@ impl Policy {
     }
 
     fn min_compared(&self, suite: ComparisonSuite) -> u64 {
+        let floor = match suite {
+            ComparisonSuite::TlcSuite => 324,
+            ComparisonSuite::FuzzDiff => 1000,
+            ComparisonSuite::Fuzztla => 100,
+            ComparisonSuite::CrossProduct => 12,
+        };
         self.min_compared
             .get(&suite)
-            .copied()
-            .unwrap_or(NonZeroU64::MIN)
-            .get()
+            .map_or(floor, |n| floor.max(n.get()))
     }
 }
 
@@ -979,24 +967,16 @@ pub enum Violation {
         status: ShardStatus,
         failed: u64,
     },
-    ShardRanNothing {
+    ShardUnderCovered {
         index: u32,
     },
-    ComparisonMismatched {
-        suite: ComparisonSuite,
-        mismatched: u64,
-    },
-    ComparisonHarnessError {
-        suite: ComparisonSuite,
-        harness_error: u64,
+    InvalidSummary {
+        detail: String,
     },
     ComparisonTooFew {
         suite: ComparisonSuite,
         compared: u64,
         min_compared: u64,
-    },
-    HardwareMissing {
-        check: HardwareCheckName,
     },
     HardwareStale {
         check: HardwareCheckName,
@@ -1108,19 +1088,11 @@ impl fmt::Display for Violation {
                 f,
                 "soundness-audit shard {index} is {status} with {failed} failed tests"
             ),
-            Self::ShardRanNothing { index } => {
-                write!(
-                    f,
-                    "soundness-audit shard {index} passed without running a test"
-                )
-            }
-            Self::ComparisonMismatched { suite, mismatched } => {
-                write!(f, "{suite} has {mismatched} verdicts that differ from TLC")
-            }
-            Self::ComparisonHarnessError {
-                suite,
-                harness_error,
-            } => write!(f, "{suite} has {harness_error} harness errors"),
+            Self::ShardUnderCovered { index } => write!(
+                f,
+                "unexpected test inventory or commit for soundness-audit shard {index}"
+            ),
+            Self::InvalidSummary { detail } => f.write_str(detail),
             Self::ComparisonTooFew {
                 suite,
                 compared,
@@ -1129,9 +1101,6 @@ impl fmt::Display for Violation {
                 f,
                 "{suite} compared {compared} cases with TLC, fewer than the {min_compared} required"
             ),
-            Self::HardwareMissing { check } => {
-                write!(f, "the hardware check {check} has no recorded result")
-            }
             Self::HardwareStale {
                 check,
                 commit_sha,
@@ -1265,7 +1234,10 @@ fn check_policy(
         }
     }
 
+    let inventory: TestInventory =
+        serde_json::from_str(include_str!("../../../results/release-inventory.json"))?;
     let audit = &record.soundness_audit;
+    let mut platforms: Vec<_> = inventory.audits.iter().collect();
     for index in 1..=audit.total_shards().get() {
         match audit.shard(index) {
             None => out.push(Violation::ShardMissing {
@@ -1277,49 +1249,50 @@ fn check_policy(
                 status: s.status,
                 failed: s.failed,
             }),
-            Some(s) if s.passed == 0 => out.push(Violation::ShardRanNothing { index }),
-            Some(_) => {}
-        }
-    }
-
-    for (suite, counts) in record.comparisons.iter() {
-        if counts.mismatched > 0 {
-            out.push(Violation::ComparisonMismatched {
-                suite,
-                mismatched: counts.mismatched,
-            });
-        }
-        if counts.harness_error > 0 {
-            out.push(Violation::ComparisonHarnessError {
-                suite,
-                harness_error: counts.harness_error,
-            });
-        }
-        let min_compared = policy.min_compared(suite);
-        if counts.compared() < min_compared {
-            out.push(Violation::ComparisonTooFew {
-                suite,
-                compared: counts.compared(),
-                min_compared,
-            });
-        }
-    }
-
-    for check in HardwareCheckName::ALL {
-        match record.hardware_checks.get(&check) {
-            None => out.push(Violation::HardwareMissing { check }),
-            Some(h) => {
-                if h.commit_sha != expected.commit {
-                    out.push(Violation::HardwareStale {
-                        check,
-                        commit_sha: h.commit_sha.clone(),
-                        expected: expected.commit.clone(),
-                    });
-                }
-                if !h.passed {
-                    out.push(Violation::HardwareFailed { check });
+            Some(s) => {
+                let matches = |platform: &&[AuditTests; AUDIT_SHARDS as usize]| {
+                    let tests = &platform[index as usize - 1];
+                    tests.passed == s.passed && tests.tests_sha256 == s.tests_sha256
+                };
+                if s.commit_sha != record.summaries.candidate || !platforms.iter().any(matches) {
+                    out.push(Violation::ShardUnderCovered { index });
+                } else {
+                    platforms.retain(matches);
                 }
             }
+        }
+    }
+
+    record
+        .summaries
+        .check(expected, policy, &record.workflows, &inventory, out)?;
+    use HardwareCheckName::*;
+    let h = &record.hardware_checks;
+    for (check, gpu) in [
+        (DirectPtx, &h.direct_ptx),
+        (Nvrtc, &h.nvrtc),
+        (MetalMacos, &h.metal_macos),
+    ] {
+        if gpu.table_full_error.as_str() != "ERR_TABLE_FULL" || gpu.elapsed_ms.get() >= 15_000 {
+            out.push(Violation::HardwareFailed { check });
+        }
+    }
+    for (check, run) in [
+        (DirectPtx, &h.direct_ptx.run),
+        (Nvrtc, &h.nvrtc.run),
+        (MetalMacos, &h.metal_macos.run),
+        (CargoLessSmoke, &h.cargo_less_smoke),
+        (PerfRss, &h.perf_rss),
+    ] {
+        if run.commit_sha != expected.commit {
+            out.push(Violation::HardwareStale {
+                check,
+                commit_sha: run.commit_sha.clone(),
+                expected: expected.commit.clone(),
+            });
+        }
+        if run.check != check || run.status != Status::Passed {
+            out.push(Violation::HardwareFailed { check });
         }
     }
     Ok(())
@@ -1551,11 +1524,10 @@ pub fn assemble(
         commit_sha: expected.commit.clone(),
         created_at_utc,
         tlc_version: evidence.tlc_version,
-        corpus_revisions: evidence.corpus_revisions,
         archives: hash_archives(archives_dir)?,
         workflows: evidence.workflows,
         soundness_audit: evidence.soundness_audit,
-        comparisons: evidence.comparisons,
+        summaries: evidence.summaries,
         hardware_checks: evidence.hardware_checks,
     })
 }
@@ -1767,6 +1739,10 @@ pub fn verify_file(opts: &VerifyOpts) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    mod fixture {
+        use crate as xtask;
+        include!("../../tests/fixtures/release.rs");
+    }
     use super::*;
 
     use serde_json::{Value, json};
@@ -1788,50 +1764,21 @@ mod tests {
 
     fn expected() -> Expected {
         Expected {
+            previous: fixture::PREVIOUS.parse().unwrap(),
             commit: COMMIT.parse().unwrap(),
             version: "0.5.0".parse().unwrap(),
         }
     }
 
-    fn counts(matched: u64) -> Value {
-        json!({"matched": matched, "mismatched": 0, "refused": 2, "timed_out": 1, "harness_error": 0})
-    }
-
     fn evidence() -> Value {
-        json!({
-            "tlc_version": "2.20",
-            "corpus_revisions": {"tlaplus/Examples": OTHER},
-            "workflows": [
-                {"name": "CI", "run_id": 11, "attempt": 1, "head_sha": COMMIT, "conclusion": "success"},
-                {"name": "Soundness audit", "run_id": 12, "attempt": 2, "head_sha": COMMIT, "conclusion": "success"},
-                {"name": "FuzzTLA stock matrix", "run_id": 13, "attempt": 1, "head_sha": COMMIT, "conclusion": "success"}
-            ],
-            "soundness_audit": {
-                "total_shards": AUDIT_SHARDS,
-                "shards": (1..=AUDIT_SHARDS).map(|index| json!({
-                    "index": index, "passed": 40, "failed": 0, "status": "passed"
-                })).collect::<Vec<_>>()
-            },
-            "comparisons": {
-                "tlc_suite": counts(300),
-                "fuzz_diff": counts(5000),
-                "fuzztla": counts(900),
-                "cross_product": counts(120)
-            },
-            "hardware_checks": {
-                "cuda_rtx5090": {"commit_sha": COMMIT, "passed": true},
-                "metal_macos": {"commit_sha": COMMIT, "passed": true},
-                "cargo_less_smoke": {"commit_sha": COMMIT, "passed": true},
-                "perf_rss": {"commit_sha": COMMIT, "passed": true}
-            }
-        })
+        fixture::evidence(COMMIT, fixture::shards(COMMIT))
     }
 
     /// A good record's JSON, with archives hashed from the given bytes
     fn record_json(archives: &[(&str, &[u8])]) -> Value {
         let mut v = evidence();
         let obj = v.as_object_mut().unwrap();
-        obj.insert("schema_version".into(), json!(1));
+        obj.insert("schema_version".into(), json!(SCHEMA_VERSION));
         obj.insert("version".into(), json!("0.5.0"));
         obj.insert("commit_sha".into(), json!(COMMIT));
         obj.insert("created_at_utc".into(), json!("2026-12-12T18:30:00Z"));
@@ -1884,7 +1831,7 @@ mod tests {
         );
         let again = ReleaseRecord::parse(&serde_json::to_string(&record).unwrap()).unwrap();
         assert_eq!(again, record);
-        assert_eq!(record.comparisons.tlc_suite.compared(), 300);
+        assert_eq!(record.schema_version, SchemaVersion);
     }
 
     #[test]
@@ -1984,7 +1931,7 @@ mod tests {
     fn missing_skipped_and_failed_shards_are_rejected() {
         let mut v = good();
         let shards = v["soundness_audit"]["shards"].as_array_mut().unwrap();
-        shards[2] = json!({"index": 3, "passed": 0, "failed": 0, "status": "skipped"});
+        shards[2]["status"] = json!("skipped");
         shards.remove(1);
         assert_eq!(
             violations(&v),
@@ -2003,7 +1950,8 @@ mod tests {
 
         let mut v = good();
         let shards = &mut v["soundness_audit"]["shards"];
-        shards[0] = json!({"index": 1, "passed": 38, "failed": 2, "status": "failed"});
+        shards[0]["failed"] = json!(2);
+        shards[0]["status"] = json!("failed");
         shards[1]["passed"] = json!(0);
         shards[2]["status"] = json!("cancelled");
         assert_eq!(
@@ -2014,7 +1962,7 @@ mod tests {
                     status: ShardStatus::Failed,
                     failed: 2
                 },
-                Violation::ShardRanNothing { index: 2 },
+                Violation::ShardUnderCovered { index: 2 },
                 Violation::ShardNotPassed {
                     index: 3,
                     status: ShardStatus::Cancelled,
@@ -2026,8 +1974,7 @@ mod tests {
 
     #[test]
     fn duplicate_out_of_range_and_contradictory_shards_do_not_parse() {
-        let shard =
-            |index: u32| json!({"index": index, "passed": 1, "failed": 0, "status": "passed"});
+        let shard = |index: u32| json!({"commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": index, "passed": 1, "failed": 0, "status": "passed"});
         let cases = [
             (
                 json!([shard(1), shard(1), shard(2)]),
@@ -2042,11 +1989,11 @@ mod tests {
                 "shard 19 is outside 1..=18",
             ),
             (
-                json!([{"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
+                json!([{"commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
                 "marked passed with 3 failed",
             ),
             (
-                json!([{"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
+                json!([{"commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
                 "unknown variant `flaky`",
             ),
         ];
@@ -2156,7 +2103,7 @@ mod tests {
     #[test]
     fn positional_arrays_cannot_replace_named_evidence() {
         for (pointer, array) in [
-            ("/comparisons/tlc_suite", json!([300, 0, 0, 0, 0])),
+            ("/summaries/tlc_suite", json!([300, 0, 0, 0, 0])),
             ("/workflows/0", json!(["CI", 11, 1, COMMIT, "success"])),
             ("/hardware_checks/metal_macos", json!([COMMIT, true])),
             ("/soundness_audit/shards/0", json!([1, 40, 0, "passed"])),
@@ -2169,107 +2116,227 @@ mod tests {
     }
 
     #[test]
-    fn mismatches_harness_errors_and_empty_comparisons_are_rejected() {
+    fn incomplete_or_contradictory_summaries_fail() {
+        for (path, bad) in [
+            ("/summaries/candidate", json!(OTHER)),
+            ("/summaries/tlc_suite/revision", json!(OTHER)),
+            ("/summaries/corpus/examples", json!(OTHER)),
+            ("/summaries/corpus/previous", json!(OTHER)),
+            ("/summaries/corpus/jit", json!({})),
+            ("/summaries/fuzz_diff/0/specs", json!(1)),
+            (
+                "/summaries/fuzz_diff/0/per_check/jit/actual_backend",
+                json!({"rustc":100}),
+            ),
+            (
+                "/summaries/fuzz_diff/0/per_check/cold_auto/cache",
+                json!({"reused":100}),
+            ),
+            ("/summaries/fuzztla/shards/0/seed", json!(2)),
+            ("/summaries/fuzztla/total_fault", json!(1)),
+            ("/summaries/cross_product/tests", json!(["packed_on_jit"])),
+            ("/summaries/cross_product/commit_sha", json!(OTHER)),
+            ("/summaries/fuzz_diff/0/commit_sha", json!(OTHER)),
+            ("/summaries/tlc_suite/commit_sha", json!(OTHER)),
+            ("/summaries/matrix_run_id", json!(11)),
+            ("/soundness_audit/shards/0/commit_sha", json!(OTHER)),
+            (
+                "/soundness_audit/shards/0/tests_sha256",
+                json!("f".repeat(64)),
+            ),
+            ("/soundness_audit/shards/0/passed", json!(1)),
+        ] {
+            let mut v = good();
+            set(&mut v, path, bad);
+            assert!(!violations(&v).is_empty(), "{path}");
+        }
+        for key in ["jit", "interp", "cold_auto", "bfs"] {
+            let mut v = good();
+            v["summaries"]["fuzz_diff"][0]["per_check"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            assert!(!violations(&v).is_empty(), "{key}");
+        }
         let mut v = good();
-        set(
-            &mut v,
-            "/comparisons/tlc_suite",
-            json!({"matched": 0, "mismatched": 0, "refused": 50, "timed_out": 4, "harness_error": 0}),
-        );
-        set(&mut v, "/comparisons/fuzz_diff/mismatched", json!(1));
-        set(&mut v, "/comparisons/cross_product/harness_error", json!(2));
-        assert_eq!(
-            violations(&v),
-            [
-                Violation::ComparisonTooFew {
-                    suite: ComparisonSuite::TlcSuite,
-                    compared: 0,
-                    min_compared: 1
-                },
-                Violation::ComparisonMismatched {
-                    suite: ComparisonSuite::FuzzDiff,
-                    mismatched: 1
-                },
-                Violation::ComparisonHarnessError {
-                    suite: ComparisonSuite::CrossProduct,
-                    harness_error: 2
-                },
-            ]
-        );
+        v["summaries"]["fuzz_diff"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["template"] != "temporal");
+        assert!(!violations(&v).is_empty());
+        let mut v = good();
+        v["summaries"]["fuzz_diff"][0]["comparisons"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mismatched");
+        assert!(parse(&v).is_err());
+    }
 
+    #[test]
+    fn stock_totals_cannot_hide_an_inconsistent_shard() {
+        let mut v = good();
+        let stock = &mut v["summaries"]["fuzztla"];
+        stock["shards"][0]["timeout"] = json!(1);
+        stock["total_timeout"] = json!(1);
+        assert!(matches!(
+            violations(&v).as_slice(),
+            [Violation::InvalidSummary { .. }]
+        ));
+    }
+
+    #[test]
+    fn baseline_matches_cannot_be_replaced_by_other_matches() {
+        let mut v = good();
+        let models = v["summaries"]["tlc_suite"]["models"]
+            .as_object_mut()
+            .unwrap();
+        let baseline = crate::verify::tlc_suite::parse_baseline(include_str!(
+            "../../../results/tlc-suite/baseline.tsv"
+        ))
+        .unwrap();
+        let name = baseline
+            .models
+            .iter()
+            .find(|(_, b)| b.class == crate::verify::tlc_suite::Recorded::Match)
+            .unwrap()
+            .0;
+        models.values_mut().for_each(|v| *v = json!("match"));
+        models.insert(name.clone(), json!("timeout"));
+        assert!(matches!(
+            &violations(&v)[..],
+            [Violation::InvalidSummary { .. }]
+        ));
+        for (field, bad) in [
+            ("generated", json!(6)),
+            ("trace_sha256", json!("b".repeat(64))),
+            ("verdict", json!("deadlock")),
+        ] {
+            let mut v = good();
+            let pair = v["summaries"]["corpus"]["default"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap();
+            let answer = &mut pair["candidate"]["answer"];
+            if field == "generated" {
+                answer["totals"]["counts"][field] = bad;
+            } else {
+                answer[field] = bad;
+            }
+            assert!(!violations(&v).is_empty(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_corrected_answer_needs_tlcs_counts() {
+        let mut v = good();
+        let cfg = "specifications/transaction_commit/PaxosCommit.cfg";
+        v["summaries"]["corpus"]["jit"][cfg]["candidate"]["answer"]["totals"]["counts"] =
+            json!({"distinct":1321761,"generated":16959159,"depth":28});
+        assert_eq!(violations(&v), []);
+        v["summaries"]["corpus"]["jit"][cfg]["candidate"]["answer"]["totals"]["counts"]["depth"] =
+            json!(29);
+        assert!(matches!(
+            violations(&v).as_slice(),
+            [Violation::InvalidSummary { .. }]
+        ));
+        v["summaries"]["corpus"]["jit"][cfg]["candidate"] = json!("stopped");
+        assert!(matches!(
+            violations(&v).as_slice(),
+            [Violation::InvalidSummary { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_recorded_mismatch_cannot_hide_a_new_one() {
+        let mut v = good();
+        let models = &mut v["summaries"]["tlc_suite"]["models"];
+        assert_eq!(
+            models
+                .as_object()
+                .unwrap()
+                .values()
+                .filter(|v| **v == "mismatch")
+                .count(),
+            39
+        );
+        assert_eq!(models["AS/AS"], "expected_unsupported");
+        models["AS/AS"] = json!("mismatch");
+        assert!(matches!(
+            violations(&v).as_slice(),
+            [Violation::InvalidSummary { .. }]
+        ));
+    }
+
+    #[test]
+    fn one_real_comparison_among_refusals_is_not_coverage() {
+        use crate::fuzz::diff::coverage::{Tally, Terminal};
+        let mut v = good();
+        let campaign = &mut v["summaries"]["fuzz_diff"][0];
+        let row = &mut campaign["per_check"]["jit"];
+        let outcomes: Tally = std::iter::once(Terminal::Matched)
+            .chain(std::iter::repeat_n(Terminal::Refused, 99))
+            .collect();
+        row["outcomes"] = json!(outcomes);
+        row["matched_backend"] = json!({"jit":1});
+        row["threshold"] = json!({"min_compared":1,"min_coverage_pct":0});
+        let mut total = Tally::default();
+        for entry in campaign["per_check"].as_object().unwrap().values() {
+            total.merge(&serde_json::from_value(entry["outcomes"].clone()).unwrap());
+        }
+        campaign["comparisons"] = json!(total);
+        assert!(matches!(
+            violations(&v).as_slice(),
+            [Violation::InvalidSummary { .. }]
+        ));
+    }
+
+    #[test]
+    fn higher_bounds_cannot_be_lowered() {
         let record = parse(&good()).unwrap();
         let mut policy = Policy::release();
-        policy.raise_min_compared(ComparisonSuite::Fuzztla, NonZeroU64::new(1000).unwrap());
-        // a lower bound never weakens a higher one
-        policy.raise_min_compared(ComparisonSuite::Fuzztla, NonZeroU64::new(10).unwrap());
+        for n in [2000, 1] {
+            policy.raise_min_compared(ComparisonSuite::Fuzztla, NonZeroU64::new(n).unwrap());
+        }
         assert_eq!(
             verify(&record, &expected(), &policy, None)
                 .unwrap()
                 .violations(),
             [Violation::ComparisonTooFew {
                 suite: ComparisonSuite::Fuzztla,
-                compared: 900,
-                min_compared: 1000
+                compared: 1600,
+                min_compared: 2000
             }]
         );
     }
 
     #[test]
-    fn a_stored_compared_count_or_missing_suite_does_not_parse() {
+    fn hardware_requires_independent_current_bounded_runs() {
+        for key in ["direct_ptx", "nvrtc", "metal_macos"] {
+            let mut v = good();
+            v["hardware_checks"].as_object_mut().unwrap().remove(key);
+            assert!(parse(&v).is_err());
+            for (path, bad) in [
+                ("run/check", json!("perf_rss")),
+                ("run/commit_sha", json!(OTHER)),
+                ("run/status", json!("failed")),
+                ("table_full_error", json!("OTHER")),
+                ("elapsed_ms", json!(15000)),
+            ] {
+                let mut v = good();
+                set(&mut v, &format!("/hardware_checks/{key}/{path}"), bad);
+                assert!(!violations(&v).is_empty(), "{key}/{path}");
+            }
+        }
         let mut v = good();
-        v["comparisons"]["tlc_suite"]["compared"] = json!(300);
-        let err = parse(&v).unwrap_err();
-        assert!(err.contains("unknown field `compared`"), "{err}");
-        let mut v = good();
-        v["comparisons"].as_object_mut().unwrap().remove("fuzztla");
-        let err = parse(&v).unwrap_err();
-        assert!(err.contains("missing field `fuzztla`"), "{err}");
-    }
-
-    #[test]
-    fn missing_stale_and_failed_hardware_checks_are_rejected() {
-        let mut v = good();
-        v["hardware_checks"]
-            .as_object_mut()
-            .unwrap()
-            .remove("metal_macos");
-        set(
-            &mut v,
-            "/hardware_checks/cuda_rtx5090/commit_sha",
-            json!(OTHER),
-        );
-        set(&mut v, "/hardware_checks/perf_rss/passed", json!(false));
-        assert_eq!(
-            violations(&v),
-            [
-                Violation::HardwareStale {
-                    check: HardwareCheckName::CudaRtx5090,
-                    commit_sha: OTHER.parse().unwrap(),
-                    expected: COMMIT.parse().unwrap()
-                },
-                Violation::HardwareMissing {
-                    check: HardwareCheckName::MetalMacos
-                },
-                Violation::HardwareFailed {
-                    check: HardwareCheckName::PerfRss
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn unknown_or_repeated_hardware_checks_do_not_parse() {
-        let mut v = good();
-        v["hardware_checks"]["rocm"] = json!({"commit_sha": COMMIT, "passed": true});
-        assert!(parse(&v).unwrap_err().contains("unknown variant `rocm`"));
-
-        // serde_json keeps the last of two equal keys; the record refuses them instead
-        let text = good().to_string().replace(
-            "\"cuda_rtx5090\":{",
-            "\"cuda_rtx5090\":{\"commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"passed\":false},\"cuda_rtx5090\":{",
-        );
-        let err = ReleaseRecord::parse(&text).unwrap_err().to_string();
-        assert!(err.contains("duplicate key cuda_rtx5090"), "{err}");
+        v["hardware_checks"]["rocm"] = json!({});
+        assert!(parse(&v).is_err());
+        let text = good()
+            .to_string()
+            .replace("\"nvrtc\":{", "\"nvrtc\":{},\"nvrtc\":{");
+        assert!(ReleaseRecord::parse(&text).is_err());
     }
 
     #[test]
@@ -2292,11 +2359,10 @@ mod tests {
             "commit_sha",
             "created_at_utc",
             "tlc_version",
-            "corpus_revisions",
             "archives",
             "workflows",
             "soundness_audit",
-            "comparisons",
+            "summaries",
             "hardware_checks",
         ] {
             let mut v = good();
@@ -2309,7 +2375,7 @@ mod tests {
         }
 
         let bad = [
-            ("/schema_version", json!(2), "schema 1, not 2"),
+            ("/schema_version", json!(1), "schema 2, not 1"),
             ("/commit_sha", json!(COMMIT.to_uppercase()), "lowercase hex"),
             ("/commit_sha", json!(&COMMIT[..12]), "lowercase hex"),
             ("/version", json!("v0.5.0"), "no leading v"),
@@ -2631,6 +2697,7 @@ mod tests {
         let opts = VerifyOpts {
             record: path.clone(),
             expected: Expected {
+                previous: fixture::PREVIOUS.parse().unwrap(),
                 commit: OTHER.parse().unwrap(),
                 version: "0.5.0".parse().unwrap(),
             },
@@ -2643,7 +2710,7 @@ mod tests {
         assert_eq!(body["accepted"], json!(false));
         assert_eq!(body["violations"][0]["kind"], json!("commit_mismatch"));
         // every workflow and hardware check is also stale against the other commit
-        assert_eq!(body["violations"].as_array().unwrap().len(), 1 + 3 + 4);
+        assert_eq!(body["violations"].as_array().unwrap().len(), 1 + 3 + 1 + 5);
 
         fs::write(&path, "{\"schema_version\": 1").unwrap();
         let err = verify_file(&opts).unwrap_err();

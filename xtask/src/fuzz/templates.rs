@@ -54,7 +54,20 @@ use super::diff::Check;
 use super::spec::{MODULE, Rng};
 
 /// Which generator `fuzz diff` draws its specs from
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, ValueEnum)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    serde::Deserialize,
+    ValueEnum,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Template {
     /// The typed random generator ([`super::spec::generate`])
