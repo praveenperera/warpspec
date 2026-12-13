@@ -2,8 +2,10 @@
 //! variable of the old scripts still reads that variable
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
@@ -27,6 +29,10 @@ use crate::verify::bundle::{self, BuildOpts, MaxBytes};
 use crate::verify::compact::{self, CompactOpts, DirectHost, ModelSpec};
 use crate::verify::conformance::{self, ConformanceOpts, SuiteTarget};
 use crate::verify::pcal_parity;
+use crate::verify::release_record::{
+    self, CommitSha, ComparisonSuite, Expected, GenerateOpts, Label, Policy, UtcTimestamp,
+    VerifyOpts, Version,
+};
 use crate::verify::sanitizers::{self, SanitizerOpts, Sanitizers};
 use crate::verify::sany_parity::{self, ParityOpts};
 use crate::verify::stress::{self, StressOpts, ThreadList};
@@ -99,12 +105,16 @@ pub enum Cmd {
     /// Print the published crates in the order they go up to crates.io, one
     /// `<name> <version> <manifest>` line each
     PublishOrder,
-    /// Publish to crates.io, in publish order, every crate version it does not have yet
+    /// Publish to crates.io, in publish order, every crate version it does not have yet. Outside
+    /// GitHub Actions (`GITHUB_ACTIONS=true`) only `--dry-run` and `--allow-new` run: releases
+    /// publish through .github/workflows/release.yml's trusted publishing
     Publish {
         /// Only say what would be published
         #[arg(long)]
         dry_run: bool,
-        /// Publish crates crates.io does not have at all, which needs an account's token
+        /// Publish crates crates.io does not have at all, which needs an account's token. Outside
+        /// GitHub Actions it publishes only those: it refuses when any crate crates.io already
+        /// has lacks this version, since only the release workflow publishes existing crates
         #[arg(long)]
         allow_new: bool,
     },
@@ -263,6 +273,119 @@ pub enum VerifyCmd {
     /// The host's unit, chaos and spill tests under AddressSanitizer and ThreadSanitizer
     /// (needs a nightly toolchain with rust-src)
     Sanitizers(SanitizerArgs),
+    /// Generate or verify the release record that binds a candidate commit and version to its
+    /// archives, workflow runs, soundness-audit shards, TLC comparisons and hardware checks
+    #[command(subcommand)]
+    ReleaseRecord(ReleaseRecordCmd),
+}
+
+/// `cargo xtask verify release-record`
+#[derive(Debug, Subcommand)]
+pub enum ReleaseRecordCmd {
+    /// Write a record from an evidence file and the archives on disk, hashing their bytes, then
+    /// verify it; exits nonzero when it would be rejected
+    Generate(ReleaseRecordGenerateArgs),
+    /// Parse a record and check it against the release; exits nonzero listing every violation
+    Verify(ReleaseRecordVerifyArgs),
+}
+
+/// What a release record must show beyond the release gate's defaults; each flag only adds to
+/// what is required
+#[derive(Debug, Args)]
+pub struct ReleaseRecordPolicyArgs {
+    /// Also require a successful run of this workflow (by its `name:`) on the commit; CI,
+    /// Soundness audit and FuzzTLA stock matrix are always required. Repeatable
+    #[arg(long = "require-workflow", value_name = "NAME")]
+    pub require_workflows: Vec<Label>,
+    /// Require SUITE to have compared at least N cases with TLC (every suite needs at least 1):
+    /// tlc_suite, fuzz_diff, fuzztla or cross_product. Repeatable
+    #[arg(long = "min-compared", value_name = "SUITE=N")]
+    pub min_compared: Vec<MinCompared>,
+    /// Also write the verdict and every violation as JSON here
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+}
+
+impl ReleaseRecordPolicyArgs {
+    fn policy(&self) -> Policy {
+        let mut policy = Policy::release();
+        for name in &self.require_workflows {
+            policy.require_workflow(name.clone());
+        }
+        for m in &self.min_compared {
+            policy.raise_min_compared(m.suite, m.min);
+        }
+        policy
+    }
+}
+
+/// `SUITE=N` for `--min-compared`
+#[derive(Clone, Copy, Debug)]
+pub struct MinCompared {
+    pub suite: ComparisonSuite,
+    pub min: NonZeroU64,
+}
+
+impl FromStr for MinCompared {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (suite, n) = text
+            .split_once('=')
+            .ok_or_else(|| format!("expected SUITE=N, not {text:?}"))?;
+        let min = n
+            .parse()
+            .map_err(|_| format!("expected a positive count after {suite}=, not {n:?}"))?;
+        Ok(Self {
+            suite: suite.parse()?,
+            min,
+        })
+    }
+}
+
+/// `cargo xtask verify release-record generate`
+#[derive(Debug, Args)]
+pub struct ReleaseRecordGenerateArgs {
+    /// The release version, without the tag's leading v
+    #[arg(long)]
+    pub version: Version,
+    /// The full SHA of the release commit
+    #[arg(long)]
+    pub commit: CommitSha,
+    /// JSON with tlc_version, corpus_revisions, workflows, soundness_audit, comparisons and
+    /// hardware_checks
+    #[arg(long)]
+    pub evidence: PathBuf,
+    /// The release archives, with SHA256SUMS.txt and each archive's .sha256 when present
+    #[arg(long)]
+    pub archives_dir: PathBuf,
+    /// Where the record goes
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Record this time (YYYY-MM-DDTHH:MM:SSZ) instead of now
+    #[arg(long)]
+    pub created_at: Option<UtcTimestamp>,
+    #[command(flatten)]
+    pub policy: ReleaseRecordPolicyArgs,
+}
+
+/// `cargo xtask verify release-record verify`
+#[derive(Debug, Args)]
+pub struct ReleaseRecordVerifyArgs {
+    /// The record to check
+    pub record: PathBuf,
+    /// The release version the record must name, without the tag's leading v
+    #[arg(long)]
+    pub version: Version,
+    /// The full SHA of the commit the record, its workflow runs and hardware checks must name
+    #[arg(long)]
+    pub commit: CommitSha,
+    /// Re-hash the archives here and check them, SHA256SUMS.txt and each .sha256 against the
+    /// record; without it the archive bytes are not checked
+    #[arg(long)]
+    pub archives_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub policy: ReleaseRecordPolicyArgs,
 }
 
 /// `cargo xtask verify stress`
@@ -651,6 +774,35 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         return Ok(code(bundle::gpu_run(&bundle)?));
     }
 
+    // a release record names its own files and is checked where the release assets are
+    if let Cmd::Verify(VerifyCmd::ReleaseRecord(cmd)) = &cli.cmd {
+        let accepted = match cmd {
+            ReleaseRecordCmd::Generate(a) => release_record::generate(&GenerateOpts {
+                expected: Expected {
+                    commit: a.commit.clone(),
+                    version: a.version.clone(),
+                },
+                evidence: a.evidence.clone(),
+                archives_dir: a.archives_dir.clone(),
+                out: a.out.clone(),
+                created_at: a.created_at.clone(),
+                policy: a.policy.policy(),
+                report: a.policy.report.clone(),
+            })?,
+            ReleaseRecordCmd::Verify(a) => release_record::verify_file(&VerifyOpts {
+                record: a.record.clone(),
+                expected: Expected {
+                    commit: a.commit.clone(),
+                    version: a.version.clone(),
+                },
+                archives_dir: a.archives_dir.clone(),
+                policy: a.policy.policy(),
+                report: a.policy.report.clone(),
+            })?,
+        };
+        return Ok(code(accepted));
+    }
+
     // scan-features resolves its own paths and needs no repository root
     if let Cmd::ScanFeatures(args) = cli.cmd {
         scan::run(args)?;
@@ -679,7 +831,19 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,
         Cmd::PublishOrder => publish::print_order(&root)?,
-        Cmd::Publish { dry_run, allow_new } => publish::publish(&root, dry_run, allow_new)?,
+        Cmd::Publish { dry_run, allow_new } => {
+            let mode = if dry_run {
+                publish::Mode::DryRun
+            } else {
+                publish::Mode::Publish
+            };
+            let new = if allow_new {
+                publish::NewCrates::Create
+            } else {
+                publish::NewCrates::Refuse
+            };
+            publish::publish(&root, publish::Runner::from_env(), mode, new)?
+        }
         Cmd::VerifyConformance(a) => {
             let mut names: BTreeSet<SuiteName> = a.suite.iter().copied().collect();
             if a.pstack || a.pstack_dir.is_some() {
@@ -982,7 +1146,9 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 };
                 bundle::gpu_build(&root, &opts)?;
             }
-            VerifyCmd::GpuRun { .. } => unreachable!("handled before the root is needed"),
+            VerifyCmd::GpuRun { .. } | VerifyCmd::ReleaseRecord(_) => {
+                unreachable!("handled before the root is needed")
+            }
             VerifyCmd::GpuModal {
                 bundle,
                 out,

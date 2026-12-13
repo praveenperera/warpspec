@@ -209,6 +209,75 @@ are counted but do not fail the check (`--verbose` lists them). Blockers left fo
 rename and fold sit in `KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The check also
 fails when a listed blocker is gone, so the list only shrinks.
 
+## Publishing to crates.io
+
+`cargo xtask publish` publishes, in `cargo xtask publish-order`'s order, every crate version
+crates.io doesn't have yet. Only `.github/workflows/release.yml` publishes a release, through
+crates.io trusted publishing. Outside GitHub Actions (`GITHUB_ACTIONS` is not `true`), a run
+without `--dry-run` or `--allow-new` fails before it reads crates.io.
+
+`--allow-new` is only for a crate's first version, which trusted publishing can't create
+(`docs/releasing.md`). Run outside CI with a token, it publishes crates crates.io has never seen
+and skips versions crates.io already has. If any crate crates.io already has lacks this version,
+it fails naming those crates before publishing anything, since new versions of existing crates
+go up only from the release workflow. In CI, a crate crates.io has never seen fails the run
+unless `--allow-new` is given.
+
+## Release records
+
+A release record is one JSON file that ties a release candidate's version and full commit SHA
+to the evidence that it can ship:
+
+- `schema_version` (1), `version` (no leading `v`), `commit_sha`, `created_at_utc`
+  (`YYYY-MM-DDTHH:MM:SSZ`)
+- `tlc_version` and `corpus_revisions` (corpus name to commit SHA)
+- `archives`: each release archive's `filename`, `sha256` and `size_bytes`
+- `workflows`: one finished GitHub Actions run per workflow, with its `name`, `run_id`, `attempt`,
+  `head_sha` and `conclusion`
+- `soundness_audit`: `total_shards` and each shard's `index` (from 1), `passed`, `failed` and
+  `status`
+- `comparisons`: `matched`, `mismatched`, `refused`, `timed_out` and `harness_error` for each of
+  `tlc_suite`, `fuzz_diff`, `fuzztla` and `cross_product`. The compared count is always
+  `matched + mismatched` and is never stored
+- `hardware_checks`: `commit_sha` and `passed` for each of `cuda_rtx5090`, `metal_macos`,
+  `cargo_less_smoke` and `perf_rss`
+
+```bash
+cargo xtask verify release-record generate --version 0.5.0 --commit <sha> \
+  --evidence evidence.json --archives-dir dist --out release-record.json
+cargo xtask verify release-record verify release-record.json --version 0.5.0 --commit <sha> \
+  --archives-dir dist
+```
+
+`generate` reads every field except the version, commit, time and archives from the evidence
+file. It hashes each archive in `--archives-dir` (every file except `SHA256SUMS.txt` and the
+`.sha256` files), writes the record and then verifies it. `--created-at` sets the recorded time.
+
+Parsing rejects a record that couldn't describe a real release. That covers malformed JSON, an
+unknown or missing field, a schema other than 1, a SHA or digest that isn't lowercase hex of
+full length, a malformed version or time, an archive name that is a path or a checksum file,
+an archive or workflow listed twice, and a repeated JSON key. It also covers `total_shards` 0,
+a shard index outside `1..=total_shards` or listed twice, a shard marked `passed` with failed
+tests, and an unfinished workflow run or an unknown conclusion, status or hardware check.
+
+`verify` then lists every violation and exits nonzero when there is any:
+
+- the record names another commit or version, lists no archive, or lists an archive not named
+  `warpspec-v<version>-...`
+- CI, Soundness audit or FuzzTLA stock matrix (plus any `--require-workflow NAME`) has no run
+  recorded, or any recorded run ran on another commit or didn't conclude `success`
+- a soundness-audit shard is missing, isn't `passed`, or passed without running a test
+- a suite has a mismatch or a harness error, or compared fewer cases than its minimum (1, raised
+  with `--min-compared SUITE=N`)
+- a hardware check is missing, ran on another commit, or failed
+- with `--archives-dir`: an archive is missing, has a different size or SHA-256 from the record,
+  or the directory holds an archive the record doesn't list. `SHA256SUMS.txt` and each archive's
+  `.sha256`, when present, must list each archive exactly once with the hash of its bytes on
+  disk, not the hash the record or the other checksum file claims
+
+Flags can only make the policy stricter. `--report out.json` also writes the verdict and each
+violation, tagged with its `kind`, as JSON.
+
 ## PlusCal translation parity
 
 `cargo xtask verify pcal-parity` translates every module under `corpus/examples` and `specs`

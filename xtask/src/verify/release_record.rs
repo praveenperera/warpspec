@@ -1,0 +1,2342 @@
+//! Release records: one JSON file that binds a release candidate's version and commit to the
+//! evidence that it may ship. That evidence is the release archives' bytes, the GitHub Actions
+//! runs on that commit, every soundness-audit shard, the comparison suites against TLC and the
+//! queued hardware checks
+//!
+//! `cargo xtask verify release-record generate` assembles a record from an evidence file and the
+//! archives on disk, hashing their bytes; `cargo xtask verify release-record verify` parses a
+//! record and checks it against the commit and version being released. Parsing rejects any
+//! record that cannot describe a real release (a malformed SHA, an unknown or missing field, a
+//! duplicate or out-of-range shard, a duplicate key). Verification then collects every policy
+//! violation (a stale or failed run, a missing shard, a mismatch against TLC, an archive whose
+//! bytes changed) and fails when there is any
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io;
+use std::marker::PhantomData;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use color_eyre::eyre::{Context, Result, bail};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// The only record layout this module reads and writes
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// The release asset listing every archive's SHA-256, as `warpspec upgrade` reads it
+pub const SUMS_FILE: &str = "SHA256SUMS.txt";
+
+/// The suffix of the per-archive checksum file the release uploads beside each archive
+pub const SIDECAR_SUFFIX: &str = ".sha256";
+
+/// The workflows a release candidate's commit must have passed unless the caller requires more
+pub const DEFAULT_REQUIRED_WORKFLOWS: [&str; 3] = ["CI", "Soundness audit", "FuzzTLA stock matrix"];
+
+macro_rules! parsed_string {
+    ($(#[$meta:meta])* $name:ident, $parse:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// The text it was parsed from
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = String;
+
+            fn from_str(text: &str) -> Result<Self, String> {
+                $parse(text)?;
+                Ok(Self(text.to_owned()))
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = String;
+
+            fn try_from(text: String) -> Result<Self, String> {
+                $parse(&text)?;
+                Ok(Self(text))
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> String {
+                value.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+fn lower_hex(text: &str, len: usize, what: &str) -> Result<(), String> {
+    if text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} must be {len} lowercase hex digits, not {text:?}"
+        ))
+    }
+}
+
+fn parse_commit(text: &str) -> Result<(), String> {
+    lower_hex(text, 40, "a commit SHA")
+}
+
+fn parse_digest(text: &str) -> Result<(), String> {
+    lower_hex(text, 64, "a SHA-256 digest")
+}
+
+fn parse_version(text: &str) -> Result<(), String> {
+    let bad = || {
+        format!("a version must be MAJOR.MINOR.PATCH[-PRERELEASE] with no leading v, not {text:?}")
+    };
+    let (core, pre) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let numeric = |p: &&str| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (*p == "0" || !p.starts_with('0'))
+    };
+    if parts.len() != 3 || !parts.iter().all(numeric) {
+        return Err(bad());
+    }
+    if let Some(pre) = pre {
+        let ident =
+            |i: &str| !i.is_empty() && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !pre.split('.').all(ident) {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
+fn parse_timestamp(text: &str) -> Result<(), String> {
+    let bad = || format!("a timestamp must be UTC as YYYY-MM-DDTHH:MM:SSZ, not {text:?}");
+    let b = text.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return Err(bad());
+    }
+    let num = |from: usize, to: usize| -> Result<u32, String> {
+        let digits = &text[from..to];
+        if !digits.bytes().all(|d| d.is_ascii_digit()) {
+            return Err(bad());
+        }
+        digits.parse().map_err(|_| bad())
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(bad()),
+    };
+    if day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+fn parse_label(text: &str) -> Result<(), String> {
+    if text.is_empty()
+        || text.len() > 200
+        || text.trim() != text
+        || text.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "a name must be 1 to 200 characters with no surrounding space or control characters, not {text:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_archive_name(text: &str) -> Result<(), String> {
+    parse_label(text)?;
+    if text == "." || text == ".." || text.contains(['/', '\\', '\0']) {
+        return Err(format!(
+            "an archive must be a plain file name, not {text:?}"
+        ));
+    }
+    if text == SUMS_FILE || text.ends_with(SIDECAR_SUFFIX) {
+        return Err(format!("{text:?} is a checksum file, not an archive"));
+    }
+    Ok(())
+}
+
+parsed_string!(
+    /// A full git commit SHA: 40 lowercase hex digits
+    CommitSha,
+    parse_commit
+);
+parsed_string!(
+    /// A SHA-256 digest: 64 lowercase hex digits
+    Sha256Digest,
+    parse_digest
+);
+parsed_string!(
+    /// A release version, `MAJOR.MINOR.PATCH` with an optional `-PRERELEASE` and no leading `v`
+    Version,
+    parse_version
+);
+parsed_string!(
+    /// A UTC time to the second, as `YYYY-MM-DDTHH:MM:SSZ`
+    UtcTimestamp,
+    parse_timestamp
+);
+parsed_string!(
+    /// A non-empty name or version label with no surrounding space or control characters
+    Label,
+    parse_label
+);
+parsed_string!(
+    /// A release archive's plain file name, never a path or a checksum file
+    ArchiveName,
+    parse_archive_name
+);
+
+impl Sha256Digest {
+    fn of(digest: impl fmt::LowerHex) -> Self {
+        Self(format!("{digest:x}"))
+    }
+}
+
+impl UtcTimestamp {
+    /// The current time, to the second
+    pub fn now() -> Self {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self::from_unix(secs)
+    }
+
+    fn from_unix(secs: u64) -> Self {
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        // civil-from-days over 400-year eras, so every day maps to its proleptic Gregorian date
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        Self(format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            rem / 3_600,
+            rem % 3_600 / 60,
+            rem % 60
+        ))
+    }
+}
+
+/// The record layout version; only [`SCHEMA_VERSION`] parses
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct SchemaVersion;
+
+impl TryFrom<u32> for SchemaVersion {
+    type Error = String;
+
+    fn try_from(n: u32) -> Result<Self, String> {
+        if n == SCHEMA_VERSION {
+            Ok(Self)
+        } else {
+            Err(format!(
+                "this xtask reads release record schema {SCHEMA_VERSION}, not {n}"
+            ))
+        }
+    }
+}
+
+impl From<SchemaVersion> for u32 {
+    fn from(_: SchemaVersion) -> u32 {
+        SCHEMA_VERSION
+    }
+}
+
+/// Deserializes a JSON object into a map, refusing a key that appears twice, which serde_json
+/// would otherwise resolve silently by keeping the last value
+fn unique_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord + fmt::Display,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<K, V>(PhantomData<(K, V)>);
+
+    impl<'de, K, V> Visitor<'de> for UniqueMap<K, V>
+    where
+        K: Deserialize<'de> + Ord + fmt::Display,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object with no repeated key")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<K, V>()? {
+                match out.entry(key) {
+                    Entry::Occupied(e) => {
+                        return Err(de::Error::custom(format!("duplicate key {}", e.key())));
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert(value);
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMap(PhantomData))
+}
+
+/// One release archive as the record lists it
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveRecord {
+    pub filename: ArchiveName,
+    pub sha256: Sha256Digest,
+    pub size_bytes: u64,
+}
+
+/// What hashing an archive's bytes gave
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveFacts {
+    pub sha256: Sha256Digest,
+    pub size_bytes: u64,
+}
+
+/// The release archives by file name, each named once
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<ArchiveRecord>", into = "Vec<ArchiveRecord>")]
+pub struct Archives(BTreeMap<ArchiveName, ArchiveFacts>);
+
+impl Archives {
+    /// Each archive with what its bytes hashed to, by name
+    pub fn iter(&self) -> impl Iterator<Item = (&ArchiveName, &ArchiveFacts)> {
+        self.0.iter()
+    }
+
+    /// Whether the record lists no archive
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The archive named `name`
+    pub fn get(&self, name: &ArchiveName) -> Option<&ArchiveFacts> {
+        self.0.get(name)
+    }
+}
+
+impl TryFrom<Vec<ArchiveRecord>> for Archives {
+    type Error = String;
+
+    fn try_from(list: Vec<ArchiveRecord>) -> Result<Self, String> {
+        let mut out = BTreeMap::new();
+        for a in list {
+            let facts = ArchiveFacts {
+                sha256: a.sha256,
+                size_bytes: a.size_bytes,
+            };
+            if out.insert(a.filename.clone(), facts).is_some() {
+                return Err(format!("archive {} is listed twice", a.filename));
+            }
+        }
+        Ok(Self(out))
+    }
+}
+
+impl From<Archives> for Vec<ArchiveRecord> {
+    fn from(archives: Archives) -> Self {
+        archives
+            .0
+            .into_iter()
+            .map(|(filename, f)| ArchiveRecord {
+                filename,
+                sha256: f.sha256,
+                size_bytes: f.size_bytes,
+            })
+            .collect()
+    }
+}
+
+/// A GitHub Actions run's conclusion, as the API reports a finished run
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conclusion {
+    Success,
+    Failure,
+    Cancelled,
+    Skipped,
+    TimedOut,
+    ActionRequired,
+    Neutral,
+    Stale,
+    StartupFailure,
+}
+
+impl fmt::Display for Conclusion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Cancelled => "cancelled",
+            Self::Skipped => "skipped",
+            Self::TimedOut => "timed_out",
+            Self::ActionRequired => "action_required",
+            Self::Neutral => "neutral",
+            Self::Stale => "stale",
+            Self::StartupFailure => "startup_failure",
+        })
+    }
+}
+
+/// One finished GitHub Actions workflow run
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowRun {
+    /// The workflow's `name:`
+    pub name: Label,
+    pub run_id: NonZeroU64,
+    pub attempt: NonZeroU32,
+    /// The commit the run checked out
+    pub head_sha: CommitSha,
+    pub conclusion: Conclusion,
+}
+
+/// The workflow runs by workflow name, one run each
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<WorkflowRun>", into = "Vec<WorkflowRun>")]
+pub struct WorkflowRuns(BTreeMap<Label, WorkflowRun>);
+
+impl WorkflowRuns {
+    /// The run of the workflow named `name`
+    pub fn get(&self, name: &Label) -> Option<&WorkflowRun> {
+        self.0.get(name)
+    }
+
+    /// Every run, by workflow name
+    pub fn iter(&self) -> impl Iterator<Item = &WorkflowRun> {
+        self.0.values()
+    }
+}
+
+impl TryFrom<Vec<WorkflowRun>> for WorkflowRuns {
+    type Error = String;
+
+    fn try_from(list: Vec<WorkflowRun>) -> Result<Self, String> {
+        let mut out = BTreeMap::new();
+        for run in list {
+            let name = run.name.clone();
+            if out.insert(name.clone(), run).is_some() {
+                return Err(format!(
+                    "workflow \"{name}\" is listed twice; record only the run that gates the release"
+                ));
+            }
+        }
+        Ok(Self(out))
+    }
+}
+
+impl From<WorkflowRuns> for Vec<WorkflowRun> {
+    fn from(runs: WorkflowRuns) -> Self {
+        runs.0.into_values().collect()
+    }
+}
+
+/// How a soundness-audit shard's job ended
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardStatus {
+    Passed,
+    Failed,
+    Skipped,
+    Cancelled,
+    TimedOut,
+}
+
+impl fmt::Display for ShardStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        })
+    }
+}
+
+/// One shard's result, its index counting from 1 as `scripts/ci_tests.py run soundness_audit K/N`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardResult {
+    pub index: u32,
+    pub passed: u64,
+    pub failed: u64,
+    pub status: ShardStatus,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawShardInventory {
+    total_shards: u32,
+    shards: Vec<ShardResult>,
+}
+
+/// The soundness-audit shards a run reported: a positive shard count and at most one result
+/// per index in `1..=total_shards`, none of them `passed` with a failed test
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawShardInventory", into = "RawShardInventory")]
+pub struct ShardInventory {
+    total_shards: NonZeroU32,
+    shards: BTreeMap<u32, ShardResult>,
+}
+
+impl ShardInventory {
+    /// How many shards the suite was split into
+    pub fn total_shards(&self) -> NonZeroU32 {
+        self.total_shards
+    }
+
+    /// The result of shard `index`, if the run reported one
+    pub fn shard(&self, index: u32) -> Option<&ShardResult> {
+        self.shards.get(&index)
+    }
+}
+
+impl TryFrom<RawShardInventory> for ShardInventory {
+    type Error = String;
+
+    fn try_from(raw: RawShardInventory) -> Result<Self, String> {
+        let total_shards = NonZeroU32::new(raw.total_shards)
+            .ok_or("the soundness audit needs at least one shard, not total_shards 0")?;
+        let mut shards = BTreeMap::new();
+        for shard in raw.shards {
+            let index = shard.index;
+            if index == 0 || index > total_shards.get() {
+                return Err(format!(
+                    "soundness-audit shard {index} is outside 1..={total_shards}"
+                ));
+            }
+            if shard.status == ShardStatus::Passed && shard.failed > 0 {
+                return Err(format!(
+                    "soundness-audit shard {index} is marked passed with {} failed tests",
+                    shard.failed
+                ));
+            }
+            if shards.insert(index, shard).is_some() {
+                return Err(format!("soundness-audit shard {index} is listed twice"));
+            }
+        }
+        Ok(Self {
+            total_shards,
+            shards,
+        })
+    }
+}
+
+impl From<ShardInventory> for RawShardInventory {
+    fn from(inv: ShardInventory) -> Self {
+        Self {
+            total_shards: inv.total_shards.get(),
+            shards: inv.shards.into_values().collect(),
+        }
+    }
+}
+
+/// One suite's comparison against TLC. Only `matched` and `mismatched` were compared; the
+/// compared count is derived from them, never stored
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonCounts {
+    pub matched: u64,
+    pub mismatched: u64,
+    pub refused: u64,
+    pub timed_out: u64,
+    pub harness_error: u64,
+}
+
+impl ComparisonCounts {
+    /// The cases warpspec and TLC both decided, so a verdict could be compared
+    pub fn compared(&self) -> u64 {
+        self.matched.saturating_add(self.mismatched)
+    }
+}
+
+/// A comparison suite a release must report
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonSuite {
+    /// `cargo xtask verify tlc-suite`, TLC's own test models
+    TlcSuite,
+    /// `cargo xtask fuzz diff`, the random generator and every adversarial template
+    FuzzDiff,
+    /// The sharded stock FuzzTLA matrix
+    Fuzztla,
+    /// `cargo test --test cross_product`
+    CrossProduct,
+}
+
+impl ComparisonSuite {
+    /// Every suite, in record order
+    pub const ALL: [Self; 4] = [
+        Self::TlcSuite,
+        Self::FuzzDiff,
+        Self::Fuzztla,
+        Self::CrossProduct,
+    ];
+
+    /// Its key in the record
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::TlcSuite => "tlc_suite",
+            Self::FuzzDiff => "fuzz_diff",
+            Self::Fuzztla => "fuzztla",
+            Self::CrossProduct => "cross_product",
+        }
+    }
+}
+
+impl fmt::Display for ComparisonSuite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.key())
+    }
+}
+
+impl FromStr for ComparisonSuite {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.key() == text)
+            .ok_or_else(|| {
+                let keys: Vec<&str> = Self::ALL.iter().map(|s| s.key()).collect();
+                format!(
+                    "unknown comparison suite {text:?}; expected one of {}",
+                    keys.join(", ")
+                )
+            })
+    }
+}
+
+/// Every comparison suite's counts; a record missing one does not parse
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Comparisons {
+    pub tlc_suite: ComparisonCounts,
+    pub fuzz_diff: ComparisonCounts,
+    pub fuzztla: ComparisonCounts,
+    pub cross_product: ComparisonCounts,
+}
+
+impl Comparisons {
+    /// Each suite with its counts
+    pub fn iter(&self) -> [(ComparisonSuite, &ComparisonCounts); 4] {
+        [
+            (ComparisonSuite::TlcSuite, &self.tlc_suite),
+            (ComparisonSuite::FuzzDiff, &self.fuzz_diff),
+            (ComparisonSuite::Fuzztla, &self.fuzztla),
+            (ComparisonSuite::CrossProduct, &self.cross_product),
+        ]
+    }
+}
+
+/// A check that runs on dedicated hardware through the queue rather than in GitHub Actions
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareCheckName {
+    /// The CUDA verification bundle on an RTX 5090
+    CudaRtx5090,
+    /// The Metal backend on macOS
+    MetalMacos,
+    /// The single release binary on a machine without cargo
+    CargoLessSmoke,
+    /// Performance and peak RSS against the previous release
+    PerfRss,
+}
+
+impl HardwareCheckName {
+    /// Every check a release needs
+    pub const ALL: [Self; 4] = [
+        Self::CudaRtx5090,
+        Self::MetalMacos,
+        Self::CargoLessSmoke,
+        Self::PerfRss,
+    ];
+}
+
+impl fmt::Display for HardwareCheckName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CudaRtx5090 => "cuda_rtx5090",
+            Self::MetalMacos => "metal_macos",
+            Self::CargoLessSmoke => "cargo_less_smoke",
+            Self::PerfRss => "perf_rss",
+        })
+    }
+}
+
+/// One hardware check's result on one commit
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareCheck {
+    pub commit_sha: CommitSha,
+    pub passed: bool,
+}
+
+/// Everything a record holds besides what `generate` derives itself: the version, commit,
+/// creation time and the archives, which it hashes from disk
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseEvidence {
+    pub tlc_version: Label,
+    #[serde(deserialize_with = "unique_map")]
+    pub corpus_revisions: BTreeMap<Label, CommitSha>,
+    pub workflows: WorkflowRuns,
+    pub soundness_audit: ShardInventory,
+    pub comparisons: Comparisons,
+    #[serde(deserialize_with = "unique_map")]
+    pub hardware_checks: BTreeMap<HardwareCheckName, HardwareCheck>,
+}
+
+/// A release record, parsed: every field present, well formed and free of duplicates. Whether
+/// it lets the release ship is [`verify`]'s question
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRecord {
+    pub schema_version: SchemaVersion,
+    pub version: Version,
+    pub commit_sha: CommitSha,
+    pub created_at_utc: UtcTimestamp,
+    pub tlc_version: Label,
+    #[serde(deserialize_with = "unique_map")]
+    pub corpus_revisions: BTreeMap<Label, CommitSha>,
+    pub archives: Archives,
+    pub workflows: WorkflowRuns,
+    pub soundness_audit: ShardInventory,
+    pub comparisons: Comparisons,
+    #[serde(deserialize_with = "unique_map")]
+    pub hardware_checks: BTreeMap<HardwareCheckName, HardwareCheck>,
+}
+
+impl ReleaseRecord {
+    /// Parses a record from its JSON text
+    pub fn parse(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// Reads and parses the record at `path`
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .wrap_err_with(|| format!("reading release record {}", path.display()))?;
+        Self::parse(&text).wrap_err_with(|| format!("parsing release record {}", path.display()))
+    }
+}
+
+/// The release a record must describe
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expected {
+    pub commit: CommitSha,
+    pub version: Version,
+}
+
+/// What a record must show beyond naming the expected release. It can only be made stricter
+/// than [`Policy::release`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Policy {
+    required_workflows: BTreeSet<Label>,
+    min_compared: BTreeMap<ComparisonSuite, NonZeroU64>,
+}
+
+impl Policy {
+    /// The release gate: [`DEFAULT_REQUIRED_WORKFLOWS`], and at least one compared case in
+    /// every comparison suite
+    pub fn release() -> Self {
+        Self {
+            required_workflows: DEFAULT_REQUIRED_WORKFLOWS
+                .iter()
+                .map(|n| n.parse().expect("the default workflow names parse"))
+                .collect(),
+            min_compared: ComparisonSuite::ALL
+                .into_iter()
+                .map(|s| (s, NonZeroU64::MIN))
+                .collect(),
+        }
+    }
+
+    /// Also requires a successful run of the workflow `name` on the commit
+    pub fn require_workflow(&mut self, name: Label) {
+        self.required_workflows.insert(name);
+    }
+
+    /// Requires `suite` to have compared at least `min` cases, keeping a higher bound
+    pub fn raise_min_compared(&mut self, suite: ComparisonSuite, min: NonZeroU64) {
+        let bound = self.min_compared.entry(suite).or_insert(min);
+        *bound = (*bound).max(min);
+    }
+
+    /// The workflows a record must show a successful run of
+    pub fn required_workflows(&self) -> impl Iterator<Item = &Label> {
+        self.required_workflows.iter()
+    }
+
+    fn min_compared(&self, suite: ComparisonSuite) -> u64 {
+        self.min_compared
+            .get(&suite)
+            .copied()
+            .unwrap_or(NonZeroU64::MIN)
+            .get()
+    }
+}
+
+/// A reason a record does not let the release ship
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Violation {
+    CommitMismatch {
+        expected: CommitSha,
+        found: CommitSha,
+    },
+    VersionMismatch {
+        expected: Version,
+        found: Version,
+    },
+    NoArchives,
+    ArchiveNotForVersion {
+        filename: ArchiveName,
+        version: Version,
+    },
+    ArchiveMissing {
+        filename: ArchiveName,
+    },
+    ArchiveSizeChanged {
+        filename: ArchiveName,
+        recorded: u64,
+        actual: u64,
+    },
+    ArchiveHashChanged {
+        filename: ArchiveName,
+        recorded: Sha256Digest,
+        actual: Sha256Digest,
+    },
+    UnrecordedArchive {
+        filename: String,
+    },
+    ChecksumLineMalformed {
+        file: String,
+        line: usize,
+        text: String,
+    },
+    ChecksumListedTwice {
+        file: String,
+        filename: String,
+    },
+    ChecksumUnrecorded {
+        file: String,
+        filename: String,
+    },
+    ChecksumMissing {
+        file: String,
+        filename: ArchiveName,
+    },
+    ChecksumMismatch {
+        file: String,
+        filename: ArchiveName,
+        listed: Sha256Digest,
+        actual: Sha256Digest,
+    },
+    WorkflowMissing {
+        name: Label,
+    },
+    WorkflowStale {
+        name: Label,
+        run_id: NonZeroU64,
+        head_sha: CommitSha,
+        expected: CommitSha,
+    },
+    WorkflowNotSuccessful {
+        name: Label,
+        run_id: NonZeroU64,
+        attempt: NonZeroU32,
+        conclusion: Conclusion,
+    },
+    ShardMissing {
+        index: u32,
+        total_shards: NonZeroU32,
+    },
+    ShardNotPassed {
+        index: u32,
+        status: ShardStatus,
+        failed: u64,
+    },
+    ShardRanNothing {
+        index: u32,
+    },
+    ComparisonMismatched {
+        suite: ComparisonSuite,
+        mismatched: u64,
+    },
+    ComparisonHarnessError {
+        suite: ComparisonSuite,
+        harness_error: u64,
+    },
+    ComparisonTooFew {
+        suite: ComparisonSuite,
+        compared: u64,
+        min_compared: u64,
+    },
+    HardwareMissing {
+        check: HardwareCheckName,
+    },
+    HardwareStale {
+        check: HardwareCheckName,
+        commit_sha: CommitSha,
+        expected: CommitSha,
+    },
+    HardwareFailed {
+        check: HardwareCheckName,
+    },
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CommitMismatch { expected, found } => {
+                write!(f, "the record is for commit {found}, not {expected}")
+            }
+            Self::VersionMismatch { expected, found } => {
+                write!(f, "the record is for version {found}, not {expected}")
+            }
+            Self::NoArchives => f.write_str("the record lists no release archive"),
+            Self::ArchiveNotForVersion { filename, version } => {
+                write!(f, "archive {filename} is not named warpspec-v{version}-...")
+            }
+            Self::ArchiveMissing { filename } => {
+                write!(f, "archive {filename} is not in the archives directory")
+            }
+            Self::ArchiveSizeChanged {
+                filename,
+                recorded,
+                actual,
+            } => write!(
+                f,
+                "archive {filename} is {actual} bytes on disk, the record says {recorded}"
+            ),
+            Self::ArchiveHashChanged {
+                filename,
+                recorded,
+                actual,
+            } => write!(
+                f,
+                "archive {filename} hashes to {actual} on disk, the record says {recorded}"
+            ),
+            Self::UnrecordedArchive { filename } => write!(
+                f,
+                "{filename} is in the archives directory but not in the record"
+            ),
+            Self::ChecksumLineMalformed { file, line, text } => write!(
+                f,
+                "{file} line {line} is not \"<sha256>  <name>\": {text:?}"
+            ),
+            Self::ChecksumListedTwice { file, filename } => {
+                write!(f, "{file} lists {filename} more than once")
+            }
+            Self::ChecksumUnrecorded { file, filename } => {
+                write!(f, "{file} lists {filename}, which the record does not")
+            }
+            Self::ChecksumMissing { file, filename } => {
+                write!(f, "{file} does not list archive {filename}")
+            }
+            Self::ChecksumMismatch {
+                file,
+                filename,
+                listed,
+                actual,
+            } => write!(
+                f,
+                "{file} lists {filename} as {listed}, but its bytes hash to {actual}"
+            ),
+            Self::WorkflowMissing { name } => {
+                write!(f, "no run of the required workflow \"{name}\" is recorded")
+            }
+            Self::WorkflowStale {
+                name,
+                run_id,
+                head_sha,
+                expected,
+            } => write!(
+                f,
+                "workflow \"{name}\" run {run_id} ran on {head_sha}, not the release commit {expected}"
+            ),
+            Self::WorkflowNotSuccessful {
+                name,
+                run_id,
+                attempt,
+                conclusion,
+            } => write!(
+                f,
+                "workflow \"{name}\" run {run_id} attempt {attempt} concluded {conclusion}, not success"
+            ),
+            Self::ShardMissing {
+                index,
+                total_shards,
+            } => write!(
+                f,
+                "soundness-audit shard {index}/{total_shards} has no recorded result"
+            ),
+            Self::ShardNotPassed {
+                index,
+                status,
+                failed,
+            } => write!(
+                f,
+                "soundness-audit shard {index} is {status} with {failed} failed tests"
+            ),
+            Self::ShardRanNothing { index } => {
+                write!(
+                    f,
+                    "soundness-audit shard {index} passed without running a test"
+                )
+            }
+            Self::ComparisonMismatched { suite, mismatched } => {
+                write!(f, "{suite} has {mismatched} verdicts that differ from TLC")
+            }
+            Self::ComparisonHarnessError {
+                suite,
+                harness_error,
+            } => write!(f, "{suite} has {harness_error} harness errors"),
+            Self::ComparisonTooFew {
+                suite,
+                compared,
+                min_compared,
+            } => write!(
+                f,
+                "{suite} compared {compared} cases with TLC, fewer than the {min_compared} required"
+            ),
+            Self::HardwareMissing { check } => {
+                write!(f, "the hardware check {check} has no recorded result")
+            }
+            Self::HardwareStale {
+                check,
+                commit_sha,
+                expected,
+            } => write!(
+                f,
+                "the hardware check {check} ran on {commit_sha}, not the release commit {expected}"
+            ),
+            Self::HardwareFailed { check } => write!(f, "the hardware check {check} failed"),
+        }
+    }
+}
+
+/// A record that failed verification, with every reason; never empty
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rejection(Vec<Violation>);
+
+impl Rejection {
+    /// Every reason the record was rejected
+    pub fn violations(&self) -> &[Violation] {
+        &self.0
+    }
+}
+
+/// Whether a record lets its release ship
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    Rejected(Rejection),
+}
+
+impl Verdict {
+    fn of(violations: Vec<Violation>) -> Self {
+        if violations.is_empty() {
+            Self::Accepted
+        } else {
+            Self::Rejected(Rejection(violations))
+        }
+    }
+
+    /// Every violation, empty for an accepted record
+    pub fn violations(&self) -> &[Violation] {
+        match self {
+            Self::Accepted => &[],
+            Self::Rejected(r) => r.violations(),
+        }
+    }
+}
+
+/// Checks `record` against the release it must describe and `policy`, and when
+/// `archives_dir` is given, against the archive bytes there. Fails only when a file that is
+/// there cannot be read; everything else is a violation in the verdict
+pub fn verify(
+    record: &ReleaseRecord,
+    expected: &Expected,
+    policy: &Policy,
+    archives_dir: Option<&Path>,
+) -> Result<Verdict> {
+    let mut out = Vec::new();
+    check_policy(record, expected, policy, &mut out);
+    if let Some(dir) = archives_dir {
+        check_archives(&record.archives, dir, &mut out)?;
+    }
+    Ok(Verdict::of(out))
+}
+
+fn check_policy(
+    record: &ReleaseRecord,
+    expected: &Expected,
+    policy: &Policy,
+    out: &mut Vec<Violation>,
+) {
+    if record.commit_sha != expected.commit {
+        out.push(Violation::CommitMismatch {
+            expected: expected.commit.clone(),
+            found: record.commit_sha.clone(),
+        });
+    }
+    if record.version != expected.version {
+        out.push(Violation::VersionMismatch {
+            expected: expected.version.clone(),
+            found: record.version.clone(),
+        });
+    }
+
+    if record.archives.is_empty() {
+        out.push(Violation::NoArchives);
+    }
+    let prefix = format!("warpspec-v{}-", expected.version);
+    for (name, _) in record.archives.iter() {
+        if !name.as_str().starts_with(&prefix) {
+            out.push(Violation::ArchiveNotForVersion {
+                filename: name.clone(),
+                version: expected.version.clone(),
+            });
+        }
+    }
+
+    for name in policy.required_workflows() {
+        if record.workflows.get(name).is_none() {
+            out.push(Violation::WorkflowMissing { name: name.clone() });
+        }
+    }
+    // a recorded run that is not required still has to pass: it is evidence about this commit
+    for run in record.workflows.iter() {
+        if run.head_sha != expected.commit {
+            out.push(Violation::WorkflowStale {
+                name: run.name.clone(),
+                run_id: run.run_id,
+                head_sha: run.head_sha.clone(),
+                expected: expected.commit.clone(),
+            });
+        }
+        if run.conclusion != Conclusion::Success {
+            out.push(Violation::WorkflowNotSuccessful {
+                name: run.name.clone(),
+                run_id: run.run_id,
+                attempt: run.attempt,
+                conclusion: run.conclusion,
+            });
+        }
+    }
+
+    let audit = &record.soundness_audit;
+    for index in 1..=audit.total_shards().get() {
+        match audit.shard(index) {
+            None => out.push(Violation::ShardMissing {
+                index,
+                total_shards: audit.total_shards(),
+            }),
+            Some(s) if s.status != ShardStatus::Passed => out.push(Violation::ShardNotPassed {
+                index,
+                status: s.status,
+                failed: s.failed,
+            }),
+            Some(s) if s.passed == 0 => out.push(Violation::ShardRanNothing { index }),
+            Some(_) => {}
+        }
+    }
+
+    for (suite, counts) in record.comparisons.iter() {
+        if counts.mismatched > 0 {
+            out.push(Violation::ComparisonMismatched {
+                suite,
+                mismatched: counts.mismatched,
+            });
+        }
+        if counts.harness_error > 0 {
+            out.push(Violation::ComparisonHarnessError {
+                suite,
+                harness_error: counts.harness_error,
+            });
+        }
+        let min_compared = policy.min_compared(suite);
+        if counts.compared() < min_compared {
+            out.push(Violation::ComparisonTooFew {
+                suite,
+                compared: counts.compared(),
+                min_compared,
+            });
+        }
+    }
+
+    for check in HardwareCheckName::ALL {
+        match record.hardware_checks.get(&check) {
+            None => out.push(Violation::HardwareMissing { check }),
+            Some(h) => {
+                if h.commit_sha != expected.commit {
+                    out.push(Violation::HardwareStale {
+                        check,
+                        commit_sha: h.commit_sha.clone(),
+                        expected: expected.commit.clone(),
+                    });
+                }
+                if !h.passed {
+                    out.push(Violation::HardwareFailed { check });
+                }
+            }
+        }
+    }
+}
+
+/// SHA-256 and length of the file at `path`, from one read of its bytes
+fn hash_file(path: &Path) -> Result<ArchiveFacts> {
+    let mut file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let size_bytes =
+        io::copy(&mut file, &mut hasher).wrap_err_with(|| format!("reading {}", path.display()))?;
+    Ok(ArchiveFacts {
+        sha256: Sha256Digest::of(hasher.finalize()),
+        size_bytes,
+    })
+}
+
+/// The archives in a directory of release assets: every regular file that is not a checksum
+/// file
+struct AssetDir {
+    archives: BTreeSet<String>,
+}
+
+fn scan_assets(dir: &Path) -> Result<AssetDir> {
+    let mut archives = BTreeSet::new();
+    for entry in fs::read_dir(dir).wrap_err_with(|| format!("listing {}", dir.display()))? {
+        let entry = entry.wrap_err_with(|| format!("listing {}", dir.display()))?;
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            bail!("{} has a file name that is not UTF-8", path.display());
+        };
+        let meta = fs::metadata(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+        if !meta.is_file() {
+            bail!(
+                "{} is not a regular file; the archives directory holds only release assets",
+                path.display()
+            );
+        }
+        if name == SUMS_FILE || name.ends_with(SIDECAR_SUFFIX) {
+            continue;
+        }
+        archives.insert(name);
+    }
+    Ok(AssetDir { archives })
+}
+
+/// The SHA-256 of every archive in `dir`, by name, from their bytes. Fails on a file whose name
+/// cannot be an archive and on an empty directory
+pub fn hash_archives(dir: &Path) -> Result<Archives> {
+    let assets = scan_assets(dir)?;
+    if assets.archives.is_empty() {
+        bail!("{} holds no release archive", dir.display());
+    }
+    let mut out = BTreeMap::new();
+    for name in assets.archives {
+        let parsed: ArchiveName = name
+            .parse()
+            .map_err(|e: String| color_eyre::eyre::eyre!("{}: {e}", dir.display()))?;
+        out.insert(parsed, hash_file(&dir.join(&name))?);
+    }
+    Ok(Archives(out))
+}
+
+/// The entries of a `sha256sum`-style file as `(name, digest)`, reporting each malformed line
+fn read_checksums(file: &str, text: &str, out: &mut Vec<Violation>) -> Vec<(String, Sha256Digest)> {
+    let mut entries = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed = line
+            .split_once(char::is_whitespace)
+            .and_then(|(hash, rest)| {
+                let digest: Sha256Digest = hash.parse().ok()?;
+                let rest = rest.trim_start();
+                let name = rest.strip_prefix('*').unwrap_or(rest);
+                (!name.is_empty() && name.trim_end() == name).then(|| (name.to_owned(), digest))
+            });
+        match parsed {
+            Some(entry) => entries.push(entry),
+            None => out.push(Violation::ChecksumLineMalformed {
+                file: file.to_owned(),
+                line: i + 1,
+                text: line.to_owned(),
+            }),
+        }
+    }
+    entries
+}
+
+fn check_archives(archives: &Archives, dir: &Path, out: &mut Vec<Violation>) -> Result<()> {
+    let assets = scan_assets(dir)?;
+    let mut actual: BTreeMap<&ArchiveName, ArchiveFacts> = BTreeMap::new();
+    for (name, recorded) in archives.iter() {
+        let path = dir.join(name.as_str());
+        if !path.is_file() {
+            out.push(Violation::ArchiveMissing {
+                filename: name.clone(),
+            });
+            continue;
+        }
+        let facts = hash_file(&path)?;
+        if facts.size_bytes != recorded.size_bytes {
+            out.push(Violation::ArchiveSizeChanged {
+                filename: name.clone(),
+                recorded: recorded.size_bytes,
+                actual: facts.size_bytes,
+            });
+        }
+        if facts.sha256 != recorded.sha256 {
+            out.push(Violation::ArchiveHashChanged {
+                filename: name.clone(),
+                recorded: recorded.sha256.clone(),
+                actual: facts.sha256.clone(),
+            });
+        }
+        actual.insert(name, facts);
+    }
+    for name in &assets.archives {
+        let recorded = name
+            .parse::<ArchiveName>()
+            .is_ok_and(|n| archives.get(&n).is_some());
+        if !recorded {
+            out.push(Violation::UnrecordedArchive {
+                filename: name.clone(),
+            });
+        }
+    }
+
+    // each archive's own .sha256 must list it alone, with the hash of its bytes
+    for name in actual.keys() {
+        let sidecar_name = format!("{name}{SIDECAR_SUFFIX}");
+        let sidecar = dir.join(&sidecar_name);
+        if !sidecar.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&sidecar)
+            .wrap_err_with(|| format!("reading {}", sidecar.display()))?;
+        let entries = read_checksums(&sidecar_name, &text, out);
+        compare_checksums(
+            &sidecar_name,
+            &entries,
+            archives,
+            &actual,
+            |n| n == name.as_str(),
+            out,
+        );
+    }
+
+    let sums = dir.join(SUMS_FILE);
+    if sums.is_file() {
+        let text =
+            fs::read_to_string(&sums).wrap_err_with(|| format!("reading {}", sums.display()))?;
+        let entries = read_checksums(SUMS_FILE, &text, out);
+        compare_checksums(SUMS_FILE, &entries, archives, &actual, |_| true, out);
+    }
+    Ok(())
+}
+
+/// Checks the `entries` of checksum file `file` against the archives' bytes: each archive
+/// `expected_here` accepts listed exactly once with its actual hash, and nothing else listed
+fn compare_checksums(
+    file: &str,
+    entries: &[(String, Sha256Digest)],
+    archives: &Archives,
+    actual: &BTreeMap<&ArchiveName, ArchiveFacts>,
+    expected_here: impl Fn(&str) -> bool,
+    out: &mut Vec<Violation>,
+) {
+    let mut seen = BTreeSet::new();
+    for (name, listed) in entries {
+        if !seen.insert(name.as_str()) {
+            out.push(Violation::ChecksumListedTwice {
+                file: file.to_owned(),
+                filename: name.clone(),
+            });
+            continue;
+        }
+        let archive = name
+            .parse::<ArchiveName>()
+            .ok()
+            .filter(|n| archives.get(n).is_some() && expected_here(n.as_str()));
+        let Some(archive) = archive else {
+            out.push(Violation::ChecksumUnrecorded {
+                file: file.to_owned(),
+                filename: name.clone(),
+            });
+            continue;
+        };
+        if let Some(facts) = actual.get(&archive)
+            && facts.sha256 != *listed
+        {
+            out.push(Violation::ChecksumMismatch {
+                file: file.to_owned(),
+                filename: archive,
+                listed: listed.clone(),
+                actual: facts.sha256.clone(),
+            });
+        }
+    }
+    for (name, _) in archives.iter() {
+        if expected_here(name.as_str()) && !seen.contains(name.as_str()) {
+            out.push(Violation::ChecksumMissing {
+                file: file.to_owned(),
+                filename: name.clone(),
+            });
+        }
+    }
+}
+
+/// Builds the record for `expected` from `evidence` and the archives in `archives_dir`,
+/// hashing their bytes
+pub fn assemble(
+    expected: &Expected,
+    created_at_utc: UtcTimestamp,
+    evidence: ReleaseEvidence,
+    archives_dir: &Path,
+) -> Result<ReleaseRecord> {
+    Ok(ReleaseRecord {
+        schema_version: SchemaVersion,
+        version: expected.version.clone(),
+        commit_sha: expected.commit.clone(),
+        created_at_utc,
+        tlc_version: evidence.tlc_version,
+        corpus_revisions: evidence.corpus_revisions,
+        archives: hash_archives(archives_dir)?,
+        workflows: evidence.workflows,
+        soundness_audit: evidence.soundness_audit,
+        comparisons: evidence.comparisons,
+        hardware_checks: evidence.hardware_checks,
+    })
+}
+
+/// `cargo xtask verify release-record generate`
+#[derive(Clone, Debug)]
+pub struct GenerateOpts {
+    pub expected: Expected,
+    /// The evidence JSON: every record field but the version, commit, time and archives
+    pub evidence: PathBuf,
+    pub archives_dir: PathBuf,
+    pub out: PathBuf,
+    /// The creation time to record instead of now
+    pub created_at: Option<UtcTimestamp>,
+    pub policy: Policy,
+    pub report: Option<PathBuf>,
+}
+
+/// `cargo xtask verify release-record verify`
+#[derive(Clone, Debug)]
+pub struct VerifyOpts {
+    pub record: PathBuf,
+    pub expected: Expected,
+    /// Where to re-hash the archives from; without it their bytes are not checked
+    pub archives_dir: Option<PathBuf>,
+    pub policy: Policy,
+    pub report: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    record: &'a Path,
+    commit_sha: &'a CommitSha,
+    version: &'a Version,
+    archives_checked: bool,
+    accepted: bool,
+    violations: &'a [Violation],
+}
+
+fn announce(
+    record: &Path,
+    expected: &Expected,
+    archives_checked: bool,
+    verdict: &Verdict,
+    report: Option<&Path>,
+) -> Result<bool> {
+    if let Some(path) = report {
+        let body = Report {
+            record,
+            commit_sha: &expected.commit,
+            version: &expected.version,
+            archives_checked,
+            accepted: matches!(verdict, Verdict::Accepted),
+            violations: verdict.violations(),
+        };
+        let json = serde_json::to_string_pretty(&body)?;
+        fs::write(path, json + "\n").wrap_err_with(|| format!("writing {}", path.display()))?;
+    }
+    match verdict {
+        Verdict::Accepted => {
+            println!(
+                "release record {}: accepted for warpspec {} at {}",
+                record.display(),
+                expected.version,
+                expected.commit
+            );
+            if !archives_checked {
+                println!("archive bytes were not re-hashed; pass --archives-dir to check them");
+            }
+            Ok(true)
+        }
+        Verdict::Rejected(rejection) => {
+            eprintln!(
+                "release record {}: rejected for warpspec {} at {} ({} violations)",
+                record.display(),
+                expected.version,
+                expected.commit,
+                rejection.violations().len()
+            );
+            for v in rejection.violations() {
+                let kind = serde_json::to_value(v)
+                    .ok()
+                    .and_then(|j| j.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+                    .unwrap_or_default();
+                eprintln!("  {kind}: {v}");
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Writes the record `opts` describes, then verifies it against the same archives; returns
+/// whether it was accepted
+pub fn generate(opts: &GenerateOpts) -> Result<bool> {
+    let text = fs::read_to_string(&opts.evidence)
+        .wrap_err_with(|| format!("reading evidence {}", opts.evidence.display()))?;
+    let evidence: ReleaseEvidence = serde_json::from_str(&text)
+        .wrap_err_with(|| format!("parsing evidence {}", opts.evidence.display()))?;
+    let created = opts.created_at.clone().unwrap_or_else(UtcTimestamp::now);
+    let record = assemble(&opts.expected, created, evidence, &opts.archives_dir)?;
+    let json = serde_json::to_string_pretty(&record)?;
+    fs::write(&opts.out, json + "\n")
+        .wrap_err_with(|| format!("writing {}", opts.out.display()))?;
+    let verdict = verify(
+        &record,
+        &opts.expected,
+        &opts.policy,
+        Some(&opts.archives_dir),
+    )?;
+    announce(
+        &opts.out,
+        &opts.expected,
+        true,
+        &verdict,
+        opts.report.as_deref(),
+    )
+}
+
+/// Parses and verifies the record `opts` names; returns whether it was accepted
+pub fn verify_file(opts: &VerifyOpts) -> Result<bool> {
+    let record = ReleaseRecord::load(&opts.record)?;
+    let verdict = verify(
+        &record,
+        &opts.expected,
+        &opts.policy,
+        opts.archives_dir.as_deref(),
+    )?;
+    announce(
+        &opts.record,
+        &opts.expected,
+        opts.archives_dir.is_some(),
+        &verdict,
+        opts.report.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use serde_json::{Value, json};
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const ARCHIVE_A: &str = "warpspec-v0.5.0-x86_64-unknown-linux-gnu.tar.gz";
+    const ARCHIVE_B: &str = "warpspec-v0.5.0-x86_64-pc-windows-msvc.zip";
+
+    fn expected() -> Expected {
+        Expected {
+            commit: COMMIT.parse().unwrap(),
+            version: "0.5.0".parse().unwrap(),
+        }
+    }
+
+    fn counts(matched: u64) -> Value {
+        json!({"matched": matched, "mismatched": 0, "refused": 2, "timed_out": 1, "harness_error": 0})
+    }
+
+    fn evidence() -> Value {
+        json!({
+            "tlc_version": "2.20",
+            "corpus_revisions": {"tlaplus/Examples": OTHER},
+            "workflows": [
+                {"name": "CI", "run_id": 11, "attempt": 1, "head_sha": COMMIT, "conclusion": "success"},
+                {"name": "Soundness audit", "run_id": 12, "attempt": 2, "head_sha": COMMIT, "conclusion": "success"},
+                {"name": "FuzzTLA stock matrix", "run_id": 13, "attempt": 1, "head_sha": COMMIT, "conclusion": "success"}
+            ],
+            "soundness_audit": {
+                "total_shards": 3,
+                "shards": [
+                    {"index": 1, "passed": 40, "failed": 0, "status": "passed"},
+                    {"index": 2, "passed": 41, "failed": 0, "status": "passed"},
+                    {"index": 3, "passed": 39, "failed": 0, "status": "passed"}
+                ]
+            },
+            "comparisons": {
+                "tlc_suite": counts(300),
+                "fuzz_diff": counts(5000),
+                "fuzztla": counts(900),
+                "cross_product": counts(120)
+            },
+            "hardware_checks": {
+                "cuda_rtx5090": {"commit_sha": COMMIT, "passed": true},
+                "metal_macos": {"commit_sha": COMMIT, "passed": true},
+                "cargo_less_smoke": {"commit_sha": COMMIT, "passed": true},
+                "perf_rss": {"commit_sha": COMMIT, "passed": true}
+            }
+        })
+    }
+
+    /// A good record's JSON, with archives hashed from the given bytes
+    fn record_json(archives: &[(&str, &[u8])]) -> Value {
+        let mut v = evidence();
+        let obj = v.as_object_mut().unwrap();
+        obj.insert("schema_version".into(), json!(1));
+        obj.insert("version".into(), json!("0.5.0"));
+        obj.insert("commit_sha".into(), json!(COMMIT));
+        obj.insert("created_at_utc".into(), json!("2026-12-12T18:30:00Z"));
+        let list: Vec<Value> = archives
+            .iter()
+            .map(|(name, bytes)| {
+                json!({
+                    "filename": name,
+                    "sha256": format!("{:x}", Sha256::digest(bytes)),
+                    "size_bytes": bytes.len()
+                })
+            })
+            .collect();
+        obj.insert("archives".into(), Value::Array(list));
+        v
+    }
+
+    fn good() -> Value {
+        record_json(&[(ARCHIVE_A, b"linux bytes"), (ARCHIVE_B, b"windows bytes")])
+    }
+
+    fn parse(v: &Value) -> Result<ReleaseRecord, String> {
+        ReleaseRecord::parse(&v.to_string()).map_err(|e| e.to_string())
+    }
+
+    fn violations(v: &Value) -> Vec<Violation> {
+        let record = parse(v).expect("the record parses");
+        verify(&record, &expected(), &Policy::release(), None)
+            .unwrap()
+            .violations()
+            .to_vec()
+    }
+
+    fn set(v: &mut Value, pointer: &str, new: Value) {
+        *v.pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("no {pointer}")) = new;
+    }
+
+    fn label(s: &str) -> Label {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_complete_record_is_accepted_and_round_trips() {
+        let v = good();
+        let record = parse(&v).unwrap();
+        assert_eq!(
+            verify(&record, &expected(), &Policy::release(), None).unwrap(),
+            Verdict::Accepted
+        );
+        let again = ReleaseRecord::parse(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(again, record);
+        assert_eq!(record.comparisons.tlc_suite.compared(), 300);
+    }
+
+    #[test]
+    fn a_record_for_another_commit_or_version_is_rejected() {
+        let mut v = good();
+        set(&mut v, "/commit_sha", json!(OTHER));
+        set(&mut v, "/version", json!("0.4.1"));
+        assert_eq!(
+            violations(&v),
+            [
+                Violation::CommitMismatch {
+                    expected: COMMIT.parse().unwrap(),
+                    found: OTHER.parse().unwrap()
+                },
+                Violation::VersionMismatch {
+                    expected: "0.5.0".parse().unwrap(),
+                    found: "0.4.1".parse().unwrap()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_archive_of_another_version_is_rejected() {
+        let v = record_json(&[("warpspec-v0.4.0-aarch64-apple-darwin.tar.gz", b"old")]);
+        assert_eq!(
+            violations(&v),
+            [Violation::ArchiveNotForVersion {
+                filename: "warpspec-v0.4.0-aarch64-apple-darwin.tar.gz"
+                    .parse()
+                    .unwrap(),
+                version: "0.5.0".parse().unwrap()
+            }]
+        );
+        assert_eq!(violations(&record_json(&[])), [Violation::NoArchives]);
+    }
+
+    #[test]
+    fn missing_skipped_and_failed_shards_are_rejected() {
+        let mut v = good();
+        let shards = json!([
+            {"index": 1, "passed": 40, "failed": 0, "status": "passed"},
+            {"index": 3, "passed": 0, "failed": 0, "status": "skipped"}
+        ]);
+        set(&mut v, "/soundness_audit/shards", shards);
+        assert_eq!(
+            violations(&v),
+            [
+                Violation::ShardMissing {
+                    index: 2,
+                    total_shards: NonZeroU32::new(3).unwrap()
+                },
+                Violation::ShardNotPassed {
+                    index: 3,
+                    status: ShardStatus::Skipped,
+                    failed: 0
+                },
+            ]
+        );
+
+        set(
+            &mut v,
+            "/soundness_audit/shards",
+            json!([
+                {"index": 1, "passed": 38, "failed": 2, "status": "failed"},
+                {"index": 2, "passed": 0, "failed": 0, "status": "passed"},
+                {"index": 3, "passed": 9, "failed": 0, "status": "cancelled"}
+            ]),
+        );
+        assert_eq!(
+            violations(&v),
+            [
+                Violation::ShardNotPassed {
+                    index: 1,
+                    status: ShardStatus::Failed,
+                    failed: 2
+                },
+                Violation::ShardRanNothing { index: 2 },
+                Violation::ShardNotPassed {
+                    index: 3,
+                    status: ShardStatus::Cancelled,
+                    failed: 0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_out_of_range_and_contradictory_shards_do_not_parse() {
+        let shard =
+            |index: u32| json!({"index": index, "passed": 1, "failed": 0, "status": "passed"});
+        let cases = [
+            (
+                json!([shard(1), shard(1), shard(2)]),
+                "shard 1 is listed twice",
+            ),
+            (
+                json!([shard(0), shard(1), shard(2)]),
+                "shard 0 is outside 1..=3",
+            ),
+            (
+                json!([shard(1), shard(2), shard(4)]),
+                "shard 4 is outside 1..=3",
+            ),
+            (
+                json!([{"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
+                "marked passed with 3 failed",
+            ),
+            (
+                json!([{"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
+                "unknown variant `flaky`",
+            ),
+        ];
+        for (shards, want) in cases {
+            let mut v = good();
+            set(&mut v, "/soundness_audit/shards", shards);
+            let err = parse(&v).unwrap_err();
+            assert!(err.contains(want), "{err}");
+        }
+        let mut v = good();
+        set(
+            &mut v,
+            "/soundness_audit",
+            json!({"total_shards": 0, "shards": []}),
+        );
+        let err = parse(&v).unwrap_err();
+        assert!(err.contains("not total_shards 0"), "{err}");
+    }
+
+    #[test]
+    fn cancelled_skipped_stale_and_missing_workflows_are_rejected() {
+        let mut v = good();
+        set(&mut v, "/workflows/0/conclusion", json!("cancelled"));
+        set(&mut v, "/workflows/1/head_sha", json!(OTHER));
+        set(&mut v, "/workflows/2/conclusion", json!("skipped"));
+        assert_eq!(
+            violations(&v),
+            [
+                Violation::WorkflowNotSuccessful {
+                    name: label("CI"),
+                    run_id: NonZeroU64::new(11).unwrap(),
+                    attempt: NonZeroU32::new(1).unwrap(),
+                    conclusion: Conclusion::Cancelled
+                },
+                Violation::WorkflowNotSuccessful {
+                    name: label("FuzzTLA stock matrix"),
+                    run_id: NonZeroU64::new(13).unwrap(),
+                    attempt: NonZeroU32::new(1).unwrap(),
+                    conclusion: Conclusion::Skipped
+                },
+                Violation::WorkflowStale {
+                    name: label("Soundness audit"),
+                    run_id: NonZeroU64::new(12).unwrap(),
+                    head_sha: OTHER.parse().unwrap(),
+                    expected: COMMIT.parse().unwrap()
+                },
+            ]
+        );
+
+        let mut v = good();
+        v["workflows"].as_array_mut().unwrap().remove(1);
+        assert_eq!(
+            violations(&v),
+            [Violation::WorkflowMissing {
+                name: label("Soundness audit")
+            }]
+        );
+
+        // a stricter policy requires more, and a failed extra run still counts against it
+        let mut v = good();
+        v["workflows"].as_array_mut().unwrap().push(json!(
+            {"name": "Release", "run_id": 14, "attempt": 1, "head_sha": COMMIT, "conclusion": "failure"}
+        ));
+        let record = parse(&v).unwrap();
+        let mut policy = Policy::release();
+        policy.require_workflow(label("FuzzTLA nightly"));
+        let found = verify(&record, &expected(), &policy, None).unwrap();
+        assert_eq!(
+            found.violations(),
+            [
+                Violation::WorkflowMissing {
+                    name: label("FuzzTLA nightly")
+                },
+                Violation::WorkflowNotSuccessful {
+                    name: label("Release"),
+                    run_id: NonZeroU64::new(14).unwrap(),
+                    attempt: NonZeroU32::new(1).unwrap(),
+                    conclusion: Conclusion::Failure
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unfinished_or_duplicate_workflow_runs_do_not_parse() {
+        let mut v = good();
+        set(&mut v, "/workflows/0/conclusion", Value::Null);
+        assert!(parse(&v).is_err());
+        let mut v = good();
+        set(&mut v, "/workflows/0/run_id", json!(0));
+        assert!(parse(&v).is_err());
+        let mut v = good();
+        set(&mut v, "/workflows/1/name", json!("CI"));
+        let err = parse(&v).unwrap_err();
+        assert!(err.contains("\"CI\" is listed twice"), "{err}");
+    }
+
+    #[test]
+    fn mismatches_harness_errors_and_empty_comparisons_are_rejected() {
+        let mut v = good();
+        set(
+            &mut v,
+            "/comparisons/tlc_suite",
+            json!({"matched": 0, "mismatched": 0, "refused": 50, "timed_out": 4, "harness_error": 0}),
+        );
+        set(&mut v, "/comparisons/fuzz_diff/mismatched", json!(1));
+        set(&mut v, "/comparisons/cross_product/harness_error", json!(2));
+        assert_eq!(
+            violations(&v),
+            [
+                Violation::ComparisonTooFew {
+                    suite: ComparisonSuite::TlcSuite,
+                    compared: 0,
+                    min_compared: 1
+                },
+                Violation::ComparisonMismatched {
+                    suite: ComparisonSuite::FuzzDiff,
+                    mismatched: 1
+                },
+                Violation::ComparisonHarnessError {
+                    suite: ComparisonSuite::CrossProduct,
+                    harness_error: 2
+                },
+            ]
+        );
+
+        let record = parse(&good()).unwrap();
+        let mut policy = Policy::release();
+        policy.raise_min_compared(ComparisonSuite::Fuzztla, NonZeroU64::new(1000).unwrap());
+        // a lower bound never weakens a higher one
+        policy.raise_min_compared(ComparisonSuite::Fuzztla, NonZeroU64::new(10).unwrap());
+        assert_eq!(
+            verify(&record, &expected(), &policy, None)
+                .unwrap()
+                .violations(),
+            [Violation::ComparisonTooFew {
+                suite: ComparisonSuite::Fuzztla,
+                compared: 900,
+                min_compared: 1000
+            }]
+        );
+    }
+
+    #[test]
+    fn a_stored_compared_count_or_missing_suite_does_not_parse() {
+        let mut v = good();
+        v["comparisons"]["tlc_suite"]["compared"] = json!(300);
+        let err = parse(&v).unwrap_err();
+        assert!(err.contains("unknown field `compared`"), "{err}");
+        let mut v = good();
+        v["comparisons"].as_object_mut().unwrap().remove("fuzztla");
+        let err = parse(&v).unwrap_err();
+        assert!(err.contains("missing field `fuzztla`"), "{err}");
+    }
+
+    #[test]
+    fn missing_stale_and_failed_hardware_checks_are_rejected() {
+        let mut v = good();
+        v["hardware_checks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("metal_macos");
+        set(
+            &mut v,
+            "/hardware_checks/cuda_rtx5090/commit_sha",
+            json!(OTHER),
+        );
+        set(&mut v, "/hardware_checks/perf_rss/passed", json!(false));
+        assert_eq!(
+            violations(&v),
+            [
+                Violation::HardwareStale {
+                    check: HardwareCheckName::CudaRtx5090,
+                    commit_sha: OTHER.parse().unwrap(),
+                    expected: COMMIT.parse().unwrap()
+                },
+                Violation::HardwareMissing {
+                    check: HardwareCheckName::MetalMacos
+                },
+                Violation::HardwareFailed {
+                    check: HardwareCheckName::PerfRss
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_or_repeated_hardware_checks_do_not_parse() {
+        let mut v = good();
+        v["hardware_checks"]["rocm"] = json!({"commit_sha": COMMIT, "passed": true});
+        assert!(parse(&v).unwrap_err().contains("unknown variant `rocm`"));
+
+        // serde_json keeps the last of two equal keys; the record refuses them instead
+        let text = good().to_string().replace(
+            "\"cuda_rtx5090\":{",
+            "\"cuda_rtx5090\":{\"commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"passed\":false},\"cuda_rtx5090\":{",
+        );
+        let err = ReleaseRecord::parse(&text).unwrap_err().to_string();
+        assert!(err.contains("duplicate key cuda_rtx5090"), "{err}");
+    }
+
+    #[test]
+    fn malformed_json_and_unknown_or_missing_fields_do_not_parse() {
+        assert!(ReleaseRecord::parse("{").is_err());
+        assert!(ReleaseRecord::parse("").is_err());
+        assert!(ReleaseRecord::parse(&format!("{} {{}}", good())).is_err());
+
+        let mut v = good();
+        v["signed_off_by"] = json!("someone");
+        assert!(
+            parse(&v)
+                .unwrap_err()
+                .contains("unknown field `signed_off_by`")
+        );
+
+        for field in [
+            "schema_version",
+            "version",
+            "commit_sha",
+            "created_at_utc",
+            "tlc_version",
+            "corpus_revisions",
+            "archives",
+            "workflows",
+            "soundness_audit",
+            "comparisons",
+            "hardware_checks",
+        ] {
+            let mut v = good();
+            v.as_object_mut().unwrap().remove(field);
+            let err = parse(&v).unwrap_err();
+            assert!(
+                err.contains(&format!("missing field `{field}`")),
+                "{field}: {err}"
+            );
+        }
+
+        let bad = [
+            ("/schema_version", json!(2), "schema 1, not 2"),
+            ("/commit_sha", json!(COMMIT.to_uppercase()), "lowercase hex"),
+            ("/commit_sha", json!(&COMMIT[..12]), "lowercase hex"),
+            ("/version", json!("v0.5.0"), "no leading v"),
+            ("/version", json!("0.5"), "MAJOR.MINOR.PATCH"),
+            ("/version", json!("0.05.0"), "MAJOR.MINOR.PATCH"),
+            (
+                "/created_at_utc",
+                json!("2026-02-30T00:00:00Z"),
+                "YYYY-MM-DD",
+            ),
+            (
+                "/created_at_utc",
+                json!("2026-12-12 18:30:00"),
+                "YYYY-MM-DD",
+            ),
+            ("/tlc_version", json!(""), "1 to 200"),
+            ("/archives/0/sha256", json!("abc"), "64 lowercase hex"),
+            (
+                "/archives/0/filename",
+                json!("../evil.tar.gz"),
+                "plain file name",
+            ),
+            ("/archives/0/filename", json!(SUMS_FILE), "checksum file"),
+            ("/archives/0/size_bytes", json!(-1), "invalid value"),
+        ];
+        for (pointer, value, want) in bad {
+            let mut v = good();
+            set(&mut v, pointer, value);
+            let err = parse(&v).unwrap_err();
+            assert!(err.contains(want), "{pointer}: {err}");
+        }
+
+        let mut v = good();
+        let first = v["archives"][0].clone();
+        v["archives"].as_array_mut().unwrap().push(first);
+        assert!(parse(&v).unwrap_err().contains("is listed twice"));
+    }
+
+    fn write_assets(dir: &Path, archives: &[(&str, &[u8])]) {
+        let mut sums = String::new();
+        for (name, bytes) in archives {
+            fs::write(dir.join(name), bytes).unwrap();
+            let line = format!("{:x}  {name}\n", Sha256::digest(bytes));
+            fs::write(dir.join(format!("{name}{SIDECAR_SUFFIX}")), &line).unwrap();
+            sums.push_str(&line);
+        }
+        fs::write(dir.join(SUMS_FILE), sums).unwrap();
+    }
+
+    fn generate_into(dir: &Path) -> (ReleaseRecord, PathBuf) {
+        let assets = dir.join("assets");
+        fs::create_dir(&assets).unwrap();
+        write_assets(
+            &assets,
+            &[(ARCHIVE_A, b"linux bytes"), (ARCHIVE_B, b"windows bytes")],
+        );
+        let evidence = dir.join("evidence.json");
+        fs::write(&evidence, evidence_text()).unwrap();
+        let out = dir.join("record.json");
+        let report = dir.join("report.json");
+        let ok = generate(&GenerateOpts {
+            expected: expected(),
+            evidence,
+            archives_dir: assets.clone(),
+            out: out.clone(),
+            created_at: Some("2026-12-12T18:30:00Z".parse().unwrap()),
+            policy: Policy::release(),
+            report: Some(report.clone()),
+        })
+        .unwrap();
+        assert!(ok);
+        let report: Value = serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+        assert_eq!(report["accepted"], json!(true));
+        (ReleaseRecord::load(&out).unwrap(), assets)
+    }
+
+    fn evidence_text() -> String {
+        evidence().to_string()
+    }
+
+    fn disk_violations(record: &ReleaseRecord, assets: &Path) -> Vec<Violation> {
+        verify(record, &expected(), &Policy::release(), Some(assets))
+            .unwrap()
+            .violations()
+            .to_vec()
+    }
+
+    #[test]
+    fn generate_hashes_the_archive_bytes_and_verifies_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (record, assets) = generate_into(tmp.path());
+        let a: ArchiveName = ARCHIVE_A.parse().unwrap();
+        assert_eq!(
+            record.archives.get(&a),
+            Some(&ArchiveFacts {
+                sha256: Sha256Digest::of(Sha256::digest(b"linux bytes")),
+                size_bytes: 11
+            })
+        );
+        assert_eq!(record.created_at_utc.as_str(), "2026-12-12T18:30:00Z");
+        assert_eq!(disk_violations(&record, &assets), []);
+
+        let ok = verify_file(&VerifyOpts {
+            record: tmp.path().join("record.json"),
+            expected: expected(),
+            archives_dir: Some(assets),
+            policy: Policy::release(),
+            report: None,
+        })
+        .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn tampered_archive_bytes_are_rejected_even_when_the_checksums_agree_with_the_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (record, assets) = generate_into(tmp.path());
+        // same length, different bytes: SHA256SUMS.txt, the .sha256 and the record all hold
+        // the old hash
+        fs::write(assets.join(ARCHIVE_A), b"LINUX bytes").unwrap();
+        let old = Sha256Digest::of(Sha256::digest(b"linux bytes"));
+        let new = Sha256Digest::of(Sha256::digest(b"LINUX bytes"));
+        let a: ArchiveName = ARCHIVE_A.parse().unwrap();
+        assert_eq!(
+            disk_violations(&record, &assets),
+            [
+                Violation::ArchiveHashChanged {
+                    filename: a.clone(),
+                    recorded: old.clone(),
+                    actual: new.clone()
+                },
+                Violation::ChecksumMismatch {
+                    file: format!("{ARCHIVE_A}{SIDECAR_SUFFIX}"),
+                    filename: a.clone(),
+                    listed: old.clone(),
+                    actual: new.clone()
+                },
+                Violation::ChecksumMismatch {
+                    file: SUMS_FILE.into(),
+                    filename: a,
+                    listed: old,
+                    actual: new
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn checksum_files_that_disagree_with_the_bytes_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (record, assets) = generate_into(tmp.path());
+        let b_hash = format!("{:x}", Sha256::digest(b"windows bytes"));
+        let forged = "f".repeat(64);
+        fs::write(
+            assets.join(SUMS_FILE),
+            format!("{forged}  {ARCHIVE_A}\n{b_hash} *{ARCHIVE_B}\n{b_hash}  {ARCHIVE_B}\n{forged}  extra.tar.gz\nnot a line\n"),
+        )
+        .unwrap();
+        let a: ArchiveName = ARCHIVE_A.parse().unwrap();
+        assert_eq!(
+            disk_violations(&record, &assets),
+            [
+                Violation::ChecksumLineMalformed {
+                    file: SUMS_FILE.into(),
+                    line: 5,
+                    text: "not a line".into()
+                },
+                Violation::ChecksumMismatch {
+                    file: SUMS_FILE.into(),
+                    filename: a.clone(),
+                    listed: forged.parse().unwrap(),
+                    actual: Sha256Digest::of(Sha256::digest(b"linux bytes"))
+                },
+                Violation::ChecksumListedTwice {
+                    file: SUMS_FILE.into(),
+                    filename: ARCHIVE_B.into()
+                },
+                Violation::ChecksumUnrecorded {
+                    file: SUMS_FILE.into(),
+                    filename: "extra.tar.gz".into()
+                },
+            ]
+        );
+
+        fs::write(assets.join(SUMS_FILE), format!("{b_hash}  {ARCHIVE_B}\n")).unwrap();
+        assert_eq!(
+            disk_violations(&record, &assets),
+            [Violation::ChecksumMissing {
+                file: SUMS_FILE.into(),
+                filename: a
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_resized_and_unrecorded_archives_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (record, assets) = generate_into(tmp.path());
+        fs::remove_file(assets.join(ARCHIVE_B)).unwrap();
+        fs::write(assets.join(ARCHIVE_A), b"linux bytes, longer").unwrap();
+        fs::write(assets.join("warpspec-v0.5.0-riscv.tar.gz"), b"stray").unwrap();
+        let found = disk_violations(&record, &assets);
+        let kinds: Vec<&str> = found
+            .iter()
+            .map(|v| match v {
+                Violation::ArchiveSizeChanged { .. } => "size",
+                Violation::ArchiveHashChanged { .. } => "hash",
+                Violation::ArchiveMissing { .. } => "missing",
+                Violation::UnrecordedArchive { .. } => "unrecorded",
+                Violation::ChecksumMismatch { .. } => "checksum",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "missing",
+                "size",
+                "hash",
+                "unrecorded",
+                "checksum",
+                "checksum"
+            ],
+            "{found:#?}"
+        );
+        assert!(found.contains(&Violation::UnrecordedArchive {
+            filename: "warpspec-v0.5.0-riscv.tar.gz".into()
+        }));
+    }
+
+    #[test]
+    fn verify_file_fails_on_a_rejected_or_malformed_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, assets) = generate_into(tmp.path());
+        let path = tmp.path().join("record.json");
+        let report = tmp.path().join("rejected.json");
+        let opts = VerifyOpts {
+            record: path.clone(),
+            expected: Expected {
+                commit: OTHER.parse().unwrap(),
+                version: "0.5.0".parse().unwrap(),
+            },
+            archives_dir: Some(assets),
+            policy: Policy::release(),
+            report: Some(report.clone()),
+        };
+        assert!(!verify_file(&opts).unwrap());
+        let body: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(body["accepted"], json!(false));
+        assert_eq!(body["violations"][0]["kind"], json!("commit_mismatch"));
+        // every workflow and hardware check is also stale against the other commit
+        assert_eq!(body["violations"].as_array().unwrap().len(), 1 + 3 + 4);
+
+        fs::write(&path, "{\"schema_version\": 1").unwrap();
+        let err = verify_file(&opts).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("parsing release record"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn evidence_with_record_only_fields_does_not_parse() {
+        let mut v = evidence();
+        v["commit_sha"] = json!(COMMIT);
+        let err = serde_json::from_value::<ReleaseEvidence>(v)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field `commit_sha`"), "{err}");
+    }
+
+    #[test]
+    fn timestamps_render_the_civil_date() {
+        assert_eq!(UtcTimestamp::from_unix(0).as_str(), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            UtcTimestamp::from_unix(951_782_400).as_str(),
+            "2000-02-29T00:00:00Z"
+        );
+        assert_eq!(
+            UtcTimestamp::from_unix(1_797_100_245).as_str(),
+            "2026-12-12T18:30:45Z"
+        );
+        assert!(parse_timestamp(UtcTimestamp::now().as_str()).is_ok());
+    }
+}

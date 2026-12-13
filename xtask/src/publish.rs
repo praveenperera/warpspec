@@ -6,7 +6,9 @@
 //! a crate whose dependencies it does not have
 //!
 //! `cargo xtask publish-order` prints the order; `cargo xtask publish` publishes in it, skipping
-//! the versions crates.io already has, so a rerun of a partly published release finishes it
+//! the versions crates.io already has, so a rerun of a partly published release finishes it.
+//! Only the release workflow publishes: outside GitHub Actions it runs as a dry run, or with
+//! `--allow-new` to register crates crates.io has never seen and nothing else
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -272,7 +274,7 @@ fn index_path(name: &str) -> String {
 }
 
 /// What crates.io's index says of a crate
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Published {
     /// The index has no such crate: its first version must go up with a token, as trusted
     /// publishing can only add versions to a crate that exists
@@ -326,36 +328,119 @@ pub fn print_order(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `cargo xtask publish`: publishes every crate crates.io does not have yet, in publish order,
-/// with `cargo publish --locked` and the token in `CARGO_REGISTRY_TOKEN`. Before anything goes
-/// up it checks that every crate exists on crates.io unless `allow_new`, since a crate's first
-/// version needs a token tied to an account, not the trusted-publishing token a workflow gets.
-/// `dry_run` only says what it would publish
-pub fn publish(root: &Path, dry_run: bool, allow_new: bool) -> Result<()> {
-    let crates = ordered(root)?;
-    let mut states = Vec::with_capacity(crates.len());
-    for krate in &crates {
-        states.push(published(&krate.name, &krate.version)?);
+/// Where `cargo xtask publish` runs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runner {
+    /// A GitHub Actions job (`GITHUB_ACTIONS=true`): the release workflow, which publishes
+    /// through trusted publishing
+    Ci,
+    /// Anywhere else, such as a maintainer's checkout
+    Local,
+}
+
+impl Runner {
+    /// Reads `GITHUB_ACTIONS`, which GitHub Actions sets to `true` in every job
+    pub fn from_env() -> Self {
+        match std::env::var("GITHUB_ACTIONS").as_deref() {
+            Ok("true") => Self::Ci,
+            _ => Self::Local,
+        }
     }
-    let new: Vec<&str> = crates
-        .iter()
-        .zip(&states)
-        .filter(|(_, s)| **s == Published::NoCrate)
-        .map(|(c, _)| c.name.as_str())
-        .collect();
-    if !new.is_empty() && !allow_new {
+}
+
+/// Whether `cargo xtask publish` uploads anything
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Only say what would be published (`--dry-run`)
+    DryRun,
+    /// Run `cargo publish`
+    Publish,
+}
+
+/// What `cargo xtask publish` does with a crate crates.io has never seen
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewCrates {
+    /// Fail naming it, before anything goes up
+    Refuse,
+    /// Create it (`--allow-new`); outside CI, create only such crates
+    Create,
+}
+
+/// What `cargo xtask publish` does with one crate
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// crates.io has this version already
+    AlreadyPublished,
+    /// Publish this version (or, in a dry run, say it would)
+    Publish,
+}
+
+/// Decides, before anything goes up, what happens to each of `crates`, reading crates.io
+/// through `registry`. Outside CI a real publish needs `--allow-new` and then may only create
+/// crates crates.io has never seen: a new version of an existing crate goes up only through
+/// .github/workflows/release.yml, whose trusted publishing ties it to the tagged commit's build
+pub fn plan(
+    crates: &[Crate],
+    runner: Runner,
+    mode: Mode,
+    new: NewCrates,
+    mut registry: impl FnMut(&Crate) -> Result<Published>,
+) -> Result<Vec<Step>> {
+    if runner == Runner::Local && mode == Mode::Publish && new == NewCrates::Refuse {
         bail!(
-            "crates.io has no {} yet; trusted publishing can only add versions to crates that exist, so publish their first versions by hand with a token, in the order `cargo xtask publish-order` prints, and register this workflow as each crate's trusted publisher (docs/releasing.md)",
-            new.join(", ")
+            "cargo xtask publish only publishes from GitHub Actions: tags publish through .github/workflows/release.yml with trusted publishing. Run it with --dry-run to see what a release would publish, or with --allow-new to register crates crates.io has never seen (docs/releasing.md)"
         );
     }
-    for (krate, state) in crates.iter().zip(&states) {
+    let mut states = Vec::with_capacity(crates.len());
+    for krate in crates {
+        states.push(registry(krate)?);
+    }
+    let names = |want: Published| -> Vec<&str> {
+        crates
+            .iter()
+            .zip(&states)
+            .filter(|(_, s)| **s == want)
+            .map(|(c, _)| c.name.as_str())
+            .collect()
+    };
+    let unregistered = names(Published::NoCrate);
+    if !unregistered.is_empty() && new == NewCrates::Refuse {
+        bail!(
+            "crates.io has no {} yet; trusted publishing can only add versions to crates that exist, so publish their first versions by hand with a token, in the order `cargo xtask publish-order` prints, and register this workflow as each crate's trusted publisher (docs/releasing.md)",
+            unregistered.join(", ")
+        );
+    }
+    let existing = names(Published::Missing);
+    if runner == Runner::Local && mode == Mode::Publish && !existing.is_empty() {
+        bail!(
+            "--allow-new outside CI only registers crates crates.io has never seen, but crates.io already has {}: their new versions publish only through .github/workflows/release.yml with trusted publishing, so nothing was published",
+            existing.join(", ")
+        );
+    }
+    Ok(states
+        .into_iter()
+        .map(|s| match s {
+            Published::Present => Step::AlreadyPublished,
+            Published::NoCrate | Published::Missing => Step::Publish,
+        })
+        .collect())
+}
+
+/// `cargo xtask publish`: publishes every crate crates.io does not have yet, in publish order,
+/// with `cargo publish --locked` and the token in `CARGO_REGISTRY_TOKEN`, after [`plan`] has
+/// accepted every crate. `Mode::DryRun` only says what it would publish
+pub fn publish(root: &Path, runner: Runner, mode: Mode, new: NewCrates) -> Result<()> {
+    let crates = ordered(root)?;
+    let steps = plan(&crates, runner, mode, new, |c| {
+        published(&c.name, &c.version)
+    })?;
+    for (krate, step) in crates.iter().zip(steps) {
         let id = format!("{} {}", krate.name, krate.version);
-        if *state == Published::Present {
+        if step == Step::AlreadyPublished {
             println!("{id}: already on crates.io");
             continue;
         }
-        if dry_run {
+        if mode == Mode::DryRun {
             println!("{id}: would publish ({})", krate.manifest.display());
             continue;
         }
@@ -382,6 +467,7 @@ pub fn publish(root: &Path, dry_run: bool, allow_new: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Published::{Missing, NoCrate, Present};
 
     fn krate(name: &str, deps: &[&str]) -> (String, Crate) {
         (
@@ -425,6 +511,104 @@ mod tests {
                 .collect();
         let err = order(&crates).unwrap_err().to_string();
         assert!(err.contains("\"a\", \"b\""), "{err}");
+    }
+
+    /// The plan for crates `a`, `b` and `c` when crates.io's answers are `states`, with how
+    /// many crates the registry was asked about
+    fn plan_for(
+        runner: Runner,
+        mode: Mode,
+        new: NewCrates,
+        states: [Published; 3],
+    ) -> (Result<Vec<Step>>, usize) {
+        let crates: Vec<Crate> = ["a", "b", "c"].iter().map(|n| krate(n, &[]).1).collect();
+        let mut asked = 0;
+        let answers: BTreeMap<String, Published> =
+            crates.iter().map(|c| c.name.clone()).zip(states).collect();
+        let steps = plan(&crates, runner, mode, new, |c| {
+            asked += 1;
+            Ok(answers[&c.name])
+        });
+        (steps, asked)
+    }
+
+    #[test]
+    fn a_local_publish_without_allow_new_is_refused_before_reading_crates_io() {
+        let (steps, asked) = plan_for(
+            Runner::Local,
+            Mode::Publish,
+            NewCrates::Refuse,
+            [Missing, Missing, Missing],
+        );
+        let err = steps.unwrap_err().to_string();
+        assert!(err.contains("only publishes from GitHub Actions"), "{err}");
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn a_local_allow_new_publish_refuses_a_crate_crates_io_already_has() {
+        let (steps, asked) = plan_for(
+            Runner::Local,
+            Mode::Publish,
+            NewCrates::Create,
+            [NoCrate, Missing, NoCrate],
+        );
+        let err = steps.unwrap_err().to_string();
+        assert!(err.contains("crates.io already has b:"), "{err}");
+        assert!(err.contains("release.yml"), "{err}");
+        assert_eq!(asked, 3);
+    }
+
+    #[test]
+    fn a_local_allow_new_publish_creates_only_unregistered_crates() {
+        // a rerun after a rate limit finds the crates it already created at this version
+        let (steps, _) = plan_for(
+            Runner::Local,
+            Mode::Publish,
+            NewCrates::Create,
+            [Present, NoCrate, NoCrate],
+        );
+        assert_eq!(
+            steps.unwrap(),
+            [Step::AlreadyPublished, Step::Publish, Step::Publish]
+        );
+    }
+
+    #[test]
+    fn a_ci_publish_adds_versions_to_existing_crates() {
+        let (steps, _) = plan_for(
+            Runner::Ci,
+            Mode::Publish,
+            NewCrates::Refuse,
+            [Missing, Present, Missing],
+        );
+        assert_eq!(
+            steps.unwrap(),
+            [Step::Publish, Step::AlreadyPublished, Step::Publish]
+        );
+        // but trusted publishing cannot create a crate, so CI refuses one crates.io lacks
+        let (steps, _) = plan_for(
+            Runner::Ci,
+            Mode::Publish,
+            NewCrates::Refuse,
+            [Missing, NoCrate, Missing],
+        );
+        let err = steps.unwrap_err().to_string();
+        assert!(err.contains("crates.io has no b yet"), "{err}");
+    }
+
+    #[test]
+    fn a_local_dry_run_plans_like_ci() {
+        let (steps, _) = plan_for(
+            Runner::Local,
+            Mode::DryRun,
+            NewCrates::Refuse,
+            [Missing, Present, Missing],
+        );
+        assert_eq!(
+            steps.unwrap(),
+            [Step::Publish, Step::AlreadyPublished, Step::Publish]
+        );
     }
 
     #[test]
