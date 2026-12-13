@@ -59,6 +59,8 @@ A parameterized `INSTANCE` can take operators as arguments. For example, `P(k, F
 
 Module-scoped config values apply when the Java operator has a different parameter count and TLC keeps the source definition. For example, `CONSTANT factorial = [Combinatorics] 7` assigns the function value itself. The `SequencesExt` replacement operators use Java string rules for strings and the module definitions for other sequences.
 
+The interpreter treats operations that depend on model names, the current trace, or the run as state dependent. It also tracks random draws separately from register access. This limits when the interpreter can reuse a value or defer its evaluation.
+
 ## Commands
 
 ```bash

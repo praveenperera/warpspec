@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use warpspec_syntax::lower::canonical_name;
 
-use crate::{DeclId, JvmProperties, OVERRIDES_PROPERTY, OverrideEntry, OverrideKind, shadow};
+use crate::{DeclId, JvmProperties, OverrideEntry, OverrideKind, shadow};
 
 /// Intrinsic effect, in addition to the effects of evaluated arguments and callbacks
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -439,14 +439,7 @@ pub enum OverrideClasses {
 impl OverrideClasses {
     /// Combines the loader's class search with TLC's override index property
     pub fn detect(jvm: &JvmProperties, local: Option<&(String, PathBuf)>) -> Self {
-        // an explicitly empty index disables the default CommunityModules index
-        if !jvm.custom_override_classes().is_empty()
-            || jvm.get_tlc(OVERRIDES_PROPERTY).is_ok_and(|value| {
-                value
-                    .split(if cfg!(windows) { ';' } else { ':' })
-                    .all(str::is_empty)
-            })
-        {
+        if jvm.custom_override_index().is_some() {
             Self::CustomIndex
         } else if local.is_some() {
             Self::Local

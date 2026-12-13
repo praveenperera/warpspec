@@ -124,9 +124,8 @@ impl<'a> SpecProcessor<'a> {
                 name: sv.name.clone(),
                 at: Node::Written(sv.module.clone()),
             });
-            // In TLC's `SpecProcessor.processSpec`, module-scoped constant values (`modConstants`,
-            // `X = [M]v`) run before `processModuleOverrides`, so a Java module method overwrites
-            // `opDef.getBody()` on any Java-overridden operator.
+            // scoped values precede processModuleOverrides in TLC, so only a method
+            // installed at the declared arity can replace the configured body
             if scopes
                 .arity(Some(&sv.module), &sv.name)
                 .is_some_and(|arity| {

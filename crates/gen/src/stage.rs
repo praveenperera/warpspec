@@ -3349,7 +3349,7 @@ pub struct GenCore<'a> {
     /// Definitions in the root scope owned by an unlowered non-Java module (such as `TLAPS` or
     /// `Reals`), mapped to that module's name
     pub skipped_defs: HashMap<String, String>,
-    /// The definitions of loaded modules TLC computes in Java ([`crate::bundled::java_computed`]),
+    /// The definitions of loaded modules TLC computes in Java ([`warpspec_sema::overrides::installed`]),
     /// which TLC never unfolds as it splits a PROPERTY into its checks
     pub java_defs: HashSet<String>,
     /// Another module's LOCAL definitions, which are no definitions the cfg sees
@@ -20289,17 +20289,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let mut values = Vec::new();
                 for param in [r, s, t] {
                     let value = self.ev(cx, env, param)?;
-                    values.push(
-                        self.const_cv(&value)
-                            .ok_or_else(|| crate::bundled::override_error(name))?,
-                    );
+                    values.push(self.const_cv(&value));
                 }
-                if let [CV::Str(r), CV::Str(s), CV::Str(t)] = values.as_slice() {
+                // one non-string guarantees Java returns null even when another input varies
+                if values.iter().flatten().any(|v| !matches!(v, CV::Str(_))) {
+                    return self.ev(cx, env, body);
+                }
+                if let [Some(CV::Str(r)), Some(CV::Str(s)), Some(CV::Str(t))] = values.as_slice() {
                     let result = replace_string(id, r, s, t)
                         .ok_or_else(|| crate::bundled::override_error(name))?;
                     return Ok(V::C(CV::Str(result)));
                 }
-                return self.ev(cx, env, body);
+                return Err(crate::bundled::override_error(name));
             }
             crate::bundled::JAVA_OVERRIDE => {
                 let (op, params) = match args {

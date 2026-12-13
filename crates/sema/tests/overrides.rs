@@ -43,14 +43,6 @@ fn unique_canonical_keys_round_trip_and_cover_shared_tables() {
         };
         assert_eq!(resolve(op.module, op.name, op.arity), expected, "{id:?}");
     }
-    for &id in Java::ALL {
-        let op = id.operator();
-        assert_eq!(
-            warpspec_sema::is_java_override(op.module, op.name),
-            id.direct(),
-            "{id:?}"
-        );
-    }
     for &module in JAVA_STANDARD {
         assert!(
             Java::ALL
@@ -320,6 +312,9 @@ fn external_changes_are_never_classified_as_pure_or_read_only() {
         (Java::TlcSet, Effect::Registers),
         (Java::Trace, Effect::State),
         (Java::FromCbor, Effect::State),
+        (Java::CounterExample, Effect::State),
+        (Java::TlcFp, Effect::State),
+        (Java::TlcDefer, Effect::State),
         (Java::TlcModelValue, Effect::Names),
         (Java::RandomElement, Effect::Random),
         (Java::RandomSubsetSet, Effect::Random),

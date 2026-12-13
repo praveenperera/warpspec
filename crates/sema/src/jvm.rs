@@ -167,16 +167,12 @@ impl JvmProperties {
         }
     }
 
-    /// Custom Java override-index class names configured via `-Dtlc2.overrides.TLCOverrides=...`,
-    /// excluding empty entries and the default `tlc2.overrides.TLCOverrides` (whose local `.class`
-    /// file is checked separately by [`crate::shadow::user_module_override`]).
-    pub fn custom_override_classes(&self) -> Vec<&str> {
-        let Some(val) = self.given.get(OVERRIDES_PROPERTY) else {
-            return Vec::new();
-        };
+    /// The explicit index when it adds custom classes or disables the default index
+    pub fn custom_override_index(&self) -> Option<&str> {
+        let value = self.given.get(OVERRIDES_PROPERTY)?;
         let sep = if cfg!(windows) { ';' } else { ':' };
-        val.split(sep)
-            .filter(|s| !s.is_empty() && *s != OVERRIDES_PROPERTY)
-            .collect()
+        let mut classes = value.split(sep).filter(|s| !s.is_empty()).peekable();
+        (classes.peek().is_none() || classes.any(|name| name != OVERRIDES_PROPERTY))
+            .then_some(value)
     }
 }

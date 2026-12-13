@@ -357,14 +357,10 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         return Err(Rejected::Spec(errors.join("\n")).into());
     }
     let jvm = crate::startup::jvm_properties(args)?;
-    let custom_overrides = jvm.custom_override_classes();
-    if warpspec_sema::overrides::OverrideClasses::detect(&jvm, None)
-        == warpspec_sema::overrides::OverrideClasses::CustomIndex
-    {
+    if let Some(index) = jvm.custom_override_index() {
         bail!(
-            "custom Java module override property -D{}={} is set, which the generator does not execute",
+            "custom Java module override property -D{}={index:?} changes the default override index, which the generator does not execute",
             warpspec_sema::OVERRIDES_PROPERTY,
-            custom_overrides.join(", ")
         );
     }
     let mut search_dirs: Vec<std::path::PathBuf> = args.lib_first.clone();
@@ -2844,7 +2840,7 @@ fn rename_standard_uses(
 /// In TLC, when a Java-overridden operator such as `Bags!BagIn` is not directly overridden in
 /// `.cfg`, TLC runs `tlc2.module.Bags.BagIn` directly and never calls cfg-overridden operators
 /// like `BagToSet <- Override` referenced inside `Bags.tla`. Because the generator evaluates
-/// `JAVA_DEFINED` operators from their built-in TLA+ bodies, we clone any referenced definitions
+/// some Java methods from their built-in TLA+ bodies, we clone any referenced definitions
 /// under un-overrideable `!jb!<module>!<op>` names before `.cfg` overrides mutate module bodies,
 /// and rewrite free operator references inside Java-overridden bodies (and their pristine helper
 /// copies) to call those pristine copies or `!standard!<op>`. Direct overrides of a Java-overridden
