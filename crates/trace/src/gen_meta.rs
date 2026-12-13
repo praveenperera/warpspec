@@ -94,6 +94,9 @@ impl GenMeta {
 /// cannot do without
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitCut {
+    /// Init failed before emitting any state, so the search has known zero totals
+    #[serde(default)]
+    pub before_first: bool,
     /// Prints, writes or checks the generator cannot settle in Init's later branches, which
     /// TLC's `-dfid` and `-simulate` meet as they compute all of Init before checking a
     /// state, and its `-continue` as it goes on to them

@@ -417,11 +417,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// Ends branch `br` at error `m`, raised by staging that began when the branch had the
     /// checks and errors `mark` counts, as `ev_branch` does; any other error stays fatal
     pub(crate) fn fail_branch(&self, br: &mut Cx, mark: (usize, usize), m: String) -> R<()> {
-        // under --tlc-ints an error of TLC's integer arithmetic in an action (an overflow,
-        // 0^0, a negative exponent) is TLC's error, never a gap in the staging
-        let overflow = self.tlc_ints
-            && !br.init
-            && crate::cv::eval_message(&m).is_some_and(crate::stage::is_int_error);
+        // a folded arithmetic failure in Next is the same module error as a runtime one
+        let overflow =
+            !br.init && crate::cv::eval_message(&m).is_some_and(crate::stage::is_int_error);
         // an Init branch that raises ends there, as TLC finds the states before it first
         let in_init = br.when == crate::rt::When::Init;
         // a primed variable read before Next assigns it is the spec's error wherever the read

@@ -1,4 +1,4 @@
-//! `--tlc-ints`: a counterexample that ends in TLC's integer overflow, reported as TLC
+//! A counterexample that ends in TLC's integer overflow, reported as TLC
 //! reports it
 //!
 //! A backend raises one flag for a successor it cannot build, and one for an error evaluating
@@ -79,10 +79,10 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
         // may flag as a standard module's error
         Verdict::Error(EvalError::Next {
             action,
-            raised: Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown,
+            raised: raised @ (Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown),
             stage,
             ..
-        }) if tlc_ints => match stage {
+        }) if tlc_ints || *raised == Raised::Module => match stage {
             CheckStage::Next => Site::Next {
                 action: action.clone(),
             },
@@ -94,14 +94,17 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
             },
         },
         Verdict::Error(
-            EvalError::Invariant { name: n, .. }
-            | EvalError::ContinuedInvariant { name: n, .. }
-            | EvalError::InitInvariant(n)
-            | EvalError::SimInitInvariant(n),
+            EvalError::Invariant { name: n, .. } | EvalError::ContinuedInvariant { name: n, .. },
         ) if tlc_ints => Site::Invariant {
             name: n.clone(),
             pruned: false,
         },
+        Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => {
+            Site::Invariant {
+                name: n.clone(),
+                pruned: false,
+            }
+        }
         Verdict::Error(EvalError::PrunedInvariant { name, .. }) => Site::Invariant {
             name: name.clone(),
             pruned: true,
@@ -113,7 +116,7 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
 /// Whether `verdict` holds an invariant evaluation error whose exact TLC exception class
 /// (`Assert` / `Module` / `Eval`) must be classified even without `--tlc-ints`: on a pruned
 /// successor, on the successor TLC's replay raised first, or the one `-continue` stops at
-fn needs_class(verdict: &Verdict) -> bool {
+pub(crate) fn needs_class(verdict: &Verdict) -> bool {
     match verdict {
         Verdict::Error(EvalError::ContinuedInvariant { raised, .. }) => {
             continued_needs_class(raised)
@@ -413,18 +416,23 @@ pub fn apply(
     };
     let found = match evaluate(run, &request) {
         Ok(v) => v,
+        // a diagnostic replay cannot invalidate an already classified module error
+        Err(EvalFailure::Generator(stop)) if !tlc_ints && !needs_class(verdict) => {
+            draft.notes.push(stop.message);
+            return Ok(());
+        }
         Err(EvalFailure::Generator(stop)) => return Err(stop),
         Err(EvalFailure::Failed(e)) => {
             if let Site::Invariant { name, pruned: true } = &site {
                 return Err(unclassified(name, &e));
             }
             draft.notes.push(format!(
-                "--tlc-ints could not tell whether the trace ends in TLC's integer overflow: {e}"
+                "the checker could not tell whether the trace ends in TLC's integer overflow: {e}"
             ));
             return Ok(());
         }
     };
-    if tlc_ints
+    if (tlc_ints || !matches!(site, Site::Invariant { pruned: true, .. }))
         && raised_kind(&found) == Some(RaisedKind::Module)
         && let Some(error) = found["error"].as_str().and_then(IntError::parse)
     {
@@ -495,7 +503,7 @@ pub fn apply(
     }
     if let Some(r) = found["refused"].as_str() {
         draft.notes.push(format!(
-            "--tlc-ints could not tell whether the trace ends in TLC's integer overflow: {r}"
+            "the checker could not tell whether the trace ends in TLC's integer overflow: {r}"
         ));
     }
     Ok(())

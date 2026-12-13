@@ -1078,10 +1078,7 @@ fn run(
     };
     if !ok {
         let v = generator_failure(&meta, &stderr, exit_code);
-        let verdict = match flags.ints {
-            Ints::Tlc => init_overflow(v),
-            Ints::Default | Ints::Bits(_) => v,
-        };
+        let verdict = init_overflow(v, flags.ints);
         said.refusal = confirmed_refusal(&verdict, &meta, exit_code, cancel);
         return Err(Box::new(verdict));
     }
@@ -1330,15 +1327,14 @@ impl AfterCheck {
     }
 }
 
-/// Under `--tlc-ints`, a generation stopped by TLC's integer overflow: the generator
-/// computes the initial states and the constants they need, and checks an overflow in an
-/// action as the model runs, so this is TLC's error computing the initial states
-fn init_overflow(v: Verdict) -> Verdict {
+/// Identifies arithmetic errors in Init. Only TLC integer mode guarantees that a
+/// generation stop outside Init cannot be an encoding limit
+fn init_overflow(v: Verdict, ints: Ints) -> Verdict {
     const AT: &str = "evaluation error: ";
     // how gen/src/main.rs's Rejected::Init words its error
     const INIT_FAILED: &str = "Evaluating Init failed: ";
     let error = match &v {
-        Verdict::Stopped(s) if s.kind == StopKind::Generation => s
+        Verdict::Stopped(s) if ints == Ints::Tlc && s.kind == StopKind::Generation => s
             .message
             .split_once(AT)
             .and_then(|(_, rest)| IntError::parse(rest)),
@@ -1649,7 +1645,7 @@ mod tests {
             effects: Some(Vec::new()),
             ..GenMeta::started()
         };
-        let verdict = init_overflow(generator_failure(&meta, b"", Some(1)));
+        let verdict = init_overflow(generator_failure(&meta, b"", Some(1)), Ints::Tlc);
         assert!(matches!(
             verdict,
             Verdict::Error(EvalError::Int {

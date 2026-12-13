@@ -798,7 +798,7 @@ fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
             features.insert(feature);
             conj.push(format!("({fork})"));
         }
-        let (update, feature) = match rng.below(5) {
+        let (update, feature) = match rng.below(6) {
             0 => (format!("x' = (x + 1) % {k} /\\ UNCHANGED f"), "step"),
             1 => (
                 format!(
@@ -811,6 +811,15 @@ fn multiplicity_spec(rng: &mut Rng) -> TextSpec {
                 "multi_except",
             ),
             3 => ("x' = x /\\ f' = f".to_string(), "self_loop"),
+            4 => {
+                let expr = rng.pick(&[
+                    "2147483647 + (x + 1)",
+                    "(-2147483647 - 1) \\div (-1)",
+                    "2^63",
+                    "100000 * (x + 100000)",
+                ]);
+                (format!("x' = {expr} /\\ UNCHANGED f"), "integer_overflow")
+            }
             _ => (
                 format!("(x' = (x + 1) % {k} \\/ x' = (x + 1) % {k}) /\\ UNCHANGED f"),
                 "duplicate_branch",
@@ -1874,6 +1883,7 @@ mod tests {
             "case_fork",
             "multi_except",
             "duplicate_branch",
+            "integer_overflow",
         ] {
             assert!(m.contains(f), "multiplicity never reaches {f}");
         }

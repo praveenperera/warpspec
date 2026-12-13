@@ -308,8 +308,7 @@ enum Raised {
     /// A standard module's error, such as `x \div 0`, which those operations never raise as a
     /// `FingerprintException`, as their operands are values already
     Module,
-    /// A standard module's integer overflow (`Fault::Overflow`), which only `--tlc-ints`
-    /// reports as a module error on a step
+    /// A standard module's integer overflow (`Fault::Overflow`)
     Overflow,
     /// A false `Assert`, which TLC raises with its own code (exit 14), and never as a
     /// `FingerprintException` either
@@ -385,8 +384,7 @@ pub enum NextCause {
     /// A standard-module `EvalException` inside an action composition `A \cdot B` (TLC's exit
     /// 255), traced up to the state it was expanding
     Composed,
-    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers, which only
-    /// `--tlc-ints` reports with TLC's exit code
+    /// [`NextCause::Module`] for a result outside TLC's 32-bit integers
     Overflow,
     /// A false Assert evaluating Next (exit 14), traced up to the state it was expanding
     Assert,
@@ -405,8 +403,7 @@ pub enum NextCause {
     /// A standard-module `EvalException` evaluating a CONSTRAINT or ACTION_CONSTRAINT on a
     /// successor (exit 255), traced up to that successor
     ConstraintModule(Pruner),
-    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers, which only
-    /// `--tlc-ints` reports with TLC's exit code
+    /// [`NextCause::ConstraintModule`] for a result outside TLC's 32-bit integers
     ConstraintOverflow(Pruner),
 }
 
@@ -433,11 +430,6 @@ impl NextCause {
                 | Self::ConstraintModule(_)
                 | Self::ConstraintOverflow(_)
         )
-    }
-
-    /// Whether leaving TLC's 32-bit integers raised it
-    pub fn overflow(self) -> bool {
-        matches!(self, Self::Overflow | Self::ConstraintOverflow(_))
     }
 
     /// The CONSTRAINT or ACTION_CONSTRAINT that raised it on a successor, which TLC traces up

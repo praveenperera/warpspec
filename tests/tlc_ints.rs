@@ -177,9 +177,10 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// The cases the rustc runner checks too, one per site, since each builds a runner
+/// The arithmetic operations and evaluation sites the rustc runner checks too
 const RUSTC: &[&str] = &[
-    "Add", "Neg", "ZeroPow", "Level", "InitOver", "InvLater", "Count",
+    "Add", "Sub", "Mul", "Div", "Neg", "Pow", "Pow63", "ZeroPow", "Level", "InitOver", "InvInit",
+    "InvLater", "Count",
 ];
 
 fn spec(c: &Case) -> String {
@@ -211,6 +212,12 @@ fn assert_check(c: &Case, backend: &str, out: &Output) {
     let at = format!("{} on {backend}: {v}", c.cfg);
     assert_eq!(out.status.code(), Some(c.exit), "{at}");
     assert_eq!(v["exit_code"], c.exit, "{at}");
+    if c.cfg == "InitOver" {
+        for field in ["generated", "distinct", "queue", "depth"] {
+            assert_eq!(v["compiled_bfs"][field], 0, "{at}");
+        }
+        assert!(v["trace"].is_null(), "{at}");
+    }
     match &c.error {
         Some(e) => {
             assert_eq!(v["error"]["kind"], e.kind, "{at}");
