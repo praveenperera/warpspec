@@ -23,8 +23,10 @@ use crate::memory::{BudgetedDeque, BudgetedVec, Gate};
 use super::formula::Fair;
 use super::graph::Recorder;
 
-/// The most product nodes a check takes, as the compiled pipeline takes
-const MAX_NODES: u64 = 1 << 31;
+use warpspec_tableau::product::{
+    Best, Cursor as Cur, Cycle, Judgment, Literal, MAX_NODES, Need, Order, Pairs, Parallel,
+    Relation, Rules, Search, Site, StemLimit, competes, competing, cost, improves, tight,
+};
 
 /// Gives the check up at the machine's deadline, looking at the clock every few thousand
 /// steps
@@ -54,11 +56,11 @@ struct Product<'a, 'p> {
     /// reach, the literals over them are in `reached_lits`, tested on the state a step reached,
     /// and the rest on the graph's state, which stands for its view, as TLC tests its tableau
     /// on each successor and its other conditions on the states it explores
-    state_lits: Vec<Vec<u32>>,
-    reached_lits: Vec<Vec<u32>>,
-    step_lits: Vec<Vec<u32>>,
+    state_lits: Vec<Vec<Literal>>,
+    reached_lits: Vec<Vec<Literal>>,
+    step_lits: Vec<Vec<Literal>>,
     /// Whether the check reads a tableau atom: TLC checks one that reads none without a
-    /// tableau, and keeps its edges as [`Product::first_edge`] says
+    /// tableau, and keeps its edges as the parallel edge policy says
     tableau: bool,
     /// Words of tableau-node bits per state
     kw: usize,
@@ -71,14 +73,6 @@ struct Product<'a, 'p> {
     q: BudgetedVec<u16>,
 }
 
-/// Where a search is in a node's successors: at graph edge `e`, whose step literals hold,
-/// before the tableau's `j`th successor
-#[derive(Clone, Copy)]
-struct Cur {
-    e: usize,
-    j: usize,
-}
-
 impl Product<'_, '_> {
     fn len(&self) -> usize {
         self.st.len()
@@ -87,7 +81,7 @@ impl Product<'_, '_> {
     /// Whether node `q`'s literals hold in state `s` itself, as on an initial state, which
     /// is the first of its view and so the one TLC tests
     fn state_ok(&self, q: usize, s: u32) -> bool {
-        let on_s = |l: &u32| self.g.state_bit(s, (l >> 2) as usize) == (l & 1 != 0);
+        let on_s = |l: &Literal| l.holds(|a| self.g.state_bit(s, a as usize));
         self.state_lits[q].iter().all(on_s) && self.reached_lits[q].iter().all(on_s)
     }
 
@@ -95,7 +89,7 @@ impl Product<'_, '_> {
     fn arrives(&self, q: usize, e: usize, t: u32) -> bool {
         self.state_lits[q]
             .iter()
-            .all(|&l| self.g.state_bit(t, (l >> 2) as usize) == (l & 1 != 0))
+            .all(|&l| l.holds(|a| self.g.state_bit(t, a as usize)))
             && self.reached_ok(q, e)
     }
 
@@ -103,42 +97,27 @@ impl Product<'_, '_> {
     fn reached_ok(&self, q: usize, e: usize) -> bool {
         self.reached_lits[q]
             .iter()
-            .all(|&l| self.g.reached_bit(e, (l >> 2) as usize) == (l & 1 != 0))
-    }
-
-    /// Whether edge `e` from state `s` to `t` is the edge the product keeps to the pair
-    /// (t, q2). Without a VIEW, edges to one state are one edge. Under one, TLC keeps an edge
-    /// per successor until a pair it reaches is in its graph, then only the first to it: with
-    /// a tableau a pair is in the graph once reached, so the first edge in the order Next
-    /// generates the successors, the stutter last, whose state meets q2 counts; without one a
-    /// state is in the graph once explored, so to a state explored before `s` only its first
-    /// edge counts. An edge the step literals refuse still comes first, as TLC reads the
-    /// step's atoms on the edge it kept
-    fn first_edge(&self, s: u32, e: usize, t: u32, q2: usize) -> bool {
-        let g = self.g;
-        if !g.view {
-            return true;
-        }
-        // edges to one state are next to each other, in that order
-        let start = g.edges(s).start;
-        let mut earlier = (start..e).rev().take_while(|&f| g.dst[f] == t);
-        if self.tableau {
-            earlier.all(|f| !self.reached_ok(q2, f))
-        } else {
-            t >= s || earlier.next().is_none()
-        }
+            .all(|&l| l.holds(|a| self.g.reached_bit(e, a as usize)))
     }
 
     /// Whether edge `e` from `s` reaches the pair (t, q2) and is the edge the product keeps
     /// to it
     fn edge_ok(&self, s: u32, e: usize, t: u32, q2: usize) -> bool {
-        !self.g.view || (self.arrives(q2, e, t) && self.first_edge(s, e, t, q2))
+        let g = self.g;
+        !g.view
+            || Parallel::view(self.tableau, s, t).keeps(
+                &g.dst,
+                g.edges(s).start,
+                e,
+                self.arrives(q2, e, t),
+                |f| self.reached_ok(q2, f),
+            )
     }
 
     fn step_ok(&self, q: usize, e: usize) -> bool {
         self.step_lits[q]
             .iter()
-            .all(|&l| self.g.step_bit(e, (l >> 2) as usize) == (l & 1 != 0))
+            .all(|&l| l.holds(|a| self.g.step_bit(e, a as usize)))
     }
 
     /// The node of the pair (t, q2), which the product holds
@@ -148,47 +127,24 @@ impl Product<'_, '_> {
 
     /// The node of the pair (t, q2), or None when the product does not hold it
     fn held(&self, t: u32, q2: usize) -> Option<u32> {
-        let w = &self.mask[t as usize * self.kw..(t as usize + 1) * self.kw];
-        let (word, b) = (q2 / 64, q2 % 64);
-        if w[word] >> b & 1 == 0 {
-            return None;
-        }
-        let below = (w[word] & ((1u64 << b) - 1)).count_ones()
-            + w[..word].iter().map(|x| x.count_ones()).sum::<u32>();
-        Some(self.base[t as usize] + below)
+        Pairs::row(&self.mask, self.kw, t as usize).held(self.base[t as usize], q2)
     }
 
     /// The first edge of state `s` whose step literals node `q` has hold
     fn first(&self, s: u32, q: usize) -> Cur {
-        let r = self.g.edges(s);
-        let mut e = r.start;
-        while e < r.end && !self.step_ok(q, e) {
-            e += 1;
-        }
-        Cur { e, j: 0 }
+        Cur::first(self.g.edges(s), |&e| self.step_ok(q, e))
     }
 
     /// The next product edge out of the node (s, q) from `c`: its target, the graph edge it
     /// follows and the target's state
     fn next(&self, s: u32, q: usize, c: &mut Cur) -> Option<(u32, usize, u32)> {
         let end = self.g.edges(s).end;
-        let succ = &self.nodes[q].succ;
-        while c.e < end {
-            let e = c.e;
+        while let Some((e, q2)) = c.next(end, &self.nodes[q].succ, |e| self.step_ok(q, e)) {
             let t = self.g.dst[e];
-            while c.j < succ.len() {
-                let q2 = succ[c.j];
-                c.j += 1;
-                if let Some(w) = self.held(t, q2)
-                    && self.edge_ok(s, e, t, q2)
-                {
-                    return Some((w, e, t));
-                }
-            }
-            c.e += 1;
-            c.j = 0;
-            while c.e < end && !self.step_ok(q, c.e) {
-                c.e += 1;
+            if let Some(w) = self.held(t, q2)
+                && self.edge_ok(s, e, t, q2)
+            {
+                return Some((w, e, t));
             }
         }
         None
@@ -238,15 +194,19 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
             "a liveness tableau of {k} nodes is too large"
         )));
     }
-    let kw = k.div_ceil(64).max(1);
-    let tableau_atom = |l: u32| l & 2 == 0 && g.plan.tableau_atoms.contains(&((l >> 2) as usize));
-    // a tableau atom's literal is tested where a step arrives only when the graph keeps the
-    // atoms of the states its steps reach
-    let reached = |l: u32| g.dw > 0 && tableau_atom(l);
-    let split = |keep: &dyn Fn(u32) -> bool| -> Vec<Vec<u32>> {
+    let kw = Pairs::width(k);
+    let contains = |a: u32| g.plan.tableau_atoms.contains(&(a as usize));
+    let split = |site| -> Vec<Vec<Literal>> {
         nodes
             .iter()
-            .map(|node| node.lits.iter().copied().filter(|&l| keep(l)).collect())
+            .map(|node| {
+                node.lits
+                    .iter()
+                    .copied()
+                    .map(Literal::decode)
+                    .filter(|l| l.site(g.dw > 0, contains) == site)
+                    .collect()
+            })
             .collect()
     };
     let gate = &clock.m.memory;
@@ -257,12 +217,14 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     let mut p = Product {
         g,
         nodes,
-        state_lits: split(&|l| l & 2 == 0 && !reached(l)),
-        reached_lits: split(&reached),
-        step_lits: split(&|l| l & 2 != 0),
-        tableau: nodes
-            .iter()
-            .any(|node| node.lits.iter().any(|&l| tableau_atom(l))),
+        state_lits: split(Site::State),
+        reached_lits: split(Site::Reached),
+        step_lits: split(Site::Step),
+        tableau: nodes.iter().any(|node| {
+            node.lits
+                .iter()
+                .any(|&l| Literal::decode(l).tableau(contains))
+        }),
         kw,
         mask,
         base: BudgetedVec::new(),
@@ -274,9 +236,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     let mut queue: BudgetedDeque<(u32, usize)> = BudgetedDeque::new();
     for &s in &g.init {
         for (q, node) in nodes.iter().enumerate() {
-            let at = s as usize * kw * 64 + q;
-            if node.init && p.state_ok(q, s) && p.mask[at / 64] >> (at % 64) & 1 == 0 {
-                p.mask[at / 64] |= 1 << (at % 64);
+            if node.init && p.state_ok(q, s) && Pairs::insert(&mut p.mask, kw, s, q) {
                 queue.push_back((s, q), Some(&clock.m.memory), || {
                     format!("the liveness product BFS queue of {n} states")
                 })?;
@@ -291,15 +251,14 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
             }
             let t = g.dst[e];
             for &q2 in &nodes[q].succ {
-                let at = t as usize * kw * 64 + q2;
-                if p.mask[at / 64] >> (at % 64) & 1 == 0
+                if !Pairs::row(&p.mask, kw, t as usize).contains(q2)
                     && (if g.view {
-                        p.arrives(q2, e, t) && p.first_edge(s, e, t, q2)
+                        p.edge_ok(s, e, t, q2)
                     } else {
                         p.state_ok(q2, t)
                     })
                 {
-                    p.mask[at / 64] |= 1 << (at % 64);
+                    Pairs::insert(&mut p.mask, kw, t, q2);
                     queue.push_back((t, q2), Some(&clock.m.memory), || {
                         format!("the liveness product BFS queue of {n} states")
                     })?;
@@ -317,10 +276,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     let mut m = 0u64;
     for (s, b) in base.iter_mut().enumerate().take(n) {
         *b = m as u32;
-        m += p.mask[s * kw..(s + 1) * kw]
-            .iter()
-            .map(|w| u64::from(w.count_ones()))
-            .sum::<u64>();
+        m += Pairs::row(&p.mask, kw, s).count();
         if m >= MAX_NODES {
             return Err(Fault::unsupported(format!(
                 "the liveness product of {n} states and {k} tableau nodes has over {MAX_NODES} nodes"
@@ -335,13 +291,9 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
         format!("the liveness product of {m} nodes")
     })?;
     for s in 0..n {
-        for (wi, &w) in p.mask[s * kw..(s + 1) * kw].iter().enumerate() {
-            let mut w = w;
-            while w != 0 {
-                st.push_within_capacity(s as u32);
-                qa.push_within_capacity((wi * 64 + w.trailing_zeros() as usize) as u16);
-                w &= w - 1;
-            }
+        for q in Pairs::row(&p.mask, kw, s).nodes() {
+            st.push_within_capacity(s as u32);
+            qa.push_within_capacity(q as u16);
         }
     }
     (p.base, p.st, p.q) = (base, st, qa);
@@ -369,12 +321,10 @@ fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
             g.states.len()
         )
     })?;
-    let set = |m: &mut [u64], at: usize| m[at / 64] |= 1 << (at % 64);
-    let bit = |m: &[u64], at: usize| m[at / 64] >> (at % 64) & 1 != 0;
     let mut queue: BudgetedDeque<u32> = BudgetedDeque::new();
     for v in p.inits(gate)? {
         let (s, q) = (p.st[v as usize], p.q[v as usize]);
-        set(&mut timely, s as usize * kw * 64 + usize::from(q));
+        Pairs::insert(&mut timely, kw, s, usize::from(q));
         queue.push_back(v, Some(gate), || {
             format!(
                 "the liveness VIEW timeliness queue of {} states",
@@ -388,9 +338,9 @@ fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
         let s = p.st[v as usize];
         next.clear();
         p.try_each(v, |w, _, t| {
-            let at = t as usize * kw * 64 + usize::from(p.q[w as usize]);
-            if t > s && !bit(&timely, at) {
-                next.push((w, at), Some(gate), || {
+            let q = usize::from(p.q[w as usize]);
+            if Pairs::row(&timely, kw, t as usize).timely_successor(s, t, q) {
+                next.push((w, q), Some(gate), || {
                     format!(
                         "the liveness VIEW timeliness queue of {} states",
                         g.states.len()
@@ -399,9 +349,8 @@ fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
             }
             Ok(())
         })?;
-        for &(w, at) in &next {
-            if !bit(&timely, at) {
-                set(&mut timely, at);
+        for &(w, q) in &next {
+            if Pairs::insert(&mut timely, kw, p.st[w as usize], q) {
                 queue.push_back(w, Some(gate), || {
                     format!(
                         "the liveness VIEW timeliness queue of {} states",
@@ -424,8 +373,7 @@ fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
             for &q2 in &p.nodes[q].succ {
                 if p.held(t, q2).is_some()
                     && p.arrives(q2, e, t)
-                    && !bit(&timely, t as usize * kw * 64 + q2)
-                    && !g.reaches_own(e)
+                    && !Pairs::row(&timely, kw, t as usize).expandable(q2, || g.reaches_own(e))
                 {
                     return Ok(false);
                 }
@@ -444,40 +392,20 @@ fn view_edges_agree(p: &Product, fair: &[Fair]) -> bool {
     let g = p.g;
     for v in 0..p.len() {
         let (s, q) = (p.st[v], p.q[v] as usize);
-        let r = g.edges(s);
-        let mut a = r.start;
-        while a < r.end {
-            let t = g.dst[a];
-            let mut b = a + 1;
-            while b < r.end && g.dst[b] == t {
-                b += 1;
-            }
-            // without a tableau TLC keeps every edge to a view it has not explored, or itself
-            if b - a > 1 && (p.tableau || t < s) {
-                for &q2 in &p.nodes[q].succ {
-                    let mut first: Option<(bool, usize)> = None;
-                    for e in a..b {
-                        if !p.arrives(q2, e, t) {
-                            continue;
-                        }
-                        let ok = p.step_ok(q, e);
-                        match first {
-                            None => first = Some((ok, e)),
-                            Some((ok0, e0)) => {
-                                if ok != ok0
-                                    || (ok
-                                        && fair.iter().any(|f| {
-                                            g.step_bit(e, f.step) != g.step_bit(e0, f.step)
-                                        }))
-                                {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
+        for (policy, t, edges) in competing(&g.dst, g.edges(s), s, p.tableau) {
+            for &q2 in &p.nodes[q].succ {
+                if !policy.agrees(
+                    edges.clone(),
+                    |&e| p.arrives(q2, e, t),
+                    |e| p.step_ok(q, e),
+                    |e, f| {
+                        fair.iter()
+                            .all(|rule| g.step_bit(e, rule.step) == g.step_bit(f, rule.step))
+                    },
+                ) {
+                    return false;
                 }
             }
-            a = b;
         }
     }
     true
@@ -486,7 +414,7 @@ fn view_edges_agree(p: &Product, fair: &[Fair]) -> bool {
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
 /// nodes of fair accepting components. A pass searches the nodes whose label is its own; a
 /// component with a cycle takes a label of its own, and one that strong fairness prunes goes
-/// on `work` without the pruned nodes, for a pass of its own. Under `first_only` (VIEW) the
+/// on `work` without the pruned nodes, for a pass of its own. Under `Order::First` (VIEW) the
 /// search stops at the first fair accepting component in Tarjan's completion order, as TLC's
 /// does, searching a pruned component at once
 struct Scc {
@@ -496,18 +424,11 @@ struct Scc {
     found: BudgetedVec<bool>,
     next_label: u32,
     found_any: bool,
-    first_only: bool,
+    order: Order,
     /// When collecting, the distinct graph states of each fair accepting component found
     comps: Option<BudgetedVec<Vec<u32>>>,
     /// When a target is given, the nodes from which the outer pass found it reachable
     reaches_target: Option<BudgetedVec<bool>>,
-}
-
-/// What a component must meet: the tableau's acceptance sets, by tableau node, and the
-/// SPECIFICATION's fairness
-struct Rules<'a> {
-    accept: Vec<Vec<bool>>,
-    fair: &'a [Fair],
 }
 
 /// A frame of the components' search: the node, where it is in its successors, and whether
@@ -519,7 +440,7 @@ struct Frame {
 }
 
 impl Scc {
-    fn new(n: usize, first_only: bool, collect: bool, target: bool, gate: &Gate) -> R<Self> {
+    fn new(n: usize, order: Order, target: bool, gate: &Gate) -> R<Self> {
         let mut label = BudgetedVec::new();
         let mut rindex = BudgetedVec::new();
         let mut root = BudgetedVec::new();
@@ -543,8 +464,8 @@ impl Scc {
             found,
             next_label: 1,
             found_any: false,
-            first_only,
-            comps: collect.then(BudgetedVec::new),
+            order,
+            comps: target.then(BudgetedVec::new),
             reaches_target,
         })
     }
@@ -561,7 +482,7 @@ impl Scc {
     }
 
     fn done(&self) -> bool {
-        self.first_only && self.found_any
+        self.order.done(self.found_any)
     }
 
     /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached;
@@ -716,114 +637,73 @@ impl Scc {
         work: &mut BudgetedVec<u32>,
         clock: &mut Clock,
     ) -> R<()> {
-        // a lone node has a cycle only through a step to itself
-        if members.len() == 1 && !looped {
+        let Some(mut states) = rules.component(members.len(), looped) else {
             return Ok(());
-        }
+        };
         let cl = self.fresh_label()?;
         for &u in members {
             self.label[u as usize] = cl;
         }
-        let nf = rules.fair.len();
-        let mut acc = vec![false; rules.accept.len()];
-        let (mut en_any, mut en_all) = (vec![false; nf], vec![true; nf]);
         for &u in members {
-            let (s, q) = (p.st[u as usize], p.q[u as usize] as usize);
-            for (a, set) in acc.iter_mut().zip(&rules.accept) {
-                *a |= set[q];
-            }
-            for (f, fair) in rules.fair.iter().enumerate() {
-                let b = p.g.state_bit(s, fair.enabled);
-                en_any[f] |= b;
-                en_all[f] &= b;
-            }
+            states.visit(p.q[u as usize] as usize, |a| {
+                p.g.state_bit(p.st[u as usize], a)
+            });
         }
-        if !acc.iter().all(|&a| a) {
+        let Some(mut actions) = states.actions() else {
             return Ok(());
-        }
-
-        // whether the component takes an action matters only for a weak constraint enabled
-        // everywhere in it or a strong one enabled somewhere
-        let mut taken: Vec<bool> = rules
-            .fair
-            .iter()
-            .enumerate()
-            .map(
-                |(f, fair)| {
-                    if fair.strong { !en_any[f] } else { !en_all[f] }
-                },
-            )
-            .collect();
-        let mut open = taken.iter().filter(|&&t| !t).count();
+        };
         for &u in members {
-            if open == 0 {
+            if !actions.pending() {
                 break;
             }
             p.each(u, |w, e, _| {
-                if open > 0 && self.label[w as usize] == cl {
-                    for (f, fair) in rules.fair.iter().enumerate() {
-                        if !taken[f] && p.g.step_bit(e, fair.step) {
-                            taken[f] = true;
-                            open -= 1;
-                        }
-                    }
+                if actions.pending() && self.label[w as usize] == cl {
+                    actions.credit(|a| p.g.step_bit(e, a));
                 }
             });
         }
-
-        let mut prune = Vec::new();
-        for (f, fair) in rules.fair.iter().enumerate() {
-            if taken[f] {
-                continue;
-            }
-            if fair.strong {
-                if en_any[f] {
-                    prune.push(fair.enabled);
+        let prune = match actions.judge() {
+            Judgment::Reject => return Ok(()),
+            Judgment::Prune(prune) => prune,
+            Judgment::Accept => {
+                self.found_any = true;
+                for &u in members {
+                    self.found[u as usize] = true;
                 }
-            } else if en_all[f] {
-                // weak fairness fails on every cycle inside this component
-                return Ok(());
-            }
-        }
-
-        if prune.is_empty() {
-            self.found_any = true;
-            for &u in members {
-                self.found[u as usize] = true;
-            }
-            if let Some(comps) = self.comps.as_mut() {
-                let gate = &clock.m.memory;
-                let n = p.len();
-                let mut st: BudgetedVec<u32> =
-                    BudgetedVec::with_capacity(members.len(), Some(gate), || {
+                if let Some(comps) = self.comps.as_mut() {
+                    let gate = &clock.m.memory;
+                    let n = p.len();
+                    let mut st: BudgetedVec<u32> =
+                        BudgetedVec::with_capacity(members.len(), Some(gate), || {
+                            format!("the liveness accepting components of {n} product nodes")
+                        })?;
+                    for &u in members {
+                        st.push_within_capacity(p.st[u as usize]);
+                    }
+                    st.sort_unstable();
+                    st.dedup_by_key(|s| *s);
+                    comps.push(st.into_inner(), Some(gate), || {
                         format!("the liveness accepting components of {n} product nodes")
                     })?;
-                for &u in members {
-                    st.push_within_capacity(p.st[u as usize]);
                 }
-                st.sort_unstable();
-                st.dedup_by_key(|s| *s);
-                comps.push(st.into_inner(), Some(gate), || {
-                    format!("the liveness accepting components of {n} product nodes")
-                })?;
+                return Ok(());
             }
-            return Ok(());
-        }
+        };
 
         // strong fairness holds on a cycle that avoids the states where its action is
-        // enabled, so what remains without them is searched again; under `first_only` (VIEW)
+        // enabled, so what remains without them is searched again; under `Order::First` (VIEW)
         // at once, before the components upstream of it, as TLC does
         let gate = &clock.m.memory;
         let n = p.len();
         let mut rest: BudgetedVec<u32> = BudgetedVec::new();
         for &u in members {
-            if !prune.iter().any(|&en| p.g.state_bit(p.st[u as usize], en)) {
+            if prune.retains(|en| p.g.state_bit(p.st[u as usize], en)) {
                 rest.push(u, Some(gate), || {
                     format!("the liveness SCC pruned nodes of {n} product nodes")
                 })?;
             }
         }
-        if self.first_only {
+        if self.order == Order::First {
             let lbl = self.fresh_label()?;
             for &u in &rest {
                 self.label[u as usize] = lbl;
@@ -847,21 +727,20 @@ impl Scc {
 }
 
 /// Searches the product's components from its initial pairs `inits`, marking the nodes of
-/// fair accepting ones in `found`: under `first_only` (VIEW) it stops at the first in
-/// Tarjan's completion order, as TLC does, and under `collect` it records every one's graph
+/// fair accepting ones in `found`: under `Order::First` (VIEW) it stops at the first in
+/// Tarjan's completion order, as TLC does, and under `Search::Compare` it records every one's graph
 /// states in `comps`
 fn search(
     p: &Product,
     rules: &Rules,
     inits: &[u32],
-    first_only: bool,
-    collect: bool,
-    target: Option<&[bool]>,
+    search: Search<&[bool]>,
     clock: &mut Clock,
 ) -> R<Scc> {
     let n = p.len();
     let gate = &clock.m.memory;
-    let mut scc = Scc::new(n, first_only, collect, target.is_some(), gate)?;
+    let (order, target) = search.split();
+    let mut scc = Scc::new(n, order, target.is_some(), gate)?;
     // the first pass searches every node, all labeled 0, from the initial pairs on, so the
     // order components complete in is TLC's under a VIEW; each later one, a component strong
     // fairness pruned: its nodes, then their count, on `work`
@@ -966,29 +845,18 @@ pub(super) fn check(
     if n == 0 {
         return Ok(None);
     }
-    let rules = Rules {
-        accept: t
-            .accept
-            .iter()
-            .map(|set| {
-                let mut v = vec![false; t.nodes.len()];
-                for &q in set {
-                    v[q] = true;
-                }
-                v
-            })
-            .collect(),
-        fair,
-    };
+    let rules = Rules::new(
+        t.nodes.len(),
+        t.accept.iter().map(|set| set.iter().copied()),
+        fair.iter().copied(),
+    );
     let inits = p.inits(&clock.m.memory)?;
     // LiveCheck checks the first component completed along a simulated walk
     let scc = search(
         &p,
         &rules,
         &inits,
-        g.view || m.prog.simulate_mode,
-        false,
-        None,
+        Search::check(g.view, m.prog.simulate_mode),
         &mut clock,
     )?;
     if !scc.found_any {
@@ -1058,7 +926,7 @@ pub(super) fn check(
         out.comp_states = comp_states.into_inner();
         // the search stopped at the first component; another finds them all, recording
         // which nodes reach the selected one
-        let all = search(&p, &rules, &inits, false, true, Some(&found), &mut clock)?;
+        let all = search(&p, &rules, &inits, Search::Compare(&found), &mut clock)?;
         out.accepting = all.comps.map(BudgetedVec::into_inner).unwrap_or_default();
         if out.accepting.len() > 1 {
             let reaches = all.reaches_target.as_deref().expect("a target was given");
@@ -1093,7 +961,7 @@ fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> 
         dist[s as usize] = 1;
         queue.push_back(s, Some(gate), why)?;
     }
-    let (mut left, mut far) = (targets.len(), 0);
+    let mut limit = StemLimit::new(targets.len());
     while let Some(v) = queue.pop_front() {
         clock.tick()?;
         if settled[v as usize] {
@@ -1101,20 +969,19 @@ fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> 
         }
         let dv = dist[v as usize];
         // past the farthest target no node is on a shortest stem to one
-        if left == 0 && dv > far {
+        if limit.past(dv) {
             break;
         }
         settled[v as usize] = true;
         seq.push(v, Some(gate), why)?;
         if found[v as usize] {
-            left -= 1;
-            far = dv;
+            limit.settle(dv);
         }
         let sv = p.st[v as usize];
         p.try_each(v, |w, _, t| {
             let c = cost(sv, t);
             let d = dv + c;
-            if dist[w as usize] == 0 || d < dist[w as usize] {
+            if improves(dist[w as usize], d) {
                 dist[w as usize] = d;
                 if c == 0 {
                     queue.push_front(w, Some(gate), why)?;
@@ -1127,7 +994,7 @@ fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> 
     }
     drop(queue);
     let tight = |v: u32, w: u32, t: u32| {
-        settled[w as usize] && dist[w as usize] == dist[v as usize] + cost(p.st[v as usize], t)
+        settled[w as usize] && tight(dist[v as usize], dist[w as usize], p.st[v as usize], t)
     };
     // the nodes on a shortest stem, marked from the farthest back: a group of one distance
     // is passed over again until no stuttering edge inside it marks another
@@ -1203,7 +1070,7 @@ fn unique_first_component(
     clock: &mut Clock,
 ) -> R<bool> {
     let n = p.len();
-    if (0..n).any(|v| all[v] && !first[v] && !reaches_first[v]) {
+    if (0..n).any(|v| competes(all[v], first[v], Relation::ReachesFirst(reaches_first[v]))) {
         return Ok(false);
     }
     let gate = &clock.m.memory;
@@ -1231,7 +1098,7 @@ fn unique_first_component(
             if seen[w as usize] {
                 continue;
             }
-            if all[w as usize] && !first[w as usize] {
+            if competes(all[w as usize], first[w as usize], Relation::FromFirst) {
                 return Ok(false);
             }
             seen[w as usize] = true;
@@ -1257,12 +1124,6 @@ impl Comp<'_> {
     fn at(&self, v: u32) -> usize {
         self.local[v as usize] as usize
     }
-}
-
-/// Behavior steps a product edge from `s` to `t` takes: none for a stuttering step, which a
-/// lasso drops, else one
-fn cost(s: u32, t: u32) -> u32 {
-    u32::from(s != t)
 }
 
 /// Breadth-first search from `sources` through product edges, counting behavior steps
@@ -1303,7 +1164,7 @@ fn zero_one(
         p.try_each(v, |w, _, t| {
             let c = cost(sv, t);
             let d = dv + c;
-            if dist[w as usize] == 0 || d < dist[w as usize] {
+            if improves(dist[w as usize], d) {
                 dist[w as usize] = d;
                 parent[w as usize] = v + 1;
                 if c == 0 {
@@ -1332,97 +1193,46 @@ fn path_back(parent: &[u32], mut v: u32, gate: &Gate) -> R<BudgetedVec<u32>> {
     Ok(path)
 }
 
-/// What a cycle through a component must pass: a node, an edge, or either
-enum Need<'a> {
-    Node(&'a dyn Fn(u32) -> bool),
-    NodeOrEdge(&'a dyn Fn(u32) -> bool, &'a dyn Fn(usize) -> bool),
-    Edge(&'a dyn Fn(usize) -> bool),
-}
-
 /// The graph states of a lasso through component `k` entered at `start`: the cycle from there
 /// through a node of every acceptance set and a witness of every fairness constraint, its last
 /// state stepping back to its first. Each hop is a shortest one, and the last need is the one
 /// that makes the way out to it and back to `start` shortest
 fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) -> R<Vec<u32>> {
-    type NodePred<'a> = Box<dyn Fn(u32) -> bool + 'a>;
-    type EdgePred<'a> = Box<dyn Fn(usize) -> bool + 'a>;
-    let accs: Vec<NodePred> = rules
-        .accept
-        .iter()
-        .map(|acc| Box::new(move |v: u32| acc[p.q[v as usize] as usize]) as NodePred)
-        .collect();
-    let mut node_preds: Vec<NodePred> = Vec::new();
-    let mut edge_preds: Vec<EdgePred> = Vec::new();
-    let mut kinds: Vec<(Option<usize>, Option<usize>)> = Vec::new();
-    for fair in rules.fair {
-        let (strong, en, step) = (fair.strong, fair.enabled, fair.step);
-        let taken = move |e: usize| p.g.step_bit(e, step);
-        let mut has_taken = false;
-        for &v in k.nodes {
-            p.each(v, |w, e, _| has_taken |= k.inside(w) && taken(e));
-            if has_taken {
-                break;
-            }
-        }
-        edge_preds.push(Box::new(taken));
-        let edge = has_taken.then_some(edge_preds.len() - 1);
-        // weak fairness also holds on a cycle through a state that disables the action,
-        // which may be shorter than one taking it
-        let node = (!strong).then(|| {
-            node_preds.push(Box::new(move |v: u32| !p.g.state_bit(p.st[v as usize], en)));
-            node_preds.len() - 1
-        });
-        if edge.is_some() || node.is_some() {
-            kinds.push((node, edge));
-        }
-    }
-
-    let mut needs: Vec<Need> = accs.iter().map(|f| Need::Node(&**f)).collect();
-    for (n, e) in &kinds {
-        needs.push(match (n, e) {
-            (Some(n), None) => Need::Node(&*node_preds[*n]),
-            (None, Some(e)) => Need::Edge(&*edge_preds[*e]),
-            (Some(n), Some(e)) => Need::NodeOrEdge(&*node_preds[*n], &*edge_preds[*e]),
-            (None, None) => unreachable!(),
-        });
-    }
-
-    // walk to each need the walk has not yet passed, in turn, then back to the start, inside
-    // the component, as TLC's search for the cycle counts each condition once any node or
-    // step of its path meets it (`LiveWorker.dfsPostFix`); the last need still unmet is
-    // chosen with the way back in view, so the cycle closes as short as it can
+    let mut cycle = rules.cycle(|step| {
+        k.nodes.iter().any(|&v| {
+            let mut taken = false;
+            p.each(v, |w, e, _| taken |= k.inside(w) && p.g.step_bit(e, step));
+            taken
+        })
+    });
+    let visit = |cycle: &mut Cycle, edge: Option<usize>, v: u32| {
+        cycle.visit(
+            v,
+            p.q[v as usize] as usize,
+            |a| p.g.state_bit(p.st[v as usize], a),
+            edge.map(|e| move |a| p.g.step_bit(e, a)),
+        );
+    };
     let back = steps_to(p, k, start, clock)?;
     let gate = &clock.m.memory;
     let why = || "a liveness counterexample lasso".to_string();
     let mut walk: BudgetedVec<u32> = BudgetedVec::new();
     walk.push(start, Some(gate), why)?;
-    let mut met = vec![false; needs.len()];
-    pass(&needs, &mut met, None, start);
-    for i in 0..needs.len() {
-        if met[i] {
-            continue;
-        }
-        let closing = met[i + 1..].iter().all(|&m| m).then_some(&back[..]);
+    visit(&mut cycle, None, start);
+    while let Some((need, closing)) = cycle.target(&back) {
         let from = *walk.last().expect("the walk starts at start");
-        let seg = seek(p, k, from, &needs[i], closing, clock)?;
+        let seg = seek(p, k, from, &need, closing, clock)?;
         for &(v, e) in &seg {
-            pass(&needs, &mut met, Some(e), v);
+            visit(&mut cycle, Some(e), v);
             walk.push(v, Some(gate), why)?;
         }
-        debug_assert!(met[i], "seek must satisfy the need it sought");
-        met[i] = true;
     }
-    if walk.len() == 1 {
-        // any internal edge, then back
-        let seg = seek(p, k, start, &Need::Edge(&|_| true), Some(&back[..]), clock)?;
+    for (need, closing) in Cycle::close(start, walk.len() > 1, &back) {
+        let from = *walk.last().expect("a nonempty walk");
+        let seg = seek(p, k, from, &need, closing, clock)?;
         for &(v, _) in &seg {
             walk.push(v, Some(gate), why)?;
         }
-    }
-    let from = *walk.last().expect("a nonempty walk");
-    let seg = seek(p, k, from, &Need::Node(&|v| v == start), None, clock)?;
-    for &(v, _) in &seg {
-        walk.push(v, Some(gate), why)?;
     }
     // the walk ends where it began, which the cycle's last step returns to
     walk.pop();
@@ -1431,18 +1241,6 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
         states.push_within_capacity(p.st[v as usize]);
     }
     Ok(states.into_inner())
-}
-
-/// Marks in `met` the needs that node `v`, reached via the chosen graph edge `edge` when it is
-/// not the walk's start, meets
-fn pass(needs: &[Need], met: &mut [bool], edge: Option<usize>, v: u32) {
-    for (m, need) in met.iter_mut().zip(needs) {
-        *m |= match need {
-            Need::Node(f) => f(v),
-            Need::NodeOrEdge(f, g) => f(v) || edge.is_some_and(g),
-            Need::Edge(g) => edge.is_some_and(g),
-        };
-    }
 }
 
 /// Behavior steps plus 1 from each node of component `k`, by its place, to `to`, through the
@@ -1495,7 +1293,7 @@ fn steps_to(p: &Product, k: &Comp, to: u32, clock: &mut Clock) -> R<BudgetedVec<
             let vl = k.at(v);
             let c = cost(p.st[w as usize], p.st[v as usize]);
             let d = dist[wl] + c;
-            if dist[vl] == 0 || d < dist[vl] {
+            if improves(dist[vl], d) {
                 dist[vl] = d;
                 if c == 0 {
                     queue.push_front(v, Some(gate), why)?;
@@ -1536,13 +1334,7 @@ fn seek(
     dist[k.at(from)] = 1;
     let mut queue: BudgetedDeque<u32> = BudgetedDeque::new();
     queue.push_back(from, Some(gate), why)?;
-    // the best end so far: its steps there and back, the node, and the final `(target, edge)`
-    struct Best {
-        score: u32,
-        node: u32,
-        past: Option<(u32, usize)>,
-    }
-    let mut best: Option<Best> = None;
+    let mut best = Best::default();
     while let Some(v) = queue.pop_front() {
         clock.tick()?;
         let vl = k.at(v);
@@ -1553,43 +1345,26 @@ fn seek(
 
         let dv = dist[vl] - 1;
         // nodes settle in order of distance, so nothing further can beat the best
-        if best.as_ref().is_some_and(|b| dv >= b.score) {
+        if best.done(dv) {
             break;
         }
 
-        let node_ok = match need {
-            Need::Node(f) | Need::NodeOrEdge(f, _) => f(v),
-            Need::Edge(_) => false,
-        };
-        let score = dv.saturating_add(rest(v));
-        if node_ok && best.as_ref().is_none_or(|b| score < b.score) {
-            best = Some(Best {
-                score,
-                node: v,
-                past: None,
-            });
+        if need.node(v, p.q[v as usize] as usize, |a| {
+            p.g.state_bit(p.st[v as usize], a)
+        }) {
+            best.offer(dv, rest(v), v, None);
         }
-
         let sv = p.st[v as usize];
         p.try_each(v, |w, e, t| {
             if !k.inside(w) {
                 return Ok(());
             }
             let c = cost(sv, t);
-            let edge_ok = match need {
-                Need::Edge(f) | Need::NodeOrEdge(_, f) => f(e),
-                Need::Node(_) => false,
-            };
-            let score = (dv + c).saturating_add(rest(w));
-            if edge_ok && best.as_ref().is_none_or(|b| score < b.score) {
-                best = Some(Best {
-                    score,
-                    node: v,
-                    past: Some((w, e)),
-                });
+            if need.edge(|a| p.g.step_bit(e, a)) {
+                best.offer(dv + c, rest(w), v, Some((w, e)));
             }
             let wl = k.at(w);
-            if dist[wl] == 0 || dv + c + 1 < dist[wl] {
+            if improves(dist[wl], dv + c + 1) {
                 dist[wl] = dv + c + 1;
                 parent[wl] = v + 1;
                 parent_edge[wl] = e;
@@ -1602,11 +1377,9 @@ fn seek(
             Ok(())
         })?;
     }
-    let Best {
-        node: mut cur,
-        past,
-        ..
-    } = best.expect("a strongly connected component reaches every need it was found to meet");
+    let (mut cur, past) = best
+        .finish()
+        .expect("a strongly connected component reaches every need it was found to meet");
     let mut hops: BudgetedVec<(u32, usize)> = BudgetedVec::new();
     while parent[k.at(cur)] != 0 {
         let cl = k.at(cur);

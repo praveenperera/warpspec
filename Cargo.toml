@@ -160,6 +160,7 @@ warpspec-intern = { workspace = true }
 # the memory probe, and the compact set and spill tier the runners build against, which
 # build.rs embeds from this direct dependency's sources (DEP_WARPSPEC_STORE_ROOT)
 warpspec-store = { workspace = true }
+warpspec-tableau = { workspace = true }
 # `warpspec pcal`: the PlusCal translator
 warpspec-pcal = { workspace = true }
 

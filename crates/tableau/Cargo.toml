@@ -1,10 +1,15 @@
 [package]
 name = "warpspec-tableau"
 description = "TLC's property and liveness front end for warpspec: temporal formulas, their tableaux and TLC's atom evaluation schedule, shared by every engine"
+links = "warpspec_tableau"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-warpspec-sema = { workspace = true }
+warpspec-sema = { workspace = true, optional = true }
+
+[features]
+default = ["frontend"]
+frontend = ["dep:warpspec-sema"]

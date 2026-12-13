@@ -4,7 +4,7 @@
 //! listing files, keeps a new file under host/src or kernels/src embedded without touching
 //! this script
 //!
-//! The runtime packages (warpspec-host, warpspec-intern, warpspec-store and warpspec-modules)
+//! The runtime packages (warpspec-host, warpspec-intern, warpspec-store, warpspec-tableau and warpspec-modules)
 //! are direct dependencies whose build scripts report their source directories through their
 //! `links` keys (`DEP_WARPSPEC_HOST_ROOT` and the rest), so the same tree comes together in the
 //! repository and from packaged crates, as `cargo install warpspec` builds them. A packaged
@@ -46,6 +46,7 @@ struct Entry {
 }
 
 /// A runtime package's sources as a dependency's build script reports them
+#[derive(Clone)]
 struct Package {
     /// Its directory in the runtime tree, which its siblings' path dependencies name
     tree_dir: &'static str,
@@ -129,6 +130,7 @@ struct Runtime {
     host: Package,
     intern: Package,
     store: Package,
+    tableau: Package,
     modules: Package,
 }
 
@@ -140,6 +142,7 @@ impl Runtime {
             host: Package::from_links("host", "warpspec_host", packaged)?,
             intern: Package::from_links("intern", "warpspec_intern", packaged)?,
             store: Package::from_links("store", "warpspec_store", packaged)?,
+            tableau: Package::from_links("tableau", "warpspec_tableau", packaged)?,
             modules: Package::from_links("gen/modules", "warpspec_modules", packaged)?,
         })
     }
@@ -152,7 +155,12 @@ impl Runtime {
             rel: "host/Cargo.lock".to_owned(),
             source: path_locked(
                 &self.host.root.join("Cargo.lock"),
-                &[self.abi.name(), self.intern.name(), self.store.name()],
+                &[
+                    self.abi.name(),
+                    self.intern.name(),
+                    self.store.name(),
+                    self.tableau.name(),
+                ],
                 out_dir,
             ),
         });
@@ -160,6 +168,19 @@ impl Runtime {
         // intern's manifest declares this bench target, so cargo wants the file to exist
         files.extend(self.intern.entries(&["build.rs", "benches/intern.rs"]));
         files.extend(self.store.entries(&["build.rs"]));
+        // the cached runner has no workspace or semantic front end
+        let manifest = out_dir.join("tableau.toml");
+        std::fs::write(&manifest, format!(
+            "[package]\nname = \"warpspec-tableau\"\nversion = \"{}\"\nedition = \"2024\"\n[features]\nfrontend = []\n",
+            env!("CARGO_PKG_VERSION")
+        )).expect("write the runtime tableau manifest");
+        files.extend(
+            Package {
+                manifest,
+                ..self.tableau.clone()
+            }
+            .entries(&[]),
+        );
         for rel in walk(&self.modules.root, "", false, "tla") {
             files.push(Entry {
                 rel: format!("{}/{}", self.modules.tree_dir, slashed(&rel)),

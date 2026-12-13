@@ -474,6 +474,7 @@ dependencies = [
  "warpspec-abi",
  "warpspec-intern",
  "warpspec-store",
+ "warpspec-tableau",
  "windows-sys",
 ]
 
@@ -488,6 +489,10 @@ dependencies = [
  "eyre",
  "serde_json",
 ]
+
+[[package]]
+name = "warpspec-tableau"
+version = "0.4.1"
 
 [[package]]
 name = "windows-link"

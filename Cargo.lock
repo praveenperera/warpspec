@@ -1449,6 +1449,7 @@ dependencies = [
  "warpspec-pcal",
  "warpspec-store",
  "warpspec-syntax",
+ "warpspec-tableau",
  "warpspec-trace",
  "windows-sys",
 ]
@@ -1548,6 +1549,7 @@ dependencies = [
  "warpspec-abi",
  "warpspec-intern",
  "warpspec-store",
+ "warpspec-tableau",
  "windows-sys",
 ]
 

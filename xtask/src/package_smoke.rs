@@ -302,6 +302,7 @@ fn runtime_tree(cache: &Path) -> Result<()> {
         "intern/Cargo.toml",
         "store/Cargo.toml",
         "store/src/cset.rs",
+        "tableau/src/product.rs",
     ] {
         ensure!(tree.join(file).is_file(), "{} lacks {file}", tree.display());
     }
@@ -316,6 +317,7 @@ fn runtime_tree(cache: &Path) -> Result<()> {
         ("warpspec-abi", "../abi"),
         ("warpspec-intern", "../intern"),
         ("warpspec-store", "../store"),
+        ("warpspec-tableau", "../tableau"),
     ] {
         let found = manifest
             .get("dependencies")

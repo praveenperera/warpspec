@@ -121,7 +121,7 @@ pub fn shared_host_dir(cache: &Cache) -> PathBuf {
 /// Which tree warpspec writes under a cache directory with a `warpspec-tree-v1` manifest
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeKind {
-    /// `runtime/<hash>/`: embedded host, intern, store and bundled module sources
+    /// `runtime/<hash>/`: embedded host, intern, store, tableau and bundled module sources
     Runtime,
     /// `bundled/<hash>/`: the generator's bundled `.tla` modules alone
     Bundled,
@@ -225,7 +225,7 @@ fn runtime_manifest_rel_ok(rel: &str) -> bool {
                 || ((rest.starts_with("src/") || rest.starts_with("benches/"))
                     && rest.ends_with(".rs"))
         }
-        "store" => matches!(rest, "Cargo.toml" | "build.rs") || source(rest),
+        "store" | "tableau" => matches!(rest, "Cargo.toml" | "build.rs") || source(rest),
         // the shared model files trees before warpspec-store held at the root
         "model" => rest.ends_with(".rs"),
         "gen" => rest
