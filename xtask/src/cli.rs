@@ -1158,11 +1158,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     tsv,
                 };
                 let rows = trace_validate::validate_traces(&opts)?;
-                return Ok(code(
-                    !rows
-                        .iter()
-                        .any(|r| r.verdict == trace_validate::RowVerdict::Fail),
-                ));
+                return Ok(code(!rows.iter().any(|r| {
+                    matches!(
+                        r.verdict,
+                        trace_validate::RowVerdict::Fail | trace_validate::RowVerdict::Unavailable
+                    )
+                })));
             }
             VerifyCmd::Compact {
                 gpu,

@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 
 use self::cfg::parse_cfg;
-use self::oracle::{Model, Oracle};
+use self::oracle::{Failure, Model, Oracle};
 use self::report::{Counterexample, Parsed, Witness, parse_report};
 use crate::util::{self, Catalog, ManifestModel, Waited, capture, say};
 
@@ -123,6 +123,8 @@ pub enum RowVerdict {
     Pass,
     /// The counterexample is malformed or TLC refutes it, or one was expected and is missing
     Fail,
+    /// The validator could not complete the replay
+    Unavailable,
     /// warpspec printed no counterexample and none was required
     Skip,
 }
@@ -131,7 +133,7 @@ impl fmt::Display for RowVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Pass => "PASS",
-            Self::Fail => "FAIL",
+            Self::Fail | Self::Unavailable => "FAIL",
             Self::Skip => "SKIP",
         })
     }
@@ -249,14 +251,14 @@ pub fn validate_report(
             return row(
                 what,
                 states,
-                RowVerdict::Fail,
+                RowVerdict::Unavailable,
                 format!("reading {}: {e}", cfg.display()),
             );
         }
     };
     let tlc_cfg = match parse_cfg(&cfg_text) {
         Ok(c) => c,
-        Err(why) => return row(what, states, RowVerdict::Fail, why),
+        Err(why) => return row(what, states, RowVerdict::Unavailable, why),
     };
     let model = Model {
         spec,
@@ -278,17 +280,32 @@ pub fn validate_report(
             }
         })
         .collect();
+    let failure = if verdicts
+        .iter()
+        .any(|v| matches!(v, Err(Failure::Refuted(_))))
+    {
+        RowVerdict::Fail
+    } else {
+        RowVerdict::Unavailable
+    };
     if let [verdict] = verdicts.as_slice() {
         return match verdict {
             Ok(detail) => row(what, states, RowVerdict::Pass, detail.clone()),
-            Err(detail) => row(what, states, RowVerdict::Fail, detail.clone()),
+            Err(Failure::Refuted(detail) | Failure::Unavailable(detail)) => {
+                row(what, states, failure, detail.clone())
+            }
         };
     }
     let total = verdicts.len();
     let failed: Vec<String> = described
         .iter()
         .zip(&verdicts)
-        .filter_map(|((w, _), v)| v.as_ref().err().map(|why| format!("{w}: {why}")))
+        .filter_map(|((w, _), v)| {
+            v.as_ref().err().map(|err| {
+                let (Failure::Refuted(why) | Failure::Unavailable(why)) = err;
+                format!("{w}: {why}")
+            })
+        })
         .collect();
     if failed.is_empty() {
         let passed: Vec<String> = described
@@ -306,7 +323,7 @@ pub fn validate_report(
         row(
             what,
             states,
-            RowVerdict::Fail,
+            failure,
             format!(
                 "{} of {total} traces fail; {}",
                 failed.len(),
@@ -393,9 +410,10 @@ pub fn validate_traces(opts: &ValidateOpts) -> Result<Vec<Row>> {
     });
     let count = |v: RowVerdict| rows.iter().filter(|r| r.verdict == v).count();
     say(&format!(
-        "{} counterexamples confirmed by TLC, {} refuted or missing, {} cases without one",
+        "{} counterexamples confirmed by TLC, {} refuted or missing, {} replays unavailable, {} cases without one",
         count(RowVerdict::Pass),
         count(RowVerdict::Fail),
+        count(RowVerdict::Unavailable),
         count(RowVerdict::Skip)
     ));
     if let Some(tsv) = &opts.tsv {

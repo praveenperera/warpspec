@@ -1,5 +1,5 @@
 //! One check of a module and cfg by TLC or by warpspec in one of its modes, parsed into the
-//! terms `fuzz diff` compares: the verdict, TLC's counts, the counterexample's length and,
+//! terms `fuzz diff` compares: the verdict, TLC's counts, the counterexample and,
 //! for `-continue`, every invariant violated with its shortest trace
 
 use std::borrow::Cow;
@@ -18,6 +18,14 @@ use super::adapter::{
     WarpspecBin, generator_crashed, init_outside_encoding, one_line, sound_runner_refusal,
 };
 use crate::util::{self, Waited};
+use crate::verify::conformance::Evidence;
+use crate::verify::trace_validate::{
+    Expect, RowVerdict,
+    oracle::Oracle,
+    report::{Counterexample, Parsed, parse_report},
+    validate_report,
+};
+use serde_json::Value;
 
 /// How a check ended
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -119,10 +127,24 @@ pub struct Stats {
     pub depth: Option<u64>,
 }
 
+/// How a native counterexample can be checked
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TraceCheck {
+    /// TLC prints the finite property prefix directly
+    Prefix,
+    /// TLC can replay an invariant violation or deadlock
+    Safety,
+    /// TLC must verify a fair cycle
+    Lasso,
+}
+
 /// One check's result
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Run {
     pub outcome: Outcome,
+    pub(super) evidence: Evidence,
+    #[serde(skip)]
+    pub(super) trace_check: Option<TraceCheck>,
     /// The counts, meaningful for a search that went to its end
     pub stats: Option<Stats>,
     /// The counterexample's length in states
@@ -152,6 +174,8 @@ impl Run {
     pub(crate) fn new(outcome: Outcome, detail: impl Into<String>) -> Self {
         Self {
             outcome,
+            evidence: Evidence::default(),
+            trace_check: None,
             stats: None,
             trace: None,
             finite_trace: false,
@@ -303,10 +327,50 @@ pub struct Tlc {
     pub cache: crate::tlc_cache::TlcCache,
     pub java: PathBuf,
     pub jar: PathBuf,
+    /// Source modules used by the replay spec loader
+    pub modules: PathBuf,
     pub timeout: Duration,
 }
 
 impl Tlc {
+    fn classpath(&self) -> Vec<PathBuf> {
+        vec![
+            self.jar.clone(),
+            self.jar.with_file_name("CommunityModules-deps.jar"),
+        ]
+    }
+
+    /// Replay native reports before the isolated model directory goes away
+    fn check_report(&self, dir: &Path, module: &str, raw: &Value, mut run: Run) -> Run {
+        let expect = match run.trace_check {
+            Some(TraceCheck::Lasso) => Expect::Lasso,
+            Some(TraceCheck::Safety) => Expect::Safety,
+            Some(TraceCheck::Prefix) | None => return run,
+        };
+        let oracle = Oracle::for_search(
+            self.java.clone(),
+            self.classpath(),
+            self.timeout,
+            self.cache.clone(),
+        )
+        .with_modules([self.modules.clone()]);
+        let row = validate_report(
+            &oracle,
+            &dir.join(format!("{module}.tla")),
+            &dir.join(format!("{module}.cfg")),
+            raw,
+            expect,
+            &dir.join("replay"),
+        );
+        run.outcome = match row.verdict {
+            RowVerdict::Pass => return run,
+            RowVerdict::Unavailable => Outcome::Unanswered(Unanswered::Tlc),
+            RowVerdict::Fail | RowVerdict::Skip => Outcome::Fault,
+        };
+        run.detail = row.detail;
+        run
+    }
+
     /// Checks `<dir>/<module>.tla` under `<dir>/<module>.cfg`
     pub fn check(&self, dir: &Path, module: &str, mode: TlcMode) -> Result<Run> {
         use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome as Answer, TlcArg};
@@ -328,10 +392,7 @@ impl Tlc {
                 .into_iter()
                 .map(JvmArg::parse)
                 .collect::<Result<_>>()?,
-            classpath: vec![
-                self.jar.clone(),
-                self.jar.with_file_name("CommunityModules-deps.jar"),
-            ],
+            classpath: self.classpath(),
             library: Vec::new(),
             tlc,
             spec: module.into(),
@@ -359,9 +420,6 @@ impl Tlc {
 
 static STATS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^(\d+) states generated, (\d+) distinct states found").expect("regex")
-});
-static DEPTH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"The depth of the complete state graph search is (\d+)\.").expect("regex")
 });
 static VIOLATED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Error: Invariant (\S+) is violated").expect("regex"));
@@ -463,13 +521,13 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         Cow::Owned(format!("{stdout}\n{stderr}"))
     };
     let out = combined.as_ref();
-    let stats = STATS.captures_iter(out).last().map(|c| Stats {
-        generated: c[1].parse().unwrap_or(0),
-        distinct: c[2].parse().unwrap_or(0),
-        depth: DEPTH
-            .captures_iter(out)
-            .last()
-            .and_then(|d| d[1].parse().ok()),
+    let evidence = Evidence::tlc(out, code);
+    let stats = STATS.captures_iter(out).last().and_then(|c| {
+        Some(Stats {
+            generated: c[1].parse().ok()?,
+            distinct: c[2].parse().ok()?,
+            depth: evidence.depth,
+        })
     });
     // each error with (name, trace length, whether it is a finite prefix violation)
     let mut errors: Vec<(String, u64, bool)> = Vec::new();
@@ -537,8 +595,10 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         (_, Some(code @ (14 | 75..=77))) => Outcome::EvalError(Some(code as u8)),
         // a standard module's error (`SubSeq` out of range, `\div` by zero), unless the JVM
         // itself failed or exhausted memory/stack
+        // ModelChecker.doNextFailed prints the behavior even for a message-less exception
         (_, Some(255))
-            if !first_error.is_empty() && !has_jvm_or_resource_failure(stdout, stderr) =>
+            if (!first_error.is_empty() || evidence.trace_len() > 0)
+                && !has_jvm_or_resource_failure(stdout, stderr) =>
         {
             Outcome::EvalError(Some(255))
         }
@@ -571,6 +631,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         run.outcome = Outcome::Unanswered(Unanswered::Tlc);
         run.detail = "TLC printed no statistics".into();
     }
+    run.evidence = evidence;
     run.stats = stats;
     if let Some((_, n, finite)) = errors.first() {
         run.trace = Some(*n);
@@ -671,7 +732,8 @@ impl Warpspec {
         cmd
     }
 
-    pub fn check(&self, dir: &Path, module: &str, mode: WsMode) -> Result<Run> {
+    /// Run one search and replay its native counterexamples with the campaign's TLC
+    pub fn check(&self, dir: &Path, module: &str, mode: WsMode, tlc: &Tlc) -> Result<Run> {
         if mode == WsMode::Spill {
             std::fs::create_dir_all(dir.join(SPILL_DIR))?;
         }
@@ -694,7 +756,12 @@ impl Warpspec {
                         compat,
                     ));
                 }
-                let mut run = parse_warpspec(&c.stdout, c.status.code(), mode.backend());
+                let raw = match serde_json::from_str(&c.stdout) {
+                    Ok(value) => value,
+                    Err(e) => return Ok(Run::new(Outcome::Fault, format!("no JSON report: {e}"))),
+                };
+                let parsed = parse_report_value(&raw, c.status.code(), mode.backend());
+                let mut run = tlc.check_report(dir, module, &raw, parsed);
                 if run.outcome == Outcome::Fault && run.detail.is_empty() {
                     run.detail = one_line(&util::tail_lines(&c.stderr, 5));
                 }
@@ -763,10 +830,6 @@ struct Report {
     exit_code: i32,
     stats: Option<ReportStats>,
     violation: Option<ReportViolation>,
-    #[serde(default)]
-    trace: Option<Vec<serde_json::Value>>,
-    #[serde(default)]
-    lasso_trace: Option<ReportLassoTrace>,
     error: Option<ReportError>,
     violations: Option<Vec<Found>>,
     cache: Option<ReportCache>,
@@ -774,18 +837,9 @@ struct Report {
 }
 
 #[derive(Deserialize)]
-struct ReportLassoTrace {
-    #[serde(default)]
-    stem: Vec<serde_json::Value>,
-    #[serde(default)]
-    cycle: Vec<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
 struct ReportStats {
     distinct: u64,
     generated: u64,
-    depth: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -817,10 +871,32 @@ struct ReportCache {
 /// Parses warpspec's `--json` report, trusted only when warpspec exited with the code it
 /// names and searched on the `backend` it was asked for
 pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run {
-    let report: Report = match serde_json::from_str(json.trim()) {
+    match serde_json::from_str(json) {
+        Ok(raw) => parse_report_value(&raw, code, backend),
+        Err(e) => Run::new(Outcome::Fault, format!("no JSON report: {e}")),
+    }
+}
+
+fn parse_report_value(raw: &Value, code: Option<i32>, backend: CpuBackend) -> Run {
+    let mut report = match Report::deserialize(raw) {
         Ok(r) => r,
         Err(e) => return Run::new(Outcome::Fault, format!("no JSON report: {e}")),
     };
+    let cache = report.cache.take();
+    let mut run = native_result(raw, report, code, backend);
+    if let Some(cache) = cache {
+        use super::diff::CacheState;
+        run.cache = match cache.hit {
+            Some(true) => CacheState::Reused,
+            Some(false) => CacheState::Built,
+            None => CacheState::Unreported,
+        };
+        run.model_dir = cache.dir;
+    }
+    run
+}
+
+fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBackend) -> Run {
     if code != Some(report.exit_code) {
         return Run::new(
             Outcome::Fault,
@@ -833,11 +909,6 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
     let error = report.error.unwrap_or_default();
     let message = one_line(error.message.as_deref().unwrap_or(""));
     let violation_kind = report.violation.as_ref().and_then(|v| v.kind.clone());
-    let temporal_violation = violation_kind.as_deref() == Some("temporal");
-    let finite_violation = matches!(
-        violation_kind.as_deref(),
-        None | Some("invariant" | "action" | "initial")
-    );
     let outcome = match report.result.as_str() {
         "ok" => Outcome::Pass,
         "violation" => match (report.exit_code, report.violation) {
@@ -888,32 +959,46 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
     }
     let mut run = Run::new(outcome, message);
     run.backend = report.cpu_backend;
+    run.evidence = match Evidence::warpspec(raw, &raw["stats"]) {
+        Ok(evidence) => evidence,
+        Err(detail) => return Run::new(Outcome::Fault, detail),
+    };
     run.stats = report.stats.map(|s| Stats {
         distinct: s.distinct,
         generated: s.generated,
-        depth: s.depth,
+        depth: run.evidence.depth,
     });
-    run.trace = report
-        .trace
-        .filter(|t| !t.is_empty())
-        .map(|t| t.len() as u64)
-        .or_else(|| {
-            temporal_violation
-                .then_some(report.lasso_trace)
-                .flatten()
-                .map(|l| (l.stem.len() + l.cycle.len()) as u64)
-                .filter(|&n| n > 0)
-        });
-    run.finite_trace = matches!(run.outcome, Outcome::Invariant(_) | Outcome::Deadlock)
-        || (matches!(run.outcome, Outcome::Temporal(_)) && finite_violation);
-    if let Some(cache) = report.cache {
-        use super::diff::CacheState;
-        run.cache = match cache.hit {
-            Some(true) => CacheState::Reused,
-            Some(false) => CacheState::Built,
-            None => CacheState::Unreported,
-        };
-        run.model_dir = cache.dir;
+    run.trace_check = match (&run.outcome, violation_kind.as_deref()) {
+        (Outcome::Invariant(_), Some("safety_temporal"))
+        | (Outcome::Temporal(_), Some("action" | "initial")) => Some(TraceCheck::Prefix),
+        (Outcome::Invariant(_), None | Some("invariant")) | (Outcome::Deadlock, _) => {
+            Some(TraceCheck::Safety)
+        }
+        (Outcome::Temporal(_), Some("temporal")) => Some(TraceCheck::Lasso),
+        (Outcome::Invariant(_) | Outcome::Temporal(_), _) => {
+            return Run::new(Outcome::Fault, "invalid violation kind");
+        }
+        _ => None,
+    };
+    run.finite_trace = matches!(
+        run.trace_check,
+        Some(TraceCheck::Prefix | TraceCheck::Safety)
+    );
+    run.trace = if run.trace_check == Some(TraceCheck::Lasso) {
+        match parse_report(raw) {
+            Ok(Parsed::Counterexamples(cxs)) => match cxs.as_slice() {
+                [Counterexample::Lasso(lasso)] => Some(lasso.steps().count() as u64),
+                _ => return Run::new(Outcome::Fault, "expected one temporal lasso"),
+            },
+            Ok(Parsed::NoTrace(why) | Parsed::UntracedSafety(_, why)) | Err(why) => {
+                return Run::new(Outcome::Fault, why);
+            }
+        }
+    } else {
+        Some(run.evidence.trace_len() as u64).filter(|&n| n > 0)
+    };
+    if run.trace_check == Some(TraceCheck::Prefix) && run.trace.is_none() {
+        return Run::new(Outcome::Fault, "missing finite property trace");
     }
     if let Some(found) = report.violations {
         let mut map = BTreeMap::new();
@@ -924,6 +1009,7 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
                 // an overflow is no verdict TLC could match
                 _ => {
                     run.outcome = Outcome::Unanswered(Unanswered::Encoding);
+                    run.trace_check = None;
                     continue;
                 }
             };
@@ -962,12 +1048,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = fake_warpspec(dir.path());
         let model = ws.cache_dir.join("v1/models/k");
-        let created = ws.check(dir.path(), "M", WsMode::Bfs).unwrap();
+        let tlc = Tlc {
+            java: "java".into(),
+            jar: dir.path().join("tla2tools.jar"),
+            modules: dir.path().into(),
+            timeout: ws.timeout,
+            cache: crate::tlc_cache::TlcCache::new(crate::tlc_cache::CacheSettings::LiveOnly),
+        };
+        let created = ws.check(dir.path(), "M", WsMode::Bfs, &tlc).unwrap();
         assert_eq!(created.outcome, Outcome::Pass, "{created:?}");
         assert_eq!(created.model_dir.as_deref(), Some(model.as_path()));
         // the same model again, as another backend or the caller's cache would hold it: the
         // report still says the runner was not cached, and the directory is not this run's
-        let again = ws.check(dir.path(), "M", WsMode::Bfs).unwrap();
+        let again = ws.check(dir.path(), "M", WsMode::Bfs, &tlc).unwrap();
         assert_eq!(again.outcome, Outcome::Pass);
         assert_eq!(again.model_dir, None);
         use super::super::diff::CacheState;
@@ -1086,6 +1179,7 @@ mod tests {
         let run = parse_tlc(safety_temporal, Some(12), TlcMode::Bfs);
         assert_eq!(run.outcome, Outcome::Invariant("Prop".into()));
         assert_eq!(run.trace, Some(2));
+        assert_eq!(run.evidence.trace_len(), 2);
         let liveness = "Error: Temporal property Prop was violated.\n\
             Error: The following behavior constitutes a counter-example:\n\
             State 1: <Initial predicate>\nx = 0\n";
@@ -1294,7 +1388,7 @@ mod tests {
         let temporal = r#"{"result":"violation","exit_code":13,"cpu_backend":"rustc","violation":{"kind":"temporal","property":"Prop"}}"#;
         assert_eq!(
             parse_warpspec(temporal, Some(13), rustc).outcome,
-            Outcome::Temporal("Prop".into())
+            Outcome::Fault
         );
         let other = init.replace(
             r#""exit_code":75,"#,
@@ -1305,7 +1399,7 @@ mod tests {
             Outcome::Fault
         );
 
-        let cont = r#"{"result":"violation","exit_code":12,"stats":{"distinct":136,"generated":338,"depth":6},"cpu_backend":"rustc","violation":{"property":"Inv2"},"trace":[{},{},{},{}],"violations":[{"kind":"invariant","name":"Inv2","states":10,"depth":4},{"kind":"invariant","name":"Inv1","states":3,"depth":1}]}"#;
+        let cont = r#"{"result":"violation","exit_code":12,"stats":{"distinct":136,"generated":338,"depth":6},"cpu_backend":"rustc","violation":{"property":"Inv2"},"trace":[{"tla":{"x":"0"}},{"tla":{"x":"1"}},{"tla":{"x":"2"}},{"tla":{"x":"3"}}],"violations":[{"kind":"invariant","name":"Inv2","states":10,"depth":4},{"kind":"invariant","name":"Inv1","states":3,"depth":1}]}"#;
         let run = parse_warpspec(cont, Some(12), rustc);
         assert_eq!(run.outcome, Outcome::Invariant("Inv2".into()));
         assert_eq!(run.trace, Some(4));

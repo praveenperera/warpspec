@@ -440,7 +440,8 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
     let mut saw_temporal = false;
     let mut saw_eval_75_or_76 = false;
     let mut saw_eval_255 = false;
-    for seed in 0..30 {
+    // seed 39 is a finite temporal violation and seed 60 passes
+    for seed in (0..30).chain([39, 60]) {
         let (case, _features) = Case::generate(Template::Temporal, seed);
         let dir = scratch.path().join(format!("temporal-{seed}"));
         case.write(&dir).unwrap();
@@ -450,6 +451,9 @@ fn temporal_template_specs_parse_and_run_in_tlc() {
             tlc.outcome.answered(),
             "temporal seed {seed} was not answered by TLC: {tlc:?}"
         );
+        if seed == 39 {
+            assert_eq!(s.check(Check::Bfs).unwrap(), CheckResult::Agree);
+        }
         match tlc.outcome {
             Outcome::Pass => saw_pass = true,
             Outcome::Invariant(_) => saw_safety = true,
@@ -615,5 +619,144 @@ fn tlc_oracle_pins_targeted_temporal_phase_and_folding_outcomes() {
         if let Some(trace) = c.trace {
             assert_eq!(tlc.trace, Some(trace), "{}: trace length mismatch", c.name);
         }
+    }
+}
+
+fn with_report(dir: &Path, code: i32) -> Oracles {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use xtask::fuzz::adapter::WarpspecBin;
+
+    let mut oracles = oracles(&dir.join("cache"));
+    let script = dir.join("report");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ncat ../report.json\nexit {code}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    oracles.warpspec.bin = WarpspecBin::resolve(&script).unwrap();
+    oracles
+}
+
+#[test]
+fn a_tied_invariant_needs_a_real_path_to_its_own_failure() {
+    use serde_json::json;
+    use std::fs;
+    use xtask::fuzz::oracle::Unanswered;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("Fork.tla"),
+        r"---- MODULE Fork ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' \in {1, 2}
+First == x # 1
+Second == x # 2
+====
+",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Fork.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT First Second\n",
+    )
+    .unwrap();
+    let mut oracles = with_report(dir, 12);
+    let report = |x| {
+        json!({
+            "result":"violation","exit_code":12,"cpu_backend":"rustc",
+            "violation":{"kind":"invariant","property":"Second"},
+            "trace":[{"action":"Initial predicate","tla":{"x":"0"}},{"action":"Next","tla":{"x":x}}]
+        })
+    };
+    let write = |x| fs::write(dir.join("report.json"), report(x).to_string()).unwrap();
+    write("2");
+    let mut session = Session::new(&oracles, dir, "Fork", 3);
+    assert_eq!(
+        session.tlc(TlcMode::Bfs).unwrap().outcome,
+        Outcome::Invariant("First".into())
+    );
+    assert_eq!(session.check(Check::Bfs).unwrap(), CheckResult::Agree);
+    drop(session);
+    write("3");
+    assert!(matches!(
+        Session::new(&oracles, dir, "Fork", 3)
+            .check(Check::Bfs)
+            .unwrap(),
+        CheckResult::Mismatch { .. }
+    ));
+    write("2");
+    oracles.tlc.java = dir.join("missing-java");
+    assert_eq!(
+        Session::new(&oracles, dir, "Fork", 3)
+            .ws(WsMode::Bfs)
+            .unwrap()
+            .outcome,
+        Outcome::Unanswered(Unanswered::Tlc)
+    );
+}
+
+#[test]
+fn temporal_comparison_requires_a_fair_closed_cycle() {
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    fs::write(
+        dir.join("Flip.tla"),
+        r"---- MODULE Flip ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Live == <>(x = 2)
+====
+",
+    )
+    .unwrap();
+    fs::write(dir.join("Flip.cfg"), "SPECIFICATION Spec\nPROPERTY Live\n").unwrap();
+    let oracles = with_report(dir, 13);
+    let reference = Session::new(&oracles, dir, "Flip", 3)
+        .tlc(TlcMode::Bfs)
+        .unwrap();
+    assert_eq!(reference.outcome, Outcome::Temporal("Live".into()));
+    let report = json!({
+        "result":"violation", "exit_code":13, "cpu_backend":"rustc",
+        "violation":{"kind":"temporal","property":"Live"},
+        "stats":reference.stats.unwrap(),
+        "lasso_trace":{"stem":[],"cycle":[
+            {"action":"Initial predicate","tla":{"x":"0"}},
+            {"action":"Next","tla":{"x":"1"}}
+        ],"back_to":{"action":"Next","state":1}}
+    });
+    let check = |report: &Value| {
+        fs::write(dir.join("report.json"), report.to_string()).unwrap();
+        Session::new(&oracles, dir, "Flip", 3)
+            .check(Check::Bfs)
+            .unwrap()
+    };
+    assert_eq!(check(&report), CheckResult::Agree);
+    for (path, value) in [
+        ("/lasso_trace", Value::Null),
+        ("/lasso_trace/cycle", json!([])),
+        ("/lasso_trace/back_to/state", json!(2)),
+        (
+            "/lasso_trace",
+            json!({"stem":[],"cycle":[report["lasso_trace"]["cycle"][0]],
+            "back_to":{"action":"Stuttering","state":1}}),
+        ),
+    ] {
+        let mut broken = report.clone();
+        *broken.pointer_mut(path).unwrap() = value;
+        assert!(
+            matches!(check(&broken), CheckResult::Mismatch { .. }),
+            "{broken}"
+        );
     }
 }

@@ -15,7 +15,7 @@ type State = BTreeMap<String, String>;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     pub(super) temporal_violation: bool,
-    pub(super) depth: Option<u64>,
+    pub(crate) depth: Option<u64>,
     states: Vec<State>,
     pub(super) prints: Vec<String>,
     post_prints: Vec<String>,
@@ -29,7 +29,7 @@ static DEPTH: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 impl Evidence {
-    pub(super) fn tlc(output: &str) -> Self {
+    pub(crate) fn tlc(output: &str, exit: Option<i32>) -> Self {
         let postcondition_failure = output.lines().find_map(|line| {
             if let Some(name) = line
                 .strip_prefix(": The post condition ")
@@ -49,24 +49,30 @@ impl Evidence {
             }
             None
         });
-        Self {
-            temporal_violation: output.lines().any(|line| {
+        let temporal_violation = exit == Some(13)
+            && output.lines().any(|line| {
                 line.starts_with("Error: Temporal property ")
                     || line.starts_with("Error: Temporal properties ")
-            }),
+            });
+        Self {
+            temporal_violation,
             depth: DEPTH
                 .captures_iter(output)
                 .last()
                 .and_then(|c| c[1].parse().ok()),
-            states: parse_tlc_trace(output)
-                .into_iter()
-                .map(|step| {
-                    step.vars
-                        .into_iter()
-                        .map(|(k, v)| (k, canon_tla(&v)))
-                        .collect()
-                })
-                .collect(),
+            states: if temporal_violation {
+                Vec::new()
+            } else {
+                parse_tlc_trace(output)
+                    .into_iter()
+                    .map(|step| {
+                        step.vars
+                            .into_iter()
+                            .map(|(k, v)| (k, canon_tla(&v)))
+                            .collect()
+                    })
+                    .collect()
+            },
             postcondition_failure,
             ..Self::default()
         }
@@ -113,7 +119,7 @@ impl Evidence {
         self.temporal_violation = full.temporal_violation;
     }
 
-    pub(super) fn warpspec(report: &Value, stats: &Value) -> Result<Self, String> {
+    pub(crate) fn warpspec(report: &Value, stats: &Value) -> Result<Self, String> {
         let mut evidence = Self {
             temporal_violation: !report["lasso_trace"].is_null(),
             depth: stats["depth"].as_u64(),
@@ -167,6 +173,25 @@ impl Evidence {
         Ok(evidence)
     }
 
+    /// Number of states with assignments in the finite counterexample
+    pub(crate) fn trace_len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// First unequal state, including a missing suffix
+    pub(crate) fn trace_difference(&self, other: &Self) -> Option<String> {
+        (self.states != other.states).then(|| {
+            let index = self
+                .states
+                .iter()
+                .zip(&other.states)
+                .take_while(|(a, b)| a == b)
+                .count()
+                + 1;
+            format!("trace state {index} differs")
+        })
+    }
+
     pub(super) fn difference(&self, other: &Self, exit: i32) -> Option<String> {
         if self.depth.is_some() && self.depth != other.depth {
             return Some(format!(
@@ -187,15 +212,8 @@ impl Evidence {
         {
             return Some("postcondition results differ".into());
         }
-        if matches!(exit, 11..=13) && !self.states.is_empty() && self.states != other.states {
-            let index = self
-                .states
-                .iter()
-                .zip(&other.states)
-                .take_while(|(a, b)| a == b)
-                .count()
-                + 1;
-            return Some(format!("trace state {index} differs"));
+        if matches!(exit, 11..=13) && !self.states.is_empty() {
+            return self.trace_difference(other);
         }
         None
     }

@@ -832,7 +832,7 @@ fn checks_box_properties_through_aliases_and_local_definitions() {
 }
 
 #[test]
-fn refutes_a_box_property_it_cannot_write_outside_its_module() {
+fn a_hidden_box_property_makes_replay_unavailable() {
     let c = Counter::with_spec(
         "Top",
         "---- MODULE Top ----\nEXTENDS Base\nInit == x = 0\nNext == x' = x + 1\nLow == x < 3\n====\n",
@@ -843,10 +843,8 @@ fn refutes_a_box_property_it_cannot_write_outside_its_module() {
         "---- MODULE Base ----\nEXTENDS Naturals\nVARIABLE x\nLOCAL Small == x < 2\nHidden == [](Small)\n====\n",
     )
     .expect("write Base");
-    assert_fail(
-        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
-        "PROPERTY Hidden: a clause of Hidden cannot be written in the wrapper",
-    );
+    let row = c.check(&invariant("Low", &counts(&[0, 1, 2, 3])));
+    assert_eq!(row.verdict, RowVerdict::Unavailable);
 }
 
 #[test]
@@ -974,6 +972,9 @@ fn checks_every_trace_of_a_continued_search() {
     let row = c.check(&report(&[0, 1, 2, 3]));
     assert_pass(&row);
     assert_eq!(row.counterexample, "invariant Tiny; invariant Low");
+    let mut partial = report(&[0, 1, 2, 3]);
+    partial["violations"][1]["trace"] = Value::Null;
+    assert_fail(&c.check(&partial), "invariant Low without a trace");
     assert!(
         row.detail.starts_with("all 2 traces confirmed"),
         "{}",

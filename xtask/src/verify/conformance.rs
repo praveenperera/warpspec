@@ -5,7 +5,7 @@
 //! semantics models), emitting structured pass/refuse/mismatch JSON, Markdown, and TSV reports.
 
 mod evidence;
-use evidence::Evidence;
+pub(crate) use evidence::Evidence;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -422,7 +422,7 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
             RunSummary::Done {
                 actual_backend: None,
                 cache_hit: None,
-                evidence: Box::new(Evidence::tlc(output)),
+                evidence: Box::new(Evidence::tlc(output, Some(exit))),
                 exit,
                 distinct,
                 generated,

@@ -213,10 +213,10 @@ Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `s
 
 | Check | Reference | warpspec | Compared |
 |---|---|---|---|
-| `bfs` | TLC, `-workers 1` | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the trace length and the invariant |
+| `bfs` | TLC, `-workers 1` | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the state sequence and the invariant |
 | `threads` | warpspec `bfs` | `--threads 4` | verdict; on a pass, the counts |
-| `compact` | warpspec `bfs` | `--compact 2^14` | verdict, counts, trace length, invariant |
-| `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | verdict, counts, trace length, invariant |
+| `compact` | warpspec `bfs` | `--compact 2^14` | verdict, counts, state sequence, invariant |
+| `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | verdict, counts, state sequence, invariant |
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
 | `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states |
 | `jit`, `interp` | TLC | `--cpu-backend jit` or `--cpu-backend interp` | same as `bfs` |
@@ -224,6 +224,10 @@ Put `CommunityModules-deps.jar` beside `tla2tools.jar` for `community-io` and `s
 | `continue-deadlock` | TLC `-continue` | `check --continue` | counts and shortest trace for each invariant and deadlock. The native command ranks an invariant above a deadlock |
 | `continue-tlc` | TLC `-continue` | `tlc -continue` | TLC's final verdict, counts and shortest traces |
 | `simulate`, `generate` | TLC `-simulate` or `-generate` | `warpspec tlc` with the same options | verdict, generated count and ordered counterexample states |
+
+Deterministic breadth-first checks compare every variable in every state, from the initial state to the failure. TLC also replays native invariant and deadlock traces. For a liveness failure, TLC checks the reported stem, cycle, closing step, fairness and property violation. Different fair cycles can prove the same violation. If the replay tool cannot run the check, the comparison has no reference.
+
+Completed breadth-first searches, including liveness checks, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 
@@ -261,7 +265,7 @@ The same threshold applies to a `--only` rerun, so a rerun of one refused spec e
 
 `comparisons` sums every check, and `passed` and `failures` give the verdict.
 
-When TLC and warpspec name different invariants violated at the same depth, the name stands if TLC's `-continue` run finds warpspec's invariant violated at that depth too, as [architecture.md](architecture.md#errors-and-refusals) allows. TLC prints depth 1 for a search with no distinct state where warpspec prints 0, so the depth is not compared there.
+When TLC and warpspec name different invariants violated at the same depth, the name stands if TLC's `-continue` run finds warpspec's invariant violated at that depth too, as [architecture.md](architecture.md#errors-and-refusals) allows. For an empty search, TLC depth 1 matches warpspec depth 0. Both reports must give a depth.
 
 ### Minimization
 

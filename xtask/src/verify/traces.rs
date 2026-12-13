@@ -310,7 +310,9 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
     let mut last: Option<String> = None;
     let mut on = false;
     for line in text.lines() {
-        if line.starts_with("Error: The behavior up to this point is:") {
+        if line.starts_with("Error: The behavior up to this point is:")
+            || line.starts_with("Error: The following behavior constitutes a counter-example:")
+        {
             on = true;
             continue;
         }

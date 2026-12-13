@@ -5,13 +5,13 @@
 //!
 //! | Check | Reference | warpspec | Compared |
 //! |---|---|---|---|
-//! | `bfs` | TLC, one worker | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass the distinct and generated states and the depth; on a violation the trace length and the invariant |
+//! | `bfs` | TLC, one worker | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass the distinct and generated states and the depth; on a violation the state sequence and the invariant |
 //! | `threads` | warpspec `bfs` | `--threads 4` | verdict; on a pass the counts |
-//! | `compact` | warpspec `bfs` | `--compact 2^14` | verdict, counts, trace length, invariant |
-//! | `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, trace length, invariant |
+//! | `compact` | warpspec `bfs` | `--compact 2^14` | verdict, counts, state sequence, invariant |
+//! | `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to disk | verdict, counts, state sequence, invariant |
 //! | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts and every violated invariant with its shortest trace |
 //! | `dfid` | TLC `-dfid D` | `--dfid D` | verdict; on a pass the distinct and generated states |
-//! | `jit`, `interp`, `cold-auto` | TLC | compiled, interpreted or cold default search | verdict, counts, trace length, invariant |
+//! | `jit`, `interp`, `cold-auto` | TLC | compiled, interpreted or cold default search | verdict, counts, state sequence, invariant |
 //! | `continue-deadlock`, `continue-tlc` | TLC `-continue` | native or TLC-compatible continuation | violations, counts, verdict |
 //! | `simulate`, `generate` | TLC's seeded walk | the same walk | verdict, generated count and ordered trace |
 //!
@@ -420,7 +420,11 @@ impl<'a> Session<'a> {
         if let Some(r) = self.ws.get(&mode) {
             return Ok(r.clone());
         }
-        let r = self.isolated(|dir| self.oracles.warpspec.check(dir, &self.module, mode))?;
+        let r = self.isolated(|dir| {
+            self.oracles
+                .warpspec
+                .check(dir, &self.module, mode, &self.oracles.tlc)
+        })?;
         self.ws.insert(mode, r.clone());
         Ok(r)
     }
@@ -477,8 +481,11 @@ impl<'a> Session<'a> {
             if let (Outcome::Invariant(name), Some(depth), Some(found)) =
                 (&ws.outcome, reference.trace, &cont.violations)
                 && found.get(name) == Some(&depth)
+                && ws.trace == Some(depth)
+                && ws.trace_check == Some(super::oracle::TraceCheck::Safety)
             {
-                mismatches.retain(|m| m.field != Field::Invariant);
+                // the replay proved this path, which may end at a different failing state
+                mismatches.retain(|m| !matches!(m.field, Field::Invariant | Field::Trace));
             }
             if mismatches.is_empty() {
                 result = CheckResult::Agree;
@@ -634,7 +641,9 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     // before any state is counted
     let stopped = |r: &Run| matches!(r.outcome, Outcome::EvalError(_) | Outcome::Assumption);
     let full_search = (rules.violations && !stopped(reference) && !stopped(ws))
-        || (same && reference.outcome == Outcome::Pass);
+        || (same
+            && (reference.outcome == Outcome::Pass
+                || (matches!(reference.outcome, Outcome::Temporal(_)) && !reference.finite_trace)));
     if reference.effects != ws.effects {
         out.push(mismatch(
             Field::Effects,
@@ -643,7 +652,9 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         ));
     }
     if matches!(check, Check::Simulate | Check::Generate) {
-        if reference.generated != ws.generated {
+        if reference.generated != ws.generated
+            || (reference.generated.is_none() && !stopped(reference))
+        {
             out.push(mismatch(
                 Field::Generated,
                 opt(reference.generated),
@@ -663,7 +674,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             (r.as_ref().and_then(f), w.as_ref().and_then(f))
         };
         let mut field = |name: Field, (a, b): (Option<u64>, Option<u64>)| {
-            if a.is_some() && b.is_some() && a != b {
+            if a.is_none() || a != b {
                 out.push(mismatch(name, opt(a), opt(b)));
             }
         };
@@ -671,15 +682,13 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         field(Field::Generated, pick(|s| Some(s.generated)));
         // TLC prints depth 1 for a search with no distinct state, warpspec 0
         let empty = r.is_some_and(|s| s.distinct == 0) && w.is_some_and(|s| s.distinct == 0);
-        if rules.pass_depth && !empty {
-            field(Field::Depth, pick(|s| s.depth));
-        }
-        if r.is_none() || w.is_none() {
-            out.push(mismatch(
-                Field::Distinct,
-                format!("{r:?}"),
-                format!("{w:?}"),
-            ));
+        let depths = pick(|s| s.depth);
+        if rules.pass_depth
+            && !(empty
+                && depths == (Some(1), Some(0))
+                && check.mode().reference != Reference::WarpspecBfs)
+        {
+            field(Field::Depth, depths);
         }
     }
     if same {
@@ -702,11 +711,22 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
                 _ => {}
             }
         }
-        let compare_trace = matches!(reference.outcome, Outcome::Invariant(_) | Outcome::Deadlock)
-            || (matches!(reference.outcome, Outcome::Temporal(_))
-                && (reference.finite_trace || ws.finite_trace));
-        if rules.trace && compare_trace && reference.trace != ws.trace {
-            out.push(mismatch(Field::Trace, opt(reference.trace), opt(ws.trace)));
+        let walk = matches!(check, Check::Simulate | Check::Generate);
+        if reference.finite_trace != ws.finite_trace {
+            out.push(mismatch(
+                Field::Trace,
+                format!("finite: {}", reference.finite_trace),
+                format!("finite: {}", ws.finite_trace),
+            ));
+        } else if rules.trace && reference.finite_trace && !walk {
+            if reference.trace.is_none()
+                || reference.trace != ws.trace
+                || reference.trace != Some(reference.evidence.trace_len() as u64)
+            {
+                out.push(mismatch(Field::Trace, opt(reference.trace), opt(ws.trace)));
+            } else if let Some(why) = reference.evidence.trace_difference(&ws.evidence) {
+                out.push(mismatch(Field::Trace, "same state sequence".into(), why));
+            }
         }
     }
     // a run stopped before its search lists no violations, as TLC's lists none
@@ -914,6 +934,7 @@ pub fn oracles(
             },
             cache: crate::tlc_cache::TlcCache::from_env()?,
             jar,
+            modules: util::community_modules(root),
             timeout,
         },
         warpspec: Warpspec {
@@ -1854,6 +1875,64 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_search_compares_each_state() {
+        use crate::fuzz::oracle::{parse_tlc, parse_warpspec};
+
+        let reference = parse_tlc(
+            "Error: Invariant Low is violated.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\nState 3: <Next>\nx = 2\n",
+            Some(12),
+            TlcMode::Bfs,
+        );
+        let mut report = json!({
+            "result":"violation", "exit_code":12, "cpu_backend":"rustc",
+            "violation":{"kind":"invariant","property":"Low"},
+            "trace":[{"action":"Initial predicate","tla":{"x":"0"}},
+                     {"action":"Next","tla":{"x":"1"}},
+                     {"action":"Next","tla":{"x":"2"}}]
+        });
+        let check = |report: &serde_json::Value| {
+            let ws = parse_warpspec(&report.to_string(), Some(12), CpuBackend::Rustc);
+            compare(Check::Bfs, &Rules::for_check(Check::Bfs), &reference, &ws)
+        };
+        assert_eq!(check(&report), CheckResult::Agree);
+        report["trace"][1]["tla"]["x"] = json!("9");
+        let CheckResult::Mismatch { mismatches } = check(&report) else {
+            panic!("accepted a different middle state")
+        };
+        assert_eq!(mismatches[0].field, Field::Trace);
+    }
+
+    #[test]
+    fn completed_search_requires_counts_in_both_reports() {
+        let full = run(Outcome::Pass, Some((3, 4, 2)), None);
+        let mut missing = full.clone();
+        missing.stats.as_mut().unwrap().depth = None;
+        for (a, b) in [(&full, &missing), (&missing, &full), (&missing, &missing)] {
+            let CheckResult::Mismatch { mismatches } =
+                compare(Check::Bfs, &Rules::for_check(Check::Bfs), a, b)
+            else {
+                panic!("accepted absent depth")
+            };
+            assert_eq!(mismatches[0].field, Field::Depth);
+        }
+        assert_eq!(
+            compare(Check::Dfid, &Rules::for_check(Check::Dfid), &missing, &full),
+            CheckResult::Agree
+        );
+        missing.stats = None;
+        let CheckResult::Mismatch { mismatches } =
+            compare(Check::Bfs, &Rules::for_check(Check::Bfs), &full, &missing)
+        else {
+            panic!("accepted absent totals")
+        };
+        assert_eq!(
+            mismatches.iter().map(|m| m.field).collect::<Vec<_>>(),
+            [Field::Distinct, Field::Generated, Field::Depth]
+        );
+    }
+
+    #[test]
     fn compare_finds_each_field() {
         let bfs = Rules::for_check(Check::Bfs);
         let tlc = run(Outcome::Pass, Some((26, 36, 4)), None);
@@ -2024,7 +2103,7 @@ mod tests {
             mismatches[0].signature().kinds,
             Some(("invariant", "temporal"))
         );
-        // finite exit-13 violations (initial/action property) compare trace lengths, while
+        // finite exit-13 violations (initial/action property) compare state sequences, while
         // temporal lassos allow different valid cycle lengths
         let finite_ref = Run {
             finite_trace: true,
@@ -2040,8 +2119,8 @@ mod tests {
             panic!("expected trace mismatch for finite exit-13 violation");
         };
         assert_eq!(mismatches[0].field, Field::Trace);
-        let lasso_short = run(Outcome::Temporal("P".into()), None, Some(2));
-        let lasso_long = run(Outcome::Temporal("P".into()), None, Some(4));
+        let lasso_short = run(Outcome::Temporal("P".into()), Some((4, 5, 2)), Some(2));
+        let lasso_long = run(Outcome::Temporal("P".into()), Some((4, 5, 2)), Some(4));
         assert_eq!(
             compare(Check::Bfs, &bfs, &lasso_short, &lasso_long),
             CheckResult::Agree

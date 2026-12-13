@@ -48,6 +48,7 @@ const VALUE: &str = "_TV_MV_";
 /// How TLC runs: the JVM, its classpath and the module search path
 #[derive(Clone, Debug)]
 pub struct Oracle {
+    java: PathBuf,
     /// `tla2tools.jar` and any jars beside it, such as the CommunityModules
     pub classpath: Vec<PathBuf>,
     /// Directories TLC searches for modules, after the spec's own
@@ -91,12 +92,30 @@ impl Oracle {
             .filter(|p| p.is_dir())
             .collect();
         Ok(Self {
+            java: "java".into(),
             classpath,
             modules: library.clone(),
             library,
             timeout,
             cache,
         })
+    }
+
+    /// Replay with the same JVM and module paths as the original search
+    pub(crate) fn for_search(
+        java: PathBuf,
+        classpath: Vec<PathBuf>,
+        timeout: Duration,
+        cache: TlcCache,
+    ) -> Self {
+        Self {
+            java,
+            classpath,
+            timeout,
+            cache,
+            modules: Vec::new(),
+            library: Vec::new(),
+        }
     }
 
     /// This oracle with `dirs` searched first for the modules `warpspec-syntax` reads, such
@@ -258,7 +277,27 @@ fn classify(out: &str, module: &str) -> TlcError {
 }
 
 impl Oracle {
-    fn run(&self, model: &Model, dir: &Path, module: &str, cfg: &str) -> Result<TlcRun, String> {
+    fn run(&self, model: &Model, dir: &Path, module: &str, cfg: &str) -> Result<TlcRun, Failure> {
+        let run = self
+            .execute(model, dir, module, cfg)
+            .map_err(Failure::Unavailable)?;
+        if let TlcError::Other(detail) = &run.error {
+            return Err(Failure::Unavailable(format!(
+                "TLC: {}{}",
+                short(detail, 300),
+                location(&run)
+            )));
+        }
+        Ok(run)
+    }
+
+    fn execute(
+        &self,
+        model: &Model,
+        dir: &Path,
+        module: &str,
+        cfg: &str,
+    ) -> Result<TlcRun, String> {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         fs::write(dir.join(format!("{MODULE}.tla")), module)
@@ -268,7 +307,7 @@ impl Oracle {
         let spec_dir = std::path::absolute(model.dir())
             .map_err(|e| format!("resolving {}: {e}", model.dir().display()))?;
         let invocation = OracleInvocation {
-            java: "java".into(),
+            java: self.java.clone(),
             jvm: ["-XX:+UseParallelGC", "-Xmx1g"]
                 .into_iter()
                 .map(JvmArg::parse)
@@ -301,7 +340,7 @@ impl Oracle {
         .map_err(|e| format!("running TLC: {e:#}"))?;
         let out = match outcome {
             Outcome::Exited(out) => out.both(),
-            Outcome::Killed { stdout, stderr } => format!("{stdout}{stderr}"),
+            Outcome::Killed { .. } => return Err("TLC was killed during replay".into()),
             Outcome::TimedOut { .. } => {
                 return Err(format!(
                     "TLC ran past {} s ({})",
@@ -376,8 +415,26 @@ impl Checks {
     }
 }
 
-/// A pass, or the reason the counterexample is not genuine
-pub type Verdict = Result<String, String>;
+/// The distinction between an invalid counterexample and an incomplete replay
+pub enum Failure {
+    /// The report contradicts the model
+    Refuted(String),
+    /// The oracle could not perform the check
+    Unavailable(String),
+}
+
+impl From<String> for Failure {
+    fn from(detail: String) -> Self {
+        Self::Refuted(detail)
+    }
+}
+
+fn refuted<T>(detail: String) -> Result<T, Failure> {
+    Err(Failure::Refuted(detail))
+}
+
+/// TLC's confirmation or a classified replay failure
+pub type Verdict = Result<String, Failure>;
 
 /// Identifiers in printed values that are reserved words, so never model values; a name
 /// such as `Nat` is a model value when a printed value holds it, since a standard set is
@@ -814,7 +871,7 @@ pub fn validate_safety(
     work: &Path,
 ) -> Verdict {
     let n = trace.steps.len();
-    let info = spec_info(oracle, model, work)?;
+    let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
     check_variables(trace.steps.iter(), &info.variables)?;
     // a shortest counterexample never revisits a state, and pinning levels needs that
     for (j, later) in trace.steps.iter().enumerate() {
@@ -822,7 +879,7 @@ pub fn validate_safety(
             .iter()
             .position(|earlier| same_state(&earlier.state, &later.state))
         {
-            return Err(format!(
+            return refuted(format!(
                 "state {} repeats state {}: the trace is not a simple path",
                 j + 1,
                 i + 1
@@ -830,11 +887,11 @@ pub fn validate_safety(
         }
     }
 
-    let clauses = clauses(&info)?;
+    let clauses = clauses(&info).map_err(Failure::Unavailable)?;
     let state_checks = state_checks(model, clauses);
     let target = match &trace.witness {
         Witness::Deadlock if !model.cfg.check_deadlock => {
-            return Err(
+            return refuted(
                 "the trace ends in a deadlock, but the config sets CHECK_DEADLOCK FALSE".into(),
             );
         }
@@ -1036,23 +1093,23 @@ pub fn validate_safety(
     };
     if !reached {
         if run.error != TlcError::None {
-            return Err(diagnose_safety(&run.error, &run, &checks, &label_of));
+            return refuted(diagnose_safety(&run.error, &run, &checks, &label_of));
         }
         // every state TLC expanded is the trace's, so the count says how far it got
         let d = run.distinct.unwrap_or(0) as usize;
         if d == 0 || n == 1 {
-            return Err(format!(
+            return refuted(format!(
                 "state 1 is not an initial state of the model{}",
                 location(&run)
             ));
         }
         if d >= n {
-            return Err(format!(
+            return refuted(format!(
                 "TLC reached {d} states for a trace of {n}{}",
                 location(&run)
             ));
         }
-        return Err(format!(
+        return refuted(format!(
             "step {d} -> {} ({}) is not a step of the model: TLC generates no successor of state {d} equal to state {} ({}){}",
             d + 1,
             label_of(d + 1),
@@ -1097,11 +1154,11 @@ pub fn validate_safety(
         let run = oracle.run(model, &work.join("witness"), &module, &cfg)?;
         return match &run.error {
             TlcError::Deadlock if run.level == n => Ok(pass),
-            TlcError::None => Err(format!(
+            TlcError::None => refuted(format!(
                 "state {n} is not a deadlock: TLC finds a successor{}",
                 location(&run)
             )),
-            err => Err(diagnose_safety(err, &run, &checks, &label_of)),
+            err => refuted(diagnose_safety(err, &run, &checks, &label_of)),
         };
     };
     let name = match &trace.witness {
@@ -1155,14 +1212,14 @@ pub fn validate_safety(
                 return if violation {
                     Ok(pass)
                 } else {
-                    Err(format!(
+                    refuted(format!(
                         "TLC evaluates {label} to FALSE in state {n}: a violation, not an evaluation error{at}"
                     ))
                 };
             }
             TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Witness) => {
                 return if violation {
-                    Err(format!(
+                    refuted(format!(
                         "evaluating {label} in state {n} is an error in TLC, not a violation{at}"
                     ))
                 } else {
@@ -1170,22 +1227,22 @@ pub fn validate_safety(
                 };
             }
             TlcError::Invariant(c) if checks.get(c) == Some(&Check::Order) => {
-                return Err(format!(
+                return refuted(format!(
                     "a check TLC makes before {what} {label} already fails in state {n}, so TLC would report that one{at}"
                 ));
             }
             TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Order) => {
-                return Err(format!(
+                return refuted(format!(
                     "evaluating a check TLC makes before {what} {label} is an error in state {n}, so TLC would report that{at}"
                 ));
             }
             // this clause holds; TLC goes on to the next one of the name
             TlcError::None => last_run = Some(run),
-            err => return Err(diagnose_safety(err, &run, &checks, &label_of)),
+            err => return refuted(diagnose_safety(err, &run, &checks, &label_of)),
         }
     }
     let at = last_run.as_ref().map(location).unwrap_or_default();
-    Err(if violation {
+    refuted(if violation {
         format!("state {n} satisfies {name}: it does not violate the {what}{at}")
     } else {
         format!("TLC evaluates {name} in state {n} without error{at}")
@@ -1278,12 +1335,12 @@ fn diagnose_safety(
 /// Validates a liveness lasso against TLC; `work` holds the run's files
 pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path) -> Verdict {
     if !model.cfg.properties.contains(&lasso.property) {
-        return Err(format!(
+        return refuted(format!(
             "{} is not a PROPERTY of the config",
             lasso.property
         ));
     }
-    let info = spec_info(oracle, model, work)?;
+    let info = spec_info(oracle, model, work).map_err(Failure::Unavailable)?;
     check_variables(lasso.steps(), &info.variables)?;
     let steps: Vec<&Step> = lasso.steps().collect();
     let len = steps.len();
@@ -1321,7 +1378,7 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             None => unchecked += 1,
         }
     }
-    let clauses = clauses(&info)?;
+    let clauses = clauses(&info).map_err(Failure::Unavailable)?;
     let first = &steps[0].state;
     let model_vars = var_tuple(first, false);
     let all_vars = var_tuple(first, true);
@@ -1388,7 +1445,7 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     }
     // TLC builds behaviors from the next-state action's successors and stuttering steps
     // only, so a step that changes only variables outside the spec's subscript is none
-    let next = info.next.clone()?;
+    let next = info.next.clone().map_err(Failure::Unavailable)?;
     let edges = checks.add(format!("{MODULE}_Edges"), Check::Edges);
     let _ = writeln!(module, "{edges} == [][({next})]_{model_vars}");
     let mut properties = vec![holds, edges];
@@ -1488,11 +1545,11 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
                 action_names(labelled, unchecked, total)
             ))
         }
-        TlcError::None => Err(format!(
+        TlcError::None => refuted(format!(
             "TLC reached {:?} states for a lasso of {len}{at}",
             run.distinct
         )),
-        TlcError::InitialProperty(_) => Err(format!(
+        TlcError::InitialProperty(_) => refuted(format!(
             "state 1 is not an initial state of {spec_name}{at}"
         )),
         TlcError::ActionProperty(name) => match checks.get(name) {
@@ -1505,19 +1562,19 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
                 } else {
                     label_of(to)
                 };
-                Err(format!(
+                refuted(format!(
                     "{} is not the action {label} the lasso names{at}",
                     step()
                 ))
             }
             Some(Check::ActionConstraint) => {
-                Err(format!("{} violates the ACTION_CONSTRAINT{at}", step()))
+                refuted(format!("{} violates the ACTION_CONSTRAINT{at}", step()))
             }
-            Some(Check::ActionProperty(p)) => Err(format!(
+            Some(Check::ActionProperty(p)) => refuted(format!(
                 "{} violates the action property {p}, which TLC reports before any liveness violation{at}",
                 step()
             )),
-            Some(Check::Edges) => Err(format!(
+            Some(Check::Edges) => refuted(format!(
                 "{} is not a step of the next-state action: it changes only variables outside the subscript of {spec_name}, and TLC builds behaviors from the action's steps and stuttering only{at}",
                 step()
             )),
@@ -1530,21 +1587,21 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
                     (Some(x), Some(y)) => format!(" ({})", diff(&x.state, &y.state)),
                     _ => String::new(),
                 };
-                Err(format!(
+                refuted(format!(
                     "{} is not a [Next]_vars step of {spec_name}{changed}{at}",
                     step()
                 ))
             }
         },
         TlcError::Temporal(name) => match checks.get(name) {
-            Some(Check::Holds) => Err(format!(
+            Some(Check::Holds) => refuted(format!(
                 "the lasso is not a fair behavior: it violates the fairness conditions of {spec_name}{at}"
             )),
-            Some(Check::Negated) => Err(format!(
+            Some(Check::Negated) => refuted(format!(
                 "the lasso satisfies {}: it is not a counterexample{at}",
                 lasso.property
             )),
-            _ => Err(format!("TLC reports temporal property {name}{at}")),
+            _ => refuted(format!("TLC reports temporal property {name}{at}")),
         },
         TlcError::Invariant(name) | TlcError::InvariantEval(name) => {
             let state = if run.level == 1 {
@@ -1555,21 +1612,21 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             let eval = matches!(run.error, TlcError::InvariantEval(_));
             match checks.get(name) {
                 Some(Check::Constraint(c)) => {
-                    Err(format!("lasso state {state} violates CONSTRAINT {c}{at}"))
+                    refuted(format!("lasso state {state} violates CONSTRAINT {c}{at}"))
                 }
-                Some(Check::Invariant(inv)) if eval => Err(format!(
+                Some(Check::Invariant(inv)) if eval => refuted(format!(
                     "evaluating {inv} in lasso state {state} is an error, which TLC reports before any liveness violation{at}"
                 )),
-                Some(Check::Invariant(inv)) => Err(format!(
+                Some(Check::Invariant(inv)) => refuted(format!(
                     "lasso state {state} violates {inv}, which TLC reports before any liveness violation{at}"
                 )),
-                Some(Check::InitialProperty(p)) => Err(format!(
+                Some(Check::InitialProperty(p)) => refuted(format!(
                     "lasso state 1 violates {p}, which TLC checks at the initial states{at}"
                 )),
-                _ => Err(format!("TLC reports invariant {name}{at}")),
+                _ => refuted(format!("TLC reports invariant {name}{at}")),
             }
         }
-        TlcError::Deadlock => Err(format!("TLC reports a deadlock in the lasso spec{at}")),
+        TlcError::Deadlock => refuted(format!("TLC reports a deadlock in the lasso spec{at}")),
         TlcError::ActionPropertyEval(name) => {
             let what = match checks.get(name) {
                 Some(Check::ActionConstraint) => "the ACTION_CONSTRAINT".to_string(),
@@ -1578,9 +1635,9 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
                 Some(Check::Labels) => "the action the lasso names".to_string(),
                 _ => format!("action property {name}"),
             };
-            Err(format!("evaluating {what} on {} is an error{at}", step()))
+            refuted(format!("evaluating {what} on {} is an error{at}", step()))
         }
-        TlcError::Other(text) => Err(format!("TLC: {}{at}", short(text, 300))),
+        TlcError::Other(text) => refuted(format!("TLC: {}{at}", short(text, 300))),
     }
 }
 
@@ -1595,7 +1652,7 @@ fn deadlock_free(
     steps: &[&Step],
     states: &[Rendered],
     dir: &Path,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     // a simple path to the state, as pinning levels needs
     let mut path: Vec<usize> = Vec::new();
     for (k, step) in steps.iter().enumerate() {
@@ -1629,14 +1686,14 @@ fn deadlock_free(
     let last = steps.len();
     match &run.error {
         TlcError::None => Ok(()),
-        TlcError::Deadlock => Err(format!(
+        TlcError::Deadlock => refuted(format!(
             "lasso state {last}, which the lasso repeats, has no successor, so TLC reports a deadlock there before it looks for a lasso{at}"
         )),
-        TlcError::Other(text) => Err(format!(
+        TlcError::Other(text) => refuted(format!(
             "TLC fails on the path to lasso state {last}: {}{at}",
             short(text, 300)
         )),
-        err => Err(format!(
+        err => refuted(format!(
             "TLC reports {err:?} on the path to lasso state {last}{at}"
         )),
     }

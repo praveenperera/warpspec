@@ -2287,6 +2287,7 @@ echo 'Finished in 00s'
         let tlc = Tlc {
             java,
             jar: fx.path("tools/tla2tools.jar"),
+            modules: fx.path("modules"),
             timeout: Duration::from_secs(10),
             cache: TlcCache::new(CacheSettings::Store {
                 dir: fx.path("store"),

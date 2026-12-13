@@ -330,6 +330,9 @@ fn parse_continued(list: &[Value]) -> Result<Parsed, String> {
             }
         }
     }
+    if !out.is_empty() && untraced_safety.is_some() {
+        return Err(untraced.join(", "));
+    }
     Ok(if out.is_empty() {
         if untraced.is_empty() {
             Parsed::NoTrace("a --continue run without failures".into())
