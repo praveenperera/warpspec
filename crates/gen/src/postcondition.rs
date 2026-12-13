@@ -37,6 +37,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+use warpspec_value::draw::StartupDraw;
 
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
@@ -128,12 +129,12 @@ pub(crate) fn replay_startup<'a>(
     };
     if let Some(draws) = req.get("startup_draws") {
         let models = alias::model_values(g);
-        let draws: Vec<(String, String)> = serde_json::from_value(draws.clone())?;
+        let draws: Vec<StartupDraw> = serde_json::from_value(draws.clone())?;
         let values = draws
             .into_iter()
-            .map(|(op, text)| {
-                alias::parse_value_with_bound(&text, &models, g.builtins.value_vec_bound())
-                    .map(|v| (op, v))
+            .map(|StartupDraw { call, result }| {
+                alias::parse_value_with_bound(&result, &models, g.builtins.value_vec_bound())
+                    .map(|result| StartupDraw { call, result })
                     .map_err(|m| eyre!(m))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -144,12 +145,12 @@ pub(crate) fn replay_startup<'a>(
     let assumed = crate::check_assumes(g, modules, option_scopes, opt_gens);
     g.builtins.replace_io(printed);
     g.builtins.replayed(performed);
-    g.builtins.finish_draws().map_err(|m| eyre!(m))?;
-    // a read or process the record lacks is one TLC did once, before its search, which no
+    // a draw, read or process the record lacks is one TLC did once, before its search, which no
     // evaluation now reproduces
     if let Some(m) = g.builtins.take_missed() {
         bail!("{m}");
     }
+    g.builtins.finish_draws().map_err(|m| eyre!(m))?;
     assumed?;
     g.close_startup().map_err(|m| eyre!(m))?;
     for og in opt_gens.iter() {

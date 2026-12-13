@@ -78,7 +78,7 @@ pub struct SimReport {
     /// Choices an independent run may make differently
     pub draws: Draws,
     /// Startup draw results in evaluation order for after-check replay
-    pub startup_draws: Vec<(&'static str, String)>,
+    pub startup_draws: Vec<crate::StartupDraw>,
 }
 
 /// SplitMix64 output mixer, identical to `crates/host/src/simulate.rs`.

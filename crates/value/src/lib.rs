@@ -13,6 +13,7 @@
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
 //!   (`BudgetedVec`, `BudgetedString`).
 
+pub mod draw;
 pub mod error;
 pub mod kind;
 pub mod list;

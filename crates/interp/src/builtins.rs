@@ -1,6 +1,7 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
 use std::rc::Rc;
+use warpspec_value::draw::DrawCall;
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
@@ -946,7 +947,7 @@ impl<'p> Machine<'p> {
                         }
                     });
                 }
-                self.record_draw("RandomElement", value)
+                self.record_draw(DrawCall::RandomElement(&s), value)
             }
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"

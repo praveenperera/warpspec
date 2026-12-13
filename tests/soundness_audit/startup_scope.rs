@@ -705,3 +705,58 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
         }
     }
 }
+
+/// TLC with seed 42 draws 3 then 10 and keeps both through the deadlock and postcondition
+#[test]
+fn disjoint_startup_draws_survive_alias_view_and_postcondition() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Low == RandomElement(1..3)
+High == RandomElement(8..10)
+ASSUME PrintT(<<Low, High>>)
+Init == x = 0
+Next == x = 0 /\ x' = 1
+A == [pair |-> <<Low, High>>, state |-> x]
+V == <<Low, High, x>>
+Post == PrintT(<<Low, High, TLCGet("generated")>>)
+====
+"#;
+    for (projection, args) in [
+        ("ALIAS A", &["-seed", "42", "M"][..]),
+        ("VIEW V", &["-seed", "42", "-view", "M"][..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = format!("INIT Init\nNEXT Next\n{projection}\nPOSTCONDITION Post\n");
+        write_spec(dir.path(), "M", tla, &cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, text) = tlc(dir.path(), backend, args);
+            assert_eq!(code, Some(11), "{backend}: {text}");
+            assert!(
+                text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ),
+                "{backend}: {text}"
+            );
+            let draws = text
+                .lines()
+                .filter(|line| line.starts_with("<<"))
+                .collect::<Vec<_>>();
+            if projection == "ALIAS A" {
+                assert_eq!(draws, ["<<3, 10>>", "<<3, 10, 2>>"], "{backend}: {text}");
+                for state in [0, 1] {
+                    assert!(
+                        text.contains(&format!("/\\ pair = <<3, 10>>\n/\\ state = {state}")),
+                        "{backend}: {text}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    draws,
+                    ["<<3, 10>>", "<<3, 10, 0>>", "<<3, 10, 1>>", "<<3, 10, 2>>"],
+                    "{backend}: {text}"
+                );
+            }
+        }
+    }
+}

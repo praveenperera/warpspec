@@ -530,7 +530,7 @@ pub struct Report {
     /// Additional messages from TLC's replay of an initial-state error
     pub init_diagnostic: Option<InitDiagnostic>,
     /// Startup draw results in evaluation order for after-check replay
-    pub startup_draws: Vec<(&'static str, String)>,
+    pub startup_draws: Vec<crate::StartupDraw>,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set

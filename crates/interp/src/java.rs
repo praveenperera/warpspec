@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use warpspec_value::draw::DrawCall;
 
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -880,17 +881,17 @@ impl<'p> Machine<'p> {
                 crate::tlc_bin::decode(&bytes, *compressed, i, &models, budget)
             }
             (Java::RandomSubset, [k, s]) => {
-                self.record_draw("RandomSubset", self.random_subset(k, s)?)
+                self.record_draw(DrawCall::RandomSubset(k, s), self.random_subset(k, s)?)
             }
             (Java::RandomSetOfSubsets, [k, n, s]) => self.record_draw(
-                "RandomSetOfSubsets",
+                DrawCall::RandomSetOfSubsets(k, n, s),
                 self.random_set_of_subsets("RandomSetOfSubsets", k, n, s)?,
             ),
             (Java::TestRandomSetOfSubsets, [k, n, s]) => {
                 let mut counts = Vec::with_capacity(5);
                 for _ in 0..5 {
                     let drawn = self.record_draw(
-                        "TestRandomSetOfSubsets",
+                        DrawCall::TestRandomSetOfSubsets(k, n, s),
                         self.random_set_of_subsets("TestRandomSetOfSubsets", k, n, s)?,
                     )?;
                     let c = drawn.members(budget)?.len() as i64;
@@ -898,10 +899,14 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(budget.items(counts)?))
             }
-            (Java::RandomSubsetSet, [k, p, s]) => self.random_subset_set(k, p, s),
-            (Java::RandomSetOfSubsetsSet, [k, n, s, _t]) => {
-                self.random_set_of_subsets("RandomSetOfSubsetsSet", k, n, s)
-            }
+            (Java::RandomSubsetSet, [k, p, s]) => self.record_draw(
+                DrawCall::RandomSubsetSet(k, p, s),
+                self.random_subset_set(k, p, s)?,
+            ),
+            (Java::RandomSetOfSubsetsSet, [k, n, s, t]) => self.record_draw(
+                DrawCall::RandomSetOfSubsetsSet(k, n, s, t),
+                self.random_set_of_subsets("RandomSetOfSubsetsSet", k, n, s)?,
+            ),
             (Java::BitAnd, [Value::Int(a), Value::Int(b)]) => {
                 Ok(Value::Int(i64::from((*a as i32) & (*b as i32))))
             }

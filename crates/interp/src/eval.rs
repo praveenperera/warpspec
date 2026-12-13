@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use warpspec_value::draw::DrawCall;
 
 use crate::check::MemoryLimit;
 use crate::error::{DeferredFault, Fault, R};
@@ -773,7 +774,7 @@ pub(crate) struct Machine<'p> {
     pub(crate) draws: Cell<Draws>,
     pub(crate) enumerable: Cell<warpspec_sema::jvm::EnumerableRandom>,
     pub(crate) init_diagnostic: RefCell<Option<crate::check::InitDiagnostic>>,
-    pub(crate) startup_draws: RefCell<Vec<(&'static str, String)>>,
+    pub(crate) startup_draws: RefCell<Vec<crate::StartupDraw>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     lazy_depth: Cell<u32>,
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
@@ -1012,11 +1013,12 @@ impl<'p> Machine<'p> {
         self.rng.set(state);
     }
 
-    pub(crate) fn record_draw(&self, op: &'static str, value: Value) -> R<Value> {
+    pub(crate) fn record_draw(&self, call: DrawCall<&Value>, value: Value) -> R<Value> {
         if self.stage.get() == Stage::Startup {
-            self.startup_draws
-                .borrow_mut()
-                .push((op, value.to_tla_string(self.budget())?));
+            self.startup_draws.borrow_mut().push(crate::StartupDraw {
+                call: call.identity(|v| warpspec_value::draw::Input::new(v, self.budget()))?,
+                result: value.to_tla_string(self.budget())?,
+            });
         }
         Ok(value)
     }

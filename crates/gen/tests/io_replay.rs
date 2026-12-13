@@ -260,3 +260,96 @@ fn a_run_without_effects_says_when_it_needed_one() {
     assert!(!withheld(printed));
     assert!(!dir.join("rows.csv").exists());
 }
+
+/// The same startup request feeds trace projection and postcondition evaluation
+#[test]
+fn startup_draws_require_the_same_calls_in_order() {
+    use serde_json::{Value, json};
+    use warpspec_value::draw::{DrawCall, Input, StartupDraw};
+    use warpspec_value::{Budget, Lazy, Value as Tla};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    std::fs::write(
+        dir.join("Rp.tla"),
+        r#"---- MODULE Rp ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Low == RandomElement(1..3)
+High == RandomElement(8..10)
+Init == x = 0
+Next == UNCHANGED x
+A == [pair |-> <<Low, High>>, state |-> x]
+V == <<Low, High, x>>
+Post == PrintT(<<Low, High, TLCGet("generated")>>)
+====
+"#,
+    )
+    .unwrap();
+    let input = |v| Input::new(&v, Budget::OUTSIDE_EVAL).unwrap();
+    let draw = |lo, hi, result: &str| StartupDraw {
+        call: DrawCall::RandomElement(input(Tla::Lazy(Lazy::Interval(lo, hi).into()))),
+        result: result.to_owned(),
+    };
+    let low = draw(1, 3, "2");
+    let high = draw(8, 10, "9");
+    let other = StartupDraw {
+        call: DrawCall::RandomSubset(
+            input(Tla::Int(1)),
+            input(Tla::Lazy(Lazy::Interval(1, 3).into())),
+        ),
+        result: "{2}".to_owned(),
+    };
+    for (flag, view) in [
+        ("--eval-alias", false),
+        ("--eval-alias", true),
+        ("--eval-postcondition", false),
+    ] {
+        let projection = if view { "VIEW V" } else { "ALIAS A" };
+        std::fs::write(
+            dir.join("Rp.cfg"),
+            format!("INIT Init\nNEXT Next\n{projection}\nPOSTCONDITION Post\n"),
+        )
+        .unwrap();
+        let eval = |draws: Value| {
+            let mut req: Value = serde_json::from_str(REQUEST).unwrap();
+            req["startup_draws"] = draws;
+            req["view"] = json!(view);
+            req["counters"] = json!({"generated": 2});
+            std::fs::write(dir.join("req.json"), req.to_string()).unwrap();
+            Command::new(env!("CARGO_BIN_EXE_warpspec-gen"))
+                .args(["Rp.tla", "Rp.cfg", "out.json", flag, "req.json"])
+                .current_dir(dir)
+                .output()
+                .unwrap()
+        };
+        let out = eval(json!([low, high]));
+        assert!(out.status.success(), "{}", text(&out));
+        let v: Value = serde_json::from_str(&read(dir, "out.json")).unwrap();
+        if flag == "--eval-postcondition" {
+            assert_eq!(v["printed"], json!(["<<2, 9, 2>>"]), "{v}");
+        } else if view {
+            assert_eq!(v["steps"][0]["text"], "<<2, 9, 0>>", "{v}");
+        } else {
+            assert_eq!(v["steps"][0]["vars"]["pair"], json!([2, 9]), "{v}");
+        }
+        std::fs::remove_file(dir.join("out.json")).unwrap();
+        for bad in [
+            json!([high, low]),
+            json!([draw(1, 4, "2"), high]),
+            json!([other, high]),
+            json!([low]),
+            json!([low, high, high]),
+            json!([["RandomElement", "2"], ["RandomElement", "9"]]),
+        ] {
+            let out = eval(bad.clone());
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{projection} {flag} {bad}: {}",
+                text(&out)
+            );
+            assert!(!dir.join("out.json").exists());
+        }
+    }
+}

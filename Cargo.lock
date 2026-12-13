@@ -1658,6 +1658,7 @@ dependencies = [
 name = "warpspec-value"
 version = "0.4.1"
 dependencies = [
+ "serde",
  "serde_json",
  "warpspec-intern",
  "warpspec-sema",
