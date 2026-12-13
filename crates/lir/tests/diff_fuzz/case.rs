@@ -141,6 +141,8 @@ use warpspec_lir::{
 #[derive(Clone, Debug)]
 pub enum Program {
     Chain(Vec<Step>),
+    Fold(Vec<Step>, Vec<Step>),
+    Widen(Step),
     Custom(fn(&mut BlockBuilder<'_, '_>, &[V]) -> R<V>),
 }
 
@@ -173,7 +175,7 @@ pub enum Step {
 }
 
 impl Step {
-    fn rust(self, t: Int) -> String {
+    pub fn rust(self, t: Int) -> String {
         use Step::*;
         let ty = rust_name(t);
         match self {
@@ -288,13 +290,55 @@ impl Step {
     }
 }
 
-pub fn chain(name: String, t: Int, steps: Vec<Step>, rows: Vec<Vec<i128>>) -> Case {
+fn rust_steps(t: Int, steps: &[Step]) -> String {
     let ty = rust_name(t);
-    let mut src = format!("fn {name}(x:{ty},b:{ty})->{ty} {{\n");
-    for step in &steps {
+    let mut src = String::new();
+    for step in steps {
         src.push_str(&format!("let x:{ty}={};\n", step.rust(t)));
     }
-    src.push_str("x\n}");
+    src.push('x');
+    src
+}
+
+fn build_steps(block: &mut BlockBuilder<'_, '_>, t: Int, steps: &[Step], mut x: V, b: &V) -> R<V> {
+    for step in steps {
+        let value = step.build(block, t, x, b.clone())?;
+        x = block.let_val("value", value)?.get();
+    }
+    Ok(x)
+}
+
+pub fn fold(name: String, t: Int, left: Vec<Step>, right: Vec<Step>, rows: Vec<Vec<i128>>) -> Case {
+    let ty = rust_name(t);
+    let a = rust_steps(t, &left);
+    let b = rust_steps(t, &right);
+    let src = format!(
+        "fn {name}(x:{ty},b:{ty})->{ty} {{
+        let mut cells = [x,b,!x,!b];
+        let mut acc = x;
+        for i in 0..6 {{
+            let j = (acc as usize).wrapping_add(i) % 4;
+            let x = cells[j];
+            acc = if x < acc {{ {a} }} else {{ {b} }};
+            cells[j] = acc.wrapping_add(b);
+        }}
+        acc ^ cells[0]
+    }}"
+    );
+    Case {
+        name,
+        src,
+        params: vec![t, t],
+        ret: Ret::Int(t),
+        rows,
+        program: Program::Fold(left, right),
+    }
+}
+
+pub fn chain(name: String, t: Int, steps: Vec<Step>, rows: Vec<Vec<i128>>) -> Case {
+    let ty = rust_name(t);
+    let body = rust_steps(t, &steps);
+    let src = format!("fn {name}(x:{ty},b:{ty})->{ty} {{\n{body}\n}}");
     Case {
         name,
         src,
@@ -309,6 +353,8 @@ pub fn builder(cases: &[Case]) -> ModuleBuilder {
     let mut m = ModuleBuilder::new();
     m.set_init(1, vec![0], 1);
     m.add_u64_const("W", 1).unwrap();
+    let rounds = m.add_u64_const("FOLD_ROUNDS", 6).unwrap();
+    let mask = m.add_u64_const("FOLD_MASK", 3).unwrap();
     for (name, ret) in [
         ("fingerprint", Int::U64),
         ("invariants_hold", Int::U32),
@@ -342,12 +388,50 @@ pub fn builder(cases: &[Case]) -> ModuleBuilder {
             let mut block = f.body();
             let result = match &c.program {
                 Program::Chain(steps) => {
-                    let mut x = args[0].clone();
-                    for step in steps {
-                        let value = step.build(&mut block, c.params[0], x, args[1].clone())?;
-                        x = block.let_val("value", value)?.get();
-                    }
-                    x
+                    build_steps(&mut block, c.params[0], steps, args[0].clone(), &args[1])?
+                }
+                Program::Widen(step) => step
+                    .build(&mut block, c.params[0], args[0].clone(), args[1].clone())?
+                    .cast(Int::U64)?,
+                Program::Fold(left, right) => {
+                    let t = c.params[0];
+                    let [x, b] = [args[0].clone(), args[1].clone()];
+                    let cells = block.let_val(
+                        "cells",
+                        V::array(
+                            Ty::Int(t),
+                            vec![
+                                x.clone(),
+                                b.clone(),
+                                x.clone().bit_not()?,
+                                b.clone().bit_not()?,
+                            ],
+                        )?,
+                    )?;
+                    let acc = block.let_val("acc", x)?;
+                    let i = block.let_val("i", V::u64(0))?;
+                    block.while_loop(i.get().lt(rounds.val())?, |body| {
+                        let j = body.let_val(
+                            "j",
+                            i.get()
+                                .wrapping_add(acc.get().cast(Int::U64)?)?
+                                .bit_and(mask.val())?,
+                        )?;
+                        let x = body.let_val("cell", cells.get().index(j.get())?)?;
+                        let next = body.if_val(
+                            Ty::Int(t),
+                            x.get().lt(acc.get())?,
+                            |arm| build_steps(arm, t, left, x.get(), &b),
+                            |arm| build_steps(arm, t, right, x.get(), &b),
+                        )?;
+                        body.assign_local(&acc, next)?;
+                        body.assign(
+                            cells.place().index(j.get())?,
+                            acc.get().wrapping_add(b.clone())?,
+                        )?;
+                        body.assign_local(&i, i.get().wrapping_add(V::u64(1))?)
+                    })?;
+                    acc.get().bit_xor(cells.get().index(V::u64(0))?)?
                 }
                 Program::Custom(build) => build(&mut block, &args)?,
             };

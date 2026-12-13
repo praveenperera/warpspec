@@ -1,5 +1,5 @@
 //! Seeded streams of typed operations and edge-biased argument rows
-use super::case::{Case, INTS, boundary, chain};
+use super::case::{Case, INTS, boundary, chain, fold};
 use warpspec_lir::ir::Int;
 /// splitmix64
 pub struct Rng(u64);
@@ -42,11 +42,17 @@ pub fn cases(seed: u64, count: usize, prefix: &str, rows: usize) -> Vec<Case> {
         .map(|i| {
             let t = rng.pick(&INTS);
             let n = 3 + rng.below(12);
-            let program = (0..n).map(|_| rng.pick(&ops)).collect();
+            let mut program: Vec<_> = (0..n).map(|_| rng.pick(&ops)).collect();
             let rows = (0..rows)
                 .map(|_| vec![rng.value(t), rng.value(t)])
                 .collect();
-            chain(format!("{prefix}{i}"), t, program, rows)
+            let name = format!("{prefix}{i}");
+            if i % 2 == 0 {
+                let right = program.split_off(1 + rng.below(n - 1));
+                fold(name, t, program, right, rows)
+            } else {
+                chain(name, t, program, rows)
+            }
         })
         .collect()
 }

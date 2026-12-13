@@ -65,6 +65,29 @@ pub fn all() -> Vec<Case> {
         let mut b = a.clone();
         b.extend(shift_amounts(t).into_iter().map(|x| t.wrap(x)));
         let rows = cross(&[a, b], 128);
+        // widening before truncation exposes C++ integer promotion of narrow operands
+        if t.bits() < 32 {
+            let ty = super::case::rust_name(t);
+            for step in [
+                Step::Mul,
+                Step::Not,
+                Step::Shl,
+                Step::Sub,
+                Step::Xor,
+                Step::Neg,
+            ] {
+                let name = format!("promote{}", out.len());
+                let expr = step.rust(t);
+                out.push(Case {
+                    src: format!("fn {name}(x:{ty},b:{ty})->u64 {{ ({expr}) as u64 }}"),
+                    name,
+                    params: vec![t, t],
+                    ret: Ret::Int(U64),
+                    rows: rows.clone(),
+                    program: Program::Widen(step),
+                });
+            }
+        }
         for step in steps() {
             for program in [vec![step], vec![Step::Mul, step, Step::Add]] {
                 out.push(chain(format!("c{}", out.len()), t, program, rows.clone()));

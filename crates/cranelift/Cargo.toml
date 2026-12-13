@@ -33,4 +33,4 @@ windows-sys = { version = "0.61", features = [
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(warpspec_gpu_pruned_checks)"] }
 
 [dev-dependencies]
-warpspec-gen = { workspace = true, features = ["fixtures"] }
+warpspec-gen = { path = "../gen", features = ["fixtures"] }

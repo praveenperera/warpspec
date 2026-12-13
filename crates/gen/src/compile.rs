@@ -2557,7 +2557,7 @@ fn compile_staged(
     for s in &slots {
         let Some(p) = &s.shown else { continue };
         for (n, v) in &p.vars {
-            if let Err(m) = v {
+            if let Err(m) = v.as_ref().and_then(|shown| shown.calls.as_ref()) {
                 notes.push(format!(
                     "{}: a counterexample trace ending in a successor it builds and CONSTRAINT or ACTION_CONSTRAINT prunes or fails on cannot print {n} ({m}); the check itself still runs",
                     s.label
