@@ -7212,14 +7212,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ => None,
                 };
                 // Rust's div_euclid floors only for a positive divisor; past a negative one
-                // that leaves a remainder, the floor is one less
+                // that leaves a remainder, the floor is one less. Guard `i64::MIN / -1` too:
+                // straight-line IF branches run before deferred i32-overflow checks fire
                 let e = match &b {
                     V::C(CV::Int(d)) if *d > 0 => format!("{x}.div_euclid({y})"),
+                    V::C(CV::Int(-1)) => {
+                        format!("if {x} == i64::MIN {{ 0 }} else {{ {x}.wrapping_neg() }}")
+                    }
                     V::C(CV::Int(d)) if *d < 0 => {
                         format!("{x}.div_euclid({d}i64) - (({x}.rem_euclid({d}i64) != 0) as i64)")
                     }
+                    V::C(CV::Int(0)) => "0i64".into(),
                     _ => format!(
-                        "if {y} == 0 {{ 0 }} else {{ {x}.div_euclid({y}) - (({y} < 0 && {x}.rem_euclid({y}) != 0) as i64) }}"
+                        "if {y} == 0 || ({x} == i64::MIN && {y} == -1) {{ 0 }} else {{ {x}.div_euclid({y}) - (({y} < 0 && {x}.rem_euclid({y}) != 0) as i64) }}"
                     ),
                 };
                 self.ti(cx, e, r)
@@ -7229,9 +7234,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     V::C(CV::Int(d)) if *d > 0 => Some((0, d - 1)),
                     _ => None,
                 };
+                // TLC's `%` requires a positive divisor, and guarding `<= 0` also avoids
+                // `i64::MIN.rem_euclid(-1)` trapping on an untaken IF branch
                 let e = match &b {
-                    V::C(CV::Int(d)) if *d != 0 => format!("{x}.rem_euclid({y})"),
-                    _ => format!("if {y} == 0 {{ 0 }} else {{ {x}.rem_euclid({y}) }}"),
+                    V::C(CV::Int(d)) if *d > 0 => format!("{x}.rem_euclid({y})"),
+                    V::C(CV::Int(_)) => "0i64".into(),
+                    _ => format!("if {y} <= 0 {{ 0 }} else {{ {x}.rem_euclid({y}) }}"),
                 };
                 self.ti(cx, e, r)
             }
@@ -31110,7 +31118,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// a..b with a runtime bound: a bitset over every integer the bounds' ranges allow
-    fn runtime_range(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+    pub(crate) fn runtime_range(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         let (Some((alo, _)), Some((_, bhi))) = (self.irange(a), self.irange(b)) else {
             if self.interned() {
                 let h = self.h_call(
@@ -31130,7 +31138,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if alo > bhi {
             return Ok(V::C(CV::Set(vec![])));
         }
-        if bhi - alo >= MAX_POSSIBLE as i64 && self.interned() {
+        if bhi.abs_diff(alo) >= MAX_POSSIBLE as u64 && self.interned() {
             // too wide to unroll: the arena lists it, and a binder over it loops at run time
             let h = self.h_call(
                 cx,
@@ -31144,7 +31152,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             );
             return Ok(V::H(h));
         }
-        if bhi - alo >= MAX_POSSIBLE as i64 {
+        if bhi.abs_diff(alo) >= MAX_POSSIBLE as u64 {
             return Err(format!("a..b with runtime bounds spanning {alo}..{bhi}"));
         }
         let u = Rc::new(Univ::new((alo..=bhi).map(CV::Int).collect()));
@@ -31166,7 +31174,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         else {
             return Ok(set);
         };
-        if (ahi - alo + 1).saturating_mul(bhi - blo + 1) <= MAX_SPLIT as i64
+        if ahi >= alo
+            && bhi >= blo
+            && ahi
+                .abs_diff(alo)
+                .saturating_add(1)
+                .saturating_mul(bhi.abs_diff(blo).saturating_add(1))
+                <= MAX_SPLIT as u64
             && ws.iter().all(|(c, may)| temp::is_temp(c) || *may == 0)
         {
             let mut space = Vec::new();
