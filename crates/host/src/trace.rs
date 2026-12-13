@@ -1741,7 +1741,7 @@ pub(crate) fn expansion_slots<P: Spec>(s: &P::St, level: u64) -> Option<Expansio
     Some(ExpansionSlots { kept, pruned, overflow })
 }
 
-/// Counts from the same pass that finds the slot, through the end of its action
+/// Total kept successors and largest action count through the action that built the target
 #[derive(Default)]
 struct Reached {
     kept: u64,

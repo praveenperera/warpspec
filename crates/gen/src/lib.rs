@@ -368,6 +368,8 @@ impl std::error::Error for NotLowered {}
 /// CLI reports it as TLC does
 #[derive(Debug)]
 pub enum Rejected {
+    /// An uncaught error while TLC constructs its actions before checking assumptions
+    ActionSplit(String),
     /// SANY rejects the spec, or a module it needs cannot be read: TLC's exit 150
     Spec(String),
     /// The cfg does not parse, or names what the spec does not define: TLC's exit 151
@@ -401,6 +403,7 @@ impl Rejected {
     fn exit_code(&self) -> i32 {
         match self {
             Self::Spec(_) => 150,
+            Self::ActionSplit(_) => 255,
             Self::Config(_) => 151,
             Self::TooBig { .. } => 255,
             Self::Init(_) | Self::InitInteger(_) => 75,
@@ -415,6 +418,7 @@ impl Rejected {
     fn failure(&self) -> GenFailure {
         match self {
             Self::Spec(m) => GenFailure::Spec(m.clone()),
+            Self::ActionSplit(m) => GenFailure::ActionSplit(m.clone()),
             Self::Config(m) => GenFailure::Config(m.clone()),
             Self::TooBig { numeral, in_cfg } => GenFailure::TooBig {
                 numeral: numeral.clone(),
@@ -470,7 +474,7 @@ pub(crate) fn hinted(hint: GenHint, message: impl Into<String>) -> color_eyre::R
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Spec(m) | Self::Config(m) | Self::Init(m) | Self::Assumption(m) => f.write_str(m),
+            Self::ActionSplit(m) | Self::Spec(m) | Self::Config(m) | Self::Init(m) | Self::Assumption(m) => f.write_str(m),
             Self::InitInteger(error) => write!(f, "{INIT_FAILED}{}", error.message()),
             Self::InvariantLevel { invariant } => {
                 write!(f, "{INVARIANT_LEVEL}{invariant}{INVARIANT_LEVEL_END}")

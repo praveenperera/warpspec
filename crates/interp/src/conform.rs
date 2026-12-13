@@ -137,6 +137,7 @@ fn run_inner<'a>(
     } = prepare(m).map_err(|e| {
         ConformStop::Stop(match e {
             StartupFail::Stop(s) => s,
+            StartupFail::ActionSplit(m) => Stop::Unsupported(m),
             StartupFail::SubscriptCycle => {
                 Stop::Unsupported(crate::TableauError::STACK_OVERFLOW.into())
             }

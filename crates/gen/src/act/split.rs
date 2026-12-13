@@ -38,7 +38,7 @@ impl<'a> Argument<'a> {
         match self {
             Self::Value(v) => v.to_string(),
             Self::Member(..) => unreachable!("domain member used as a call argument"),
-            Self::Operator(_, n) => n.clone(),
+            Self::Operator(_, n) => format!("<Operator {n}>"),
         }
     }
 }
@@ -87,7 +87,12 @@ impl<'a> Host<'_, 'a> {
                 "runtime effects while splitting Next".into(),
             ));
         }
-        if result.is_err() && g.state_reads.get() != reads {
+        if g.state_reads.get() != reads {
+            if result.is_ok() {
+                return Err(HostError::Refuses(
+                    "a startup expression folded after reading state".into(),
+                ));
+            }
             return Err(HostError::Throws(
                 "state read during the action split".into(),
             ));
@@ -189,7 +194,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
             && !params.is_empty()
         {
             let name = match a {
-                Ast::Ident(n) => n.clone(),
+                Ast::Ident(n) => self.display(n),
                 _ => "LAMBDA".into(),
             };
             return Ok(Argument::Operator(op, name));
@@ -258,7 +263,7 @@ pub(crate) fn plan<'a>(
     name: Option<&str>,
     startup: &StartupScope,
     modules: &[warpspec_syntax::lower::Module],
-) -> R<Vec<Plan<'a>>> {
+) -> color_eyre::Result<Vec<Plan<'a>>> {
     let name = name.map(|n| g.resolved(n).to_string());
     let body = if name
         .as_ref()
@@ -282,13 +287,19 @@ pub(crate) fn plan<'a>(
             .collect(),
     };
     let name = name.map(|n| host.display(&n));
-    let actions = actions::split(&mut host, body, env, name)
-        .map_err(|e| format!("splitting Next into TLC actions: {e:?}"))?;
+    let actions = actions::split(&mut host, body, env, name).map_err(|e| match e {
+        actions::SplitError::Throws(t) => {
+            color_eyre::Report::from(crate::Rejected::ActionSplit(t.message(Clone::clone)))
+        }
+        actions::SplitError::Refused(r) => {
+            color_eyre::eyre::eyre!("splitting Next into TLC actions: {r:?}")
+        }
+    })?;
     actions
         .into_iter()
         .enumerate()
         .map(|(i, a)| {
-            let id = u32::try_from(i).map_err(|_| "too many TLC actions")?;
+            let id = u32::try_from(i)?;
             let mut name = a.name.clone().unwrap_or_else(|| "Next".into());
             if let Some(args) = a.name_args().filter(|xs| !xs.is_empty()) {
                 name = format!(

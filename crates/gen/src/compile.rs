@@ -508,6 +508,18 @@ fn compile_staged(
         &spec_temporal,
         args.skip_liveness,
     )?;
+    let plan = if no_next || stateless {
+        Vec::new()
+    } else {
+        act::split::plan(
+            &g,
+            next_ast,
+            &next_env,
+            cfg.next.as_deref(),
+            &startup,
+            &modules,
+        )?
+    };
     check_assumes_only(&g, &modules)?;
     g.close_startup().map_err(|m| eyre!(m))?;
     for og in &opt_gens {
@@ -1654,19 +1666,6 @@ fn compile_staged(
     // Next: one slot per branch
     let mut cx = Cx::on("s");
     cx.when = rt::When::Next;
-    let plan = if no_next || stateless {
-        Vec::new()
-    } else {
-        act::split::plan(
-            &g,
-            next_ast,
-            &next_env,
-            cfg.next.as_deref(),
-            &startup,
-            &modules,
-        )
-        .map_err(e)?
-    };
     let mut actions = Vec::new();
     for a in &plan {
         let name = a.act.name.as_deref().unwrap_or("Next");
@@ -1699,6 +1698,7 @@ fn compile_staged(
             // a lazy \cap or \ a successor holds is evaluated after its constraints, below
             let mut branches = Vec::new();
             let mut after_live = false;
+            let mut statements = 0usize;
             for action in &plan {
                 let mut start = cx.clone();
                 start.act = action.act.clone();
@@ -1706,9 +1706,12 @@ fn compile_staged(
                 start.label.extend(start.act.name.clone());
                 let staged = g.enumerate(action.pred, &action.env, start).map_err(e)?;
                 after_live |= staged.iter().any(|b| !b.dead && b.failed.is_none());
+                statements =
+                    statements.saturating_add(staged.iter().map(|b| b.stmts.len()).sum::<usize>());
                 branches.extend(staged);
+                g.check_branch_totals(branches.len(), statements)
+                    .map_err(e)?;
             }
-            g.within_cap(&branches).map_err(e)?;
             branches
         };
         if !g.settle_var_set_reps(g.branch_set_reps(&brs)) {
