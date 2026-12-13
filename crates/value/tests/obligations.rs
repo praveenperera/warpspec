@@ -2,6 +2,8 @@
 //! `map`, `bind`, `zip_with` and rebinding, and shed one only with evidence checked on the
 //! value, by forcing a lazy set, or by finishing with nothing owed.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use warpspec_value::{
@@ -11,8 +13,19 @@ use warpspec_value::{
 
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
 
+thread_local! {
+    static SITES: RefCell<HashMap<String, Site>> = RefCell::new(HashMap::new());
+}
+
+/// The one site this test names `s`: a site is a subject, so a test reuses it by name rather
+/// than creating a new subject with the same description
 fn site(s: &str) -> Site {
-    Site::new(s)
+    SITES.with(|m| {
+        m.borrow_mut()
+            .entry(s.to_string())
+            .or_insert_with(|| Site::new(s))
+            .clone()
+    })
 }
 
 fn set(xs: &[i64]) -> Value {
@@ -277,4 +290,44 @@ fn forcing_raises_the_held_error_or_sheds_only_its_own_obligation() {
         quiet,
         "forcing twice is a no-op"
     );
+}
+
+#[test]
+fn sites_that_read_alike_are_distinct_subjects() {
+    // `DOMAIN f` under two bindings of `f`: one finite, one `Nat`
+    let (first, second) = (Site::new("DOMAIN f"), Site::new("DOMAIN f"));
+    assert_ne!(first, second);
+    assert_eq!(first.as_str(), second.as_str());
+    assert_eq!(first.clone(), first);
+
+    let small = Carried::pure(1).with_obligation(Obligation::Finite(first.clone()));
+    let nat = Carried::pure(2).with_obligation(Obligation::Finite(second.clone()));
+    let both = small.zip_with(nat, |a, b| (a, b));
+    assert_eq!(
+        owed(&both),
+        vec![
+            Obligation::Finite(first.clone()),
+            Obligation::Finite(second.clone())
+        ],
+        "both subjects stay owed"
+    );
+
+    let proof = Evidence::finite(first, &set(&[1]), B).unwrap().unwrap();
+    let left = both.discharge(&proof);
+    assert_eq!(owed(&left), vec![Obligation::Finite(second.clone())]);
+    assert!(
+        Evidence::finite(second, &lazy(Lazy::Nat), B)
+            .unwrap()
+            .is_none()
+    );
+    assert!(left.finish().is_err(), "Nat's finiteness is never proven");
+
+    // forcing one lazy set never raises an error another set whose text matches holds
+    let (p, q) = (Site::new("{x \\in S : P}"), Site::new("{x \\in S : P}"));
+    let held = Carried::pure(()).with_obligation(Obligation::Deferred {
+        site: q.clone(),
+        fault: DeferredFault::Eval("held by q".into()),
+    });
+    let forced = held.force(&p).unwrap();
+    assert_eq!(forced.force(&q).unwrap_err(), Fault::eval("held by q"));
 }

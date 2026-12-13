@@ -240,6 +240,21 @@ fn legacy_marked_strings_parse_once_into_classes() {
         )),
         Fault::undefined_identifier("y'")
     );
+    // the code generator writes an integer overflow as a module error
+    assert_eq!(
+        Fault::from_marked(module_error("Overflow when computing 2^40".into())),
+        Fault::integer_overflow("2^40")
+    );
+    assert_eq!(
+        Fault::integer_overflow("2^40").class(),
+        FaultClass::Overflow
+    );
+    assert_eq!(
+        Fault::from_marked(eval_error(
+            "evaluating set membership: Overflow when computing 2^40".into()
+        )),
+        Fault::eval("evaluating set membership: Overflow when computing 2^40")
+    );
     assert_eq!(
         Fault::from_marked("RECURSIVE over a runtime value".into()),
         Fault::unsupported("RECURSIVE over a runtime value")
@@ -263,10 +278,15 @@ fn into_marked_is_lossless_or_refuses() {
         .into_iter()
         .map(|f| f.into_marked().is_ok())
         .collect();
-    // `undefined` is no TLC undefined-identifier message, so it would parse back as core
+    // `undefined` and `overflow` are no TLC undefined-identifier or overflow message, so
+    // they would parse back as core and module errors
     assert_eq!(
         encoded,
         [true, false, false, true, false, false, false, true]
+    );
+    assert_eq!(
+        Fault::integer_overflow("x * y").into_marked(),
+        Ok(module_error("Overflow when computing x * y".into()))
     );
     assert_eq!(
         Fault::undefined_identifier("x'").into_marked(),
@@ -283,6 +303,8 @@ fn into_marked_is_lossless_or_refuses() {
         Fault::eval(format!("{MODULE_MARK}looks like a module error")),
         Fault::eval("In evaluation, the identifier z is either undefined or not an operator."),
         Fault::unsupported(eval_error("looks like a TLC error".into())),
+        Fault::module("Overflow when computing 1 + 1"),
+        Fault::overflow("TLCFP: interval too large"),
     ];
     for f in ambiguous {
         assert_eq!(f.clone().into_marked(), Err(f));
