@@ -852,6 +852,20 @@ thread_local! {
     static BUF: RefCell<Option<StateBuf>> = const { RefCell::new(None) };
 }
 
+/// Clears the thread's buffer for reuse, replacing it when the model's state width changes
+fn prepare_buf(buf: &mut Option<StateBuf>, words: usize) -> &mut StateBuf {
+    if buf.as_ref().is_some_and(|b| b.state_words() != words) {
+        *buf = None;
+    }
+    match buf {
+        Some(b) => {
+            b.clear();
+            b
+        }
+        None => buf.insert(StateBuf::new(words)),
+    }
+}
+
 unsafe extern "C" fn successors(
     ctx: *mut c_void,
     s: *const u64,
@@ -860,13 +874,7 @@ unsafe extern "C" fn successors(
 ) -> u32 {
     let m = model(ctx);
     BUF.with_borrow_mut(|buf| {
-        let buf = match buf {
-            Some(b) => {
-                b.clear();
-                b
-            }
-            None => buf.insert(StateBuf::new(m.words)),
-        };
+        let buf = prepare_buf(buf, m.words);
         if m.entry.rt_start.is_some() {
             // a model that calls the runtime hands each successor on as it builds it, so the
             // runner checks it before the next one prints or sets anything, as TLC does
@@ -929,13 +937,7 @@ unsafe extern "C" fn successors_batch(
 ) -> u32 {
     let m = model(ctx);
     let batch = BUF.with_borrow_mut(|buf| {
-        let buf = match buf {
-            Some(b) => {
-                b.clear();
-                b
-            }
-            None => buf.insert(StateBuf::new(m.words)),
-        };
+        let buf = prepare_buf(buf, m.words);
         // SAFETY: as `successors`
         unsafe {
             (m.entry.successors)(s, buf.sink());
@@ -1311,5 +1313,214 @@ unsafe fn visit(val: &Val, v: &ValueVisitor, user: *mut c_void) {
                 (v.close)(user);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_jit_model(words: usize, start: u64, count: u32) -> JitModel {
+        use warpspec_lir::{
+            build::{ModuleBuilder, StagedVal as V, TypedVal},
+            ir::{Int, Pass, Ty},
+        };
+        let mut builder = ModuleBuilder::new();
+        let u = Ty::Int(Int::U64);
+        let state = Ty::Array(Box::new(u.clone()), words as u64);
+        builder.set_init(words as u64, vec![0; words], 1);
+        builder.add_abi_model_consts().unwrap();
+        builder
+            .func("successors", Ty::Int(Int::U32), true, |f| {
+                let s = f.param("s", state.clone(), Pass::Ref)?;
+                let mut b = f.body();
+                b.for_range(
+                    "i",
+                    TypedVal::lit(start),
+                    TypedVal::lit(start + u64::from(count)),
+                    |b, i| {
+                        let mut values = Vec::new();
+                        for j in 0..words as u64 {
+                            let offset = i
+                                .clone()
+                                .into_val()
+                                .wrapping_mul(V::u64(j + 1))?
+                                .wrapping_add(V::u64(j))?;
+                            values.push(s.get().index(V::u64(j))?.wrapping_add(offset)?);
+                        }
+                        b.sink_generated()?;
+                        b.sink_emit(V::array(u.clone(), values)?)
+                    },
+                )?;
+                b.ret(V::u32(count))
+            })
+            .unwrap();
+        builder
+            .func("invariants_hold", Ty::Int(Int::U32), false, |f| {
+                f.param("s", state.clone(), Pass::Ref)?;
+                f.body().ret(V::u32(0))
+            })
+            .unwrap();
+        builder
+            .func("fingerprint", u, false, |f| {
+                let s = f.param("s", state, Pass::Ref)?;
+                f.body().ret(s.get().index(V::u64(0))?)
+            })
+            .unwrap();
+        let m = builder.finish().unwrap();
+        let compiled = warpspec_cranelift::CompiledModel::compile(&m).expect("compile test model");
+        assert_eq!(compiled.words(), words);
+        let entry = compiled.entry_points();
+        JitModel {
+            words,
+            entry,
+            _compiled: compiled,
+            live: None,
+            _live: None,
+            src: "",
+            lir: String::new(),
+            module: OnceLock::new(),
+            traced: OnceLock::new(),
+            layout: Layout::new(words, Vec::new(), Vec::new(), Vec::new()).expect("empty layout"),
+            init: vec![0; words],
+            hosts: Hosts::default(),
+            pruned_trace: OnceLock::new(),
+        }
+    }
+
+    unsafe extern "C" fn dummy_rt_start() -> u64 {
+        0
+    }
+
+    struct Collected {
+        words: usize,
+        states: Vec<Vec<u64>>,
+    }
+
+    unsafe extern "C" fn collect_kept(user: *mut c_void, kind: u32, state: *const u64) {
+        assert_eq!(kind, SUCC_KEPT);
+        // SAFETY: `user` points to `Collected` for the duration of `successors`, and `state`
+        // points to one state of `out.words` words per the ABI's kept-event contract
+        let out = unsafe { &mut *user.cast::<Collected>() };
+        let slice = unsafe { std::slice::from_raw_parts(state, out.words) };
+        out.states.push(slice.to_vec());
+    }
+
+    fn run_successors(m: &JitModel, s: &[u64]) -> Vec<Vec<u64>> {
+        assert_eq!(s.len(), m.words);
+        let mut out = Collected {
+            words: m.words,
+            states: Vec::new(),
+        };
+        let ctx = std::ptr::from_ref(m).cast_mut().cast::<c_void>();
+        let user = std::ptr::from_mut(&mut out).cast::<c_void>();
+        // SAFETY: `ctx` points to `m`, `s` holds one state of `m.words` words, and `collect_kept`
+        // accepts `user`
+        let rc = unsafe { successors(ctx, s.as_ptr(), collect_kept, user) };
+        assert_eq!(rc, 0);
+        out.states
+    }
+
+    fn run_successors_batch(m: &JitModel, s: &[u64]) -> Vec<u64> {
+        assert_eq!(s.len(), m.words);
+        let mut batch = SuccessorBatch::EMPTY;
+        let ctx = std::ptr::from_ref(m).cast_mut().cast::<c_void>();
+        // SAFETY: `ctx` points to `m`, `s` holds one state of `m.words` words, and `batch` is a
+        // valid out-parameter
+        let rc = unsafe { successors_batch(ctx, s.as_ptr(), &mut batch) };
+        assert_eq!(rc, 0);
+        assert!(batch.events.is_null());
+        assert_eq!(batch.n_events, 0);
+        // SAFETY: `batch.kept` holds `batch.n_kept * m.words` words in this thread's `BUF`, which
+        // stays valid until the next successor call on this thread
+        let slice = unsafe { std::slice::from_raw_parts(batch.kept, batch.n_kept * m.words) };
+        slice.to_vec()
+    }
+
+    fn expected_narrow(s: &[u64; 1]) -> Vec<Vec<u64>> {
+        (1..=3).map(|i| vec![s[0] + i]).collect()
+    }
+
+    fn expected_wide(s: &[u64; 4]) -> Vec<Vec<u64>> {
+        (0..70)
+            .map(|i| {
+                vec![
+                    s[0] + i,
+                    s[1] + i * 2 + 1,
+                    s[2] + i * 3 + 2,
+                    s[3] + i * 4 + 3,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn thread_local_buf_reallocates_when_model_width_changes() {
+        let narrow = test_jit_model(1, 1, 3);
+        let wide = test_jit_model(4, 0, 70);
+        let mut wide_forward = test_jit_model(4, 0, 70);
+        wide_forward.entry.rt_start = Some(dummy_rt_start);
+
+        let s1 = [10u64];
+        let s4 = [100u64, 200, 300, 400];
+        let want_narrow = expected_narrow(&s1);
+        let want_wide = expected_wide(&s4);
+        let want_narrow_flat: Vec<u64> = want_narrow.iter().flatten().copied().collect();
+        let want_wide_flat: Vec<u64> = want_wide.iter().flatten().copied().collect();
+
+        // Start from a clean thread-local slot even under `--test-threads=1`
+        BUF.with_borrow_mut(|b| *b = None);
+
+        // `successors`: narrow (1 word) -> wide (4 words, 70 states) -> narrow (1 word)
+        assert_eq!(run_successors(&narrow, &s1), want_narrow);
+        assert_eq!(
+            BUF.with_borrow(|b| b.as_ref().map(StateBuf::state_words)),
+            Some(1)
+        );
+
+        assert_eq!(run_successors(&wide, &s4), want_wide);
+        assert_eq!(
+            BUF.with_borrow(|b| b.as_ref().map(StateBuf::state_words)),
+            Some(4)
+        );
+
+        assert_eq!(run_successors(&narrow, &s1), want_narrow);
+        assert_eq!(
+            BUF.with_borrow(|b| b.as_ref().map(StateBuf::state_words)),
+            Some(1)
+        );
+
+        // `successors` forwarding path (`rt_start.is_some()`): narrow -> wide
+        assert_eq!(run_successors(&wide_forward, &s4), want_wide);
+        assert_eq!(
+            BUF.with_borrow(|b| b.as_ref().map(StateBuf::state_words)),
+            Some(4)
+        );
+
+        // `successors_batch`: narrow (1 word) -> wide (4 words, 70 states) -> narrow (1 word)
+        assert_eq!(run_successors_batch(&narrow, &s1), want_narrow_flat);
+        assert_eq!(
+            BUF.with_borrow(|b| b.as_ref().map(StateBuf::state_words)),
+            Some(1)
+        );
+
+        let wide_batch = run_successors_batch(&wide, &s4);
+        assert_eq!(wide_batch.len(), 70 * 4);
+        assert_eq!(wide_batch, want_wide_flat);
+        assert_eq!(
+            BUF.with_borrow(|b| b.as_ref().map(StateBuf::state_words)),
+            Some(4)
+        );
+
+        assert_eq!(run_successors_batch(&narrow, &s1), want_narrow_flat);
+        assert_eq!(
+            BUF.with_borrow(|b| b.as_ref().map(StateBuf::state_words)),
+            Some(1)
+        );
+
+        // Same-width calls reuse the existing allocation rather than reallocating
+        let ptr_before = BUF.with_borrow(|b| b.as_ref().expect("allocated").words().as_ptr());
+        assert_eq!(run_successors_batch(&narrow, &s1), want_narrow_flat);
+        let ptr_after = BUF.with_borrow(|b| b.as_ref().expect("allocated").words().as_ptr());
+        assert_eq!(ptr_before, ptr_after);
     }
 }
