@@ -10,9 +10,9 @@ permissions:
 
 jobs:
   audit:
-    if: github.ref == 'refs/heads/master'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
     uses: ./.github/workflows/soundness-audit.yml
 
   fuzz:
-    if: github.ref == 'refs/heads/master'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
     uses: ./.github/workflows/fuzztla-nightly.yml

@@ -63,6 +63,27 @@ const RULES: &[(&str, &[&str])] = &[
 const ENGINES: &[&str] = &["cranelift", "lir", "ptx", "cuda", "metal", "gpu", "kernels"];
 const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
 
+enum Change<'a> {
+    Present(&'a str),
+    Deleted(&'a str),
+}
+
+fn changes(diff: &str) -> Result<Vec<Change<'_>>> {
+    let mut fields = diff.split_terminator('\0');
+    let mut changes = Vec::new();
+    while let Some(status) = fields.next() {
+        let path = fields
+            .next()
+            .ok_or_else(|| eyre!("missing path after {status}"))?;
+        changes.push(match status {
+            "D" => Change::Deleted(path),
+            "A" | "M" | "T" => Change::Present(path),
+            _ => bail!("unexpected git diff status {status:?}"),
+        });
+    }
+    Ok(changes)
+}
+
 struct Inventory(BTreeSet<String>);
 
 impl Inventory {
@@ -87,7 +108,10 @@ impl Inventory {
             .ok_or_else(|| eyre!("unknown audit module {name}"))
     }
 
-    fn select<'a>(&'a self, paths: impl Iterator<Item = &'a str>) -> Result<BTreeSet<&'a str>> {
+    fn select<'a>(
+        &'a self,
+        paths: impl IntoIterator<Item = Change<'a>>,
+    ) -> Result<BTreeSet<&'a str>> {
         let mut selected = BTreeSet::new();
         for name in RULES
             .iter()
@@ -96,7 +120,8 @@ impl Inventory {
         {
             self.module(name)?;
         }
-        for path in paths {
+        for change in paths {
+            let (Change::Present(path) | Change::Deleted(path)) = change;
             let mut mapped = false;
             for &(prefix, names) in RULES {
                 if path.starts_with(prefix) {
@@ -111,14 +136,18 @@ impl Inventory {
                 .strip_prefix("tests/soundness_audit/")
                 .and_then(|p| p.strip_suffix(".rs"))
             {
-                selected.insert(self.module(name)?);
+                // a removed module has no tests at HEAD; its replacement is an addition
+                if matches!(change, Change::Present(_)) {
+                    selected.insert(self.module(name)?);
+                }
             } else if path
                 .strip_prefix("crates/")
                 .and_then(|p| p.split_once('/'))
                 .is_some_and(|(name, _)| ENGINES.contains(&name))
             {
                 selected.extend(ENGINE_TESTS);
-            } else if !path.ends_with(".md")
+            } else if matches!(change, Change::Present(_))
+                && !path.ends_with(".md")
                 && ![
                     ".github/",
                     "docs/",
@@ -157,7 +186,7 @@ pub(crate) fn run(root: &Path, base: &str) -> Result<()> {
         .current_dir(root)
         .args([
             "diff",
-            "--name-only",
+            "--name-status",
             "--no-renames",
             "-z",
             "--end-of-options",
@@ -172,7 +201,7 @@ pub(crate) fn run(root: &Path, base: &str) -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let paths = String::from_utf8(output.stdout)?;
-    for name in inventory.select(paths.split_terminator('\0'))? {
+    for name in inventory.select(changes(&paths)?)? {
         println!("{name}");
     }
     Ok(())
@@ -192,7 +221,7 @@ mod tests {
                     "tests/soundness_audit/shadowing.rs",
                     "README.md",
                 ]
-                .into_iter(),
+                .map(Change::Present),
             )
             .unwrap();
         assert_eq!(
@@ -206,10 +235,22 @@ mod tests {
         );
         assert!(
             inventory
-                .select(["docs/releasing.md"].into_iter())
+                .select([Change::Present("docs/releasing.md")])
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn deleted_sources_keep_coverage_and_retired_modules_drop_out() {
+        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
+        let diff = "D\0old/lib.rs\0D\0crates/intern/src/lib.rs\0D\0tests/soundness_audit/old.rs\0A\0tests/soundness_audit/view.rs\0";
+        let selected = inventory.select(changes(diff).unwrap()).unwrap();
+        assert_eq!(
+            selected.into_iter().collect::<Vec<_>>(),
+            ["intern_order", "view"]
+        );
+        assert!(changes("D\0").is_err());
     }
 
     #[test]
@@ -224,7 +265,7 @@ mod tests {
         ] {
             assert!(
                 inventory
-                    .select([path].into_iter())
+                    .select([Change::Present(path)])
                     .unwrap_err()
                     .to_string()
                     .contains(error)

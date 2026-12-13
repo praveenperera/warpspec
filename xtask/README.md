@@ -218,8 +218,10 @@ python3 scripts/ci_tests.py affected-audit modules.txt
 ```
 
 The selector compares the base commit with HEAD, including both paths of renames.
+Deleted source files still select their mapped tests. Deleted audit modules and
+removed paths outside the current layout have no tests to select.
 It prints sorted, distinct module names. It checks every mapping against the Rust
-declarations in `tests/soundness_audit.rs`. An unknown source path or module stops
+declarations in `tests/soundness_audit.rs`. An unknown current source path or module stops
 the command. Documentation and automation changes can give an empty selection.
 Run the affected tests only after the selector succeeds. CI always runs the fast
 checks for evaluation errors, trace values, state counts and repeated effects.
