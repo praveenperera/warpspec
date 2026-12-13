@@ -158,20 +158,22 @@ pub fn write(
         ));
     }
     let raw = raw_bits(raw.into(), leaf.width)?;
-    let slot = place.bind_indices(b)?.index(StagedVal::u64(leaf.word))?;
-    let shifted = if leaf.off == 0 {
-        raw
-    } else {
-        raw.shift_left(StagedVal::u32(leaf.off))?
-    };
-    let value = if leaf.width == 64 {
-        shifted
-    } else {
-        slot.get()
-            .bit_and(StagedVal::u64(!leaf.bits()))?
-            .bit_or(shifted)?
-    };
-    b.assign(slot, value)
+    b.statements(|b| {
+        let slot = place.bind_indices(b)?.index(StagedVal::u64(leaf.word))?;
+        let shifted = if leaf.off == 0 {
+            raw
+        } else {
+            raw.shift_left(StagedVal::u32(leaf.off))?
+        };
+        let value = if leaf.width == 64 {
+            shifted
+        } else {
+            b.once_before("ws_old", slot.get(), &[&shifted])?
+                .bit_and(StagedVal::u64(!leaf.bits()))?
+                .bit_or(shifted)?
+        };
+        b.assign(slot, value)
+    })
 }
 
 /// A state of `words` words built from scratch out of `leaves`, every other bit zero: each

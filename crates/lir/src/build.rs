@@ -1645,7 +1645,21 @@ impl StagedVal {
                 found: first.expr.ty,
             });
         }
-        it.try_fold(first, |acc, c| acc.binary(op, c))
+        // keep the emitted expression within host compiler nesting limits
+        let mut level = vec![first];
+        level.extend(it);
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut pairs = level.into_iter();
+            while let Some(lhs) = pairs.next() {
+                next.push(match pairs.next() {
+                    Some(rhs) => lhs.binary(op, rhs)?,
+                    None => lhs,
+                });
+            }
+            level = next;
+        }
+        Ok(level.pop().unwrap())
     }
 
     pub fn intrinsic(k: Intrinsic, args: Vec<StagedVal>) -> BuildResult<Self> {
@@ -3312,6 +3326,20 @@ impl LabelHandle {
 }
 
 impl<'a, 'm> BlockBuilder<'a, 'm> {
+    /// Commits a multi-statement operation only after its callbacks succeed
+    fn statements<T>(
+        &mut self,
+        build: impl FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<T>,
+    ) -> BuildResult<T> {
+        let mut stmts = Vec::new();
+        let result = build(&mut BlockBuilder {
+            state: self.state,
+            stmts: &mut stmts,
+        })?;
+        self.stmts.extend(stmts);
+        Ok(result)
+    }
+
     /// Looks up a declared module constant as a typed [`StagedVal`].
     pub fn const_val(&self, name: &str) -> BuildResult<StagedVal> {
         self.state.const_val(name)
@@ -3722,14 +3750,8 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     where
         F: FnOnce(&mut BlockBuilder<'_, 'm>, TypedVal<T>) -> BuildResult<()>,
     {
-        let cursor = self.let_typed(&format!("{var_name}_cur"), start)?;
-        let end_local = self.let_typed(&format!("{var_name}_end"), end)?;
-        let cond = cursor.get().lt(end_local.get());
-        self.while_loop(cond, |b| {
-            let item = b.let_typed(var_name, cursor.get())?;
-            let one = TypedVal::<T>::new_unchecked(ExprKind::Int(1), ValOwner::NONE);
-            b.assign_typed(&cursor, cursor.get().wrapping_add(one))?;
-            body_fn(b, item.get())
+        self.for_range_val(var_name, start, end, |b, item| {
+            body_fn(b, TypedVal::from_val(item)?)
         })
     }
 
@@ -4278,9 +4300,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 });
             }
         }
-        let r = self.let_val(hint, fallible)?.get();
-        self.guard(r.clone().field(1)?, on_fail)?;
-        r.field(0)
+        self.statements(|b| {
+            let r = b.let_val(hint, fallible)?.get();
+            b.guard(r.clone().field(1)?, on_fail)?;
+            r.field(0)
+        })
     }
 
     /// Whether integer `x` matches any of `pats` (`matches!(x, ..)`), `x` evaluated once
@@ -4375,14 +4399,16 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: end.expr.ty,
             });
         }
-        let cursor = self.let_val(&format!("{var_name}_cur"), start)?;
-        let end_local = self.let_val(&format!("{var_name}_end"), end)?;
-        let cond = cursor.get().lt(end_local.get())?;
-        self.while_loop(cond, |b| {
-            let item = b.let_val(var_name, cursor.get())?;
-            let next = cursor.get().wrapping_add(StagedVal::try_int(it, 1)?)?;
-            b.assign_local(&cursor, next)?;
-            body_fn(b, item.get())
+        self.statements(|b| {
+            let cursor = b.let_val(&format!("{var_name}_cur"), start)?;
+            let end_local = b.let_val(&format!("{var_name}_end"), end)?;
+            let cond = cursor.get().lt(end_local.get())?;
+            b.while_loop(cond, |b| {
+                let item = b.let_val(var_name, cursor.get())?;
+                let next = cursor.get().wrapping_add(StagedVal::try_int(it, 1)?)?;
+                b.assign_local(&cursor, next)?;
+                body_fn(b, item.get())
+            })
         })
     }
 
