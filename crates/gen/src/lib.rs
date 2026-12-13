@@ -786,6 +786,12 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     };
     // each state as Trace holds it, made once for every step that reads it
     let records: std::rc::Rc<[CV]> = states.iter().map(|s| CV::rec(s.clone())).collect();
+    let purpose = match through {
+        Through::View(_) => const_eval::TracePurpose::View,
+        Through::Alias(_) => const_eval::TracePurpose::Alias {
+            known_order: !startup::search_makes_strings(&cfg, &g),
+        },
+    };
     let mut steps = Vec::new();
     for st in req["steps"]
         .as_array()
@@ -804,6 +810,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             bail!("a step's trace starts after its state");
         }
         g.builtins.set_trace(Some(const_eval::Behavior {
+            purpose,
             states: records.clone(),
             span: first..cur + 1,
         }));
@@ -819,6 +826,9 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             Through::View(v) => v.step(&g, &states[cur]),
         };
         steps.push(out);
+    }
+    if !args.no_effects {
+        g.builtins.take_io().apply().map_err(|m| eyre!(m))?;
     }
     std::fs::write(
         &args.out,

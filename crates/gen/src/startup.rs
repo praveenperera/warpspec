@@ -1238,6 +1238,20 @@ const STRING_JAVA: &[&str] = &[
     "CBOR!FromCBOR",
 ];
 
+/// A string produced by the search may already have a rank before the first ALIAS runs
+pub(crate) fn search_makes_strings(cfg: &cfg::Base, g: &Gen) -> bool {
+    let mut roots = cfg.clone();
+    roots.alias = None;
+    roots.postconditions.clear();
+    if roots.spec.is_none() {
+        roots.init.get_or_insert_with(|| "Init".into());
+        roots.next.get_or_insert_with(|| "Next".into());
+    }
+    roots
+        .named()
+        .any(|n| makes_strings(n, g, &mut HashMap::new()))
+}
+
 /// Whether the definition named `n` may make a string as it is computed: through every name
 /// its body uses, a `\o`, `ToString` or one of `STRING_JAVA`
 fn makes_strings(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {

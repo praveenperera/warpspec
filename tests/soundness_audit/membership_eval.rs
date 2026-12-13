@@ -367,6 +367,12 @@ fn set_filter_normalization_and_union_membership_match_tlc() {
             Verdict::Ok(2, 3),
         ),
         (
+            "filter_tests_only_the_requested_family",
+            r"Families == {p \in SUBSET SUBSET (0..x) : IF p = {} THEN 1 \div 0 = 0 ELSE UNION p = {0}}",
+            r"{{0}} \in Families",
+            Verdict::Ok(2, 3),
+        ),
+        (
             "interval_union_true",
             "",
             r"TRUE \in (x..0 \cup {TRUE})",

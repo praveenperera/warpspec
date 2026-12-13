@@ -55,6 +55,8 @@ The depth of the complete state graph search is 5.
 
 `warpspec check` picks up a matching `.cfg` beside the spec. A small spec finishes on the interpreter; a larger one runs on the GPU when the model fits there, and on the Cranelift JIT otherwise. `Bags`, `CommunityModules`, `TLCExt`, and `Randomization` are built in. A nested module with the same name uses its own definitions.
 
+An `ALIAS` can write an SVG file for each state in a counterexample. For example, `SVGSerialize(doc, "frame", TLCGet("level"))` writes `frame001.svg`, `frame002.svg`, and so on in the directory where you run the check.
+
 ## Commands
 
 ```bash

@@ -122,7 +122,7 @@ const REFUSED: &[(&str, &[&str])] = &[
     ("ShiViz", &["Host", "Clock"]),
     // TLC's Java orders the sequence by its own set enumeration, not by the definition's
     // CHOOSE over injective functions
-    ("SequencesExt", &["SetToSeq"]),
+    ("SequencesExt", &["SetToSeq", "FoldLeft"]),
     // TLC's Java returns a lazy KSubsetValue, whose behavior on infinite bases, large sets,
     // ToString thresholds, and argument errors differs from the TLA+ set-builder definition
     ("FiniteSetsExt", &["kSubset"]),
@@ -171,7 +171,6 @@ const JAVA_DEFINED: &[(&str, &[&str])] = &[
         &[
             "AllSubSeqs",
             "Contains",
-            "FoldLeft",
             "FoldLeftDomain",
             "FoldRight",
             "FoldRightDomain",
@@ -555,7 +554,7 @@ const OVERRIDE_ERROR: &str = "is implemented by TLC in Java";
 
 /// The refused operators taking operator arguments whose Java the evaluator computes, with
 /// its own applications of those arguments
-pub const OPERATOR_ARGUMENTS: &[&str] = &["VectorClocks!CausalOrder"];
+pub const OPERATOR_ARGUMENTS: &[&str] = &["VectorClocks!CausalOrder", "SequencesExt!FoldLeft"];
 
 /// The staging error for a call of refused operator `op` (`Module!Op`) the evaluator does not
 /// compute on these arguments, for the reason `why`

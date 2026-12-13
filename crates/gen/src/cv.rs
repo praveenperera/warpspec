@@ -1080,6 +1080,11 @@ impl CV {
         }
     }
 
+    /// Whether this record carries an integer that arithmetic can change in a map key
+    pub(crate) fn numeric_record(&self) -> bool {
+        matches!(self, CV::Rec(_)) && self.int_extent().is_some()
+    }
+
     /// The least and greatest integers anywhere in the value, through records, tuples,
     /// functions and sets; None when it holds none
     pub fn int_extent(&self) -> Option<(i64, i64)> {

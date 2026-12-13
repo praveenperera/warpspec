@@ -182,6 +182,18 @@ fn init_values<'b>(g: &Gen, brs: &'b [Cx]) -> HashMap<&'b str, Vec<Cow<'b, CV>>>
     m
 }
 
+/// A function indexed by records with integer fields, including a bag inside a function
+fn has_numeric_record_keys(value: &CV) -> bool {
+    match value {
+        CV::Fun(kv) => kv
+            .iter()
+            .any(|(key, v)| key.numeric_record() || has_numeric_record_keys(v)),
+        CV::Rec(fs) => fs.iter().any(|(_, v)| has_numeric_record_keys(v)),
+        CV::Tup(xs) => xs.iter().any(has_numeric_record_keys),
+        _ => false,
+    }
+}
+
 /// Which of Init's states the model lists, by the run that reads them. Each lists every state
 /// Init emits up to the branch that raises TLC's error, whatever a pruned state fails: each
 /// driver stops where its TLC mode does, BFS at the first failure in Init's order, `-dfid`
@@ -642,6 +654,7 @@ fn compile_staged(
     let mut inferred: HashMap<String, Ty> = HashMap::new();
     // Init's constant values, for variables TypeOK does not describe
     let mut init_vals: Option<HashMap<String, Vec<CV>>> = None;
+    let mut inferred_bits = args.int_bits;
     // the variables an Init branch gives a lazy \cap or \ that raises TLC's error, which TLC
     // raises only on a state the CONSTRAINT keeps, so the variable may have no value
     let mut init_raised: HashSet<String> = HashSet::new();
@@ -756,6 +769,21 @@ fn compile_staged(
                             })
                             .collect(),
                     );
+                    // arithmetic on a record key can add a whole counter range to the
+                    // domain each round. Start with seven values on either side, including
+                    // room below zero for counters that feed the keys. A store outside
+                    // that encoding still stops the run and requests a wider layout
+                    if inferred_bits.is_none()
+                        && !args.tlc_ints
+                        && init_vals
+                            .as_ref()
+                            .unwrap()
+                            .values()
+                            .flatten()
+                            .any(has_numeric_record_keys)
+                    {
+                        inferred_bits = Some(3);
+                    }
                 }
                 let vals = init_vals
                     .as_ref()
@@ -779,7 +807,7 @@ fn compile_staged(
                     ));
                     Ty::Enum(Rc::new(cv::Univ::tagged(Vec::new(), v.clone())))
                 } else {
-                    let mut t = Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                    let mut t = Ty::infer(v, &vals, extra, inferred_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
                     if unchanged_vars.contains(v)
                         && matches!(t, Ty::Int { hi: None, .. })
                         && !vals.is_empty()
@@ -2584,6 +2612,7 @@ fn compile_staged(
             // the behavior TLCExt's Trace gives there is that one state
             let state = CV::rec(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
             g.builtins.set_trace(Some(const_eval::Behavior {
+                purpose: const_eval::TracePurpose::Probe,
                 states: std::rc::Rc::from([state]),
                 span: 0..1,
             }));

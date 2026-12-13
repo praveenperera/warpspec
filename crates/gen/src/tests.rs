@@ -2757,10 +2757,22 @@ fn fixture_types(name: &str) -> Vec<String> {
 /// Up to `n` of the model's states in breadth-first order from Init, through the IR's
 /// interpreter, as the search would meet them before reducing by the SYMMETRY
 fn reachable_states(model: &crate::Model, _report: &crate::Report, n: usize) -> Vec<Vec<u64>> {
+    let module = crate::direct_lir::lower(model).expect("the model lowers");
+    reachable_in(model, &module, n).0
+}
+
+/// States and generated count, including initial states, before symmetry reduction
+fn reachable_in(
+    model: &crate::Model,
+    module: &warpspec_lir::ir::Module,
+    n: usize,
+) -> (Vec<Vec<u64>>, u64) {
     use warpspec_lir::interp::{Interp, Sink, Value};
-    struct Kept(Vec<Vec<u64>>);
+    struct Kept(Vec<Vec<u64>>, u64);
     impl Sink for Kept {
-        fn generated(&mut self) {}
+        fn generated(&mut self) {
+            self.1 += 1;
+        }
         fn overflow(&mut self) {}
         fn pruned(&mut self, _: u32) {}
         fn emit(&mut self, state: Value) {
@@ -2773,15 +2785,15 @@ fn reachable_states(model: &crate::Model, _report: &crate::Report, n: usize) -> 
             }
         }
     }
-    let m = crate::direct_lir::lower(model).expect("the model lowers");
     // the callers run on a thread of GEN_STACK, where an unoptimized build's frames for a
     // large model's nested successors pass the interpreter's default budget
-    let it = Interp::new(&m)
+    let it = Interp::new(module)
         .expect("an interpreter")
         .with_stack_budget(crate::GEN_STACK / 2);
     let mut seen = std::collections::HashSet::new();
     let mut queue: std::collections::VecDeque<Vec<u64>> = model.init.iter().cloned().collect();
     let mut out = Vec::new();
+    let mut generated = model.init_generated as u64;
     while let Some(s) = queue.pop_front() {
         if out.len() >= n {
             break;
@@ -2789,7 +2801,7 @@ fn reachable_states(model: &crate::Model, _report: &crate::Report, n: usize) -> 
         if !seen.insert(s.clone()) {
             continue;
         }
-        let mut kept = Kept(Vec::new());
+        let mut kept = Kept(Vec::new(), 0);
         let words = s
             .iter()
             .map(|&w| Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))
@@ -2797,9 +2809,47 @@ fn reachable_states(model: &crate::Model, _report: &crate::Report, n: usize) -> 
         it.call("successors", &mut [Value::Array(words)], Some(&mut kept))
             .expect("successors");
         queue.extend(kept.0);
+        generated += kept.1;
         out.push(s);
     }
-    out
+    (out, generated)
+}
+
+/// TLC: two initial states, then a shared successor at each of -1 and -2
+#[test]
+fn signed_record_keys_use_one_domain_loop() {
+    let body = r"EXTENDS Integers, TLC
+VARIABLES c, b
+Init == /\ c = 0
+        /\ b \in {<<>>, ([q |-> 0] :> 1)}
+Next == \/ /\ c > -2
+           /\ c' = c - 1
+           /\ b' = ([q |-> c - 1] :> 1)
+        \/ \E k \in DOMAIN b : /\ k.q = c
+                                /\ UNCHANGED <<c, b>>";
+    let (model, report) = generate_with(
+        "signed-keys",
+        &[("Main", body)],
+        "INIT Init\nNEXT Next\n",
+        &[],
+    )
+    .unwrap();
+    assert!(
+        report.types.iter().any(|t| t == "c: -7..7"),
+        "{:?}",
+        report.types
+    );
+    assert_eq!(model.slots.len(), 2);
+    let module = crate::direct_lir::lower(&model).unwrap();
+    for ir in [&module, &warpspec_lir::opt::optimize(&module)] {
+        let (states, generated) = reachable_in(&model, ir, 5);
+        assert_eq!((states.len(), generated), (4, 8));
+    }
+    for dialect in [Dialect::Msl, Dialect::Cuda] {
+        let low = warpspec_lir::lower_module(module.clone(), "signed_keys", dialect)
+            .unwrap_or_else(|e| panic!("{dialect:?}: {}", e.reason));
+        assert_eq!(low.meta.words, model.layout.words);
+    }
 }
 
 /// A product of 64 two-element groups has order 2^64, past `usize`; the note gives it
