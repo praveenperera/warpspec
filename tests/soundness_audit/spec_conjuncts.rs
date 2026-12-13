@@ -45,16 +45,12 @@ fn a_false_conjunct_behind_let_or_an_application_stops_as_tlc_stops() {
         &[],
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
-    // TLC stops on N, which is not a Boolean, with its own words (exit 151); tier 0 refuses
-    // it, so a cold default check gets the compiled tiers' answer
     assert_every_run(
         "SpecLetConstNum",
         &[],
-        &Expect {
-            tier0: Tlc::Refused,
-            compiled: Tlc::Config("The operator N, which equals 3, cannot be used as a spec"),
-            compact: Tlc::Config("The operator N, which equals 3, cannot be used as a spec"),
-        },
+        &Expect::everywhere(Tlc::Config(
+            "The operator N, which equals 3, cannot be used as a spec",
+        )),
     );
 }
 
@@ -72,7 +68,7 @@ fn a_let_literal_in_the_specification_is_tlcs_cfg_error() {
     ] {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Config(message)));
         assert_promoted(module, &Tlc::Config(message));
-        assert_tlc_adapter(module, 151, &[message]);
+        assert_tlc_adapter(module, 151, &[&message.replace(", cannot", ",\ncannot")]);
     }
     // a LET definition of `1 + 3` is no literal, so TLC reads it through to an initial
     // predicate that is not a Boolean (exit 75) on every engine

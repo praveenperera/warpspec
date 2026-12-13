@@ -223,6 +223,8 @@ pub struct Draft {
     /// TLC's totals where a failure stopped a breadth-first search: tier 0's at the failure,
     /// a compiled search's, or why warpspec cannot give them
     pub stopped_bfs: Option<crate::outcome::StopTotals>,
+    /// TLC's initial-state error detail from replay
+    pub init_diagnostic: Option<warpspec_interp::InitDiagnostic>,
     /// Generated initial states reported by the runner's summary, when present
     pub init_generated: Option<u64>,
     /// What `--coverage` and `--dump-dot` reported
@@ -299,6 +301,7 @@ impl Draft {
             startup_prints: 0,
             stopped_dfid: None,
             stopped_bfs: None,
+            init_diagnostic: None,
             init_generated: None,
             diagnostics: Diagnostics::default(),
             alias: None,
@@ -403,13 +406,39 @@ impl Draft {
         self.then_deadlocked = false;
         self.view_error = None;
         self.stopped_bfs = None;
+        self.init_diagnostic = None;
         self.alias = None;
         self.postcondition = None;
         self.trace_dumps.clear();
     }
 }
 
+/// Lines emitted by one pass over the failing initial predicate
+pub(crate) fn init_prints(draft: &Draft) -> impl Iterator<Item = String> + Clone + '_ {
+    let prints = match &draft.init_diagnostic {
+        Some(warpspec_interp::InitDiagnostic::Predicate { prints, .. }) => prints.as_slice(),
+        _ => &[],
+    };
+    prints.iter().map(|args| {
+        args.iter()
+            .map(|v| warpspec_host::rt::ppr(v))
+            .collect::<Vec<_>>()
+            .join("  ")
+    })
+}
+
 impl Report {
+    /// Prints from Init and its CallStackTool replay, in addition to ordinary output
+    fn check_prints(&self) -> impl Iterator<Item = String> + '_ {
+        let init = init_prints(&self.draft);
+        self.draft
+            .prints
+            .iter()
+            .cloned()
+            .chain(init.clone())
+            .chain(init)
+    }
+
     /// TLC's exit code for this report, which depends on how it searched; simulation exits 151
     /// on a constant cfg POSTCONDITION
     pub fn exit_code(&self) -> u8 {
@@ -617,7 +646,7 @@ impl Report {
                 .iter()
                 .chain(&self.draft.pcal_warnings)
                 .collect::<Vec<_>>(),
-            "prints": self.draft.prints,
+            "prints": self.check_prints().collect::<Vec<_>>(),
             "gpu_ineligible": self.draft.gpu_ineligible,
             "model": self.draft.model_summary,
             "cache": self.draft.cache.as_ref().map(|c| json!({ "key": c.key, "inputs_hit": c.inputs_hit, "hit": c.hit, "dir": c.dir.as_ref().map(|d| d.display().to_string()) })),
@@ -742,7 +771,7 @@ impl Report {
         }
         // TLC prints these as it evaluates the ASSUMEs and constants and explores states,
         // before its result
-        for line in &self.draft.prints {
+        for line in self.check_prints() {
             println!("{line}");
         }
         for line in &self.draft.runner_log {
@@ -1159,6 +1188,12 @@ pub(crate) fn coverage_names(
     draft: &Draft,
     c: &crate::outcome::Coverage,
 ) -> Vec<(String, Option<String>)> {
+    let (info, init) = action_locations(draft);
+    coverage_locations(c, info, init)
+}
+
+/// The actions named by coverage and simulated counterexamples
+pub(crate) fn action_locations(draft: &Draft) -> (crate::trace_dump::SpecInfo, Option<String>) {
     let info = draft
         .spec
         .as_deref()
@@ -1173,6 +1208,14 @@ pub(crate) fn coverage_names(
         (None, Some(spec)) => info.initial_predicate(spec.as_str()).map(str::to_string),
         (None, None) => None,
     });
+    (info, init)
+}
+
+fn coverage_locations(
+    c: &crate::outcome::Coverage,
+    info: crate::trace_dump::SpecInfo,
+    init: Option<String>,
+) -> Vec<(String, Option<String>)> {
     c.actions
         .iter()
         .enumerate()

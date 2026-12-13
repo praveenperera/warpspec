@@ -986,6 +986,9 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
     let live = &P::meta().live;
     let props = live.on && !args.skip_liveness;
+    if props && live.checks.windows(2).any(|w| w[0].0 != w[1].0) {
+        bail!("simulation with multiple temporal properties needs TLC’s joint violation report");
+    }
     // the bound is read once, as every behavior's product is small and checked many times
     let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
     let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth, refuse_draws: sim.refuse_draws, generate };
@@ -1002,6 +1005,8 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
             "init": P::init().len(), "seconds": secs,
             "simulation": {
                 "seed": plan.seed, "traces": plan.traces, "depth": plan.depth,
+                "init_generated": P::meta().init_generated,
+                "temporal_checks": if props { live.checks.len() } else { 0 },
                 "traces_completed": t.completed, "states_generated": generated,
                 "max_depth_reached": t.max_depth,
                 "mean_depth": if t.completed == 0 { 0.0 } else { t.steps as f64 / t.completed as f64 },

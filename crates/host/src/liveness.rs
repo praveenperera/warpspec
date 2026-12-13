@@ -1351,7 +1351,7 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
     let graph_ram = (sb.len() + eb.len() + off.len() * 8 + dst.len() * 4) as u64;
     let mem = Mem::new(spill);
     for (check, c) in live.checks.iter().enumerate() {
-        if let Some((stem, cycle)) = product::check(&g, c, live.fair, graph_ram, &mem)?.lasso {
+        if let Some((stem, cycle)) = product::check_product(&g, c, live.fair, graph_ram, &mem, true)?.lasso {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| states[i as usize]).collect();
             return Ok(Some(BehaviorViolation { check, lasso: Lasso::new(at(stem), at(cycle))? }));
         }

@@ -571,6 +571,8 @@ mod tests {
             d.simulation = Some(Simulation {
                 plan: plan(),
                 run: Some(SimRun {
+                    temporal_checks: 0,
+                    initial: None,
                     traces_completed: 0,
                     states_generated: 11,
                     max_depth_reached: 0,

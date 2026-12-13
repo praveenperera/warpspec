@@ -659,22 +659,13 @@ Post == PrintT(<<"POST", Pick>>)
 
 /// TLC prints `<<"POST", p>>` as it computes the constant POSTCONDITION at startup, then
 /// each step, and stops at `Inv` (exit 12; 3 generated, 3 distinct, 0 left) with every
-/// `ALIAS` state reading the same `p`. The interpreter cannot reuse its own draw after the
-/// check, so it stops with none of the search it ran, no step prints, trace or totals, and
-/// keeps only the startup print. Every compiled run that searches gives TLC's answer
+/// `ALIAS` state reading the same `p`
 #[test]
-fn a_declined_interpreter_check_leaves_nothing_of_its_search() {
+fn the_alias_replays_the_startup_draw() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Alias\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
     for (run, code, v) in check_every_run(REDRAW, cfg, &[], &["--threads", "1"]) {
         let at = format!("{run:?}: {v}");
         match run {
-            Run::Interp => {
-                let declined = "unsupported by the interpreter: an evaluation after the check cannot reuse the interpreter's random startup values";
-                let post = v["prints"][0].as_str().unwrap_or_default().to_owned();
-                assert!(post.starts_with("<<\"POST\", "), "{at}");
-                assert_stop_after(&at, code, &v, "generation", declined, false, &[&post]);
-                assert!(v.get("tier0").is_none_or(Value::is_null), "{at}");
-            }
             // printing as the search goes needs each successor checked as Next makes it,
             // which the compact set does not do, so these stop after only the startup print
             Run::JitCompact | Run::JitSpill => {
@@ -682,7 +673,7 @@ fn a_declined_interpreter_check_leaves_nothing_of_its_search() {
                 assert_eq!(v["error"]["kind"], "runner", "{at}");
                 assert!(v["trace"].is_null() && v["compiled_bfs"].is_null(), "{at}");
             }
-            Run::AutoCold | Run::Jit | Run::Rustc | Run::AutoWarm => {
+            Run::Interp | Run::AutoCold | Run::Jit | Run::Rustc | Run::AutoWarm => {
                 assert_eq!(code, Some(12), "{at}");
                 assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
                 let states = trace(&v).expect(&at);
@@ -705,7 +696,8 @@ fn a_declined_interpreter_check_leaves_nothing_of_its_search() {
     // the declined check's state dump goes with it: a file already at the path keeps what it
     // held, and none is made where there was none
     let dir = tempfile::tempdir().expect("temp dir");
-    let (spec, conf) = write_spec(dir.path(), "M", REDRAW, cfg);
+    let at_use = REDRAW.replace("x < 3", "x < RandomElement(3..5)");
+    let (spec, conf) = write_spec(dir.path(), "M", &at_use, cfg);
     let kept = dir.path().join("kept.dump");
     std::fs::write(&kept, "KEEP").expect("write the old dump");
     let fresh = dir.path().join("fresh.dump");

@@ -14685,9 +14685,9 @@ fn review_rejections_exit_as_tlc_does() {
 }
 
 /// `warpspec check --simulate --seed N` passes explicit seed provenance to the generator, so a
-/// fixed-seed `RandomElement` draw is refused identically to `warpspec tlc -simulate -seed N`
+/// fixed-seed `RandomElement` draw is identical to `warpspec tlc -simulate -seed N`
 #[test]
-fn check_simulate_seed_refuses_fixed_seed_random_element() {
+fn check_simulate_seed_reproduces_fixed_seed_random_element() {
     for backend in ["jit", "rustc"] {
         let out = run(&[
             "check",
@@ -14701,15 +14701,9 @@ fn check_simulate_seed_refuses_fixed_seed_random_element() {
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("RandomElement under -seed 1"),
-            "{backend}: {v}"
-        );
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(v["trace"][0]["tla"]["x"], "731", "{backend}: {v}");
     }
 }
 

@@ -274,6 +274,23 @@ pub enum InitStep {
     State(InitTotals),
 }
 
+/// TLC's second pass over a failed initial predicate
+#[derive(Clone, Debug, PartialEq)]
+pub enum InitDiagnostic {
+    /// A non-boolean conjunct, before or after all variables were assigned
+    Predicate {
+        message: String,
+        stack: Vec<String>,
+        nested: bool,
+        prints: Vec<Vec<String>>,
+    },
+    /// An initial value failed to fingerprint after Init produced the state
+    Fingerprint {
+        state: String,
+        source: crate::load::FingerprintSource,
+    },
+}
+
 /// The totals TLC closes with after an error checking an initial state. TLC prints the
 /// error, computes the initial states again with the tool that places errors, counting them
 /// from 0, and stops that second pass where the error is raised again. An error a composite
@@ -510,6 +527,10 @@ pub struct Report {
     pub under_symmetry: Option<UnderSymmetry>,
     /// Choices an independent run may make differently
     pub draws: Draws,
+    /// Additional messages from TLC's replay of an initial-state error
+    pub init_diagnostic: Option<InitDiagnostic>,
+    /// Startup draw results in evaluation order for after-check replay
+    pub startup_draws: Vec<(&'static str, String)>,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set
@@ -962,6 +983,8 @@ pub fn run<F: FnMut(Progress)>(
         changed_world: m.changed_world.get(),
         under_symmetry,
         draws: m.draws.get(),
+        init_diagnostic: m.init_diagnostic.take(),
+        startup_draws: m.startup_draws.take(),
         coverage,
         dump,
         possible: prog.possible.then(|| possible_registers(&m)),
@@ -1106,7 +1129,13 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             SpecConstant::Def(n, op) => match m.constant_value(*op) {
                 Ok(Some(Value::Bool(true))) => continue,
                 Ok(Some(Value::Bool(false))) => n,
-                Ok(_)
+                Ok(Some(v)) => {
+                    return Err(Stop::Config(format!(
+                        "The operator {n}, which equals {v}, cannot be used as a spec"
+                    ))
+                    .into());
+                }
+                Ok(None)
                 | Err(
                     Fault::Eval(_)
                     | Fault::Sourced(_)
@@ -2820,7 +2849,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 .as_mut()
                 .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
             m.enter_stage(crate::eval::Stage::Init);
+            let before = m.prints.borrow().len();
             let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+            // ModelChecker repeats Init with CallStackTool, including its PrintT output
+            if let Some(InitDiagnostic::Predicate { prints, .. }) =
+                m.init_diagnostic.borrow_mut().as_mut()
+            {
+                *prints = m.prints.borrow_mut().split_off(before);
+            }
             m.enter_stage(crate::eval::Stage::Search);
             out
         };
@@ -4533,6 +4569,46 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 match self.derived_key(State::Built(&t), 1) {
                     Ok(d) => Some(d),
+                    Err(f)
+                        if self.prog.view.is_none()
+                            && self.prog.symmetry.is_none()
+                            && self.prog.fingerprint_source.is_some()
+                            && t.len() == 1
+                            && matches!(&t[0], Value::Lazy(l) if matches!(**l, value::Lazy::Product(_) | value::Lazy::FunSet(..) | value::Lazy::RecSet(_) | value::Lazy::Subset(_)))
+                            && matches!(f, Fault::Eval(_)) =>
+                    {
+                        let Value::Lazy(l) = &t[0] else {
+                            unreachable!()
+                        };
+                        let shown = match &**l {
+                            value::Lazy::Product(sets) => format!(
+                                "({})",
+                                sets.iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(r" \X ")
+                            ),
+                            value::Lazy::FunSet(d, c) => format!("[{d} -> {c}]"),
+                            value::Lazy::RecSet(fields) => format!(
+                                "[{}]",
+                                fields
+                                    .iter()
+                                    .map(|(k, v)| format!("{}: {v}", k.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            value::Lazy::Subset(base) => format!("SUBSET {base}"),
+                            _ => unreachable!(),
+                        };
+                        let state = format!("{} = {shown}", self.prog.vars[0]);
+                        self.m
+                            .init_diagnostic
+                            .replace(Some(InitDiagnostic::Fingerprint {
+                                state,
+                                source: self.prog.fingerprint_source.clone().unwrap(),
+                            }));
+                        return Err(f);
+                    }
                     Err(f)
                         if Raised::of(&f).is_some()
                             && t.iter().any(value::holds_unlisted_union) =>

@@ -34,9 +34,9 @@ use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
-    BfsTotals, CheckStage, ContinuedRaise, Counter, EvalError, EvaluatedOn, InitTotals, IntError, OverflowAt,
-    InvariantReplay, KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Settled, Stats, Stop,
-    StopKind, StopTotals, Verdict,
+    BfsTotals, CheckStage, ContinuedRaise, Counter, EvalError, EvaluatedOn, InitTotals, IntError,
+    InvariantReplay, KeepCallStack, Lasso, OverflowAt, PrunedCause, Raised, SearchStats, Settled,
+    Stats, Stop, StopKind, StopTotals, Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::runtime;
@@ -115,8 +115,6 @@ pub enum Outcome {
     Promoted(Past),
     /// It does not evaluate the spec, or met an error the compiled pipeline reports
     Declined,
-    /// Only the compiled pipeline can share startup values with a later evaluation
-    CompiledReplay,
     /// The generator refused the spec and the interpreter checked it
     Fallback,
     /// Neither could check it
@@ -128,7 +126,7 @@ impl Outcome {
     pub fn answered(self) -> bool {
         match self {
             Self::Checked | Self::Fallback => true,
-            Self::Promoted(_) | Self::Declined | Self::CompiledReplay | Self::Refused => false,
+            Self::Promoted(_) | Self::Declined | Self::Refused => false,
         }
     }
 }
@@ -158,7 +156,7 @@ impl std::fmt::Display for Outcome {
         f.write_str(match self {
             Self::Checked => "checked",
             Self::Promoted(_) => "promoted",
-            Self::Declined | Self::CompiledReplay => "declined",
+            Self::Declined => "declined",
             Self::Fallback => "fallback",
             Self::Refused => "refused",
         })
@@ -204,7 +202,6 @@ enum Replay {
     Unneeded,
     Generator,
     ChangedWorld,
-    Redraw,
 }
 
 impl Replays {
@@ -218,7 +215,6 @@ impl Replays {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
         opts: &CheckOptions,
@@ -226,7 +222,6 @@ impl Replays {
         verdict: &Verdict,
         stopped_bfs: Option<&StopTotals>,
         then_deadlocked: bool,
-        draws: Draws,
         changed_world: bool,
     ) -> Replay {
         use crate::postcondition::Plan;
@@ -235,7 +230,7 @@ impl Replays {
         let tlc_ints = opts.generator.ints == Ints::Tlc;
         let needed = (trace && self.trace)
             || crate::explain::needs_class(verdict)
-            || ((tlc_ints || (trace && !changed_world && draws != Draws::Startup))
+            || ((tlc_ints || (trace && !changed_world))
                 && crate::explain::applies(verdict, stopped_bfs, tlc_ints))
             || Plan::for_run(
                 mode,
@@ -249,16 +244,11 @@ impl Replays {
             Replay::Unneeded
         } else if changed_world {
             Replay::ChangedWorld
-        } else if draws == Draws::Startup {
-            Replay::Redraw
         } else {
             Replay::Generator
         }
     }
 }
-
-const REDRAW: &str =
-    "an evaluation after the check cannot reuse the interpreter's random startup values";
 
 /// Whether tier 0 is turned off by `WARPSPEC_TIER0`
 pub(crate) fn disabled() -> bool {
@@ -440,13 +430,12 @@ fn after_check(
     generator: &mut generator::CheckGenerator,
     inputs: &Inputs,
     replay: Replay,
+    draws: Vec<(&'static str, String)>,
     regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
     match replay {
         Replay::Unneeded => return Ok(None),
         Replay::Generator => {}
-        Replay::Redraw => return Err(Stop::new(StopKind::Generation, format!("unsupported by the interpreter: {REDRAW}"))
-            .with_hint("use --cpu-backend auto to compile the search and its later evaluations together")),
         Replay::ChangedWorld => return Err(Stop::new(
             StopKind::Generation,
             "unsupported by the interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
@@ -465,6 +454,7 @@ fn after_check(
         bundled,
         cache,
         assumed_io: None,
+        startup_draws: Some(draws),
         stored_sets: None,
         regs,
     }))
@@ -719,6 +709,41 @@ pub(crate) fn fallback(
     after: &mut Option<AfterCheck>,
     v: Verdict,
 ) -> Verdict {
+    // TLC reruns Init to locate a fault. The compiled model has no call stack, and a
+    // product it cannot list may stop layout inference before a runner even exists
+    if report.mode == Mode::Exhaustive
+        && opts.backend != BackendChoice::Gpu
+        && (matches!(&v, Verdict::Error(EvalError::Init(_)))
+            || (opts.generator.max_set_size.is_some()
+                && matches!(&v, Verdict::Stopped(s) if s.kind == StopKind::Generation)))
+        && !report
+            .generator_effects
+            .as_ref()
+            .is_some_and(|e| e.changed_world())
+        && let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
+    {
+        let mut probe = Draft::new(Some(&opts.spec));
+        let limits = warpspec_interp::Limits {
+            max_distinct: Some(1),
+            max_elapsed: Some(Duration::from_millis(MAX_MS)),
+            memory: memory_limit(),
+            cancel: None,
+        };
+        if let Ok(Some(found @ Verdict::Error(EvalError::Init(_)))) = run(
+            opts,
+            generator,
+            &mut probe,
+            &mut None,
+            &inputs,
+            Attempt::ProbeInit,
+            limits,
+        ) && probe.init_diagnostic.is_some()
+        {
+            adopt(report, probe);
+            *after = None;
+            return found;
+        }
+    }
     // a later Next error can follow an invariant's own error either in its action or
     // in a separate action. Only the latter prints the full trace. Keep the compiled
     // result only if an effect-free walk with TLC's action boundaries confirms it
@@ -774,12 +799,12 @@ pub(crate) fn fallback(
     let Some((why, recheck)) = handed_on(&v, report.mode) else {
         return v;
     };
-    // another interpretation would still lose the startup values on replay. A bounded
-    // recheck also cannot resolve an error the cold interpreter already declined
-    if report.tier0.as_ref().is_some_and(|t| {
-        t.outcome == Outcome::CompiledReplay
-            || (recheck.bounded() && t.outcome == Outcome::Declined)
-    }) {
+    if recheck.bounded()
+        && report
+            .tier0
+            .as_ref()
+            .is_some_and(|t| t.outcome == Outcome::Declined)
+    {
         return v;
     }
     // an explicit --gpu is never answered on the CPU
@@ -1021,6 +1046,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.trace_text = tried.trace_text;
     report.then_deadlocked = tried.then_deadlocked;
     report.stopped_bfs = tried.stopped_bfs;
+    report.init_diagnostic = tried.init_diagnostic;
     report.timings.run_s = tried.timings.run_s;
     report.timings.search_s = tried.timings.search_s;
     report.diagnostics = tried.diagnostics;
@@ -1036,6 +1062,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
 /// attempt they refuse leaves a stopped report with none of its search's prints, trace,
 /// totals, diagnostics or tier-0 outcome
 struct PendingResult {
+    init_diagnostic: Option<warpspec_interp::InitDiagnostic>,
     tier0: Tier0,
     /// What the search printed after startup's prints, which the report holds already
     search_prints: Vec<String>,
@@ -1115,6 +1142,7 @@ impl PendingResult {
             lasso_trace: None,
             trace_text: None,
             stopped_bfs: None,
+            init_diagnostic: None,
             simulation: None,
             diagnostics: crate::outcome::Diagnostics::default(),
             possible_registers: None,
@@ -1143,6 +1171,7 @@ impl PendingResult {
             report.trace_text = self.trace_text;
         }
         report.stopped_bfs = self.stopped_bfs;
+        report.init_diagnostic = self.init_diagnostic;
         if self.simulation.is_some() {
             report.simulation = self.simulation;
         }
@@ -1196,13 +1225,14 @@ enum Attempt<'a> {
     Fallback(&'a str),
     Recheck,
     VerifyTrace,
+    ProbeInit,
 }
 
 impl Attempt<'_> {
     fn role(&self) -> Use {
         match self {
             Self::Only => Use::Only,
-            Self::Cold | Self::VerifyTrace => Use::SpeculativeCold,
+            Self::Cold | Self::ProbeInit | Self::VerifyTrace => Use::SpeculativeCold,
             Self::Racing(_) => Use::SpeculativeRace,
             Self::Fallback(_) | Self::Recheck => Use::Fallback,
         }
@@ -1278,6 +1308,7 @@ fn run(
             traces: sim_plan.traces,
             depth: sim_plan.depth,
             seed: sim_plan.rng_seed(),
+            startup_seed: sim_plan.seed.bits(),
             replay: opts.replay,
             refuse_draws: matches!(sim_plan.seed, crate::runner::SimSeed::Tlc(_)),
             file: sim_plan.file.clone(),
@@ -1348,6 +1379,14 @@ fn run(
         pending.simulation = Some(crate::report::Simulation {
             plan: sim_plan.clone(),
             run: Some(crate::outcome::SimRun {
+                temporal_checks: r.stats.temporal_checks as u64,
+                initial: r
+                    .stats
+                    .initial
+                    .map(|(generated, distinct)| crate::outcome::InitTotals {
+                        generated,
+                        distinct,
+                    }),
                 traces_completed: r.stats.traces_completed,
                 states_generated: r.stats.states_generated,
                 max_depth_reached: r.stats.max_depth_reached,
@@ -1363,6 +1402,12 @@ fn run(
             pending.trace = t.json.get("trace").cloned();
             pending.trace_text = Some(t.text);
         }
+        if let warpspec_interp::Verdict::LivenessViolated { lasso, .. } = &r.verdict
+            && !opts.no_trace
+        {
+            pending.lasso_trace = Some(lasso.json.clone());
+            pending.trace_text = Some(lasso.text.clone());
+        }
         let v = match r.verdict {
             warpspec_interp::Verdict::Passed => Verdict::Simulated,
             other => verdict(other, &warpspec_interp::Stats::default(), opts.no_trace),
@@ -1373,20 +1418,21 @@ fn run(
             inputs,
             replays.plan(
                 opts,
-                pending.trace.is_some(),
+                pending.trace.is_some() || pending.lasso_trace.is_some(),
                 &v,
                 None,
                 false,
-                r.draws,
                 r.changed_world,
             ),
+            r.startup_draws,
             None,
         )?;
         pending.commit(report, opts)?;
         return Ok(Some(v));
     }
+    let probing_init = matches!(attempt, Attempt::ProbeInit);
     let verifying = matches!(attempt, Attempt::VerifyTrace);
-    let res = if verifying || matches!(attempt, Attempt::Recheck) {
+    let res = if verifying || matches!(attempt, Attempt::ProbeInit | Attempt::Recheck) {
         crate::progress::pause();
         warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
     } else if crate::progress::active() {
@@ -1419,6 +1465,11 @@ fn run(
     } else {
         warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
     };
+    if probing_init
+        && !matches!(&res, Ok(r) if r.draws == Draws::None && r.init_diagnostic.is_some())
+    {
+        return Ok(None);
+    }
     if verifying {
         let Ok(r) = res else { return Ok(None) };
         if r.draws != Draws::None {
@@ -1426,11 +1477,7 @@ fn run(
         }
         report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
         report.trace = r.trace.and_then(|t| t.json.get("trace").cloned());
-        return Ok(Some(verdict(
-            r.verdict,
-            &r.stats,
-            opts.no_trace,
-        )));
+        return Ok(Some(verdict(r.verdict, &r.stats, opts.no_trace)));
     }
     let seconds = start.elapsed().as_secs_f64();
     let tier0 = |outcome, reason: Option<String>| Tier0 {
@@ -1577,7 +1624,10 @@ fn run(
         | warpspec_interp::Verdict::ActionPropertyError { .. }
         | warpspec_interp::Verdict::TemporalError { .. } => true,
     };
-    if matches!(how, Use::SpeculativeCold | Use::SpeculativeRace) && handed {
+    if matches!(how, Use::SpeculativeCold | Use::SpeculativeRace)
+        && handed
+        && r.init_diagnostic.is_none()
+    {
         declined(
             report,
             Outcome::Declined,
@@ -1676,13 +1726,8 @@ fn run(
         &v,
         totals.as_ref(),
         then_deadlocked,
-        r.draws,
         r.changed_world,
     );
-    // hand off before publishing this attempt's prints, trace or verdict
-    if how.speculative() && replay == Replay::Redraw {
-        return declined(report, Outcome::CompiledReplay, REDRAW.to_string());
-    }
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
     report.backend = Some("cpu");
@@ -1754,6 +1799,7 @@ fn run(
         pending.notes.push(error);
     }
     pending.stopped_bfs = totals;
+    pending.init_diagnostic = r.init_diagnostic;
     if let Some(cov) = r.coverage {
         pending.diagnostics.coverage = Some(crate::outcome::Coverage {
             actions: cov
@@ -1800,7 +1846,7 @@ fn run(
     // Only pass final numeric registers when BFS completed cleanly with no trace recovery
     // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
     let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
-    *after = after_check(opts, generator, inputs, replay, regs)?;
+    *after = after_check(opts, generator, inputs, replay, r.startup_draws, regs)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut pending.trace_text) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();

@@ -517,9 +517,7 @@ fn evaluate(run: &AfterCheck, request: &Value) -> Result<Value, EvalFailure> {
     // the generator replays the startup as the model's generation saw it run, so an error's
     // evaluation reads the values TLC computed once
     let mut request = request.clone();
-    if let Some(r) = &run.assumed_io {
-        request["assumed_io"] = r.clone();
-    }
+    run.startup_request(&mut request);
     // and reads the state's variables as the model read them
     if let Some(s) = &run.stored_sets {
         request["stored_sets"] = json!(s);

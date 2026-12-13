@@ -66,6 +66,24 @@ pub(crate) struct SpecLoc {
     pub(crate) end_col: u32,
 }
 
+/// What TLC prints for an Init conjunct and its call stack
+#[derive(Clone, Debug)]
+pub(crate) struct InitSource {
+    pub text: String,
+    pub position: String,
+    pub parts: Vec<Option<InitSource>>,
+    pub literal: bool,
+}
+
+/// Origin of a set that TLC fingerprints only when Init emits its state
+#[derive(Clone, Debug, PartialEq)]
+pub enum FingerprintSource {
+    /// A definition already evaluated before CallStackTool replay
+    Constant,
+    /// An expression evaluated during replay
+    Expression(String),
+}
+
 /// One action/predicate/variable entry inside `TLCGet("spec")`.
 #[derive(Clone, Debug)]
 pub(crate) struct SpecEntry {
@@ -103,6 +121,8 @@ pub struct Program {
     /// The initial predicate, none where the SPECIFICATION conjoins no state predicate, which
     /// TLC reports once it has checked `spec_checks`
     pub(crate) init: Option<Expr>,
+    pub(crate) init_sources: Vec<InitSource>,
+    pub(crate) fingerprint_source: Option<FingerprintSource>,
     /// The SPECIFICATION's conjuncts that name a constant, in order, which TLC evaluates as it
     /// reads the spec
     pub(crate) spec_checks: Vec<SpecConstant>,
@@ -155,6 +175,8 @@ pub struct Program {
     pub(crate) fp: Option<u8>,
     /// TLC's `-seed` ([`Options::seed`])
     pub(crate) seed: Option<u64>,
+    /// The simulator also knows the seed when the user supplied none
+    pub(crate) simulation_seed: Option<u64>,
     /// TLC's `-workers` ([`Options::workers`])
     pub(crate) workers: u32,
     /// The model values the cfg defines, which CBOR's decoder reads back
@@ -323,6 +345,7 @@ pub(crate) enum SpecConstant {
 /// the conjunct in the initial predicate; a conjunct of constant TRUEs alone is dropped
 #[derive(Default)]
 struct SpecConjunct {
+    source: Option<InitSource>,
     checks: Vec<SpecConstant>,
     state: bool,
 }
@@ -1159,7 +1182,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
     let mut copied: Vec<Range<usize>> = Vec::new();
     // the names a bare LOCAL INSTANCE copied in, which `m` alone sees
     let mut imported: Vec<String> = Vec::new();
-    for inst in m.instances.clone() {
+    for (instance_index, inst) in m.instances.clone().into_iter().enumerate() {
         let key = if inst.name.is_empty() {
             inst.module.clone()
         } else {
@@ -1260,6 +1283,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                 }
                 m.wrapped_by.extend(wrapped);
                 m.internal_refs.extend(x.internal_refs);
+                m.record_instance_order(instance_index, &group, &x.defs, &prefix);
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -2348,6 +2372,11 @@ impl<'a> Loader<'a> {
             if m.name == POSSIBLE_MODULE {
                 continue;
             }
+            if seeded && m.independent_draws {
+                return Err(unsupported(
+                    "seeded RandomElement in a parameter-free INSTANCE needs TLC’s module-table startup order",
+                ));
+            }
             let subs: Vec<&Substitution> = copies
                 .iter()
                 .filter(|c| {
@@ -2388,7 +2417,14 @@ impl<'a> Loader<'a> {
                 });
                 at += 1;
             }
-            for (id, d) in self.defs.iter().enumerate() {
+            for d in m.startup_defs() {
+                let Some(&id) = self.index.get(&d.name) else {
+                    continue;
+                };
+                let id = id as usize;
+                if !Rc::ptr_eq(d, &self.defs[id]) {
+                    continue;
+                }
                 // a theorem's or assumption's statement is no operator definition, which alone
                 // TLC computes
                 if self.homes[id] != Some(mi) || !d.params.is_empty() || self.statement(id) {
@@ -3179,6 +3215,7 @@ impl<'a> Loader<'a> {
             }
         };
         let mut spec_checks = Vec::new();
+        let mut init_sources = Vec::new();
         let mut fairness = Vec::new();
         let mut spec_init_names: Option<Vec<String>> = None;
         let mut spec_next_name: Option<String> = None;
@@ -3198,12 +3235,14 @@ impl<'a> Loader<'a> {
                 let (items, next, fair, spec_err) = self.spec_parts(&d.body)?;
                 fairness = fair.into_iter().map(top).collect();
                 let mut inits = Vec::new();
+                let mut sources = Vec::new();
                 for item in items {
                     match item {
                         SpecItem::Conjunct(a) => {
                             let c = self.spec_conjunct(a, &ops)?;
                             spec_checks.extend(c.checks);
                             if c.state {
+                                sources.push(c.source.or_else(|| self.init_source(a)));
                                 inits.push(a);
                             }
                         }
@@ -3214,6 +3253,10 @@ impl<'a> Loader<'a> {
                         }
                     }
                 }
+                init_sources = sources
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
                 spec_init_names = inits
                     .iter()
                     .map(|a| match a {
@@ -3248,6 +3291,9 @@ impl<'a> Loader<'a> {
             }
             (None, Some(i), Some(n)) => {
                 let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
+                if let Some((_, d)) = self.def_named(i.as_str()) {
+                    init_sources.extend(self.init_source(&d.body));
+                }
                 spec_init_names = Some(vec![i.name.clone()]);
                 spec_next_name = Some(n.name.clone());
                 // TLC refuses a constant INIT or NEXT, by SANY's level, which the compiled tree
@@ -3294,6 +3340,17 @@ impl<'a> Loader<'a> {
         // print or set a register computing Init is left to the compiled tier. With no Init
         // TLC passes where the cfg lists no INVARIANT or PROPERTY and otherwise reads each by
         // its level, which the interpreter leaves to the compiled tier
+        let fingerprint_source = spec_init_names.as_deref().and_then(|names| {
+            let [name] = names else { return None };
+            let (_, def) = self.def_named(name)?;
+            let Ast::Bin("=", _, rhs) = &def.body else {
+                return None;
+            };
+            match &**rhs {
+                Ast::Ident(_) => Some(FingerprintSource::Constant),
+                _ => self.locate(rhs).map(FingerprintSource::Expression),
+            }
+        });
         let cfg_has_init = cfg.specification.is_some() || cfg.init.is_some();
         let (init, next) = if self.var_names.is_empty() {
             if cfg_has_init
@@ -3945,6 +4002,7 @@ impl<'a> Loader<'a> {
             effects: opts.effects,
             fp: opts.fp,
             seed: opts.seed,
+            simulation_seed: None,
             workers: opts.workers,
             model_values,
             model_order,
@@ -3961,6 +4019,8 @@ impl<'a> Loader<'a> {
             fresh: fresh_names,
             ops,
             init,
+            init_sources,
+            fingerprint_source,
             next,
             invariants,
             spec_checks,
@@ -3992,6 +4052,47 @@ impl<'a> Loader<'a> {
             simulate_mode: opts.simulate_mode,
             jvm: opts.jvm.clone(),
             notes,
+        })
+    }
+
+    fn init_source(&self, a: &Ast) -> Option<InitSource> {
+        self.init_node(a, true)
+    }
+
+    fn init_node(&self, a: &Ast, resolve: bool) -> Option<InitSource> {
+        let text = match a {
+            Ast::Num(n) => n.to_string(),
+            _ => self.locate(a)?,
+        };
+        let target = match a {
+            Ast::Ident(n) if resolve => &self.def_named(n)?.1.body,
+            _ => a,
+        };
+        let position = |target: &Ast| {
+            let (module, r) = self
+                .defs
+                .iter()
+                .zip(&self.origins)
+                .find_map(|(d, (m, n))| {
+                    let path = lower::ast_path(&d.body, target)?;
+                    Some((m, lower::expr_range(self.parsed.get(m)?, n, &path)?))
+                })?;
+            let stack = format!(
+                "Line {}, column {} to line {}, column {} in {module}",
+                r.begin_line, r.begin_col, r.end_line, r.end_col
+            );
+            Some(stack)
+        };
+        let parts = match target {
+            Ast::And(xs) | Ast::Or(xs) => xs.iter().map(|x| self.init_node(x, false)).collect(),
+            Ast::Quant(_, _, body) => vec![self.init_node(body, false)],
+            _ => Vec::new(),
+        };
+        Some(InitSource {
+            text,
+            position: position(target)?,
+            parts,
+            literal: matches!(a, Ast::Num(_) | Ast::Str(_)),
         })
     }
 
@@ -4521,6 +4622,7 @@ impl<'a> Loader<'a> {
                 ));
             }
             out.state = true;
+            out.source = self.init_source(a);
             Ok(())
         };
         match a {
@@ -4605,7 +4707,11 @@ impl<'a> Loader<'a> {
                     out.checks.push(SpecConstant::False(n.to_string()));
                     Ok(())
                 }
-                _ => refuse(),
+                v => {
+                    out.checks
+                        .push(SpecConstant::Equals(n.to_string(), v.clone()));
+                    Ok(())
+                }
             };
         }
         let ident = Ast::Ident(n.to_string());
@@ -5937,6 +6043,7 @@ mod tests {
                 traces: 1,
                 depth: 2,
                 seed: 1,
+                startup_seed: 1,
                 replay: None,
                 refuse_draws: false,
                 file: None,

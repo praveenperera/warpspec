@@ -1798,11 +1798,58 @@ Prop == {prop}
             None => String::new(),
         }
     };
-    let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars{fairness}");
+    // keep the established temporal mix, including its seed sequence, for ordinary cases
+    let extra = match rng.below(32) {
+        0 => {
+            features.insert("numeric_init_conjunct");
+            " /\\ 1"
+        }
+        1 => {
+            features.insert("numeric_spec_constant");
+            body.push_str("Number == 1 + 1\n");
+            " /\\ Number"
+        }
+        2 => {
+            features.insert("startup_draw_replay");
+            body.push_str("Draw == RandomElement(1..1000)\nASSUME TLCSet(1, Draw)\nAfter == TLCGet(1) = Draw\n");
+            ""
+        }
+        3 => {
+            features.insert("fingerprint_product_bound");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "VARIABLE x\nInit == x = (1..1001) \\X (1..1000)\nNext == UNCHANGED x\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\n".into(),
+                features,
+            };
+        }
+        4 => {
+            features.insert("instance_draw_order");
+            return TextSpec {
+                module: wrap(
+                    "",
+                    "---- MODULE Picks ----\nCONSTANT K\nL == RandomElement(1..K)\n====\nVARIABLE x\nB == RandomElement(1..1000)\nI == INSTANCE Picks WITH K <- 1000\nC == RandomElement(1..1000)\nInit == x = <<B, I!L, C>>\nNext == UNCHANGED x\nInv == x = <<B, I!L, C>>\n",
+                ),
+                cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\n".into(),
+                features,
+            };
+        }
+        _ => "",
+    };
+    let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars{fairness}{extra}");
+    let post = if features.contains("startup_draw_replay") {
+        "POSTCONDITION After\n"
+    } else {
+        ""
+    };
 
     TextSpec {
         module: wrap("", &body),
-        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n".into(),
+        cfg: format!(
+            "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n{post}"
+        ),
         features,
     }
 }
@@ -2000,6 +2047,11 @@ mod tests {
                     "fold_with_action",
                     "fold_with_liveness",
                     "box",
+                    "numeric_init_conjunct",
+                    "numeric_spec_constant",
+                    "startup_draw_replay",
+                    "fingerprint_product_bound",
+                    "instance_draw_order",
                     "labeled_box",
                     "nested_box",
                     "box_not_dia",

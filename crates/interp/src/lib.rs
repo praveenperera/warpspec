@@ -48,9 +48,9 @@ mod value;
 use std::path::{Path, PathBuf};
 
 pub use check::{
-    Cancel, InitCount, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits,
-    MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress, PropertyKind,
-    Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    Cancel, InitCount, InitDiagnostic, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso,
+    Limits, MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress,
+    PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
@@ -59,7 +59,7 @@ pub use diag::{
 };
 pub use eval::Draws;
 pub use java::EffectPolicy;
-pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};
+pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, FingerprintSource, Options, SymmetryLiveness};
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
@@ -145,7 +145,8 @@ pub fn simulate(
         .name("warpspec-interp-sim".into())
         .stack_size(stack)
         .spawn(move || {
-            let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
+            let mut prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
+            prog.simulation_seed = Some(sim.startup_seed);
             simulate::run(&prog, &sim, limits, stack)
         });
     match worker {

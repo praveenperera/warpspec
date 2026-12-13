@@ -887,6 +887,7 @@ fn load(
                 }
                 m.wrapped_by.extend(wrapped);
                 m.internal_refs.extend(x.internal_refs);
+                m.record_instance_order(index, &group, &x.defs, &prefix);
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }

@@ -65,7 +65,10 @@ const CFG_NOT_DEFINED: (&str, &str) = (
 /// section takes (`EC.TLC_CONFIG_ID_HAS_VALUE`), or that is a constant
 /// (`EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT`)
 fn cfg_error_code(message: &str) -> u16 {
-    if message.starts_with("TLC requires ") && message.contains(" not to take any argument") {
+    if message.starts_with("The operator ") && message.ends_with(", cannot be used as a spec") {
+        2236
+    } else if message.starts_with("TLC requires ") && message.contains(" not to take any argument")
+    {
         2228
     } else if message.starts_with("The ") && message.ends_with(" cannot be a constant.") {
         2233
@@ -1829,6 +1832,29 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         true => stats.or(draft.stopped_dfid.as_ref()),
         false => stats,
     };
+    if let Some(run) = draft.simulation.as_ref().and_then(|sim| sim.run.as_ref())
+        && run.temporal_checks > 0
+    {
+        out.push(Msg::new(
+            2212,
+            Class::Info,
+            format!(
+                "Implied-temporal checking--satisfiability problem has {} branches.",
+                run.temporal_checks
+            ),
+        ));
+        if let Some(init) = run.initial {
+            out.push(Msg::new(
+                2269,
+                Class::Info,
+                format!("Computed {} initial states...", init.generated),
+            ));
+            out.push(init_done(
+                InitTotals::counted_once(init.distinct),
+                clock.finished,
+            ));
+        }
+    }
     if searched && dfid {
         // TLC's depth-first search announces Init only once it is done
         if !matches!(live, Live::Counted { .. })
@@ -1889,6 +1915,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 out,
                 &Verdict::Error(e.clone()),
                 Trace {
+                    locations: None,
                     text: draft.trace_text.as_deref(),
                     json: draft.trace.as_ref(),
                     bare_end: draft.trace_bare_end,
@@ -1967,7 +1994,11 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             let (code, mut text) = match undefined {
                 Some(head) => (CODE_CFG_NOT_DEFINED, format!("{head}{}", CFG_NOT_DEFINED.1)),
                 None if s.kind == StopKind::Config => {
-                    (cfg_error_code(&s.message), s.message.clone())
+                    let code = cfg_error_code(&s.message);
+                    let text = if code == 2236 {
+                        s.message.replace(", cannot be used as a spec", ",\ncannot be used as a spec")
+                    } else { s.message.clone() };
+                    (code, text)
                 }
                 None => (CODE_GENERAL, s.message.clone()),
             };
@@ -1993,10 +2024,47 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             Class::Info,
             report::describe(verdict),
         )),
+        Verdict::Error(EvalError::Init(reason)) if draft.init_diagnostic.is_some() => {
+            use warpspec_interp::{FingerprintSource, InitDiagnostic};
+            match draft.init_diagnostic.as_ref().unwrap() {
+                InitDiagnostic::Fingerprint { state, source } => {
+                    out.push(Msg::new(2102, Class::Error, format!("{reason}.\nWhile working on the initial state:\n{state}\n")));
+                    match source {
+                        FingerprintSource::Expression(location) => out.push(Msg::new(
+                            2147, Class::Error, format!("TLC was unable to fingerprint.\n\nFingerprint Stack Trace:\n0) {location}\n\nReason:\n{reason}."),
+                        )),
+                        FingerprintSource::Constant => out.push(Msg::new(
+                            2103, Class::Error, "The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n    The error call stack is empty.\n",
+                        )),
+                    }
+                }
+                InitDiagnostic::Predicate { message, stack, nested, .. } => {
+                    let emit = |out: &mut Lines| {
+                        for line in report::init_prints(draft) {
+                            out.push(Line::Output(line));
+                        }
+                    };
+                    emit(out);
+                    let mut msg = Msg::new(CODE_GENERAL, Class::Error, "");
+                    if *nested {
+                        msg.nested.push(Msg::new(2247, Class::Info, message));
+                    } else {
+                        msg.text.clone_from(message);
+                    }
+                    out.push(msg);
+                    emit(out);
+                    let stack = stack.iter().enumerate()
+                        .map(|(i, s)| format!("{i}. {s}"))
+                        .collect::<Vec<_>>().join("\n");
+                    out.push(Msg::new(2103, Class::Error, format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{stack}\n\n")));
+                }
+            }
+        }
         v => failure(
             out,
             v,
             Trace {
+                locations: (draft.mode == Mode::Simulate && matches!(v, Verdict::LivenessViolated { .. })).then(|| report::action_locations(draft)),
                 text: draft.trace_text.as_deref(),
                 json: draft.trace.as_ref(),
                 bare_end: draft.trace_bare_end,
@@ -2036,12 +2104,18 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     {
         // TLC's simulator closes with its totals whether or not a behavior failed, under
         // -tool after repeating its progress report, as the toolbox reads them from that
+        let progress = || {
+            sim_progress_tool(
+                run.states_generated,
+                run.traces_completed.saturating_add(u64::from(matches!(
+                    verdict,
+                    Verdict::LivenessViolated { .. }
+                ))),
+                &now,
+            )
+        };
         if inv.tool {
-            out.push(Msg::new(
-                2209,
-                Class::Info,
-                sim_progress_tool(run.states_generated, run.traces_completed, &now),
-            ));
+            out.push(Msg::new(2209, Class::Info, progress()));
         }
         out.push(Msg::new(
             2210,
@@ -2051,6 +2125,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 run.states_generated, sim.plan.seed, sim.plan.aril
             ),
         ));
+        if inv.tool && run.temporal_checks > 0 {
+            out.push(Msg::new(2209, Class::Info, progress()));
+        }
     } else if let Some(s) = counted
         && dfid
     {
@@ -2083,7 +2160,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 / 60.0;
             let per_minute = |n: u64| (n as f64 / minutes) as u64;
             out.push(bfs_progress(
-                s.depth,
+                s.depth.max(u64::from(draft.init_diagnostic.is_some())),
                 s.generated,
                 s.distinct,
                 s.queue,
@@ -2349,6 +2426,7 @@ fn found_failure(
         &f.failure.verdict(),
         // -view never applies: -continue is refused under a VIEW
         Trace {
+            locations: None,
             text: f.trace_text.as_deref(),
             json: f.trace.as_ref(),
             bare_end: false,
@@ -2371,6 +2449,7 @@ fn found_failure(
 
 /// A failure's counterexample as TLC prints it
 struct Trace<'a> {
+    locations: Option<(crate::trace_dump::SpecInfo, Option<String>)>,
     /// The runner's TLC-format trace, when there is one
     text: Option<&'a str>,
     /// The JSON trace, whose steps record a parameterized action's call
@@ -2398,6 +2477,7 @@ fn failure(
     let dfid = mode == Mode::Dfid;
     let unexpected_next = matches!(mode, Mode::Dfid | Mode::Simulate);
     let Trace {
+        locations,
         text: trace_text,
         json: trace,
         bare_end,
@@ -2825,6 +2905,22 @@ fn failure(
     if rebuild.is_some() {
         steps.truncate(steps.len().saturating_sub(1));
     }
+    let located = |label: String| {
+        let Some((info, init)) = &locations else {
+            return label;
+        };
+        let name = match label.as_str() {
+            "<Initial predicate>" => init.as_deref(),
+            _ => label.strip_prefix('<').and_then(|s| s.strip_suffix('>')),
+        };
+        if let Some(name) = name
+            && let Some((_, loc)) = info.definition(name)
+        {
+            format!("<{name} {} of module {}>", loc.range, loc.module)
+        } else {
+            label
+        }
+    };
     for step in steps {
         out.push(match step {
             // TLC's depth-first search prints a deadlocked behavior's states without actions
@@ -2854,14 +2950,21 @@ fn failure(
                 Msg::new(
                     2217,
                     Class::State,
-                    format!("{n}: {label}\n{vars}{}", if newline { "\n" } else { "" }),
+                    format!(
+                        "{n}: {}\n{vars}{}",
+                        located(label),
+                        if newline { "\n" } else { "" }
+                    ),
                 )
             }
             Step::Stuttering { n } => Msg::new(2218, Class::State, format!("{n}: Stuttering")),
-            Step::BackTo { n, label } => Msg {
-                plain: Some(format!("Back to state {n}: {label}\n")),
-                ..Msg::new(2122, Class::State, format!("{n}: Back to state: {label}\n"))
-            },
+            Step::BackTo { n, label } => {
+                let label = located(label);
+                Msg {
+                    plain: Some(format!("Back to state {n}: {label}\n")),
+                    ..Msg::new(2122, Class::State, format!("{n}: Back to state: {label}\n"))
+                }
+            }
         });
     }
     let thrown = view_error

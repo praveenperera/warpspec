@@ -120,6 +120,12 @@ pub struct SearchStats {
 /// that failed
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SimRun {
+    /// Temporal branches announced by TLC before simulation
+    #[serde(skip)]
+    pub temporal_checks: u64,
+    /// Counts before and after initial-state constraints
+    #[serde(skip)]
+    pub initial: Option<InitTotals>,
     /// Behaviors that ran to the depth bound, or to a state with no successor the CONSTRAINT
     /// keeps, without failing
     pub traces_completed: u64,
@@ -3808,6 +3814,13 @@ fn simulation_of(v: &Value) -> Option<SimRun> {
     let u = |k: &str| s.get(k).and_then(Value::as_u64);
     let f = |k: &str| s.get(k).and_then(Value::as_f64);
     Some(SimRun {
+        temporal_checks: u("temporal_checks").unwrap_or_default(),
+        initial: u("init_generated")
+            .zip(v.get("init").and_then(Value::as_u64))
+            .map(|(generated, distinct)| InitTotals {
+                generated,
+                distinct,
+            }),
         traces_completed: u("traces_completed")?,
         states_generated: u("states_generated")?,
         max_depth_reached: u("max_depth_reached")?,

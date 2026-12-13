@@ -572,11 +572,7 @@ fn assert_closed_stop(report: &Value, startup: usize) {
     }
 }
 
-/// The interpreter alone checks a model whose ALIAS and POSTCONDITION read a random startup
-/// value, which the evaluations after the check cannot draw again, so it stops: the trace,
-/// prints and totals of the search it ran are never the report's. The constant
-/// POSTCONDITION's print at startup stays, as TLC makes it before its search. A simulation
-/// refuses the draw before startup and leaves nothing
+/// A draw during the search cannot be replayed. The startup print survives the stop
 #[test]
 fn a_refused_interpreter_check_leaves_a_closed_stop() {
     let v = validator();
@@ -590,7 +586,7 @@ EXTENDS Naturals, TLC
 VARIABLE x
 Pick == RandomElement(1..5)
 Init == x = 0
-Next == x < 3 /\ PrintT(<<"step", x>>) /\ x' = x + 1
+Next == x < RandomElement(3..5) /\ PrintT(<<"step", x>>) /\ x' = x + 1
 Inv == x < 2
 Alias == [x |-> x, pick |-> Pick]
 Post == PrintT(<<"POST", Pick>>)
@@ -610,11 +606,9 @@ Post == PrintT(<<"POST", Pick>>)
         "--cpu-backend",
         "interp",
     ];
-    // the simulator refuses the draw before startup prints anything; the search makes the
-    // startup print and is declined only after it
     for (extra, startup) in [
         (&[][..], 1),
-        (&["--simulate", "--num-traces", "3", "--seed", "1"][..], 0),
+        (&["--simulate", "--num-traces", "3", "--seed", "1"][..], 1),
     ] {
         let args = [&base[..], extra].concat();
         let report = check_tier0(&v, &args, &[], 1, "stopped");

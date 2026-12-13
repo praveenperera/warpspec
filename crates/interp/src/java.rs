@@ -879,14 +879,20 @@ impl<'p> Machine<'p> {
                 let models = self.all_models();
                 crate::tlc_bin::decode(&bytes, *compressed, i, &models, budget)
             }
-            (Java::RandomSubset, [k, s]) => self.random_subset(k, s),
-            (Java::RandomSetOfSubsets, [k, n, s]) => {
-                self.random_set_of_subsets("RandomSetOfSubsets", k, n, s)
+            (Java::RandomSubset, [k, s]) => {
+                self.record_draw("RandomSubset", self.random_subset(k, s)?)
             }
+            (Java::RandomSetOfSubsets, [k, n, s]) => self.record_draw(
+                "RandomSetOfSubsets",
+                self.random_set_of_subsets("RandomSetOfSubsets", k, n, s)?,
+            ),
             (Java::TestRandomSetOfSubsets, [k, n, s]) => {
                 let mut counts = Vec::with_capacity(5);
                 for _ in 0..5 {
-                    let drawn = self.random_set_of_subsets("TestRandomSetOfSubsets", k, n, s)?;
+                    let drawn = self.record_draw(
+                        "TestRandomSetOfSubsets",
+                        self.random_set_of_subsets("TestRandomSetOfSubsets", k, n, s)?,
+                    )?;
                     let c = drawn.members(budget)?.len() as i64;
                     counts.push(Value::Int(c));
                 }

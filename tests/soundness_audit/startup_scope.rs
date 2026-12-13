@@ -352,19 +352,6 @@ Post == PrintT(<<TLCGet("distinct"), Pick>>) /\ TLCGet("distinct") {op} Pick + 1
             assert!((1..=1000).contains(&n), "{backend}: {v}");
             if pick == "7" {
                 assert_eq!(n, 7, "{backend}: {v}");
-            } else if backend == "interp" {
-                assert_eq!(out.status.code(), Some(1), "{v}");
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("random startup values"),
-                    "{v}"
-                );
-                assert!(v["postcondition"].is_null(), "{v}");
-                continue;
-            } else if backend == AUTO_COLD {
-                assert_ne!(v["cpu_backend"], "interp", "{v}");
             }
             assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
             assert_eq!(counts(&v), (n + 1, n + 1, n + 1), "{backend}: {v}");
@@ -410,24 +397,15 @@ Show == [same |-> x = Pick]
         let out = run(&args);
         let v = json(&out);
         if backend == "interp" {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            assert!(
-                v["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("random startup values"),
-                "{v}"
-            );
             let hidden = run(&[&args[..], &["--no-trace"]].concat());
             let v = json(&hidden);
             assert_eq!(hidden.status.code(), Some(12), "{v}");
             assert_eq!(v["violation"]["property"], "Inv", "{v}");
             assert!(v["trace"].is_null(), "{v}");
-        } else {
-            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
-            assert_eq!(v["trace"][0]["vars"]["same"], true, "{backend}: {v}");
         }
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(v["trace"][0]["vars"]["same"], true, "{backend}: {v}");
     }
 }
 
@@ -651,6 +629,79 @@ fn a_folded_named_definition_never_writes_at_use() {
         } else {
             assert_eq!(code, Some(1), "{at}");
             assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+        }
+    }
+}
+
+/// With seed 1 TLC processes Lib before M, including its LOCAL draw. A named
+/// instance draws again at its declaration, while a bare one reuses Lib's value
+#[test]
+fn parameter_free_instance_draws_require_module_order() {
+    use crate::support::{tlc, write_module};
+    for (local, instance, value) in [
+        ("LOCAL H == RandomElement(1..1000)", "INSTANCE Lib", "L"),
+        ("", "I == INSTANCE Lib", "I!L"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_module(
+            dir.path(),
+            "Lib",
+            &format!("EXTENDS Naturals, TLC\n{local}\nL == RandomElement(1..1000)"),
+        );
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nB == RandomElement(1..1000)\n{instance}\nC == RandomElement(1..1000)\nInit == x = <<B, {value}, C>>\nNext == x' = x\nInv == x = <<0>>\n====\n"
+        );
+        write_spec(
+            dir.path(),
+            "M",
+            &module,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, text) = tlc(dir.path(), backend, &["-seed", "1", "M"]);
+            assert_eq!(code, Some(1), "{backend}: {text}");
+            assert!(
+                text.contains("parameter-free INSTANCE"),
+                "{backend}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_boolean_init_keeps_prints_in_check_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "M",
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == PrintT(\"hello\") /\\ x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_x /\\ (1 + 1)\n====\n",
+        "SPECIFICATION Spec\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for as_json in [true, false] {
+            let mut args = vec![
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+            ];
+            if as_json {
+                args.push("--json");
+            }
+            let out = run(&args);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+            if as_json {
+                assert_eq!(
+                    json(&out)["prints"],
+                    serde_json::json!(["\"hello\"", "\"hello\""]),
+                    "{text}"
+                );
+            } else {
+                assert_eq!(text.matches("\"hello\"").count(), 2, "{text}");
+            }
         }
     }
 }
