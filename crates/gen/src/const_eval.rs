@@ -855,6 +855,11 @@ impl EffectBuiltins {
         self.0.borrow_mut().enter(kind, name);
     }
 
+    /// Starts a separate draw stream for a dependency whose slot is still pending
+    pub fn enter_definition(&self, def: &str, pending: bool) -> String {
+        self.0.borrow_mut().enter_definition(def, pending)
+    }
+
     pub fn leave(&self, constant: bool, name: &str) -> R<Leave> {
         self.0.borrow_mut().leave(constant, name)
     }
@@ -1801,12 +1806,17 @@ impl Builtins {
         self.redrawing
     }
 
-    /// The name of one more evaluation of `def`, whose draws come from a stream no other
-    /// evaluation uses
-    pub fn redraw_name(&mut self, def: &str) -> String {
-        let k = self.fresh;
-        self.fresh = k + 1;
-        format!("{def} #{k}")
+    /// A dependency read before its startup slot owns its draws but cannot keep them
+    pub fn enter_definition(&mut self, def: &str, pending: bool) -> String {
+        let frame = if pending {
+            let k = self.fresh;
+            self.fresh += 1;
+            format!("{def} #{k}")
+        } else {
+            def.to_string()
+        };
+        self.enter(FrameKind::Def, &frame);
+        frame
     }
 
     /// Whether `def`'s value read a value another definition drew, so it changes when that

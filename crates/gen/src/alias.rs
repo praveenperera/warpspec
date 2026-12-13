@@ -498,7 +498,8 @@ pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str, slot: DefinitionSlot) -> Op
     let mut cx = Cx::default();
     let before = g.state_reads.get();
     let raised = (cx.raised, cx.unlogged);
-    g.builtins.enter(crate::const_eval::FrameKind::Def, n);
+    let pending = g.startup_pending.borrow().contains(n);
+    let frame = g.builtins.enter_definition(n, pending);
     let v = g.nested(n, || shaped(g, &mut cx, &None, &d.body, 0, true));
     if v.is_ok() {
         g.promote_unconditional_fn_norms(&cx);
@@ -507,7 +508,12 @@ pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str, slot: DefinitionSlot) -> Op
         && g.state_reads.get() == before
         && (cx.raised, cx.unlogged) == raised
         && cx.checks.is_empty();
-    let done = match (g.builtins.leave(constant, n), &v) {
+    let outcome = g.builtins.leave(constant, &frame);
+    // the caller reads this value, but the definition still needs its own startup turn
+    if pending {
+        return Some(outcome.and(v));
+    }
+    let done = match (outcome, &v) {
         (Ok(crate::const_eval::Leave::Memoize), Ok(s)) => {
             g.memo.borrow_mut().insert(n.to_string(), s.cv());
             StartupDef::Cached(s.clone())
@@ -617,14 +623,6 @@ fn shaped<'a>(
             Some(_) => leaf(cx).map(Shaped::plain),
             // a replacement reruns only its own body, not the definitions it reads
             None if g.startup.iter().any(|s| s == n) => {
-                // a reference before the definition's slot belongs to this caller alone
-                if in_startup
-                    && g.startup_pending.borrow().contains(n)
-                    && !g.subst.contains_key(n)
-                    && let Some(body) = global_body(g, n)
-                {
-                    return g.nested(n, || shaped(g, cx, &None, body, d, true));
-                }
                 let first = if in_startup {
                     eval_one_startup(g, n, DefinitionSlot::Own)
                 } else {
@@ -632,6 +630,7 @@ fn shaped<'a>(
                 };
                 let done = g.startup_done.borrow().get(n).cloned();
                 match (done, first) {
+                    (None, Some(result)) => result,
                     (Some(StartupDef::Cached(s)), _) => {
                         g.builtins.read_def(n);
                         Ok(s)

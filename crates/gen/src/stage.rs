@@ -18743,11 +18743,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // TLC computes a definition the cfg substitutes for a constant apart from the
             // others, so what the ones it reads drew is drawn again for it rather than lent
             if self.read_builtins(|b| b.redrawing() && (b.drew(n) || b.draws_via(n))) {
-                let Some(name) = self.with_effects(|b| {
-                    let name = b.redraw_name(n);
-                    b.enter(crate::const_eval::FrameKind::Def, &name);
-                    name
-                }) else {
+                let Some(name) = self.with_effects(|b| b.enter_definition(n, true)) else {
                     return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string().into());
                 };
                 let v = self.ev(cx, &None, &d.body);
@@ -18776,11 +18772,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // its startup has yet to reach is computed again there, drawing again
             let pending = self.startup_pending.borrow().contains(n);
             let frame_and_was = self.with_effects(|b| {
-                let frame = match pending {
-                    true => b.redraw_name(n),
-                    false => n.to_string(),
-                };
-                b.enter(crate::const_eval::FrameKind::Def, &frame);
+                let frame = b.enter_definition(n, pending);
                 // only a substituted definition's own body draws again, so the value memoized for
                 // any other definition is the one TLC computes for it
                 let was = b.redraw(self.subst.values().any(|r| r == n));
