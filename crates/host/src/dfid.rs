@@ -25,10 +25,10 @@
 //! TLC's worker computes Next one action at a time (`ITool.getNextStates(Action, TLCState)`)
 //! and checks an action's successors only once it has all of them, so an error computing a
 //! successor beats a failed check on an earlier successor of the same action, while this
-//! search checks the successors in the order Next emits them. A slot belongs to one of TLC's
-//! actions, and slots TLC names apart are in different actions, so where an error follows a
-//! failed check in another slot of the same name the search cannot tell which TLC meets first
-//! and stops. Where an invariant raised and a deeper level is left, TLC expands the state
+//! search checks the successors in the order Next emits them. Action IDs identify the last
+//! slot TLC counts before a violation. Older models can only distinguish different names,
+//! so the search stops when two slots of the same name leave the order unknown.
+//! Where an invariant raised and a deeper level is left, TLC expands the state
 //! again and the first check that fails there gives the exit ([`ReplayRule::Recorded`],
 //! [`Search::replay`])
 //!
@@ -653,7 +653,7 @@ impl<P: Spec> Search<P> {
     /// error that stands, what TLC's replay of `s` meets, which it runs only where a deeper
     /// level is left ([`Replay::of`]); `next_at` is where Next first failed to compute
     #[allow(clippy::too_many_arguments, reason = "the expansion's parts the search holds apart")]
-    fn in_tlc_order(&self, s: &P::St, depth: u32, k: u32, out: &[P::St], next_at: Option<usize>, met: Met, code: u32, beside: Beside) -> Order {
+    fn in_tlc_order(&mut self, s: &P::St, depth: u32, k: u32, out: &[P::St], next_at: Option<usize>, met: Met, code: u32, beside: Beside) -> Order {
         if beside != Beside::No {
             return Order::Stands(None);
         }
@@ -662,7 +662,29 @@ impl<P: Spec> Search<P> {
             Order::Stands(_) => {}
             other => return other,
         }
-        let raised = matches!(parse_inv_failure::<P>(code), Ok(InvFailure::EvalError(_)));
+        let failure = parse_inv_failure::<P>(code);
+        let ids = P::meta().tlc_action_ids;
+        if matches!(failure, Ok(InvFailure::Violated(_))) && !ids.is_empty() && !P::meta().single_action() {
+            // TLC counts the whole action before checking its first successor, but never
+            // starts a later action once the check fails
+            let Some(slot) = x.slot(met) else {
+                return Order::Unknown(UNNAMED);
+            };
+            let id = ids[slot as usize];
+            if Some(&id) != ids.last() {
+                let slots = x.slots().expect("the failed check has a slot");
+                let reached = |k: u32| ids[k as usize] <= id;
+                let kept = slots.kept.iter().filter(|(k, _)| reached(*k)).count() as u64;
+                let pruned = slots.pruned.iter().filter(|(k, _)| reached(*k)).count() as u64;
+                // successful pruned checks leave no slot in the trace
+                if self.sink.gen_all != self.sink.gen_in + slots.pruned.len() as u64 + u64::from(self.sink.overflows) {
+                    return Order::Unknown("the model cannot place every pruned successor in TLC's action order");
+                }
+                self.tot.gen_all = self.tot.gen_all - self.sink.gen_all + kept + pruned;
+                self.tot.gen_in = self.tot.gen_in - self.sink.gen_in + kept;
+            }
+        }
+        let raised = matches!(failure, Ok(InvFailure::EvalError(_)));
         if !raised {
             return Order::Stands(None);
         }

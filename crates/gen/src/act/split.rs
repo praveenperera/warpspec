@@ -2,7 +2,9 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::level::{DeclaredLevels, Level, Levels};
-use crate::stage::{Act, Bind, Cx, Env, Gen, LazyFrom, V, bind, lookup_scoped};
+use crate::stage::{
+    Act, ActionMember, Bind, Cx, Env, Gen, LazyFrom, PureGen, V, bind, lookup_scoped,
+};
 use crate::startup::{StartupBinding, StartupScope};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +22,7 @@ struct Host<'g, 'a> {
 #[derive(Clone)]
 enum Argument<'a> {
     Value(CV),
+    Member(Rc<[ActionMember]>, usize),
     Operator(Bind<'a>, String),
 }
 
@@ -27,12 +30,14 @@ impl<'a> Argument<'a> {
     fn binding(&self) -> Bind<'a> {
         match self {
             Self::Value(v) => Bind::Val(V::C(v.clone())),
+            Self::Member(..) => unreachable!("domain member used as a call argument"),
             Self::Operator(op, _) => op.clone(),
         }
     }
     fn display(&self) -> String {
         match self {
             Self::Value(v) => v.to_string(),
+            Self::Member(..) => unreachable!("domain member used as a call argument"),
             Self::Operator(_, n) => n.clone(),
         }
     }
@@ -57,32 +62,44 @@ impl<'a> Host<'_, 'a> {
         };
         strip_hygiene_suffix(original).to_string()
     }
-    fn value(&self, a: &'a Ast, env: &Env<'a>) -> Result<CV> {
+    fn probe<T>(
+        &self,
+        a: &'a Ast,
+        env: &Env<'a>,
+        eval: impl FnOnce(&PureGen<'_, 'a>, &mut Cx) -> R<T>,
+    ) -> Result<T> {
         let g = self.g;
-        let (v, effect) = g.pure_probe(|p| {
-            let mut cx = Cx::on("s");
-            p.ev(&mut cx, env, a).map(|v| {
-                (
-                    p.const_cv(&v),
-                    cx.checks.is_empty() && cx.effects.run().is_empty(),
-                )
-            })
+        let reads = g.state_reads.get();
+        let (result, effect) = g.pure_probe(|p| {
+            // TLCState.Empty makes even a read discarded by Len throw immediately
+            let mut cx = Cx::default();
+            let value = eval(p, &mut cx)?;
+            if cx.always_raises().is_some() {
+                return Err(format!("{EVAL_ERROR}: action evaluation failed"));
+            }
+            if !cx.checks.is_empty() || !cx.effects.run().is_empty() {
+                return Err("runtime checks in a startup expression".into());
+            }
+            Ok(value)
         });
         if effect || g.reaches_rt_ops(a, env) {
             return Err(HostError::Refuses(
                 "runtime effects while splitting Next".into(),
             ));
         }
-        match v {
-            Ok((Some(v), true)) => Ok(v),
-            _ if !g.reads_no_variable(a, env) => Err(HostError::Throws(
+        if result.is_err() && g.state_reads.get() != reads {
+            return Err(HostError::Throws(
                 "state read during the action split".into(),
-            )),
-            Err(m) => Err(fault(m)),
-            _ => Err(HostError::Refuses(
-                "a nonconstant value during the action split".into(),
-            )),
+            ));
         }
+        result.map_err(fault)
+    }
+    fn value(&self, a: &'a Ast, env: &Env<'a>) -> Result<CV> {
+        self.probe(a, env, |p, cx| {
+            let v = p.ev(cx, env, a)?;
+            p.const_cv(&v)
+                .ok_or_else(|| "a nonconstant value during the action split".into())
+        })
     }
 }
 
@@ -91,7 +108,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
     type Op = String;
     type Value = Argument<'a>;
     type Fault = String;
-    type Domain = (Rc<[CV]>, usize);
+    type Domain = (Rc<[ActionMember]>, usize);
 
     fn lookup(&self, _: &'a Ast, n: &'a str, env: &Env<'a>) -> Lookup<'a, Env<'a>, String> {
         let g = self.g;
@@ -184,36 +201,33 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
         for b in bs {
             let xs = match out.last() {
                 Some((xs, _)) if b.shares_set => xs.clone(),
-                _ => self.value(&b.set, env)?.elems().map_err(fault)?.into(),
+                _ => self
+                    .probe(&b.set, env, |p, cx| p.action_domain(cx, env, b))?
+                    .into(),
             };
             out.push((xs, 0));
         }
         Ok(out)
     }
     fn next_member(&mut self, (xs, i): &mut Self::Domain) -> Result<Option<Self::Value>> {
-        let v = xs.get(*i).cloned();
+        if *i == xs.len() {
+            return Ok(None);
+        }
+        let v = Argument::Member(xs.clone(), *i);
         *i += 1;
-        Ok(v.map(Argument::Value))
+        Ok(Some(v))
     }
     fn reset(&mut self, d: &mut Self::Domain) -> Result<()> {
         d.1 = 0;
         Ok(())
     }
     fn bind(&mut self, env: &Env<'a>, b: &'a Bound, v: Self::Value) -> Result<Env<'a>> {
-        if !b.tuple {
-            return Ok(bind(env, &b.names[0], v.binding()));
-        }
-        let Argument::Value(v) = v else {
+        let Argument::Member(xs, i) = v else {
             unreachable!()
         };
-        let xs = v
-            .tuple_graph()
-            .filter(|xs| xs.len() == b.names.len())
-            .ok_or_else(|| HostError::Throws("tuple bound mismatch".into()))?;
-        Ok(b.names
-            .iter()
-            .zip(xs)
-            .fold(env.clone(), |e, (n, x)| bind(&e, n, Bind::Val(V::C(x)))))
+        self.g
+            .bind_action_member(env, b, xs[i].clone())
+            .map_err(HostError::Throws)
     }
     fn bind_let(&self, env: &Env<'a>, ds: &'a [Rc<Def>]) -> Env<'a> {
         self.g.bind_action_let(env, ds)

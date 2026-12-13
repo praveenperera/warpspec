@@ -131,6 +131,19 @@ Inv == x = 0
             assert!(text.contains(s), "{b}: {text}");
         }
     }
+    let dfid = [
+        "Invariant Inv is violated",
+        "x = 1",
+        "2 states generated, 2 distinct states found",
+    ];
+    java(d, &["-dfid", "3"], 12, &dfid);
+    for b in ["jit", "rustc"] {
+        let (code, text) = tlc(d, b, &["-dfid", "3", "M"]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        for s in dfid {
+            assert!(text.contains(s), "{b}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -248,6 +261,76 @@ Next == (1 ++ 4) \/ J!Outer \/ I!Both(1) \/ Skip
                     .any(|r| r["action"] == name && r["generated"] == n),
                 "{b}: {v}"
             );
+        }
+    }
+}
+
+#[test]
+fn startup_domains_follow_tlc_value_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (init, domain, inv, value, totals) in [
+        (
+            r#""""#,
+            r#"{"zzzunique","aaaunique"}"#,
+            r#"x = """#,
+            r#"x = "zzzunique""#,
+            "2 states generated, 2 distinct states found",
+        ),
+        (
+            "{}",
+            "SUBSET {1,2,3}",
+            r"x # {1,2} /\ x # {3}",
+            "x = {3}",
+            "5 states generated, 4 distinct states found",
+        ),
+    ] {
+        let spec = format!(
+            r#"---- MODULE M ----
+VARIABLE x
+Init == x = {init}
+Next == \E m \in {domain} : x' = m
+Inv == {inv}
+====
+"#
+        );
+        write_spec(d, "M", &spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+        let want = ["State 2: <Next", value, totals];
+        java(d, &[], 12, &want);
+        for b in ENGINES {
+            let (code, text) = tlc(d, b, &["M"]);
+            assert_eq!(code, Some(12), "{b}: {text}");
+            for s in want {
+                assert!(text.contains(s), "{b}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_limits_each_action_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x' \in 1..2) \/ (x' \in 3..4)
+Inv == x = 0
+====
+"#;
+    write_spec(d, "M", spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let want = [
+        "State 2: <Next",
+        "x = 1",
+        "2 states generated, 2 distinct states found",
+    ];
+    java(d, &["-maxSetSize", "2"], 12, &want);
+    for b in ENGINES {
+        let (code, text) = tlc(d, b, &["-maxSetSize", "2", "M"]);
+        assert_eq!(code, Some(12), "{b}: {text}");
+        for s in want {
+            assert!(text.contains(s), "{b}: {text}");
         }
     }
 }
