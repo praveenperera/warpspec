@@ -835,8 +835,33 @@ pub fn perm_named(a: &InternArena, pairs: &[(&str, &str)]) -> Perm {
     Perm::new(&ids).unwrap_or_else(|e| panic!("a SYMMETRY permutation: {e}"))
 }
 
-/// The image of handle `x` under `p`. Building it only interns values, so the one failure
-/// is a full arena, which stops the run as any full table does
+/// Whether every pair of distinct images of this value compares in TLC, independent
+/// of the order in which TLC visits variables and group elements. The second flag
+/// distinguishes a failed permutation from a failed comparison
+pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
+    let mut images = vec![h(x)];
+    for p in perms {
+        let Ok(img) = a.rt_permute_handle(h(x), p) else {
+            return (false, false);
+        };
+        if !images.contains(&img) {
+            if images.iter().any(|&v| a.rt_cmp(img, v).is_err()) {
+                return (false, true);
+            }
+            images.push(img);
+        }
+    }
+    (true, true)
+}
+
+/// Structural order within an orbit already admitted by [`orbit_ok`]
+pub fn sym_less(a: &InternArena, x: u32, y: u32) -> bool {
+    a.rt_cmp(h(x), h(y))
+        .expect("checked SYMMETRY orbit")
+        .is_lt()
+}
+
+/// The image of handle `x` under `p` in an orbit admitted by [`orbit_ok`]
 pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
     a.rt_permute_handle(h(x), p)
         .unwrap_or_else(|e| panic!("permuting a state for SYMMETRY: {e}"))

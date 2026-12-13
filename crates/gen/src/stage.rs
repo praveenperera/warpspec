@@ -2760,6 +2760,20 @@ pub enum Bind<'a> {
     At(ExceptVal<'a>),
 }
 
+/// How far TLC has forced the functions in a binding
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Materialized {
+    Unknown,
+    Outer,
+    Deep,
+}
+
+impl Materialized {
+    fn nested(deep: bool) -> Self {
+        if deep { Self::Deep } else { Self::Unknown }
+    }
+}
+
 pub struct Frame<'a> {
     name: String,
     b: Bind<'a>,
@@ -2773,9 +2787,7 @@ pub struct Frame<'a> {
     origins: OriginTree,
     /// Known TLC set representation of a `Bind::Val` set binding, if any
     set_rep: Option<SetRep>,
-    /// Whether every function held directly or nested inside a `Bind::Val` / `Bind::At`
-    /// binding is guaranteed materialized (`FcnRcdValue` / `TupleValue` / `RecordValue`) in TLC
-    deep_materialized: bool,
+    materialized: Materialized,
 }
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
@@ -3156,19 +3168,23 @@ fn bind_with_origins<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, origins: Origin
 }
 
 fn bind_at_val<'a>(env: &Env<'a>, v: V, deep_materialized: bool) -> Env<'a> {
+    bind_value(env, "@", v, Materialized::nested(deep_materialized))
+}
+
+fn bind_value<'a>(env: &Env<'a>, name: &str, v: V, materialized: Materialized) -> Env<'a> {
     let id = FRAMES.with(|n| {
         n.set(n.get() + 1);
         n.get()
     });
     Some(Rc::new(Frame {
-        name: "@".to_string(),
+        name: name.to_string(),
         b: Bind::Val(v),
         written: None,
         up: env.clone(),
         id,
         origins: OriginTree::default(),
         set_rep: None,
-        deep_materialized,
+        materialized,
     }))
 }
 
@@ -3192,7 +3208,7 @@ fn bind_with_meta<'a>(
         id,
         origins,
         set_rep,
-        deep_materialized: false,
+        materialized: Materialized::Unknown,
     }))
 }
 
@@ -10905,54 +10921,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .all(|(_, ft)| Self::ty_self_comparable_in(ft, dyn_ok))
             }
             Ty::Dyn => dyn_ok,
-        }
-    }
-
-    /// Whether every two members of constant set `s` and their images under `group` compare
-    /// in TLC without error, used to check `Ty::Dyn` variables whose `TypeOK` describes an
-    /// unbounded set under `SYMMETRY`
-    pub(crate) fn cv_set_comparable_under(s: &CV, group: &[crate::sym::Perm]) -> bool {
-        fn close_under(xs: &[CV], group: &[crate::sym::Perm]) -> Option<Vec<CV>> {
-            const MAX_CLOSURE: usize = 4096;
-            let mut closed: Vec<CV> = xs.to_vec();
-            let mut seen: BTreeSet<CV> = xs.iter().cloned().collect();
-            for x in xs {
-                for p in group {
-                    let y = crate::sym::apply(x, p);
-                    if seen.insert(y.clone()) {
-                        if closed.len() >= MAX_CLOSURE {
-                            return None;
-                        }
-                        closed.push(y);
-                    }
-                }
-            }
-            Some(closed)
-        }
-        match s {
-            CV::Set(xs) => close_under(xs, group).is_some_and(|c| Self::cvs_compare(c.iter())),
-            CV::Sym(sym) => match &**sym {
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Interval(..) => true,
-                Sym::Seq(e) | Sym::Subset(e) | Sym::Perms(e) => {
-                    Self::cv_set_comparable_under(e, group)
-                }
-                Sym::Diff(a, _) => Self::cv_set_comparable_under(a, group),
-                Sym::RecSet(fs) => fs
-                    .iter()
-                    .all(|(_, f)| Self::cv_set_comparable_under(f, group)),
-                Sym::Product(xs) => xs.iter().all(|x| Self::cv_set_comparable_under(x, group)),
-                Sym::FuncSet(d, r) => {
-                    let dom_ok = match d {
-                        CV::Set(xs) => {
-                            close_under(xs, group).is_some_and(|c| Self::cvs_compare_dom(c.iter()))
-                        }
-                        _ => Self::cv_set_comparable_under(d, group),
-                    };
-                    dom_ok && Self::cv_set_comparable_under(r, group)
-                }
-                Sym::Cup(_) | Sym::Unlisted(_) | Sym::Any => false,
-            },
-            _ => false,
         }
     }
 
@@ -20276,7 +20244,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             CV::Tup(vec![])
                         }));
                     }
-                    scope = bind(&scope, name, Bind::Val(value));
+                    // Bags.toFcnRcd forces the bag, but not functions nested in its keys
+                    scope = bind_value(&scope, name, value, Materialized::Outer);
                 }
                 return self.ev(cx, &scope, body);
             }
@@ -28592,7 +28561,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         id,
                         origins: OriginTree::default(),
                         set_rep: None,
-                        deep_materialized: b_mat,
+                        materialized: Materialized::nested(b_mat),
                     }));
                 }
                 self.is_deeply_materialized(cx, &fenv, body, depth)
@@ -28621,9 +28590,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     })
             }
             Ast::At => lookup_frame(env, "@").is_some_and(|fr| match &fr.b {
-                Bind::Val(_) => fr.deep_materialized,
+                Bind::Val(_) => fr.materialized == Materialized::Deep,
                 Bind::Lazy(body, e, _) => self.is_deeply_materialized(cx, e, body, depth),
-                Bind::At(ExceptVal::Val(_)) => fr.deep_materialized,
+                Bind::At(ExceptVal::Val(_)) => fr.materialized == Materialized::Deep,
                 Bind::At(ExceptVal::LazyCons { .. } | ExceptVal::Branches(_)) | Bind::Op(..) => {
                     false
                 }
@@ -28632,7 +28601,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if let Some(fr) = lookup_frame(env, n) {
                     return match &fr.b {
                         Bind::Val(v) => {
-                            fr.deep_materialized
+                            fr.materialized == Materialized::Deep
                                 || matches!(
                                     v,
                                     V::I(_)
@@ -28688,7 +28657,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => {
                                     Some(SetRep::Interval)
                                 }
-                                _ if fr.deep_materialized => Some(SetRep::EnumOrInterval),
+                                _ if fr.materialized != Materialized::Unknown => {
+                                    Some(SetRep::EnumOrInterval)
+                                }
                                 _ => None,
                             };
                         }
@@ -28697,7 +28668,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             cur_env = e.clone();
                             continue;
                         }
-                        Bind::At(ExceptVal::Val(_)) if fr.deep_materialized => {
+                        Bind::At(ExceptVal::Val(_)) if fr.materialized != Materialized::Unknown => {
                             return Some(SetRep::EnumOrInterval);
                         }
                         _ => return None,
@@ -28714,7 +28685,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => {
                                     Some(SetRep::Interval)
                                 }
-                                _ if fr.deep_materialized => Some(SetRep::EnumOrInterval),
+                                _ if fr.materialized != Materialized::Unknown => {
+                                    Some(SetRep::EnumOrInterval)
+                                }
                                 _ => None,
                             };
                         }
@@ -28759,11 +28732,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Bind::Val(v) => match v {
                         V::Rec(..) | V::C(CV::Rec(..)) => SetRep::Enum,
                         V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => SetRep::Interval,
-                        _ if fr.deep_materialized => SetRep::EnumOrInterval,
+                        _ if fr.materialized != Materialized::Unknown => SetRep::EnumOrInterval,
                         _ => return None,
                     },
                     Bind::Lazy(a, e, _) => return self.fn_dom_rep_at(cx, e, a, depth),
-                    Bind::At(ExceptVal::Val(_)) if fr.deep_materialized => SetRep::EnumOrInterval,
+                    Bind::At(ExceptVal::Val(_)) if fr.materialized != Materialized::Unknown => {
+                        SetRep::EnumOrInterval
+                    }
                     _ => return None,
                 }
             }

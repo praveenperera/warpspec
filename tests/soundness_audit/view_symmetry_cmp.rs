@@ -194,7 +194,7 @@ Next == UNCHANGED <<x, y>>
     );
 
     // 4. Interned (`Ty::Dyn`) sequence whose TypeOK singleton `{F}` is incomparable with its
-    // symmetric image `swap(F)`: TLC exits 75 on `Grow` successor; compiled must refuse
+    // symmetric image `swap(F)`: TLC exits 75 on `Grow` successor
     let dyn_incomp_tla = r#"---- MODULE SymDynIncompImg ----
 EXTENDS Naturals, Sequences, TLC
 CONSTANTS p1, p2
@@ -209,46 +209,56 @@ TypeOK == q \in Seq(Seq({F}))
 ====
 "#;
     let dyn_incomp_cfg = "CONSTANTS p1 = p1\n          p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-    let (spec_d, conf_d) = write_spec(
-        dir.path(),
-        "SymDynIncompImg",
-        dyn_incomp_tla,
-        dyn_incomp_cfg,
-    );
-    for (tag, args, env) in [
+    let want = Tlc::Successor(75, "next_evaluation", &[serde_json::json!({"q":[]})]);
+    // a singleton string or record range takes no bits but its image still matters
+    for (name, value) in [
+        ("SymDynIncompImg", "FALSE"),
+        ("SymBadStr", "\"text\""),
+        ("SymBadRec", "[n |-> 1]"),
+        ("SymBadFun", "(p1 :> 2)"),
+    ] {
+        let tla = dyn_incomp_tla
+            .replace("SymDynIncompImg", name)
+            .replace(":> FALSE", &format!(":> {value}"));
+        check_matrix(dir.path(), name, &tla, dyn_incomp_cfg, &want, &want, &want);
+    }
+}
+
+#[test]
+fn symmetry_checks_only_reached_queue_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let grow = include_str!("../../specs/regress/SymQueueGrow.tla");
+    let cfg = include_str!("../../specs/regress/SymQueueGrow.cfg");
+    for (name, tla, cfg, counts) in [
         (
-            "interp",
-            &["--cpu-backend", "interp", "--no-cache"][..],
-            &[][..],
+            "SymQueue",
+            include_str!("../../specs/regress/SymQueue.tla"),
+            include_str!("../../specs/regress/SymQueue.cfg"),
+            (101, 101, 101),
         ),
+        ("SymQueueGrow", grow, cfg, (4, 8, 3)),
         (
-            "auto-cold",
-            &["--cpu-backend", AUTO_COLD, "--no-cache"][..],
-            &[][..],
-        ),
-        (
-            "auto-promoted",
-            &["--cpu-backend", "auto", "--no-cache"][..],
-            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+            "SymMapBag",
+            include_str!("../../specs/regress/SymMapBag.tla"),
+            include_str!("../../specs/regress/SymMapBag.cfg"),
+            (9, 38, 6),
         ),
     ] {
-        let (code, v) = check_with(&spec_d, &conf_d, args, env);
-        assert_eq!(code, Some(75), "{tag}: {v}");
+        let want = Tlc::Passed(counts);
+        check_matrix(dir.path(), name, tla, cfg, &want, &want, &want);
     }
-    for backend in ["jit", "rustc"] {
-        let (code, v) = check_with(
-            &spec_d,
-            &conf_d,
-            &["--cpu-backend", backend, "--no-cache"],
-            &[],
-        );
-        assert_report(
-            &format!("SymDynIncompImg {backend}"),
-            code,
-            v,
-            &Tlc::Refused,
-        );
-    }
+    // TLC checks First on the first concrete successor, not the least image
+    let reverse = grow
+        .replace("SymQueueGrow", "SymReverse")
+        .replace(r"Grow(p1) \/ Grow(p2)", r"Grow(p2) \/ Grow(p1)");
+    let want = Tlc::Violated(
+        "First",
+        &[
+            serde_json::json!({"q":[]}),
+            serde_json::json!({"q":[[[{"who":["p2"],"payload":{"p2":[0,false]}}]]]}),
+        ],
+    );
+    check_matrix(dir.path(), "SymReverse", &reverse, cfg, &want, &want, &want);
 }
 
 /// TLC's `FcnRcdValue.compareTo` compares function cardinality before domains, so functions
@@ -822,4 +832,91 @@ Prop == <>[](phase = 0)
         v,
         &Tlc::Passed((1, 2, 1)),
     );
+}
+
+/// Reverse the arena's allocation order without changing TLC's model value order
+#[test]
+fn symmetry_lir_uses_values_not_handle_order() {
+    use std::sync::Arc;
+    use warpspec_cranelift::Arena;
+    use warpspec_intern::DynVal::{Bool, Func, Int, Model, Record, Seq, Set};
+    use warpspec_lir::interp::{Error, Interp, Sink, Value};
+    use warpspec_lir::ir::{ArenaFn, Int as Width};
+
+    struct Queue {
+        arena: Arc<Arena>,
+        next: Vec<Value>,
+    }
+    impl Sink for Queue {
+        fn generated(&mut self) {}
+        fn overflow(&mut self) {
+            panic!("queue overflow")
+        }
+        fn pruned(&mut self, _: u32) {
+            panic!("unexpected pruning")
+        }
+        fn emit(&mut self, s: Value) {
+            self.next.push(s);
+        }
+        fn arena(&mut self, f: ArenaFn, args: &[Value]) -> Result<Value, Error> {
+            self.arena.eval(f, args).map_err(Error::Malformed)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("queue.rs");
+    let spec = "specs/regress/SymQueueGrow.tla";
+    let cfg = "specs/regress/SymQueueGrow.cfg";
+    let report = json(&run(&["check", spec, cfg, "--gpu-report", "--json"]));
+    assert_eq!(report["eligible"], false);
+    assert_eq!(report["blockers"][0]["kind"], "interned_handle");
+    let gen_out = crate::harness::gen_cmd()
+        .args([spec, cfg, arg(&output)])
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success(), "{gen_out:?}");
+    let module = warpspec_lir::lower(&std::fs::read_to_string(output).unwrap()).unwrap();
+    for dialect in [warpspec_lir::Dialect::Msl, warpspec_lir::Dialect::Cuda] {
+        let blocker = warpspec_lir::lower_module(module.clone(), "queue", dialect)
+            .err()
+            .expect("CPU-only arena");
+        assert!(blocker.reason.contains("arena"), "{blocker:?}");
+    }
+    let it = Interp::new(&module).unwrap();
+    let state = |h: u64| Value::Array(vec![Value::int(Width::U64, i128::from(h))]);
+    for order in [["p1", "p2"], ["p2", "p1"]] {
+        let mut queue = Queue {
+            arena: Arena::new(module.intern.as_ref().unwrap()),
+            next: vec![],
+        };
+        let item = |n: &str| {
+            let p = Model(n.into());
+            Seq(vec![Seq(vec![Seq(vec![Record(vec![
+                ("who".into(), Set(vec![p.clone()])),
+                (
+                    "payload".into(),
+                    Func(vec![(p, Seq(vec![Int(0), Bool(false)]))]),
+                ),
+            ])])])])
+        };
+        let intern = |n| u64::from(queue.arena.get().intern(&item(n)).unwrap().raw());
+        assert!(intern(order[0]) < intern(order[1]));
+        let least = state(intern("p1"));
+        let mut frontier = vec![state(module.meta.init[0])];
+        let mut seen = Vec::new();
+        let mut generated = 0;
+        while let Some(s) = frontier.pop() {
+            generated += 1;
+            let key = it
+                .call("canon", &mut [s.clone()], Some(&mut queue))
+                .unwrap();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            it.call("successors", &mut [s], Some(&mut queue)).unwrap();
+            frontier.append(&mut queue.next);
+        }
+        assert_eq!((seen.len(), generated), (4, 8));
+        assert_eq!(seen[1], least);
+    }
 }

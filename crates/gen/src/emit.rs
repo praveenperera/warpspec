@@ -746,20 +746,23 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         stop(&mut o, &stops_fp);
         prune(&mut o, &fp_cons);
     }
+    let check_orbit = m.canon.is_some() && !m.interned.is_empty();
+    stop(&mut o, &ovf);
+    if !fault || rt_constraint || check_orbit {
+        for (w, off, width, raw) in &sl.writes {
+            let mask = crate::stage::mask(*width) << off;
+            writeln!(
+                o,
+                "{ind}    t[{w}] = (t[{w}] & !{mask:#x}) | ({raw} << {off});"
+            )
+            .unwrap();
+        }
+    }
     if fault {
-        stop(&mut o, &ovf);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
         // encoding check that passed lets them; deferred fingerprint checks run only after the
         // runtime CONSTRAINT keeps the successor
         if rt_constraint {
-            for (w, off, width, raw) in &sl.writes {
-                let mask = crate::stage::mask(*width) << off;
-                writeln!(
-                    o,
-                    "{ind}    t[{w}] = (t[{w}] & !{mask:#x}) | ({raw} << {off});"
-                )
-                .unwrap();
-            }
             writeln!(
                 o,
                 "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_CONSTRAINT; }}"
@@ -767,6 +770,13 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             .unwrap();
             stop(&mut o, &stops_fp);
             prune(&mut o, &fp_cons);
+        }
+        if check_orbit {
+            writeln!(
+                o,
+                "{ind}    let sf = sym_fault(t); if sf != 0 {{ break 'b sf; }}"
+            )
+            .unwrap();
         }
         // an error the VIEW raises is told apart from an overflow only by the run that stops
         // on it, so it stays an overflow, as does a CONSTRAINT check that holds again here
@@ -776,15 +786,6 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             write!(o, "{ind}    0\n{ind}}}").unwrap();
         }
         return o;
-    }
-    stop(&mut o, &ovf);
-    for (w, off, width, raw) in &sl.writes {
-        let mask = crate::stage::mask(*width) << off;
-        writeln!(
-            o,
-            "{ind}    t[{w}] = (t[{w}] & !{mask:#x}) | ({raw} << {off});"
-        )
-        .unwrap();
     }
     if let Some(r) = &m.rt
         && r.constraint.is_some()
@@ -809,6 +810,10 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
     // the view's checks name no site
     let shift = warpspec_abi::COUNT_SHIFT;
+    if check_orbit {
+        let site = crate::stage::GENERATED_SITE;
+        writeln!(o, "{ind}    let sf = sym_fault(t); if sf != 0 {{ t[0] = if sf == FAULT_OVERFLOW {{ NO_SITE }} else {{ {site} }}; break 'b ({kc} << {shift}) | OVERFLOW; }}").unwrap();
+    }
     if m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
         writeln!(
             o,

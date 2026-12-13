@@ -1009,25 +1009,6 @@ fn compile_staged(
                 let mut gens = Vec::new();
                 g.sym_gens(&None, &d.body, &mut gens)
                     .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
-                // For `Ty::Dyn` variables under non-trivial SYMMETRY, verify their `TypeOK`
-                // set (closed under the symmetry group) is pairwise comparable in TLC so
-                // `canon` never silently orders incomparable arena handles
-                if !args.dyn_vars.is_empty() {
-                    let dyn_group = sym::group(&gens).map_err(e)?;
-                    for v in args.dyn_vars.keys() {
-                        let ok = inv_conj.iter().any(|(a, env)| {
-                            !matches!(a, Ast::Bin("=", ..))
-                                && type_set(&g, env, v, a).is_some_and(|s| {
-                                    <stage::Gen>::cv_set_comparable_under(&s, &dyn_group)
-                                })
-                        });
-                        if !ok {
-                            bail!(
-                                "{v}: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
-                            );
-                        }
-                    }
-                }
                 let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
                 notes.push(match c.walk {
                     sym::Walk::Whole { order } => format!(
@@ -2590,7 +2571,11 @@ fn compile_staged(
     }
     let layout = g.layout.take().unwrap();
     let intern = if layout.uses_arena() {
-        Some(g.seeds.take().prelude())
+        let seed = g.seeds.take().prelude();
+        if canon.is_some() && layout.vars.iter().any(|(_, l)| l.holds_dyn()) {
+            sym::check_initial(&layout, &init, &seed, &sym_gens).map_err(e)?;
+        }
+        Some(seed)
     } else {
         None
     };
