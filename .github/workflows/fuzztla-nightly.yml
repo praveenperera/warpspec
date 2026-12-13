@@ -9,7 +9,7 @@
 #   4. cargo xtask fuzz diff: generated specs (records, variant records, sequences, functions
 #      and EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative values,
 #      CONSTRAINT and ACTION_CONSTRAINT) plus every adversarial template family (override,
-#      symmetry, hostile-text, multiplicity, runtime-set-tuple, lazy-function,
+#      module-overrides, symmetry, hostile-text, multiplicity, runtime-set-tuple, lazy-function,
 #      infinite-compare, subseq, temporal, tlcget-key, runtime-class-set), each checked by
 #      TLC and by warpspec's CPU search modes and Cranelift JIT backend against its rustc
 #      runner. Every mismatch is minimized into a reproducer (module, cfg and repro.json)
@@ -152,6 +152,7 @@ jobs:
       matrix:
         template:
           - override
+          - module-overrides
           - symmetry
           - hostile-text
           - multiplicity
