@@ -129,7 +129,8 @@ impl Template {
             | Template::Subseq
             | Template::Temporal
             | Template::TlcgetKey
-            | Template::RuntimeClassSet | Template::SetQuantifier => &[],
+            | Template::RuntimeClassSet
+            | Template::SetQuantifier => &[],
         }
     }
 
@@ -1303,16 +1304,30 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
 
 /// The first bound advances before the second, so swapping them changes which event wins
 fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
-    let (width, storage) = if rng.chance(1, 2) { (200, "packed") } else { (10000, "sparse") };
+    let (width, storage) = if rng.chance(1, 2) {
+        (200, "packed")
+    } else {
+        (10000, "sparse")
+    };
     let k = rng.range(65, 150);
-    let (first, second, order) = if rng.chance(1, 2) { ("x", "y", "decide_first") } else { ("y", "x", "fault_first") };
-    let (op, decision, test) = if rng.chance(1, 2) { ("A", "FALSE", "0") } else { ("E", "TRUE", "1") };
-    let body = format!(r"VARIABLE s
+    let (first, second, order) = if rng.chance(1, 2) {
+        ("x", "y", "decide_first")
+    } else {
+        ("y", "x", "fault_first")
+    };
+    let (op, decision, test) = if rng.chance(1, 2) {
+        ("A", "FALSE", "0")
+    } else {
+        ("E", "TRUE", "1")
+    };
+    let body = format!(
+        r"VARIABLE s
 Init == s = {{1, {k}, 199}}
 Next == UNCHANGED s
 TypeOK == s \subseteq 1..{width}
 Inv == \{op} x, y \in s : IF {first} = {k} THEN {decision} ELSE 1 \div ({k} - {second}) = {test}
-");
+"
+    );
     TextSpec {
         module: wrap("", &body),
         cfg: cfg(&[], &["TypeOK".into(), "Inv".into()], "", true),
@@ -1793,7 +1808,10 @@ mod tests {
                     "init",
                 ][..],
             ),
-            (Template::SetQuantifier, &["packed", "sparse", "decide_first", "fault_first"][..]),
+            (
+                Template::SetQuantifier,
+                &["packed", "sparse", "decide_first", "fault_first"][..],
+            ),
             (
                 Template::RuntimeClassSet,
                 &[
