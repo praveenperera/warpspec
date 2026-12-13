@@ -16,5 +16,6 @@ pub mod publish;
 pub mod scan;
 pub mod submit;
 pub mod tlc;
+pub mod tlc_cache;
 pub mod util;
 pub mod verify;

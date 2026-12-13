@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 
 use super::tlc_suite::{self, Model, Run};
 use crate::fuzz::adapter::{generator_crashed, init_outside_encoding};
-use crate::util::{Waited, absolute, capture, capture_now};
+use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, Reads, TlcCache};
+use crate::util::{Waited, absolute, capture};
 
 /// Subpath of the `pstack` statechart corpus inside a `pstack` checkout
 const PSTACK_CORPUS_SUBPATH: &str = "skills/statechart/scripts/test/corpus";
@@ -91,11 +92,14 @@ pub struct ConformanceOpts {
     pub community_modules_dir: Option<PathBuf>,
     pub warpspec: PathBuf,
     pub cache_dir: Option<PathBuf>,
+    /// Ignored: TLC runs go through the shared oracle cache ([`crate::tlc_cache`]), which
+    /// `WARPSPEC_TLC_CACHE_DIR` places
     pub tlc_cache: PathBuf,
     pub jobs: usize,
     pub threads: usize,
     pub timeout: Duration,
     pub only: Vec<String>,
+    /// Run TLC on every model and replace its stored run, as `WARPSPEC_TLC_NO_CACHE=1` does
     pub no_cache: bool,
     pub out_dir: PathBuf,
     pub json_out: PathBuf,
@@ -608,7 +612,6 @@ pub fn run(opts: &ConformanceOpts) -> Result<ConformanceReport> {
     // Resolve paths to absolute before child processes switch `current_dir` into each model dir.
     let jar = absolute(&opts.jar)?;
     let warpspec = absolute(&opts.warpspec)?;
-    let tlc_cache = absolute(&opts.tlc_cache)?;
     let out_dir = absolute(&opts.out_dir)?;
     let json_out = absolute(&opts.json_out)?;
     let markdown_out = absolute(&opts.markdown_out)?;
@@ -627,7 +630,12 @@ pub fn run(opts: &ConformanceOpts) -> Result<ConformanceReport> {
         bail!("{} is missing; build warpspec first", warpspec.display());
     }
 
-    fs::create_dir_all(&tlc_cache)?;
+    let cache = TlcCache::from_env()?;
+    let cache = if opts.no_cache {
+        cache.with_reads(Reads::Refresh)
+    } else {
+        cache
+    };
     fs::create_dir_all(&out_dir)?;
 
     let deps_jar = jar.with_file_name("CommunityModules-deps.jar");
@@ -648,7 +656,7 @@ pub fn run(opts: &ConformanceOpts) -> Result<ConformanceReport> {
                 .or(community_modules_dir.as_deref()),
             &warpspec,
             cache_dir.as_deref(),
-            &tlc_cache,
+            &cache,
         )?;
         overall_totals.add(&report.totals);
         suite_reports.push(report);
@@ -705,7 +713,7 @@ fn run_suite(
     community_modules_dir: Option<&Path>,
     warpspec: &Path,
     cache_dir: Option<&Path>,
-    tlc_cache: &Path,
+    cache: &TlcCache,
 ) -> Result<SuiteReport> {
     let mut models = suite.models.clone();
     let unpaired = &suite.unpaired;
@@ -743,10 +751,8 @@ fn run_suite(
         community_modules_dir,
         suite_root: &suite.root,
         env: &suite.env,
-        toolchain: toolchain_digest(jar, deps_jar, community_modules_dir, &suite.root)?,
-        cache: tlc_cache,
+        cache,
         meta: &meta,
-        no_cache: opts.no_cache,
         timeout: opts.timeout,
     };
 
@@ -908,7 +914,7 @@ const TLC_FLAGS: [&str; 7] = [
 
 /// The variables TLC and warpspec both inherit; every other one is cleared, so a spec
 /// reading its environment (`IOEnv`) sees the same names and values under both checkers:
-/// these, [`FIXED_ENV`], and the suite's own, which the cache key holds. The Java ones let
+/// these, [`FIXED_ENV`], and the suite's own, which the TLC cache key holds. The Java ones let
 /// TLC start and the Rust ones let warpspec find its toolchain
 const MODEL_ENV: [&str; 10] = [
     "PATH",
@@ -950,19 +956,9 @@ struct TlcOracle<'a> {
     community_modules_dir: Option<&'a Path>,
     suite_root: &'a Path,
     env: &'a [(String, String)],
-    toolchain: String,
-    cache: &'a Path,
+    cache: &'a TlcCache,
     meta: &'a Path,
-    no_cache: bool,
     timeout: Duration,
-}
-
-/// TLC's exit status and output as it printed them. The cache keeps these rather than
-/// the parsed [`RunSummary`], so a fix to [`parse_tlc_run`] applies to cached runs too
-#[derive(Serialize, Deserialize)]
-struct TlcCapture {
-    exit: i32,
-    output: String,
 }
 
 impl TlcOracle<'_> {
@@ -970,219 +966,81 @@ impl TlcOracle<'_> {
         self.run_with_symmetry(sm, true)
     }
 
-    fn run_with_symmetry(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<RunSummary> {
+    /// The TLC run for `sm`: the suite's Java overrides on the classpath, the model's
+    /// directories then the CommunityModules as `-DTLA-Library`, and only [`model_vars`]
+    /// in its environment
+    fn invocation(&self, sm: &SuiteModel, with_symmetry: bool) -> OracleInvocation {
         let m = &sm.model;
-        let key = self.key(sm, with_symmetry)?;
-        let cached = self.cache.join(format!("{key}.json"));
-        if !self.no_cache
-            && let Ok(text) = fs::read_to_string(&cached)
-            && let Ok(TlcCapture { exit, output }) = serde_json::from_str(&text)
-            && let run @ RunSummary::Done { .. } = parse_tlc_run(exit, &output)
-        {
-            return Ok(run);
+        let mut jvm: Vec<String> = JVM.iter().map(|a| (*a).to_owned()).collect();
+        if !with_symmetry {
+            jvm.push("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true".to_owned());
         }
-
-        let mut cp_entries: Vec<&Path> = vec![self.jar];
-        if let Some(deps) = self.deps_jar {
-            cp_entries.push(deps);
-        }
-        cp_entries.push(self.suite_root);
-        let classpath = std::env::join_paths(cp_entries)
-            .wrap_err("a classpath entry holds the path separator")?;
-
         let name_hash = hex(&Sha256::digest(m.name.as_bytes()));
-        let metadir = self.meta.join(format!(
-            "{}-{}",
-            &name_hash[..16],
-            if with_symmetry { "sym" } else { "nosym" }
-        ));
-        let mut cmd = Command::new("java");
-        model_env(&mut cmd, self.env).current_dir(&m.dir).args(JVM);
-        if !with_symmetry {
-            cmd.arg("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true");
+        OracleInvocation {
+            jvm,
+            library: sm
+                .lib
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(self.community_modules_dir.filter(|cm| cm.is_dir()))
+                .map(Path::to_path_buf)
+                .collect(),
+            classpath: std::iter::once(self.jar)
+                .chain(self.deps_jar)
+                .chain(std::iter::once(self.suite_root))
+                .map(Path::to_path_buf)
+                .collect(),
+            tlc: TLC_FLAGS.iter().map(|a| (*a).to_owned()).collect(),
+            metadir: Some(self.meta.join(format!(
+                "{}-{}",
+                &name_hash[..16],
+                if with_symmetry { "sym" } else { "nosym" }
+            ))),
+            config: PathBuf::from(&m.cfg),
+            dir: m.dir.clone(),
+            spec: m.spec.clone(),
+            env: ModelEnv::Exactly(model_vars(self.env)),
+            outputs: Vec::new(),
         }
-        let library: Vec<&Path> = sm
-            .lib
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(self.community_modules_dir.filter(|cm| cm.is_dir()))
-            .collect();
-        if !library.is_empty() {
-            let joined = std::env::join_paths(library)
-                .wrap_err("a library directory holds the path separator")?;
-            let mut arg = std::ffi::OsString::from("-DTLA-Library=");
-            arg.push(joined);
-            cmd.arg(arg);
-        }
-        cmd.arg("-cp")
-            .arg(&classpath)
-            .arg("tlc2.TLC")
-            .args(TLC_FLAGS)
-            .arg("-metadir")
-            .arg(&metadir)
-            .arg("-config")
-            .arg(&m.cfg)
-            .arg(&m.spec);
-
-        let waited = capture(&mut cmd, Some(self.timeout))?;
-        let _ = fs::remove_dir_all(&metadir);
-        let Waited::Done(c) = waited else {
-            return Ok(RunSummary::Timeout);
-        };
-        let capture = TlcCapture {
-            exit: c.status.code().unwrap_or(-1),
-            output: c.both(),
-        };
-        let run = parse_tlc_run(capture.exit, &capture.output);
-        if matches!(run, RunSummary::Done { .. }) {
-            let _ = fs::write(&cached, serde_json::to_string(&capture)?);
-        }
-        Ok(run)
     }
 
-    fn key(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<String> {
-        let m = &sm.model;
-        let mut hash = Sha256::new();
-        let mut field = |bytes: &[u8]| {
-            hash.update(bytes);
-            hash.update([0]);
-        };
-        field(b"conformance-v4");
-        if !with_symmetry {
-            field(b"nosymmetry");
-        }
-        field(self.toolchain.as_bytes());
-        for a in JVM {
-            field(a.as_bytes());
-        }
-        for a in TLC_FLAGS {
-            field(a.as_bytes());
-        }
-        field(m.name.as_bytes());
-        field(m.spec.as_bytes());
-        field(m.cfg.as_bytes());
-        // a cfg written outside the model's directory is hashed here, not with its files
-        field(&fs::read(m.dir.join(&m.cfg)).unwrap_or_default());
-        for lib in &sm.lib {
-            field(lib.as_os_str().as_encoded_bytes());
-            if lib.is_dir() {
-                let mut tree = Sha256::new();
-                hash_tree_with_ext(&mut tree, lib, "tla")?;
-                field(&tree.finalize());
-            }
-        }
-        // a spec reads every variable through IOEnv, PATH included, and an unset one differs
-        // from an empty one, so the key holds the environment exactly as TLC gets it
-        for (k, v) in model_vars(self.env) {
-            field(k.as_encoded_bytes());
-            field(v.as_encoded_bytes());
-        }
-        let mut files: Vec<PathBuf> = fs::read_dir(&m.dir)
-            .wrap_err_with(|| format!("read {}", m.dir.display()))?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<std::io::Result<_>>()?;
-        files.retain(|p| p.is_file());
-        files.sort();
-        for f in files {
-            field(f.file_name().unwrap_or_default().as_encoded_bytes());
-            field(&fs::read(&f).wrap_err_with(|| format!("read {}", f.display()))?);
-        }
-        Ok(hex(&hash.finalize()))
+    /// TLC's summary of `sm`, from the shared oracle cache when it holds this exact run.
+    /// The cache keeps TLC's exit code and output rather than the parsed [`RunSummary`],
+    /// so a fix to [`parse_tlc_run`] applies to stored runs too
+    fn run_with_symmetry(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<RunSummary> {
+        let invocation = self.invocation(sm, with_symmetry);
+        let metadir = invocation.metadir.clone();
+        let served = self.cache.run(
+            &invocation,
+            |mut cmd| {
+                let waited = capture(&mut cmd, Some(self.timeout));
+                if let Some(metadir) = &metadir {
+                    let _ = fs::remove_dir_all(metadir);
+                }
+                Ok(match waited? {
+                    Waited::Done(c) => LiveRun::Exited {
+                        exit_code: c.status.code(),
+                        stdout: c.stdout,
+                        stderr: c.stderr,
+                    },
+                    Waited::TimedOut => LiveRun::TimedOut {
+                        stdout: String::new(),
+                    },
+                })
+            },
+            |out| {
+                matches!(
+                    parse_tlc_run(out.exit_code, &out.both()),
+                    RunSummary::Done { .. }
+                )
+            },
+        )?;
+        Ok(match served.outcome {
+            Outcome::Exited(out) => parse_tlc_run(out.exit_code, &out.both()),
+            Outcome::Killed { stdout, stderr } => parse_tlc_run(-1, &format!("{stdout}{stderr}")),
+            Outcome::TimedOut { .. } => RunSummary::Timeout,
+        })
     }
-}
-
-fn toolchain_digest(
-    jar: &Path,
-    deps_jar: Option<&Path>,
-    community_modules_dir: Option<&Path>,
-    suite_root: &Path,
-) -> Result<String> {
-    let version = capture_now(Command::new("java").arg("-version")).wrap_err("run java")?;
-    if !version.status.success() {
-        bail!("java -version failed: {}", version.both().trim());
-    }
-    toolchain_digest_with_java_version(
-        &version.both(),
-        jar,
-        deps_jar,
-        community_modules_dir,
-        suite_root,
-    )
-}
-
-fn toolchain_digest_with_java_version(
-    java_version: &str,
-    jar: &Path,
-    deps_jar: Option<&Path>,
-    community_modules_dir: Option<&Path>,
-    suite_root: &Path,
-) -> Result<String> {
-    let mut hash = Sha256::new();
-    hash.update(java_version.as_bytes());
-    hash.update([0]);
-    hash.update(Sha256::digest(
-        fs::read(jar).wrap_err_with(|| format!("read {}", jar.display()))?,
-    ));
-    if let Some(deps) = deps_jar {
-        hash.update(b"deps:");
-        hash.update(Sha256::digest(
-            fs::read(deps).wrap_err_with(|| format!("read {}", deps.display()))?,
-        ));
-    }
-    if let Some(cm) = community_modules_dir
-        && cm.is_dir()
-    {
-        hash.update(b"cm:");
-        hash_tree_with_ext(&mut hash, cm, "tla")?;
-    }
-    hash.update(b"classes:");
-    hash_tree_with_ext(&mut hash, suite_root, "class")?;
-    // Java's classpath includes `suite_root`, so editing a shared `.tla` module directly under
-    // `suite_root` can change verdicts of nested models that extend or instantiate it.
-    hash.update(b"root_tla:");
-    let mut root_tlas: Vec<PathBuf> = fs::read_dir(suite_root)
-        .wrap_err_with(|| format!("read {}", suite_root.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "tla"))
-        .collect();
-    root_tlas.sort();
-    for f in root_tlas {
-        hash.update(f.file_name().unwrap_or_default().as_encoded_bytes());
-        hash.update([0]);
-        hash.update(Sha256::digest(
-            fs::read(&f).wrap_err_with(|| format!("read {}", f.display()))?,
-        ));
-    }
-    Ok(hex(&hash.finalize()))
-}
-
-fn hash_tree_with_ext(hash: &mut Sha256, root: &Path, ext: &str) -> Result<()> {
-    let mut files = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        for e in fs::read_dir(&dir).wrap_err_with(|| format!("read {}", dir.display()))? {
-            let p = e?.path();
-            if p.is_dir() {
-                dirs.push(p);
-            } else if p.extension().is_some_and(|e| e == ext) {
-                files.push(p);
-            }
-        }
-    }
-    files.sort();
-    for f in files {
-        hash.update(
-            f.strip_prefix(root)
-                .unwrap_or(&f)
-                .as_os_str()
-                .as_encoded_bytes(),
-        );
-        hash.update([0]);
-        hash.update(Sha256::digest(
-            fs::read(&f).wrap_err_with(|| format!("read {}", f.display()))?,
-        ));
-    }
-    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1680,42 +1538,6 @@ mod tests {
             r#"{"result":"violation","exit_code":12,"violation":{"kind":"invariant","property":"NotTwo"}}"#,
         );
         assert_eq!(classify(&tlc, &mismatch_exit).0, Status::Mismatch);
-    }
-
-    #[test]
-    fn community_modules_edits_invalidate_cache_digest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let jar = tmp.path().join("tla2tools.jar");
-        let suite = tmp.path().join("suite");
-        let cm = tmp.path().join("cm");
-        fs::write(&jar, b"jar-bytes").unwrap();
-        fs::create_dir_all(&suite).unwrap();
-        fs::create_dir_all(&cm).unwrap();
-        fs::write(cm.join("Foo.tla"), "---- MODULE Foo ----\nA == 1\n====\n").unwrap();
-
-        let d1 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
-            .unwrap();
-        fs::write(cm.join("Foo.tla"), "---- MODULE Foo ----\nA == 2\n====\n").unwrap();
-        let d2 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
-            .unwrap();
-        assert_ne!(d1, d2);
-        // Editing a shared `.tla` module directly under `suite_root` also invalidates the digest
-        fs::write(
-            suite.join("Shared.tla"),
-            "---- MODULE Shared ----\nX == 1\n====\n",
-        )
-        .unwrap();
-        let d3 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
-            .unwrap();
-        assert_ne!(d2, d3);
-        fs::write(
-            suite.join("Shared.tla"),
-            "---- MODULE Shared ----\nX == 2\n====\n",
-        )
-        .unwrap();
-        let d4 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
-            .unwrap();
-        assert_ne!(d3, d4);
     }
 
     #[test]

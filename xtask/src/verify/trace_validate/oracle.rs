@@ -27,7 +27,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -36,6 +35,7 @@ use regex::Regex;
 use super::cfg::{Behavior, TlcCfg};
 use super::report::{Action, Closing, Lasso, SafetyTrace, Search, State, Step, Witness};
 use super::spec::{Clause, ClauseKind, SpecInfo};
+use crate::tlc_cache::{LiveRun, ModelEnv, OracleInvocation, Outcome, TlcCache};
 use crate::util::{Waited, capture};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
 
@@ -58,6 +58,8 @@ pub struct Oracle {
     pub modules: Vec<PathBuf>,
     /// One TLC run's limit
     pub timeout: Duration,
+    /// Where finished TLC runs are kept, so a rerun on unchanged inputs skips TLC
+    cache: TlcCache,
 }
 
 impl Oracle {
@@ -85,6 +87,7 @@ impl Oracle {
             modules: library.clone(),
             library,
             timeout,
+            cache: TlcCache::from_env().map_err(|e| format!("{e:#}"))?,
         })
     }
 
@@ -256,37 +259,47 @@ impl Oracle {
             .map_err(|e| format!("writing the wrapper config: {e}"))?;
         let spec_dir = std::path::absolute(model.dir())
             .map_err(|e| format!("resolving {}: {e}", model.dir().display()))?;
-        let library: Vec<String> = std::iter::once(&spec_dir)
-            .chain(&self.library)
-            .map(|p| p.display().to_string())
-            .collect();
-        let classpath: Vec<String> = self
-            .classpath
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        let mut cmd = Command::new("java");
-        cmd.arg(format!("-DTLA-Library={}", library.join(":")))
-            .args(["-XX:+UseParallelGC", "-Xmx1g", "-cp", &classpath.join(":")])
-            .args([
-                "tlc2.TLC", "-workers", "1",
-                // warnings stay on: -nowarning also switches TLC's successor walk once
-                // every variable is assigned, away from the default warpspec matches
-                "-cleanup", "-noTE",
-            ])
-            .arg("-metadir")
-            .arg(dir.join("meta"))
-            .args([
-                "-config",
-                &format!("{MODULE}.cfg"),
-                &format!("{MODULE}.tla"),
-            ])
-            .current_dir(dir);
-        let out = match capture(&mut cmd, Some(self.timeout))
-            .map_err(|e| format!("starting java: {e}"))?
-        {
-            Waited::Done(c) => c.both(),
-            Waited::TimedOut => {
+        let invocation = OracleInvocation {
+            jvm: vec!["-XX:+UseParallelGC".to_owned(), "-Xmx1g".to_owned()],
+            library: std::iter::once(spec_dir)
+                .chain(self.library.iter().cloned())
+                .collect(),
+            classpath: self.classpath.clone(),
+            // warnings stay on: -nowarning also switches TLC's successor walk once every
+            // variable is assigned, away from the default warpspec matches
+            tlc: ["-workers", "1", "-cleanup", "-noTE"]
+                .map(str::to_owned)
+                .to_vec(),
+            metadir: Some(dir.join("meta")),
+            config: PathBuf::from(format!("{MODULE}.cfg")),
+            dir: dir.to_path_buf(),
+            spec: format!("{MODULE}.tla"),
+            env: ModelEnv::Inherited,
+            outputs: Vec::new(),
+        };
+        let served = self
+            .cache
+            .run(
+                &invocation,
+                |mut cmd| {
+                    Ok(match capture(&mut cmd, Some(self.timeout))? {
+                        Waited::Done(c) => LiveRun::Exited {
+                            exit_code: c.status.code(),
+                            stdout: c.stdout,
+                            stderr: c.stderr,
+                        },
+                        Waited::TimedOut => LiveRun::TimedOut {
+                            stdout: String::new(),
+                        },
+                    })
+                },
+                |_| true,
+            )
+            .map_err(|e| format!("running TLC: {e:#}"))?;
+        let out = match served.outcome {
+            Outcome::Exited(out) => out.both(),
+            Outcome::Killed { stdout, stderr } => format!("{stdout}{stderr}"),
+            Outcome::TimedOut { .. } => {
                 return Err(format!(
                     "TLC ran past {} s ({})",
                     self.timeout.as_secs(),

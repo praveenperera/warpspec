@@ -22,6 +22,7 @@ use crate::bench::host::{
 };
 use crate::bench::tlamc::{self, TlamcRun};
 use crate::scan::Manifest;
+use crate::tlc_cache::{self, LiveRun, ModelEnv, OracleInvocation, Outcome, TlcCache};
 
 #[derive(Debug, Subcommand)]
 pub enum TlcCommand {
@@ -446,6 +447,8 @@ struct OracleSettings {
     jobs: NonZeroUsize,
     timeout: u64,
     heap: String,
+    /// The shared store of finished TLC runs ([`crate::tlc_cache`])
+    cache: TlcCache,
 }
 
 impl OracleArgs {
@@ -457,6 +460,7 @@ impl OracleArgs {
             timeout: host::flag_or_env(self.timeout, "ORACLE_TIMEOUT")?.unwrap_or(3600),
             heap: host::flag_or_env(self.heap.clone(), "ORACLE_HEAP")?
                 .unwrap_or_else(|| "6g".to_owned()),
+            cache: TlcCache::from_env()?,
         })
     }
 }
@@ -642,45 +646,44 @@ fn oracle_run(
 
     let spec = examples.join(&model.spec);
     let tools = root.join("tools");
-    let mut argv = vec![
-        "java".to_owned(),
+    let mut jvm = vec![
         "-XX:+UseParallelGC".to_owned(),
         format!("-Xmx{}", args.heap),
     ];
     if model.action_composition {
-        argv.push("-Dtlc2.tool.impl.Tool.cdot=true".to_owned());
+        jvm.push("-Dtlc2.tool.impl.Tool.cdot=true".to_owned());
     }
-
-    argv.extend([
-        "-cp".to_owned(),
-        format!(
-            "{}:{}:{}",
-            tools.join("tla2tools.jar").display(),
-            tools.join("CommunityModules-deps.jar").display(),
-            tools.join("tlapm-lib").display()
-        ),
-        "tlc2.TLC".to_owned(),
-        "-workers".to_owned(),
-        "1".to_owned(),
-        "-config".to_owned(),
-        examples.join(&model.cfg).display().to_string(),
+    let invocation = OracleInvocation {
+        jvm,
+        library: Vec::new(),
+        classpath: vec![
+            tools.join("tla2tools.jar"),
+            tools.join("CommunityModules-deps.jar"),
+            tools.join("tlapm-lib"),
+        ],
         // warnings stay on: -nowarning also switches TLC's successor walk once every
         // variable is assigned, away from the default warpspec matches
-        "-cleanup".to_owned(),
-        "-metadir".to_owned(),
-        format!("/var/tmp/tlc-oracle/{slug}"),
-        spec_file_name(&spec).to_string_lossy().into_owned(),
-    ]);
-
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]).current_dir(spec_dir(&spec));
-    let text = match run_with_limit(cmd, Duration::from_secs(args.timeout))? {
-        Limited::Finished { stdout, stderr } => universal_newlines(&format!("{stdout}{stderr}")),
-        Limited::TimedOut { stdout } => {
-            format!("{stdout}\nORACLE TIMEOUT after {} s\n", args.timeout)
-        }
+        tlc: ["-workers", "1", "-cleanup"].map(str::to_owned).to_vec(),
+        metadir: Some(PathBuf::from(format!("/var/tmp/tlc-oracle/{slug}"))),
+        config: examples.join(&model.cfg),
+        dir: spec_dir(&spec).to_path_buf(),
+        spec: spec_file_name(&spec).to_string_lossy().into_owned(),
+        env: ModelEnv::Inherited,
+        outputs: Vec::new(),
     };
-    fs::write(&log, format!("# {}\n{text}", argv.join(" ")))
+    let command = tlc_cache::command_line(&invocation.command()?);
+    let timeout = args.timeout;
+    let served = args.cache.run(
+        &invocation,
+        |cmd| run_with_limit(cmd, Duration::from_secs(timeout)),
+        |out| OracleLog::classify(&universal_newlines(&out.both())) == OracleLog::Finished,
+    )?;
+    let text = match served.outcome {
+        Outcome::Exited(out) => universal_newlines(&out.both()),
+        Outcome::Killed { stdout, stderr } => universal_newlines(&format!("{stdout}{stderr}")),
+        Outcome::TimedOut { stdout } => format!("{stdout}\nORACLE TIMEOUT after {timeout} s\n"),
+    };
+    fs::write(&log, format!("# {command}\n{text}"))
         .wrap_err_with(|| format!("could not write {}", log.display()))?;
     Ok(format!(
         "{}: {}",
@@ -694,14 +697,9 @@ fn universal_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// A child's captured output, whole or cut off at the time limit
-enum Limited {
-    Finished { stdout: String, stderr: String },
-    TimedOut { stdout: String },
-}
-
-/// Runs `cmd` with captured output, killing it once `limit` passes
-fn run_with_limit(mut cmd: Command, limit: Duration) -> Result<Limited> {
+/// Runs `cmd` with captured output, killing it once `limit` passes; a run cut off keeps
+/// the standard output it printed
+fn run_with_limit(mut cmd: Command, limit: Duration) -> Result<LiveRun> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -720,15 +718,15 @@ fn run_with_limit(mut cmd: Command, limit: Duration) -> Result<Limited> {
             let mut buf = Vec::new();
             stderr_pipe.read_to_end(&mut buf).map(|_| buf)
         });
-        let timed_out = loop {
-            if child.try_wait()?.is_some() {
-                break false;
+        let exited = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
             }
 
             if Instant::now() >= deadline {
                 child.kill()?;
                 child.wait()?;
-                break true;
+                break None;
             }
 
             thread::sleep(Duration::from_millis(200));
@@ -742,10 +740,13 @@ fn run_with_limit(mut cmd: Command, limit: Duration) -> Result<Limited> {
         };
         let stdout = join(stdout)?;
         let stderr = join(stderr)?;
-        Ok(if timed_out {
-            Limited::TimedOut { stdout }
-        } else {
-            Limited::Finished { stdout, stderr }
+        Ok(match exited {
+            Some(status) => LiveRun::Exited {
+                exit_code: status.code(),
+                stdout,
+                stderr,
+            },
+            None => LiveRun::TimedOut { stdout },
         })
     })
 }
