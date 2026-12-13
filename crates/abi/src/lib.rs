@@ -4,7 +4,8 @@
 //! Every packed bit-layout (`(count << 2) | outcome`), fault code, invariant code, search
 //! error bit, overflow site sentinel, stop reason, and MSL/CUDA/PTX constant definition lives
 //! here once so no two subsystems can silently drift, as does TLC's check order for each search
-//! mode ([`check_order`]), which every engine's checks follow.
+//! mode ([`check_order`]), which every engine's checks follow, and when TLC recovers a
+//! counterexample trace and when a run must stop unresolved instead ([`trace_recovery`]).
 
 #![no_std]
 
@@ -17,6 +18,7 @@ pub mod fault;
 pub mod hash;
 pub mod packed;
 pub mod stop;
+pub mod trace_recovery;
 
 pub use check_order::{InitPropCheck, check_init_props};
 pub use fault::{
@@ -41,6 +43,12 @@ pub use packed::{
 pub use stop::{
     CapacityKind, CheckerCauseKind, GENERATION_STOP_HINT, GenHintKind, RaisedOn, StopKind,
     StopReason, TemporalFailureKind, UNSETTLED_DFID_ORDER, UNSETTLED_REPLAY,
+};
+pub use trace_recovery::{
+    DiagnosticFormatOutcome, FinalActionRebuild, RecoveryContext, RecoveryFailureKind,
+    RecoveryObservation, RecoveryPlan, RecoveryVisibility, SearchContinuation, StateSource,
+    StorageMode, TraceDisplayPolicy, TraceRecoveryOutcome, UnresolvedRecoveryReason,
+    decide_recovery_outcome, gate_continue_emission, plan_trace_recovery, trace_emission,
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).
