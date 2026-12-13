@@ -298,6 +298,83 @@ Spec == Write /\ Init /\ [][Next]_x"
     }
 }
 
+/// The original definition can keep its default, but a substituted reference reads
+/// the register after the assumption writes it
+#[test]
+fn substitutions_read_the_current_register() {
+    for (decl, subst, read, exit) in [
+        ("CONSTANT C", "C <- D", "C = 5", 0),
+        ("CONSTANT C", "C <- D", "C = 0", 10),
+        ("F == 0", "F <- D", "F = 5", 0),
+    ] {
+        let body = format!(
+            "{decl}\nD == TLCGetOrDefault(\"s:k\", 0)\nASSUME TLCSet(\"s:k\", 5)\nASSUME {read}"
+        );
+        let cfg = format!("CONSTANT {subst}\n{NO_INV_CFG}");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let v = register_case(backend, &body, &cfg, exit);
+            if exit == 0 {
+                assert_eq!(counts(&v), (1, 2, 1), "{v}");
+            } else {
+                assert_eq!(v["error"]["kind"], "assumption", "{v}");
+                assert!(v["trace"].is_null(), "{v}");
+            }
+        }
+    }
+    let body = r#"CONSTANT C
+D == TLCGetOrDefault("s:k", 0)
+ASSUME TLCSet("s:k", 5)
+Inv == x = 0 /\ C = 5"#;
+    let cfg = format!("CONSTANT C <- D\n{INV_CFG}");
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        if matches!(backend, AUTO_COLD | "interp") {
+            let v = register_case(backend, body, &cfg, 0);
+            assert_eq!(counts(&v), (1, 2, 1), "{v}");
+        } else {
+            let v = register_case(backend, body, &cfg, 1);
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+            assert!(v["trace"].is_null(), "{v}");
+        }
+    }
+}
+
+/// A replacement runs its body even if its own slot has already stored a draw
+#[test]
+fn the_last_replacement_draw_is_kept() {
+    let draw = "G == RandomElement(1..1000000)";
+    for (defs, expected) in [
+        (format!("{draw}\nF == 1"), "749170"),
+        (format!("F == 1\n{draw}"), "730700"),
+        (
+            "A == RandomElement(1..1000000)\nG == A\nF == 1".into(),
+            "730700",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tla = register_spec(&format!("{defs}\nASSUME PrintT(G)"));
+        write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            &format!("CONSTANT F <- G\n{NO_INV_CFG}"),
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, text) = tlc(dir.path(), backend, &["-seed", "7", "M"]);
+            assert_eq!(code, Some(0), "{backend}: {text}");
+            assert!(
+                text.lines().any(|line| line == expected),
+                "{backend}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 1 distinct states found, 0 states left on queue."
+                ),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// TLC draws the constant `C` once at startup and the search reads that draw, so whichever
 /// it is, `Inv` holds (exit 0, 2 distinct, 3 generated)
 #[test]

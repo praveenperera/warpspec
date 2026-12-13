@@ -18276,9 +18276,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// The value of `n`, which the cfg substitutes by `r`
     fn substituted_ident(&self, cx: &mut Cx, n: &str, r: &str) -> R<V> {
-        // a substitution runs the body even when the original named write folded to TRUE
+        // a substitution observes current registers, not a pre-checker default or dropped write
         if let Some(d) = self.defs.get(r).filter(|d| d.params.is_empty())
-            && crate::startup::writes_register(r, self)
+            && crate::startup::accesses_register(r, self)
         {
             return self.ev(cx, &None, &d.body);
         }

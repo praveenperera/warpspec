@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
+use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
@@ -478,13 +479,12 @@ pub(crate) enum StartupDef {
     Lazy,
 }
 
-/// Evaluates startup definition `n` once and records what came of it in
-/// [`Gen::startup_done`], so neither `ALIAS` nor the rest of the startup pass evaluates an
-/// effectful body again. None when `n` is not one the pass evaluates this way (a constant,
-/// a variable, a substituted name, an operator, or one already cached)
-pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str) -> Option<R<Shaped>> {
-    if g.memo.borrow().contains_key(n)
-        || g.startup_done.borrow().contains_key(n)
+/// Evaluates the body selected by this startup slot and records its outcome in
+/// [`Gen::startup_done`]. Direct references reuse that result, but replacement slots
+/// evaluate the target body even when it already has a value
+pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str, slot: DefinitionSlot) -> Option<R<Shaped>> {
+    if (slot == DefinitionSlot::Own
+        && (g.memo.borrow().contains_key(n) || g.startup_done.borrow().contains_key(n)))
         || g.subst.contains_key(n)
         || g.consts.contains_key(n)
         || g.vars.iter().any(|v| v == n)
@@ -499,9 +499,7 @@ pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str) -> Option<R<Shaped>> {
     let before = g.state_reads.get();
     let raised = (cx.raised, cx.unlogged);
     g.builtins.enter(crate::const_eval::FrameKind::Def, n);
-    let was = g.builtins.redraw(g.subst.values().any(|r| r == n));
     let v = g.nested(n, || shaped(g, &mut cx, &None, &d.body, 0, true));
-    g.builtins.redraw(was);
     if v.is_ok() {
         g.promote_unconditional_fn_norms(&cx);
     }
@@ -617,25 +615,11 @@ fn shaped<'a>(
                 Ok(s)
             }
             Some(_) => leaf(cx).map(Shaped::plain),
-            // a definition TLC computed once at startup keeps both its cached value and its
-            // record field order without re-evaluating its body, except while computing a
-            // cfg-substituted definition that redraws what its dependencies drew
+            // a replacement reruns only its own body, not the definitions it reads
             None if g.startup.iter().any(|s| s == n) => {
-                if in_startup
-                    && g.builtins.redrawing()
-                    && (g.builtins.drew(n) || g.builtins.draws_via(n))
-                    && let Some(def) = g.defs.get(n).copied()
-                    && def.params.is_empty()
-                {
-                    let name = g.builtins.redraw_name(n);
-                    g.builtins.enter(crate::const_eval::FrameKind::Def, &name);
-                    let v = shaped(g, cx, &None, &def.body, d, true);
-                    g.builtins.leave(v.is_ok(), &name)?;
-                    return v;
-                }
                 // one the pass reaches first through this use is evaluated here, once
                 let first = if in_startup {
-                    eval_one_startup(g, n)
+                    eval_one_startup(g, n, DefinitionSlot::Own)
                 } else {
                     None
                 };

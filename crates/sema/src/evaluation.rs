@@ -3,6 +3,26 @@
 use crate::Level;
 use crate::overrides::{JavaOverride, OverrideEffect};
 
+/// How SpecProcessor resolves a definition in the module's startup walk
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefinitionSlot {
+    /// The name can already hold a value computed at an earlier slot
+    Own,
+    /// A replaced name still points at the target definition, not its saved value
+    Replacement,
+}
+
+impl DefinitionSlot {
+    /// Selects whether lookup returns a stored value or the target's body
+    pub fn of<T: PartialEq>(original: T, target: T) -> Self {
+        if original == target {
+            Self::Own
+        } else {
+            Self::Replacement
+        }
+    }
+}
+
 /// What SpecProcessor retains after a successful evaluation
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Startup {

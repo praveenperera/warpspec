@@ -1780,15 +1780,21 @@ ASSUME Dropped /\ TLCGet("s:k") = 3"#,
         };
     }
     if rng.chance(1, 8) {
-        features.insert("startup_default");
+        let (read, substitutions) = if rng.chance(1, 2) {
+            features.insert("substituted_default");
+            ("F", vec!["F <- A".to_string()])
+        } else {
+            features.insert("startup_default");
+            ("A", vec![])
+        };
         let expected = rng.below(2);
         let body = format!(
-            "VARIABLE x\nE == INSTANCE TLCExt\nA == E!TLCGetOrDefault(1, 0)\n\
-             ASSUME TLCSet(1, 1)\nASSUME A = {expected}\nInit == x = 0\nNext == UNCHANGED x\n"
+            "VARIABLE x\nE == INSTANCE TLCExt\nA == E!TLCGetOrDefault(1, 0)\nF == 0\n\
+             ASSUME TLCSet(1, 1)\nASSUME {read} = {expected}\nInit == x = 0\nNext == UNCHANGED x\n"
         );
         return TextSpec {
             module: wrap("", &body),
-            cfg: cfg(&[], &[], "", false),
+            cfg: cfg(&substitutions, &[], "", false),
             features,
         };
     }
@@ -2732,6 +2738,7 @@ mod tests {
                 &[
                     "post_register",
                     "startup_default",
+                    "substituted_default",
                     "numeric_init_branches",
                     "named_init_branches",
                     "numeric_substitution",

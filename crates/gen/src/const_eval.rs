@@ -851,32 +851,12 @@ impl EffectBuiltins {
         matches!(self.0.borrow().config.seed, Seed::Given(_))
     }
 
-    pub fn redrawing(&self) -> bool {
-        self.0.borrow().redrawing()
-    }
-
-    pub fn drew(&self, def: &str) -> bool {
-        self.0.borrow().drew(def)
-    }
-
-    pub fn draws_via(&self, def: &str) -> bool {
-        self.0.borrow().draws_via(def)
-    }
-
     pub fn enter(&self, kind: FrameKind, name: &str) {
         self.0.borrow_mut().enter(kind, name);
     }
 
     pub fn leave(&self, constant: bool, name: &str) -> R<Leave> {
         self.0.borrow_mut().leave(constant, name)
-    }
-
-    pub fn redraw(&self, on: bool) -> bool {
-        self.0.borrow_mut().redraw(on)
-    }
-
-    pub fn redraw_name(&self, def: &str) -> String {
-        self.0.borrow_mut().redraw_name(def)
     }
 
     pub fn read_def(&self, def: &str) {

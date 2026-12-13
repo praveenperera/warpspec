@@ -877,6 +877,12 @@ fn startup_prints_follow_tlcs_walk() {
             &["\"A\"", "\"B\""][..],
         ),
         (
+            "ReplacementAfter",
+            "G == PrintT(\"G\")\nF == 1\n",
+            "CONSTANT F <- G\n",
+            &["\"G\"", "\"G\""][..],
+        ),
+        (
             "ChainPrint",
             "CONSTANT C\nBB == PrintT(\"B\")\nA == BB\nDD == PrintT(\"D\")\n",
             "CONSTANT C <- A\n",

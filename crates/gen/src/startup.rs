@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_sema::STANDARD_OPS;
-use warpspec_sema::evaluation::Startup as Retention;
+use warpspec_sema::evaluation::{DefinitionSlot, Startup as Retention};
 use warpspec_sema::liveness::{Setup, setup};
 use warpspec_sema::overrides::{JavaOverride as Id, OverrideEffect};
 use warpspec_syntax::lower::{Ast, Def, Module};
@@ -929,14 +929,12 @@ pub(crate) fn run_startup<'a>(
         .filter(|(_, d)| d.params.is_empty())
         .map(|(n, _)| n.clone())
         .collect();
-    // each definition is computed once, as TLC computes it once: one the shaped pass
-    // evaluates keeps its record field order for ALIAS, and is never evaluated again
-    let evaluate = |n: &str, substituting: bool| {
+    let evaluate = |n: &str, slot: Option<DefinitionSlot>| {
         g.builtins.set_startup(true);
-        g.builtins.set_substituting(substituting);
-        // a substitution is computed as TLC computes it, apart from the definition's own place
-        let shaped = !substituting
-            && (g.startup_done.borrow().contains_key(n) || alias::eval_one_startup(g, n).is_some());
+        g.builtins.set_substituting(slot.is_none());
+        let shaped = slot.is_some_and(|slot| {
+            alias::eval_one_startup(g, n, slot).is_some() || g.startup_done.borrow().contains_key(n)
+        });
         let evaluated = if shaped {
             matches!(
                 g.startup_done.borrow().get(n),
@@ -957,14 +955,18 @@ pub(crate) fn run_startup<'a>(
     };
     let run = |steps: &[StartupStep<'_>]| -> Result<()> {
         for step in steps {
-            let (n, compute, substituting) = match *step {
-                StartupStep::Substitute { by } => (by, true, true),
-                StartupStep::Define { name, compute } => (name, compute, false),
+            let (n, compute, slot) = match *step {
+                StartupStep::Substitute { by } => (by, true, None),
+                StartupStep::Define {
+                    name,
+                    compute,
+                    slot,
+                } => (name, compute, Some(slot)),
             };
             // TLC keeps the value of the definition it computes here from now on
             g.startup_pending.borrow_mut().remove(n);
             if compute {
-                evaluate(n, substituting)?;
+                evaluate(n, slot)?;
             }
         }
         Ok(())
@@ -1016,7 +1018,11 @@ enum StartupStep<'a> {
     /// The definition TLC computes in the place of one of a module's own: that one, or the
     /// definition the cfg replaces it by (`F <- G`). `compute` says whether the generator
     /// computes it now, as it prints, draws, touches a file or makes a string
-    Define { name: &'a str, compute: bool },
+    Define {
+        name: &'a str,
+        compute: bool,
+        slot: DefinitionSlot,
+    },
 }
 
 /// TLC's startup over `of`, the modules of `modules` it reaches in turn: for each, the
@@ -1159,7 +1165,11 @@ fn startup_plan<'g>(
                 }
             }
             let compute = !state && (effects || makes_strings(name, g, &mut strings));
-            steps.push(StartupStep::Define { name, compute });
+            steps.push(StartupStep::Define {
+                name,
+                compute,
+                slot: DefinitionSlot::of(d.name.as_str(), name),
+            });
         }
     }
     Ok(steps)
@@ -1320,9 +1330,9 @@ fn reaches_act(
 }
 
 /// Whether a substitution must run its body instead of reading the original folded value
-pub(crate) fn writes_register(n: &str, g: &stage::GenCore) -> bool {
+pub(crate) fn accesses_register(n: &str, g: &stage::GenCore) -> bool {
     reaches_act(n, g, &mut HashMap::new(), |a| {
-        standard_override(a) == Some(Id::TlcSet)
+        standard_override(a).is_some_and(|id| id.operator().effect == OverrideEffect::Registers)
     })
 }
 

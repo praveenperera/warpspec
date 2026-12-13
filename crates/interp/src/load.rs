@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::cfg::cfg_names;
+use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_sema::level::{
     self, AstLevelContext, Global, JavaOp, Level, LevelSemantics, LexScope, ModuleNames, Resolved,
 };
@@ -305,7 +306,7 @@ pub(crate) enum StartupKind {
         op: OpId,
     },
     /// A constant definition, the one the cfg replaces it by where it does
-    Define(OpId),
+    Define(OpId, DefinitionSlot),
 }
 
 /// A conjunct of the SPECIFICATION that names a constant, which TLC evaluates as it reads the
@@ -2451,7 +2452,7 @@ impl<'a> Loader<'a> {
                         startup.eager[e as usize] = true;
                         startup.steps.push(StartupStep {
                             at,
-                            kind: StartupKind::Define(e),
+                            kind: StartupKind::Define(e, DefinitionSlot::of(id as OpId, e)),
                         });
                     }
                 }
@@ -3763,7 +3764,7 @@ impl<'a> Loader<'a> {
         if let Some(root) = self.modules.last() {
             for step in &startup.steps {
                 let id = match &step.kind {
-                    StartupKind::Define(id) | StartupKind::Substitute { op: id, .. } => *id,
+                    StartupKind::Define(id, _) | StartupKind::Substitute { op: id, .. } => *id,
                 };
                 let (om, on) = &self.origins[id as usize];
                 if writes[id as usize] && *om != root.name {
@@ -5710,7 +5711,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|s| match s.kind {
-                StartupKind::Define(id) => Some(prog.ops[id as usize].name.as_str()),
+                StartupKind::Define(id, _) => Some(prog.ops[id as usize].name.as_str()),
                 StartupKind::Substitute { .. } => None,
             })
             .collect();

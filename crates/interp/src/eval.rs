@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use warpspec_abi::effect_gate::{EffectEvent, Observation};
+use warpspec_sema::evaluation::DefinitionSlot;
 
 use crate::check::MemoryLimit;
 use crate::error::{DeferredFault, Fault, R};
@@ -2627,12 +2628,19 @@ impl<'p> Machine<'p> {
         Ok(sets)
     }
 
-    /// Evaluates and caches the domain sets of a constant recursive function definition
-    /// (`OPCODE_rfs`) at startup, matching TLC's `processConstantDefns` behavior of constructing
-    /// a lazy `FcnLambdaValue` with its domain evaluated once while leaving entries unbuilt
-    pub(crate) fn cache_rec_fn_domain(&self, id: OpId) -> R<()> {
+    /// A replaced name resolves to the definition even when its target already holds a value
+    pub(crate) fn compute_startup(&self, id: OpId, slot: DefinitionSlot) -> R<()> {
         let op = &self.prog.ops[id as usize];
-        if !op.startup.get().keeps_domain() || op.rec_dom.borrow().is_some() {
+        if !op.rec_fn {
+            return match slot {
+                DefinitionSlot::Own => self.call_global(id, &[], &None, &Ctx::CONSTANT),
+                DefinitionSlot::Replacement => self.fold_global(id),
+            }
+            .map(|_| ());
+        }
+        if !op.startup.get().keeps_domain()
+            || (slot == DefinitionSlot::Own && op.rec_dom.borrow().is_some())
+        {
             return Ok(());
         }
         let Expr::FuncCons(binds, _) = &op.body else {
@@ -2904,6 +2912,38 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Evaluates the definition body and replaces the stored value only on success
+    fn fold_global(&self, id: OpId) -> R<Value> {
+        let op = &self.prog.ops[id as usize];
+        let ranked = self.prog.interner.ranked();
+        let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
+        // TLC computes every such definition at startup, in their order, and interns a
+        // string one makes then; the startup pass computes each that may make one, so
+        // a new string here is one that pass missed, whose rank may not be TLC's
+        let at = self.startup_at.get();
+        if at.is_none() && self.prog.interner.ranked() != ranked {
+            return Err(Fault::unsupported(format!(
+                "the constant definition {}, which makes a string TLC interns as it computes the definitions at startup",
+                op.name
+            )));
+        }
+        // TLC keeps a definition's value from its own step of startup on; a
+        // substitution or replacement computing it earlier leaves it to be computed
+        // again there
+        if at.is_some_and(|at| !self.prog.startup.keeps(id, at)) {
+            return Ok(v);
+        }
+        if let Value::Lazy(l) = &v
+            && self.shared_repeat(&v)?
+        {
+            self.shared_cups
+                .borrow_mut()
+                .push((l.clone(), op.name.clone()));
+        }
+        *op.memo.borrow_mut() = Some(v.clone());
+        Ok(v)
+    }
+
     pub(crate) fn call_global(
         &self,
         id: OpId,
@@ -2917,33 +2957,7 @@ impl<'p> Machine<'p> {
                 if let Some(v) = &*op.memo.borrow() {
                     return Ok(v.clone());
                 }
-                let ranked = self.prog.interner.ranked();
-                let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
-                // TLC computes every such definition at startup, in their order, and interns a
-                // string one makes then; the startup pass computes each that may make one, so
-                // a new string here is one that pass missed, whose rank may not be TLC's
-                let at = self.startup_at.get();
-                if at.is_none() && self.prog.interner.ranked() != ranked {
-                    return Err(Fault::unsupported(format!(
-                        "the constant definition {}, which makes a string TLC interns as it computes the definitions at startup",
-                        op.name
-                    )));
-                }
-                // TLC keeps a definition's value from its own step of startup on; a
-                // substitution or replacement computing it earlier leaves it to be computed
-                // again there
-                if at.is_some_and(|at| !self.prog.startup.keeps(id, at)) {
-                    return Ok(v);
-                }
-                if let Value::Lazy(l) = &v
-                    && self.shared_repeat(&v)?
-                {
-                    self.shared_cups
-                        .borrow_mut()
-                        .push((l.clone(), op.name.clone()));
-                }
-                *op.memo.borrow_mut() = Some(v.clone());
-                return Ok(v);
+                return self.fold_global(id);
             }
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body

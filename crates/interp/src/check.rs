@@ -18,6 +18,7 @@ use warpspec_abi::trace_recovery::{
     self as tr, EvalErrorSite, ExpandedState, InvariantSite, PassEvidence, RecoveryPasses,
     RecoveryPhase, StepEvidence, TraceFailure, TraceRecoveryOutcome,
 };
+use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_tableau::frontend::TableauError;
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
@@ -1110,25 +1111,15 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     let startup = prog.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
-            StartupKind::Define(id) => {
-                let res = if prog.ops[*id as usize].rec_fn {
-                    m.cache_rec_fn_domain(*id)
-                } else {
-                    m.call_global(*id, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
+            StartupKind::Define(id, slot) => {
+                match m.compute_startup(*id, *slot) {
                     Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
                     Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
                     _ => Ok(()),
                 }
             }
             StartupKind::Substitute { constant, by, op } => {
-                let res = if prog.ops[*op as usize].rec_fn {
-                    m.cache_rec_fn_domain(*op)
-                } else {
-                    m.call_global(*op, &[], &None, &Ctx::CONSTANT).map(|_| ())
-                };
-                match res {
+                match m.compute_startup(*op, DefinitionSlot::Own) {
                     Ok(()) => Ok(()),
                     Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
                     Err(f) => Err(Stop::Unsupported(format!(
