@@ -890,6 +890,40 @@ fn load(
     Ok(())
 }
 
+/// Orders local bindings so a closure captures the definitions it uses
+///
+/// Module loading appends nested instances after their users. The interpreter binds
+/// the whole group at once, but staged LET closures capture only earlier bindings
+fn let_bindings(defs: Vec<Rc<Def>>, refs: &[InternalRef]) -> Vec<Rc<Def>> {
+    let mut dependencies = vec![Vec::new(); defs.len()];
+    let mut index = HashMap::new();
+    for (i, d) in defs.iter().enumerate() {
+        index.entry(d.name.as_str()).or_insert(i);
+    }
+    for r in refs {
+        if let (Some(&user), Some(&dep)) = (index.get(r.def.as_str()), index.get(r.names.as_str()))
+        {
+            dependencies[user].push(dep);
+        }
+    }
+    let mut ordered = Vec::with_capacity(defs.len());
+    let mut seen = vec![false; defs.len()];
+    let mut stack = Vec::new();
+    for i in 0..defs.len() {
+        stack.push((i, false));
+        while let Some((j, ready)) = stack.pop() {
+            if ready {
+                ordered.push(defs[j].clone());
+            } else if !seen[j] {
+                seen[j] = true;
+                stack.push((j, true));
+                stack.extend(dependencies[j].iter().rev().map(|&k| (k, false)));
+            }
+        }
+    }
+    ordered
+}
+
 /// Expands every `LET`-scoped [`Ast::LetInstance`] in `m` into a local [`Ast::Let`] in place,
 /// after `m`'s own operator symbols have been resolved
 fn expand_let_instances(
@@ -1017,7 +1051,10 @@ fn expand_let_instances(
                                 uses.let_substituted_copies.insert(d.name.clone());
                             }
                         }
-                        Ok(Ast::Let(x.defs, Box::new(body)))
+                        Ok(Ast::Let(
+                            let_bindings(x.defs, &x.internal_refs),
+                            Box::new(body),
+                        ))
                     }
                     Ok(_) => {
                         meta::note(format!(

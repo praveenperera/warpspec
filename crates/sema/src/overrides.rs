@@ -310,6 +310,7 @@ catalog! {
     }
     "SVG" {
         SvgElemToString: "SVGElemToString", 1, Pure, Operator;
+        SvgSerialize: "SVGSerialize", 3, Write, Wrapper;
         NodeOfRingNetwork: "NodeOfRingNetwork", 5, Pure, Operator;
         NodesOfDirectedMultiGraph: "NodesOfDirectedMultiGraph", 3, Pure, Operator;
         PointOnLine: "PointOnLine", 3, Pure, Operator;

@@ -273,6 +273,7 @@ fn external_changes_are_never_classified_as_pure_or_read_only() {
         Java::JsonSerialize,
         Java::NdJsonSerialize,
         Java::CborSerialize,
+        Java::SvgSerialize,
         Java::TraceSerialize,
     ];
     let processes = [

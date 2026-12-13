@@ -1354,8 +1354,9 @@ impl<'p> Machine<'p> {
                 let sets = self.bind_sets(binds, env, cx)?;
                 // TLC materializes reducible domains outside KeepLazy. Intervals also
                 // guarantee the same entry order, independently of set normalization
-                if self.lazy_depth.get() == 0
-                    && matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
+                // eval_lazy_mode handles KeepAll before it reaches this strict path.
+                // lazy_depth also tracks LET frame lifetimes, independently of KeepLazy
+                if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
                 {
                     return self.build_func_cons_eager(binds, &sets, body, env, cx, self.effects.get());
                 }
