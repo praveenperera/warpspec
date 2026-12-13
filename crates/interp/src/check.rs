@@ -603,8 +603,9 @@ impl Stop {
     }
 }
 
-/// A state of a trace, the action into it, and whether the constraints pruned it
-type Step = (List<Value>, Option<Label>, bool);
+/// A state of a trace, the action into it, whether the constraints pruned it,
+/// and its stored VIEW or SYMMETRY key when the state itself is not the key
+type Step = (List<Value>, Option<Label>, bool, Option<Value>);
 /// A state computing which failed, with the action into it and whether a CONSTRAINT or
 /// ACTION_CONSTRAINT raised on it, which a trace marks as it marks a state they prune
 type PartialStep = (Rc<[Option<Value>]>, Option<Label>, bool);
@@ -3389,7 +3390,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             .and_then(|e| g.labels[e].clone())
                             .or_else(|| self.nodes[sid as usize].action.clone())
                     };
-                    steps.push((self.nodes[sid as usize].state.clone(), lbl, false));
+                    steps.push((self.nodes[sid as usize].state.clone(), lbl, false, None));
                 }
                 let trace = self.render(
                     &steps,
@@ -4605,7 +4606,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     Ok(Value::Bool(true)) => {}
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
-                        let step = (t.clone(), None, matches!(at, At::Pruned { .. }));
+                        let step = (t.clone(), None, matches!(at, At::Pruned { .. }), None);
                         let trace = self.render(&[step], Head::Violated(&name))?;
                         if let Some(cont) = &mut self.cont {
                             cont.record(
@@ -4914,7 +4915,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     raised,
                 } => {
                     let name = self.props.invariants[k].name.clone();
-                    let t = self.render(&[(state, None, pruned)], Head::InvariantError(&name))?;
+                    let t =
+                        self.render(&[(state, None, pruned, None)], Head::InvariantError(&name))?;
                     (
                         Verdict::InvariantError {
                             invariant: name,
@@ -5172,6 +5174,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     eff_list(),
                                     Some(act.label()),
                                     matches!(went, Went::Pruned),
+                                    None,
                                 ));
                                 // TLC prints the trace as it meets the state, and where it
                                 // fails recovering it, stops there with that error
@@ -5444,7 +5447,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     ReplayFalse::PassesOver => {
                         let name = self.props.invariants[k].name.clone();
                         let mut steps = self.path(&At::Kept(i));
-                        steps.push((t.clone(), Some(label), !kept));
+                        steps.push((t.clone(), Some(label), !kept, None));
                         self.recovered(&steps, TraceTo::Successor, Recovery::GoesOn)?;
                         let trace = self.render(&steps, Head::Violated(&name))?;
                         if let Some(cont) = &mut self.cont {
@@ -5665,7 +5668,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 state,
                 action,
             } => {
-                out.push((state.clone(), action.clone(), true));
+                out.push((state.clone(), action.clone(), true, None));
                 *parent
             }
             At::Seen {
@@ -5673,13 +5676,18 @@ impl<'m, 'p> Search<'m, 'p> {
                 state,
                 action,
             } => {
-                out.push((state.clone(), Some(action.clone()), false));
+                out.push((state.clone(), Some(action.clone()), false, None));
                 Some(*parent)
             }
         };
         while let Some(i) = cur {
             let n = &self.nodes[i as usize];
-            out.push((n.state.clone(), n.action.clone(), false));
+            out.push((
+                n.state.clone(),
+                n.action.clone(),
+                false,
+                self.seen.keys.get(i as usize).cloned(),
+            ));
             cur = n.parent;
         }
         out.reverse();
@@ -5733,11 +5741,8 @@ impl<'m, 'p> Search<'m, 'p> {
         };
         // `TLCTrace.printTrace(s, t)` holds `s` where it is initial and recovers `t` from it,
         // so a failure on an initial state or its successor runs Init no more
-        let init_held = match end {
-            TraceTo::Successor => path.len() <= 2,
-            TraceTo::State => false,
-        };
-        if end == TraceTo::Successor && path.len() == 1 {
+        let init_held = end == TraceTo::Successor && path.len() == 2;
+        if path.len() == 1 {
             return Ok(());
         }
         let mut buf = vec![None; prog.vars.len()];
@@ -5746,18 +5751,18 @@ impl<'m, 'p> Search<'m, 'p> {
         // initial state itself and only walks Next steps from it.
         let redraws = m.draws.get() != Draws::None && prog.view.is_none() && self.perms.is_empty();
         // TLC runs Init again, whose register writes -continue keeps, and the walk does not
-        if !init_held && redraws && after == Recovery::GoesOn && path.len() > 1 {
+        if !init_held && redraws && after == Recovery::GoesOn {
             return Err(recovery(
                 "an initial state drawn at random past a trace TLC's -continue searches on from",
             ));
         }
-        // TLC reads a trace state's fingerprint from its trace file, evaluating no VIEW for
-        // it, so the registers a VIEW writes keying it are put back
-        let wanted = |t: &List<Value>, level: u64| {
-            let regs = m.regs.borrow().clone();
-            let key = self.key_and_state(t, level);
-            *m.regs.borrow_mut() = regs;
-            key
+        // TLCTrace.printTrace reads earlier fingerprints from the trace file, then
+        // fingerprints the last expanded state again before recovering it
+        let expanded = path.len() - usize::from(end == TraceTo::Successor);
+        let stored = |step: &Step| {
+            step.3
+                .clone()
+                .unwrap_or_else(|| Value::tuple(Items::small_shared(step.0.clone())))
         };
         // TLC fingerprints each state it generates recovering one, but only once it built
         // them all, an action at a time, so where the VIEW writes a register as the walk
@@ -5771,8 +5776,8 @@ impl<'m, 'p> Search<'m, 'p> {
             key
         };
         if !(redraws || init_held) {
-            let (want, want_norm) = wanted(&first.0, 1).map_err(recovered_fault)?;
-            let want_state = want_norm.as_ref().unwrap_or(&first.0);
+            let want = stored(first);
+            let want_state = &first.0;
             let mut problem: Option<&'static str> = None;
             let mut found = false;
             m.level.set(0);
@@ -5817,14 +5822,29 @@ impl<'m, 'p> Search<'m, 'p> {
         let start: Rc<str> = Rc::from("Next");
         let cap = prog.max_set_size;
         for (j, pair) in path.windows(2).enumerate() {
-            let ((from, ..), (to, label, _)) = (&pair[0], &pair[1]);
+            let ((from, ..), (to, label, ..)) = (&pair[0], &pair[1]);
             let depth = j as u64 + 1;
-            let (want, want_norm) = wanted(to, depth + 1).map_err(recovered_fault)?;
-            let want_state = want_norm.as_ref().unwrap_or(to);
+            // Tool.getState(t, s) compares the held final successor by equality
+            let held = end == TraceTo::Successor && j + 2 == path.len();
+            // either side may still hold lazy sets, especially under VIEW or after pruning
+            let listed = |state: &List<Value>| {
+                Value::tuple(Items::small_shared(state.clone()))
+                    .normalized_for_fingerprint(m.budget())
+                    .map_err(recovered_fault)
+            };
+            let mut problem = None;
+            let want = if held {
+                listed(to)?
+            } else if j + 2 == expanded {
+                keyed(to, depth + 1, &mut problem)
+                    .map_err(recovered_fault)?
+                    .0
+            } else {
+                stored(&pair[1])
+            };
             // the action the match is in, once found
             let mut matched: Option<u64> = None;
             let mut action: Option<(u64, u64)> = None;
-            let mut problem: Option<&'static str> = None;
             // the register writes as the match's action last emitted a successor, past which
             // the walk may run a later action TLC never generates
             let mut writes = m.reg_writes.get();
@@ -5859,27 +5879,35 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Ok(true);
                     }
                     let t = t.to_list();
-                    let saved_rng = prog.uses_random_search.then(|| m.rng_state());
-                    let key_res = keyed(&t, depth + 1, problem);
-                    if let Some(r) = saved_rng {
-                        m.set_rng_state(r);
-                    }
-                    let (key, norm_t) = key_res?;
-                    m.level.set(depth);
-                    if problem.is_some() {
-                        return Ok(false);
-                    }
-                    if key == want {
-                        let named = label
-                            .as_ref()
-                            .is_some_and(|l| l.name == act.name && l.args == act.label().args);
-                        let effective = norm_t.as_ref().unwrap_or(&t);
-                        if effective != want_state || !named {
-                            *problem = Some("an earlier successor that fingerprints alike");
+                    let same_state = if held {
+                        if listed(&t)? != want {
+                            return Ok(true);
+                        }
+                        true
+                    } else {
+                        let saved_rng = prog.uses_random_search.then(|| m.rng_state());
+                        let key_res = keyed(&t, depth + 1, problem);
+                        if let Some(r) = saved_rng {
+                            m.set_rng_state(r);
+                        }
+                        let (key, norm_t) = key_res?;
+                        m.level.set(depth);
+                        if problem.is_some() {
                             return Ok(false);
                         }
-                        *matched = Some(split);
+                        if key != want {
+                            return Ok(true);
+                        }
+                        norm_t.as_ref().unwrap_or(&t) == to
+                    };
+                    let named = label
+                        .as_ref()
+                        .is_some_and(|l| l.name == act.name && l.args == act.label().args);
+                    if !same_state || !named {
+                        *problem = Some("an earlier successor that fingerprints alike");
+                        return Ok(false);
                     }
+                    *matched = Some(split);
                     Ok(true)
                 };
                 let mut sink = Sink::new(&mut emit);
@@ -6145,7 +6173,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
         let rows: Vec<Row<'_>> = path
             .iter()
-            .map(|(s, label, pruned)| Row {
+            .map(|(s, label, pruned, _)| Row {
                 vars: s.iter().map(Some).collect(),
                 label: label.as_ref(),
                 pruned: *pruned,
@@ -6519,8 +6547,8 @@ fn recovery(what: &str) -> Fault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TraceTo {
     /// A state TLC expanded (`TLCTrace.printTrace(s, null)`): a deadlock, an error computing
-    /// its successors or a liveness cycle. TLC recovers every state of the trace, the first
-    /// from Init
+    /// its successors or a liveness cycle. TLC holds an initial state directly and
+    /// otherwise recovers the trace starting with Init
     State,
     /// A successor of the state TLC expanded (`TLCTrace.printTrace(s, t)`): a false invariant
     /// or `[][A]_v` step. TLC holds `s` where it is initial, and recovers `t` from it

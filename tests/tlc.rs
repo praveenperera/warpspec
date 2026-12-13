@@ -6684,21 +6684,6 @@ const AGREE: &[Agree] = &[
         leaves: None,
         backends: &BACKENDS,
     },
-    // x = 1 breaks I before Next's Assert fails on x = 2, which TLC meets again rebuilding
-    // the step to x = 1: it prints x = 0, then the error, and no _POSSIBLE counts
-    Agree {
-        files: &["NextAfterInvariant.tla", "NextAfterInvariant.cfg"],
-        seed: None,
-        args: &["NextAfterInvariant"],
-        exit: 12,
-        says: &[
-            "Error: Invariant I is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: ",
-            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
-        ],
-        lacks: &["State 2", "[Seen |->"],
-        leaves: None,
-        backends: &BACKENDS,
-    },
     // x = 1 breaks the action property before x = 2 breaks the invariant
     Agree {
         files: &["ActionFirst.tla", "ActionFirst.cfg"],
@@ -7101,14 +7086,26 @@ fn what_tlc_would_answer_unknowably_is_refused() {
         &'static [&'static str],
         &'static [&'static str],
     );
-    let cases: [Refusal; 1] = [(
-        &["InitFirst.tla", "InitFirst.cfg"],
-        &["InitFirst"],
-        &BACKENDS,
-        1,
-        &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
-        &["is violated", "[Never |->"],
-    )];
+    let cases: [Refusal; 2] = [
+        // the slots for x = 1 and the later Assert share a name, so the compiled
+        // search cannot tell whether TLC reaches the Assert during recovery
+        (
+            &["NextAfterInvariant.tla", "NextAfterInvariant.cfg"],
+            &["NextAfterInvariant"],
+            &BACKENDS,
+            1,
+            &["Error:", "whether TLC fails rebuilding"],
+            &["State 2", "[Seen |->"],
+        ),
+        (
+            &["InitFirst.tla", "InitFirst.cfg"],
+            &["InitFirst"],
+            &BACKENDS,
+            1,
+            &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
+            &["is violated", "[Never |->"],
+        ),
+    ];
     for (files, args, backends, exit, says, lacks) in cases {
         for backend in backends {
             let work = workdir(files);

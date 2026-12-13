@@ -1092,6 +1092,15 @@ impl Cause {
     }
 }
 
+/// Whether earlier levels can make TLC recover a different trace or exceed its action cap
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum RecoveryCheck {
+    #[default]
+    Unplaced,
+    Required,
+    Unneeded,
+}
+
 /// A run the spec stopped, maybe with capacity errors in the same level. Its trace, when one
 /// was asked for, leads to the failure
 #[derive(Debug)]
@@ -1118,6 +1127,7 @@ pub struct Stopped {
     /// state before it action by action: TLC keeps its verdict, prints the states up to that
     /// one, then stops before postconditions and `-dumpTrace`
     pub rebuild: Option<TraceRebuild>,
+    pub(crate) recovery: RecoveryCheck,
     /// When Init's ordered walk stopped the run, the initial state (kept or pruned) that failed,
     /// so trace rendering builds its one-state trace directly without re-running the check under
     /// replay registers
@@ -1231,7 +1241,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
             // `traced` settles where TLC meets an invariant's failure
             let raised_on = if matches!(cause, Cause::Invariant { .. }) { RaisedOn::Unknown } else { RaisedOn::Kept };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, recovery: Default::default(), init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false }))
         }
         None => check_err(err),
     }
@@ -1460,6 +1470,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
                 raised_on: RaisedOn::Initial,
                 pruned_state: None,
                 rebuild: None,
+                recovery: Default::default(),
                 init_item: Some(stop.item),
                 cutoff: cutoff.map(Cutoff::Init),
                 replay: None,
@@ -1770,6 +1781,14 @@ pub(crate) fn traced<P: Spec>(
         Cause::Invariant { failure, .. } => Some(failure),
         _ => None,
     };
+    let needs_recovery = stop.init_item.is_none() && stop.raised_on != RaisedOn::Initial && match stop.recovery {
+        RecoveryCheck::Required => true,
+        RecoveryCheck::Unneeded => false,
+        RecoveryCheck::Unplaced => P::meta().view || P::meta().symmetry,
+    };
+    if t.no_trace && needs_recovery {
+        stop.rebuild = Some(TraceRebuild::RecoverUnknown);
+    }
     if !t.no_trace {
         let found = if let Some(path) = settled_path {
             path
@@ -1796,6 +1815,9 @@ pub(crate) fn traced<P: Spec>(
         } else {
             exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target_for(stop.raised_on), checks, threads, t.trace_limit))
         };
+        if needs_recovery && found.is_err() {
+            stop.rebuild = Some(TraceRebuild::RecoverUnknown);
+        }
         // TLC recovers the states before the last step by fingerprint, the first among Init's,
         // before it prints any of them or meets the last step
         if let Ok(p) = &found
@@ -1812,6 +1834,9 @@ pub(crate) fn traced<P: Spec>(
         }
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),
+            Err(e) if needs_recovery && matches!(e.downcast_ref::<trace::SearchFailure>(), Some(trace::SearchFailure::Limit(_))) => {
+                eprintln!("no counterexample trace: {e}; raise --trace-limit");
+            }
             Err(e) => eprintln!("no counterexample trace: {e}"),
         }
     }
@@ -4983,11 +5008,13 @@ fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live:
                     Err(Ok(placed)) if placed.cause != stop.cause => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
                     Err(Ok(placed)) if replayed => {
                         stop.rebuild = placed.rebuild;
+                        stop.recovery = placed.recovery;
                         return Err(Report::new(stop));
                     }
                     Err(Ok(placed)) if placed.summary.as_ref().is_some_and(|v| v.get("stopped_bfs").is_some()) => {
                         stop.summary = placed.summary;
                         stop.rebuild = placed.rebuild;
+                        stop.recovery = placed.recovery;
                         return Err(Report::new(stop));
                     }
                     Err(Ok(_)) => "the search placing TLC's stop gave no totals at it".to_string(),

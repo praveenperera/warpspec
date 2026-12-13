@@ -27,7 +27,7 @@ use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::witness::WitnessLog;
 use crate::generated::{
-    Fault, GenArgs, GenSink, NextOverflow, OverflowAction, Raised, Spec, Stopped, TraceRebuild, check, first_failure, init_error,
+    Fault, GenArgs, GenSink, NextOverflow, OverflowAction, Raised, RecoveryCheck, Spec, Stopped, TraceRebuild, check, first_failure, init_error,
     summary,
 };
 use crate::trace::{self, FpMap, FpSet, PropertyKind, PrunedChecks};
@@ -755,20 +755,21 @@ impl<St> FirstStop<St> {
     }
 
     /// `e`, the run's stop at this, with why TLC fails (or may fail) printing its trace
-    fn with_rebuild(&self, e: Report) -> Report {
+    fn with_rebuild(&self, e: Report, recovery: RecoveryCheck) -> Report {
         let e = match self {
             Self::Placed(Stop { keep, .. }) => with_keep_call_stack(e, *keep),
             _ => e,
         };
         let rebuild = match self {
-            Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => TraceRebuild::Raised(*r),
-            Self::Placed(Stop { rebuild: Rebuild::TooManyNextStates, .. }) => TraceRebuild::TooManyNextStates,
-            Self::Placed(Stop { rebuild: Rebuild::Unknown, .. }) => TraceRebuild::Unknown,
-            _ => return e,
+            Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => Some(TraceRebuild::Raised(*r)),
+            Self::Placed(Stop { rebuild: Rebuild::TooManyNextStates, .. }) => Some(TraceRebuild::TooManyNextStates),
+            Self::Placed(Stop { rebuild: Rebuild::Unknown, .. }) => Some(TraceRebuild::Unknown),
+            _ => None,
         };
         match e.downcast::<Stopped>() {
             Ok(mut s) => {
-                s.rebuild = Some(rebuild);
+                s.rebuild = rebuild;
+                s.recovery = recovery;
                 Report::new(s)
             }
             Err(e) => e,
@@ -1276,7 +1277,15 @@ fn search<P: Spec>(
     }
 
     let mut bits = Vec::new();
+    let mut over_cap = false;
     while !level.is_empty() && bound.levels.is_none_or(|b| tot.depth < b) {
+        // only earlier levels supply the steps TLC recovers by fingerprint. A failure
+        // expanding an initial state has no such step
+        let recovery = if over_cap || (tot.depth > 0 && (P::meta().view || P::meta().symmetry) && tot.gen_all > tot.gen_in) {
+            RecoveryCheck::Required
+        } else {
+            RecoveryCheck::Unneeded
+        };
         tot.depth += 1;
         // TLCGet("level") reads it, as in the plain search
         crate::rt::set_level(tot.depth);
@@ -1319,6 +1328,7 @@ fn search<P: Spec>(
                         }
                     };
                     tot.gen_all += e.gen_all;
+                    over_cap |= e.gen_all > max_set_size;
                     tot.gen_in += e.gen_in;
                     if let Some(c) = cov.as_deref_mut() {
                         c.pruned(e.gen_all - e.gen_in - e.failed);
@@ -1476,11 +1486,13 @@ fn search<P: Spec>(
                                     (_, NextOverflow::None) => Rebuild::Clean,
                                     (_, NextOverflow::Unknown) => Rebuild::Unknown,
                                     (Some(k), NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })) => {
-                                        let same = trace::Reach::of(names, slot, k) != trace::Reach::Skipped;
-                                        match (same, Raised::of(Some(fault))) {
-                                            (false, _) => Rebuild::Clean,
-                                            (true, Some(r)) => Rebuild::Raised(r),
-                                            (true, None) => Rebuild::Encoding,
+                                        match trace::Reach::of(names, slot, k) {
+                                            trace::Reach::Skipped => Rebuild::Clean,
+                                            trace::Reach::Unknown => Rebuild::Unknown,
+                                            trace::Reach::Built => match Raised::of(Some(fault)) {
+                                                Some(r) => Rebuild::Raised(r),
+                                                None => Rebuild::Encoding,
+                                            },
                                         }
                                     }
                                     _ => Rebuild::Encoding,
@@ -1539,7 +1551,7 @@ fn search<P: Spec>(
         // failure TLC stops at, so the verdict, its trace and the totals at the stop agree
         let (stop_err, stop_inv) = dump.first.reported(err, inv);
         if let Err(e) = check::<P>(stop_err, stop_inv) {
-            return Ok(Ended::Spec(dump.first.with_rebuild(e)));
+            return Ok(Ended::Spec(dump.first.with_rebuild(e, recovery)));
         }
         level = next;
     }

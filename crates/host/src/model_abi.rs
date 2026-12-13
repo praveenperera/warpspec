@@ -3101,10 +3101,8 @@ mod tests {
         assert!(msg.contains("past the 1 words this driver runs"), "{msg}");
     }
 
-    /// An ABI v14 model that emits a kept invariant failure followed by a pruning fault and a
-    /// Next Assert: with `overflow_next` present, `explore::run` records
-    /// `TraceRebuild::Raised(Raised::Assert)`; with `overflow_next` omitted, `explore::run`
-    /// records `TraceRebuild::Unknown` rather than claiming a clean trace rebuild
+    /// A Next Assert after a pruning fault is certain only when the callback places
+    /// it in the kept successor's slot
     #[test]
     fn v14_absent_overflow_next_marks_trace_rebuild_unknown() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3145,8 +3143,8 @@ mod tests {
         unsafe extern "C" fn overflow_fault(_: *mut c_void, _: *const u64) -> u32 {
             crate::generated::FAULT_CONSTRAINT | 3
         }
-        unsafe extern "C" fn overflow_next(_: *mut c_void, _: *const u64, out: *mut u32) -> u32 {
-            unsafe { *out = 2 };
+        unsafe extern "C" fn overflow_next<const SLOT: u32>(_: *mut c_void, _: *const u64, out: *mut u32) -> u32 {
+            unsafe { *out = SLOT };
             3
         }
 
@@ -3168,7 +3166,7 @@ mod tests {
             n_invariants: invs.len(),
             liveness: std::ptr::null(),
         };
-        let run_case = |with_next: bool| {
+        let run_case = |overflow_next: Option<OverflowNextFn>| {
             let vt = ModelVTable {
                 abi_version: ABI_VERSION,
                 ctx: std::ptr::null_mut(),
@@ -3196,7 +3194,7 @@ mod tests {
                 init_at: u32s(&[]),
                 live_solutions: std::ptr::null(),
                 decode_overflow_var: Some(decode_overflow),
-                overflow_next: with_next.then_some(overflow_next),
+                overflow_next,
                 init_constraint_error: str_ref(""),
                 live_safety_sinks: u32s(&[]),
                 fingerprint_hi: None,
@@ -3209,7 +3207,8 @@ mod tests {
             stopped.rebuild
         };
 
-        assert_eq!(run_case(true), Some(crate::generated::TraceRebuild::Raised(crate::generated::Raised::Assert)));
-        assert_eq!(run_case(false), Some(crate::generated::TraceRebuild::Unknown));
+        assert_eq!(run_case(Some(overflow_next::<0>)), Some(crate::generated::TraceRebuild::Raised(crate::generated::Raised::Assert)));
+        assert_eq!(run_case(Some(overflow_next::<2>)), Some(crate::generated::TraceRebuild::Unknown));
+        assert_eq!(run_case(None), Some(crate::generated::TraceRebuild::Unknown));
     }
 }

@@ -859,6 +859,24 @@ fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet<P::Fp>, cap: 
     Expanded { chunks: vec![out], full }
 }
 
+/// Why the trace search stopped before it found a target
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SearchFailure {
+    Limit(u64),
+    Exhausted(u64),
+}
+
+impl std::fmt::Display for SearchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(limit) => write!(f, "the trace search passed --trace-limit ({limit} states)"),
+            Self::Exhausted(total) => write!(f, "the trace search explored {total} states without reaching the failure the run reported"),
+        }
+    }
+}
+
+impl std::error::Error for SearchFailure {}
+
 /// Finds a shortest path to a state that fails as `target` says, keeping at most `limit`
 /// states, and buffering at most `limit` successors of a level, on `threads` workers.
 /// A state failing the reported invariant ends the path even when another invariant fails
@@ -872,7 +890,6 @@ pub fn reconstruct<P: Spec>(target: Target, checks: PrunedChecks, threads: usize
 pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, threads: usize, limit: u64) -> Vec<Result<Path<P::St>>> {
     // no progress report shows the stopped search as running while its trace is built
     crate::progress::pause();
-    let over = || eyre!("the trace search passed --trace-limit ({limit} states)");
     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut seen = FpSet::default();
     // each level's states with the index of their parent in the level before
@@ -943,9 +960,9 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     levels.push(first);
     let mut total = levels[0].len() as u64;
     // why the targets still without an end have none
-    let failed: Option<color_eyre::Report> = 'search: {
+    let failed = 'search: {
         if total > limit {
-            break 'search Some(over());
+            break 'search Some(SearchFailure::Limit(limit));
         }
 
         // TLC checks Init's pruned states with the rest, in Init's order, and stops at the
@@ -976,7 +993,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
 
             let d = levels.len() - 1;
             if levels[d].is_empty() {
-                break 'search Some(eyre!("the trace search explored {total} states without reaching the failure the run reported"));
+                break 'search Some(SearchFailure::Exhausted(total));
             }
 
             let wants = |k: Target| targets.iter().zip(&ends).any(|(t, e)| *t == k && e.is_none());
@@ -1007,7 +1024,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             }
 
             if level.full {
-                break 'search Some(over());
+                break 'search Some(SearchFailure::Limit(limit));
             }
 
             let pruned_at: Vec<(u32, usize, usize)> = want_pruned
@@ -1052,22 +1069,21 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             total += next.len() as u64;
             levels.push(next);
             if total > limit {
-                break 'search Some(over());
+                break 'search Some(SearchFailure::Limit(limit));
             }
 
             hit(&mut ends, d + 1, &failing);
         }
     };
 
-    let failed = failed.map(|e| format!("{e}"));
     targets
         .iter()
         .zip(ends)
-        .map(|(&target, end)| match (end, &failed) {
+        .map(|(&target, end)| match (end, failed) {
             (Some(End::Kept(d, i)), _) => path_to::<P>(&levels, &regs, target, (d, i)),
             (Some(End::PrunedOf(d, i, code)), _) => path_to::<P>(&levels, &regs, target, (d, i)).and_then(|p| ends_pruned::<P>(p, code)),
             (Some(End::PrunedInit(j)), _) => Ok(pruned_init(target, j)),
-            (None, Some(why)) => Err(eyre!("{why}")),
+            (None, Some(why)) => Err(eyre!(why)),
             (None, None) => unreachable!("the search ends early only once every target has an end"),
         })
         .collect()
@@ -1187,7 +1203,7 @@ impl<St: Copy> Levels<St> {
     fn path<P: Spec<St = St>>(self, last: (Vec<(St, usize)>, Vec<BTreeMap<i64, i64>>), next: Option<Vec<(St, usize)>>, target: Target, at: (usize, usize)) -> Option<Result<Path<St>>> {
         match self {
             Levels::Frontier => None,
-            Levels::Over(limit) => Some(Err(eyre!("the trace search passed --trace-limit ({limit} states)"))),
+            Levels::Over(limit) => Some(Err(eyre!(SearchFailure::Limit(limit)))),
             Levels::Kept { mut levels, mut regs, .. } => {
                 levels.push(last.0);
                 regs.push(last.1);
@@ -3028,8 +3044,8 @@ pub(crate) mod tests {
         };
         let through = failing_states::<P>(Target::Deadlock);
         assert_eq!(kept(through as u64).unwrap(), 3);
-        let e = kept(1).unwrap_err().to_string();
-        assert!(e.contains("--trace-limit (1 states)"), "{e}");
+        let e = kept(1).unwrap_err();
+        assert!(matches!(e.downcast_ref::<SearchFailure>(), Some(SearchFailure::Limit(1))), "{e}");
 
         // an invariant fails in the level that passes the limit, which yields no trace
         type D = trace_diehard::Params;

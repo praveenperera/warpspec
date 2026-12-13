@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.1] - 2026-12-11
+## [0.4.1] - 2026-12-12
 
 - `warpspec check` and `warpspec tlc` now show progress during long interpreter searches, including parallel searches and output redirected to a file. If the generator refuses the model, the progress report explains why the interpreter continues.
 - On Unix, SIGTERM during an interpreter search now reports partial counts when the output is writable. The process still exits on SIGTERM without a verdict. Checkpoint behavior is unchanged.
@@ -37,6 +37,7 @@
 - When the interpreter declines a check after searching, the report no longer carries that search's prints, trace or totals, and an existing state dump at the path is left untouched.
 - The interpreter now evaluates a `THEOREM` or `ASSUME` statement, or a subexpression such as `Op!1`, each time it is used, as TLC does. A register write in one could previously run only once and change the state count.
 - Compiled checks now resolve a `THEOREM` that a `LET` instance brings in declaration order instead of refusing the model.
+- Counterexample trace recovery now matches TLC's fingerprint and state-normalization rules across plain BFS, `--continue`, `--no-trace`, and `--trace-limit`. When a compiled search cannot establish whether TLC hits a later error while rebuilding the counterexample's last step (for example across same-named action slots), warpspec stops cleanly without a verdict instead of guessing.
 
 ## [0.4.0] - 2026-12-11
 

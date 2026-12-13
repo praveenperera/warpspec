@@ -694,6 +694,18 @@ fn same_error(trigger: FallbackTrigger, v: &Verdict, found: &Verdict) -> bool {
     }
 }
 
+/// The same states and actions, apart from the compiled trace's slot numbers
+fn same_trace(compiled: &Draft, verified: &Draft) -> bool {
+    let (Some(Value::Array(a)), Some(Value::Array(b))) = (&compiled.trace, &verified.trace) else {
+        return false;
+    };
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x["action"] == y["action"] && x["vars"] == y["vars"] && x["tla"] == y["tla"]
+        })
+}
+
 /// Tier 0 after the compiled pipeline: when it refused the spec or overflowed, the
 /// interpreter's verdict, which it reaches with no limit, else `v` as it was
 pub(crate) fn fallback(
@@ -704,6 +716,58 @@ pub(crate) fn fallback(
     after: &mut Option<AfterCheck>,
     v: Verdict,
 ) -> Verdict {
+    // a later Next error can follow an invariant's own error either in its action or
+    // in a separate action. Only the latter prints the full trace. Keep the compiled
+    // result only if an effect-free walk with TLC's action boundaries confirms it
+    if report.mode == Mode::Exhaustive
+        && !opts.continue_search
+        && opts.backend != BackendChoice::Gpu
+        && matches!(
+            &v,
+            Verdict::Error(EvalError::Invariant {
+                replay: InvariantReplay::Raised {
+                    check: warpspec_abi::check_order::ReplayCheck::Next,
+                    ..
+                },
+                ..
+            })
+        )
+        && report
+            .rebuild
+            .as_ref()
+            .is_some_and(|r| r.kind == crate::outcome::TraceRebuild::Unknown)
+        && let Some(totals) = report.stopped_bfs.as_ref().and_then(StopTotals::compiled)
+        && let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
+    {
+        let mut verified = Draft::new(Some(&opts.spec));
+        let limits = warpspec_interp::Limits {
+            max_distinct: Some(
+                opts.trace_limit
+                    .unwrap_or(RECHECK_MAX_STATES)
+                    .min(RECHECK_MAX_STATES),
+            ),
+            memory: memory_limit(),
+            ..Default::default()
+        };
+        if let Ok(Some(found)) = run(
+            opts,
+            generator,
+            &mut verified,
+            &mut None,
+            &inputs,
+            Attempt::VerifyTrace,
+            limits,
+        ) && same_error(FallbackTrigger::InvariantReplay, &v, &found)
+            && found.exit_code(report.mode) == v.exit_code(report.mode)
+            && verified.stopped_bfs.as_ref().and_then(StopTotals::tier0) == Some(totals)
+            && (opts.no_trace || same_trace(report, &verified))
+        {
+            report.rebuild = None;
+            if let Some(runner) = report.runner.as_mut().and_then(|v| v.as_object_mut()) {
+                runner.remove("trace_rebuild");
+            }
+        }
+    }
     let Some((why, recheck)) = handed_on(&v, report.mode) else {
         return v;
     };
@@ -1128,13 +1192,14 @@ enum Attempt<'a> {
     Racing(Race),
     Fallback(&'a str),
     Recheck,
+    VerifyTrace,
 }
 
 impl Attempt<'_> {
     fn role(&self) -> Use {
         match self {
             Self::Only => Use::Only,
-            Self::Cold => Use::SpeculativeCold,
+            Self::Cold | Self::VerifyTrace => Use::SpeculativeCold,
             Self::Racing(_) => Use::SpeculativeRace,
             Self::Fallback(_) | Self::Recheck => Use::Fallback,
         }
@@ -1322,7 +1387,8 @@ fn run(
         pending.commit(report, opts)?;
         return Ok(Some(v));
     }
-    let res = if matches!(attempt, Attempt::Recheck) {
+    let verifying = matches!(attempt, Attempt::VerifyTrace);
+    let res = if verifying || matches!(attempt, Attempt::Recheck) {
         crate::progress::pause();
         warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
     } else if crate::progress::active() {
@@ -1355,6 +1421,20 @@ fn run(
     } else {
         warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
     };
+    if verifying {
+        let Ok(r) = res else { return Ok(None) };
+        if r.draws != Draws::None {
+            return Ok(None);
+        }
+        report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
+        report.trace = r.trace.and_then(|t| t.json.get("trace").cloned());
+        return Ok(Some(verdict(
+            r.verdict,
+            &r.stats,
+            opts.generator.ints,
+            opts.no_trace,
+        )));
+    }
     let seconds = start.elapsed().as_secs_f64();
     let tier0 = |outcome, reason: Option<String>| Tier0 {
         outcome,
