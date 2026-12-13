@@ -110,7 +110,9 @@ impl Backend {
         }
     }
 
-    fn configure(self, cmd: &mut Command) {
+    fn command(self, binary: &Path) -> Command {
+        let mut cmd = Command::new(binary);
+        cmd.arg("check");
         for key in [
             "WARPSPEC_CPU_BACKEND",
             "WARPSPEC_TIER0",
@@ -125,6 +127,7 @@ impl Backend {
         } else {
             cmd.arg("--no-cache");
         }
+        cmd
     }
 }
 
@@ -1268,18 +1271,14 @@ fn tempfile_dir_path(prefix: &str) -> PathBuf {
 
 /// warpspec's check of `m`, in the model's directory as TLC's
 fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
-    let mut cmd = Command::new(&opts.warpspec);
-    opts.backend.configure(&mut cmd);
+    let mut cmd = opts.backend.command(&opts.warpspec);
     cmd.current_dir(&m.dir)
-        .arg("check")
         .arg(format!("{}.tla", m.spec))
         .arg(&m.cfg)
         .args(["--cpu", "--tlc-ints", "--json", "--threads"])
         .arg(opts.threads.to_string())
         .env("WARPSPEC_NO_GPU", "1");
-    if opts.backend.forced().is_some()
-        && let Some(c) = &opts.cache_dir
-    {
+    if let Some(c) = &opts.cache_dir {
         cmd.arg("--cache-dir").arg(c);
     }
     Ok(match capture(&mut cmd, Some(opts.timeout))? {
@@ -2246,8 +2245,13 @@ mod tests {
             (Backend::Interp, "interp"),
             (Backend::AutoCold, "interp"),
         ] {
-            let mut cmd = Command::new("warpspec");
-            backend.configure(&mut cmd);
+            let cmd = backend.command(Path::new("warpspec"));
+            let args: Vec<_> = cmd.get_args().collect();
+            if matches!(backend, Backend::AutoCold) {
+                assert_eq!(args, ["check", "--no-cache"]);
+            } else {
+                assert_eq!(args, ["check", "--cpu-backend", name]);
+            }
             for key in ["WARPSPEC_CPU_BACKEND", "WARPSPEC_TIER0"] {
                 assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
             }
