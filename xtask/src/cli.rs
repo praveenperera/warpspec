@@ -301,7 +301,7 @@ pub struct ReleaseRecordPolicyArgs {
     /// tlc_suite, fuzz_diff, fuzztla or cross_product. Repeatable
     #[arg(long = "min-compared", value_name = "SUITE=N")]
     pub min_compared: Vec<MinCompared>,
-    /// Also write the verdict and every violation as JSON here
+    /// Write the verdict and violations to a separate JSON file outside the archives directory
     #[arg(long)]
     pub report: Option<PathBuf>,
 }
@@ -359,7 +359,7 @@ pub struct ReleaseRecordGenerateArgs {
     /// The release archives, with SHA256SUMS.txt and each archive's .sha256 when present
     #[arg(long)]
     pub archives_dir: PathBuf,
-    /// Where the record goes
+    /// Write the record to a separate file outside the archives directory
     #[arg(long)]
     pub out: PathBuf,
     /// Record this time (YYYY-MM-DDTHH:MM:SSZ) instead of now

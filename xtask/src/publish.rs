@@ -293,10 +293,21 @@ pub fn published(name: &str, version: &str) -> Result<Published> {
         .args(["-sS", "-L", "-w", "\n%{http_code}", &url])
         .output()
         .wrap_err("running curl")?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_ref()));
+    if !output.status.success() {
+        bail!(
+            "{url}: curl failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    index_response(&url, version, &String::from_utf8_lossy(&output.stdout))
+}
+
+fn index_response(url: &str, version: &str, text: &str) -> Result<Published> {
+    let (body, code) = text
+        .rsplit_once('\n')
+        .ok_or_else(|| eyre!("{url}: missing HTTP status"))?;
     match code.trim() {
-        "404" | "403" => Ok(Published::NoCrate),
+        "404" => Ok(Published::NoCrate),
         "200" => {
             #[derive(Deserialize)]
             struct Entry {
@@ -311,10 +322,7 @@ pub fn published(name: &str, version: &str) -> Result<Published> {
             }
             Ok(Published::Missing)
         }
-        other => Err(eyre!(
-            "{url} answered {other}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )),
+        other => Err(eyre!("{url} answered HTTP {other}")),
     }
 }
 
@@ -530,6 +538,25 @@ mod tests {
             Ok(answers[&c.name])
         });
         (steps, asked)
+    }
+
+    #[test]
+    fn only_not_found_permits_local_registration() {
+        let crates = [krate("example", &[]).1];
+        let local_plan = |response| {
+            plan(
+                &crates,
+                Runner::Local,
+                Mode::Publish,
+                NewCrates::Create,
+                |c| index_response("index", &c.version, response),
+            )
+        };
+        assert_eq!(
+            local_plan("Forbidden\n403").unwrap_err().to_string(),
+            "index answered HTTP 403"
+        );
+        assert_eq!(local_plan("Not Found\n404").unwrap(), [Step::Publish]);
     }
 
     #[test]

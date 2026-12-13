@@ -113,14 +113,19 @@ fn parse_version(text: &str) -> Result<(), String> {
     };
     let parts: Vec<&str> = core.split('.').collect();
     let numeric = |p: &&str| {
-        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (*p == "0" || !p.starts_with('0'))
+        p.bytes().all(|b| b.is_ascii_digit())
+            && (*p == "0" || !p.starts_with('0'))
+            && p.parse::<u64>().is_ok()
     };
     if parts.len() != 3 || !parts.iter().all(numeric) {
         return Err(bad());
     }
     if let Some(pre) = pre {
-        let ident =
-            |i: &str| !i.is_empty() && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let ident = |i: &str| {
+            !i.is_empty()
+                && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !(i.len() > 1 && i.starts_with('0') && i.bytes().all(|b| b.is_ascii_digit()))
+        };
         if !pre.split('.').all(ident) {
             return Err(bad());
         }
@@ -184,10 +189,30 @@ fn parse_archive_name(text: &str) -> Result<(), String> {
             "an archive must be a plain file name, not {text:?}"
         ));
     }
-    if text == SUMS_FILE || text.ends_with(SIDECAR_SUFFIX) {
+    if checksum_name(text) {
         return Err(format!("{text:?} is a checksum file, not an archive"));
     }
     Ok(())
+}
+
+fn checksum_name(name: &str) -> bool {
+    name == SUMS_FILE || name.ends_with(SIDECAR_SUFFIX)
+}
+
+impl ArchiveName {
+    fn matches_release(&self, version: &Version) -> bool {
+        // release.yml packages each target with its platform's extension
+        matches!(
+            self.as_str().strip_prefix(&format!("warpspec-v{version}-")),
+            Some(
+                "x86_64-unknown-linux-gnu.tar.gz"
+                    | "aarch64-unknown-linux-gnu.tar.gz"
+                    | "aarch64-apple-darwin.tar.gz"
+                    | "x86_64-apple-darwin.tar.gz"
+                    | "x86_64-pc-windows-msvc.zip"
+            )
+        )
+    }
 }
 
 parsed_string!(
@@ -945,7 +970,10 @@ impl fmt::Display for Violation {
             }
             Self::NoArchives => f.write_str("the record lists no release archive"),
             Self::ArchiveNotForVersion { filename, version } => {
-                write!(f, "archive {filename} is not named warpspec-v{version}-...")
+                write!(
+                    f,
+                    "archive {filename} does not match a release target for warpspec v{version}"
+                )
             }
             Self::ArchiveMissing { filename } => {
                 write!(f, "archive {filename} is not in the archives directory")
@@ -1140,9 +1168,8 @@ fn check_policy(
     if record.archives.is_empty() {
         out.push(Violation::NoArchives);
     }
-    let prefix = format!("warpspec-v{}-", expected.version);
     for (name, _) in record.archives.iter() {
-        if !name.as_str().starts_with(&prefix) {
+        if !name.matches_release(&expected.version) {
             out.push(Violation::ArchiveNotForVersion {
                 filename: name.clone(),
                 version: expected.version.clone(),
@@ -1267,7 +1294,7 @@ fn scan_assets(dir: &Path) -> Result<AssetDir> {
                 path.display()
             );
         }
-        if name == SUMS_FILE || name.ends_with(SIDECAR_SUFFIX) {
+        if checksum_name(&name) {
             continue;
         }
         archives.insert(name);
@@ -1487,6 +1514,73 @@ pub struct VerifyOpts {
     pub report: Option<PathBuf>,
 }
 
+struct OutputFile {
+    path: PathBuf,
+    replace: bool,
+}
+
+impl OutputFile {
+    fn new(path: &Path, input: &Path, assets: Option<&Path>) -> Result<Self> {
+        let Some(name) = path.file_name() else {
+            bail!("expected an output file: {}", path.display());
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let (dest, replace) = match path.symlink_metadata() {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    bail!("not a regular output file: {}", path.display());
+                }
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+                    bail!("output has multiple hard links: {}", path.display());
+                }
+                (path.canonicalize()?, true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (parent.join(name), false),
+            Err(e) => return Err(e.into()),
+        };
+        if dest == input.canonicalize()? || name.to_str().is_some_and(checksum_name) {
+            bail!("would overwrite a release input: {}", path.display());
+        }
+        if let Some(dir) = assets {
+            // even a new file here becomes an unrecorded archive on the next check
+            if parent == dir.canonicalize()? {
+                bail!("output must be outside the archives directory");
+            }
+            // an asset can itself be a symlink to an output outside the directory
+            for entry in fs::read_dir(dir)? {
+                if entry?.path().canonicalize()? == dest {
+                    bail!("would overwrite a release asset: {}", path.display());
+                }
+            }
+        }
+        Ok(Self {
+            path: dest,
+            replace,
+        })
+    }
+
+    fn write(&self, value: &impl Serialize) -> Result<()> {
+        use std::io::Write;
+        let mut file =
+            tempfile::NamedTempFile::new_in(self.path.parent().expect("absolute output path"))?;
+        serde_json::to_writer_pretty(&mut file, value)?;
+        writeln!(file)?;
+        if self.replace {
+            file.persist(&self.path)
+        } else {
+            // two new output names can alias on a case-insensitive filesystem
+            file.persist_noclobber(&self.path)
+        }
+        .wrap_err_with(|| format!("writing {}", self.path.display()))?;
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     record: &'a Path,
@@ -1502,7 +1596,7 @@ fn announce(
     expected: &Expected,
     archives_checked: bool,
     verdict: &Verdict,
-    report: Option<&Path>,
+    report: Option<OutputFile>,
 ) -> Result<bool> {
     if let Some(path) = report {
         let body = Report {
@@ -1513,8 +1607,7 @@ fn announce(
             accepted: matches!(verdict, Verdict::Accepted),
             violations: verdict.violations(),
         };
-        let json = serde_json::to_string_pretty(&body)?;
-        fs::write(path, json + "\n").wrap_err_with(|| format!("writing {}", path.display()))?;
+        path.write(&body)?;
     }
     match verdict {
         Verdict::Accepted => {
@@ -1558,22 +1651,25 @@ pub fn generate(opts: &GenerateOpts) -> Result<bool> {
         .wrap_err_with(|| format!("parsing evidence {}", opts.evidence.display()))?;
     let created = opts.created_at.clone().unwrap_or_else(UtcTimestamp::now);
     let record = assemble(&opts.expected, created, evidence, &opts.archives_dir)?;
-    let json = serde_json::to_string_pretty(&record)?;
-    fs::write(&opts.out, json + "\n")
-        .wrap_err_with(|| format!("writing {}", opts.out.display()))?;
+    let output = OutputFile::new(&opts.out, &opts.evidence, Some(&opts.archives_dir))
+        .wrap_err("invalid --out")?;
+    let report = opts
+        .report
+        .as_deref()
+        .map(|path| OutputFile::new(path, &opts.evidence, Some(&opts.archives_dir)))
+        .transpose()
+        .wrap_err("invalid --report")?;
+    if report.as_ref().is_some_and(|r| r.path == output.path) {
+        bail!("--report cannot replace --out");
+    }
+    output.write(&record)?;
     let verdict = verify(
         &record,
         &opts.expected,
         &opts.policy,
         Some(&opts.archives_dir),
     )?;
-    announce(
-        &opts.out,
-        &opts.expected,
-        true,
-        &verdict,
-        opts.report.as_deref(),
-    )
+    announce(&opts.out, &opts.expected, true, &verdict, report)
 }
 
 /// Parses and verifies the record `opts` names; returns whether it was accepted
@@ -1590,7 +1686,11 @@ pub fn verify_file(opts: &VerifyOpts) -> Result<bool> {
         &opts.expected,
         opts.archives_dir.is_some(),
         &verdict,
-        opts.report.as_deref(),
+        opts.report
+            .as_deref()
+            .map(|path| OutputFile::new(path, &opts.record, opts.archives_dir.as_deref()))
+            .transpose()
+            .wrap_err("invalid --report")?,
     )
 }
 
@@ -1725,6 +1825,53 @@ mod tests {
                     found: "0.4.1".parse().unwrap()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn release_versions_follow_cargo_numeric_bounds_and_prerelease_rules() {
+        for bad in [
+            "0.5.0-01",
+            "0.5.0-rc.01",
+            "0.5.0+build",
+            "0.5.0-rc+build",
+            "18446744073709551616.0.0",
+            "0.18446744073709551616.0",
+            "0.5.18446744073709551616",
+        ] {
+            assert!(bad.parse::<Version>().is_err(), "{bad}");
+        }
+        for valid in [
+            "0.5.0",
+            "0.5.0-rc.1",
+            "0.5.0-0a",
+            "0.5.0-0",
+            "18446744073709551615.0.0",
+        ] {
+            assert_eq!(valid.parse::<Version>().unwrap().as_str(), valid);
+        }
+    }
+
+    #[test]
+    fn final_releases_require_the_platform_immediately_after_the_version() {
+        for name in [
+            "warpspec-v0.5.0-rc1-linux-x86_64.tar.gz",
+            "warpspec-v0.5.0-rc1-x86_64-unknown-linux-gnu.tar.gz",
+        ] {
+            assert_eq!(
+                violations(&record_json(&[(name, b"candidate")])),
+                [Violation::ArchiveNotForVersion {
+                    filename: name.parse().unwrap(),
+                    version: expected().version,
+                }]
+            );
+        }
+        assert_eq!(
+            violations(&record_json(&[
+                (ARCHIVE_A, b"linux"),
+                (ARCHIVE_B, b"windows")
+            ])),
+            []
         );
     }
 
@@ -2140,6 +2287,63 @@ mod tests {
             .unwrap()
             .violations()
             .to_vec()
+    }
+
+    #[test]
+    fn reports_cannot_replace_release_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, assets) = generate_into(tmp.path());
+        let record = tmp.path().join("record.json");
+        let paths = [
+            assets.join("../record.json"),
+            assets.join(ARCHIVE_A),
+            assets.join(SUMS_FILE),
+            assets.join(format!("{ARCHIVE_B}{SIDECAR_SUFFIX}")),
+        ];
+        let check = |path: PathBuf| {
+            let before = fs::read(&path).unwrap();
+            let err = verify_file(&VerifyOpts {
+                record: record.clone(),
+                expected: expected(),
+                archives_dir: Some(assets.clone()),
+                policy: Policy::release(),
+                report: Some(path.clone()),
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("--report"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), before);
+        };
+        for path in paths {
+            check(path);
+        }
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("alias");
+            fs::hard_link(&record, &link).unwrap();
+            check(link);
+            let link = tmp.path().join("linked");
+            std::os::unix::fs::symlink(assets.join(ARCHIVE_B), &link).unwrap();
+            check(link);
+        }
+    }
+
+    #[test]
+    fn generation_rejects_a_shared_record_and_report_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, assets) = generate_into(tmp.path());
+        let out = tmp.path().join("new.json");
+        let err = generate(&GenerateOpts {
+            expected: expected(),
+            evidence: tmp.path().join("evidence.json"),
+            out: out.clone(),
+            report: Some(assets.join("../new.json")),
+            archives_dir: assets,
+            created_at: None,
+            policy: Policy::release(),
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "--report cannot replace --out");
+        assert!(!out.exists());
     }
 
     #[test]
