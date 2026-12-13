@@ -1850,7 +1850,11 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
     use warpspec_lir::{Dialect, lower_model};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/specs");
     let dir = tempfile::tempdir().unwrap();
-    for (name, distinct, generated) in [("QuantPacked", 2, 3), ("QuantSparse", 1, 65)] {
+    for (name, distinct, generated) in [
+        ("QuantPacked", 2, 3),
+        ("QuantSparse", 1, 65),
+        ("QuantShapes", 1, 2),
+    ] {
         let path = dir.path().join("model.rs");
         let out = warpspec_gen::run_in_process([
             Path::new("warpspec-gen"),

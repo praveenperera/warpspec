@@ -162,7 +162,7 @@ FuzzTLA: it generates its own specs (records, variant records, sequences, functi
 `EXCEPT`, `CHOOSE`, `LOCAL` definitions, quantifiers, `\div` and `%` on negative values,
 CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversarial family
 (`override`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`,
-`lazy-function`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
+`set-quantifier`, `lazy-function`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
 `runtime-class-set`), and checks each
 with TLC and with warpspec's BFS, `--threads`, `--compact`, `--compact` with `--spill`, `--continue` and
 `--dfid`, and checks its Cranelift JIT and C CPU backends against its rustc runner. Every mismatch is minimized into a module, cfg and `repro.json` under

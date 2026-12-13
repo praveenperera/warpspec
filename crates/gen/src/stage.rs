@@ -16290,8 +16290,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Some(LazyDom::Lambda { .. })
             );
             if materialized {
-                self.const_fn_startup.borrow_mut().insert(id.clone(), true);
-                if !self.skip_fn_record() {
+                if self.skip_fn_record() {
+                    // a later non-probe must still commit the normalization
+                    self.const_fn_startup.borrow_mut().remove(id);
+                } else {
+                    self.const_fn_startup.borrow_mut().insert(id.clone(), true);
                     self.global_fn_norms
                         .borrow_mut()
                         .insert(id.clone(), GlobalNorm::Always);
@@ -16375,9 +16378,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             _ => false,
         };
-        self.const_fn_startup
-            .borrow_mut()
-            .insert(id.clone(), materialized);
+        if materialized && self.rt.probing() {
+            self.const_fn_startup.borrow_mut().remove(id);
+        } else {
+            self.const_fn_startup
+                .borrow_mut()
+                .insert(id.clone(), materialized);
+        }
         materialized
     }
 

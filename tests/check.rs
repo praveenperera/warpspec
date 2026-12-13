@@ -4669,11 +4669,16 @@ mod metal {
 
     #[test]
     fn packed_set_quantifiers_match_tlc_on_metal() {
-        let out = run(&["check", "tests/specs/QuantPacked.tla", "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
-        assert_eq!(counts(&v), (2, 3, 2), "{v}");
+        for (spec, want) in [
+            ("tests/specs/QuantPacked.tla", (2, 3, 2)),
+            ("tests/specs/QuantShapes.tla", (1, 2, 1)),
+        ] {
+            let out = run(&["check", spec, "--gpu", "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{v}");
+            assert_eq!(v["backend"], "metal", "{v}");
+            assert_eq!(counts(&v), want, "{v}");
+        }
     }
 
     /// PaxosCommit with RM = 2 and 3 acceptors: TLC finds 1,321,761 distinct states,

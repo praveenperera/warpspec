@@ -88,8 +88,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if cases <= 8 {
             return Ok(None);
         }
+        // unrolling a single comparison with a literal folds it into bit tests
+        if let ([bound], [V::Set(..)], Ast::Bin("=" | "#", a, b)) = (bounds, sets.as_slice(), body)
+            && !bound.tuple
+            && let [name] = bound.names.as_slice()
+            && [(a, b), (b, a)].iter().any(|(x, literal)| {
+                matches!(x.as_ref(), Ast::Ident(n) if n == name)
+                    && matches!(literal.as_ref(), Ast::Num(_) | Ast::Str(_) | Ast::Bool(_))
+            })
+        {
+            return Ok(None);
+        }
         let open = self.conds_guard(cx);
         let mut sub = cx.quant_body();
+        // replay applies the enclosing error scopes once, including to memoized checks
+        sub.pred_scopes.clear();
+        sub.demote_module_since = None;
+        sub.demote_all_since = None;
         let mut inner = env.clone();
         let mut cursors = Vec::new();
         for (b, set) in bounds.iter().zip(&sets) {
@@ -109,7 +124,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             &format!("[u64; {}]", words.len()),
                             format!("[{}]", words.join(", ")),
                         );
-                        let member = self.quant_member(&mut sub, &index, &u.list, 0)?;
+                        let member = self.quant_member(cx, &mut sub, &index, &u.list)?;
                         (
                             format!("{}u64", u.len()),
                             format!(
@@ -254,7 +269,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Decode a universe position once per iteration, preserving tuple and record structure
-    fn quant_member(&self, cx: &mut Cx, index: &str, values: &[CV], base: usize) -> R<V> {
+    fn quant_member(&self, outer: &mut Cx, cx: &mut Cx, index: &str, values: &[CV]) -> R<V> {
         if values.len() == 1 {
             return Ok(V::C(values[0].clone()));
         }
@@ -267,17 +282,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let hi = lo + (values.len() - 1) as i64;
             return Ok(self.ti(
                 cx,
-                format!(
-                    "({index} as i64).wrapping_sub({base}i64).wrapping_add({})",
-                    int_lit(lo)
-                ),
+                format!("({index} as i64).wrapping_add({})", int_lit(lo)),
                 Some((lo, hi)),
             ));
         }
-        let mid = values.len() / 2;
-        let left = self.quant_member(cx, index, &values[..mid], base)?;
-        let right = self.quant_member(cx, index, &values[mid..], base + mid)?;
-        let cond = V::B(self.t(cx, "bool", format!("{index} < {}u64", base + mid)));
-        self.select(cx, &cond, left, right)
+        // keep the code table outside the search so each cursor needs only one load
+        let ty = Ty::elem_of(values)?;
+        if let Ty::Enum(u) = &ty {
+            return Ok(V::E(u.clone(), index.into()));
+        }
+        let codes = values
+            .iter()
+            .map(|v| {
+                let bits = self.encode_const(&ty, v)?;
+                Ok(format!("{bits}u64"))
+            })
+            .collect::<R<Vec<_>>>()?;
+        let table = self.t(
+            outer,
+            &format!("[u64; {}]", codes.len()),
+            format!("[{}]", codes.join(", ")),
+        );
+        let raw = self.t(cx, "u64", format!("{table}[{index} as usize]"));
+        self.decode(cx, &ty, &raw)
     }
 }

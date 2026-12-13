@@ -289,24 +289,6 @@ fn assert_set_search(tla: &str, cfg: &str, want: &Tlc) {
 }
 
 #[test]
-fn tuple_and_record_members_in_nested_and_separate_domains() {
-    assert_set_search(
-        r"---- MODULE M ----
-EXTENDS Integers
-VARIABLES s, t
-Init == s = {<<1, 2>>, <<10, 1>>} /\ t = {[i |-> 3], [i |-> 19]}
-Next == /\ UNCHANGED <<s, t>>
-        /\ (\E <<x,y>> \in s, r \in t : x + y + r.i = 30) = TRUE
-TypeOK == s \subseteq ((1..10) \X (1..2)) /\ t \subseteq [i : 1..20]
-Inv == \A <<x,y>> \in s : \E r \in t : x + y <= r.i
-====
-",
-        "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n",
-        &Tlc::Passed((1, 2, 1)),
-    );
-}
-
-#[test]
 fn next_stops_on_an_invalid_application_before_a_witness() {
     assert_set_search(
         r"---- MODULE M ----
@@ -338,18 +320,19 @@ fn large_set_searches_match_tlc() {
             (2, 3, 2),
         ),
         (
+            "QuantShapes",
+            include_str!("../specs/QuantShapes.tla"),
+            include_str!("../specs/QuantShapes.cfg"),
+            (1, 2, 1),
+        ),
+        (
             "QuantSparse",
             include_str!("../specs/QuantSparse.tla"),
             include_str!("../specs/QuantSparse.cfg"),
             (1, 65, 1),
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (spec, config) = write_spec(dir.path(), name, tla, cfg);
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
-            let (code, v) = check(&spec, &config, backend, &[]);
-            assert_report(&format!("{name} {backend}"), code, v, &Tlc::Passed(counts));
-        }
+        assert_set_search(&tla.replacen(name, "M", 1), cfg, &Tlc::Passed(counts));
     }
 }
 
