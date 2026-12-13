@@ -12340,6 +12340,7 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
     // past the cache, the JIT itself refuses a description whose tables are not the model's
     let edited = tempfile::tempdir().expect("temp dir");
     let desc = edited.path().join("model.json");
+    std::fs::write(desc.with_extension("lir"), &ir).expect("copy the matching module");
     let mut d: Value = serde_json::from_str(
         &std::fs::read_to_string(live.join("model.json")).expect("read the description"),
     )

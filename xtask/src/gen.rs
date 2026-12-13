@@ -14,7 +14,7 @@ use crate::util::{self, Waited, capture, merged_now, py_splitlines, py_strip, sa
 
 #[path = "../../crates/gen/src/catalog.rs"]
 mod catalog;
-pub use catalog::{GenModel, GEN_MODELS};
+pub use catalog::{GEN_MODELS, GenModel};
 
 /// Builds `warpspec-gen` from `root/gen` into `target` and returns the binary
 pub fn build_generator(root: &Path, target: &Path) -> Result<PathBuf> {

@@ -11,7 +11,7 @@ macro_rules! probes {
     ($($name:ident: $t:ident, $native:ident, $op:ident);*;) => {
         const NAMES:&[&str]=&[$(stringify!($name)),*];
         const FNS:&[fn(u64,u64)->u64]=&[$(|a,b| {
-            let x=if stringify!($t)=="I128" {(a as i128)<<64} else {a as i128};
+            let x=if $t==I128 {(a as i128)<<64} else {a as i128};
             (x as $native).$op(b as i64 as $native) as u64
         }),*];
         fn probes()->Module {

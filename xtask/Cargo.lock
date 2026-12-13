@@ -847,11 +847,9 @@ version = "0.4.0"
 name = "warpspec-lir"
 version = "0.4.0"
 dependencies = [
- "quote",
  "serde",
  "serde_json",
  "sha2",
- "syn 2.0.119",
  "warpspec-abi",
 ]
 
