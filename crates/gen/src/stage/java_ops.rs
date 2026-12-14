@@ -80,7 +80,7 @@ fn not_a_count(key: &CV, count: &CV) -> crate::cv::Fault {
     ))
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// `FoldBag(op, base, bag)` as TLC's Java computes it, its arguments evaluated
@@ -283,7 +283,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut out = Vec::new();
                 for (f, n) in fields {
                     out.push(Copies {
-                        key: CV::Str(f.clone()),
+                        key: self.order.string(f.clone()),
                         held: self.has_field(cx, &shape, f)?,
                         count: n.clone(),
                     });
@@ -313,7 +313,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => {
                 return Ok(None);
             }
-            _ => match graph(bag) {
+            _ => match graph(&self.order, bag) {
                 Some(g) => g
                     .into_iter()
                     .map(|(key, n)| Copies {

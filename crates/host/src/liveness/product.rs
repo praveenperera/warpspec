@@ -894,7 +894,7 @@ pub(super) fn check_all(g: &Graph, checks: &[LiveCheck], fair: &[(bool, u32, u32
     let tallies: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                scope.spawn(|| {
+                scope.spawn(|| crate::rt::task(|| {
                     let wmem = Mem::from_plan(&plan);
                     loop {
                         // checks go out in order, so every one before the first decided runs
@@ -909,7 +909,7 @@ pub(super) fn check_all(g: &Graph, checks: &[LiveCheck], fair: &[(bool, u32, u32
                         slots.lock().unwrap_or_else(|e| e.into_inner())[k] = Some(r);
                     }
                     wmem.tally()
-                })
+                }))
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("a check worker panicked")).collect()

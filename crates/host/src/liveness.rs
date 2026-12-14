@@ -921,7 +921,7 @@ fn par_range<S: Send>(
     let mut out: Vec<(usize, S)> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                sc.spawn(|| {
+                sc.spawn(|| crate::rt::task(|| {
                     let mut done = Vec::new();
                     loop {
                         let a = next.fetch_add(CHUNK, Ordering::Relaxed);
@@ -938,7 +938,7 @@ fn par_range<S: Send>(
                     }
 
                     done
-                })
+                }))
             })
             .collect();
         handles

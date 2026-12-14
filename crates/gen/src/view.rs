@@ -181,7 +181,8 @@ impl View {
             ));
         }
         // a set read from a variable is its members, as the trace prints it
-        fold(v).ok_or_else(|| cannot("its value depends on more than the state's variables"))
+        fold(&g.order, v)
+            .ok_or_else(|| cannot("its value depends on more than the state's variables"))
     }
 }
 

@@ -17,7 +17,7 @@ use crate::ty::{KeySeg, Lay, Pos, Ty, clog2};
 
 /// The universes enums and sets index into, each listed once
 #[derive(Default)]
-struct Univs(Vec<Rc<Univ>>);
+struct Univs(Vec<Rc<Univ>>, TlcOrder);
 
 impl Univs {
     fn ix(&mut self, u: &Rc<Univ>) -> usize {
@@ -33,7 +33,7 @@ impl Univs {
 
 /// How `m`'s states decode
 pub fn describe(m: &Model) -> Result<desc::Layout, String> {
-    let mut us = Univs::default();
+    let mut us = Univs(Vec::new(), m.names.clone());
     let vars = m
         .layout
         .vars
@@ -60,8 +60,8 @@ pub(crate) fn value(c: &CV) -> Val {
     match c {
         CV::Bool(b) => Val::Bool(*b),
         CV::Int(i) => Val::Int(*i),
-        CV::Str(s) => Val::Str(s.clone()),
-        CV::Model(s) => Val::Model(s.clone()),
+        CV::Str(s) => Val::Str(s.to_string()),
+        CV::Model(s) => Val::Model(s.to_string()),
         CV::Tup(xs) => Val::Seq(xs.iter().map(value).collect()),
         CV::Set(xs) => Val::Set(xs.iter().map(value).collect()),
         // a record holds any function on strings, which TLC prints as pairs when a string
@@ -90,7 +90,7 @@ fn keyed<T>(kids: Vec<(CV, T)>) -> Map<T> {
         Shape::Rec => Map::Rec(
             kids.into_iter()
                 .map(|(k, x)| match k {
-                    CV::Str(n) => (n, x),
+                    CV::Str(n) => (n.into_text(), x),
                     // Shape::of names a record only when every key is a string
                     other => (other.to_string(), x),
                 })
@@ -137,11 +137,7 @@ fn ty(t: &Ty, us: &mut Univs) -> desc::Ty {
                         .list
                         .iter()
                         .enumerate()
-                        .filter(|(_, sh)| {
-                            CV::Str(n.clone())
-                                .member(sh, &TlcOrder::default())
-                                .unwrap_or(false)
-                        })
+                        .filter(|(_, sh)| sh.has_field_name(n))
                         .map(|(i, _)| i as u64)
                         .collect(),
                     bits: width(ft),
@@ -165,7 +161,7 @@ fn ty(t: &Ty, us: &mut Univs) -> desc::Ty {
             }),
         }),
         Ty::Rec(_) | Ty::Fun(_) => desc::Ty::Map(keyed(
-            keys_of(t)
+            keys_of(t, &us.1)
                 .into_iter()
                 .map(|(k, ft)| {
                     (
@@ -239,7 +235,7 @@ fn lay(l: &Lay, us: &mut Univs) -> desc::Lay {
         }
         Lay::Rec(fs) => desc::Lay::Map(keyed(
             fs.iter()
-                .map(|(n, x)| (CV::Str(n.clone()), lay(x, us)))
+                .map(|(n, x)| (us.1.string(n.clone()), lay(x, us)))
                 .collect(),
         )),
         Lay::Fun(kv) => desc::Lay::Map(keyed(

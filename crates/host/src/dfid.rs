@@ -273,8 +273,6 @@ impl<P: Spec> Expansion<'_, P> {
     fn slots(&mut self) -> Option<&ExpansionSlots<P::St>> {
         if self.slots.is_none() {
             let named = trace::expansion_slots::<P>(self.s, self.level);
-            // the search's own level, which the checks after this one read
-            crate::rt::set_thread_level(Some(self.level));
             self.slots = Some(named);
         }
         self.slots.as_ref().and_then(Option::as_ref)
@@ -519,6 +517,10 @@ impl<P: Spec> Search<P> {
     /// Pushes `s`, found at the depth the stack reaches, and expands it in iteration `k`
     fn expand(&mut self, s: P::St, fp: P::Fp, k: u32) -> Result<(), Failure<P::St>> {
         let depth = self.stack.len() as u32;
+        crate::rt::at_level(u64::from(depth) + 1, || self.expand_at(s, fp, k, depth))
+    }
+
+    fn expand_at(&mut self, s: P::St, fp: P::Fp, k: u32, depth: u32) -> Result<(), Failure<P::St>> {
         if let Some(m) = self.marks.get_mut(&fp) {
             m.expanded = k;
         }
@@ -527,8 +529,6 @@ impl<P: Spec> Search<P> {
         kids.clear();
         self.stack.push(Frame { state: s, fp, kids: Vec::new(), next: 0 });
         self.sink.clear();
-        // TLC's level of `s`, which Init's states start at 1
-        crate::rt::set_thread_level(Some(u64::from(depth) + 1));
         let n = P::successors(&s, self.inline, &mut self.sink);
         // the first successor Next failed to compute, before the pruned ones cut short join it
         let next_at = self.sink.overflow_at;
@@ -817,8 +817,7 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     check_pre_init_eval::<P>()?;
     let start = Instant::now();
     let mut search = Search::<P>::new(inline, max_depth, deadlock);
-    crate::rt::set_thread_level(Some(0));
-    let run = search.run(max_depth).map_err(settled::<P>);
+    let run = crate::rt::at_level(0, || search.run(max_depth)).map_err(settled::<P>);
     let secs = start.elapsed().as_secs_f64();
     // a stop on an error computing a successor reports what TLC had counted when it met it
     let (mut tot, widths) = match (&run, search.at_fault.take()) {

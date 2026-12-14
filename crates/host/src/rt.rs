@@ -4,7 +4,7 @@
 //! A model compiled into the runner calls these functions as `rt::name(..)`; a model built
 //! outside it (a model library, Cranelift's code) calls them through [`HOOKS`], the same
 //! functions behind the model ABI's `ws_runtime` table. The drivers say which level they
-//! expand ([`set_level`], or [`set_thread_level`] for a search whose threads are at different
+//! expand ([`set_level`], or [`Worker::set_level`] for a search whose threads are at different
 //! depths), mark where each state's expansion starts ([`expand_begin`], which the model
 //! calls), and mute the effects while they explore again to rebuild a trace ([`mute`]);
 //! [`begin`] readies the registers for a search, and [`replay_from_start`] for exploring its
@@ -121,30 +121,138 @@ pub enum Mute {
     All,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum ActionReplay {
+    #[default]
     Search,
     Through(u32),
     Unplaced,
 }
 
-thread_local! {
-    /// The level this thread expands at, when it differs from the others'
-    static THREAD_LEVEL: Cell<Option<i64>> = const { Cell::new(None) };
-    /// Only Next's effects through the action that supplies the trace step are visible
-    static RECOVERY_CUT: Cell<ActionReplay> = const { Cell::new(ActionReplay::Search) };
-    static RECOVERY_LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-    /// The effects already done while expanding the current state
-    static DONE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    /// The register reads already made while expanding the current state, by number
-    static READS: RefCell<Vec<(u64, Option<i64>)>> = const { RefCell::new(Vec::new()) };
-    /// The print being built
-    static PRINT: RefCell<Print> = const { RefCell::new(Print { on: false, fx: 0, parts: Vec::new(), cur: Vec::new() }) };
-    /// Init's effects as [`record_start`] runs the model's start, which it keeps rather than
-    /// does
-    static RECORDING: RefCell<Option<Vec<(u64, Effect)>>> = const { RefCell::new(None) };
+mod callback;
+
+/// Effects and reads shared by the slots of one successor expansion
+#[derive(Default)]
+struct Expansion {
+    done: Vec<u64>,
+    reads: Vec<(u64, Option<i64>)>,
 }
 
+impl Expansion {
+    fn begin(&mut self) {
+        self.done.clear();
+        self.reads.clear();
+    }
+
+    fn fresh(&mut self, fx: u64) -> bool {
+        if fx == 0 { return true; }
+        if self.done.contains(&fx) { return false; }
+        self.done.push(fx);
+        true
+    }
+
+    fn read(&mut self, fx: u64, current: impl FnOnce() -> Option<i64>) -> Option<i64> {
+        if fx == 0 { return current(); }
+        if let Some((_, v)) = self.reads.iter().find(|(id, _)| *id == fx) {
+            return *v;
+        }
+        let value = current();
+        self.reads.push((fx, value));
+        value
+    }
+}
+
+/// The state of one worker while it evaluates a model
+#[derive(Default)]
+pub struct Worker {
+    level: Cell<Option<i64>>,
+    cut: Cell<ActionReplay>,
+    lines: RefCell<Option<Vec<String>>>,
+    expansion: RefCell<Expansion>,
+    print: RefCell<Print>,
+    recording: RefCell<Option<Vec<(u64, Effect)>>>,
+}
+
+impl Worker {
+    pub(crate) fn reads(&self) -> ExpansionReads {
+        ExpansionReads(self.expansion.borrow().reads.clone())
+    }
+
+    fn emit(&self, line: &str) {
+        if let Some(lines) = self.lines.borrow_mut().as_mut() {
+            lines.push(line.to_owned());
+        } else {
+            print_line(line);
+        }
+    }
+
+    /// Sets this worker's depth, or follows the shared search depth
+    pub fn set_level(&self, level: Option<u64>) {
+        self.level.set(level.map(|l| l as i64));
+    }
+
+    /// Evaluates a diagnostic expansion at the original depth
+    pub(crate) fn at_level<T>(&self, level: u64, f: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a Cell<Option<i64>>, Option<i64>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(&self.level, self.level.replace(Some(level as i64)));
+        f()
+    }
+
+    /// The depth observed by this worker's model
+    pub(crate) fn level(&self) -> i64 {
+        self.level.get().unwrap_or_else(search_level)
+    }
+
+    /// Starts an expansion while retaining the buffers for this worker
+    pub(crate) fn expand_begin(&self) -> u64 {
+        self.expansion.borrow_mut().begin();
+        0
+    }
+
+    fn fresh(&self, fx: u64) -> bool {
+        match self.cut.get() {
+            // an iteration mixed into the effect number hides the originating action
+            ActionReplay::Through(_) if fx & (1 << 63) != 0 => {
+                self.cut.set(ActionReplay::Unplaced);
+                false
+            }
+            ActionReplay::Through(cut) if fx == 0 || fx > u64::from(cut) => false,
+            ActionReplay::Unplaced => false,
+            ActionReplay::Search | ActionReplay::Through(_) => self.expansion.borrow_mut().fresh(fx),
+        }
+    }
+
+    fn read(&self, fx: u64, i: i64) -> Option<i64> {
+        self.expansion.borrow_mut().read(fx, || {
+            // a start can read its own writes before the driver replays them
+            self.recording.borrow().as_ref().and_then(|kept| {
+                kept.iter().rev().find_map(|(_, e)| match *e {
+                    Effect::Set(j, v) if j == i => Some(v),
+                    _ => None,
+                })
+            }).or_else(|| regs().get(&i).copied())
+        })
+    }
+
+    fn record(&self, fx: u64, effect: Effect) -> Option<Effect> {
+        if let Some(kept) = self.recording.borrow_mut().as_mut() {
+            kept.push((fx, effect));
+            None
+        } else {
+            Some(effect)
+        }
+    }
+}
+
+/// Runs a model on a new worker with independent expansion buffers
+pub(crate) fn task<T>(run: impl FnOnce() -> T) -> T {
+    Worker::default().scope(run)
+}
+
+#[derive(Default)]
 struct Print {
     /// Whether the print happens
     on: bool,
@@ -156,27 +264,21 @@ struct Print {
     cur: Vec<u8>,
 }
 
+pub(crate) fn search_level() -> i64 {
+    LEVEL.load(Ordering::Relaxed)
+}
+
 /// Sets the level of the states the search expands next: 0 while it checks the initial
 /// states, which are level 1, then the level of the states it expands
 pub fn set_level(level: u64) {
     LEVEL.store(level as i64, Ordering::Relaxed);
 }
 
-/// Sets the level this thread expands at, or `None` to follow [`set_level`]
-pub fn set_thread_level(level: Option<u64>) {
-    THREAD_LEVEL.with(|l| l.set(level.map(|l| l as i64)));
-}
-
-/// Run a diagnostic expansion at its original depth without changing the search level
+/// Run a diagnostic expansion at its original depth
 pub(crate) fn at_level<T>(level: u64, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<i64>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            THREAD_LEVEL.set(self.0);
-        }
-    }
-    let _restore = Restore(THREAD_LEVEL.replace(Some(level as i64)));
-    f()
+    let worker = Worker::default();
+    worker.set_level(Some(level));
+    worker.scope(f)
 }
 
 /// Mutes effects while the drivers explore states again, as to rebuild a trace, so nothing
@@ -277,15 +379,13 @@ pub fn replay_from_init() {
 pub fn rehearse<T>(f: impl FnOnce() -> T) -> T {
     let regs_were = snapshot();
     let pending_was = PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let done_was = DONE.with(|d| d.borrow().clone());
-    let reads_were = READS.with(|r| r.borrow().clone());
+
     let was = mute(Mute::Prints);
-    let out = f();
+    let out = task(f);
     mute(was);
     restore(&regs_were);
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = pending_was;
-    DONE.with(|d| *d.borrow_mut() = done_was);
-    READS.with(|r| *r.borrow_mut() = reads_were);
+
     out
 }
 
@@ -310,44 +410,14 @@ pub fn fx_at(fx: u64, i: u64) -> u64 {
     (z ^ (z >> 31)) | (1 << 63)
 }
 
-/// Whether effect `fx` happens now: 0 always does, another only the first time while
-/// expanding one state
-fn fresh(fx: u64) -> bool {
-    match RECOVERY_CUT.get() {
-        // Rust and LIR mix the effect id with an iteration. The result no longer
-        // identifies the action, so it cannot prove whether TLC reaches this effect
-        ActionReplay::Through(_) if fx & (1 << 63) != 0 => {
-            RECOVERY_CUT.set(ActionReplay::Unplaced);
-            return false;
-        }
-        ActionReplay::Through(cut) if fx == 0 || fx > u64::from(cut) => return false,
-        ActionReplay::Unplaced => return false,
-        ActionReplay::Search | ActionReplay::Through(_) => {}
-    }
-    fx == 0
-        || DONE.with(|d| {
-            let mut d = d.borrow_mut();
-            if d.contains(&fx) {
-                false
-            } else {
-                d.push(fx);
-                true
-            }
-        })
-}
-
 /// `TLCGet("level")` where the model expands a state: that state's level
 pub fn level() -> i64 {
-    THREAD_LEVEL
-        .with(Cell::get)
-        .unwrap_or_else(|| LEVEL.load(Ordering::Relaxed))
+    callback::with(Worker::level)
 }
 
 /// Starts the expansion of a state
 pub fn expand_begin() -> u64 {
-    DONE.with(|d| d.borrow_mut().clear());
-    READS.with(|r| r.borrow_mut().clear());
-    0
+    callback::with(Worker::expand_begin)
 }
 
 /// Values consumed by the numbered reads of an expansion, including shared prefixes
@@ -356,79 +426,28 @@ pub struct ExpansionReads(Vec<(u64, Option<i64>)>);
 
 impl ExpansionReads {
     pub(crate) fn current() -> Self {
-        Self(READS.with_borrow(Clone::clone))
+        callback::with(Worker::reads)
     }
-}
-
-/// Register `i` as read `fx`: read once per state expanded for a read numbered `fx`, which
-/// the slots that share it see alike, and afresh for 0
-fn read(fx: u64, i: i64) -> Option<i64> {
-    if fx == 0 {
-        return current(i);
-    }
-    READS.with(|r| {
-        let mut r = r.borrow_mut();
-        match r.iter().find(|(f, _)| *f == fx) {
-            Some(&(_, v)) => v,
-            None => {
-                let v = current(i);
-                r.push((fx, v));
-                v
-            }
-        }
-    })
-}
-
-/// Register `i` now. While [`record_start`] keeps the model's start's writes for the search
-/// to do later, the start reads the last value it wrote to `i` itself: TLC evaluates the
-/// ASSUMEs and Init in order, so a read after a write sees it, and a value the start computes
-/// from it is the one recorded, which a replay of the recorded writes cannot fix afterwards
-fn current(i: i64) -> Option<i64> {
-    let written = RECORDING.with(|r| {
-        r.borrow().as_ref().and_then(|kept| {
-            kept.iter().rev().find_map(|(_, e)| match *e {
-                Effect::Set(j, v) if j == i => Some(v),
-                _ => None,
-            })
-        })
-    });
-    written.or_else(|| regs().get(&i).copied())
 }
 
 /// Whether register `i` is set, as read `fx`
 pub fn reg_has(fx: u64, i: i64) -> bool {
-    read(fx, i).is_some()
+    callback::with(|worker| worker.read(fx, i)).is_some()
 }
 
 /// Register `i` as read `fx`, 0 when it is not set, which the model checks first with
 /// [`reg_has`]
 pub fn reg_get(fx: u64, i: i64) -> i64 {
-    read(fx, i).unwrap_or(0)
-}
-
-/// Keeps `e`, numbered `fx`, when [`record_start`] runs the model's start; else gives it back
-/// to do now
-fn record(fx: u64, e: Effect) -> Option<Effect> {
-    RECORDING.with(|r| match r.borrow_mut().as_mut() {
-        Some(r) => {
-            r.push((fx, e));
-            None
-        }
-        None => Some(e),
-    })
-}
-
-/// Whether [`record_start`] is running the model's start on this thread
-fn recording() -> bool {
-    RECORDING.with(|r| r.borrow().is_some())
+    callback::with(|worker| worker.read(fx, i)).unwrap_or(0)
 }
 
 /// Runs the model's start, `start`, keeping Init's effects rather than doing them, for the
 /// search to do in Init's order with [`start_through`] and [`start_rest`]
 pub fn record_start(start: fn()) {
-    RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
-    start();
-    let done = RECORDING.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    let worker = Worker::default();
+    worker.recording.replace(Some(Vec::new()));
+    worker.scope(start);
+    let done = worker.recording.take().expect("start records effects");
     *INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()) = done.clone();
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = done.into();
 }
@@ -496,24 +515,25 @@ pub fn start_rest() {
 
 /// `TLCSet(i, v)` where `on`
 pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 {
-    if on && record(fx, Effect::Set(i, v)).is_some() && muted() != Mute::All && fresh(fx) {
-        EFFECTS.fetch_add(1, Ordering::Relaxed);
-        regs().insert(i, v);
-    }
+    callback::with(|worker| {
+        if on && worker.record(fx, Effect::Set(i, v)).is_some() && muted() != Mute::All && worker.fresh(fx) {
+            EFFECTS.fetch_add(1, Ordering::Relaxed);
+            regs().insert(i, v);
+        }
+    });
     0
 }
 
 /// Starts a print, which happens where `on`
 pub fn pr_begin(on: bool, fx: u64) -> u64 {
-    // checked last, as `fresh` records the effect done; the model's start keeps every print
-    // it reaches, muted or not, as the search does them later
-    let on = on && (recording() || (muted() == Mute::Off && fresh(fx)));
-    // a print the start keeps is done later, with Init's other effects
-    if on && !recording() {
-        EFFECTS.fetch_add(1, Ordering::Relaxed);
-    }
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    callback::with(|worker| {
+        // check fresh last because it commits the effect to this expansion
+        let recording = worker.recording.borrow().is_some();
+        let on = on && (recording || (muted() == Mute::Off && worker.fresh(fx)));
+        if on && !recording {
+            EFFECTS.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut p = worker.print.borrow_mut();
         p.on = on;
         p.fx = fx;
         p.parts.clear();
@@ -528,8 +548,8 @@ const TOK: u64 = 0;
 
 /// The first `n` bytes of `word`, little-endian, where `on`
 pub fn pr_text(_tok: u64, on: bool, word: u64, n: u32) -> u64 {
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    callback::with(|worker| {
+        let mut p = worker.print.borrow_mut();
         if p.on && on {
             let n = (n as usize).min(8);
             p.cur.extend_from_slice(&word.to_le_bytes()[..n]);
@@ -540,8 +560,8 @@ pub fn pr_text(_tok: u64, on: bool, word: u64, n: u32) -> u64 {
 
 /// Integer `v`, where `on`
 pub fn pr_int(_tok: u64, on: bool, v: i64) -> u64 {
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    callback::with(|worker| {
+        let mut p = worker.print.borrow_mut();
         if p.on && on {
             p.cur.extend_from_slice(v.to_string().as_bytes());
         }
@@ -551,8 +571,8 @@ pub fn pr_int(_tok: u64, on: bool, v: i64) -> u64 {
 
 /// Ends `Print`'s first value
 pub fn pr_next(_tok: u64, _on: bool) -> u64 {
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    callback::with(|worker| {
+        let mut p = worker.print.borrow_mut();
         let cur = std::mem::take(&mut p.cur);
         p.parts.push(String::from_utf8_lossy(&cur).into_owned());
     });
@@ -561,26 +581,23 @@ pub fn pr_next(_tok: u64, _on: bool) -> u64 {
 
 /// Ends the print, writing its line
 pub fn pr_end(_tok: u64, _on: bool) -> u64 {
-    let line = PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    callback::with(|worker| {
+        let mut p = worker.print.borrow_mut();
         let cur = std::mem::take(&mut p.cur);
         p.parts.push(String::from_utf8_lossy(&cur).into_owned());
         let on = std::mem::replace(&mut p.on, false);
         let parts = std::mem::take(&mut p.parts);
-        on.then(|| {
+        if on {
             let line = parts
                 .iter()
                 .map(|v| ppr(v))
                 .collect::<Vec<_>>()
                 .join("  ");
-            (p.fx, line)
-        })
+            if let Some(Effect::Print(line)) = worker.record(p.fx, Effect::Print(line)) {
+                worker.emit(&line);
+            }
+        }
     });
-    if let Some((fx, line)) = line
-        && let Some(Effect::Print(line)) = record(fx, Effect::Print(line))
-    {
-        print_line(&line);
-    }
     TOK
 }
 
@@ -636,9 +653,6 @@ impl PrintLog {
 
 /// Writes one print's text to stdout, each of its lines as `print: <line>`, in one write
 fn print_line(text: &str) {
-    if RECOVERY_LINES.with_borrow_mut(|lines| lines.as_mut().is_some_and(|lines| { lines.push(text.to_owned()); true })) {
-        return;
-    }
     if COLLECTING.load(Ordering::Acquire) && let Some(log) = PRINT_LOG.lock().unwrap().as_mut() {
         log.lines.push(text.to_owned());
         return;
@@ -680,7 +694,7 @@ impl RecoveryEffects {
             || (walk.final_action() == FinalActionRebuild::RebuildFromParent && !self.through.is_empty())
     }
 
-    pub(crate) fn recover_init(self) -> bool {
+    pub(crate) fn recover_init(self, worker: &Worker) -> bool {
         if self.init_reads {
             // Init was evaluated against the ASSUME seeds, not its own final writes
             let seeds = INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).iter()
@@ -691,44 +705,47 @@ impl RecoveryEffects {
             if snapshot() != seeds { return false; }
         }
         for e in self.init() {
-            start_effect(e);
+            match e {
+                Effect::Print(line) => worker.emit(&line),
+                Effect::Set(i, v) => start_effect(Effect::Set(i, v)),
+            }
         }
         true
     }
 
-    pub(crate) fn recover_action(self, slot: u32, level: u64, run: impl FnOnce()) -> bool {
+    pub(crate) fn recover_action(self, worker: &Worker, slot: u32, level: u64, run: impl FnOnce()) -> bool {
         let Some(&cut) = self.through.get(slot as usize) else { return false };
-        struct Restore(ActionReplay, Mute);
-        impl Drop for Restore {
+        struct Restore<'a>(&'a Worker, ActionReplay, Mute);
+        impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                RECOVERY_CUT.set(self.0);
-                mute(self.1);
+                self.0.cut.set(self.1);
+                mute(self.2);
             }
         }
-        let _restore = Restore(RECOVERY_CUT.replace(ActionReplay::Through(cut)), mute(Mute::Off));
-        expand_begin();
-        at_level(level, run);
-        !matches!(RECOVERY_CUT.get(), ActionReplay::Unplaced)
+        let _restore = Restore(worker, worker.cut.replace(ActionReplay::Through(cut)), mute(Mute::Off));
+        worker.expand_begin();
+        worker.at_level(level, run);
+        !matches!(worker.cut.get(), ActionReplay::Unplaced)
     }
 }
 
 /// Commit the entire recovery together, never a partial pass or a diagnostic walk
-pub(crate) fn recover<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
+pub(crate) fn recover<T>(run: impl FnOnce(&Worker) -> Option<T>) -> Option<T> {
     struct Recovery {
         before: Option<BTreeMap<i64, i64>>,
         was: Mute,
     }
     impl Drop for Recovery {
         fn drop(&mut self) {
-            RECOVERY_LINES.take();
             mute(self.was);
             if let Some(before) = &self.before { restore(before); }
         }
     }
     let mut recovery = Recovery { before: Some(snapshot()), was: mute(Mute::Off) };
-    RECOVERY_LINES.replace(Some(Vec::new()));
-    let verified = run()?;
-    let lines = RECOVERY_LINES.take().expect("recovery captures prints");
+    let worker = Worker::default();
+    worker.lines.replace(Some(Vec::new()));
+    let verified = worker.scope(|| run(&worker))?;
+    let lines = worker.lines.take().expect("recovery captures prints");
     recovery.before = None;
     drop(recovery);
     for line in lines { print_line(&line); }
@@ -1141,12 +1158,33 @@ mod tests {
     }
 
     #[test]
+    fn nested_models_keep_separate_expansion_reads() {
+        let outer = Worker::default();
+        outer.recording.replace(Some(Vec::new()));
+        outer.scope(|| {
+            reg_set(true, 1, 3, 17);
+            assert_eq!(reg_get(2, 3), 17);
+            reg_set(true, 3, 3, 19);
+            let inner = Worker::default();
+            inner.recording.replace(Some(Vec::new()));
+            inner.scope(|| {
+                reg_set(true, 1, 3, 23);
+                assert_eq!(reg_get(2, 3), 23);
+            });
+            assert_eq!(reg_get(2, 3), 17);
+            expand_begin();
+            assert_eq!(reg_get(2, 3), 19);
+        });
+    }
+
+    #[test]
     fn a_shared_effect_happens_once_per_expansion() {
-        expand_begin();
-        assert!(fresh(7));
-        assert!(!fresh(7));
-        assert!(fresh(0) && fresh(0));
-        expand_begin();
-        assert!(fresh(7));
+        let worker = Worker::default();
+        worker.expand_begin();
+        assert!(worker.fresh(7));
+        assert!(!worker.fresh(7));
+        assert!(worker.fresh(0) && worker.fresh(0));
+        worker.expand_begin();
+        assert!(worker.fresh(7));
     }
 }

@@ -412,12 +412,14 @@ impl Reach {
 /// `from`'s TLC level `level`, from the registers `regs` its expansion started with, printing
 /// nothing and leaving the registers as they were
 pub(crate) fn rebuilds_last_step<P: Spec>(from: &P::St, regs: &ExpandFrom, level: u64, k: u32, cap: u64) -> bool {
-    crate::rt::at_level(level, || action_fits::<P>(from, regs, k, cap)) == StepEvidence::Clean
+    action_fits::<P>(level, from, regs, k, cap) == StepEvidence::Clean
 }
 
-fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> StepEvidence {
+fn action_fits<P: Spec>(level: u64, from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> StepEvidence {
+    let worker = crate::rt::Worker::default();
+    worker.set_level(Some(level));
     let names = P::meta().slot_names;
-    match regs.again(|| P::next_overflow_action(from, PrunedChecks::Checked)) {
+    match regs.again_on(&worker, || P::next_overflow_action(from, PrunedChecks::Checked)) {
         NextOverflow::None => {}
         NextOverflow::Action(OverflowAction::Slot { slot, .. }) if Reach::in_model(P::meta(), slot, k) == Reach::Skipped => {}
         NextOverflow::Action(OverflowAction::Slot { slot, site, .. }) if Reach::in_model(P::meta(), slot, k).exceeds_cap(site, cap) =>
@@ -443,14 +445,14 @@ fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> St
         fn pruned(&mut self, _: u32) {}
     }
     let mut count = Count::default();
-    regs.again(|| P::successors(from, false, &mut count));
+    regs.again_on(&worker, || P::successors(from, false, &mut count));
     if count.generated <= cap {
         return StepEvidence::Clean;
     }
     // the kept successors of each name TLC may build, more than any one of its actions of
     // that name generates
     let mut by_name: Vec<(_, u64)> = Vec::new();
-    regs.again(|| P::traced_successors(from, &mut |slot, _| {
+    regs.again_on(&worker, || P::traced_successors(from, &mut |slot, _| {
         if Reach::in_model(P::meta(), slot, k) == Reach::Skipped {
             return;
         }
@@ -498,7 +500,7 @@ fn init_found<P: Spec>(first: &P::St) -> bool {
 /// Check the action that built the held successor, independent of prefix recovery
 fn final_action<P: Spec>(p: &Path<P::St>, cap: u64, overflow: Option<OverflowAction>) -> StepEvidence {
     let regs = ExpandFrom::now::<P>();
-    let check = |from: &P::St, level, slot| crate::rt::at_level(level, || action_fits::<P>(from, &regs, slot, cap));
+    let check = |from: &P::St, level, slot| action_fits::<P>(level, from, &regs, slot, cap);
     let missing = StepEvidence::NotGathered;
     match (&p.pruned, p.target) {
         (Some(PrunedEnd::Successor { slot, .. }), _) => {
@@ -661,8 +663,8 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
             Some(fx) if !fx.active() => tr::EffectEvidence::NoEffects,
             // continued violations need their effects before the search advances
             Some(fx) if mode == CheckMode::Bfs || !runtime.one_worker => {
-                if let Some(verified) = crate::rt::recover(|| {
-                    replay::<P>(&plan, p, overflow, fx, t, &mut pass, &mut second)
+                if let Some(verified) = crate::rt::recover(|worker| {
+                    replay::<P>(worker, &plan, p, overflow, fx, t, &mut pass, &mut second)
                         .filter(|d| d.outcome().settled() && !d.outcome().exits_run())
                 }) { return verified; }
                 tr::EffectEvidence::NotReplayed
@@ -692,13 +694,13 @@ impl<St> GenSink<St> for UntilFault {
 }
 
 /// Replay only TLC's walks, from the registers the previous walk left behind
-fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, t: TraceArgs, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> Option<tr::DecidedRecovery> {
+fn replay<P: Spec>(worker: &crate::rt::Worker, plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, t: TraceArgs, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> Option<tr::DecidedRecovery> {
     use tr::RecoveryVisibility::TlcVisibleEffects;
     let cap = t.max_set_size;
     let visible = |phase| plan.effects(phase) == Some(TlcVisibleEffects);
     let prefix = p.fingerprint_steps().len();
     let walk = |pass: &mut tr::PassEvidence, counterexample: Option<tr::CounterexampleRecovery>| {
-        if (counterexample.is_some() || visible(RecoveryPhase::PrefixRecovery)) && !fx.recover_init() {
+        if (counterexample.is_some() || visible(RecoveryPhase::PrefixRecovery)) && !fx.recover_init(worker) {
             return false;
         }
         if fx.through.is_empty() { return true; }
@@ -717,14 +719,14 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
                 if !matches!(kind, RecoveryFailureKind::EvalFault(_)) || P::meta().pruned_checks
                     || crate::generated::writes_registers::<P>() { return false; }
                 let mut sink = UntilFault::default();
-                return fx.recover_action(slot, i as u64 + 1, || {
+                return fx.recover_action(worker, slot, i as u64 + 1, || {
                     P::successors(&pair[0], false, &mut sink);
                 }) && sink.raised;
             }
             // a check or an earlier recovery step can change the registers and hence
             // the faults and counts of this action, even after a matching successor
             if crate::generated::writes_registers::<P>() {
-                let evidence = crate::rt::at_level(i as u64 + 1, || action_fits::<P>(&pair[0], &ExpandFrom::now::<P>(), slot, cap));
+                let evidence = action_fits::<P>(i as u64 + 1, &pair[0], &ExpandFrom::now::<P>(), slot, cap);
                 if evidence != StepEvidence::Clean {
                     match phase {
                         RecoveryPhase::PrefixRecovery => pass.prefix = evidence,
@@ -736,7 +738,7 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
                 }
             }
             let mut matched = None;
-            if !fx.recover_action(slot, i as u64 + 1, || {
+            if !fx.recover_action(worker, slot, i as u64 + 1, || {
                 P::traced_successors(&pair[0], &mut |k, t| {
                     let same = t.as_ref() == pair[1].as_ref();
                     if matched.is_none() && (same || (phase.matches_by_fingerprint() && P::fp(t) == P::fp(&pair[1]))) {
@@ -765,13 +767,13 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
                 let Some(last) = p.states.last() else { return false; };
                 if pass.final_step != StepEvidence::Clean { return false; }
                 if crate::generated::writes_registers::<P>() {
-                    pass.final_step = crate::rt::at_level(p.states.len() as u64, || action_fits::<P>(last, &ExpandFrom::now::<P>(), *slot, cap));
+                    pass.final_step = action_fits::<P>(p.states.len() as u64, last, &ExpandFrom::now::<P>(), *slot, cap);
                     if pass.final_step != StepEvidence::Clean { return false; }
                 }
                 let mut matched = false;
-                return fx.recover_action(*slot, p.states.len() as u64, || {
+                return fx.recover_action(worker, *slot, p.states.len() as u64, || {
                     P::traced_pruned(last, &mut |k, _, cursor| {
-                        if k == *slot && cursor == it && crate::rt::ExpansionReads::current() == *reads {
+                        if k == *slot && cursor == it && worker.reads() == *reads {
                             matched = true;
                         }
                     });
@@ -779,7 +781,7 @@ fn replay<P: Spec>(plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<Ov
             }
             if let Some(OverflowAction::Slot { slot, .. }) = overflow && let Some(last) = p.states.last() {
                 if pass.final_step != StepEvidence::Clean || crate::generated::writes_registers::<P>() { return false; }
-                return fx.recover_action(slot, p.states.len() as u64, || {
+                return fx.recover_action(worker, slot, p.states.len() as u64, || {
                     P::traced_successors(last, &mut |_, _| {});
                 });
             }
@@ -1076,7 +1078,7 @@ fn expand<P: Spec>(
         work()
     } else {
         std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(work)).collect();
+            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(|| crate::rt::task(work))).collect();
             handles.into_iter().flat_map(|h| h.join().expect("trace worker panicked")).collect()
         })
     };
@@ -1264,7 +1266,6 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     let mut first = Vec::new();
     let mut failing = Vec::new();
     // TLCGet("level") evaluates as the search did: at each level's depth, on every worker
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     // the place in Init's order of each of `first`'s states, and the pruned initial states'
     // codes with their places, as (code, index into `init_pruned`, place)
@@ -1437,7 +1438,6 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
 pub fn overflow_stop<P: Spec>(threads: usize, checks: PrunedChecks, deadlock: bool) -> (Option<Failed>, bool) {
     let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
     let mut seen = FpSet::default();
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     crate::rt::start_rest();
     let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fp(s))).map(|s| (*s, usize::MAX)).collect();
@@ -1452,8 +1452,7 @@ pub fn overflow_stop<P: Spec>(threads: usize, checks: PrunedChecks, deadlock: bo
                 crate::rt::restore(r);
             }
             let then_deadlocked = deadlock && raised_before_any_successor::<P>(&level[i].0, (d + 1) as usize);
-            crate::rt::expand_begin();
-            let fault = P::overflow_action(&level[i].0, checks).and_then(|a| a.failed());
+            let fault = crate::rt::task(|| P::overflow_action(&level[i].0, checks)).and_then(|a| a.failed());
             return (fault, then_deadlocked);
         }
         let mut next = Vec::new();
@@ -1740,7 +1739,7 @@ fn expand_to_first<P: Spec>(
         work()
     } else {
         std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(work)).collect();
+            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(|| crate::rt::task(work))).collect();
             handles.into_iter().flat_map(|h| h.join().expect("trace worker panicked")).collect()
         })
     };
@@ -1760,7 +1759,6 @@ fn expand_to_first<P: Spec>(
 pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, trace_limit: Option<u64>) -> Result<Option<Settled<P::St>>> {
     let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
     let mut seen = FpSet::default();
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let want = if checks == PrunedChecks::Checked { PrunedWant::AnyInvariant } else { PrunedWant::Codes(&[]) };
     if let Some(code) = crate::generated::first_init_failure::<P>(|c| want.wants(c)) {
@@ -1869,14 +1867,12 @@ pub(crate) fn pruned_state_tla<P: Spec>(parent: &P::St, code: u32, level: u64) -
     let regs = crate::rt::snapshot();
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(level.saturating_sub(1));
-    crate::rt::expand_begin();
-    P::traced_pruned(parent, &mut |k, c, it| {
+    crate::rt::task(|| P::traced_pruned(parent, &mut |k, c, it| {
         if found.is_none() && c == code {
             found = Some((k, it.to_vec()));
         }
-    });
+    }));
     // a variable the model cannot print, such as a set TLC cannot enumerate, is null, so the
     // error is still classified where the invariant never reads it
     let res = found.map(|(slot, it)| {
@@ -1969,16 +1965,13 @@ fn path_through_with<P: Spec>(target: Target, states: Vec<P::St>, end: Option<us
     // registers put back for each step, a slot reads what a sibling before it wrote, as in the
     // search
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::set_thread_level(None);
     let named = states.windows(2).enumerate().try_for_each(|(j, w)| {
         crate::rt::set_level(j as u64 + 1);
         before(j);
-        crate::rt::expand_begin();
-        let (k, reached) = slot_between::<P>(&w[0], &w[1]).ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?;
+        let (k, reached) = crate::rt::task(|| slot_between::<P>(&w[0], &w[1])).ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?;
         slots.push(k);
         before(j);
-        crate::rt::expand_begin();
-        recovers.push(recover::<P>(&w[0], &w[1], reached));
+        recovers.push(crate::rt::task(|| recover::<P>(&w[0], &w[1], reached)));
         Ok::<(), color_eyre::Report>(())
     });
     // the last state is expanded again to name an action that fails from it, under the
@@ -2002,12 +1995,11 @@ pub fn ends_pruned<P: Spec>(mut path: Path<P::St>, code: u32) -> Result<Path<P::
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     crate::rt::set_level(path.states.len() as u64);
-    crate::rt::expand_begin();
-    P::traced_pruned(last, &mut |k, c, it| {
+    crate::rt::task(|| P::traced_pruned(last, &mut |k, c, it| {
         if found.is_none() && c == code {
             found = Some(PrunedEnd::successor(k, it));
         }
-    });
+    }));
     crate::rt::mute(was);
     crate::rt::restore(&regs);
     path.pruned = Some(found.ok_or_else(|| eyre!("no slot builds the pruned successor of trace state {}", path.states.len()))?);
@@ -2046,16 +2038,12 @@ pub(crate) fn expansion_slots<P: Spec>(s: &P::St, level: u64) -> Option<Expansio
         return None;
     }
     let was = crate::rt::mute(crate::rt::Mute::All);
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(level);
     let mut kept = Vec::new();
-    crate::rt::expand_begin();
-    P::traced_successors(s, &mut |k, t| kept.push((k, *t)));
+    crate::rt::task(|| P::traced_successors(s, &mut |k, t| kept.push((k, *t))));
     let mut pruned = Vec::new();
-    crate::rt::expand_begin();
-    P::traced_pruned(s, &mut |k, c, _| pruned.push((k, c)));
-    crate::rt::expand_begin();
-    let overflow = P::overflow_action(s, PrunedChecks::Checked);
+    crate::rt::task(|| P::traced_pruned(s, &mut |k, c, _| pruned.push((k, c))));
+    let overflow = crate::rt::task(|| P::overflow_action(s, PrunedChecks::Checked));
     crate::rt::mute(was);
     Some(ExpansionSlots { kept, pruned, overflow })
 }
@@ -2237,17 +2225,14 @@ fn overflow_and_successor<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks,
     let regs = crate::rt::snapshot();
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(n as u64);
-    crate::rt::expand_begin();
-    let action = P::overflow_action(last, checks);
+    let action = crate::rt::task(|| P::overflow_action(last, checks));
     let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, stage, .. }) if stage.is_pruning());
     let vals = (successor && raised_in_pruning).then(|| {
         (0..P::meta().var_names.len())
             .map(|i| {
                 crate::rt::restore(&regs);
-                crate::rt::expand_begin();
-                P::decode_overflow_var(last, checks, i).wrap_err_with(|| format!("the successor whose CONSTRAINT or ACTION_CONSTRAINT check failed cannot print its {}", P::meta().var_names[i]))
+                crate::rt::task(|| P::decode_overflow_var(last, checks, i)).wrap_err_with(|| format!("the successor whose CONSTRAINT or ACTION_CONSTRAINT check failed cannot print its {}", P::meta().var_names[i]))
             })
             .collect()
     });
@@ -2293,11 +2278,9 @@ pub fn raised_before_any_successor<P: Spec>(last: &P::St, n: usize) -> bool {
     let regs = crate::rt::snapshot();
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(n as u64);
-    crate::rt::expand_begin();
     let mut sink = FirstBuild::default();
-    P::successors(last, false, &mut sink);
+    crate::rt::task(|| P::successors(last, false, &mut sink));
     crate::rt::mute(was);
     crate::rt::restore(&regs);
     sink.raised_first.unwrap_or(false)

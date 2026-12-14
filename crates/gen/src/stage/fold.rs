@@ -44,7 +44,7 @@ struct Fold<'a> {
     step: &'static Ast,
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// `n(arg)` for a recursive operator `op` whose body folds over its one set parameter,
@@ -65,7 +65,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // TLC evaluates the outermost step first, so a step that may skip its recursive call
         // or that has effects only folds innermost first where neither can show; the
         // element is bound so that its name hides any definition it shares
-        let step_env = bind(scope, fold.elem, Bind::Val(V::C(CV::Bool(true))));
+        let step_env = self
+            .round
+            .frames
+            .bind(scope, fold.elem, Bind::Val(V::C(CV::Bool(true))));
         let mut seen = HashSet::new();
         if !self.pure(fold.base, scope, &mut seen)
             || !self.pure(fold.step, &step_env, &mut seen)
@@ -97,7 +100,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // a function's argument outside its domain is TLC's error; the domain is a SUBSET,
         // so the smaller sets the recursion passes on stay in it
         if let Some(domain) = fold.domain {
-            let env = bind(scope, p, Bind::Val(arg.clone()));
+            let env = self.round.frames.bind(scope, p, Bind::Val(arg.clone()));
             match self.ev(cx, &env, domain)? {
                 V::C(CV::Bool(true)) => {}
                 V::C(_) => return Ok(None),
@@ -105,7 +108,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
         }
         // the members in CHOOSE's order, each with whether the set holds it
-        let env = bind(scope, fold.set, Bind::Val(arg.clone()));
+        let env = self
+            .round
+            .frames
+            .bind(scope, fold.set, Bind::Val(arg.clone()));
         let members = self.search_bindings(cx, &env, std::slice::from_ref(fold.bound))?;
         if members.len() > MAX_FOLD_MEMBERS {
             return Ok(None);
@@ -127,7 +133,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Ok(None);
         }
         // the base is reached on every set, at the end of the chain of calls
-        let base_env = bind(scope, fold.set, Bind::Val(V::C(CV::Set(vec![]))));
+        let base_env = self
+            .round
+            .frames
+            .bind(scope, fold.set, Bind::Val(V::C(CV::Set(vec![]))));
         let mut acc = self.ev(cx, &base_env, fold.base)?;
         // each partial value is chosen by whether the set holds its member, which is one
         // value for a scalar but not for a sequence or set that grows per member, whose
@@ -139,11 +148,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if matches!(held, V::C(CV::Bool(false))) {
                 continue;
             }
-            let Some(Bind::Val(x)) = lookup(&e2, &fold.bound.names[0]) else {
-                unreachable!()
-            };
-            let step_env = bind(scope, fold.elem, Bind::Val(x.clone()));
-            let step_env = bind(&step_env, FOLD_ACC, Bind::Val(acc.clone()));
+            let frame = lookup_frame(&e2, &fold.bound.names[0]).expect("fold member binding");
+            let member = frame.b.as_ref().map(|b| match b {
+                Bind::Val(x) => x.clone(),
+                _ => unreachable!("a fold binds a value"),
+            });
+            let step_env = self.round.frames.bind_member(scope, fold.elem, member);
+            let step_env = self
+                .round
+                .frames
+                .bind(&step_env, FOLD_ACC, Bind::Val(acc.clone()));
             // a step that fails where its member is held is TLC's error there
             acc = match self.ev_reached(cx, &step_env, &held, true, fold.step)? {
                 Some(v) => self.select(cx, &held, v, acc)?,

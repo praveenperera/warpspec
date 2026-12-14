@@ -677,7 +677,7 @@ fn cpu_bfs(p: Params, threads: usize, slots: u64) -> Result<Value> {
         let sinks: Vec<CpuSink> = std::thread::scope(|sc| {
             let handles: Vec<_> = (0..threads)
                 .map(|_| {
-                    sc.spawn(|| {
+                    sc.spawn(|| crate::rt::task(|| {
                         let mut sink = CpuSink { table: &table, next: Vec::new(), p, gen_all: 0, gen_in: 0, added: 0, err: 0 };
                         loop {
                             let a = idx.fetch_add(CHUNK, Ordering::Relaxed);
@@ -691,7 +691,7 @@ fn cpu_bfs(p: Params, threads: usize, slots: u64) -> Result<Value> {
                         }
 
                         sink
-                    })
+                    }))
                 })
                 .collect();
 
@@ -1229,7 +1229,7 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
         return Ok(0);
     }
 
-    let out = match run::<M>(cmd) {
+    let out = match rt::task(|| run::<M>(cmd)) {
         Ok(out) => out,
         Err(e) => {
             let stop_json = runner_stop_json(&e);

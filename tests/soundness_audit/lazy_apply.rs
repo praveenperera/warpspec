@@ -1239,3 +1239,39 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
         },
     );
 }
+
+/// TLC evaluates only the selected key after the sibling update
+#[test]
+fn projected_function_survives_calls_and_except() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in [0, 1] {
+        let defs = format!(
+            r"Pass(x) == x
+Wrap(x) == LET r == [keep |-> x, n |-> 0] IN [r EXCEPT !.n = @ + 1].keep
+Inv == Wrap(Pass([i \in 0..1 |-> v \div (1 - i)]))[{key}] = v"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, report) = check(
+                dir.path(),
+                "Project",
+                "v = 1",
+                "UNCHANGED v",
+                &defs,
+                backend,
+            );
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{backend} {key}: {report}");
+                assert_eq!(report["result"], "stopped");
+                assert_eq!(report["error"]["kind"], "generation");
+                assert!(report["stats"].is_null() && report["trace"].is_null());
+            } else if key == 0 {
+                assert_eq!(code, Some(0), "{backend}: {report}");
+                assert_eq!(counts(&report), (1, 2, 1));
+            } else {
+                assert_eq!(code, Some(75), "{backend}: {report}");
+                assert_eq!(report["error"]["kind"], "evaluation");
+                assert_eq!(report["trace"][0]["vars"], json!({"v": 1}));
+            }
+        }
+    }
+}

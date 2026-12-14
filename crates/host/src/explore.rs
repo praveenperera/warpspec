@@ -342,7 +342,6 @@ fn expand_one_rt<P: Spec>(
         let failed_at = rec.failed_at;
         crate::rt::rehearse(|| {
             crate::rt::restore(&before);
-            crate::rt::expand_begin();
             if failed_at == Some(0) {
                 crate::rt::halt();
             }
@@ -535,7 +534,7 @@ fn expand<P: Spec>(
     let mut outs: crate::generated::Placed<Result<Chunk<P::St, P::Fp>>> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                sc.spawn(|| {
+                sc.spawn(|| crate::rt::task(|| {
                     let mut mine = Vec::new();
                     while held.load(Ordering::Relaxed) < budget {
                         let c = idx.fetch_add(1, Ordering::Relaxed);
@@ -551,7 +550,7 @@ fn expand<P: Spec>(
                     }
 
                     mine
-                })
+                }))
             })
             .collect();
 
@@ -1169,7 +1168,6 @@ fn search<P: Spec>(
     let mut init_failing = 0usize;
     // TLCGet("level") reads 0 while the initial states are checked, as in the plain search,
     // whatever level an earlier search in this process stopped at
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
     // first that fails (running Init's effects in order once when runtime operators are live)

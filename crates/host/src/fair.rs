@@ -1034,7 +1034,7 @@ fn par<S: Send>(
     std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads.min(n.div_ceil(CHUNK) as usize))
             .map(|_| {
-                sc.spawn(|| {
+                sc.spawn(|| crate::rt::task(|| {
                     let mut st = init();
                     loop {
                         let a = next.fetch_add(CHUNK as usize, Ordering::Relaxed) as u64;
@@ -1046,7 +1046,7 @@ fn par<S: Send>(
                         }
                     }
                     st
-                })
+                }))
             })
             .collect();
         hs.into_iter()

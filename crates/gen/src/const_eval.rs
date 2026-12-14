@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_modules::fp64::Fp64;
 use warpspec_sema::jvm::JvmPropertyError;
+use warpspec_sema::model_type;
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
-use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
 use warpspec_value::draw::{DrawCall, Input, StartupDraw};
 use warpspec_value::{Budget, Interner};
@@ -359,7 +359,7 @@ impl StatsRecord {
     }
 
     /// The whole record, when every field is known
-    fn whole(&self) -> R<CV> {
+    fn whole(&self, order: &TlcOrder) -> R<CV> {
         let mut known = Vec::with_capacity(self.0.len());
         for (name, v) in &self.0 {
             match v {
@@ -372,7 +372,7 @@ impl StatsRecord {
                 }
             }
         }
-        Ok(CV::rec(known))
+        Ok(order.record(known))
     }
 
     /// Field `name`, or None when TLC's record has no such field
@@ -608,6 +608,7 @@ impl Record {
 /// what was read from outside the spec, so a cached generation must not stand in for it
 #[derive(Clone, Debug, Default)]
 pub struct Io {
+    flushed: (usize, Snapshot),
     /// Lines TLC prints before its search, in order
     pub printed: Vec<String>,
     /// File writes, in order
@@ -629,7 +630,7 @@ pub struct Io {
 impl Io {
     /// Only a process can have flushed queued writes before generation stopped
     pub fn applied_effects(&self) -> Vec<Effect> {
-        let mut applied = FLUSHED.with(|f| f.borrow().0);
+        let mut applied = self.flushed.0;
         self.effects
             .iter()
             .filter(|e| match e {
@@ -661,7 +662,7 @@ impl Io {
             };
             let _ = post.emit(external);
         }
-        let done = FLUSHED.with(|f| f.borrow().0);
+        let done = self.flushed.0;
         pending
             .0
             .extend(self.writes.drain(..).skip(prior.max(done)));
@@ -683,7 +684,7 @@ impl Io {
     /// reads instead
     pub fn apply(&self) -> R<Record> {
         // writes a process run already performed, as TLC had performed them by then
-        let (done, mut before) = FLUSHED.with(|f| std::mem::take(&mut *f.borrow_mut()));
+        let (done, mut before) = self.flushed.clone();
         apply_writes(&self.writes[done.min(self.writes.len())..], &mut before)?;
         Ok(Record {
             files: before,
@@ -726,41 +727,23 @@ fn apply_writes(writes: &[Write], before: &mut Snapshot) -> R<()> {
     Ok(())
 }
 
-thread_local! {
-    /// What the failed round printed and wrote: TLC has done both by then, so they stand
-    /// although the generation fails
-    static FAILED_IO: RefCell<Option<Io>> = const { RefCell::new(None) };
+/// External observations that must survive a retry of the same generation
+#[derive(Default)]
+pub(crate) struct DiskReplay {
     /// What each process the generator started gave, by call key: the generator stages the
     /// model in several rounds, and TLC runs each call once
-    static RAN: RefCell<BTreeMap<String, Ran>> = const { RefCell::new(BTreeMap::new()) };
+    ran: BTreeMap<String, Ran>,
     /// How many of a round's file writes a process run performed early, as TLC writes before
     /// it starts a process, and what those files held before them
-    static FLUSHED: RefCell<(usize, Snapshot)> = const { RefCell::new((0, Snapshot::new())) };
+    flushed: (usize, Snapshot),
     /// What each file read after a process held then, by read key: a later round must see
     /// what the first saw, though the disk has moved on since
-    static SEEN: RefCell<Seen> = const { RefCell::new(Seen::new()) };
+    seen: Seen,
     /// What each disk lookup found, by lookup key, for the same reason
-    static PROBED: RefCell<Probed> = const { RefCell::new(Probed::new()) };
+    probed: Probed,
     /// What each `JavaTime` read gave, by read key: TLC reads the clock once, and a later
     /// round that read it again could pass a process another command
-    static TIMES: RefCell<Times> = const { RefCell::new(Times::new()) };
-}
-
-/// Forgets what an earlier generation in this process ran, flushed and read, which the
-/// rounds of one generation share
-pub fn begin_generation() {
-    FAILED_IO.with(|f| f.borrow_mut().take());
-    forget_disk();
-}
-
-/// Forgets what the processes gave and what the files and lookups held so far, so what is
-/// evaluated next runs and reads them anew
-fn forget_disk() {
-    RAN.with(|r| r.borrow_mut().clear());
-    FLUSHED.with(|f| *f.borrow_mut() = (0, Snapshot::new()));
-    SEEN.with(|s| s.borrow_mut().clear());
-    PROBED.with(|s| s.borrow_mut().clear());
-    TIMES.with(|s| s.borrow_mut().clear());
+    times: Times,
 }
 
 /// Whether `p` leads to something other than a file or a directory: a pipe, socket or
@@ -828,8 +811,16 @@ impl EffectBuiltins {
     pub fn withhold_processes(&self) {
         self.0.borrow_mut().effects = Effects::Withhold;
     }
-    pub fn new(config: Config, order: TlcOrder) -> Self {
-        Self(Rc::new(RefCell::new(Builtins::new(config, order))))
+
+    pub(crate) fn for_session(
+        config: Config,
+        order: TlcOrder,
+        session: &crate::ctx::GenSession,
+    ) -> Self {
+        let mut builtins = Builtins::new(config, order);
+        builtins.disk = session.disk.clone();
+        builtins.meta = session.meta.clone();
+        Self(Rc::new(RefCell::new(builtins)))
     }
 
     pub fn cdot_disabled(&self) -> Option<String> {
@@ -979,7 +970,7 @@ impl EffectBuiltins {
 /// Implemented by [`EffectBuiltins`] (effectful passes, where `&mut Builtins` is reachable)
 /// and [`PureBuiltins`] (pure/probe/speculative passes, where `&mut Builtins` is statically
 /// unreachable).
-pub trait BuiltinsAccess: Sized {
+pub trait BuiltinsAccess: Sized + Clone {
     const IS_PURE: bool;
 
     /// Read-only access to pure configuration, ordering, and formatting queries.
@@ -1019,15 +1010,15 @@ impl BuiltinsAccess for PureBuiltins<'_> {
 
 /// Holds a generation round's prints and writes from the constants TLC computes at startup
 /// on, the first thing it evaluates. Dropped on the round's failure, it keeps them for
-/// [`failed_io`], as TLC printed and wrote them before it stopped, wherever the round fails:
+/// the generation session, as TLC printed and wrote them before it stopped, wherever the round fails:
 /// an ASSUME, Init, a constant invariant or the generator's own refusal
-pub struct KeepIo(Option<EffectBuiltins>);
+pub struct KeepIo<'s>(Option<EffectBuiltins>, &'s RefCell<Option<Io>>);
 
-impl KeepIo {
-    pub fn new(builtins: &EffectBuiltins) -> Self {
+impl<'s> KeepIo<'s> {
+    pub fn new(builtins: &EffectBuiltins, session: &'s crate::ctx::GenSession) -> Self {
         // a stale round's would stand for this one's
-        FAILED_IO.with(|f| f.borrow_mut().take());
-        KeepIo(Some(builtins.clone()))
+        session.failed_io.take();
+        KeepIo(Some(builtins.clone()), &session.failed_io)
     }
 
     /// The round's prints and writes for its report, as the round succeeded
@@ -1036,18 +1027,13 @@ impl KeepIo {
     }
 }
 
-impl Drop for KeepIo {
+impl Drop for KeepIo<'_> {
     fn drop(&mut self) {
         if let Some(b) = self.0.take() {
             let io = b.take_io();
-            FAILED_IO.with(|f| *f.borrow_mut() = Some(io));
+            self.1.replace(Some(io));
         }
     }
-}
-
-/// What the generation round that failed printed and wrote, emptied
-pub fn failed_io() -> Option<Io> {
-    FAILED_IO.with(|f| f.borrow_mut().take())
 }
 
 enum DrawStream {
@@ -1080,6 +1066,8 @@ impl DrawStream {
 /// making them statically unreachable through [`PureBuiltins`].
 #[derive(Default)]
 pub struct Builtins {
+    meta: Rc<crate::meta::MetaSink>,
+    disk: Rc<RefCell<DiskReplay>>,
     config: Config,
     /// Replay record overriding `config.replay` during startup replay
     replay: Option<Record>,
@@ -1368,7 +1356,7 @@ impl Builtins {
     pub fn note_built(&mut self, names: &[&str]) {
         let sorted = names
             .windows(2)
-            .all(|w| name_cmp(w[0], w[1]) == std::cmp::Ordering::Less);
+            .all(|w| self.order.cmp_names(w[0], w[1]) == std::cmp::Ordering::Less);
         if !sorted {
             self.note_unsorted_record(names.iter().copied());
         }
@@ -1386,7 +1374,11 @@ impl Builtins {
         };
         let held_unsorted = self.unsorted.contains(&key(f)) || self.unsorted.contains(&key(g));
         let names: Vec<&str> = both.iter().map(String::as_str).collect();
-        if held_unsorted || !names.windows(2).all(|w| name_cmp(w[0], w[1]).is_lt()) {
+        if held_unsorted
+            || !names
+                .windows(2)
+                .all(|w| self.order.cmp_names(w[0], w[1]).is_lt())
+        {
             self.note_unsorted(names);
         }
     }
@@ -1432,7 +1424,7 @@ impl Builtins {
     /// lists values, interned as TLC interns each string value it makes (see `ToString`)
     fn json(&self, v: &CV, held: &HeldFields, write: JsonWriter) -> R<CV> {
         let s = self.printed(|p| write(v, Some(p), held))??.0;
-        Ok(CV::Str(s))
+        Ok(self.order.string(s))
     }
 
     /// Pure version of [`Builtins::json`] for read-only/probe contexts: refuses if formatting
@@ -1451,7 +1443,7 @@ impl Builtins {
         {
             return Err(PURE_EFFECT_REFUSAL.to_string().into());
         }
-        Ok(CV::Str(s))
+        Ok(self.order.string(s))
     }
 
     /// Starts a frame of `kind` evaluating `name`; every `enter` is matched by a `leave`.
@@ -1573,7 +1565,7 @@ impl Builtins {
 
     /// The named register `k` as the ASSUMEs left it, if they set it
     pub fn named_register(&self, k: &str) -> Option<CV> {
-        self.registers.get(&CV::Str(k.into())).cloned()
+        self.registers.get(&self.order.string(k.into())).cloned()
     }
 
     /// Whether an ASSUME encloses the current evaluation, which TLC evaluates with constant
@@ -1652,7 +1644,7 @@ impl Builtins {
         self.missed.take()
     }
 
-    /// Records a line printed before Init stopped with an error, so [`failed_io`] keeps it
+    /// Records a line printed before Init stopped with an error, so the generation session keeps it
     pub fn record_print(&mut self, line: String) {
         self.effect(Effect::Prints);
         self.io.printed.push(line);
@@ -1688,7 +1680,7 @@ impl Builtins {
             self.replay
                 .as_ref()
                 .and_then(|r| r.times.get(&key).copied())
-                .or_else(|| TIMES.with(|t| t.borrow().get(&key).copied()))
+                .or_else(|| self.disk.borrow().times.get(&key).copied())
         };
         let secs = match known {
             Some(t) => t,
@@ -1703,7 +1695,7 @@ impl Builtins {
                 // TLC keeps the low 31 bits of a 32-bit int
                 let t = (secs as u32 & 0x7fff_ffff) as i64;
                 if !self.mode.after_startup() {
-                    TIMES.with(|m| m.borrow_mut().insert(key.clone(), t));
+                    self.disk.borrow_mut().times.insert(key.clone(), t);
                 }
                 t
             }
@@ -1758,7 +1750,7 @@ impl Builtins {
             return Ok(());
         }
         if context == EvaluationPhase::Replay {
-            crate::meta::withheld();
+            self.meta.withheld();
             return Err(format!("{} during trace evaluation", op.name).into());
         }
         if id.changes_files() && op.effect == OverrideEffect::Write {
@@ -1772,7 +1764,7 @@ impl Builtins {
 
     fn skipped_effect(&self) {
         if self.evaluation_phase() == EvaluationPhase::Replay {
-            crate::meta::withheld();
+            self.meta.withheld();
         }
     }
 
@@ -1920,7 +1912,7 @@ impl Builtins {
         self.runs.clear();
         self.last_run = None;
         self.time_reads.clear();
-        forget_disk();
+        self.disk = Rc::default();
         self.replay = replay;
         self.effects = effects;
         self.mode = Replay::AfterCheck(purpose);
@@ -1929,12 +1921,14 @@ impl Builtins {
 
     /// What the constants printed, wrote and read so far, emptied
     pub fn take_io(&mut self) -> Io {
-        std::mem::take(&mut self.io)
+        self.replace_io(Io::default())
     }
 
     /// Puts `io` in place of what has been printed and written, and gives that back
     pub fn replace_io(&mut self, io: Io) -> Io {
-        std::mem::replace(&mut self.io, io)
+        let mut previous = std::mem::replace(&mut self.io, io);
+        previous.flushed = self.disk.borrow().flushed.clone();
+        previous
     }
 
     fn effect(&mut self, e: Effect) {
@@ -1999,7 +1993,9 @@ impl Builtins {
         self.enter(FrameKind::Postcondition, &name);
         let written = self.write_file(path, text.as_bytes(), false, mkdirs, OP);
         if written.is_ok() {
-            let line = CV::Str(format!("CounterExample written: {shown}"));
+            let line = self
+                .order
+                .string(format!("CounterExample written: {shown}"));
             let s = self.normalized_string(&line);
             self.print(s, OP);
         }
@@ -2108,17 +2104,19 @@ impl Builtins {
                 {
                     return Err(PURE_EFFECT_REFUSAL.to_string().into());
                 }
-                Ok(CV::Str(s))
+                Ok(self.order.string(s))
             }),
             ("TLCEval", [v]) => self
                 .within_listing_bound(v, "TLCEval", false)
                 .map(|()| v.clone()),
-            ("Permutations", [s]) => permutations(s),
+            ("Permutations", [s]) => permutations(&self.order.tracker, s),
             ("TLCGet", [CV::Str(s)]) if s == "config" && self.get_phase() != GetPhase::Parse => {
                 self.config()
             }
             ("TLCGet", [CV::Str(s)]) if s.starts_with("-D") => self.jvm_get(s),
-            ("TLCGet", [CV::Str(s)]) if s == "action" && self.in_assume() => Ok(unnamed_action()),
+            ("TLCGet", [CV::Str(s)]) if s == "action" && self.in_assume() => {
+                Ok(unnamed_action(&self.order))
+            }
             // a key TLC refuses reads nothing the checker keeps, so it raises here as it does
             // in every phase
             ("TLCGet", [k]) if GetKey::of(k) == GetKey::Invalid => Err(invalid_get_key(k)),
@@ -2146,12 +2144,12 @@ impl Builtins {
                 if let Some(at) = self.made_at() {
                     self.order.intern(&s, at)?;
                 }
-                Ok(CV::Str(s))
+                Ok(self.order.string(s))
             }),
             ("TLCEval", [v]) => self
                 .within_listing_bound(v, "TLCEval", false)
                 .map(|()| v.clone()),
-            ("Permutations", [s]) => permutations(s),
+            ("Permutations", [s]) => permutations(&self.order.tracker, s),
             ("RandomElement", [s]) => self.random_element(s),
             ("TLCGet", [k]) => self.tlc_get(k),
             ("TLCSet", [k, v]) => self.tlc_set(k, v),
@@ -2163,7 +2161,7 @@ impl Builtins {
     /// [`PURE_EFFECT_REFUSAL`]).
     pub fn tlc_name_pure(&self, name: &str) -> Option<R<CV>> {
         match name {
-            "Any" => Some(Ok(CV::Sym(Box::new(Sym::Any)))),
+            "Any" => Some(Ok(self.order.tracker.describe(Sym::Any))),
             "JavaTime" if !self.in_frame() => Some(Err(per_state(
                 "JavaTime",
                 "the wall-clock time TLC reads for each state",
@@ -2177,7 +2175,7 @@ impl Builtins {
     /// The value of zero-arity TLC operator `name`, or `None`
     pub fn tlc_name(&mut self, name: &str) -> Option<R<CV>> {
         match name {
-            "Any" => Some(Ok(CV::Sym(Box::new(Sym::Any)))),
+            "Any" => Some(Ok(self.order.tracker.describe(Sym::Any))),
             "JavaTime" => Some(if self.in_frame() {
                 // a cached generation would freeze the time TLC reads on every run, and a
                 // definition whose value depends on the state reads it again for each state
@@ -2316,7 +2314,7 @@ impl Builtins {
                     for (n, x) in fs {
                         out.push((n.clone(), self.draw(x)?));
                     }
-                    Ok(CV::rec(out))
+                    Ok(self.order.record(out))
                 }
                 Sym::Product(ss) => {
                     let mut out = Vec::new();
@@ -2333,7 +2331,7 @@ impl Builtins {
                             out.push(x);
                         }
                     }
-                    Ok(CV::set(out))
+                    Ok(CV::set(&self.order.tracker, out))
                 }
                 Sym::Perms(b) => {
                     let mut xs = b.elems()?;
@@ -2477,7 +2475,7 @@ impl Builtins {
                     })
                 }
                 _ if s.starts_with("-D") => self.jvm_get(s),
-                "action" if self.in_assume() => Ok(unnamed_action()),
+                "action" if self.in_assume() => Ok(unnamed_action(&self.order)),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported").into()),
             },
             GetKey::Invalid => Err(invalid_get_key(k)),
@@ -2495,7 +2493,7 @@ impl Builtins {
                 "level" | "duration" => Ok(CV::Int(0)),
                 // the JVM's properties are set before TLC reads the spec
                 _ if s.starts_with("-D") => self.jvm_get(s),
-                "action" => Ok(unnamed_action()),
+                "action" => Ok(unnamed_action(&self.order)),
                 // TLC answers it before its checker exists, with its build, which warpspec
                 // does not know
                 "revision" => Err(format!("TLCGet(\"{s}\") is not supported").into()),
@@ -2571,11 +2569,12 @@ impl Builtins {
                 // took which step decides them; warpspec reports the schedule where the first
                 // worker took every step, one TLC's workers may run, as a VIEW's states do;
                 // an explicit postcondition write to `"s:_possible"` overwrites every worker
-                let possible = (!named_regs.contains_key(&CV::Str(POSSIBLE_REGISTER.into())))
-                    .then(|| run.possible_registers())
-                    .transpose()?
-                    .flatten()
-                    .filter(|r| r.explorer != CV::Tup(Vec::new()));
+                let possible = (!named_regs
+                    .contains_key(&self.order.string(POSSIBLE_REGISTER.into())))
+                .then(|| run.possible_registers())
+                .transpose()?
+                .flatten()
+                .filter(|r| r.explorer != CV::Tup(Vec::new()));
                 let registers = named_regs.len() + usize::from(possible.is_some());
                 // a copy of each register for each worker, which a run with TLC's largest
                 // worker counts cannot hold, where TLC runs out of memory too
@@ -2603,7 +2602,7 @@ impl Builtins {
                         };
                         copies.extend(std::iter::repeat_n(idle.clone(), workers as usize - 1));
                     }
-                    named.push((CV::Str(POSSIBLE_REGISTER.into()), CV::Tup(copies)));
+                    named.push((self.order.string(POSSIBLE_REGISTER.into()), CV::Tup(copies)));
                 }
                 Ok(match named.is_empty() {
                     true => CV::Tup(Vec::new()),
@@ -2611,7 +2610,7 @@ impl Builtins {
                 })
             }
             "stats" => match (&run.stats, &run.missing) {
-                (Some(v), _) => v.whole(),
+                (Some(v), _) => v.whole(&self.order),
                 (None, Some(why)) => {
                     Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}").into())
                 }
@@ -2746,7 +2745,7 @@ impl Builtins {
         for (k, v) in self.config_fields() {
             fields.push((k.to_string(), v.map_err(Unknown::why)?));
         }
-        Ok(CV::rec(fields))
+        Ok(self.order.record(fields))
     }
 
     /// Field `name` of `TLCGet("stats")` in a POSTCONDITION, which reads when the record's
@@ -2763,7 +2762,7 @@ impl Builtins {
     /// core evaluation error and an unknown JVM/TLC property to a refusal
     fn jvm_get(&self, key: &str) -> R<CV> {
         match self.config.jvm.get_tlc(key) {
-            Ok(v) => Ok(CV::Str(v)),
+            Ok(v) => Ok(self.order.string(v)),
             Err(JvmPropertyError::EmptyKey) => {
                 Err(crate::cv::eval_error("key can't be empty".into()))
             }
@@ -2777,7 +2776,9 @@ impl Builtins {
     /// substitution, so is each field
     pub fn config_field(&self, name: &str) -> Option<R<CV>> {
         match self.get_phase() {
-            GetPhase::Parse => return Some(self.parse_time_get(&CV::Str("config".into()))),
+            GetPhase::Parse => {
+                return Some(self.parse_time_get(&self.order.string("config".into())));
+            }
             GetPhase::Post | GetPhase::Run => {}
         }
         match self.config_fields().into_iter().find(|(k, _)| *k == name) {
@@ -2806,7 +2807,7 @@ impl Builtins {
     /// known; the simulator's has no fingerprint, and the search's no trace count or depth
     fn config_fields(&self) -> Vec<(&'static str, Result<CV, Unknown>)> {
         // TLC reports its seed and polynomial as the Java longs they are
-        let long = |v: i64| CV::Str(v.to_string());
+        let long = |v: i64| self.order.string(v.to_string());
         let mut f = vec![
             ("deadlock", Ok(CV::Bool(self.config.deadlock))),
             ("worker", Ok(CV::Int(i64::from(self.workers().get())))),
@@ -2822,7 +2823,7 @@ impl Builtins {
         ];
         match self.config.mode {
             RunMode::Bfs | RunMode::Dfid => f.extend([
-                ("mode", Ok(CV::Str("bfs".into()))),
+                ("mode", Ok(self.order.string("bfs".into()))),
                 (
                     "fingerprint",
                     self.config
@@ -2842,14 +2843,14 @@ impl Builtins {
                     })
                     .ok_or(Unknown::Traces);
                 f.extend([
-                    ("mode", Ok(CV::Str("simulate".into()))),
+                    ("mode", Ok(self.order.string("simulate".into()))),
                     ("traces", traces),
                     (
                         "depth",
                         Ok(CV::Int(i64::try_from(depth).unwrap_or(i64::MAX))),
                     ),
                     ("aril", Ok(long(0))),
-                    ("sched", Ok(CV::Str("random".into()))),
+                    ("sched", Ok(self.order.string("random".into()))),
                 ])
             }
         }
@@ -2940,11 +2941,14 @@ impl Builtins {
                         "SVGElemToString of {e}, a function rather than a record"
                     )))
                 } else {
-                    self.svg_elem(e, held(0), true).map(CV::Str)
+                    self.svg_elem(e, held(0), true)
+                        .map(|s| self.order.string(s))
                 }
             }
-            ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
+            ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => {
+                ring_node(&self.order, [cx, cy, r, n, m])
+            }
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(&self.order, from, to, k),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -3077,7 +3081,7 @@ impl Builtins {
             ("IOUtils!Serialize", [v, dest, opts]) => {
                 let result = self.serialize(v, dest, opts);
                 if self.ordered_alias() && !matches!(result, Some(Ok(_))) {
-                    crate::meta::withheld();
+                    self.meta.withheld();
                 }
                 result?
             }
@@ -3092,7 +3096,7 @@ impl Builtins {
                 self.random_set_of_subsets(DrawCall::RandomSetOfSubsets, k, n, s)
             }
             ("TLCExt!TLCModelValue", [CV::Str(m)]) => {
-                self.made_models.insert(m.clone());
+                self.made_models.insert(m.to_string());
                 Ok(CV::Model(m.clone()))
             }
             ("TLCExt!TLCModelValue", [v]) => {
@@ -3100,9 +3104,13 @@ impl Builtins {
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
-            ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0), false).map(CV::Str),
-            ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
+            ("SVG!SVGElemToString", [e]) => self
+                .svg_elem(e, held(0), false)
+                .map(|s| self.order.string(s)),
+            ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => {
+                ring_node(&self.order, [cx, cy, r, n, m])
+            }
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(&self.order, from, to, k),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -3229,7 +3237,11 @@ impl Builtins {
                         None => vars.remove(k),
                     };
                 }
-                CV::rec(vars.into_iter().map(|(k, v)| (k, CV::Str(v))).collect())
+                self.order.record(
+                    vars.into_iter()
+                        .map(|(k, v)| (k, self.order.string(v)))
+                        .collect(),
+                )
             })
             .clone()
     }
@@ -3351,9 +3363,12 @@ impl Builtins {
             .replay
             .as_ref()
             .and_then(|r| r.probed.get(&key).cloned())
-            .or_else(|| PROBED.with(|s| s.borrow().get(&key).cloned()))
+            .or_else(|| self.disk.borrow().probed.get(&key).cloned())
             .unwrap_or_else(live);
-        PROBED.with(|s| s.borrow_mut().insert(key.clone(), found.clone()));
+        self.disk
+            .borrow_mut()
+            .probed
+            .insert(key.clone(), found.clone());
         self.io.probed.insert(key, found.clone());
         found
     }
@@ -3459,17 +3474,17 @@ impl Builtins {
         let before_writes = || {
             // a written file as it was before this run's writes, which the disk no longer
             // holds once a process run performed them
-            let flushed = FLUSHED.with(|f| f.borrow().1.get(p).cloned());
+            let flushed = self.disk.borrow().flushed.1.get(p).cloned();
             flushed.or_else(|| self.replay.as_ref()?.files.get(p).cloned())
         };
         let was = self
             .replay
             .as_ref()
             .and_then(|r| r.seen.get(&key).cloned())
-            .or_else(|| SEEN.with(|s| s.borrow().get(&key).cloned()))
+            .or_else(|| self.disk.borrow().seen.get(&key).cloned())
             .or_else(|| if count == 0 { before_writes() } else { None })
             .unwrap_or_else(|| on_disk_now(p));
-        SEEN.with(|s| s.borrow_mut().insert(key.clone(), was.clone()));
+        self.disk.borrow_mut().seen.insert(key.clone(), was.clone());
         self.io.seen.insert(key, was.clone());
         was
     }
@@ -3646,7 +3661,7 @@ impl Builtins {
         let text = self.read_file(path, "JsonDeserialize")?;
         let j: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
-        let v = from_json(&j)?;
+        let v = from_json(&self.order, &j)?;
         // the Java builds each record with its fields in the file's order
         self.note_unsorted_in(&v);
         Ok(v)
@@ -3664,7 +3679,7 @@ impl Builtins {
             let j: serde_json::Value = serde_json::from_str(line).map_err(|e| {
                 eval_error(format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1))
             })?;
-            out.push(from_json(&j)?);
+            out.push(from_json(&self.order, &j)?);
         }
         let v = CV::Tup(out);
         self.note_unsorted_in(&v);
@@ -3737,7 +3752,7 @@ impl Builtins {
         let names = cols
             .iter()
             .map(|c| match c {
-                CV::Str(n) => Ok(n.clone()),
+                CV::Str(n) => Ok(n.to_string()),
                 _ => Err(eval_error(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),
@@ -3755,13 +3770,15 @@ impl Builtins {
                     names.len()
                 ).into());
             }
-            out.push(CV::rec(
-                names
-                    .iter()
-                    .cloned()
-                    .zip(vals.into_iter().map(CV::Str))
-                    .collect(),
-            ));
+            out.push(
+                self.order.record(
+                    names
+                        .iter()
+                        .cloned()
+                        .zip(vals.into_iter().map(|s| self.order.string(s)))
+                        .collect(),
+                ),
+            );
         }
         Ok(CV::Tup(out))
     }
@@ -3793,7 +3810,7 @@ impl Builtins {
             };
             xs.iter()
                 .map(|x| match x {
-                    CV::Str(s) => Ok(s.clone()),
+                    CV::Str(s) => Ok(s.to_string()),
                     _ => Err(eval_error(format!(
                         "{op} of {v}, which holds {x}, not a string"
                     ))),
@@ -3819,7 +3836,7 @@ impl Builtins {
                 .into_iter()
                 // TLC passes a string as it is and any other value as it prints it
                 .map(|(k, v)| match v {
-                    CV::Str(s) => Ok((k, s)),
+                    CV::Str(s) => Ok((k, s.into_text())),
                     v => Ok((k, self.held_string(&v, HeldFields::UNKNOWN)?)),
                 })
                 .collect::<R<_>>()?,
@@ -3844,7 +3861,7 @@ impl Builtins {
             self.replay
                 .as_ref()
                 .and_then(|r| r.ran.get(&key).cloned())
-                .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()))
+                .or_else(|| self.disk.borrow().ran.get(&key).cloned())
         };
         let ran = match known {
             Some(r) => r,
@@ -3852,7 +3869,7 @@ impl Builtins {
                 return Err(self.miss(format!("{op} running {}", argv.join(" "))).into());
             }
             None if self.effects == Effects::Withhold => {
-                crate::meta::withheld();
+                self.meta.withheld();
                 return Err(format!(
                     "{op} runs {}, which --no-effects forbids and no --io-replay record holds",
                     argv.join(" ")
@@ -3863,7 +3880,7 @@ impl Builtins {
                 self.flush_writes()?;
                 let r = self.run_process(op, &argv, &vars)?;
                 if !self.mode.after_startup() {
-                    RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
+                    self.disk.borrow_mut().ran.insert(key.clone(), r.clone());
                 }
                 r
             }
@@ -3881,10 +3898,10 @@ impl Builtins {
     /// and TLC prints with its fields as the Java lists them
     fn exec_record(&mut self, exit: i64, stdout: String, stderr: String) -> CV {
         self.java_record(
-            CV::rec(vec![
+            self.order.record(vec![
                 ("exitValue".into(), CV::Int(exit)),
-                ("stdout".into(), CV::Str(stdout)),
-                ("stderr".into(), CV::Str(stderr)),
+                ("stdout".into(), self.order.string(stdout)),
+                ("stderr".into(), self.order.string(stderr)),
             ]),
             &["exitValue", "stdout", "stderr"],
         )
@@ -3904,19 +3921,19 @@ impl Builtins {
     /// has written them before it starts the next process
     fn flush_writes(&self) -> R<()> {
         if self.effects == Effects::Withhold {
-            crate::meta::withheld();
+            self.meta.withheld();
             return Err("a file write before a process, which --no-effects forbids".into());
         }
         let io = &self.io;
-        FLUSHED.with(|f| {
-            let (done, before) = &mut *f.borrow_mut();
+        {
+            let (done, before) = &mut self.disk.borrow_mut().flushed;
             let start = (*done).max(self.startup_writes);
             if start < io.writes.len() {
                 apply_writes(&io.writes[start..], before)?;
                 *done = io.writes.len();
             }
             Ok(())
-        })
+        }
     }
 
     fn run_process(&self, op: &str, argv: &[String], vars: &[(String, String)]) -> R<Ran> {
@@ -4181,7 +4198,7 @@ impl Builtins {
             xs.swap(i, j);
         }
         xs.truncate(k);
-        Ok(CV::set(xs))
+        Ok(CV::set(&self.order.tracker, xs))
     }
 
     fn below_u128(&mut self, n: u128) -> u128 {
@@ -4216,17 +4233,17 @@ impl Builtins {
         }
         if s.is_empty_set() {
             self.drawing("RandomSubset")?;
-            return Ok(Some(CV::set(Vec::new())));
+            return Ok(Some(CV::set(&self.order.tracker, Vec::new())));
         }
         if s.is_finite_shape() != Some(true) {
             return Ok(None);
         }
         self.drawing("RandomSubset")?;
         if k == 0 {
-            return Ok(Some(CV::set(Vec::new())));
+            return Ok(Some(CV::set(&self.order.tracker, Vec::new())));
         }
         match s.count() {
-            Some(0) => Ok(Some(CV::set(Vec::new()))),
+            Some(0) => Ok(Some(CV::set(&self.order.tracker, Vec::new()))),
             Some(n) => {
                 let take = (k as u128).min(n);
                 if take > u128::from(self.max_set_size()) {
@@ -4245,9 +4262,9 @@ impl Builtins {
                 }
                 let mut out = Vec::with_capacity(take);
                 for idx in chosen {
-                    out.push(unrank_cv(s, idx)?);
+                    out.push(unrank_cv(&self.order, s, idx)?);
                 }
-                Ok(Some(CV::set(out)))
+                Ok(Some(CV::set(&self.order.tracker, out)))
             }
             None => {
                 // Finite set with cardinality > u128::MAX: draw directly with `self.draw`.
@@ -4264,7 +4281,7 @@ impl Builtins {
                         out.push(v);
                     }
                 }
-                Ok(Some(CV::set(out)))
+                Ok(Some(CV::set(&self.order.tracker, out)))
             }
         }
     }
@@ -4317,9 +4334,9 @@ impl Builtins {
                     t.push(x.clone());
                 }
             }
-            out.push(CV::set(t));
+            out.push(CV::set(&self.order.tracker, t));
         }
-        Ok(CV::set(out))
+        Ok(CV::set(&self.order.tracker, out))
     }
 
     /// The members of finite set `s`, which the Java normalizes before it draws, so a set
@@ -4430,7 +4447,7 @@ impl Builtins {
                 .map(|(i, x)| (x.clone(), kids.elem(i)))
                 .collect(),
             CV::Rec(fs) => self
-                .held_order(&children, fs, kids, SvgRead::Children)?
+                .held_order(&children, &CV::field_text(fs), kids, SvgRead::Children)?
                 .into_iter()
                 .map(|(n, v)| (v, kids.field(&n)))
                 .collect(),
@@ -4512,16 +4529,16 @@ enum SvgRead {
 /// SVG's NodeOfRingNetwork(cx, cy, r, n, m): node `n` of `m` spaced evenly on the circle
 /// of radius `r` around (cx, cy), in Java's double arithmetic truncated toward zero as its
 /// (int) cast does
-fn ring_node(args: [&CV; 5]) -> R<CV> {
+fn ring_node(order: &TlcOrder, args: [&CV; 5]) -> R<CV> {
     let [cx, cy, r, n, m] = ints("NodeOfRingNetwork", args)?;
     let angle = (2.0 * std::f64::consts::PI / m as f64) * n as f64;
     let x = (cx as f64 + r as f64 * angle.cos()) as i32;
     let y = (cy as f64 + r as f64 * angle.sin()) as i32;
-    Ok(point(x, y))
+    Ok(point(order, x, y))
 }
 
 /// SVG's PointOnLine(from, to, k): `from` moved a `k`th of the way to `to`
-fn point_on_line(from: &CV, to: &CV, k: &CV) -> R<CV> {
+fn point_on_line(order: &TlcOrder, from: &CV, to: &CV, k: &CV) -> R<CV> {
     let at = |p: &CV, f: &str| match p.field(f) {
         Ok(CV::Int(i)) => int32("PointOnLine", &i),
         _ => Err(eval_error(format!(
@@ -4533,12 +4550,12 @@ fn point_on_line(from: &CV, to: &CV, k: &CV) -> R<CV> {
     // the difference wraps as Java's int subtraction does before it is divided
     let x = (fx as f64 + tx.wrapping_sub(fx) as f64 / k as f64) as i32;
     let y = (fy as f64 + ty.wrapping_sub(fy) as f64 / k as f64) as i32;
-    Ok(point(x, y))
+    Ok(point(order, x, y))
 }
 
 /// `[x |-> x, y |-> y]`
-fn point(x: i32, y: i32) -> CV {
-    CV::rec(vec![
+fn point(order: &TlcOrder, x: i32, y: i32) -> CV {
+    order.record(vec![
         ("x".into(), CV::Int(x as i64)),
         ("y".into(), CV::Int(y as i64)),
     ])
@@ -4570,7 +4587,7 @@ fn chi_square(expected: &CV, actual: &CV, alpha: &str, ord: &TlcOrder) -> R<CV> 
     // the Java pairs the counts by position, each function's in TLC's order of its domain
     let counts = |f: &CV| -> R<Vec<i64>> {
         let graph = match f {
-            CV::Rec(fs) => in_tlc_order(fs, ord, "ChiSquare")?,
+            CV::Rec(fs) => in_tlc_order(&CV::field_text(fs), ord, "ChiSquare")?,
             _ => {
                 let g = f
                     .graph()
@@ -4858,7 +4875,7 @@ fn txt_options(opts: &CV, op: &str) -> R<Option<TxtOptions>> {
         Some(CV::Tup(xs)) => xs
             .iter()
             .map(|x| match x {
-                CV::Str(s) => Some(s.clone()),
+                CV::Str(s) => Some(s.to_string()),
                 _ => None,
             })
             .collect(),
@@ -4886,7 +4903,7 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
 /// The fields of `v` when TLC can take it as a record: a record, or `<<>>` as the empty one
 fn record_fields(v: &CV) -> Option<Vec<(String, CV)>> {
     match v {
-        CV::Rec(fs) => Some(fs.clone()),
+        CV::Rec(fs) => Some(CV::field_text(fs)),
         CV::Tup(xs) if xs.is_empty() => Some(Vec::new()),
         _ => None,
     }
@@ -5287,10 +5304,10 @@ pub fn connected_components(g: &CV) -> R<CV> {
 /// `Permutations(s)`: every bijection on a constant finite set, listed for at most
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
-pub fn permutations(s: &CV) -> R<CV> {
+pub fn permutations(tracker: &crate::cv::OrderTracker, s: &CV) -> R<CV> {
     let xs = s.elems()?;
     if xs.len() > LISTED_PERMUTATIONS {
-        return Ok(CV::Sym(Box::new(Sym::Perms(CV::Set(xs)))));
+        return Ok(tracker.describe(Sym::Perms(CV::Set(xs))));
     }
     let mut perms: Vec<Vec<usize>> = vec![vec![]];
     for _ in 0..xs.len() {
@@ -5303,6 +5320,7 @@ pub fn permutations(s: &CV) -> R<CV> {
         perms = next;
     }
     Ok(CV::set(
+        tracker,
         perms
             .into_iter()
             .map(|p| {
@@ -5319,15 +5337,18 @@ pub fn permutations(s: &CV) -> R<CV> {
 
 /// `TLCGet("action")` outside any action, as at startup and in the ASSUMEs: TLC's record for
 /// an action it does not know (`Action.UNKNOWN`)
-fn unnamed_action() -> CV {
+fn unnamed_action(order: &TlcOrder) -> CV {
     let location = ["beginLine", "beginColumn", "endLine", "endColumn"]
         .into_iter()
         .map(|f| (f.to_string(), CV::Int(0)))
-        .chain([("module".to_string(), CV::Str("--TLA+ BUILTINS--".into()))])
+        .chain([(
+            "module".to_string(),
+            order.string("--TLA+ BUILTINS--".into()),
+        )])
         .collect();
-    CV::rec(vec![
-        ("name".into(), CV::Str("UnnamedAction".into())),
-        ("location".into(), CV::rec(location)),
+    order.record(vec![
+        ("name".into(), order.string("UnnamedAction".into())),
+        ("location".into(), order.record(location)),
     ])
 }
 
@@ -5639,20 +5660,20 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
         }
         // TLC prints a function from strings as a record only when every string is a name
         CV::Rec(fs) if !fs.iter().all(|(n, _)| is_field_name(n)) => {
-            let fs = record_in_order(v, fs, ord, held);
+            let fs = record_in_order(v, &CV::field_text(fs), ord, held);
             o.push('(');
             for (i, (n, x)) in fs.iter().enumerate() {
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                write_tlc(o, &CV::Str(n.clone()), ord, HeldFields::NORMALIZED);
+                warpspec_value::write_str_lit(o, n);
                 o.push_str(" :> ");
                 write_tlc(o, x, ord, held.field(n));
             }
             o.push(')');
         }
         CV::Rec(fs) => {
-            let fs = record_in_order(v, fs, ord, held);
+            let fs = record_in_order(v, &CV::field_text(fs), ord, held);
             o.push('[');
             for (i, (n, x)) in fs.iter().enumerate() {
                 if i > 0 {
@@ -5868,7 +5889,7 @@ fn write_json_array(
 /// (`record_in_order`)
 fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<()> {
     let pairs: Vec<(String, CV, &HeldFields)> = match v {
-        CV::Rec(fs) => record_in_order(v, fs, ord, held)
+        CV::Rec(fs) => record_in_order(v, &CV::field_text(fs), ord, held)
             .into_iter()
             .map(|(n, x)| {
                 let h = held.field(&n);
@@ -5886,7 +5907,7 @@ fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldF
             .into_iter()
             .map(|(k, x)| {
                 let key = match k {
-                    CV::Str(s) => s,
+                    CV::Str(s) => s.into_text(),
                     k => to_tlc_string_in(&k, ord, held.member()),
                 };
                 (key, x, held.member())
@@ -5930,17 +5951,17 @@ fn json_object(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
 
 /// A JSON value as the Json module reads it: arrays as sequences, objects as records,
 /// numbers as 32-bit integers (see [`gson_int`])
-fn from_json(j: &serde_json::Value) -> R<CV> {
+fn from_json(order: &TlcOrder, j: &serde_json::Value) -> R<CV> {
     use serde_json::Value as J;
     Ok(match j {
-        J::Array(xs) => CV::Tup(xs.iter().map(from_json).collect::<R<_>>()?),
-        J::Object(m) => CV::rec(
+        J::Array(xs) => CV::Tup(xs.iter().map(|v| from_json(order, v)).collect::<R<_>>()?),
+        J::Object(m) => order.record(
             m.iter()
-                .map(|(k, v)| Ok((k.clone(), from_json(v)?)))
+                .map(|(k, v)| Ok((k.clone(), from_json(order, v)?)))
                 .collect::<R<_>>()?,
         ),
         J::Bool(b) => CV::Bool(*b),
-        J::String(s) => CV::Str(s.clone()),
+        J::String(s) => order.string(s.clone()),
         J::Number(n) => CV::Int(gson_int(n)),
         J::Null => return Err(eval_error("JSON null has no TLA+ value".into())),
     })
@@ -6123,7 +6144,7 @@ fn bytes_tuple(bytes: Vec<u8>) -> CV {
 }
 
 /// Unranks the `idx`-th element (0-based) of finite constant set `s` without enumerating it.
-fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
+fn unrank_cv(order: &TlcOrder, s: &CV, idx: u128) -> R<CV> {
     match s {
         CV::Set(xs) => Ok(xs[idx as usize].clone()),
         CV::Sym(sym) => match &**sym {
@@ -6137,7 +6158,7 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
                     })?;
                     let sub = rem % c;
                     rem /= c;
-                    out.push(unrank_cv(comp, sub)?);
+                    out.push(unrank_cv(order, comp, sub)?);
                 }
                 Ok(CV::Tup(out))
             }
@@ -6154,7 +6175,7 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
                 for k in keys {
                     let sub = rem % c_rng;
                     rem /= c_rng;
-                    kv.push((k, unrank_cv(rng, sub)?));
+                    kv.push((k, unrank_cv(order, rng, sub)?));
                 }
                 Ok(CV::fun(kv))
             }
@@ -6167,9 +6188,9 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
                         .ok_or_else(|| format!("RandomSubset: field {name} too large to unrank"))?;
                     let sub = rem % c;
                     rem /= c;
-                    out.push((name.clone(), unrank_cv(set, sub)?));
+                    out.push((name.clone(), unrank_cv(order, set, sub)?));
                 }
-                Ok(CV::rec(out))
+                Ok(order.record(out))
             }
             Sym::Subset(inner) => {
                 let elems = inner.elems()?;
@@ -6179,7 +6200,7 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
                         out.push(x);
                     }
                 }
-                Ok(CV::set(out))
+                Ok(CV::set(&sym.tracker, out))
             }
             _ => {
                 let xs = s.elems()?;
@@ -6215,7 +6236,7 @@ mod tests {
         let v = CV::Tup(vec![
             CV::Int(1),
             s("a\"b"),
-            CV::set(vec![CV::Int(2), CV::Int(1)]),
+            CV::set(&Default::default(), vec![CV::Int(2), CV::Int(1)]),
             CV::rec(vec![
                 ("b".into(), CV::Bool(true)),
                 ("a".into(), CV::Model("m".into())),
@@ -6236,12 +6257,12 @@ mod tests {
     fn connected_components_answers_only_one_scalar_kind() {
         let graph = |node: Vec<CV>, edge: Vec<CV>| {
             CV::rec(vec![
-                ("node".into(), CV::set(node)),
-                ("edge".into(), CV::set(edge)),
+                ("node".into(), CV::set(&Default::default(), node)),
+                ("edge".into(), CV::set(&Default::default(), edge)),
             ])
         };
         let ints = |xs: &[i64]| xs.iter().map(|&i| CV::Int(i)).collect::<Vec<_>>();
-        let set = |xs: &[i64]| CV::set(ints(xs));
+        let set = |xs: &[i64]| CV::set(&Default::default(), ints(xs));
         // a pair joins, a self-loop and sets of no or three elements add nothing, nor does an
         // endpoint outside the nodes
         let g = graph(
@@ -6256,28 +6277,34 @@ mod tests {
         );
         assert_eq!(
             connected_components(&g).unwrap(),
-            CV::set(vec![set(&[1, 2]), set(&[3]), set(&[4])])
+            CV::set(
+                &Default::default(),
+                vec![set(&[1, 2]), set(&[3]), set(&[4])]
+            )
         );
         // edges that are no sets add nothing
         let g = graph(ints(&[1, 2]), ints(&[1]));
         assert_eq!(
             connected_components(&g).unwrap(),
-            CV::set(vec![set(&[1]), set(&[2])])
+            CV::set(&Default::default(), vec![set(&[1]), set(&[2])])
         );
         // strings and model values join as integers do
         let g = graph(
             vec![CV::Model("m1".into()), CV::Model("m2".into())],
-            vec![CV::set(vec![
-                CV::Model("m1".into()),
-                CV::Model("m2".into()),
-            ])],
+            vec![CV::set(
+                &Default::default(),
+                vec![CV::Model("m1".into()), CV::Model("m2".into())],
+            )],
         );
         assert_eq!(
             connected_components(&g).unwrap(),
-            CV::set(vec![CV::set(vec![
-                CV::Model("m1".into()),
-                CV::Model("m2".into())
-            ])])
+            CV::set(
+                &Default::default(),
+                vec![CV::set(
+                    &Default::default(),
+                    vec![CV::Model("m1".into()), CV::Model("m2".into())]
+                )]
+            )
         );
         let refused = |g: CV| {
             let err = connected_components(&g).unwrap_err();
@@ -6287,7 +6314,7 @@ mod tests {
         // a record node beside a tuple endpoint of another size
         refused(graph(
             vec![rec(CV::Int(1))],
-            vec![CV::set(vec![CV::Tup(ints(&[1, 2]))])],
+            vec![CV::set(&Default::default(), vec![CV::Tup(ints(&[1, 2]))])],
         ));
         // a function node beside a function endpoint
         refused(graph(
@@ -6295,21 +6322,30 @@ mod tests {
                 (CV::Int(2), CV::Int(2)),
                 (CV::Int(4), CV::Int(4)),
             ])],
-            vec![CV::set(vec![CV::fun(vec![
-                (CV::Int(1), CV::Int(1)),
-                (CV::Model("m1".into()), CV::Int(1)),
-            ])])],
+            vec![CV::set(
+                &Default::default(),
+                vec![CV::fun(vec![
+                    (CV::Int(1), CV::Int(1)),
+                    (CV::Model("m1".into()), CV::Int(1)),
+                ])],
+            )],
         ));
         // a set node, equal to its endpoint, TLC cannot normalize
-        let mixed = CV::set(vec![CV::Int(1), s("x")]);
-        refused(graph(vec![mixed.clone()], vec![CV::set(vec![mixed])]));
+        let mixed = CV::set(&Default::default(), vec![CV::Int(1), s("x")]);
+        refused(graph(
+            vec![mixed.clone()],
+            vec![CV::set(&Default::default(), vec![mixed])],
+        ));
         // scalars of two kinds, among the nodes, the endpoints, or the edges themselves
         refused(graph(vec![CV::Int(1), s("x")], vec![]));
         refused(graph(
             ints(&[1, 2]),
-            vec![CV::set(vec![CV::Model("m1".into())])],
+            vec![CV::set(&Default::default(), vec![CV::Model("m1".into())])],
         ));
-        refused(graph(vec![], vec![set(&[1]), CV::set(vec![s("x")])]));
+        refused(graph(
+            vec![],
+            vec![set(&[1]), CV::set(&Default::default(), vec![s("x")])],
+        ));
         refused(graph(ints(&[1, 2]), vec![set(&[1, 2]), CV::Int(3)]));
         // a compound node with no edges at all
         refused(graph(vec![rec(CV::Int(1))], vec![]));
@@ -6318,20 +6354,26 @@ mod tests {
         assert_eq!(
             connected_components(&graph(
                 vec![m("A_a"), m("A_b")],
-                vec![CV::set(vec![m("A_a"), m("A_b")])]
+                vec![CV::set(&Default::default(), vec![m("A_a"), m("A_b")])]
             ))
             .unwrap(),
-            CV::set(vec![CV::set(vec![m("A_a"), m("A_b")])])
+            CV::set(
+                &Default::default(),
+                vec![CV::set(&Default::default(), vec![m("A_a"), m("A_b")])]
+            )
         );
         refused(graph(vec![m("A_a"), m("B_a")], vec![]));
-        refused(graph(vec![m("A_a")], vec![CV::set(vec![m("B_a")])]));
+        refused(graph(
+            vec![m("A_a")],
+            vec![CV::set(&Default::default(), vec![m("B_a")])],
+        ));
         refused(graph(vec![m("A_a")], vec![m("B_a")]));
         refused(graph(vec![m("m1"), m("A_a")], vec![]));
         // a graph function with a key that is no string, which TLC's `toRcd` stops on
         refused(CV::fun(vec![
             (s("node"), set(&[1, 2])),
-            (s("edge"), CV::set(vec![])),
-            (m("m1"), CV::set(vec![])),
+            (s("edge"), CV::set(&Default::default(), vec![])),
+            (m("m1"), CV::set(&Default::default(), vec![])),
         ]));
     }
 
@@ -6359,8 +6401,11 @@ mod tests {
 
     #[test]
     fn replay_checks_subset_count_and_expected_size_even_for_the_same_domain() {
-        let domain = CV::set(vec![CV::Int(1), CV::Int(2)]);
-        let result = CV::set(vec![CV::set(vec![CV::Int(2)])]);
+        let domain = CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)]);
+        let result = CV::set(
+            &Default::default(),
+            vec![CV::set(&Default::default(), vec![CV::Int(2)])],
+        );
         let key = |n| Input::new(&warpspec_value::Value::Int(n), Budget::OUTSIDE_EVAL).unwrap();
         let call = DrawCall::RandomSetOfSubsets(
             key(1),
@@ -6409,9 +6454,10 @@ mod tests {
                 TlcOrder::default(),
             );
             b.enter(FrameKind::Assume, "ASSUME");
-            let set = CV::Sym(Box::new(Sym::Subset(CV::set(
+            let set = crate::cv::OrderTracker::default().describe(Sym::Subset(CV::set(
+                &Default::default(),
                 (1..=40).map(CV::Int).collect(),
-            ))));
+            )));
             let v = b
                 .tlc("RandomElement", std::slice::from_ref(&set), &[])
                 .unwrap()
@@ -6435,7 +6481,7 @@ mod tests {
         let value = b
             .tlc(
                 "RandomElement",
-                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)])],
                 &[],
             )
             .unwrap()
@@ -6444,15 +6490,23 @@ mod tests {
 
         let mut b = Builtins::default();
         let err = b
-            .tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
+            .tlc(
+                "RandomElement",
+                &[CV::set(&Default::default(), vec![CV::Int(1)])],
+                &[],
+            )
             .unwrap()
             .unwrap_err();
         assert!(err.message().contains("for each state"), "{err}");
         // a draw in a frame whose value turns out to depend on the state is refused
         b.enter(FrameKind::Def, "D");
-        b.tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
-            .unwrap()
-            .unwrap();
+        b.tlc(
+            "RandomElement",
+            &[CV::set(&Default::default(), vec![CV::Int(1)])],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
         let err = b.leave(false, "Pick").err().unwrap();
         assert!(
             err.message().contains("each time TLC evaluates Pick"),
@@ -6503,13 +6557,16 @@ mod tests {
     fn json_round_trips_as_the_json_module_does() {
         let v = CV::rec(vec![
             ("n".into(), CV::Int(3)),
-            ("s".into(), CV::set(vec![CV::Int(2), CV::Int(1)])),
+            (
+                "s".into(),
+                CV::set(&Default::default(), vec![CV::Int(2), CV::Int(1)]),
+            ),
             ("t".into(), CV::Tup(vec![s("a\nb"), CV::Bool(false)])),
             ("f".into(), CV::fun(vec![(CV::Int(2), CV::Int(0))])),
         ]);
         let j = json_node(&v, None, HeldFields::NORMALIZED).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
-        let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
+        let back = from_json(&Default::default(), &serde_json::from_str(&j).unwrap()).unwrap();
         // sets come back as sequences and functions as records, as in TLC
         assert_eq!(back.field("n").unwrap(), CV::Int(3));
         assert_eq!(
@@ -6532,8 +6589,8 @@ mod tests {
 
     #[test]
     fn permutations_past_eight_elements_stay_described() {
-        let nine = CV::set((1..=9).map(CV::Int).collect());
-        let p = permutations(&nine).unwrap();
+        let nine = CV::set(&Default::default(), (1..=9).map(CV::Int).collect());
+        let p = permutations(&Default::default(), &nine).unwrap();
         assert!(matches!(&p, CV::Sym(s) if matches!(**s, Sym::Perms(_))));
         let id = CV::Tup((1..=9).map(CV::Int).collect());
         let mut swapped: Vec<CV> = (1..=9).map(CV::Int).collect();
@@ -6552,11 +6609,14 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            permutations(&CV::set(vec![CV::Int(1), CV::Int(2)]))
-                .unwrap()
-                .elems()
-                .unwrap()
-                .len(),
+            permutations(
+                &Default::default(),
+                &CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)])
+            )
+            .unwrap()
+            .elems()
+            .unwrap()
+            .len(),
             2
         );
     }
@@ -6572,9 +6632,10 @@ mod tests {
             },
             TlcOrder::default(),
         );
-        let ints = |n: i64| CV::set((1..=n).map(CV::Int).collect());
-        let product = CV::Sym(Box::new(Sym::Product(vec![ints(4), ints(4)])));
-        let interval = CV::Sym(Box::new(Sym::Interval(1, 12)));
+        let ints = |n: i64| CV::set(&Default::default(), (1..=n).map(CV::Int).collect());
+        let product =
+            crate::cv::OrderTracker::default().describe(Sym::Product(vec![ints(4), ints(4)]));
+        let interval = crate::cv::OrderTracker::default().describe(Sym::Interval(1, 12));
         for v in [ints(11), interval.clone(), CV::Tup(vec![ints(12)])] {
             assert_eq!(
                 b.tlc("TLCEval", std::slice::from_ref(&v), &[]),
@@ -6606,21 +6667,21 @@ mod tests {
     /// is a refusal, never TLC's evaluation error
     #[test]
     fn an_interval_past_the_bound_is_walked_and_never_a_false_error() {
-        let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
-        let nat = CV::Sym(Box::new(Sym::Nat));
-        let strings = CV::Sym(Box::new(Sym::Str));
+        let iv = |lo, hi| crate::cv::OrderTracker::default().describe(Sym::Interval(lo, hi));
+        let nat = crate::cv::OrderTracker::default().describe(Sym::Nat);
+        let strings = crate::cv::OrderTracker::default().describe(Sym::Str);
         assert_eq!(iv(1, 1_000_001).subseteq(&nat), Ok(true));
         assert_eq!(iv(-1, 12).subseteq(&nat), Ok(false));
         assert_eq!(iv(1, 12).subseteq(&iv(0, 12)), Ok(true));
         assert_eq!(iv(1, 12).subseteq(&iv(2, 12)), Ok(false));
-        let cup = CV::cup(nat.clone(), strings.clone()).unwrap();
+        let cup = CV::cup(&Default::default(), nat.clone(), strings.clone()).unwrap();
         assert_eq!(iv(0, 2_147_483_647).subseteq(&cup), Ok(true));
         // walked member by member where the first operand does not hold them all
-        let listed = CV::set((0..=20).map(CV::Int).collect());
+        let listed = CV::set(&Default::default(), (0..=20).map(CV::Int).collect());
         assert_eq!(iv(1, 12).subseteq(&listed), Ok(true));
         assert_eq!(iv(1, 22).subseteq(&listed), Ok(false));
         // STRING first raises TLC's error testing an integer against it
-        let first_str = CV::Sym(Box::new(Sym::Cup(vec![strings, nat])));
+        let first_str = crate::cv::OrderTracker::default().describe(Sym::Cup(vec![strings, nat]));
         assert!(
             iv(0, 12)
                 .subseteq(&first_str)
@@ -6696,7 +6757,7 @@ mod tests {
         let draw_with = |cfg: Config, lo: i64, hi: i64| {
             let mut b = Builtins::new(cfg, TlcOrder::default());
             b.enter(FrameKind::Assume, "ASSUME");
-            let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
+            let iv = crate::cv::OrderTracker::default().describe(Sym::Interval(lo, hi));
             let r = b.tlc("RandomElement", &[iv], &[]).unwrap();
             let _ = b.leave(r.is_ok(), "ASSUME");
             r
@@ -6791,7 +6852,7 @@ mod tests {
         let _ = b
             .tlc(
                 "RandomElement",
-                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)])],
                 &[],
             )
             .unwrap()
@@ -6818,7 +6879,7 @@ mod tests {
         let _ = b_seeded
             .tlc(
                 "RandomElement",
-                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)])],
                 &[],
             )
             .unwrap()
@@ -6847,7 +6908,7 @@ mod tests {
         );
         assert_eq!(
             pure.read_builtins(|b| b.tlc_name_pure("Any")),
-            Some(Ok(CV::Sym(Box::new(Sym::Any))))
+            Some(Ok(crate::cv::OrderTracker::default().describe(Sym::Any)))
         );
 
         // Effectful operations are refused with PURE_EFFECT_REFUSAL and never mutate Builtins.
@@ -6858,7 +6919,7 @@ mod tests {
         assert_eq!(
             pure.read_builtins(|b| b.tlc_pure(
                 "RandomElement",
-                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)])],
                 &[]
             )),
             Some(Err(PURE_EFFECT_REFUSAL.into()))
@@ -6912,8 +6973,8 @@ mod tests {
                 .expect("computed")
         };
         let st = |x: &str| CV::Str(x.into());
-        let sym = |s: Sym| CV::Sym(Box::new(s));
-        let names = || CV::set(vec![st("zeta"), st("alpha")]);
+        let sym = |s: Sym| crate::cv::OrderTracker::default().describe(s);
+        let names = || CV::set(&Default::default(), vec![st("zeta"), st("alpha")]);
         let empty_fcn = Ok(CV::Int(-1747993664));
         for (v, want) in [
             (names(), -1513802782),
@@ -6935,26 +6996,38 @@ mod tests {
                 CV::Fun(vec![(st("alpha"), CV::Int(0)), (st("zeta"), CV::Int(0))]),
                 -240215558,
             ),
-            (CV::set((1..=3).map(CV::Int).collect()), -606207455),
             (
-                CV::set(vec![
-                    CV::Tup(vec![CV::Int(1), st("zeta")]),
-                    CV::Tup(vec![CV::Int(1), st("alpha")]),
-                ]),
+                CV::set(&Default::default(), (1..=3).map(CV::Int).collect()),
+                -606207455,
+            ),
+            (
+                CV::set(
+                    &Default::default(),
+                    vec![
+                        CV::Tup(vec![CV::Int(1), st("zeta")]),
+                        CV::Tup(vec![CV::Int(1), st("alpha")]),
+                    ],
+                ),
                 2083187189,
             ),
             (
-                sym(Sym::FuncSet(names(), CV::set(vec![CV::Bool(true)]))),
+                sym(Sym::FuncSet(
+                    names(),
+                    CV::set(&Default::default(), vec![CV::Bool(true)]),
+                )),
                 -1499971630,
             ),
             (sym(Sym::Subset(names())), -660455260),
             (CV::Int(-5), -389910166),
             (
-                CV::set(vec![
-                    CV::set(vec![CV::Int(2)]),
-                    CV::set(vec![CV::Int(1), CV::Int(3)]),
-                    CV::set(vec![]),
-                ]),
+                CV::set(
+                    &Default::default(),
+                    vec![
+                        CV::set(&Default::default(), vec![CV::Int(2)]),
+                        CV::set(&Default::default(), vec![CV::Int(1), CV::Int(3)]),
+                        CV::set(&Default::default(), vec![]),
+                    ],
+                ),
                 -1281910619,
             ),
         ] {
@@ -6971,15 +7044,15 @@ mod tests {
             ])),
             fp(CV::Tup(vec![CV::Int(10), CV::Int(20)]))
         );
-        let err = fp(CV::set(vec![CV::Int(1), st("zeta")])).unwrap_err();
+        let err = fp(CV::set(&Default::default(), vec![CV::Int(1), st("zeta")])).unwrap_err();
         assert!(err.is_tlc_error(), "{err}");
         for v in [
-            CV::set(vec![CV::Model("m".into())]),
+            CV::set(&Default::default(), vec![CV::Model("m".into())]),
             sym(Sym::Nat),
-            sym(Sym::Seq(CV::set(vec![CV::Int(1)]))),
+            sym(Sym::Seq(CV::set(&Default::default(), vec![CV::Int(1)]))),
             CV::Int(i64::from(i32::MAX) + 1),
             // TLC orders strings by when it interned each, which is not known for this one
-            CV::set(vec![st("zeta"), st("unranked")]),
+            CV::set(&Default::default(), vec![st("zeta"), st("unranked")]),
         ] {
             let err = fp(v.clone()).unwrap_err();
             assert!(!err.is_tlc_error(), "TLCFP({v}): {err}");

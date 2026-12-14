@@ -320,7 +320,7 @@ impl Decoder<'_> {
         match major {
             UNSIGNED | NEGATIVE => self.integer(start, arg, major == NEGATIVE),
             BYTES => Err(self.error(start, "a byte string has no TLA+ counterpart")),
-            TEXT => Ok(CV::Str(self.text(start, arg)?)),
+            TEXT => Ok(self.ranks.order.string(self.text(start, arg)?)),
             ARRAY => {
                 let n = self.count(start, arg, 1)?;
                 Ok(CV::Tup(self.items(n)?))
@@ -370,13 +370,13 @@ impl Decoder<'_> {
                         self.op
                     )));
                 }
-                Ok(CV::Model(name))
+                Ok(CV::Model(self.ranks.order.name(name)))
             }
             TAG_SET => {
                 let n = self.array_head(start, "tag 258 must enclose an array")?;
                 let xs = self.items(n)?;
                 self.distinct(start, &xs, "element")?;
-                Ok(CV::set(xs))
+                Ok(CV::set(&Default::default(), xs))
             }
             TAG_FUNCTION => {
                 let complaint = "tag 33000 must enclose an array of [key, value] arrays";
@@ -673,7 +673,7 @@ fn tlc_cmp(r: &Ranks, a: &CV, b: &CV) -> Result<Ordering, crate::cv::Fault> {
         // TLC compares a tuple with a value that is no tuple as the function it is
         (CV::Tup(_), _) => fcn_cmp(r, a, b),
         (CV::Rec(fs), _) => {
-            let gs: &[(String, CV)] = match b {
+            let gs: &[(crate::cv::Name, CV)] = match b {
                 CV::Rec(gs) => gs,
                 CV::Tup(ys) if ys.is_empty() => &[],
                 CV::Model(m) => return model_vs_other(m, a),
@@ -684,8 +684,11 @@ fn tlc_cmp(r: &Ranks, a: &CV, b: &CV) -> Result<Ordering, crate::cv::Fault> {
                 }
             };
             // the names, then the values, each record's fields in TLC's order of their names
-            fn sorted<'f>(r: &Ranks, fs: &'f [(String, CV)]) -> Vec<&'f (String, CV)> {
-                let mut fs: Vec<&(String, CV)> = fs.iter().collect();
+            fn sorted<'f>(
+                r: &Ranks,
+                fs: &'f [(crate::cv::Name, CV)],
+            ) -> Vec<&'f (crate::cv::Name, CV)> {
+                let mut fs: Vec<&(crate::cv::Name, CV)> = fs.iter().collect();
                 fs.sort_by(|a, b| r.cmp(&a.0, &b.0));
                 fs
             }
@@ -836,15 +839,15 @@ mod tests {
     }
 
     fn s(x: &str) -> CV {
-        CV::Str(x.to_string())
+        TlcOrder::default().string(x.to_string())
     }
 
     fn m(x: &str) -> CV {
-        CV::Model(x.to_string())
+        CV::Model(TlcOrder::default().name(x.to_string()))
     }
 
     fn rec(fs: &[(&str, CV)]) -> CV {
-        CV::rec(fs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+        TlcOrder::default().record(fs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
     }
 
     fn fun(kv: &[(CV, CV)]) -> CV {
@@ -852,11 +855,11 @@ mod tests {
     }
 
     fn set(xs: &[CV]) -> CV {
-        CV::set(xs.to_vec())
+        CV::set(&Default::default(), xs.to_vec())
     }
 
     fn sym(s: Sym) -> CV {
-        CV::Sym(Box::new(s))
+        crate::cv::OrderTracker::default().describe(s)
     }
 
     /// The model values of the cfg the TLC runs declared
@@ -979,7 +982,7 @@ mod tests {
                 vec![131, 24, 100, 24, 200, 25, 1, 44],
             ),
             (
-                CV::powerset(set(&[i(1), i(2)])),
+                CV::powerset(&Default::default(), set(&[i(1), i(2)])),
                 vec![
                     217, 1, 2, 132, 217, 1, 2, 128, 217, 1, 2, 129, 1, 217, 1, 2, 129, 2, 217, 1,
                     2, 130, 1, 2,
@@ -1043,7 +1046,7 @@ mod tests {
             // TLC's FromCBOR(ToCBOR(v)) = v holds for every value here, a described set
             // coming back listed, and an empty one that cannot list itself as {}
             let listed = match &v {
-                CV::Sym(_) => CV::set(v.elems().unwrap_or_default()),
+                CV::Sym(_) => CV::set(&Default::default(), v.elems().unwrap_or_default()),
                 _ => v.clone(),
             };
             assert_eq!(dec(&bytes), Ok(listed), "{v}");
@@ -1096,7 +1099,7 @@ mod tests {
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                CV::cup(set(&[i(1)]), sym(Sym::Nat)).unwrap(),
+                CV::cup(&Default::default(), set(&[i(1)]), sym(Sym::Nat)).unwrap(),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (

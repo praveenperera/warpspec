@@ -807,7 +807,7 @@ pub(crate) struct Machine<'p> {
     /// lazy evaluation; drained when `lazy_depth` unwinds to 0 to break indirect `Rc` cycles
     cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
     /// Arena of lazy functions (`FcnLambdaValue`) referenced by [`value::LazyFunId`]
-    pub(crate) lazy_funs: RefCell<Closures<LazyFunEntry<'p>>>,
+    pub(crate) lazy_funs: RefCell<Closures<value::PendingFunction<LazyFunEntry<'p>>>>,
     /// Arena of lazy set filters (`SetPredValue`) referenced by [`value::LazyFilterId`]
     pub(crate) lazy_filters: RefCell<Closures<LazyFilterEntry<'p>>>,
 }
@@ -1206,7 +1206,8 @@ impl<'p> Machine<'p> {
     }
 
     /// Stores a lazy function closure in the arena and returns its opaque value handle
-    fn alloc_lazy_fun(&self, entry: LazyFunEntry<'p>) -> R<Value> {
+    fn alloc_lazy_fun(&self, pending: value::PendingFunction<LazyFunEntry<'p>>) -> R<Value> {
+        let entry = pending.entry();
         let extra = Self::snap_bytes(&entry.ctx.cur)
             .saturating_add(Self::snap_bytes(&entry.ctx.next))
             .saturating_add((entry.sets.len() * std::mem::size_of::<Value>()) as u64)
@@ -1218,7 +1219,7 @@ impl<'p> Machine<'p> {
         let id = self
             .lazy_funs
             .borrow_mut()
-            .insert(entry, value::LazyFunId, &self.memory)?;
+            .insert(pending, value::LazyFunId, &self.memory)?;
         Ok(Value::LazyFun(id))
     }
 
@@ -2332,14 +2333,14 @@ impl<'p> Machine<'p> {
                 }
             }
             if keep_lazy {
-                return self.alloc_lazy_fun(LazyFunEntry {
+                return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                     binds,
                     sets: sets.to_vec(),
                     body,
                     env: env.clone(),
                     ctx: SnapCtx::from_ctx(cx),
                     excepts: Vec::new(),
-                });
+                }));
             }
         }
         self.build_func_cons_eager(
@@ -2408,14 +2409,14 @@ impl<'p> Machine<'p> {
         });
         match walked {
             Ok(false) => {
-                return self.alloc_lazy_fun(LazyFunEntry {
+                return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
                     binds,
                     sets: sets.to_vec(),
                     body,
                     env: env.clone(),
                     ctx: SnapCtx::from_ctx(cx),
                     excepts: Vec::new(),
-                });
+                }));
             }
             Ok(true) => {}
             Err(
@@ -3507,12 +3508,13 @@ impl<'p> Machine<'p> {
             return Ok(new);
         };
         if let Value::LazyFun(id) = v {
-            let mut entry = self.lazy_funs.borrow()[id.0 as usize].clone();
-            entry.excepts.push(LazyExcept {
-                path: keys.to_vec(),
-                value: new,
-            });
-            return self.alloc_lazy_fun(entry);
+            let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+            return self.alloc_lazy_fun(pending.update(|entry| {
+                entry.excepts.push(LazyExcept {
+                    path: keys.to_vec(),
+                    value: new,
+                })
+            }));
         }
         let Some(old) = self.select_for_except(v, k)? else {
             return Ok(v.clone());
@@ -3640,11 +3642,12 @@ impl<'p> Machine<'p> {
 
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
     fn lazy_fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
-        let entry = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(&entry, k, false)? {
+            None => match self.eval_lazy_fun_base(entry, k, false)? {
                 Some(v) => v,
                 None => return Ok(None),
             },
@@ -3657,11 +3660,12 @@ impl<'p> Machine<'p> {
 
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.apply`): errors outside domain
     fn lazy_fun_apply(&self, id: value::LazyFunId, k: &Value) -> R<Value> {
-        let entry = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let entry = pending.entry();
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(&entry, k, true)? {
+            None => match self.eval_lazy_fun_base(entry, k, true)? {
                 Some(v) => v,
                 None => {
                     let mut ks = String::new();
@@ -3764,7 +3768,8 @@ impl<'p> value::LazyEval for Machine<'p> {
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
-        let entry = &self.lazy_funs.borrow()[id.0 as usize];
+        let funs = self.lazy_funs.borrow();
+        let entry = funs[id.0 as usize].entry();
         if entry.sets.len() == 1 {
             Ok(entry.sets[0].clone())
         } else {
@@ -3778,33 +3783,35 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
-        let entry = self.lazy_funs.borrow()[id.0 as usize].clone();
-        let budget = self.budget();
-        // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
-        // runtime error on non-enumerable domains or 32-bit product overflow
-        let mut total = 1u64;
-        for set in &entry.sets {
-            let sz = value::tlc_size(set, budget)?;
-            total = total.saturating_mul(sz);
-            if total > i32::MAX as u64 {
-                return Err(Fault::eval(
-                    "Overflow when computing the number of elements in a function's domain",
-                ));
+        let pending = self.lazy_funs.borrow()[id.0 as usize].clone();
+        pending.materialize(|entry| {
+            let budget = self.budget();
+            // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
+            // runtime error on non-enumerable domains or 32-bit product overflow
+            let mut total = 1u64;
+            for set in &entry.sets {
+                let sz = value::tlc_size(set, budget)?;
+                total = total.saturating_mul(sz);
+                if total > i32::MAX as u64 {
+                    return Err(Fault::eval(
+                        "Overflow when computing the number of elements in a function's domain",
+                    ));
+                }
             }
-        }
-        let cx = entry.ctx.as_ctx();
-        let mut built = self.build_func_cons_eager(
-            entry.binds,
-            &entry.sets,
-            entry.body,
-            &entry.env,
-            &cx,
-            FunctionBuild::Force,
-        )?;
-        for ex in entry.excepts {
-            built = self.take_except_val(&built, &ex.path, ex.value)?;
-        }
-        Ok(built)
+            let cx = entry.ctx.as_ctx();
+            let mut built = self.build_func_cons_eager(
+                entry.binds,
+                &entry.sets,
+                entry.body,
+                &entry.env,
+                &cx,
+                FunctionBuild::Force,
+            )?;
+            for ex in entry.excepts {
+                built = self.take_except_val(&built, &ex.path, ex.value)?;
+            }
+            Ok(built)
+        })
     }
 }
 
@@ -3934,10 +3941,7 @@ pub(crate) enum Members {
     Walk(Items<Value>),
     /// A lazy filter's prefix of passing members before the element whose predicate raised
     /// `fault`: yields `passed` on demand and raises `fault` only if walked past `passed`
-    PrefixFault {
-        passed: Items<Value>,
-        fault: DeferredFault,
-    },
+    PrefixFault(value::FilterPrefix),
 }
 
 /// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): delegates all non-`Cup`/`Diff`
@@ -4167,10 +4171,10 @@ impl Members {
                     _ => {}
                 },
                 Lazy::FailedFilter(_, passed, err) => {
-                    return Ok(Self::PrefixFault {
-                        passed: passed.clone(),
-                        fault: err.clone(),
-                    });
+                    return Ok(Self::PrefixFault(value::FilterPrefix::new(
+                        passed.clone(),
+                        err.clone(),
+                    )));
                 }
                 _ => {}
             }
@@ -4302,7 +4306,7 @@ impl Members {
     /// on-demand single-element indexing
     fn has_prefix_fault(&self) -> bool {
         match self {
-            Self::PrefixFault { .. } => true,
+            Self::PrefixFault(_) => true,
             Self::Pair(a, b) => a.has_prefix_fault() || b.has_prefix_fault(),
             Self::FunSet { rng, .. } => rng.has_prefix_fault(),
             Self::RecSet { sets, .. } | Self::Product { sets, .. } => {
@@ -4318,7 +4322,7 @@ impl Members {
             Self::Interval(..) | Self::Subset(..) | Self::Listed(_) => true,
             Self::FunSet { rng, .. } => rng.sorted(),
             Self::RecSet { sets, .. } | Self::Product { sets, .. } => sets.iter().all(Self::sorted),
-            Self::Pair(..) | Self::Walk(_) | Self::PrefixFault { .. } => false,
+            Self::Pair(..) | Self::Walk(_) | Self::PrefixFault(_) => false,
         }
     }
 
@@ -4331,7 +4335,7 @@ impl Members {
             | Self::Product { len: n, .. } => *n,
             Self::Pair(a, b) => a.len().saturating_add(b.len()),
             Self::Listed(xs) | Self::Walk(xs) => xs.len() as u128,
-            Self::PrefixFault { passed, .. } => passed.len() as u128 + 1,
+            Self::PrefixFault(passed) => passed.len() as u128 + 1,
         }
     }
 
@@ -4398,14 +4402,7 @@ impl Members {
                 }
             }
             Self::Listed(xs) | Self::Walk(xs) => xs[i as usize].clone(),
-            Self::PrefixFault { passed, fault } => {
-                let idx = i as usize;
-                if idx < passed.len() {
-                    passed[idx].clone()
-                } else {
-                    return Err(fault.to_fault());
-                }
-            }
+            Self::PrefixFault(prefix) => prefix.get(i as usize)?,
         })
     }
 }

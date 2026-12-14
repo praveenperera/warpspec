@@ -785,7 +785,8 @@ mod tests {
         let zero = Root::u64(0).fill(3);
         let divisor = Temp(0);
         let fault = Root::u64(1).binary(BinOp::Div, Root::from(divisor)).fill(3);
-        let wide = fault.wide(3, Wide::Not, None);
+        let helpers = crate::stage::WordHelpers::default();
+        let wide = fault.wide(&helpers, 3, Wide::Not, None);
         let guarded = Root::from(false).select(&wide, &zero);
         assert_eq!(
             crate::stage::temp::spell(guarded.as_str()),
@@ -793,7 +794,7 @@ mod tests {
         );
         let mut values = Values::default();
         let cast = Root::from(3_000_000_000i64).cast(Int::U64);
-        let mut rust = crate::stage::word_helpers();
+        let mut rust = helpers.source();
         rust.push_str(&format!(
             "fn main() {{ let v0=std::hint::black_box(0u64);assert_eq!({cast},3000000000u64);"
         ));

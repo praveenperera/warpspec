@@ -771,7 +771,6 @@ struct StopTotals {
 /// a false invariant met before an error building a successor, which may fail TLC's print
 /// and stop it at that invariant instead
 fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, cap: u64, candidates: &mut [Candidate<'_, P::St>]) -> Result<Option<StopTotals>> {
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let mut seen = FpSet::default();
     let mut cur = Vec::new();
@@ -1251,7 +1250,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     let seg_base = &seg_base;
                     let handles: Vec<_> = (0..workers)
                         .map(|_| {
-                            sc.spawn(|| {
+                            sc.spawn(|| crate::rt::task(|| {
                                 let mut seen = FpSet::default();
                                 let mut mine = Vec::new();
                                 while held.load(std::sync::atomic::Ordering::Relaxed) < cand_budget {
@@ -1297,7 +1296,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                                     ));
                                 }
                                 mine
-                            })
+                            }))
                         })
                         .collect();
                     handles
@@ -1377,7 +1376,7 @@ fn packed_from<P: Spec>(segs: Vec<Vec<P::St>>, at: (usize, usize), threads: usiz
     };
     std::thread::scope(|sc| {
         for _ in 0..threads.min(segs.len()).max(1) {
-            sc.spawn(run);
+            sc.spawn(|| crate::rt::task(run));
         }
     });
     packed.into_iter().flat_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
@@ -1652,7 +1651,6 @@ fn report<'a, P: Spec>(kinds: &[Kind<P::St>], threads: usize, mut paths: BTreeMa
                     // Next runs again at the last state's level, printing nothing and leaving
                     // the registers as they are
                     (Target::Overflow, Some(last)) => {
-                        crate::rt::set_thread_level(None);
                         crate::rt::set_level(p.states.len() as u64);
                         ExpandFrom::now::<P>().again(|| P::overflow_action(last, PrunedChecks::Checked))
                     }

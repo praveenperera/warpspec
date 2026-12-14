@@ -14,10 +14,29 @@
 
 use super::{
     Clash, Cx, Gen, IntDomain, Kind, TlcOrder, Top, V, Why, bv, clash, clash_error, cv_tlc_eq,
-    holds_map, overflow, sort_stops, top, top_cv,
+    holds_map, sort_stops, top, top_cv,
 };
 use crate::cv::{CV, R, Sym, demote_module_err, eval_error, model_type, module_error, raise_of};
 use crate::stage::Raise;
+
+impl super::Frames {
+    /// Bind a projected member without losing the work owed by its source
+    pub(super) fn bind_member<'a>(
+        &self,
+        env: &super::Env<'a>,
+        name: &str,
+        member: super::Carried<V>,
+    ) -> super::Env<'a> {
+        self.bind_with_meta(
+            env,
+            name,
+            member.map(super::Bind::Val),
+            super::OriginTree::default(),
+            super::BindingForm::default(),
+            super::InstanceRole::Plain,
+        )
+    }
+}
 
 /// Whether `x` is an untyped model value, which TLC finds outside any set of another kind
 /// rather than stopping
@@ -113,12 +132,12 @@ fn tuple_items(x: &CV) -> Option<Vec<CV>> {
 /// the empty function being the empty record. None for anything else
 fn record_fields(x: &CV) -> Option<Vec<(String, CV)>> {
     let fs = match x {
-        CV::Rec(fs) => fs.clone(),
+        CV::Rec(fs) => fs.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(),
         CV::Tup(xs) if xs.is_empty() => Vec::new(),
         CV::Fun(kv) => kv
             .iter()
             .map(|(k, v)| match k {
-                CV::Str(s) => Some((s.clone(), v.clone())),
+                CV::Str(s) => Some((s.to_string(), v.clone())),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?,
@@ -155,7 +174,7 @@ impl Shape {
             CV::Tup(xs) => Shape::Tup(xs.iter().map(Shape::of).collect::<Option<_>>()?),
             CV::Rec(fs) => Shape::Rec(
                 fs.iter()
-                    .map(|(f, v)| Some((f.clone(), Shape::of(v)?)))
+                    .map(|(f, v)| Some((f.to_string(), Shape::of(v)?)))
                     .collect::<Option<_>>()?,
             ),
             CV::Fun(kv) => {
@@ -284,7 +303,7 @@ impl<'c> Members<'c> {
     /// TLC's `x \in s`, as `cv_tlc_mem` gives it, refused where a constant `<<>>` it reads
     /// may stand for empty functions TLC answers apart (`in_forms`)
     pub(crate) fn test(&self, x: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-        crate::cv::in_forms(|| match self.s {
+        ord.empty.in_forms(|| match self.s {
             CV::Set(xs) => {
                 let shape = || {
                     self.shape
@@ -303,7 +322,7 @@ impl<'c> Members<'c> {
 /// depends on the order it searches a listed set in, and an evaluation error where TLC
 /// stops whatever the order
 pub(crate) fn cv_tlc_mem(x: &CV, s: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-    crate::cv::in_forms(|| match s {
+    ord.empty.in_forms(|| match s {
         CV::Set(xs) => listed_mem(x, xs, || None, Search::Either, ord),
         CV::Sym(sym) => sym_mem(x, s, sym, ord),
         _ => x.member(s, ord).map(Some),
@@ -381,7 +400,7 @@ pub(crate) fn int_keyed(x: &CV) -> bool {
 /// normalizes a listed `x` first, stopping on two incomparable elements whatever `b` holds,
 /// then tests each element in its normalized order up to the first outside `b`
 pub(crate) fn cv_subset_in(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-    crate::cv::in_forms(|| cv_subset_in_as(x, b, ord))
+    ord.empty.in_forms(|| cv_subset_in_as(x, b, ord))
 }
 
 fn cv_subset_in_as(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
@@ -558,7 +577,7 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
                 return x.outside_fn_set().map(Some);
             };
             // TLC compares the domains first, which stops as any comparison of sets may
-            let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
+            let dom = CV::set(&ord.tracker, g.iter().map(|(k, _)| k.clone()).collect());
             if !cv_tlc_eq(d, &dom, ord).map_err(demote_module_err)? {
                 return Ok(Some(false));
             }
@@ -638,7 +657,7 @@ fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
             CV::Set(names) => {
                 let view: Vec<(String, V)> = fs
                     .iter()
-                    .filter(|(n, _)| names.contains(&CV::Str(n.clone())))
+                    .filter(|(n, _)| names.contains(&ord.string(n.clone())))
                     .cloned()
                     .collect();
                 view.len() == names.len()
@@ -662,7 +681,7 @@ fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// `x \in s` without the errors TLC raises testing it, for a case split of the
@@ -692,7 +711,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.check(
                     cx,
                     false.into(),
-                    overflow(Why::Form, "\\in", "a set TLC may search in either order"),
+                    self.round.sites.overflow(
+                        Why::Form,
+                        "\\in",
+                        "a set TLC may search in either order",
+                    ),
                 );
                 x.holds_in(m.s, &self.order)
             }
@@ -804,7 +827,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             self.check(
                 cx,
                 bv(&ok)?,
-                overflow(Why::Form, "\\in", "a set TLC may search in either order"),
+                self.round.sites.overflow(
+                    Why::Form,
+                    "\\in",
+                    "a set TLC may search in either order",
+                ),
             );
         }
         Ok(())
@@ -1027,7 +1054,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             self.check(
                 cx,
                 bv(&ok)?,
-                overflow(
+                self.round.sites.overflow(
                     Why::Form,
                     "\\subseteq",
                     "members TLC may test in either order",
@@ -1151,7 +1178,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             self.check(
                 cx,
                 bv(&ok)?,
-                overflow(
+                self.round.sites.overflow(
                     Why::Form,
                     "\\subseteq",
                     "members TLC may test in either order",
@@ -1176,7 +1203,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let kind = match how {
             IntDomain::Listed | IntDomain::Record => return Ok(()),
             IntDomain::Interval => Kind::Error(Raise::Core),
-            IntDomain::Unknown => overflow(
+            IntDomain::Unknown => self.round.sites.overflow(
                 Why::Form,
                 "EXCEPT",
                 "a key a function built on an interval takes for an integer",
@@ -1273,7 +1300,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (stop_module, Kind::Error(Raise::Module)),
             (
                 odd,
-                overflow(Why::Form, "\\in", "a set TLC may search in either order"),
+                self.round.sites.overflow(
+                    Why::Form,
+                    "\\in",
+                    "a set TLC may search in either order",
+                ),
             ),
         ] {
             if vs.is_empty() {

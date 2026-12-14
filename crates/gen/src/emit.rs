@@ -188,7 +188,7 @@ pub(crate) fn fault_cause(kind: Kind) -> warpspec_abi::FaultCause {
         Kind::Error(Raise::Module) => FaultCause::ModuleError,
         Kind::Error(Raise::Undefined) => FaultCause::UndefinedIdent,
         Kind::Error(Raise::Unknown) => FaultCause::UnknownError,
-        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
+        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated(_) | Kind::Constrained => {
             FaultCause::EncodingLimit
         }
     }
@@ -411,7 +411,7 @@ pub(crate) fn slot_checks<'a>(m: &'a Model, sl: &Slot, body: Body) -> SlotChecks
             sl.cx
                 .checks
                 .get(i)
-                .is_some_and(|(_, k)| k.overflows() || *k == Kind::Truncated)
+                .is_some_and(|(_, k)| k.overflows() || matches!(k, Kind::Truncated(_)))
         })
         .collect();
     // each error check, each successor left incomplete, each check a guard raised, and each
@@ -882,7 +882,7 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
         .cx
         .checks
         .iter()
-        .filter(|(_, c)| *c == Kind::Truncated)
+        .filter(|(_, c)| matches!(c, Kind::Truncated(_)))
         .map(|(c, _)| format!("({c})"))
         .collect();
     let mut roots: Vec<String> = trunc.clone();
@@ -1207,9 +1207,7 @@ pub fn init_runs(states: &[Vec<u64>]) -> Vec<(&[u64], Vec<u64>, u64)> {
 /// The generated Rust file of model `m`, which defines the helpers on wide sequences its
 /// staging and this emission call
 pub fn file(m: &Model, r: &Report) -> String {
-    let staged = crate::stage::emitting_sites(&m.sites, || {
-        crate::stage::emitting_word_helpers(&m.word_helpers, || file_in(m, r))
-    });
+    let staged = file_in(m, r);
     temp::spell(&staged)
 }
 
@@ -1879,7 +1877,8 @@ pub const DENSE_KEY_BITS: u32 = {bits};
         writeln!(o, "    h = fmix_hi(h ^ {words}[{i}]);").unwrap();
     }
     o.push_str("    if h == 0 { 1 } else { h }\n}\n\n");
-    o.push_str(&trace_module(m, families));
+    let mut us = Univs(Vec::new(), m.word_helpers.clone(), m.names.clone());
+    o.push_str(&trace_module(m, families, &mut us));
     o.push_str(
         r#"
 /// Slot for fingerprint `fp` in a table of `cap` slots (cap <= 2^32)
@@ -1895,7 +1894,7 @@ pub fn slot_of(fp: u64, cap: u64) -> u64 {
         o.push_str(SUBSET_NEXT);
     }
     // last, as emitting the trace decoders may call helpers too
-    let helpers = crate::stage::word_helpers();
+    let helpers = us.1.source();
     if !helpers.is_empty() {
         o.push_str("\n/// Operations on sequences wider than two words, held as `[u64; n]`, low word first\n");
         o.push_str(&helpers);
@@ -2766,7 +2765,7 @@ pub mod live {{
 /// The constants of the enum and set universes a decoder reads, each emitted once as a
 /// `u<k>` function from index to value
 #[derive(Default)]
-struct Univs(Vec<Rc<Univ>>);
+struct Univs(Vec<Rc<Univ>>, crate::stage::WordHelpers, TlcOrder);
 
 impl Univs {
     fn ix(&mut self, u: &Rc<Univ>) -> usize {
@@ -2968,9 +2967,12 @@ fn is_name(n: &str) -> bool {
 }
 
 /// A record's fields or a function's domain, as keys
-pub(crate) fn keys_of(t: &Ty) -> Vec<(CV, &Ty)> {
+pub(crate) fn keys_of<'t>(t: &'t Ty, order: &TlcOrder) -> Vec<(CV, &'t Ty)> {
     match t {
-        Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
+        Ty::Rec(fs) => fs
+            .iter()
+            .map(|(n, t)| (order.string(n.clone()), t))
+            .collect(),
         Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
         _ => Vec::new(),
     }
@@ -3017,7 +3019,7 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
             let cap = cap.unwrap_or(0);
             let lw = crate::ty::clog2(cap as u128 + 1);
             let ew = elem.width().unwrap_or(0);
-            let w = crate::stage::Word::of(t);
+            let w = crate::stage::Word::of(&us.1, t);
             use crate::stage::operand::Binding;
             use warpspec_lir::ir::BinOp;
             let r = Root::local(Binding::TraceWord(l));
@@ -3056,11 +3058,7 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
                     .list
                     .iter()
                     .enumerate()
-                    .filter(|(_, sh)| {
-                        CV::Str(n.clone())
-                            .member(sh, &TlcOrder::default())
-                            .unwrap_or(false)
-                    })
+                    .filter(|(_, sh)| sh.has_field_name(n))
                     .map(|(i, _)| i.to_string())
                     .collect();
                 let fw = ft.width().unwrap_or(0);
@@ -3105,7 +3103,7 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
             d
         }
         Ty::Rec(_) | Ty::Fun(_) => {
-            let kids = keys_of(t);
+            let kids = keys_of(t, &us.2);
             let shape = Shape::of(&kids.iter().map(|k| &k.0).collect::<Vec<_>>());
             write!(
                 o,
@@ -3289,7 +3287,10 @@ fn lay_calls(lay: &Lay, l: usize, us: &mut Univs, o: &mut String) -> usize {
         }
         Lay::Rec(_) | Lay::Fun(_) => {
             let kids: Vec<(CV, &Lay)> = match lay {
-                Lay::Rec(fs) => fs.iter().map(|(n, x)| (CV::Str(n.clone()), x)).collect(),
+                Lay::Rec(fs) => fs
+                    .iter()
+                    .map(|(n, x)| (us.2.string(n.clone()), x))
+                    .collect(),
                 Lay::Fun(kv) => kv.iter().map(|(k, x)| (k.clone(), x)).collect(),
                 _ => unreachable!(),
             };
@@ -3387,11 +3388,7 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
                     .list
                     .iter()
                     .enumerate()
-                    .filter(|(_, sh)| {
-                        CV::Str(n.clone())
-                            .member(sh, &TlcOrder::default())
-                            .unwrap_or(false)
-                    })
+                    .filter(|(_, sh)| sh.has_field_name(n))
                     .map(|(i, _)| i.to_string())
                     .collect();
                 if has.is_empty() {
@@ -3424,13 +3421,12 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
 
 /// The host-only `trace` module: state decoding into TLA+ values and successors tagged
 /// with the slot that built them, for counterexample traces
-fn trace_module(m: &Model, families: bool) -> String {
-    let mut us = Univs::default();
+fn trace_module(m: &Model, families: bool, us: &mut Univs) -> String {
     let mut depth = 1;
     let mut arms = String::new();
     for (i, (_, lay)) in m.layout.vars.iter().enumerate() {
         let mut calls = String::new();
-        depth = depth.max(lay_calls(lay, 0, &mut us, &mut calls));
+        depth = depth.max(lay_calls(lay, 0, us, &mut calls));
         writeln!(arms, "            {i} => {{ {calls}}}").unwrap();
     }
     // a pruned successor decodes from the values its slot staged, which need not fit the layout
@@ -3448,7 +3444,7 @@ fn trace_module(m: &Model, families: bool) -> String {
                 .expect("a built successor assigns every variable");
             // a value the trace cannot print visits nothing, which the host reports as such
             if let Ok(x) = x {
-                depth = depth.max(v_calls(&x.value, 0, &mut us, &mut calls));
+                depth = depth.max(v_calls(&x.value, 0, us, &mut calls));
             }
             vars.push(calls);
         }
@@ -3557,7 +3553,7 @@ fn trace_module(m: &Model, families: bool) -> String {
     // one pass, as the arms and universes quote spec strings that may spell a placeholder
     // the decoders above have registered every helper they call; each group is imported
     // whole, though the decoders call only some of it
-    let mut names = crate::stage::word_helper_names();
+    let mut names = us.1.names();
     if m.rt.is_some() {
         names.push("rt".into());
     }

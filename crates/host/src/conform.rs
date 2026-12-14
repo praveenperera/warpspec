@@ -270,12 +270,6 @@ fn key<P: Spec>(s: &P::St, level: u64) -> StateKey {
     (s.as_ref()[..P::words()].to_vec(), if P::meta().runtime.is_some() { level } else { 0 })
 }
 
-/// Sets the level TLC's runtime reports while the model expands a state at `level`, or
-/// checks one at `level + 1`
-fn at_level(level: u64) {
-    crate::rt::set_thread_level(Some(level));
-}
-
 fn push_failure(list: &mut Vec<(&'static str, String)>, kind: &'static str, name: &str) {
     if !list.iter().any(|(k, n)| *k == kind && n == name) {
         list.push((kind, name.to_string()));
@@ -487,16 +481,14 @@ impl<P: Spec> Engine<'_, P> {
     fn check_step(&self, from: &P::St, to: &P::St, parent_level: u64, step_bits: &mut [u64]) -> Result<Option<CheckFail>> {
         if self.checks.invariants {
             // the model checks a state at the level of the state it steps from
-            at_level(parent_level);
-            let code = P::invariants_hold(to);
+            let code = crate::rt::at_level(parent_level, || P::invariants_hold(to));
             if code != 0 {
                 let (kind, name) = inv_kind(parse_inv_failure::<P>(code)?);
                 return Ok(Some(CheckFail { kind, name: name.to_string() }));
             }
         }
         if !self.checks.action.is_empty() {
-            at_level(parent_level);
-            if let Some(fail) = crate::check_order::eval_action_props::<P>(from, to, step_bits) {
+            if let Some(fail) = crate::rt::at_level(parent_level, || crate::check_order::eval_action_props::<P>(from, to, step_bits)) {
                 let (kind, name) = match fail {
                     crate::check_order::ActionFail::Error(k) => {
                         let a = self.checks.action[k].1;
@@ -699,8 +691,7 @@ impl<P: Spec> Engine<'_, P> {
                     }
                 };
                 succ.clear();
-                at_level(level);
-                P::traced_successors(&s, &mut |k, t| succ.push((k, *t)));
+                crate::rt::at_level(level, || P::traced_successors(&s, &mut |k, t| succ.push((k, *t))));
                 self.explored += succ.len() as u64;
                 for &(k, t) in &succ {
                     let next_level = level + 1;
@@ -836,8 +827,7 @@ impl<P: Spec> Engine<'_, P> {
                     WalkRef::Tmp(ti) => (walk_tmp[ti].state, walk_tmp[ti].level),
                 };
                 succ.clear();
-                at_level(level);
-                P::traced_successors(&s, &mut |k, t| succ.push((k, *t)));
+                crate::rt::at_level(level, || P::traced_successors(&s, &mut |k, t| succ.push((k, *t))));
                 self.explored += succ.len() as u64;
                 for &(k, t) in &succ {
                     let next_level = level + 1;
@@ -1069,8 +1059,7 @@ impl<P: Spec> Engine<'_, P> {
             for r in layer {
                 let (s, level) = self.nearest_state(r, &tmp);
                 succ.clear();
-                at_level(level);
-                P::traced_successors(&s, &mut |k, t| succ.push((k, *t)));
+                crate::rt::at_level(level, || P::traced_successors(&s, &mut |k, t| succ.push((k, *t))));
                 self.explored += succ.len() as u64;
                 for &(k, t) in &succ {
                     visit(&t, level + 1, r, Via::Slot(k))?;
@@ -1266,7 +1255,6 @@ struct Runtime(crate::rt::Mute);
 impl Drop for Runtime {
     fn drop(&mut self) {
         crate::rt::mute(self.0);
-        crate::rt::set_thread_level(None);
     }
 }
 

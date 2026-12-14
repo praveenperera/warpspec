@@ -49,7 +49,7 @@ pub(super) struct Region {
     failed: HashMap<String, crate::cv::Fault>,
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Stages a call of recursive operator `op` that no loop computes: the root of a region
@@ -119,7 +119,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 "{:x}.{}.{}",
                 *body as *const Ast as usize,
                 op_scope_id(body, scope),
-                crate::cv::with_univ_digests(|| format!("{args:?}"))
+                crate::cv::DigestFmt(&args)
             ),
         );
         r.keys.insert(key.clone());

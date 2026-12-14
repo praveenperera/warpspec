@@ -486,6 +486,11 @@ fn kept_action_fault<P: Spec>(cur: &P::St, t: &P::St, bits: &mut Vec<u64>) -> Op
 /// Walks behavior `id` of block `block`, giving up once `stop` names a lower block; the states
 /// Next generates go into `tally`, `path` and `ex` are scratch space
 fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>) -> Walk<P::St> {
+    let worker = crate::rt::Worker::default();
+    worker.scope(|| walk_on::<P>(&worker, plan, id, block, stop, tally, path, ex))
+}
+
+fn walk_on<P: Spec>(worker: &crate::rt::Worker, plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>) -> Walk<P::St> {
     let mut rng = Rng::for_trace(plan.seed, id);
     // Independent stream for interleaving kept vs pruned/overflow candidates in `-generate`,
     // keeping `rng` aligned with `cli/src/sim_file.rs` on Init and kept-successor picks
@@ -508,7 +513,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         let cur = *path.last().expect("a behavior starts with its initial state");
         ex.expand(&cur);
         // TLC's level of `cur`, which Init's states start at 1
-        crate::rt::set_thread_level(Some(path.len() as u64));
+        worker.set_level(Some(path.len() as u64));
         if writes {
             regs.push(crate::rt::snapshot());
         }
@@ -897,7 +902,7 @@ fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<F
     let outs: Vec<BlockOut<P::St>> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                sc.spawn(|| {
+                sc.spawn(|| crate::rt::task(|| {
                     let mut mine = Vec::new();
                     let mut path = Vec::with_capacity(plan.depth.min(1 << 16) as usize + 1);
                     let mut ex = Expansion::new::<P>(plan.props, plan.generate);
@@ -925,7 +930,7 @@ fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<F
                     }
 
                     mine
-                })
+                }))
             })
             .collect();
 
@@ -1018,13 +1023,12 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     // one stops the run whatever the seed, the CONSTRAINT's pruned ones and each state of a
     // SYMMETRY or VIEW class included; TLC's simulator leaves initial-state PROPERTY
     // predicates unchecked
-    crate::rt::set_thread_level(Some(0));
     let item_end = |item: crate::init_order::Item| match item {
         crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
     };
     // TLC's simulator scans every initial state's invariants first, its effects running
-    if let Some(stop) = crate::init_order::simulator_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+    if let Some(stop) = crate::rt::at_level(0, || crate::init_order::simulator_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every)) {
         let (states, end) = item_end(stop.item);
         let f = Failure {
             trace_id: 0,
@@ -1093,15 +1097,14 @@ fn ends_pruned_at<P: Spec>(mut path: trace::Path<P::St>, code: u32, ord: usize) 
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     crate::rt::set_level(path.states.len() as u64);
-    crate::rt::expand_begin();
-    P::traced_pruned(last, &mut |k, c, it| {
+    crate::rt::task(|| P::traced_pruned(last, &mut |k, c, it| {
         if found.is_none() && c == code {
             if seen == ord {
                 found = Some(trace::PrunedEnd::successor(k, it));
             }
             seen += 1;
         }
-    });
+    }));
     crate::rt::mute(was);
     crate::rt::restore(&regs);
     path.pruned = Some(found.ok_or_else(|| color_eyre::eyre::eyre!("no slot builds pruned successor #{ord} of trace state {}", path.states.len()))?);

@@ -71,7 +71,8 @@ pub fn write_behaviors(
     if traces_completed == 0 {
         return Ok(Vec::new());
     }
-    let loaded = jit::load_for_sim(model_rs, description, code_cache)?;
+    let worker = warpspec_host::rt::Worker::default();
+    let loaded = worker.scope(|| jit::load_for_sim(model_rs, description, code_cache))?;
     let init_count = loaded.init.len() / loaded.words;
     if init_count == 0 {
         return Ok(Vec::new());
@@ -93,9 +94,9 @@ pub fn write_behaviors(
 
         for _ in 0..depth {
             let cur = path.last().expect("behavior has at least one state");
-            warpspec_host::rt::set_thread_level(Some(path.len() as u64));
             buf.clear();
-            loaded.compiled.successors(cur, &mut buf);
+            worker.set_level(Some(path.len() as u64));
+            worker.scope(|| loaded.compiled.successors(cur, &mut buf));
             let kept: Vec<&[u64]> = buf.states().collect();
             if kept.is_empty() {
                 break;
@@ -103,7 +104,6 @@ pub fn write_behaviors(
             let picked = kept[rng.pick(kept.len())].to_vec();
             path.push(picked);
         }
-        warpspec_host::rt::set_thread_level(None);
 
         // Collapse consecutive identical (stuttering) states, matching TLC's `SimulationWorker`
         let mut deduped: Vec<&[u64]> = Vec::with_capacity(path.len());

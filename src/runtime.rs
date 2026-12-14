@@ -647,6 +647,7 @@ const GPU_SRC_02_FILES: &[&str] = &[
     "host/src/memory.rs",
     "host/src/model_abi.rs",
     "host/src/rt.rs",
+    "host/src/rt/callback.rs",
     "host/src/simulate.rs",
     "host/src/spill.rs",
     "host/src/spill/cpu.rs",

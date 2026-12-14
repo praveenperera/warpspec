@@ -143,7 +143,7 @@ fn is_set_value(v: &V) -> bool {
     )
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// How TLC holds the sets inside the value `v` state variable `var` stores, place by
@@ -162,7 +162,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::C(c) => self.nested_set_reps_cv(var, c),
             V::Rec(fs) | V::Var(_, _, fs) => keyed(
                 fs.iter()
-                    .map(|(n, x)| (CV::Str(n.clone()), self.place_set_reps(var, x)))
+                    .map(|(n, x)| (self.order.string(n.clone()), self.place_set_reps(var, x)))
                     .collect(),
             ),
             V::Tup(xs) => keyed(
@@ -360,7 +360,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 // a value with no state in it: its parts, each a constant
                 V::C(c @ (CV::Rec(_) | CV::Tup(_) | CV::Fun(_))) => {
                     let parts = match c {
-                        CV::Rec(fs) => V::Rec(fs.into_iter().map(|(n, x)| (n, V::C(x))).collect()),
+                        CV::Rec(fs) => V::Rec(
+                            fs.into_iter()
+                                .map(|(n, x)| (n.into_text(), V::C(x)))
+                                .collect(),
+                        ),
                         CV::Tup(xs) => V::Tup(xs.into_iter().map(V::C).collect()),
                         CV::Fun(kv) => V::Fun(kv.into_iter().map(|(k, x)| (k, V::C(x))).collect()),
                         _ => unreachable!(),
@@ -380,7 +384,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     ) -> R<Vec<(String, V)>> {
         fs.into_iter()
             .map(|(n, x)| {
-                let x = self.tag_nested(var, x, reps.at(&CV::Str(n.clone())))?;
+                let x = self.tag_nested(var, x, reps.at(&self.order.string(n.clone())))?;
                 Ok((n, x))
             })
             .collect()

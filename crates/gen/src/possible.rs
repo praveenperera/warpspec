@@ -556,6 +556,7 @@ struct InitCopies {
 fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
     let (init, env) = match (&cfg.spec, &cfg.init) {
         (Some(s), _) => crate::conjoin_inits(
+            &g.round.frames,
             g.spec_parts(s)
                 .map_err(|m| format!("Init's states: {m:?}"))?
                 .init,
@@ -640,8 +641,8 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
 
 /// `_Possible!_Counts`: each predicate TLC evaluated and its count. `CV::rec` keeps a
 /// record's fields sorted, so `printed` gives the text TLC prints for it
-pub fn record(preds: &[Pred], counts: &Counts) -> CV {
-    as_record(fields(preds, |p| counts.total(p)))
+pub fn record(order: &crate::stage::TlcOrder, preds: &[Pred], counts: &Counts) -> CV {
+    as_record(order, fields(preds, |p| counts.total(p)))
 }
 
 /// What a POSTCONDITION reads of the counts
@@ -654,10 +655,10 @@ pub struct Witnessed {
 }
 
 impl Witnessed {
-    pub fn of(preds: &[Pred], counts: &Counts) -> Self {
+    pub fn of(order: &crate::stage::TlcOrder, preds: &[Pred], counts: &Counts) -> Self {
         Self {
-            counts: record(preds, counts),
-            registers: registers(preds, counts),
+            counts: record(order, preds, counts),
+            registers: registers(order, preds, counts),
         }
     }
 }
@@ -674,32 +675,32 @@ pub struct Registers {
 }
 
 /// The registers TLC's workers hold when its first worker took every step
-pub fn registers(preds: &[Pred], counts: &Counts) -> Registers {
+pub fn registers(order: &crate::stage::TlcOrder, preds: &[Pred], counts: &Counts) -> Registers {
     let idle = fields(preds, |p| counts.idle(p));
     Registers {
-        explorer: as_record(fields(preds, |p| counts.explorer(p))),
-        idle: (!idle.is_empty()).then(|| as_record(idle)),
+        explorer: as_record(order, fields(preds, |p| counts.explorer(p))),
+        idle: (!idle.is_empty()).then(|| as_record(order, idle)),
     }
 }
 
 /// The register `_Track` builds from `fields`: `<<>>` until one is added
-fn as_record(fields: Vec<(String, CV)>) -> CV {
+fn as_record(order: &crate::stage::TlcOrder, fields: Vec<(String, CV)>) -> CV {
     match fields {
         f if f.is_empty() => CV::Tup(Vec::new()),
-        f => CV::rec(f),
+        f => order.record(f),
     }
 }
 
 /// The counts as `_CheckName`'s `PrintT` prints them: TLC normalizes the record, which orders
 /// its fields as it interned the names, so `rank` gives each name's place
-pub fn printed(preds: &[Pred], counts: &Counts, rank: impl Fn(&str) -> Option<usize>) -> String {
+pub fn printed(order: &crate::stage::TlcOrder, preds: &[Pred], counts: &Counts) -> String {
     let mut f = fields(preds, |p| counts.total(p));
     if f.is_empty() {
         return "<<>>".into();
     }
     // a name TLC interned while it read the spec has a rank, and one it did not follows
-    f.sort_by_key(|(n, _)| rank(n).unwrap_or(usize::MAX));
-    crate::const_eval::to_tlc_string(&CV::Rec(f))
+    f.sort_by_key(|(n, _)| order.rank(n).unwrap_or(usize::MAX));
+    crate::const_eval::to_tlc_string(&order.record(f))
 }
 
 /// Each predicate `count` gives a count for, with it
@@ -738,7 +739,7 @@ impl State {
                 .get(v)
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("a witness log state gives no TLA+ text for {v}"))?;
-            let cv = parse_value(text, models).map_err(|m| format!("{v}: {m}"))?;
+            let cv = parse_value(&g.order, text, models).map_err(|m| format!("{v}: {m}"))?;
             cvs.insert(v.clone(), cv);
         }
         // read as the model read it, its sets held as TLC holds them; a predicate refuses

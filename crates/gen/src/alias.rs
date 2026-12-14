@@ -196,10 +196,12 @@ impl Shaped {
         }
     }
 
-    fn cv(&self) -> CV {
+    fn cv(&self, order: &crate::stage::TlcOrder) -> CV {
         match self {
-            Shaped::Rec(fs) => CV::rec(fs.iter().map(|(n, v)| (n.clone(), v.cv())).collect()),
-            Shaped::Tup(xs) => CV::Tup(xs.iter().map(Shaped::cv).collect()),
+            Shaped::Rec(fs) => {
+                order.record(fs.iter().map(|(n, v)| (n.clone(), v.cv(order))).collect())
+            }
+            Shaped::Tup(xs) => CV::Tup(xs.iter().map(|s| s.cv(order)).collect()),
             Shaped::Val { value, .. } => value.clone(),
         }
     }
@@ -403,7 +405,7 @@ impl<'a> Alias<'a> {
             }
         }
         let Some(fields) = v.clone().fields() else {
-            return Ok(Aliased::NotRecord(v.cv()));
+            return Ok(Aliased::NotRecord(v.cv(&g.order)));
         };
         let mut format = None;
         let mut rest = Vec::new();
@@ -515,7 +517,7 @@ pub(crate) fn eval_one_startup(g: &Gen<'_>, n: &str, slot: DefinitionSlot) -> Op
     }
     let done = match (outcome, &v) {
         (Ok(crate::const_eval::Leave::Memoize), Ok(s)) => {
-            g.memo.borrow_mut().insert(n.to_string(), s.cv());
+            g.memo.borrow_mut().insert(n.to_string(), s.cv(&g.order));
             StartupDef::Cached(s.clone())
         }
         (Ok(crate::const_eval::Leave::Retry), _) => StartupDef::Retry,
@@ -539,7 +541,7 @@ fn shaped<'a>(
     // `e`'s value, reusing the values `known` holds for the parts this call has already
     // evaluated, so an effectful condition or argument runs once
     let leaf_after = |cx: &mut Cx, known: Vec<(&'a Ast, V)>| -> R<CV> {
-        fold(g.with_known(known, || g.ev(cx, env, e))?).ok_or_else(|| {
+        fold(&g.order, g.with_known(known, || g.ev(cx, env, e))?).ok_or_else(|| {
             "its value depends on more than the state's variables and their successors".into()
         })
     };
@@ -573,7 +575,7 @@ fn shaped<'a>(
             match rec.field(f) {
                 Some(v) => Ok(v),
                 // TLC's error for a field the value lacks
-                None => leaf_after(cx, vec![(&**r, V::C(rec.cv()))]).map(Shaped::plain),
+                None => leaf_after(cx, vec![(&**r, V::C(rec.cv(&g.order)))]).map(Shaped::plain),
             }
         }
         Ast::If(c, a, b) => match g.ev(cx, env, c)? {
@@ -650,7 +652,7 @@ fn shaped<'a>(
         Ast::Apply(n, args) if n == "Assert" && args.len() == 2 && lookup(env, n).is_none() => {
             match g.ev(cx, env, &args[0])? {
                 V::C(CV::Bool(false)) => {
-                    let out = fold(g.ev(cx, env, &args[1])?)
+                    let out = fold(&g.order, g.ev(cx, env, &args[1])?)
                         .map_or_else(String::new, |m| value(&m).to_tla());
                     Err(eval_error(format!(
                         "The first argument of Assert evaluated to FALSE; the second argument was:\n{out}"
@@ -845,25 +847,34 @@ fn global_body<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
 }
 
 /// `v` as a constant, when every part of it is one
-pub fn fold(v: V) -> Option<CV> {
+pub fn fold(order: &crate::stage::TlcOrder, v: V) -> Option<CV> {
     Some(match v {
         V::C(c) => c,
-        V::Rec(fs) => CV::rec(
+        V::Rec(fs) => order.record(
             fs.into_iter()
-                .map(|(k, v)| Some((k, fold(v)?)))
+                .map(|(k, v)| Some((k, fold(order, v)?)))
                 .collect::<Option<_>>()?,
         ),
         V::Fun(kv) => CV::fun(
             kv.into_iter()
-                .map(|(k, v)| Some((k, fold(v)?)))
+                .map(|(k, v)| Some((k, fold(order, v)?)))
                 .collect::<Option<_>>()?,
         ),
-        V::Tup(xs) => CV::Tup(xs.into_iter().map(fold).collect::<Option<_>>()?),
-        V::Elems(xs) => CV::set(xs.into_iter().map(fold).collect::<Option<_>>()?),
+        V::Tup(xs) => CV::Tup(
+            xs.into_iter()
+                .map(|v| fold(order, v))
+                .collect::<Option<_>>()?,
+        ),
+        V::Elems(xs) => CV::set(
+            &order.tracker,
+            xs.into_iter()
+                .map(|v| fold(order, v))
+                .collect::<Option<_>>()?,
+        ),
         V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
         // a set read from a state variable is its members, as the trace prints it
         V::X(sx) => match *sx {
-            SetX::Tagged { set, .. } => fold(*set)?,
+            SetX::Tagged { set, .. } => fold(order, *set)?,
             _ => return None,
         },
         _ => return None,
@@ -1080,7 +1091,7 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
     fn walk(c: &CV, out: &mut HashSet<String>) {
         match c {
             CV::Model(m) => {
-                out.insert(m.clone());
+                out.insert(m.to_string());
             }
             CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| walk(x, out)),
             CV::Rec(fs) => fs.iter().for_each(|(_, x)| walk(x, out)),
@@ -1098,14 +1109,20 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
 
 /// A value as a trace prints it (`warpspec_trace::Val::to_tla`), read back as a constant;
 /// `models` are the model values a name reads as before any set it could name
-pub fn parse_value(text: &str, models: &HashSet<String>) -> R<CV> {
-    parse_value_with_bound(text, models, crate::cv::DEFAULT_MAX_SET_SIZE)
+pub fn parse_value(order: &crate::stage::TlcOrder, text: &str, models: &HashSet<String>) -> R<CV> {
+    parse_value_with_bound(order, text, models, crate::cv::DEFAULT_MAX_SET_SIZE)
 }
 
 /// [`parse_value`] keeping integer intervals longer than `value_vec_bound` symbolic
 /// (`Sym::Interval`), matching how the stager represents constant intervals
-pub fn parse_value_with_bound(text: &str, models: &HashSet<String>, value_vec_bound: u64) -> R<CV> {
+pub fn parse_value_with_bound(
+    order: &crate::stage::TlcOrder,
+    text: &str,
+    models: &HashSet<String>,
+    value_vec_bound: u64,
+) -> R<CV> {
     let mut p = Parser {
+        order,
         s: text.as_bytes(),
         at: 0,
         text,
@@ -1121,6 +1138,7 @@ pub fn parse_value_with_bound(text: &str, models: &HashSet<String>, value_vec_bo
 }
 
 struct Parser<'t> {
+    order: &'t crate::stage::TlcOrder,
     s: &'t [u8],
     at: usize,
     text: &'t str,
@@ -1203,7 +1221,7 @@ impl Parser<'_> {
                     xs.push(p.value()?);
                     Ok(())
                 })?;
-                Ok(CV::set(xs))
+                Ok(CV::set(&self.order.tracker, xs))
             }
             b'<' => {
                 self.expect("<<")?;
@@ -1223,7 +1241,7 @@ impl Parser<'_> {
                     fs.push((n, p.value()?));
                     Ok(())
                 })?;
-                Ok(CV::rec(fs))
+                Ok(self.order.record(fs))
             }
             b'(' => {
                 self.at += 1;
@@ -1246,7 +1264,7 @@ impl Parser<'_> {
                     }
                     let span = i128::from(hi) - i128::from(lo) + 1;
                     if span > i128::from(self.value_vec_bound) {
-                        Ok(CV::Sym(Box::new(Sym::Interval(lo, hi))))
+                        Ok(self.order.tracker.describe(Sym::Interval(lo, hi)))
                     } else if span > i128::from(warpspec_value::LIST_LIMIT) {
                         Err(format!(
                             "cannot read the state value {:?}: the interval {lo}..{hi} has {span} members, more than the {} warpspec lists",
@@ -1265,18 +1283,18 @@ impl Parser<'_> {
                 Ok(match n.as_str() {
                     "TRUE" => CV::Bool(true),
                     "FALSE" => CV::Bool(false),
-                    _ if self.models.contains(&n) => CV::Model(n),
+                    _ if self.models.contains(&n) => CV::Model(self.order.name(n)),
                     // a set the trace printed by its description
-                    "Nat" => CV::Sym(Box::new(Sym::Nat)),
-                    "Int" => CV::Sym(Box::new(Sym::Int)),
-                    "STRING" => CV::Sym(Box::new(Sym::Str)),
+                    "Nat" => self.order.tracker.describe(Sym::Nat),
+                    "Int" => self.order.tracker.describe(Sym::Int),
+                    "STRING" => self.order.tracker.describe(Sym::Str),
                     "Real" | "BOOLEAN" | "SUBSET" | "UNION" | "Seq" => {
                         return Err(format!(
                             "cannot read the state value {:?}: it holds a set printed as its description",
                             self.text
                         ).into());
                     }
-                    _ => CV::Model(n),
+                    _ => CV::Model(self.order.name(n)),
                 })
             }
         }
@@ -1308,7 +1326,7 @@ impl Parser<'_> {
             match c {
                 '"' => {
                     self.at += i + 1;
-                    return Ok(CV::Str(out));
+                    return Ok(self.order.string(out));
                 }
                 '\\' => out.push(match chars.next().map(|(_, c)| c) {
                     Some('"') => '"',
@@ -1350,59 +1368,63 @@ mod tests {
             "Nat",
         ];
         for text in cases {
-            let cv = parse_value(text, &none).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let cv = parse_value(&Default::default(), text, &none)
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
             assert_eq!(value(&cv).to_tla(), text, "{cv:?}");
         }
         // TLC's equalities hold on the values read: a function on 1..n is a tuple, and one
         // on names a record
         assert_eq!(
-            parse_value("(1 :> a @@ 2 :> b)", &none).unwrap(),
-            parse_value("<<a, b>>", &none).unwrap()
+            parse_value(&Default::default(), "(1 :> a @@ 2 :> b)", &none).unwrap(),
+            parse_value(&Default::default(), "<<a, b>>", &none).unwrap()
         );
         assert_eq!(
-            parse_value(r#"("a" :> 1)"#, &none).unwrap(),
-            parse_value("[a |-> 1]", &none).unwrap()
+            parse_value(&Default::default(), r#"("a" :> 1)"#, &none).unwrap(),
+            parse_value(&Default::default(), "[a |-> 1]", &none).unwrap()
         );
         // a name is the set it names unless the cfg declares a model value of that name
         assert_eq!(
-            parse_value("Nat", &none).unwrap(),
-            CV::Sym(Box::new(Sym::Nat))
+            parse_value(&Default::default(), "Nat", &none).unwrap(),
+            crate::cv::OrderTracker::default().describe(Sym::Nat)
         );
         let models = HashSet::from(["Nat".to_string(), "BOOLEAN".to_string()]);
         assert_eq!(
-            parse_value("<<Nat, BOOLEAN>>", &models).unwrap(),
+            parse_value(&Default::default(), "<<Nat, BOOLEAN>>", &models).unwrap(),
             CV::Tup(vec![CV::Model("Nat".into()), CV::Model("BOOLEAN".into())])
         );
         // intervals read back as sets (or symbolic intervals past value_vec_bound),
         // including inside aggregates
         assert_eq!(
-            parse_value("1..2", &none).unwrap(),
+            parse_value(&Default::default(), "1..2", &none).unwrap(),
             CV::Set(vec![CV::Int(1), CV::Int(2)])
         );
         assert_eq!(
-            parse_value("-2..0", &none).unwrap(),
+            parse_value(&Default::default(), "-2..0", &none).unwrap(),
             CV::Set(vec![CV::Int(-2), CV::Int(-1), CV::Int(0)])
         );
-        assert_eq!(parse_value("2..1", &none).unwrap(), CV::Set(Vec::new()));
         assert_eq!(
-            parse_value("<<1..2, [r |-> -1..0]>>", &none).unwrap(),
-            parse_value("<<{1, 2}, [r |-> {-1, 0}]>>", &none).unwrap()
+            parse_value(&Default::default(), "2..1", &none).unwrap(),
+            CV::Set(Vec::new())
         );
         assert_eq!(
-            parse_value("{1..2, {1, 2}}", &none).unwrap(),
-            parse_value("{{1, 2}}", &none).unwrap()
+            parse_value(&Default::default(), "<<1..2, [r |-> -1..0]>>", &none).unwrap(),
+            parse_value(&Default::default(), "<<{1, 2}, [r |-> {-1, 0}]>>", &none).unwrap()
         );
         assert_eq!(
-            parse_value("(1..2 :> 3)", &none).unwrap(),
-            parse_value("({1, 2} :> 3)", &none).unwrap()
+            parse_value(&Default::default(), "{1..2, {1, 2}}", &none).unwrap(),
+            parse_value(&Default::default(), "{{1, 2}}", &none).unwrap()
         );
         assert_eq!(
-            parse_value_with_bound("1..20", &none, 10).unwrap(),
-            CV::Sym(Box::new(Sym::Interval(1, 20)))
+            parse_value(&Default::default(), "(1..2 :> 3)", &none).unwrap(),
+            parse_value(&Default::default(), "({1, 2} :> 3)", &none).unwrap()
         );
         assert_eq!(
-            parse_value("0..1000000", &none).unwrap(),
-            CV::Sym(Box::new(Sym::Interval(0, 1_000_000)))
+            parse_value_with_bound(&Default::default(), "1..20", &none, 10).unwrap(),
+            crate::cv::OrderTracker::default().describe(Sym::Interval(1, 20))
+        );
+        assert_eq!(
+            parse_value(&Default::default(), "0..1000000", &none).unwrap(),
+            crate::cv::OrderTracker::default().describe(Sym::Interval(0, 1_000_000))
         );
         for bad in [
             "Real",
@@ -1415,7 +1437,10 @@ mod tests {
             "1..2..3",
             "1..a",
         ] {
-            assert!(parse_value(bad, &none).is_err(), "{bad}");
+            assert!(
+                parse_value(&Default::default(), bad, &none).is_err(),
+                "{bad}"
+            );
         }
     }
 

@@ -48,7 +48,7 @@ pub fn witness_groups(brs: Vec<Cx>) -> Vec<Vec<Cx>> {
     out
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// A fresh name for the cursor array the loops of one witness search step

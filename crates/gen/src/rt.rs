@@ -29,7 +29,7 @@ use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
 
 use crate::cv::{CV, R, Univ, eval_error};
-use crate::stage::{Cx, Env, Gen, Kind, NextLevel, TlcOrder, V};
+use crate::stage::{Cx, Env, Gen, Kind, NextLevel, V};
 use crate::ty::Ty;
 
 /// When TLC evaluates an expression, which decides what the runtime operators do there
@@ -454,8 +454,11 @@ enum Key {
     Const(CV),
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
-    Gen<'a, B, C>
+impl<
+    'a,
+    B: crate::const_eval::BuiltinsAccess,
+    C: std::borrow::Borrow<crate::stage::GenCore<'a>> + Clone,
+> Gen<'a, B, C>
 {
     /// `TLCGet`, `TLCSet`, `Print` and `PrintT` where TLC evaluates them for a state, or
     /// `None` to leave the call to the rest of the evaluator
@@ -1027,7 +1030,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             V::Rec(fs) => {
                 let kv: Vec<(CV, V)> = fs
                     .iter()
-                    .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
+                    .map(|(n, x)| (self.order.string(n.clone()), x.clone()))
                     .collect();
                 self.print_fun(cx, o, on, &kv)?;
             }
@@ -1078,11 +1081,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     let kv: Vec<(CV, V)> = fields
                         .iter()
                         .filter(|(n, _)| {
-                            CV::Str(n.clone())
-                                .member(shape, &TlcOrder::default())
+                            self.order
+                                .string(n.clone())
+                                .member(shape, &self.order)
                                 .unwrap_or(false)
                         })
-                        .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
+                        .map(|(n, x)| (self.order.string(n.clone()), x.clone()))
                         .collect();
                     self.print_fun(cx, o, &g, &kv)?;
                 }
@@ -1418,7 +1422,7 @@ mod tests {
         let v = CV::Tup(vec![
             CV::Str("a\"b".into()),
             CV::Int(-3),
-            CV::set(vec![CV::Int(2), CV::Int(1)]),
+            CV::set(&Default::default(), vec![CV::Int(2), CV::Int(1)]),
             CV::Rec(vec![("x".into(), CV::Bool(true))]),
             CV::Fun(vec![(CV::Model("p".into()), CV::Int(1))]),
         ]);

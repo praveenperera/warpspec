@@ -631,14 +631,18 @@ impl ExpandFrom {
     /// wrote, so a slot reads what a sibling before it wrote. The registers are left as they
     /// were before
     pub(crate) fn again<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.again_on(&crate::rt::Worker::default(), f)
+    }
+
+    pub(crate) fn again_on<T>(&self, worker: &crate::rt::Worker, f: impl FnOnce() -> T) -> T {
         let after = self.0.as_ref().map(|r| {
             let after = crate::rt::snapshot();
             crate::rt::restore(r);
             after
         });
         let was = crate::rt::mute(if after.is_some() { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-        crate::rt::expand_begin();
-        let out = f();
+        worker.expand_begin();
+        let out = worker.scope(f);
         crate::rt::mute(was);
         if let Some(r) = &after {
             crate::rt::restore(r);
@@ -1403,7 +1407,7 @@ pub(crate) fn replay_quietly<P: Spec, R>(regs: Option<&std::collections::BTreeMa
     if P::meta().runtime.is_none() {
         return replay();
     }
-    let level = crate::rt::level();
+    let level = crate::rt::search_level();
     let was = crate::rt::mute(crate::rt::Mute::All);
     if let Some(r) = regs {
         crate::rt::restore(r);
@@ -1703,7 +1707,6 @@ pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) 
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     // the search that stopped left the level at its last, which an initial state's invariant
     // would read as its own
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     if writes {
         crate::rt::replay_from_init();
@@ -2995,7 +2998,7 @@ pub(crate) fn par_over_at<T: Sync, S: Send, V: AsRef<[T]> + Sync>(segs: &[V], th
     }
 
     std::thread::scope(|sc| {
-        let handles: Vec<_> = (0..workers).map(|_| sc.spawn(work)).collect();
+        let handles: Vec<_> = (0..workers).map(|_| sc.spawn(|| crate::rt::task(work))).collect();
         handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
     })
 }
@@ -3036,7 +3039,7 @@ pub(crate) fn par_chunks_ordered<T: Sync, S: Send, W: Default, V: AsRef<[T]> + S
     let mut outs: Vec<(usize, S)> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                sc.spawn(|| {
+                sc.spawn(|| crate::rt::task(|| {
                     let mut scratch = W::default();
                     let mut mine = Vec::new();
                     loop {
@@ -3045,7 +3048,7 @@ pub(crate) fn par_chunks_ordered<T: Sync, S: Send, W: Default, V: AsRef<[T]> + S
                         mine.push((k, f(&mut scratch, at, slice)));
                     }
                     mine
-                })
+                }))
             })
             .collect();
         handles
@@ -3569,7 +3572,7 @@ fn cpu_compact_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, slots: u64, n
                     let v = &v;
                     let handles: Vec<_> = (0..workers)
                         .map(|_| {
-                            sc.spawn(|| {
+                            sc.spawn(|| crate::rt::task(|| {
                                 let mut seen = trace::FpSet::default();
                                 let mut mine = Vec::new();
                                 while held.load(Ordering::Relaxed) < cand_budget {
@@ -3597,7 +3600,7 @@ fn cpu_compact_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, slots: u64, n
                                     mine.push((k, sink.chunk));
                                 }
                                 mine
-                            })
+                            }))
                         })
                         .collect();
                     handles
@@ -4589,7 +4592,7 @@ pub(crate) fn expand_packed<P: Spec, S: Worker + Send>(level: &packed::Level, fr
         vec![run()]
     } else {
         std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(run)).collect();
+            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(|| crate::rt::task(run))).collect();
             handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
         })
     };
@@ -5844,7 +5847,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     let failed = &failed;
                     let handles: Vec<_> = (0..workers)
                         .map(|_| {
-                            sc.spawn(|| {
+                            sc.spawn(|| crate::rt::task(|| {
                                 let mut seen = trace::FpSet::default();
                                 let mut steps = Vec::new();
                                 let mut buf = vec![0u64; P::W];
@@ -5912,7 +5915,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                                     mine.push((k, sink.chunk, done_in_block, block_states.len()));
                                 }
                                 mine
-                            })
+                            }))
                         })
                         .collect();
                     handles

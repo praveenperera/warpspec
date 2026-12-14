@@ -392,6 +392,7 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("src/zero_rustc.rs"),
         PathBuf::from("crates/host/src/model_abi.rs"),
         PathBuf::from("crates/host/src/rt.rs"),
+        PathBuf::from("crates/host/src/rt/callback.rs"),
     ];
     files.extend(walk(root, "crates/abi/src", true, "rs"));
     files.extend(walk(root, "crates/cranelift/src", true, "rs"));

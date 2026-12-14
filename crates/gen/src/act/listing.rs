@@ -12,10 +12,10 @@
 //! unreachable arms of constant conditions.
 
 use super::{Cont, Cx, Env, Gen, V, Walk, has_conj};
-use crate::cv::{CV, CapSide, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side};
+use crate::cv::{CV, CapSide, R, Sym, TlcEnumerableClass, cap_enumerated_side};
 use crate::stage::{
     AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, OriginTree, SetX, SharedBuilt, SharedSet,
-    ViewNorm, bind, is_const, lookup, norm, op_scope_id, sort_stops,
+    ViewNorm, is_const, lookup, op_scope_id, sort_stops,
 };
 use crate::stage::{PredRaise, Raise};
 use std::cmp::Ordering;
@@ -440,8 +440,11 @@ struct ElemForm {
 /// the set ended the branch at TLC's error
 type Walked<'a> = (Cx, Option<Held<'a>>);
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
-    Gen<'a, B, C>
+impl<
+    'a,
+    B: crate::const_eval::BuiltinsAccess,
+    C: std::borrow::Borrow<crate::stage::GenCore<'a>> + Clone,
+> Gen<'a, B, C>
 {
     /// Records which unprimed state variables' `VIEW` flatness assumptions `v`'s assigned set
     /// relied on, both on the branch (for same-step `v'` reads) and in `Gen::view_flat_flow`
@@ -505,8 +508,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let ty = self.var_ty(v);
                 let mark = (b.checks.len(), b.err_at.len());
                 let rt_before = self.rt.mark();
-                let staged =
-                    crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs))?;
+                let staged = self.assigning(ty.as_ref()).ev_branch(&mut b, env, rhs)?;
                 // staging evaluates a filter eagerly, as TLC does only where its base is
                 // Reducible: one whose base's class only the run decides agrees with TLC's
                 // lazy SetPredValue only where nothing it ran raised an error or an effect
@@ -556,7 +558,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         let ty = self.var_ty(v);
-        let (mut b, held) = crate::stage::assigning(ty.as_ref(), || self.held_built(br, env, rhs))?;
+        let (mut b, held) = self.assigning(ty.as_ref()).held_built(br, env, rhs)?;
         let Some(h) = held else {
             return Ok(vec![b].into());
         };
@@ -565,7 +567,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             other => {
                 other.touch_all();
                 let mark = (b.checks.len(), b.err_at.len());
-                match crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &other)) {
+                match self.assigning(ty.as_ref()).held_value(&mut b, &other) {
                     Ok(val) => (
                         val,
                         AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown)),
@@ -609,8 +611,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let ty = self.var_ty(v);
         let mut out = Vec::new();
         let mut walk_deps = BTreeSet::new();
-        let walked =
-            crate::stage::assigning(ty.as_ref(), || self.held(br, env, rhs, &mut walk_deps))?;
+        let walked = self
+            .assigning(ty.as_ref())
+            .held(br, env, rhs, &mut walk_deps)?;
         let n = walked.len();
         for (i, (mut b, held)) in walked.into_iter().enumerate() {
             let Some(h) = held else {
@@ -619,7 +622,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             };
             let mark = (b.checks.len(), b.err_at.len());
             let rt_before = self.rt.mark();
-            let val = crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &h));
+            let val = self.assigning(ty.as_ref()).held_value(&mut b, &h);
             if h.has_filter()
                 && (val.is_err()
                     || b.checks.len() != mark.0
@@ -1693,7 +1696,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return Ok((
                 br,
                 Some(Held::Built(
-                    V::C(CV::set(cs)),
+                    V::C(CV::set(&self.order.tracker, cs)),
                     SharedBuilt::new(BuiltOrder::Exact(exact)),
                 )),
             ));
@@ -1701,7 +1704,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         Ok((
             br,
             Some(Held::Built(
-                norm(V::Elems(vals)),
+                crate::stage::norm_elems(&self.order.tracker, vals),
                 SharedBuilt::new(BuiltOrder::Unknown),
             )),
         ))
@@ -1734,23 +1737,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let sb = self.set_shape(&br, env, b);
         // operands of `\cap` or `\` may hold members outside the assigned variable's universe
         // that the intersection or difference drops before storing
-        crate::stage::without_store_univ(|| {
-            let (br, x) = self.held_whole(br, env, a, sa)?;
+        {
+            let g = self.without_store_univ();
+            let (br, x) = g.held_whole(br, env, a, sa)?;
             let Some(x) = x else {
                 return Ok((br, None));
             };
-            let (mut br, y) = self.held_whole(br, env, b, sb)?;
+            let (mut br, y) = g.held_whole(br, env, b, sb)?;
             let Some(y) = y else {
                 return Ok((br, None));
             };
             let mark = (br.checks.len(), br.err_at.len());
             let r = if op == "\\cap" {
-                self.held_cap(&mut br, x, y)
+                g.held_cap(&mut br, x, y)
             } else {
-                self.held_diff(&mut br, x, y)
+                g.held_diff(&mut br, x, y)
             };
-            self.settle(br, mark, r)
-        })
+            g.settle(br, mark, r)
+        }
     }
 
     /// IF `c` THEN `a` ELSE `b` as a set: evaluates `c` once, then walks the arm(s) taken
@@ -1766,7 +1770,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let mut b0 = br;
         let outer = std::mem::replace(&mut b0.used_prime, false);
         let cut_from = b0.cut.len();
-        let (cv, seen) = crate::stage::without_store_univ(|| self.ev_watching(&mut b0, env, c))?;
+        let (cv, seen) = self.without_store_univ().ev_watching(&mut b0, env, c)?;
         let Some(cv) = cv else {
             b0.used_prime |= outer;
             return Ok(vec![(b0, None)]);
@@ -1821,8 +1825,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let Some(mut b0) = rest.take() else { break };
             let outer = std::mem::replace(&mut b0.used_prime, false);
             let cut_from = b0.cut.len();
-            let (cv, seen) =
-                crate::stage::without_store_univ(|| self.ev_watching(&mut b0, env, c))?;
+            let (cv, seen) = self.without_store_univ().ev_watching(&mut b0, env, c)?;
             let Some(cv) = cv else {
                 b0.used_prime |= outer;
                 out.push((b0, None));
@@ -1888,25 +1891,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
                 self.set_op(cx, "\\cup", va, vb)
             }
-            Held::Cap(a, b) => crate::stage::without_store_univ(|| {
-                let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
+            Held::Cap(a, b) => {
+                let g = self.without_store_univ();
+                let (va, vb) = (g.held_value(cx, a)?, g.held_value(cx, b)?);
                 Ok(V::X(Box::new(SetX::Cap(Box::new(va), Box::new(vb)))))
-            }),
-            Held::Diff(a, b) => crate::stage::without_store_univ(|| {
-                let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
+            }
+            Held::Diff(a, b) => {
+                let g = self.without_store_univ();
+                let (va, vb) = (g.held_value(cx, a)?, g.held_value(cx, b)?);
                 Ok(V::X(Box::new(SetX::Diff(Box::new(va), Box::new(vb)))))
-            }),
+            }
             Held::Product(ps) => {
                 let mut vs = Vec::with_capacity(ps.len());
                 for p in ps {
                     vs.push(self.held_value(cx, p)?);
                 }
                 if vs.iter().all(is_const) {
-                    Ok(V::C(CV::Sym(Box::new(Sym::Product(
-                        vs.into_iter()
-                            .map(|v| if let V::C(c) = v { c } else { unreachable!() })
-                            .collect(),
-                    )))))
+                    Ok(V::C(
+                        self.order.tracker.describe(Sym::Product(
+                            vs.into_iter()
+                                .map(|v| if let V::C(c) = v { c } else { unreachable!() })
+                                .collect(),
+                        )),
+                    ))
                 } else {
                     Ok(V::X(Box::new(SetX::Product(vs))))
                 }
@@ -1939,6 +1946,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     fn members_set(&self, cx: &mut Cx, ms: Vec<(CV, V)>) -> R<V> {
         if ms.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(_)))) {
             return Ok(V::C(CV::set(
+                &self.order.tracker,
                 ms.into_iter()
                     .filter(|(_, g)| matches!(g, V::C(CV::Bool(true))))
                     .map(|(x, _)| x)
@@ -2401,13 +2409,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// `env` with the names of `bound` bound to the member `m`, taken apart for a tuple
     fn bound_to(&self, env: &Env<'a>, bound: &'a Bound, m: &CV) -> R<Env<'a>> {
         if !bound.tuple {
-            return Ok(bind(env, &bound.names[0], Bind::Val(V::C(m.clone()))));
+            return Ok(self
+                .round
+                .frames
+                .bind(env, &bound.names[0], Bind::Val(V::C(m.clone()))));
         }
         match m {
             CV::Tup(xs) if xs.len() == bound.names.len() => {
                 let mut e2 = env.clone();
                 for (n, x) in bound.names.iter().zip(xs) {
-                    e2 = bind(&e2, n, Bind::Val(V::C(x.clone())));
+                    e2 = self.round.frames.bind(&e2, n, Bind::Val(V::C(x.clone())));
                 }
                 Ok(e2)
             }
@@ -3579,7 +3590,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 };
                 let mut any = false;
                 for m in set.elems().ok()? {
-                    let env2 = bind(env, name, Bind::Val(V::C(m)));
+                    let env2 = self.round.frames.bind(env, name, Bind::Val(V::C(m)));
                     any |= self.union_elem_class(ctx, &env2, body, 0)? == UnionElem::NonSetEnum;
                 }
                 Some(any)
@@ -3643,19 +3654,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// `e` evaluated at generation time in a probe of branch `br`: none where it reads the run,
     /// raises, adds checks, or leaves TLC's order of two values undecided
     fn probe_const(&self, br: &Cx, env: &Env<'a>, e: &'a Ast) -> Option<V> {
-        let saved_undecided = UNDECIDED_ORDER.with(|u| u.borrow().clone());
+        let saved_undecided = self.order.tracker.undecided();
         let mut probe = br.clone();
         let mark = (probe.checks.len(), probe.err_at.len());
         let (ev_res, used_rt) = self.pure_probe(|g| g.ev(&mut probe, env, e));
-        let probe_undecided = UNDECIDED_ORDER.with(|u| {
-            let now = u.borrow().clone();
-            if saved_undecided.is_none() && now.is_some() {
-                *u.borrow_mut() = None;
-                true
-            } else {
-                false
-            }
-        });
+        let probe_undecided = !saved_undecided && self.order.tracker.take().is_some();
         if used_rt
             || probe_undecided
             || probe.checks.len() != mark.0

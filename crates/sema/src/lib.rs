@@ -1,6 +1,6 @@
 //! Shared TLA+ semantic core for `warpspec`:
 //!
-//! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `NameOrder`, `TlcNameOrder`,
+//! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `TlcNameOrder`,
 //!   `Atom`, `Interner`, `model_type`).
 //! - [`overrides`]: Java operator identities, effects and binding precedence
 //! - [`shadow`]: module ownership and built-in identity checks (`same_module_text`, `STANDARD`,
@@ -38,9 +38,7 @@ pub use jvm::{
     is_jvm_owned_property,
 };
 pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
-pub use order::{
-    Atom, Interner, MadeAt, NameOrder, NameRanks, TlcNameOrder, model_type, name_cmp, sort_fields,
-};
+pub use order::{Atom, Interner, MadeAt, NameRanks, TlcNameOrder, model_type};
 pub use scopes::{DeclId, ModuleId, Node, Scopes, Sym, SymKind};
 pub use shadow::{
     JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, is_te_spec_file,

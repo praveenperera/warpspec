@@ -126,6 +126,8 @@ fn symmetry_refuses_fields_with_different_encodings() {
         out.to_str().unwrap(),
     ]);
     let err = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -288,7 +290,7 @@ TypeOK == q \\in Seq(Seq({F}))
         dyn_dir.join("Main.cfg").to_str().unwrap(),
         dyn_dir.join("out.rs").to_str().unwrap(),
     ]);
-    let err = crate::compile::generate_nullable(&dyn_args)
+    let err = crate::compile::generate_nullable(&Default::default(), &dyn_args)
         .err()
         .expect("interned singleton whose symmetric image is incomparable must be refused");
     let _ = std::fs::remove_dir_all(&dyn_dir);
@@ -445,6 +447,8 @@ fn parameterized_instance_assume_is_staged() {
             out.to_str().unwrap(),
         ]);
         compile(
+            &Default::default(),
+            &Default::default(),
             &args,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -486,6 +490,8 @@ fn init_keeps_each_state_once() {
         dir.join("out.rs").to_str().unwrap(),
     ]);
     let (model, _) = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -518,6 +524,8 @@ fn init_keeps_each_state_once() {
         dir.join("out_guard.rs").to_str().unwrap(),
     ]);
     let (guard, _) = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -559,6 +567,8 @@ fn a_filtered_record_set_init_lists_the_states_tlc_lists() {
             dir.join(format!("{name}.rs")).to_str().unwrap(),
         ]);
         compile(
+            &Default::default(),
+            &Default::default(),
             &args,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -655,6 +665,8 @@ fn specs_only_sany_reads_generate() {
         out.to_str().unwrap(),
     ]);
     let (model, report) = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -936,6 +948,8 @@ fn local_standard_and_proof_module_copies_are_refused_unless_skippable() {
             let dir = args.spec.parent().unwrap();
             std::fs::write(dir.join(format!("{module}.tla")), &text).unwrap();
             compile(
+                &Default::default(),
+                &Default::default(),
                 args,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
@@ -996,12 +1010,58 @@ fn compile_model(
 ) -> color_eyre::Result<(crate::Model, Report)> {
     in_spec_dir(case, files, cfg, &[], |args| {
         compile(
+            &Default::default(),
+            &Default::default(),
             args,
             &BTreeMap::new(),
             &BTreeMap::new(),
             &mut BTreeSet::new(),
         )
     })
+}
+
+#[test]
+fn failed_generation_preserves_prior_model_and_output() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    let (model, report) = generate_with(
+        "retained",
+        &[("Main", "EXTENDS Naturals\nVARIABLE x\nLabels == {\"zeta\", \"alpha\"}\nInit == x = 0\nNext == x' = x + 1\nTypeOK == x \\in 0..3")],
+        cfg,
+        &[],
+    ).expect("bounded counter");
+    let sites = model.sites.clone();
+    assert!(!sites.is_empty());
+    let source = crate::emit::file(&model, &report);
+    let lir = crate::direct_lir::lower(&model).expect("counter lowers");
+    let z = model.names.string("zeta".into());
+    let a = model.names.string("alpha".into());
+    assert!(z < a);
+    let (other, _) = generate_with(
+        "opposite",
+        &[("Main", "VARIABLE y\nInit == y = \"alpha\"\nNext == y' = \"zeta\"\nTypeOK == y \\in {\"alpha\", \"zeta\"}")],
+        cfg,
+        &[],
+    ).expect("second model with the opposite name order");
+    let other_a = other.names.string("alpha".into());
+    let other_z = other.names.string("zeta".into());
+    assert!(other_a < other_z);
+    assert_eq!(z.cmp(&other_a), other_a.cmp(&z).reverse());
+    assert!(z < a);
+    assert_eq!(crate::emit::file(&model, &report), source);
+    let failed = generate_with(
+        "rejected",
+        &[(
+            "Main",
+            "EXTENDS Naturals\nVARIABLE y\nASSUME FALSE\nInit == y = 1\nNext == y' = y\nTypeOK == y \\in 1..2",
+        )],
+        cfg,
+        &[],
+    );
+    assert!(matches!(failed, Err(ref e) if e.downcast_ref::<crate::Rejected>().is_some()));
+    assert!(z < a);
+    assert_eq!(model.sites, sites);
+    assert_eq!(crate::emit::file(&model, &report), source);
+    assert_eq!(crate::direct_lir::lower(&model).unwrap(), lir);
 }
 
 /// The spec generated with these generator flags, every round as the binary runs them
@@ -1011,12 +1071,14 @@ fn generate_with(
     cfg: &str,
     flags: &[&str],
 ) -> color_eyre::Result<(crate::Model, Report)> {
-    in_spec_dir(case, files, cfg, flags, generate)
+    in_spec_dir(case, files, cfg, flags, |args| {
+        generate(&Default::default(), &Default::default(), args)
+    })
 }
 
 /// `f` on the arguments for the spec of `files` and `cfg` with these flags, written into a
 /// fresh directory that is removed afterwards
-fn in_spec_dir<T>(
+pub(crate) fn in_spec_dir<T>(
     case: &str,
     files: &[(&str, &str)],
     cfg: &str,
@@ -1431,6 +1493,8 @@ fn view_refusals_name_the_reason() {
         "--skip-liveness",
     ]);
     let r = compile(
+        &Default::default(),
+        &Default::default(),
         &args,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -1850,20 +1914,21 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
 
     // TLC wrote the file before the false ASSUME
     let kept = dir.join("kept.json").display().to_string();
-    let err = compile_main(
+    let session = crate::ctx::GenSession::default();
+    let err = in_spec_dir(
             "falseafter",
             &[(
                 "Main",
                 &format!("EXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({kept:?}, <<1>>)\nASSUME FALSE\nInit == x = 0\nNext == x' = x\nInv == TRUE"),
             )],
-            behavior,
+            behavior, &[], |args| compile(&Default::default(), &session,args,&BTreeMap::new(),&BTreeMap::new(),&mut BTreeSet::new()).map(|_| ()),
         )
         .expect_err("the second ASSUME is false");
     assert_eq!(
         format!("{err}"),
         "Assumption line 5, col 8 to line 5, col 12 of module Main is false"
     );
-    let io = crate::const_eval::failed_io().expect("the writes before it");
+    let io = session.failed_io.take().expect("the writes before it");
     assert_eq!(io.writes.len(), 1);
     assert_eq!(io.writes[0].path.display().to_string(), kept);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2055,8 +2120,9 @@ fn a_replayed_run_reads_what_the_first_run_read() {
         ];
         argv.extend(extra.iter().map(|s| s.to_string()));
         let args = Args::parse_from(argv);
-        crate::const_eval::begin_generation();
         compile(
+            &Default::default(),
+            &Default::default(),
             &args,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -2819,7 +2885,10 @@ fn fixture_types(name: &str) -> Vec<String> {
         &format!("{dir}/{name}.cfg"),
         out.to_str().unwrap(),
     ]);
-    generate(&args).expect(name).1.types
+    generate(&Default::default(), &Default::default(), &args)
+        .expect(name)
+        .1
+        .types
 }
 
 /// Up to `n` of the model's states in breadth-first order from Init, through the IR's
@@ -2963,7 +3032,7 @@ fn a_symmetry_past_usize_reports_its_order() {
                     cfg_path.to_str().unwrap(),
                     out.to_str().unwrap(),
                 ]);
-                let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{e}"));
+                let (model, report) = generate(&Default::default(), &Default::default(), &args).unwrap_or_else(|e| panic!("{e}"));
                 assert_eq!(model.sym_gens.len(), 64);
                 let note = report
                     .notes
@@ -3054,7 +3123,8 @@ fn symmetry_factors_only_when_exact() {
                     out.to_str().unwrap(),
                     "--skip-liveness",
                 ]);
-                let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{cfg}: {e}"));
+                let (model, report) = generate(&Default::default(), &Default::default(), &args)
+                    .unwrap_or_else(|e| panic!("{cfg}: {e}"));
                 assert!(!model.sym_gens.is_empty(), "{cfg}: a SYMMETRY");
                 let reachable = reachable_states(&model, &report, 120);
                 assert!(reachable.len() > 10, "{cfg}: {} states", reachable.len());
@@ -3195,7 +3265,8 @@ fn sparse_stores_rekey_union_operands() {
         &format!("{dir}/SparseStoreWide.cfg"),
         out.to_str().unwrap(),
     ]);
-    let (model, report) = generate(&args).expect("SparseStoreWide");
+    let (model, report) =
+        generate(&Default::default(), &Default::default(), &args).expect("SparseStoreWide");
     let src = crate::emit::file(&model, &report);
     let build =
         &src[src.find("fn build(").expect("build")..src.find("pub fn fault(").expect("fault")];
@@ -3220,7 +3291,8 @@ fn sparse_sets_lower_to_every_dialect() {
             &format!("{dir}/{name}.cfg"),
             out.to_str().unwrap(),
         ]);
-        let (model, report) = generate(&args).expect(name);
+        let (model, report) =
+            generate(&Default::default(), &Default::default(), &args).expect(name);
         assert_eq!(reachable_states(&model, &report, 3).len(), 3);
         for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
             let low =
@@ -3262,7 +3334,8 @@ fn sparse_sets_lower_to_every_dialect() {
         cfg.to_str().unwrap(),
         out.to_str().unwrap(),
     ]);
-    let (model, report) = generate(&args).expect("SparseMemberOrderNoView");
+    let (model, report) =
+        generate(&Default::default(), &Default::default(), &args).expect("SparseMemberOrderNoView");
     let src = crate::emit::file(&model, &report);
     assert!(
         !src.contains("fn sp_build_"),
@@ -3314,7 +3387,7 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
         &format!("{dir}/{name}.cfg"),
         out.to_str().unwrap(),
     ]);
-    let (model, report) = generate(&args).expect(name);
+    let (model, report) = generate(&Default::default(), &Default::default(), &args).expect(name);
     let src = crate::emit::file(&model, &report);
     assert!(
         src.contains("fn sp_build_14_14("),
@@ -3345,7 +3418,8 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
             &format!("{dir}/{fixture}.cfg"),
             out.to_str().unwrap(),
         ]);
-        let (model, _report) = generate(&args).unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
+        let (model, _report) = generate(&Default::default(), &Default::default(), &args)
+            .unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
         for d in [Dialect::Msl, Dialect::Cuda] {
             let low =
                 warpspec_lir::lower_module(crate::direct_lir::lower(&model).unwrap(), fixture, d)
@@ -3385,7 +3459,8 @@ fn sparse_init_fits_open_nat_field_past_default_range() {
         cfg.to_str().unwrap(),
         out.to_str().unwrap(),
     ]);
-    let (model, _) = generate(&args).expect("SparseInitFit generates");
+    let (model, _) =
+        generate(&Default::default(), &Default::default(), &args).expect("SparseInitFit generates");
     let (_, lay) = model
         .layout
         .vars
@@ -3438,7 +3513,8 @@ fn sparse_layouts_decode_members_from_their_keys() {
                     &format!("{dir}/{name}.cfg"),
                     out.to_str().unwrap(),
                 ]);
-                let (model, _) = generate(&args).expect(name);
+                let (model, _) =
+                    generate(&Default::default(), &Default::default(), &args).expect(name);
                 let desc = crate::layout::describe(&model).expect(name);
                 let json = serde_json::to_value(&desc).unwrap();
                 let univs: Vec<Vec<warpspec_trace::Val>> =
@@ -4216,9 +4292,11 @@ fn runtime_recursion_refusal_names_the_definition() {
     let err = std::thread::Builder::new()
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
-            in_spec_dir("recrefuse", &[("Main", body)], cfg, &[], crate::run)
-                .expect_err("Sum recurses on a runtime value with 1000 cases")
-                .to_string()
+            in_spec_dir("recrefuse", &[("Main", body)], cfg, &[], |args| {
+                crate::run(&Default::default(), args)
+            })
+            .expect_err("Sum recurses on a runtime value with 1000 cases")
+            .to_string()
         })
         .unwrap()
         .join()
@@ -4323,9 +4401,11 @@ TypeOK == a \\subseteq Nodes /\\ b \\subseteq Nodes
     let err = std::thread::Builder::new()
         .stack_size(crate::GEN_STACK)
         .spawn(move || {
-            in_spec_dir("funcsetcap", &[("Main", body)], cfg, &[], crate::run)
-                .expect_err("exploding runtime FuncSet must be refused within budget")
-                .to_string()
+            in_spec_dir("funcsetcap", &[("Main", body)], cfg, &[], |args| {
+                crate::run(&Default::default(), args)
+            })
+            .expect_err("exploding runtime FuncSet must be refused within budget")
+            .to_string()
         })
         .unwrap()
         .join()
@@ -4415,7 +4495,7 @@ fn interval_difference_at_i64_endpoints_is_exact() {
         builtins,
         stage::StageLimits::default(),
     );
-    let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
+    let iv = |lo, hi| crate::cv::OrderTracker::default().describe(Sym::Interval(lo, hi));
 
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MIN + 10), &iv(i64::MIN, i64::MIN + 10))
@@ -4499,11 +4579,17 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
 
     // never_equal: symbolic interval {1, 2} equals listed set {1, 2}, so must NOT claim unequal
     let rec_sym = V::Rec(vec![
-        ("s".into(), V::C(CV::Sym(Box::new(Sym::Interval(1, 2))))),
+        (
+            "s".into(),
+            V::C(crate::cv::OrderTracker::default().describe(Sym::Interval(1, 2))),
+        ),
         ("x".into(), V::I(stage::temp::Temp(8).into())),
     ]);
     let rec_set = CV::rec(vec![
-        ("s".into(), CV::set(vec![CV::Int(1), CV::Int(2)])),
+        (
+            "s".into(),
+            CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)]),
+        ),
         ("x".into(), CV::Int(1)),
     ]);
     assert!(!g.never_equal(&rec_sym, &rec_set));
@@ -4567,11 +4653,14 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     // with an explicit function's non-integer domain
     let r_tup_set = V::C(CV::rec(vec![(
         "s".into(),
-        CV::set(vec![CV::Tup(vec![CV::Int(0)])]),
+        CV::set(&Default::default(), vec![CV::Tup(vec![CV::Int(0)])]),
     )]));
     let r_fun_set = V::C(CV::rec(vec![(
         "s".into(),
-        CV::set(vec![CV::fun(vec![(CV::Model("M".into()), CV::Int(0))])]),
+        CV::set(
+            &Default::default(),
+            vec![CV::fun(vec![(CV::Model("M".into()), CV::Int(0))])],
+        ),
     )]));
     assert!(!g.vals_compare(&r_tup_set, &r_fun_set));
 
@@ -4593,7 +4682,10 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     // vals_compare: comparable function-valued fields `{[i \in {2} |-> 0]}` compare with
     // themselves, while same-size integer-domain vs untyped-model-domain functions stay false
     let f_int = CV::fun(vec![(CV::Int(2), CV::Int(0))]);
-    let r_fun_self = V::C(CV::rec(vec![("items".into(), CV::set(vec![f_int]))]));
+    let r_fun_self = V::C(CV::rec(vec![(
+        "items".into(),
+        CV::set(&Default::default(), vec![f_int]),
+    )]));
     assert!(g.vals_compare(&r_fun_self, &r_fun_self));
     let f_int2 = CV::fun(vec![(CV::Int(2), CV::Int(0)), (CV::Int(3), CV::Int(0))]);
     let f_mod2 = CV::fun(vec![
@@ -4608,25 +4700,31 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     // vals_compare: deeply nested singleton sets wrapping a heterogeneous tuple stay linear
     let mut nested = CV::Tup(vec![CV::Int(0), CV::Bool(true)]);
     for _ in 0..25 {
-        nested = CV::set(vec![nested]);
+        nested = CV::set(&Default::default(), vec![nested]);
     }
     let r_nested = V::C(CV::rec(vec![("s".into(), nested)]));
     assert!(g.vals_compare(&r_nested, &r_nested));
 
-    // vals_compare: functions keyed by large symbolic intervals must not set UNDECIDED_ORDER
+    // vals_compare: functions keyed by large symbolic intervals must not set the undecided order flag
     // (both across two singleton functions and within one multi-key function)
-    crate::cv::UNDECIDED_ORDER.with(|u| u.take());
+    assert!(!g.order.tracker.undecided());
     let f_iv1 = CV::Fun(vec![(
-        CV::Sym(Box::new(Sym::Interval(0, 1_000_000))),
+        g.order.tracker.describe(Sym::Interval(0, 1_000_000)),
         CV::Int(0),
     )]);
     let f_iv2 = CV::Fun(vec![(
-        CV::Sym(Box::new(Sym::Interval(1, 1_000_001))),
+        g.order.tracker.describe(Sym::Interval(1, 1_000_001)),
         CV::Int(0),
     )]);
     let f_multi = CV::Fun(vec![
-        (CV::Sym(Box::new(Sym::Interval(0, 1_000_000))), CV::Int(0)),
-        (CV::Sym(Box::new(Sym::Interval(1, 1_000_001))), CV::Int(1)),
+        (
+            g.order.tracker.describe(Sym::Interval(0, 1_000_000)),
+            CV::Int(0),
+        ),
+        (
+            g.order.tracker.describe(Sym::Interval(1, 1_000_001)),
+            CV::Int(1),
+        ),
     ]);
     assert!(!g.vals_compare(
         &V::C(CV::rec(vec![("f".into(), f_iv1)])),
@@ -4637,12 +4735,14 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         &V::C(CV::rec(vec![("f".into(), f_multi)])),
     ));
     assert!(
-        crate::cv::UNDECIDED_ORDER.with(|u| u.borrow().is_none()),
-        "vals_compare must not trigger UNDECIDED_ORDER on symbolic function keys"
+        !g.order.tracker.undecided(),
+        "vals_compare must not trigger the undecided order flag on symbolic function keys"
     );
 
     // vals_compare: tuples of different lengths compare without inspecting symbolic elements
-    let t_sym = CV::Tup(vec![CV::Sym(Box::new(Sym::Interval(0, 1_000_000)))]);
+    let t_sym = CV::Tup(vec![
+        crate::cv::OrderTracker::default().describe(Sym::Interval(0, 1_000_000)),
+    ]);
     let t_pair = CV::Tup(vec![CV::Int(0), CV::Int(0)]);
     assert!(g.vals_compare(
         &V::C(CV::rec(vec![("t".into(), t_sym)])),
@@ -4655,9 +4755,13 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
 #[test]
 fn an_empty_tuple_needs_no_element_type() {
     use crate::cv::CV;
-    assert!(Ty::of_set(&CV::set(vec![])).is_err());
+    assert!(Ty::of_set(&Default::default(), &CV::set(&Default::default(), vec![])).is_err());
     let empty = CV::Tup(vec![]);
-    let Ty::Enum(u) = Ty::of_set(&CV::set(vec![empty.clone()])).unwrap() else {
+    let Ty::Enum(u) = Ty::of_set(
+        &Default::default(),
+        &CV::set(&Default::default(), vec![empty.clone()]),
+    )
+    .unwrap() else {
         panic!("an exact singleton");
     };
     assert_eq!(u.list, [empty]);
@@ -4887,10 +4991,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     // Append of a constant symbolic interval copies it without comparing or sizing it
     let mut cx = Cx::default();
-    let huge_iv = V::C(CV::Sym(Box::new(crate::cv::Sym::Interval(
-        0,
-        i32::MAX as i64,
-    ))));
+    let huge_iv = V::C(
+        crate::cv::OrderTracker::default().describe(crate::cv::Sym::Interval(0, i32::MAX as i64)),
+    );
     let res = g
         .listed_append(&mut cx, &u, &stage::temp::Temp(10).into(), &huge_iv)
         .unwrap();
@@ -5104,16 +5207,20 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
     };
     let have = Ty::Var {
         shapes: crate::cv::Univ::new(vec![
-            CV::set(vec![CV::Str("a".into())]),
-            CV::set(vec![CV::Str("b".into())]),
+            CV::set(&Default::default(), vec![CV::Str("a".into())]),
+            CV::set(&Default::default(), vec![CV::Str("b".into())]),
         ])
         .into(),
         fields: vec![("a".into(), int_range(0, 1)), ("b".into(), int_range(0, 0))],
     };
     let got = Ty::Rec(vec![("a".into(), int_range(0, 50))]);
-    assert!(!crate::stage::ty_covered_by(&have, &got));
+    assert!(!crate::stage::ty_covered_by(
+        &Default::default(),
+        &have,
+        &got
+    ));
     let mut missing = Vec::new();
-    crate::stage::collect_missing_sparse_vals(&have, &got, &mut missing);
+    crate::stage::collect_missing_sparse_vals(&Default::default(), &have, &got, &mut missing);
     assert!(
         missing.contains(&CV::rec(vec![("a".into(), CV::Int(50))])),
         "missing samples must include wider existing field `a = 50`, got {missing:?}"
@@ -5121,9 +5228,13 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
 
     // Same shape with already-covered range emits no redundant samples.
     let narrow_got = Ty::Rec(vec![("a".into(), int_range(0, 1))]);
-    assert!(crate::stage::ty_covered_by(&have, &narrow_got));
+    assert!(crate::stage::ty_covered_by(
+        &Default::default(),
+        &have,
+        &narrow_got
+    ));
     let mut none = Vec::new();
-    crate::stage::collect_missing_sparse_vals(&have, &narrow_got, &mut none);
+    crate::stage::collect_missing_sparse_vals(&Default::default(), &have, &narrow_got, &mut none);
     assert!(
         none.is_empty(),
         "covered Rec must add no samples, got {none:?}"
@@ -5302,5 +5413,12 @@ C == PrintT(x')"
         assert_eq!(runtime.recovery.through, expected);
         let module = crate::direct_lir::lower(&model).unwrap();
         assert_eq!(module.meta.recovery.unwrap().through, expected);
+    }
+}
+
+// fixtures with no model use the lexical order of unranked names
+impl From<&str> for crate::cv::Name {
+    fn from(s: &str) -> Self {
+        crate::stage::TlcOrder::default().name(s.to_owned())
     }
 }

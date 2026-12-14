@@ -117,7 +117,7 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
                     let all = &states[0];
                     let handles: Vec<_> = (0..workers)
                         .map(|_| {
-                            sc.spawn(|| {
+                            sc.spawn(|| crate::rt::task(|| {
                                 let mut seen = crate::trace::FpSet::default();
                                 let mut mine = Vec::new();
                                 while held.load(Ordering::Relaxed) < cand_budget {
@@ -143,7 +143,7 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
                                     mine.push((k, sink.chunk, x));
                                 }
                                 mine
-                            })
+                            }))
                         })
                         .collect();
                     handles
