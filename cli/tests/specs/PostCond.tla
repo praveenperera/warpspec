@@ -44,4 +44,6 @@ Cycled ==
 Shallow == TLCGet("diameter") = 0
 Generated == TLCGet("generated") > 0
 Constant == 1 + 1 = 2
+ReadsState == x = 0
+SimStats == TLCGet("stats").generated = 0
 ====

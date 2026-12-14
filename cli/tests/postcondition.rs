@@ -150,7 +150,17 @@ fn counterexample_is_tlcs() {
 #[test]
 fn simulate_postconditions_follow_tlcs_simulator() {
     assert!(postcondition_lines(&tlc_log("postcond_sim-w1.log")).is_empty());
-    exit(&simulate("Sim", &[]), 0);
+    let out = simulate("Sim", &["--json"]);
+    exit(&out, 0);
+    let v = json(&out);
+    assert_eq!(
+        results(&v),
+        vec![
+            ("Shallow".to_string(), "true".to_string()),
+            ("NoCounterExample".to_string(), "true".to_string())
+        ],
+        "{v}"
+    );
 
     let tlc = tlc_log("postcond_sim_generated-w1.log");
     let out = simulate("SimGenerated", &[]);
@@ -182,5 +192,48 @@ fn postcondition_names_are_checked_as_in_tlc() {
         let v = json(&out);
         let message = v["error"]["message"].as_str().expect("message");
         assert!(message.contains(want), "{cfg}: {v}");
+    }
+}
+
+/// A POSTCONDITION warpspec cannot evaluate, which TLC evaluates and fails here (a state
+/// variable read after the run, the simulator's `stats`), stops the run without a verdict
+/// rather than passing it
+#[test]
+fn unevaluable_postconditions_stop_without_a_verdict() {
+    let runs: [(&str, &str, &str, Output); 2] = [
+        (
+            "ReadsState",
+            "postcond_state-w1.log",
+            "Error: Evaluating postcondition ReadsState",
+            check("State", &["--json"]),
+        ),
+        (
+            "SimStats",
+            "postcond_sim_stats-w1.log",
+            "Error: Postcondition SimStats",
+            simulate("SimStats", &["--json"]),
+        ),
+    ];
+    for (name, log, tlc_error, out) in runs {
+        let tlc = tlc_log(log);
+        assert!(
+            postcondition_lines(&tlc)
+                .first()
+                .is_some_and(|l| l.starts_with(tlc_error)),
+            "{log}"
+        );
+        exit(&out, 1);
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "generation", "{name}: {v}");
+        let message = v["error"]["message"].as_str().expect("message");
+        assert!(
+            message.starts_with(&format!("POSTCONDITION {name} not checked")),
+            "{name}: {v}"
+        );
+        assert_eq!(
+            results(&v),
+            vec![(name.to_string(), "unchecked".to_string())],
+            "{v}"
+        );
     }
 }

@@ -297,7 +297,7 @@ fn eval_one(g: &Gen, name: &str) -> Outcome {
             const_eval::to_tlc_string(&v)
         )),
         (Ok(_), _) => Outcome::Unchecked(
-            "it is not a constant, as it reads the state, which TLC leaves unassigned there".into(),
+            "it reads a state variable, which TLC leaves undefined there and reports as an evaluation error (exit 10) at the variable's location, which warpspec does not track".into(),
         ),
         (Err(m), _) if failed || m.starts_with(EVAL_ERROR) => {
             Outcome::Error(m.trim_start_matches(EVAL_ERROR).to_string())

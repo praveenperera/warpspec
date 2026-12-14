@@ -292,7 +292,12 @@ impl Report {
     /// What the POSTCONDITIONs printed, then the one that failed or went unchecked
     fn print_postconditions(&self) {
         if let Some(p) = &self.draft.postcondition {
-            for line in p.printed.iter().chain(&p.lines()) {
+            // a stop already names the POSTCONDITION it could not evaluate
+            let lines = match self.verdict {
+                Verdict::Stopped(_) => Vec::new(),
+                _ => p.lines(),
+            };
+            for line in p.printed.iter().chain(&lines) {
                 println!("{line}");
             }
         }

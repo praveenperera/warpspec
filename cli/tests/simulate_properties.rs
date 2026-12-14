@@ -196,3 +196,25 @@ fn gpu_refuses_properties_with_a_hint() {
     assert!(hint.contains("--skip-liveness"), "{v}");
     assert!(hint.contains("--cpu"), "{v}");
 }
+
+/// A temporal atom that fails to evaluate on an initial state waits for the behavior's walk,
+/// so the invariant its first step violates is reported first, as in TLC
+#[test]
+fn invariant_fails_before_a_failing_temporal_atom() {
+    let tlc = tlc_log("sim_atom_error-w1.log");
+    let out = run(&[
+        "check",
+        "cli/tests/specs/SimAtomError.tla",
+        "cli/tests/specs/SimAtomError.cfg",
+        "--simulate=num=5",
+        "--depth",
+        "10",
+        "--seed",
+        "7",
+        "--cpu",
+    ]);
+    exit(&out, 12);
+    let text = stdout(&out);
+    assert_eq!(first_error(&text), first_error(&tlc), "{text}");
+    assert_eq!(behavior(&text), behavior(&tlc), "{text}");
+}

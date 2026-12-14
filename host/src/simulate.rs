@@ -416,7 +416,11 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         let mut bits = vec![0; P::meta().live.state_atoms.div_ceil(64).max(1)];
         for s in P::init() {
             bits.fill(0);
-            atom_error::<P>(0, P::live_state(s, true, &mut bits))?;
+            // an atom that fails to evaluate fails the behavior at its end, after the walk's
+            // invariants, as TLC evaluates a behavior's atoms only once it is walked
+            if P::live_state(s, true, &mut bits) != 0 {
+                continue;
+            }
             if let Some(&(name, _)) = P::meta().live.init.iter().find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0) {
                 let traced = !args.trace.no_trace;
                 let mut out = summary(&Tally::default(), None);

@@ -9,7 +9,8 @@
 //! the rest, and turns a run that found no error into exit 10 (TLC's
 //! `TLC_POSTCONDITION_FALSE` and `TLC_POSTCONDITION_EVALUATION_ERROR` map to
 //! `VIOLATION_ASSUMPTION`); after a violation it is reported, and the violation's exit code
-//! stands
+//! stands. One warpspec cannot evaluate, which TLC would, stops a run that found no
+//! error without a verdict (exit 1), as its exit code hangs on that value
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::cache::Cache;
 use crate::generator::{self, GenFlags};
-use crate::outcome::{PostFailure, PostViolation, Stats, Verdict};
+use crate::outcome::{PostFailure, PostViolation, Stats, Stop, StopKind, Verdict};
 use crate::report::{Draft, Mode};
 
 /// How TLC words an error its Java `TLCGet` raised
@@ -82,14 +83,14 @@ impl PostReport {
                 PostOutcome::False => out.push(fail(PostFailure::False)),
                 PostOutcome::Error(m) => out.push(fail(PostFailure::Error(m.clone()))),
                 PostOutcome::Unchecked(m) => out.push(format!(
-                    "Warning: POSTCONDITION {} not checked: {m}. TLC evaluates it after the run, so this result holds only if it is TRUE.",
+                    "Warning: POSTCONDITION {} not checked: {m}; TLC evaluates it after the run, though the violation above decides the exit code",
                     r.name
                 )),
             }
         }
         if let Some(e) = &self.error {
             out.push(format!(
-                "Warning: the POSTCONDITIONs were not checked: {e}. TLC evaluates them after the run, so this result holds only if they are TRUE."
+                "Warning: the POSTCONDITIONs were not checked: {e}; TLC evaluates them after the run, though the violation above decides the exit code"
             ));
         }
         out
@@ -156,20 +157,42 @@ pub fn apply(run: &PostRun, draft: &mut Draft, verdict: &mut Verdict) {
         PostOutcome::Error(m) => Some((r.name.clone(), PostFailure::Error(m.clone()))),
         _ => None,
     });
-    if let (true, Some((name, failure))) = (decides, failed) {
-        let location = report
-            .results
-            .iter()
-            .find(|r| r.name == name)
-            .and_then(|r| r.location.clone());
-        *verdict = Verdict::Postcondition(Box::new(PostViolation {
-            name,
-            location,
-            failure,
-            stats: verdict.stats().cloned(),
-        }));
+    if decides {
+        if let Some((name, failure)) = failed {
+            let location = report
+                .results
+                .iter()
+                .find(|r| r.name == name)
+                .and_then(|r| r.location.clone());
+            *verdict = Verdict::Postcondition(Box::new(PostViolation {
+                name,
+                location,
+                failure,
+                stats: verdict.stats().cloned(),
+            }));
+        } else if let Some(why) = unchecked(&report) {
+            // TLC's exit code then hangs on a value warpspec does not have, so the run
+            // reaches no verdict rather than claiming TLC's pass
+            *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why).with_hint(
+                "TLC evaluates every POSTCONDITION after the run; drop it from the cfg to check the rest",
+            ));
+        }
     }
     draft.postcondition = Some(report);
+}
+
+/// Why the first POSTCONDITION warpspec could not evaluate was not, or why none was
+fn unchecked(report: &PostReport) -> Option<String> {
+    let first = report.results.iter().find_map(|r| match &r.outcome {
+        PostOutcome::Unchecked(m) => Some(format!("POSTCONDITION {} not checked: {m}", r.name)),
+        _ => None,
+    });
+    first.or_else(|| {
+        report
+            .error
+            .as_ref()
+            .map(|e| format!("the POSTCONDITIONs were not checked: {e}"))
+    })
 }
 
 /// The run as the generator reads it: the counts `TLCGet` gives after it, and the

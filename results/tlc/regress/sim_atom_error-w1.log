@@ -1,0 +1,38 @@
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running Random Simulation with seed 7 with 1 worker on 10 cores with 3641MB heap and 64MB offheap memory [pid: 84712] (Mac OS X 27.2.1 aarch64, Homebrew 27.0.1.1 64bit).
+Parsing file /Users/praveen/.t3/worktrees/warpspec/v03-sim-liveness-postco-c8c7f5f4ea176a1b/cli/tests/specs/SimAtomError.tla
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-11714258783642685234/Naturals.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-11714258783642685234/TLC.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-11714258783642685234/_TLCTrace.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-11714258783642685234/Sequences.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-11714258783642685234/FiniteSets.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-11714258783642685234/TLCExt.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /private/var/folders/7c/ndg2b9x95wnclk4wckbzy2gh0000gn/T/tlc-11714258783642685234/Integers.tla (jar:file:/Users/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module SimAtomError
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module SimAtomError
+Starting... (2026-12-13 16:45:01)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-13 16:45:01.
+Error: Invariant Zero is violated.
+Error: The behavior up to this point is:
+State 1: <Init line 8, col 9 to line 8, col 13 of module SimAtomError>
+x = 0
+
+State 2: <Next line 9, col 9 to line 9, col 14 of module SimAtomError>
+x = 1
+
+The number of states generated: 6
+Simulation using seed 7 and aril 0
+Progress: 6 states checked, 5 traces generated (trace length: mean=0, var(x)=0, sd=0)
+Finished in 00s at (2026-12-13 16:45:01)
+Trace exploration spec path: cli/tests/specs/SimAtomError_TTrace_1797201901.tla
