@@ -628,10 +628,19 @@ jobs:
           previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$CANDIDATE^")
           # use the tag's reference data with the current verifier on a manual retry
           for file in results/tlc-suite/baseline.tsv results/examples-models.tsv \
-            results/examples-oracle.tsv results/release-inventory.json results/examples-revision.txt
+            results/examples-oracle.tsv results/release-inventory.json
           do
             git show "$CANDIDATE:$file" > "$file"
           done
+          # older candidates stored the Examples revision in the fetch command
+          pin=results/examples-revision.txt
+          if git cat-file -e "$CANDIDATE:$pin" 2>/dev/null; then
+            git show "$CANDIDATE:$pin" > "$pin"
+          else
+            git show "$CANDIDATE:scripts/fetch_test_corpus.sh" |
+              awk '$1 == "fetch" && $2 == "corpus/examples" && $3 == "tlaplus/Examples" && NF == 4 { print $4 }' > "$pin"
+          fi
+          [[ $(cat "$pin") =~ ^[0-9a-f]{40}$ ]]
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- verify release-record verify "$record" --version "${TAG#v}" \
             --commit "$CANDIDATE" --previous-commit "$(git rev-parse "$previous^{commit}")" \
             --archives-dir "$RUNNER_TEMP/dist"

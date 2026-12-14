@@ -2,7 +2,11 @@ use crate::util;
 use clap::Args;
 use color_eyre::eyre::{Result, ensure};
 use regex::Regex;
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, ExitCode},
+};
 
 #[derive(Debug, Args)]
 pub struct Options {
@@ -60,7 +64,7 @@ fn scan(rules: &[(&str, Regex)], label: &str, text: &str) -> usize {
     hits
 }
 
-pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
+pub(crate) fn run(root: &Path, opts: Options) -> Result<ExitCode> {
     let mut rules = RULES
         .iter()
         .map(|&(name, re)| Ok((name, Regex::new(re)?)))
@@ -105,7 +109,10 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
             &range,
             "--",
         ]))?;
-        ensure!(log.status.success(), "{}", log.stderr);
+        if !log.status.success() {
+            eprint!("{}", log.stderr);
+            return Ok(ExitCode::from(2));
+        }
         for record in log.stdout.split('\x1e') {
             if let Some((sha, body)) = record.trim_start().split_once('\x1f') {
                 hits += scan(&rules, &format!("commit {:.12}", sha), body);
@@ -116,7 +123,7 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
         hits += scan(&rules, &pair[0], &env::var(&pair[1]).unwrap_or_default());
     }
     ensure!(hits == 0, "found {hits} internal IDs");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -138,8 +145,17 @@ mod tests {
             let re = Regex::new(pattern).unwrap();
             assert!(re.is_match(&format!("{sample}{tail}")), "{name}");
             assert!(!re.is_match("RMPrepare(r1) Some(r1) Ok(W1) Pair(M2) Waves Per SM"));
+            assert!(!re.is_match(&format!("Phase {} Bump(P1) and MODULE P2 Wave <N> Track <N> Gate <N> PR #<N> r<N> P0-<N> (r<N>) v0<N>-roadmap","1a")));
         }
-        assert!(!included(Path::new("model/gen/a.rs")));
+        for path in [
+            "model/gen/a.rs",
+            "corpus/a.rs",
+            "third_party/a.rs",
+            "tools/a.rs",
+            "results/a.rs",
+        ] {
+            assert!(!included(Path::new(path)));
+        }
         assert!(included(Path::new("src/main.rs")));
     }
 }

@@ -3,7 +3,7 @@
 //! tree they ran on
 //!
 //! Changed paths are mapped to their owner once ([`Owner`]), from `cargo metadata` for the
-//! workspace and the two standalone crates (`crates/host` and `xtask`). The plan is built from
+//! workspace and the standalone tool crates. The plan is built from
 //! those owners alone, so a dry run prints exactly the commands a real run executes. A test
 //! command passes only when it exits 0 and libtest reports at least one executed test, so a
 //! mistyped `--audit` filter or an empty test target cannot pass silently
@@ -82,10 +82,31 @@ pub enum Owner {
     Host,
     /// The standalone `xtask`
     Xtask,
+    /// An independent binary crate below xtask
+    Tool(Tool),
     /// A GitHub workflow
     Workflow,
     /// Anything no test covers, such as docs, scripts or the corpus
     Other,
+}
+
+/// Standalone tools whose dependencies stay outside the main xtask build
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Tool {
+    /// Test input fetcher
+    FetchCorpus,
+    /// Client for GPU verification on Modal
+    Modal,
+}
+
+impl Tool {
+    const ALL: [Self; 2] = [Self::FetchCorpus, Self::Modal];
+    fn dir(self) -> &'static str {
+        match self {
+            Self::FetchCorpus => "xtask/fetch-corpus",
+            Self::Modal => "xtask/modal",
+        }
+    }
 }
 
 /// A workspace member, from `cargo metadata`
@@ -232,6 +253,9 @@ impl PackageMap {
         }
         if under(HOST_DIR) {
             return Owner::Host;
+        }
+        if let Some(tool) = Tool::ALL.into_iter().find(|tool| under(tool.dir())) {
+            return Owner::Tool(tool);
         }
         if under(XTASK_DIR) {
             return Owner::Xtask;
@@ -421,6 +445,11 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
     };
     let xtask_manifest = format!("{XTASK_DIR}/Cargo.toml");
     let host_manifest = format!("{HOST_DIR}/Cargo.toml");
+    let tools: Vec<_> = Tool::ALL
+        .into_iter()
+        .filter(|tool| changes.touches(&Owner::Tool(*tool)))
+        .map(|tool| (tool.dir(), format!("{}/Cargo.toml", tool.dir())))
+        .collect();
 
     steps.push(Step {
         label: "workflow structure".into(),
@@ -447,6 +476,12 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
     }
 
     steps.push(check("fmt workspace", cargo(&["fmt", "--all", "--check"])));
+    for (dir, manifest) in &tools {
+        steps.push(check(
+            &format!("fmt {dir}"),
+            cargo(&["fmt", "--manifest-path", manifest, "--check"]),
+        ));
+    }
     if changes.touches(&Owner::Xtask) {
         steps.push(check(
             "fmt xtask",
@@ -475,6 +510,12 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
         || changes.touches(&Owner::RootBin)
         || changes.touches(&Owner::RootTests);
     let clippy = |c: Cmd| c.arg("--all-targets").arg("--").arg("-D").arg("warnings");
+    for (dir, manifest) in &tools {
+        steps.push(check(
+            &format!("clippy {dir}"),
+            clippy(cargo(&["clippy", "--locked", "--manifest-path", manifest])),
+        ));
+    }
     if workspace {
         steps.push(check(
             "clippy workspace",
@@ -983,6 +1024,7 @@ pub fn report(
                 Owner::RootTests => "root tests".into(),
                 Owner::Host => HOST_DIR.into(),
                 Owner::Xtask => XTASK_DIR.into(),
+                Owner::Tool(tool) => tool.dir().into(),
                 Owner::Workflow => "workflows".into(),
                 Owner::Other => "other".into(),
             };
@@ -1106,6 +1148,20 @@ mod tests {
         ];
         for (path, want) in cases {
             assert_eq!(m.classify(path), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn nested_tools_have_independent_checks() {
+        for dir in ["xtask/fetch-corpus", "xtask/modal"] {
+            let path = format!("{dir}/src/main.rs");
+            let steps = commands(&map().group([path.as_str()]), &opts());
+            let manifest = format!("{dir}/Cargo.toml");
+            assert!(steps.contains(&format!(
+                "check: CARGO_BUILD_JOBS=2 cargo fmt --manifest-path {manifest} --check"
+            )));
+            assert!(steps.contains(&format!("check: CARGO_BUILD_JOBS=2 cargo clippy --locked --manifest-path {manifest} --all-targets -- -D warnings")));
+            assert!(!steps.iter().any(|s| s.contains("xtask/Cargo.toml")));
         }
     }
 

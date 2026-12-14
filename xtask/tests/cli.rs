@@ -936,3 +936,30 @@ fn internal_ids_distinguish_source_and_commit_rules() {
     assert_eq!(result.status.code(), Some(1));
     assert!(text(&result.stderr).contains("PR title:1: [phase]"));
 }
+
+#[test]
+fn invalid_commit_range_is_a_usage_error() {
+    let result = xtask(
+        &[
+            "check-internal-ids",
+            "--commit-range",
+            "not-a-revision..HEAD",
+        ],
+        None,
+    );
+    assert_eq!(result.status.code(), Some(2));
+}
+
+#[test]
+fn commit_checks_include_file_rules() {
+    for name in ["Wave", "Gate"] {
+        let title = format!("Address {name} {} feedback", 6);
+        let out = xtask_env(
+            &["check-internal-ids", "--check-env", "PR title", "TITLE"],
+            None,
+            &[("TITLE", &title)],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains(&format!("PR title:1: [{}]", name.to_lowercase())));
+    }
+}

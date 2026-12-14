@@ -534,6 +534,36 @@ impl std::fmt::Display for Counts {
     }
 }
 
+/// An evaluation error whose exit depends on the specific TLC run
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(tag = "kind", content = "exit", rename_all = "snake_case")]
+pub enum Evaluation {
+    /// Failure while generating a successor
+    NextEvaluation(EvaluationExit),
+    /// Failure while generating initial states
+    InitEvaluation(EvaluationExit),
+}
+
+/// TLC exits observed for initial state and successor evaluation errors
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(try_from = "u8")]
+pub enum EvaluationExit {
+    /// TLC reported a state evaluation error
+    State = 75,
+    /// TLC reported a general error
+    General = 255,
+}
+impl TryFrom<u8> for EvaluationExit {
+    type Error = String;
+    fn try_from(value: u8) -> Result<Self, String> {
+        match value {
+            75 => Ok(Self::State),
+            255 => Ok(Self::General),
+            _ => Err(format!("invalid TLC evaluation exit {value}")),
+        }
+    }
+}
+
 /// One model (spec and cfg) a manifest lists
 #[derive(Clone, Debug)]
 pub struct ManifestModel {
@@ -547,6 +577,8 @@ pub struct ManifestModel {
     pub exhaustive: bool,
     /// TLC's `result` text, when recorded
     pub result: Option<String>,
+    /// Recorded TLC result when the error class alone cannot determine the exit
+    pub evaluation: Option<Evaluation>,
     /// Why warpspec prints no trace for the failure TLC traces, for a regression fixture
     /// whose failing state the trace cannot print by design
     pub untraced: Option<String>,
@@ -577,6 +609,7 @@ struct RawModule {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawModel {
+    evaluation: Option<Evaluation>,
     path: String,
     mode: Option<Value>,
     result: Option<Value>,
@@ -609,6 +642,7 @@ pub fn load_manifest(base: &Path, path: &Path) -> Result<Vec<ManifestModel>> {
                 _ => None,
             };
             out.push(ManifestModel {
+                evaluation: m.evaluation,
                 spec: base.join(&module.path),
                 cfg: base.join(&m.path),
                 exhaustive: m.mode.as_ref().and_then(Value::as_str) == Some("exhaustive search"),

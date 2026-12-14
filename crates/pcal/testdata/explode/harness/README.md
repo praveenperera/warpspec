@@ -9,7 +9,8 @@ The `.oracle` files one directory up are pcal.trans 1.12's own results, which th
 
 ```sh
 TLA2TOOLS_JAR=/path/to/tla2tools.jar JAVAC=/path/to/jdk17/bin/javac \
-  cargo xtask pcal-oracle Spec.tla Spec.oracle
+  cargo xtask pcal-oracle crates/pcal/testdata/explode/harness/specs/T1.tla \
+    crates/pcal/testdata/explode/T1.oracle
 ```
 
 `T1`..`T9` come from small specs written to cover renaming, labeled `if` and `either`,

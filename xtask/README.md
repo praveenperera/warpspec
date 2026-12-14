@@ -48,9 +48,13 @@ Run these commands from the checkout root.
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
 | `cargo xtask profile-paxos [--host PATH] [--out DIR]` | Run Callgrind on both single-worker checkers on x86-64 Linux. Reports go to `_scratch/paxos-profile` by default. |
 
+For a failure in `Next` or `Init`, add the observed TLC exit to the model in `specs/regress/manifest.json`. For example, `"evaluation": {"kind": "next_evaluation", "exit": 255}` records a general error in `Next`. The sweep reports a mismatch if the entry is absent or the kind or exit differs.
+
 Both PlusCal commands use a JDK and read `TLA2TOOLS_JAR` or `tools/tla2tools.jar`.
 
 ## Checking a change before handoff
+
+Changes to `xtask/modal` and `xtask/fetch-corpus` run formatting and Clippy with each tool’s own manifest.
 
 `cargo xtask verify handoff` maps each file changed since `--base` (default `origin/master`,
 else `HEAD~1`) to the package that owns it, from `cargo metadata`, and runs that change's

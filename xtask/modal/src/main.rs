@@ -51,7 +51,12 @@ async fn main() -> Result<()> {
         )
         .await?;
     let result = verify(&sandbox, &mut file, Path::new(&out)).await;
-    sandbox.terminate().await?;
+    if let Err(error) = sandbox.terminate().await {
+        if result.is_ok() {
+            return Err(error.into());
+        }
+        eprintln!("Sandbox shutdown failed: {error}");
+    }
     result
 }
 
@@ -94,15 +99,17 @@ async fn verify(sandbox: &Sandbox, file: &mut fs::File, out: &Path) -> Result<()
                 "--bundle",
                 DIR,
             ],
-            ExecParams::default(),
+            ExecParams {
+                pty: true,
+                ..Default::default()
+            },
         )
         .await?
         .output()
         .await?;
     let log = format!(
-        "{}{}\nexit {}, {} s in the container\n",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr),
+        "{}\nexit {}, {} s in the container\n",
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
         run.exit_code,
         start.elapsed().as_secs()
     );

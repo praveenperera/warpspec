@@ -406,6 +406,7 @@
       "models": [
         {
           "path": "specs/regress/GuardErr.cfg",
+          "evaluation": { "kind": "next_evaluation", "exit": 255 },
           "result": "evaluation error"
         }
       ]

@@ -1,12 +1,22 @@
 use crate::{
-    util::{self, Waited},
+    util::{self, Evaluation, Waited},
     verify::Outcome,
 };
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 
-fn agrees(expected: &Outcome, code: i32, v: &Value) -> bool {
+fn agrees(expected: &Outcome, evaluation: Option<Evaluation>, code: i32, v: &Value) -> bool {
+    if let Some(recorded) = evaluation {
+        let (kind, exit) = match recorded {
+            Evaluation::NextEvaluation(exit) => ("next_evaluation", exit),
+            Evaluation::InitEvaluation(exit) => ("init_evaluation", exit),
+        };
+        return matches!(expected, Outcome::EvaluationError(None))
+            && v["result"] == "error"
+            && v["error"]["kind"] == kind
+            && code == exit as i32;
+    }
     let violation = |exit, kind: Option<&str>, name: Option<&str>| {
         code == exit
             && v["result"] == "violation"
@@ -37,13 +47,7 @@ fn agrees(expected: &Outcome, code: i32, v: &Value) -> bool {
                         code == 76
                     }
                     Some("encoding_overflow" | "view_evaluation") => code == 75,
-                    Some("liveness_evaluation" | "composed_evaluation" | "spec_evaluation") => {
-                        code == 255
-                    }
-                    Some("next_evaluation" | "init_evaluation") => matches!(code, 75 | 255),
-                    Some(
-                        "incomplete_successor" | "property_evaluation" | "possible_evaluation",
-                    ) => code == 75,
+                    Some("liveness_evaluation") => code == 255,
                     _ => false,
                 }
         }
@@ -122,7 +126,7 @@ pub(crate) fn run(root: &Path, bin: &Path, flags: &[String]) -> Result<()> {
         let ok = out
             .status
             .code()
-            .is_some_and(|code| agrees(&expected, code, &report));
+            .is_some_and(|code| agrees(&expected, model.evaluation, code, &report));
         if matches!(backend, Some("gpu" | "metal")) {
             gpu += 1;
             gpu_passed += usize::from(ok);
@@ -150,13 +154,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn recorded_evaluation_requires_a_known_tlc_exit() {
+        let parsed: Evaluation =
+            serde_json::from_str(r#"{"kind":"next_evaluation","exit":255}"#).unwrap();
+        assert!(matches!(
+            parsed,
+            Evaluation::NextEvaluation(util::EvaluationExit::General)
+        ));
+        assert!(
+            serde_json::from_str::<Evaluation>(r#"{"kind":"next_evaluation","exit":1}"#).is_err()
+        );
+    }
+    #[test]
     fn verdicts_require_matching_exits_properties_and_counts() {
         let action = Outcome::from_result("action property failure: Step", None);
         let v = json!({"result":"violation","violation":{"kind":"action","property":"Step"}});
-        assert!(agrees(&action, 13, &v));
-        assert!(!agrees(&action, 12, &v));
+        assert!(agrees(&action, None, 13, &v));
+        assert!(!agrees(&action, None, 12, &v));
         assert!(!agrees(
             &Outcome::from_result("action property failure: Next", None),
+            None,
             13,
             &v
         ));
@@ -166,22 +183,27 @@ mod tests {
             depth: 1,
         }));
         let v = json!({"result":"ok","stats":{"distinct":1,"generated":2,"depth":1}});
-        assert!(agrees(&success, 0, &v));
+        assert!(agrees(&success, None, 0, &v));
         assert!(!agrees(
             &success,
+            None,
             0,
             &json!({"result":"ok","stats":{"distinct":1,"generated":2,"depth":2}})
         ));
         let next = Outcome::EvaluationError(None);
         let report = json!({"result":"error","error":{"kind":"next_evaluation"}});
-        assert!(agrees(&next, 255, &report));
-        assert!(!agrees(&next, 76, &report));
+        let recorded = Some(Evaluation::NextEvaluation(util::EvaluationExit::General));
+        assert!(agrees(&next, recorded, 255, &report));
+        assert!(!agrees(&next, recorded, 75, &report));
+        assert!(!agrees(&next, None, 255, &report));
+        assert!(!agrees(&next, None, 75, &report));
         let config = Outcome::from_result("config error", None);
         assert!(agrees(
             &config,
+            None,
             151,
             &json!({"result":"stopped","error":{"kind":"config"}})
         ));
-        assert!(!agrees(&config, 1, &Value::Null));
+        assert!(!agrees(&config, None, 1, &Value::Null));
     }
 }

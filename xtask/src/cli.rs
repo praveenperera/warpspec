@@ -918,7 +918,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     let root = util::repo_root(root_arg.as_deref())?;
     let cache = util::cache_dir()?;
     match cli.cmd {
-        Cmd::CheckInternalIds(opts) => crate::ids::run(&root, opts)?,
+        Cmd::CheckInternalIds(opts) => return crate::ids::run(&root, opts),
         Cmd::ReleaseEvidence(opts) => release_record::collect::run(&root, opts)?,
         Cmd::CheckSweep { warpspec, flags } => crate::check_sweep::run(&root, &warpspec, &flags)?,
         Cmd::Homebrew { tag, sums } => crate::maintenance::homebrew(&root, &tag, sums.as_deref())?,
