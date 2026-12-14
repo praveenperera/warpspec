@@ -1025,7 +1025,7 @@ mod pprint {
         let Some(tree) = parse(&s, 0) else {
             return v.to_string();
         };
-        if tree.last + 1 < s.len() {
+        if tree.last + 1 != s.len() {
             return v.to_string();
         }
         format(&s, &tree, width as isize, 0, "")
@@ -1052,7 +1052,13 @@ mod pprint {
         match at(s, i)? {
             '{' => list(s, i, K::Set, 1, '}', ","),
             '<' => {
+                if !starts(s, i, "<<") {
+                    return None;
+                }
                 let mut n = list(s, i, K::Sequence, 2, '>', ",")?;
+                if at(s, n.last + 1) != Some('>') {
+                    return None;
+                }
                 n.last += 1;
                 Some(n)
             }
@@ -1133,7 +1139,7 @@ mod pprint {
             return node(last);
         }
         if at(s, last)?.is_ascii_digit()
-            && let Some(n) = interval(s, i)
+            && let Some(n) = interval(s, first)
         {
             return Some(n);
         }
@@ -1308,6 +1314,25 @@ mod pprint {
 mod tests {
     use super::*;
     use crate::value::Dom;
+
+    #[test]
+    fn pretty_print_only_formats_complete_sequences() {
+        for input in [
+            "<function>",
+            "<filter>",
+            "<<>",
+            "<<1>",
+            "{<function>}",
+            "{<<1>}",
+            "<x1>>",
+            "<<1>x",
+        ] {
+            assert_eq!(ppr(input), input);
+            assert_eq!(pprint::mypp(input, 4), input);
+        }
+        assert_eq!(ppr("<<1, 2>>"), "<<1, 2>>");
+        assert_eq!(pprint::mypp("<<1, 2>>", 4), "<< 1,\n   2 >>");
+    }
 
     fn s(i: &Interner, x: &str) -> Value {
         Value::Str(i.atom(x))
