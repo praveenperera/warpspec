@@ -1190,7 +1190,14 @@ pub fn validate_safety(
         let mut checks = Checks::default();
         let before: Vec<String> = state_checks[..j]
             .iter()
-            .map(|c| c.text.to_string())
+            // -continue still evaluates earlier checks and stops on evaluation errors
+            .map(|c| {
+                if first_failure {
+                    c.text.to_string()
+                } else {
+                    format!("({}) \\/ TRUE", c.text)
+                }
+            })
             .collect();
         let order = checks.add(format!("{MODULE}_Order"), Check::Order);
         let _ = writeln!(module, "{order} == {MODULE}_AtLast => {}", conj(&before));

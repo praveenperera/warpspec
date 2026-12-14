@@ -46,8 +46,8 @@ pub enum Outcome {
     EvalError(Option<u8>),
     /// warpspec itself failed: a crash, a build error, output it should not give. A bug
     Fault,
-    /// The compatibility command rejected the module or configuration
-    Rejected,
+    /// TLC or warpspec rejected the module (150) or configuration (151)
+    Rejected(u8),
     /// No answer to compare: why
     Unanswered(Unanswered),
 }
@@ -65,7 +65,7 @@ pub enum Unanswered {
     /// warpspec declined the spec, or filled its table
     Refused,
     Timeout,
-    /// TLC rejected the spec or crashed
+    /// TLC exited without a recognizable answer or crashed
     Tlc,
     /// A backend, mode or operation explicitly unsupported for this spec
     Backend,
@@ -83,7 +83,7 @@ impl Outcome {
             Outcome::Postcondition => "postcondition",
             Outcome::EvalError(_) => "eval_error",
             Outcome::Fault => "fault",
-            Outcome::Rejected => "rejected",
+            Outcome::Rejected(_) => "rejected",
             Outcome::Unanswered(u) => match u {
                 Unanswered::Encoding => "encoding",
                 Unanswered::InitEncoding => "encoding_init",
@@ -96,7 +96,7 @@ impl Outcome {
     }
 
     pub fn answered(&self) -> bool {
-        !matches!(self, Outcome::Unanswered(_) | Outcome::Rejected)
+        !matches!(self, Outcome::Unanswered(_))
     }
 
     /// The TLC evaluation exit code, when this outcome is a coded evaluation error
@@ -549,6 +549,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
     let mut plural_temporal = false;
     let mut action_prop_eval_err = false;
     let mut starts = Vec::new();
+    let mut stop = None;
     let mut offset = 0;
     for raw in out.split_inclusive('\n') {
         let line = raw.trim_end_matches(['\r', '\n']);
@@ -570,12 +571,21 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         } else if line.starts_with("Error: Deadlock reached") {
             errors.push(("deadlock".into(), 0, true));
         } else if let Some(c) = STATE.captures(line)
+            && stop.is_none()
             && let Some(last) = errors.last_mut()
         {
             last.1 = last.1.max(c[1].parse().unwrap_or(0));
         }
-        if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) && errors.len() > before {
-            starts.push(offset);
+        if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
+            if errors.len() > before {
+                starts.push(offset);
+                stop = None;
+            } else if line.starts_with("Error: ")
+                && !line.starts_with("Error: The behavior up to this point is:")
+            {
+                // a later evaluation error owns its own trace, even if TLC prints it twice
+                stop.get_or_insert(offset);
+            }
         }
         offset += raw.len();
     }
@@ -585,6 +595,18 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         .map(one_line)
         .unwrap_or_default();
     let outcome = match (mode, code) {
+        // DFID checks assumptions before startWorkers fills the worker array.
+        // TLCSet's Java override can fail inside AbstractChecker.setAllValues
+        // without evaluating the assumption to a TLA+ result
+        (TlcMode::Dfid(_), Some(10))
+            if first_error.starts_with("Error: Evaluating assumption ")
+                && out.lines().any(|line| {
+                    line.starts_with("Cannot invoke \"tlc2.tool.IWorker.")
+                        && line.ends_with("because \"this.workers[i]\" is null")
+                }) =>
+        {
+            Outcome::Unanswered(Unanswered::Tlc)
+        }
         // `-dfid` does not support liveness checking in TLC (tlaplus#548)
         (_, Some(255)) if out.contains("does not support checking liveness properties") => {
             Outcome::Unanswered(Unanswered::Tlc)
@@ -616,6 +638,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
                 }
             }
         }
+        (_, Some(code @ (150 | 151))) if !first_error.is_empty() => Outcome::Rejected(code as u8),
         (_, Some(code @ (14 | 75..=77))) => Outcome::EvalError(Some(code as u8)),
         // a standard module's error (`SubSeq` out of range, `\div` by zero), unless the JVM
         // itself failed or exhausted memory/stack
@@ -664,13 +687,23 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
     }
     if matches!(mode, TlcMode::Continue | TlcMode::ContinueDeadlock) {
         // a tied finite property needs its own TLC prefix, not the first failure's
-        starts.push(out.len());
+        let fatal = matches!(run.outcome, Outcome::EvalError(_)) && !errors.is_empty();
+        starts.push(if fatal {
+            stop.unwrap_or(out.len())
+        } else {
+            out.len()
+        });
         for ((name, _, _), range) in errors.iter().zip(starts.windows(2)) {
             run.continued_traces
                 .entry(name.clone())
                 .or_insert_with(|| Evidence::tlc(&out[range[0]..range[1]], code));
         }
-        if run.outcome == Outcome::Deadlock {
+        if fatal {
+            run.before_stop = Some(errors.iter().map(|(name, _, _)| name.clone()).collect());
+            run.evidence = Evidence::tlc(&out[stop.unwrap_or(out.len())..], code);
+            run.trace = Some(run.evidence.trace_len() as u64).filter(|&n| n > 0);
+            run.finite_trace = run.trace.is_some();
+        } else if run.outcome == Outcome::Deadlock {
             run.before_stop = Some(
                 errors
                     .iter()
@@ -850,7 +883,6 @@ fn parse_compatibility(stdout: &str, stderr: &str, code: Option<i32>, mode: TlcM
     if matches!(run.outcome, Outcome::Unanswered(_)) {
         let message = run.detail.strip_prefix("Error: ").unwrap_or(&run.detail);
         run.outcome = match code {
-            Some(150 | 151) => Outcome::Rejected,
             Some(1)
                 if sound_runner_refusal(message)
                     || message.starts_with(
@@ -979,6 +1011,9 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             Outcome::Unanswered(Unanswered::Backend)
         }
         "stopped" => match error.kind.as_str() {
+            "spec" | "config" if matches!(report.exit_code, 150 | 151) => {
+                Outcome::Rejected(report.exit_code as u8)
+            }
             "generation" if generator_crashed(&message) => Outcome::Fault,
             "generation" if init_outside_encoding(&message) => {
                 Outcome::Unanswered(Unanswered::InitEncoding)
@@ -993,8 +1028,19 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     // a search reports its backend; any other than the one asked for compares a backend with
     // itself or with nothing. An evaluation error found before any backend ran (Init) names none
     let unbuilt_error = report.result == "error" && report.cpu_backend.is_none();
+    // the compiled pipeline can ask the interpreter to rerun Init for a diagnostic
+    // before a runner exists. Keep the actual backend in the coverage report
+    let init_probe = report.result == "error"
+        && report.exit_code == 75
+        && error.kind == "init_evaluation"
+        && report.cpu_backend.as_deref() == Some("interp")
+        && raw["tier0"]["outcome"] == "checked"
+        && raw["runner"].is_null()
+        && raw["compiled_bfs"].is_null()
+        && raw["stats"].is_null();
     if report.result != "stopped"
         && !unbuilt_error
+        && !init_probe
         && !match backend {
             CpuBackend::Auto => matches!(report.cpu_backend.as_deref(), Some("interp" | "jit")),
             _ => report.cpu_backend.as_deref() == Some(backend.name()),
@@ -1067,6 +1113,14 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     } else {
         Some(run.evidence.trace_len() as u64).filter(|&n| n > 0)
     };
+    if matches!(run.outcome, Outcome::EvalError(_))
+        && run
+            .before_stop
+            .as_ref()
+            .is_some_and(|names| !names.is_empty())
+    {
+        run.finite_trace = run.trace.is_some();
+    }
     if run.trace_check == Some(TraceCheck::Prefix) && run.trace.is_none() {
         return Run::new(Outcome::Fault, "missing finite property trace");
     }
@@ -1076,12 +1130,23 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             let name = match f.kind.as_str() {
                 "invariant" => f.name.unwrap_or_default(),
                 "deadlock" => "deadlock".into(),
-                // an overflow is no verdict TLC could match
-                _ => {
+                // the evaluation error is the terminal verdict, not a false invariant
+                "evaluation"
+                | "init_evaluation"
+                | "next_evaluation"
+                | "composed_evaluation"
+                | "incomplete_successor"
+                | "assert"
+                    if matches!(run.outcome, Outcome::EvalError(_)) =>
+                {
+                    continue;
+                }
+                "encoding_overflow" => {
                     run.outcome = Outcome::Unanswered(Unanswered::Encoding);
                     run.trace_check = None;
                     continue;
                 }
+                _ => return Run::new(Outcome::Fault, "invalid continued violation kind"),
             };
             let e = map.entry(name).or_insert(f.depth);
             *e = (*e).min(f.depth);
@@ -1153,12 +1218,12 @@ mod tests {
     }
 
     #[test]
-    fn seeded_stops_are_not_answers_or_crashes() {
+    fn seeded_rejections_are_distinct_from_refusals_and_crashes() {
         let mode = TlcMode::Walk(Walk::Generate);
         for code in [150, 151] {
             assert_eq!(
                 parse_compatibility("Error: rejected", "", Some(code), mode).outcome,
-                Outcome::Rejected
+                Outcome::Rejected(code as u8)
             );
         }
         for (message, expected) in [
@@ -1313,9 +1378,53 @@ mod tests {
 
         let rejected = "Error: The invariant of Inv1 is equal to FALSE\n";
         assert_eq!(
-            parse_tlc(rejected, Some(150), TlcMode::Bfs).outcome,
+            parse_tlc(rejected, Some(151), TlcMode::Bfs).outcome,
+            Outcome::Rejected(151)
+        );
+    }
+
+    #[test]
+    fn dfid_worker_failure_is_not_an_assumption_verdict() {
+        let assumption =
+            "Error: Evaluating assumption line 4, col 8 to line 4, col 19 of module Fuzz failed.";
+        let failure = format!(
+            "{assumption}\nCannot invoke \"tlc2.tool.IWorker.setLocalValue(int, tlc2.value.IValue)\" because \"this.workers[i]\" is null\n"
+        );
+        assert_eq!(
+            parse_tlc(&failure, Some(10), TlcMode::Dfid(3)).outcome,
             Outcome::Unanswered(Unanswered::Tlc)
         );
+        assert_eq!(
+            parse_tlc(assumption, Some(10), TlcMode::Dfid(3)).outcome,
+            Outcome::Assumption
+        );
+    }
+
+    #[test]
+    fn init_probe_keeps_the_interpreter_as_the_actual_backend() {
+        let mut report = serde_json::json!({
+            "result":"error", "exit_code":75, "cpu_backend":"interp",
+            "tier0":{"outcome":"checked"}, "error":{"kind":"init_evaluation"}
+        });
+        let run = parse_report_value(&report, Some(75), CpuBackend::Rustc);
+        assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
+        assert_eq!(run.backend.as_deref(), Some("interp"));
+        report["stats"] = serde_json::json!({"generated":1,"distinct":1});
+        assert_eq!(
+            parse_report_value(&report, Some(75), CpuBackend::Rustc).outcome,
+            Outcome::Fault
+        );
+    }
+
+    #[test]
+    fn continued_init_failure_is_neither_an_invariant_nor_an_encoding_stop() {
+        let report = serde_json::json!({
+            "result":"error", "exit_code":75, "error":{"kind":"init_evaluation"},
+            "violations":[{"kind":"init_evaluation","depth":0,"name":null}]
+        });
+        let run = parse_report_value(&report, Some(75), CpuBackend::Rustc);
+        assert_eq!(run.outcome, Outcome::EvalError(Some(75)));
+        assert_eq!(run.violations, Some(BTreeMap::new()));
     }
 
     #[test]

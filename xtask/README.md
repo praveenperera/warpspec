@@ -263,6 +263,22 @@ shrinks any module and cfg on which a check fails. The `module-overrides` family
 out and `.github/workflows/fuzztla-nightly.yml` runs each night before a 300-spec campaign.
 See [docs/fuzzing.md](../docs/fuzzing.md#generated-campaigns-fuzz-diff).
 
+The default minimum coverage is 50% per check. For `infinite-compare`, the
+interpreter requires 20% because seven of ten expression forms can require
+unsupported comparisons with infinite sets. For `mixed-failures`, `continue-tlc`
+requires 25% because the compatibility command can refuse searches with
+competing failures. An explicit
+`--min-coverage` applies to all checks. A refused check does not count as a match.
+
+The harness compares module and configuration rejections by exit code. For a
+continued search that stops on an error after invariant violations, it compares
+the prior invariant names and the path to the error. Trace replay permits earlier
+false invariants in the same state only for continued searches.
+When the interpreter diagnoses an initial-state error before a compiled runner
+starts, the report credits the interpreter. A TLC depth-first search that fails
+inside Java while writing an uninitialized worker register has no reference
+verdict. The summary records that failure separately from a false assumption.
+
 ## Crate packaging
 
 `cargo xtask package-check` is a fast static preflight for whether each workspace crate's

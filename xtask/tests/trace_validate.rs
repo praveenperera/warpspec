@@ -953,6 +953,23 @@ ReachesTwo == <>(x = 2)
 }
 
 #[test]
+fn continued_search_reaches_two_failures_in_the_same_state() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low Below3\n");
+    let states = counts(&[0, 1, 2, 3]);
+    let mut report = invariant("Low", &states);
+    report["violations"] = json!(["Low", "Below3"].map(|name| json!({
+        "kind":"invariant", "name":name, "states":1, "depth":4, "trace":steps(&states)
+    })));
+    assert_pass(&c.check(&report));
+    assert_eq!(
+        c.check(&invariant("Below3", &states)).verdict,
+        RowVerdict::Fail
+    );
+    let fatal = Counter::new("INIT Init\nNEXT Next\nINVARIANT Gate Low Below3\n");
+    assert_eq!(fatal.check(&report).verdict, RowVerdict::Fail);
+}
+
+#[test]
 fn checks_every_trace_of_a_continued_search() {
     // with --continue, the trace to Low's first failure passes the state that fails Tiny
     let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low Tiny\n");

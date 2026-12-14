@@ -335,7 +335,11 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
         if !on {
             continue;
         }
-        if line.starts_with(|c: char| c.is_ascii_digit())
+        if line.split_once(' ').is_some_and(|(n, rest)| {
+            n.parse::<u64>().is_ok() && rest.starts_with("states generated,")
+        }) || line.starts_with("Progress(")
+            || line.starts_with("The depth of the complete state graph")
+            || line.starts_with("Checking temporal properties")
             || line.starts_with("Finished")
             || line.starts_with("Model checking completed.")
         {
@@ -363,7 +367,9 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
                 st.vars.insert(name.to_string(), value.to_string());
                 last = Some(name.to_string());
             }
-        } else if let (Some(st), Some(var)) = (states.last_mut(), &last) {
+        } else if line.starts_with(char::is_whitespace)
+            && let (Some(st), Some(var)) = (states.last_mut(), &last)
+        {
             // TLC wraps a long value onto more lines
             if let Some(val) = st.vars.get_mut(var) {
                 val.push(' ');
@@ -468,6 +474,33 @@ pub fn canon_tla(text: &str) -> String {
             let atom = &self.text[start..j.min(self.bytes.len())];
             self.i = j.min(self.bytes.len());
             self.skip();
+            if self.starts_with("..")
+                && let Ok(lo) = atom.parse::<i64>()
+            {
+                self.i += 2;
+                self.skip();
+                let upper = self.i;
+                if self.starts_with("-") {
+                    self.i += 1;
+                }
+                while self.bytes.get(self.i).is_some_and(u8::is_ascii_digit) {
+                    self.i += 1;
+                }
+                let raw = &self.text[start..self.i];
+                let Ok(hi) = self.text[upper..self.i].parse::<i64>() else {
+                    return raw.to_owned();
+                };
+                if lo > hi {
+                    return "{}".into();
+                }
+                if lo.abs_diff(hi) >= 256 {
+                    return raw.to_owned();
+                }
+                // explicit sets use lexical order, including for negative and multi-digit values
+                let mut members: Vec<_> = (lo..=hi).map(|n| n.to_string()).collect();
+                members.sort();
+                return format!("{{{}}}", members.join(", "));
+            }
             for arrow in ["|->", ":>"] {
                 if self.starts_with(arrow) {
                     self.i += arrow.len();
@@ -899,6 +932,39 @@ pub fn trace_check(root: &Path, opts: &TraceOpts) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_bounded_intervals_as_sets() {
+        assert_eq!(
+            canon_tla("<<{1, 2}, 0..2, 0..0, 3..2>>"),
+            "<<{1, 2}, {0, 1, 2}, {0}, {}>>"
+        );
+        assert_eq!(canon_tla("-2 .. 0"), canon_tla("{0, -2, -1}"));
+        assert_eq!(canon_tla("9..11"), canon_tla("{9, 10, 11}"));
+        assert_eq!(canon_tla("<<1..1000000>>"), "<<1..1000000>>");
+        assert_ne!(canon_tla("0..2"), canon_tla("{0, 2}"));
+    }
+
+    #[test]
+    fn print_between_states_does_not_end_the_trace() {
+        for end in [
+            "3 states generated, 3 distinct states found",
+            "Error: Deadlock reached.",
+            "Finished in 01s",
+        ] {
+            let log = format!(
+                "Error: The behavior up to this point is:\nState 1: <Init>\nx = 0\n\nState 2: <Next>\nx = 1\n1\nState 3: <Next>\nx = 2\n\n{end}\nState 4: <Other>\nx = 3\n"
+            );
+            let trace = parse_tlc_trace(&log);
+            assert_eq!(
+                trace
+                    .iter()
+                    .map(|s| s.vars["x"].as_str())
+                    .collect::<Vec<_>>(),
+                ["0", "1", "2"]
+            );
+        }
+    }
 
     #[test]
     fn parses_tlc_initial_state_violation() {

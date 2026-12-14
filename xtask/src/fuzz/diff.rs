@@ -19,7 +19,7 @@
 //! one of the adversarial families in [`super::templates`], which minimize as text.
 //!
 //! A report naming a different backend from the one requested is a fault. A run with no answer (an encoding stop, a
-//! refusal, a timeout, a spec TLC rejects, a model the zero-rustc backend cannot lower) leaves
+//! refusal, a timeout, a model the zero-rustc backend cannot lower) leaves
 //! its check uncompared. A warpspec fault is always a mismatch,
 //! and so is a stop on an initial value outside the encoding warpspec inferred where TLC gave
 //! a verdict: Init produced that value, so the inference is wrong.
@@ -625,15 +625,6 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             )],
         };
     }
-    if ws.outcome == Outcome::Rejected && reference.outcome.answered() {
-        return CheckResult::Mismatch {
-            mismatches: vec![mismatch(
-                Field::Verdict,
-                reference.outcome.to_string(),
-                ws.detail.clone(),
-            )],
-        };
-    }
     if let Outcome::Unanswered(why) = ws.outcome {
         return unanswered(why, ws);
     }
@@ -653,7 +644,12 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     // a -continue run searches every reachable state past its violations, so its counts compare
     // even when the verdicts differ, unless an error stopped it, as one evaluating Init does
     // before any state is counted
-    let stopped = |r: &Run| matches!(r.outcome, Outcome::EvalError(_) | Outcome::Assumption);
+    let stopped = |r: &Run| {
+        matches!(
+            r.outcome,
+            Outcome::EvalError(_) | Outcome::Assumption | Outcome::Rejected(_)
+        )
+    };
     let full_search = (rules.violations && !stopped(reference) && !stopped(ws))
         || (same
             && (matches!(reference.outcome, Outcome::Pass | Outcome::Postcondition)
@@ -715,8 +711,8 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
                 format!("{:?}", ws.evidence.postcondition_failure),
             ));
         }
-        if let (Outcome::EvalError(Some(a)), Outcome::EvalError(Some(b))) =
-            (&reference.outcome, &ws.outcome)
+        if let (Outcome::EvalError(Some(a)), Outcome::EvalError(Some(b)))
+        | (Outcome::Rejected(a), Outcome::Rejected(b)) = (&reference.outcome, &ws.outcome)
             && a != b
         {
             out.push(mismatch(Field::ExitCode, a.to_string(), b.to_string()));
@@ -741,7 +737,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
                 format!("finite: {}", reference.finite_trace),
                 format!("finite: {}", ws.finite_trace),
             ));
-        } else if (rules.trace || (rules.violations && reference.outcome == Outcome::Deadlock))
+        } else if (rules.trace || (rules.violations && reference.before_stop.is_some()))
             && reference.finite_trace
             && !walk
         {
@@ -757,15 +753,23 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     }
     // a run stopped before its search lists no violations, as TLC's lists none
     let listed = |r: &Run| r.violations.clone().unwrap_or_default();
-    if check == Check::ContinueDeadlock && reference.outcome == Outcome::Deadlock {
-        if reference.before_stop != ws.before_stop {
-            out.push(mismatch(
-                Field::Violations,
-                format!("{:?}", reference.before_stop),
-                format!("{:?}", ws.before_stop),
-            ));
-        }
-    } else if rules.violations && listed(reference) != listed(ws) {
+    if rules.violations
+        && (reference.before_stop.is_some()
+            || ws
+                .before_stop
+                .as_ref()
+                .is_some_and(|names| !names.is_empty()))
+        && reference.before_stop != ws.before_stop
+    {
+        out.push(mismatch(
+            Field::Violations,
+            format!("{:?}", reference.before_stop),
+            format!("{:?}", ws.before_stop),
+        ));
+    }
+    // the compatibility command prints the earlier traces too, so their depths must match
+    let native_stop = check != Check::ContinueTlc && reference.before_stop.is_some();
+    if rules.violations && !native_stop && listed(reference) != listed(ws) {
         out.push(mismatch(
             Field::Violations,
             format!("{:?}", reference.violations),
@@ -858,7 +862,7 @@ pub struct DiffArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
     pub min_compared: u64,
     /// The smallest share, in percent, of the specs a mandatory check ran on that it must
-    /// compare (default 25 for mixed-failures continue-tlc, 50 otherwise)
+    /// compare (default 25 for mixed-failures continue-tlc, 20 for infinite-compare interp, 50 otherwise)
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
     pub min_coverage: Option<u8>,
     /// Checks whose coverage is reported but not enforced. Every other selected check the
@@ -874,26 +878,28 @@ impl DiffArgs {
                 min_compared: self.min_compared,
                 min_coverage_pct: self.min_coverage.unwrap_or(50),
             },
-            mixed_continuation: self.template == Template::MixedFailures
-                && self.min_coverage.is_none(),
+            defaults_for: self.min_coverage.is_none().then_some(self.template),
         }
     }
 }
 
 struct Thresholds {
     standard: Threshold,
-    mixed_continuation: bool,
+    defaults_for: Option<Template>,
 }
 
 impl Thresholds {
     fn for_check(&self, check: Check) -> Threshold {
-        if self.mixed_continuation && check == Check::ContinueTlc {
-            Threshold {
-                min_coverage_pct: 25,
-                ..self.standard
-            }
-        } else {
-            self.standard
+        let min_coverage_pct = match (self.defaults_for, check) {
+            (Some(Template::MixedFailures), Check::ContinueTlc) => 25,
+            // seven of ten forms can require a comparison the interpreter refuses
+            // between a finite set and Nat, Int or Seq(Nat)
+            (Some(Template::InfiniteCompare), Check::Interp) => 20,
+            _ => return self.standard,
+        };
+        Threshold {
+            min_coverage_pct,
+            ..self.standard
         }
     }
 }
@@ -2199,6 +2205,99 @@ mod tests {
     }
 
     #[test]
+    fn continued_error_compares_the_fatal_path_and_prior_failures() {
+        use crate::fuzz::oracle::{parse_tlc, parse_warpspec};
+
+        let reference = parse_tlc(
+            "Error: Invariant Inv is violated by the initial state:\nx = 0\n\n\
+             Error: Overflow when computing 100000*100000\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\nState 3: <Next>\nx = 2\n",
+            Some(255),
+            TlcMode::Continue,
+        );
+        assert_eq!(reference.trace, Some(3));
+        let report = json!({
+            "result":"error","exit_code":255,"cpu_backend":"rustc",
+            "error":{"kind":"int_overflow"},
+            "compiled_bfs":{"generated":3,"distinct":3,"depth":3},
+            "invariants_before_stop":["Inv"],
+            "trace":[{"tla":{"x":"0"}},{"tla":{"x":"1"}},{"tla":{"x":"2"}}]
+        });
+        let check = |report: &serde_json::Value| {
+            let ws = parse_warpspec(&report.to_string(), Some(255), CpuBackend::Rustc);
+            compare(
+                Check::Continue,
+                &Rules::for_check(Check::Continue),
+                &reference,
+                &ws,
+            )
+        };
+        assert_eq!(check(&report), CheckResult::Agree);
+        for (path, value, field) in [
+            (
+                "/invariants_before_stop",
+                json!(["Other"]),
+                Field::Violations,
+            ),
+            ("/trace/1/tla/x", json!("7"), Field::Trace),
+            ("/trace", json!(null), Field::Trace),
+        ] {
+            let mut broken = report.clone();
+            *broken.pointer_mut(path).unwrap() = value;
+            let CheckResult::Mismatch { mismatches } = check(&broken) else {
+                panic!("accepted {path}")
+            };
+            assert_eq!(mismatches[0].field, field);
+        }
+    }
+
+    #[test]
+    fn startup_rejections_compare_by_exit_code_and_crashes_still_fail() {
+        use crate::fuzz::oracle::{parse_tlc_streams, parse_warpspec};
+
+        for message in [
+            "The invariant of Inv is equal to FALSE",
+            "The operator Number, which equals 2,\ncannot be used as a spec",
+        ] {
+            let reference =
+                parse_tlc_streams("", &format!("Error: {message}"), Some(151), TlcMode::Bfs);
+            assert_eq!(reference.outcome, Outcome::Rejected(151));
+            let check = |kind: &str, code| {
+                let report = json!({"result":"stopped","exit_code":code,"error":{"kind":kind,"message":message}});
+                let ws = parse_warpspec(&report.to_string(), Some(code), CpuBackend::Rustc);
+                compare(Check::Bfs, &Rules::for_check(Check::Bfs), &reference, &ws)
+            };
+            assert_eq!(check("config", 151), CheckResult::Agree);
+            assert_eq!(check("spec", 150).terminal(), Terminal::Mismatched);
+            assert_eq!(check("runner", 1).terminal(), Terminal::Mismatched);
+        }
+    }
+
+    #[test]
+    fn continued_invariant_evaluation_is_an_answer() {
+        use crate::fuzz::oracle::{parse_tlc, parse_warpspec};
+
+        let reference = parse_tlc(
+            "Error: The second argument of \\div is 0.",
+            Some(75),
+            TlcMode::Continue,
+        );
+        let report = json!({"result":"error","exit_code":75,"error":{"kind":"evaluation"},
+            "violations":[{"kind":"evaluation","name":"Inv","depth":1}]});
+        let ws = parse_warpspec(&report.to_string(), Some(75), CpuBackend::Rustc);
+        assert_eq!(ws.outcome, Outcome::EvalError(Some(75)));
+        assert_eq!(
+            compare(
+                Check::Continue,
+                &Rules::for_check(Check::Continue),
+                &reference,
+                &ws
+            ),
+            CheckResult::Agree
+        );
+    }
+
+    #[test]
     fn continue_compares_no_counts_of_a_search_init_stopped() {
         // TLC counts no state of an Init it fails to evaluate and lists no violations; warpspec
         // stops before its search and reports neither
@@ -2367,25 +2466,32 @@ mod tests {
                 min_compared: 1,
                 min_coverage_pct: 50,
             },
-            mixed_continuation: false,
+            defaults_for: None,
         }
     }
 
     #[test]
-    fn mixed_continuation_alone_has_a_lower_default() {
-        let policy = Thresholds {
-            mixed_continuation: true,
-            ..threshold()
-        };
-        assert_eq!(policy.for_check(Check::ContinueTlc).min_coverage_pct, 25);
-        for check in [Check::Bfs, Check::Jit, Check::Interp, Check::ColdAuto] {
-            assert_eq!(policy.for_check(check).min_coverage_pct, 50);
+    fn coverage_exceptions_apply_only_to_the_named_pair_and_default() {
+        for (template, exception, pct) in [
+            (Template::MixedFailures, Check::ContinueTlc, 25),
+            (Template::InfiniteCompare, Check::Interp, 20),
+            (Template::SetQuantifier, Check::Continue, 50),
+        ] {
+            let policy = Thresholds {
+                defaults_for: Some(template),
+                ..threshold()
+            };
+            for check in Check::all() {
+                let expected = if check == exception { pct } else { 50 };
+                assert_eq!(policy.for_check(check).min_coverage_pct, expected);
+                assert_eq!(threshold().for_check(check).min_coverage_pct, 50);
+            }
         }
     }
 
     #[test]
     fn compatibility_rejection_needs_a_reference_for_a_mismatch() {
-        let ws = run(Outcome::Rejected, None, None);
+        let ws = run(Outcome::Rejected(151), None, None);
         let check = Check::ContinueTlc;
         let compare_with = |outcome| {
             compare(
