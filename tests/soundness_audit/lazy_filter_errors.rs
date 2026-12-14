@@ -521,8 +521,12 @@ TypeOK == s \subseteq (0..4) \X (0..4) /\ n \in 0..4 /\ t \in 0..4
 #[test]
 fn filter_errors_follow_the_enumerating_operation() {
     let union = format!(r"{DIV} \cup {{<<n, 1>>}}");
+    let outer = format!(r"UNION {{{DIV}, {{<<n, 1>>}}}}");
+    let later = DIV.replace("> 0", "< 0");
+    let later_union = format!(r"{later} \cup {{<<n, 1>>}}");
     for (set, op, exit) in [
         (DIV, r"\E q \in SUBSET s' : t' = 0", 75),
+        (DIV, r"t' = Cardinality(s')", 255),
         (DIV, r"s' \subseteq s' /\ t' = 0", 75),
         (DIV, r"\E q \in s' : t' = 0", 255),
         (DIV, r"(\A q \in s' : TRUE) /\ t' = 0", 255),
@@ -530,6 +534,16 @@ fn filter_errors_follow_the_enumerating_operation() {
         // the singleton gives TLC a first tuple before the predicate fails
         (DIV, r"\E q \in s' \X {1} : t' = 0", 75),
         (&union, r"\E q \in s' \X {1} : t' = 0", 255),
+        (&later, r"\E q \in s' \X {1} : t' = 0", 255),
+        (&later_union, r"\E q \in s' \X {1} : t' = 0", 255),
+        (&union, r"t' = Cardinality(s')", 75),
+        (&union, r"\E q \in s' : t' = 0", 255),
+        (&union, r"(\A q \in s' : TRUE) /\ t' = 0", 255),
+        (&union, r"t' = CHOOSE q \in s' : TRUE", 255),
+        (&union, r"\E q \in SUBSET s' : t' = 0", 75),
+        (&union, r"s' \subseteq s' /\ t' = 0", 75),
+        (&outer, r"\E q \in s' : t' = 0", 75),
+        (&union, r"s' \in SUBSET ((0..4) \X (0..4)) /\ t' = 0", 75),
     ] {
         let tla = module(&format!(r"n' = 1 /\ s' = {set} /\ {op}"));
         for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -552,6 +566,182 @@ fn filter_errors_follow_the_enumerating_operation() {
                     }),
                     "{op} {at}: {v}"
                 );
+            }
+        }
+    }
+}
+
+/// TLC reuses the objects built before the failing action, including a set
+/// that VIEW left unlisted. Their operations rethrow the predicate exception
+#[test]
+fn constants_and_predecessor_sets_have_no_replay_source() {
+    for (set, op) in [
+        ("SUBSET F", r"\E q \in @ : TRUE"),
+        ("F", r"@ \subseteq @"),
+        (r"F \X {1}", r"\E q \in @ : TRUE"),
+        (r"F \X {1}", r"@ \subseteq @"),
+        ("SUBSET F", r"@ \subseteq @"),
+        (r"F \cup {<<0,1>>}", "Cardinality(@) = 1"),
+        (r"SUBSET ((0..4) \X (0..4))", r"(F \cup {<<0,1>>}) \in @"),
+    ] {
+        for carried in [false, true] {
+            let body = if carried {
+                let op = op.replace('@', "s");
+                format!(
+                    r"VARIABLES n, s
+View == n
+Init == n = 0 /\ s = {set}
+Next == n = 0 /\ n' = 1 /\ s' = s /\ {op}"
+                )
+            } else {
+                let op = op.replace('@', "C");
+                format!(
+                    r"VARIABLE n
+C == {set}
+Init == n = 0
+Next == n = 0 /\ n' = 1 /\ {op}"
+                )
+            };
+            let tla = format!(
+                r"---- MODULE M ----
+EXTENDS Integers, FiniteSets, TLC
+F == {{p \in (0..1) \X (0..1) : 6 \div p[1] > 0}}
+{body}
+====
+"
+            );
+            for backend in BACKENDS.into_iter().chain(["interp"]) {
+                for (mode, (code, v)) in
+                    crate::support::check_modes(&tla, &cfg(carried), &[], backend)
+                {
+                    let at = format!("{tla} {mode}: {v}");
+                    if matches!(backend, "jit" | "rustc") {
+                        assert_eq!(code, Some(1), "{at}");
+                        assert_eq!(v["result"], "stopped", "{at}");
+                        assert_eq!(v["stats"], Value::Null, "{at}");
+                        assert_eq!(v["violation"], Value::Null, "{at}");
+                    } else {
+                        assert_eq!(code, Some(255), "{at}");
+                        assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                        assert_eq!(stopped_counts(&v), (1, 1, 1), "{at}");
+                        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}");
+                        assert_eq!(v["trace"][0]["tla"]["n"], "0", "{at}");
+                        assert_eq!(v["trace"][0]["tla"]["s"].is_string(), carried, "{at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// TLC cannot cache an outer enumeration whose normalization compares the
+/// failing filter. A state variable is normalized even when VIEW omits it
+#[test]
+fn sorting_an_outer_union_fails_where_tlc_builds_it() {
+    for (carried, body) in [
+        (
+            false,
+            r"VARIABLE n
+C == UNION {F, {<<0,1>>}}
+Init == n = 0
+Next == n = 0 /\ n' = 1 /\ \E q \in C : TRUE",
+        ),
+        (
+            true,
+            r"VARIABLES n, s
+View == n
+Init == n = 0 /\ s = UNION {F, {<<0,1>>}}
+Next == n = 0 /\ n' = 1 /\ s' = s /\ \E q \in s : TRUE",
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Integers, FiniteSets, TLC
+F == {{p \in (0..1) \X (0..1) : 6 \div p[1] > 0}}
+{body}
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg(carried), &[], backend) {
+                if matches!(backend, "jit" | "rustc") {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert_eq!(v["stats"], Value::Null, "{at}: {v}");
+                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{at}: {v}");
+                if carried {
+                    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                    assert_eq!(v["stopped_bfs"]["generated"], 1, "{at}: {v}");
+                    assert_eq!(v["stopped_bfs"]["distinct"], 0, "{at}: {v}");
+                    assert_eq!(v["trace"], Value::Null, "{at}: {v}");
+                } else {
+                    assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+                    assert_eq!(stopped_counts(&v), (1, 1, 1), "{at}: {v}");
+                    assert_eq!(
+                        v["trace"][0]["tla"],
+                        serde_json::json!({"n":"0"}),
+                        "{at}: {v}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A nested Nat test throws the same EvalException as a predicate that divides by zero
+#[test]
+fn only_a_new_composite_wraps_a_module_membership_error() {
+    for (set, candidate) in [
+        (r"Nat \X {1}", "<<TRUE,1>>"),
+        (r"Nat \cup Int", "TRUE"),
+        ("UNION {Nat}", "TRUE"),
+        ("SUBSET Nat", "{TRUE}"),
+        ("[{1} -> Nat]", "<<TRUE>>"),
+        ("[a : Nat]", "[a |-> TRUE]"),
+    ] {
+        for cached in [false, true] {
+            let rhs = if cached {
+                "C".to_owned()
+            } else {
+                format!("({set})")
+            };
+            let tla = format!(
+                r"---- MODULE M ----
+EXTENDS Integers, FiniteSets, TLC
+VARIABLE n
+C == {set}
+Init == n = 0
+Next == n = 0 /\ n' = 1 /\ {candidate} \in {rhs}
+====
+"
+            );
+            for backend in BACKENDS.into_iter().chain(["interp"]) {
+                for (mode, (code, v)) in
+                    crate::support::check_modes(&tla, &cfg(false), &[], backend)
+                {
+                    let at = format!("{tla} {mode}: {v}");
+                    if matches!(backend, "jit" | "rustc") && cached && code == Some(1) {
+                        assert_eq!(v["result"], "stopped", "{at}");
+                        assert_eq!(v["stats"], Value::Null, "{at}");
+                        assert_eq!(v["violation"], Value::Null, "{at}");
+                        assert_eq!(v["trace"], Value::Null, "{at}");
+                        continue;
+                    }
+                    assert_eq!(code, Some(if cached { 255 } else { 75 }), "{at}");
+                    assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                    let counts = if v["compiled_bfs"].is_object() {
+                        &v["compiled_bfs"]
+                    } else {
+                        &v["stopped_bfs"]
+                    };
+                    assert_eq!(counts["generated"], 1, "{at}");
+                    assert_eq!(counts["distinct"], 1, "{at}");
+                    assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}");
+                    assert_eq!(v["trace"][0]["tla"], serde_json::json!({"n":"0"}), "{at}");
+                }
             }
         }
     }

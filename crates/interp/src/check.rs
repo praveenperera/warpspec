@@ -4614,7 +4614,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let kept = match self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
             InModel::Kept => {
                 for v in t.iter() {
-                    if let Some(err) = value::unsorted_error(v, self.m.budget()) {
+                    if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
                         return Ok(Initial::Unprintable(err.to_string()));
                     }
                 }
@@ -4872,7 +4872,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     };
                     if kept {
                         for v in t.iter() {
-                            if let Some(err) = value::unsorted_error(v, this.m.budget()) {
+                            if let Some(err) = value::unprintable_initial(v, this.m.budget()) {
                                 *pass2_stop = Some(Pass2::Unprintable(err.to_string()));
                                 return Ok(false);
                             }

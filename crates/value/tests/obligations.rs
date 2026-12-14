@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use warpspec_value::LazySet;
 
 use warpspec_value::{
     Budget, Carried, DeferredFault, Evidence, Fault, FaultClass, Interner, Lazy, Obligation,
@@ -33,7 +33,7 @@ fn set(xs: &[i64]) -> Value {
 }
 
 fn lazy(l: Lazy) -> Value {
-    Value::Lazy(Rc::new(l))
+    Value::Lazy(LazySet::new(l))
 }
 
 /// One obligation of each kind, each about its own site.

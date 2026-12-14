@@ -2672,7 +2672,7 @@ impl CV {
         interner: &warpspec_sema::Interner,
         budget: warpspec_value::Budget<'_>,
     ) -> warpspec_value::R<warpspec_value::Value> {
-        use std::rc::Rc;
+        use warpspec_value::LazySet;
         use warpspec_value::{Dom, Lazy, Value};
         match self {
             CV::Bool(b) => Ok(Value::Bool(*b)),
@@ -2708,18 +2708,18 @@ impl CV {
                 Value::set(out, budget, false)
             }
             CV::Sym(sym) => match &**sym {
-                Sym::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
-                Sym::Int => Ok(Value::Lazy(Rc::new(Lazy::Int))),
-                Sym::Str => Ok(Value::Lazy(Rc::new(Lazy::Strings))),
-                Sym::Interval(lo, hi) => Ok(Value::Lazy(Rc::new(Lazy::Interval(*lo, *hi)))),
-                Sym::Seq(s) => Ok(Value::Lazy(Rc::new(Lazy::Seq(
+                Sym::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
+                Sym::Int => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
+                Sym::Str => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
+                Sym::Interval(lo, hi) => Ok(Value::Lazy(LazySet::new(Lazy::Interval(*lo, *hi)))),
+                Sym::Seq(s) => Ok(Value::Lazy(LazySet::new(Lazy::Seq(
                     s.to_value(interner, budget)?,
                 )))),
-                Sym::FuncSet(d, r) => Ok(Value::Lazy(Rc::new(Lazy::FunSet(
+                Sym::FuncSet(d, r) => Ok(Value::Lazy(LazySet::new(Lazy::FunSet(
                     d.to_value(interner, budget)?,
                     r.to_value(interner, budget)?,
                 )))),
-                Sym::Subset(b) => Ok(Value::Lazy(Rc::new(Lazy::Subset(
+                Sym::Subset(b) => Ok(Value::Lazy(LazySet::new(Lazy::Subset(
                     b.to_value(interner, budget)?,
                 )))),
                 Sym::RecSet(fs) => {
@@ -2728,14 +2728,14 @@ impl CV {
                         out.push((interner.atom(k), v.to_value(interner, budget)?));
                     }
                     out.sort_by(|a, b| a.0.cmp(&b.0));
-                    Ok(Value::Lazy(Rc::new(Lazy::RecSet(out))))
+                    Ok(Value::Lazy(LazySet::new(Lazy::RecSet(out))))
                 }
                 Sym::Product(ps) => {
                     let mut out = Vec::with_capacity(ps.len());
                     for p in ps {
                         out.push(p.to_value(interner, budget)?);
                     }
-                    Ok(Value::Lazy(Rc::new(Lazy::Product(out))))
+                    Ok(Value::Lazy(LazySet::new(Lazy::Product(out))))
                 }
                 Sym::Cup(parts) => {
                     let mut it = parts.iter();
@@ -2745,11 +2745,11 @@ impl CV {
                     let mut acc = first.to_value(interner, budget)?;
                     for p in it {
                         let rhs = p.to_value(interner, budget)?;
-                        acc = Value::Lazy(Rc::new(Lazy::cup(acc, rhs)));
+                        acc = Value::Lazy(LazySet::new(Lazy::cup(acc, rhs)));
                     }
                     Ok(acc)
                 }
-                Sym::Diff(a, b) => Ok(Value::Lazy(Rc::new(Lazy::Diff(
+                Sym::Diff(a, b) => Ok(Value::Lazy(LazySet::new(Lazy::Diff(
                     a.to_value(interner, budget)?,
                     b.to_value(interner, budget)?,
                 )))),

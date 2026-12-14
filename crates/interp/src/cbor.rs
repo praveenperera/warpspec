@@ -10,14 +10,14 @@ pub(crate) fn encode(v: &Value, op: &str, budget: Budget<'_>) -> R<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use warpspec_value::LazySet;
 
     use super::*;
     use crate::value::Items;
     use warpspec_value::{Atom, Dom, Fault, Interner, Lazy, cbor::MAX_DEPTH};
 
     fn lazy(l: Lazy) -> Value {
-        Value::Lazy(Rc::new(l))
+        Value::Lazy(LazySet::new(l))
     }
 
     /// Builds values with one interner, as decoding them does

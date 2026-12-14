@@ -2,7 +2,7 @@
 //! TLC ordering, equality, membership, and lazy-set semantics across identical `UniqueString`
 //! intern orders.
 
-use std::rc::Rc;
+use warpspec_value::LazySet;
 
 use warpspec_intern::gm::{self, Lazy as InternLazy};
 use warpspec_intern::{DynVal, InternArena, NameOrder};
@@ -145,21 +145,23 @@ fn lazy_set_membership_matches_intern_arena() {
     let fb = arena.str_id("b").unwrap().raw();
 
     let lazy_sets: Vec<(Value, InternLazy)> = vec![
-        (Value::Lazy(Rc::new(Lazy::Int)), InternLazy::Int),
-        (Value::Lazy(Rc::new(Lazy::Nat)), InternLazy::Nat),
-        (Value::Lazy(Rc::new(Lazy::Strings)), InternLazy::Str),
+        (Value::Lazy(LazySet::new(Lazy::Int)), InternLazy::Int),
+        (Value::Lazy(LazySet::new(Lazy::Nat)), InternLazy::Nat),
+        (Value::Lazy(LazySet::new(Lazy::Strings)), InternLazy::Str),
         (
-            Value::Lazy(Rc::new(Lazy::Subset(fin_v.clone()))),
+            Value::Lazy(LazySet::new(Lazy::Subset(fin_v.clone()))),
             InternLazy::Subset(Box::new(InternLazy::Fin(fin_h.raw()))),
         ),
         (
-            Value::Lazy(Rc::new(Lazy::Seq(Value::Lazy(Rc::new(Lazy::Nat))))),
+            Value::Lazy(LazySet::new(Lazy::Seq(Value::Lazy(LazySet::new(
+                Lazy::Nat,
+            ))))),
             InternLazy::Seq(Box::new(InternLazy::Nat)),
         ),
         (
-            Value::Lazy(Rc::new(Lazy::FunSet(
+            Value::Lazy(LazySet::new(Lazy::FunSet(
                 fin_v.clone(),
-                Value::Lazy(Rc::new(Lazy::Nat)),
+                Value::Lazy(LazySet::new(Lazy::Nat)),
             ))),
             InternLazy::FuncSet(
                 Box::new(InternLazy::Fin(fin_h.raw())),
@@ -167,9 +169,9 @@ fn lazy_set_membership_matches_intern_arena() {
             ),
         ),
         (
-            Value::Lazy(Rc::new(Lazy::RecSet(vec![
+            Value::Lazy(LazySet::new(Lazy::RecSet(vec![
                 (interner.atom("a"), fin_v.clone()),
-                (interner.atom("b"), Value::Lazy(Rc::new(Lazy::Nat))),
+                (interner.atom("b"), Value::Lazy(LazySet::new(Lazy::Nat))),
             ]))),
             InternLazy::RecSet(vec![
                 (fa, InternLazy::Fin(fin_h.raw())),
@@ -177,16 +179,16 @@ fn lazy_set_membership_matches_intern_arena() {
             ]),
         ),
         (
-            Value::Lazy(Rc::new(Lazy::Product(vec![
+            Value::Lazy(LazySet::new(Lazy::Product(vec![
                 fin_v.clone(),
-                Value::Lazy(Rc::new(Lazy::Nat)),
+                Value::Lazy(LazySet::new(Lazy::Nat)),
             ]))),
             InternLazy::Product(vec![InternLazy::Fin(fin_h.raw()), InternLazy::Nat]),
         ),
         (
-            Value::Lazy(Rc::new(Lazy::cup(
-                Value::Lazy(Rc::new(Lazy::Nat)),
-                Value::Lazy(Rc::new(Lazy::Strings)),
+            Value::Lazy(LazySet::new(Lazy::cup(
+                Value::Lazy(LazySet::new(Lazy::Nat)),
+                Value::Lazy(LazySet::new(Lazy::Strings)),
             ))),
             InternLazy::Cup(Box::new(InternLazy::Nat), Box::new(InternLazy::Str)),
         ),

@@ -25554,6 +25554,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// deep recursion
     fn ev_prefix(&self, cx: &mut Cx, env: &Env<'a>, op: &str, x: &'a Ast) -> R<V> {
         use V::C;
+        if op == "DOMAIN" && self.is_io_env(env, x) {
+            cx.lazy_dom = None;
+            cx.fn_origins = OriginTree::default();
+            return self
+                .with_effects(|b| b.env_domain())
+                .ok_or(crate::cv::Fault::EffectRequired)?
+                .map(C);
+        }
         if op == "DOMAIN"
             && let Some((d, _)) = self.picked_domain(cx, env, x, None)?
         {
@@ -26925,17 +26933,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.ev_apply(cx, env, f, args)
     }
 
+    fn is_io_env(&self, env: &Env<'a>, e: &Ast) -> bool {
+        matches!(e, Ast::Ident(n)
+            if matches!(self.global_def(env, n), Some(Ast::Apply(op, args))
+                if op == crate::bundled::JAVA_OVERRIDE
+                    && matches!(args.as_slice(), [Ast::Str(id)] if id == "IOUtils!IOEnv")))
+    }
+
     /// A record field `r.f`
     #[inline(never)]
     fn ev_field(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         let Ast::Field(r, f) = e else { unreachable!() };
         // a projection does not need to print the whole environment as a record
-        if let Ast::Ident(n) = &**r
-            && let Some(Ast::Apply(op, args)) = self.global_def(env, n)
-            && op == crate::bundled::JAVA_OVERRIDE
-            && let [Ast::Str(id)] = args.as_slice()
-            && id == "IOUtils!IOEnv"
-        {
+        if self.is_io_env(env, r) {
             cx.lazy_dom = None;
             cx.fn_origins = OriginTree::default();
             return self
@@ -30318,7 +30328,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // TLC evaluates `a`, then `s1`, then `s2` before testing membership
         let x = self.ev(cx, env, a)?;
         let side = self.eval_cup_side(cx, (s1, &senv), (s2, &senv))?;
-        self.mem_union_side(cx, &x, &side).map(Some)
+        self.test_membership(cx, env, s, |cx| self.mem_union_side(cx, &x, &side))
+            .map(Some)
     }
 
     /// The operands of the union `s` is, written in place or named by definitions, LETs and
@@ -31319,6 +31330,36 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(r)
     }
 
+    /// Stage the member test after both operands have been evaluated
+    fn test_membership(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        set: &'a Ast,
+        test: impl FnOnce(&mut Cx) -> R<V>,
+    ) -> R<V> {
+        // folding UNION can leave just its single operand. The UnionValue
+        // built at this expression still catches errors from that operand
+        if matches!(set, Ast::Prefix("UNION", _)) {
+            return self.demote_module(cx, test);
+        }
+        let before = cx.raised_errors;
+        let result = test(cx);
+        // staged sets lose the identity of the object that caught a nested
+        // error. A cached definition has no source during action replay
+        if (matches!(result, Err(Fault::Sourced(_))) || cx.raised_errors != before)
+            && let Ast::Ident(name) = set
+            && let Some(body) = self.global_def(env, name)
+            && self.is_const_expr(body)
+            && self.set_hold(&None, body) == SetHold::Lazy
+        {
+            return Err(Fault::unsupported(format!(
+                "the source of a membership error in the constant set {name}"
+            )));
+        }
+        result
+    }
+
     /// Whether `s` is a set `mem_through` reads through
     fn set_syntax(&self, env: &Env<'a>, s: &'a Ast) -> bool {
         match s {
@@ -31699,7 +31740,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 v => V::X(Box::new(SetX::Subset(v))),
             };
-            let r = self.mem(cx, &x, &sv)?;
+            let r = self.test_membership(cx, env, b, |cx| self.mem(cx, &x, &sv))?;
             return if op == "\\in" { Ok(r) } else { self.not(cx, r) };
         }
         // an integer in a constant interval is two comparisons, not a test against every
@@ -31835,16 +31876,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.not(cx, e)
             }
             "<=>" | "\\equiv" => self.equiv(cx, x, y),
-            "\\in" => {
+            "\\in" | "\\notin" => {
                 let search = self.search_of(env, b, &y);
                 self.record_mem_norm(cx, &x, &x_orig, &y, &y_orig, search)?;
-                self.mem_by(cx, &x, &y, search)
-            }
-            "\\notin" => {
-                let search = self.search_of(env, b, &y);
-                self.record_mem_norm(cx, &x, &x_orig, &y, &y_orig, search)?;
-                let m = self.mem_by(cx, &x, &y, search)?;
-                self.not(cx, m)
+                let m = self.test_membership(cx, env, b, |cx| self.mem_by(cx, &x, &y, search))?;
+                if op == "\\in" { Ok(m) } else { self.not(cx, m) }
             }
             "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | "<=" | "=<" | ">" | ">=" | "\\leq"
             | "\\geq" => self.arith(cx, op, x, y),

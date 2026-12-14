@@ -1,7 +1,7 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
-use std::rc::Rc;
 use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect};
+use warpspec_value::LazySet;
 use warpspec_value::draw::DrawCall;
 use warpspec_value::integer::{Division, power};
 
@@ -385,19 +385,19 @@ impl<'p> Machine<'p> {
             Bi::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
             Bi::Range => {
                 let (a, b) = cast("IntervalValue", "DotDot")?;
-                Ok(Value::Lazy(Rc::new(Lazy::Interval(a, b))))
+                Ok(Value::Lazy(LazySet::new(Lazy::Interval(a, b))))
             }
             Bi::Neg => {
                 let a = i64::from(cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?);
                 int(-a, || format!("-{a}"))
             }
-            Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
-            Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
+            Bi::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
+            Bi::IntSet => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
             // TLC holds Real as a placeholder, which fails as a set in its own words
             Bi::Real => Err(Fault::unsupported(
                 "Real, which TLC holds as a placeholder rather than a set",
             )),
-            Bi::Strings => Ok(Value::Lazy(Rc::new(Lazy::Strings))),
+            Bi::Strings => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
             Bi::Boolean => Ok(Value::set_sorted(Items::small(vec![
                 Value::FALSE,
                 Value::TRUE,
@@ -455,12 +455,12 @@ impl<'p> Machine<'p> {
                     if matches!(&b, Value::Set(xs) if xs.is_empty()) && a.is_set() {
                         return Ok(a);
                     }
-                    return Ok(Value::Lazy(Rc::new(Lazy::cup(b, a))));
+                    return Ok(Value::Lazy(LazySet::new(Lazy::cup(b, a))));
                 }
                 if matches!(&a, Value::Set(xs) if xs.is_empty()) && b.is_set() {
                     return Ok(b);
                 }
-                Ok(Value::Lazy(Rc::new(Lazy::cup(a, b))))
+                Ok(Value::Lazy(LazySet::new(Lazy::cup(a, b))))
             }
             Bi::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -482,7 +482,7 @@ impl<'p> Machine<'p> {
             Bi::Domain => self.eval_domain(&args[0], env, cx),
             Bi::Seq => {
                 // TLC checks that the base is a set only when an operation inspects it
-                Ok(Value::Lazy(Rc::new(Lazy::Seq(ev(0)?))))
+                Ok(Value::Lazy(LazySet::new(Lazy::Seq(ev(0)?))))
             }
             // TLC's Len, Tail and SubSeq take a string as the sequence of its characters, in
             // Java's UTF-16 units, and the others refuse one
@@ -1289,7 +1289,7 @@ impl<'p> Machine<'p> {
                 || value::failed_filter_error(&a).is_some()
                 || value::failed_filter_error(&b).is_some())
         {
-            return Ok(Value::Lazy(Rc::new(Lazy::Cap(a, b))));
+            return Ok(Value::Lazy(LazySet::new(Lazy::Cap(a, b))));
         }
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
         let (small, other) = if red(&a) {
@@ -1336,7 +1336,7 @@ impl<'p> Machine<'p> {
         if matches!(&a, Value::Lazy(l) if is_unlisted(l))
             || value::failed_filter_error(&a).is_some()
         {
-            return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
+            return Ok(Value::Lazy(LazySet::new(Lazy::Diff(a, b))));
         }
         let written = value::unsorted_enum(&a).cloned();
         let reducible = is_reducible(&a) || written.is_some();
@@ -1372,10 +1372,10 @@ impl<'p> Machine<'p> {
         // TLC's `UnionValue.union` combines a `SetEnumValue` of `SetEnumValue`s eagerly and
         // returns a lazy `UnionValue` for every other operand without inspecting or listing it
         let Some(outer) = value::set_enum_items(&s) else {
-            return Ok(Value::Lazy(Rc::new(Lazy::Union(s))));
+            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
         };
         if !outer.iter().all(value::is_set_enum) {
-            return Ok(Value::Lazy(Rc::new(Lazy::Union(s))));
+            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
         }
         let mut xs = Vec::new();
         let mut has_lazy = !matches!(&s, Value::Set(_));
@@ -1717,5 +1717,5 @@ fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
 /// set until an operation touches its elements (`{1} \in SUBSET 1`, `IsFiniteSet`, `size`,
 /// enumeration, etc.), so `{} \in SUBSET 1` and `(SUBSET 1) = (SUBSET 1)` both succeed
 pub(crate) fn subset_of(s: Value) -> R<Value> {
-    Ok(Value::Lazy(Rc::new(Lazy::Subset(s))))
+    Ok(Value::Lazy(LazySet::new(Lazy::Subset(s))))
 }

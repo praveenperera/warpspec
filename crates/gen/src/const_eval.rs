@@ -3237,6 +3237,12 @@ impl Builtins {
         })
     }
 
+    /// Environment names are strings even when they cannot be printed as record fields
+    pub(crate) fn env_domain(&mut self) -> R<CV> {
+        self.java_effect(JavaOverride::IoEnv)?;
+        Ok(CV::set(self.env().keys().cloned().map(CV::Str).collect()))
+    }
+
     /// Read one variable without constructing a record from unrelated names
     pub(crate) fn env_field(&mut self, name: &str) -> R<CV> {
         self.java_effect(JavaOverride::IoEnv)?;

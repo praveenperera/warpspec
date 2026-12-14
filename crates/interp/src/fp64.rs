@@ -113,7 +113,7 @@ fn size(n: usize) -> R<i32> {
 mod tests {
     use super::*;
     use crate::value::{Dom, Interner, Items};
-    use std::rc::Rc;
+    use warpspec_value::LazySet;
 
     #[test]
     fn value_fp64_matches_tlc_fp0_exact() {
@@ -154,7 +154,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fp.fingerprint(&fun, b).unwrap() as i32, 1374396000);
-        let intv = Value::Lazy(Rc::new(Lazy::Interval(1, 5)));
+        let intv = Value::Lazy(LazySet::new(Lazy::Interval(1, 5)));
         assert_eq!(fp.fingerprint(&intv, b).unwrap() as i32, 1328395697);
         assert_eq!(
             fp.fingerprint(&Value::set_sorted(Items::small(vec![])), b)
@@ -189,7 +189,7 @@ mod tests {
         let low = |v: &Value| fp.fingerprint(v, b).map(|x| x as i32);
         let st = |x: &str| Value::Str(i.atom(x));
         let set = |xs: Vec<Value>| Value::set(xs, b, true).expect("a set");
-        let lazy = |l: Lazy| Value::Lazy(Rc::new(l));
+        let lazy = |l: Lazy| Value::Lazy(LazySet::new(l));
         let names = || set(vec![st("alpha"), st("zeta")]);
         assert_eq!(low(&names()), Ok(-1513802782));
         let rec = Value::rec(

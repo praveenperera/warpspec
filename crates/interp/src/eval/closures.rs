@@ -158,7 +158,7 @@ impl Reachable<'_> {
                 Ok(())
             }
             Value::Lazy(l) => {
-                if self.first_visit(Rc::as_ptr(l))? {
+                if self.first_visit(std::ptr::from_ref(&**l))? {
                     self.set(l)?;
                 }
                 Ok(())
@@ -362,6 +362,7 @@ mod tests {
     use crate::live::resolve_props;
     use crate::load::{LoadMode, Options, Program, load};
     use crate::memory::{Gate, MemoryLimit};
+    use crate::value::LazySet;
     use crate::value::{Cutoff, TICKS_PER_CLOCK};
     use std::cell::Cell;
     use std::path::Path;
@@ -386,7 +387,7 @@ mod tests {
     fn shared_tower(m: &Machine<'_>, depth: usize) -> Value {
         let funs = (0..m.lazy_funs.borrow().len()).map(|i| Value::LazyFun(LazyFunId(i as u32)));
         let filters = (0..m.lazy_filters.borrow().len())
-            .map(|i| Value::Lazy(Rc::new(Lazy::Filter(LazyFilterId(i as u32)))));
+            .map(|i| Value::Lazy(LazySet::new(Lazy::Filter(LazyFilterId(i as u32)))));
         let leaf = m.budget().items(funs.chain(filters).collect()).unwrap();
         let mut t = Value::tuple(leaf);
         for _ in 0..depth {

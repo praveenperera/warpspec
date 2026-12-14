@@ -2,7 +2,7 @@
 //! plus pure-Rust RFC 1952 gzip (RFC 1951 deflate/inflate) for `IOUtils!IOSerialize` and
 //! `IOUtils!IODeserialize`.
 
-use std::rc::Rc;
+use warpspec_value::LazySet;
 
 use crate::error::{Fault, R};
 use crate::value::{Budget, Dom, Interner, Lazy, Value};
@@ -367,7 +367,7 @@ impl<'a> Decoder<'a> {
             INTERVAL_VALUE => {
                 let lo = i64::from(self.read_i32()?);
                 let hi = i64::from(self.read_i32()?);
-                Ok(Value::Lazy(Rc::new(Lazy::Interval(lo, hi))))
+                Ok(Value::Lazy(LazySet::new(Lazy::Interval(lo, hi))))
             }
             SET_ENUM_VALUE => {
                 let h = self.alloc_handle();
@@ -426,6 +426,7 @@ impl<'a> Decoder<'a> {
                             )));
                         }
                     };
+                    warpspec_value::external_field(atom.as_str())?;
                     let val = self.read_value(depth + 1)?;
                     fs.push((atom, val));
                 }

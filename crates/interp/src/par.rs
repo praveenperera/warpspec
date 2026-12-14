@@ -36,7 +36,8 @@ use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{Program, WorkerSnapshot, load_for_worker};
 use crate::value::{
-    self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, Listed, Origin, Value, Walk,
+    self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
+    visit_lazy_values,
 };
 
 /// Minimum number of parents on a BFS level before spawning the parallel worker pool.
@@ -668,7 +669,7 @@ impl<'a> WireReader<'a> {
             TAG_INTERVAL => {
                 let lo = self.i64();
                 let hi = self.i64();
-                Value::Lazy(Rc::new(Lazy::Interval(lo, hi)))
+                Value::Lazy(LazySet::new(Lazy::Interval(lo, hi)))
             }
             TAG_HELD => {
                 let len = self.u32() as usize;
@@ -677,7 +678,10 @@ impl<'a> WireReader<'a> {
                     out.push(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?);
                 }
                 let held = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
-                intern(Value::Lazy(Rc::new(Lazy::Held(budget.items(out)?, held))))?
+                intern(Value::Lazy(LazySet::new(Lazy::Held(
+                    budget.items(out)?,
+                    held,
+                ))))?
             }
             TAG_LAZY_OTHER => {
                 let lazy = match self.u8() {
@@ -804,7 +808,7 @@ impl<'a> WireReader<'a> {
                     }
                     other => unreachable!("invalid lazy subtag {other}"),
                 };
-                Value::Lazy(Rc::new(lazy))
+                Value::Lazy(LazySet::new(lazy))
             }
             other => unreachable!("invalid wire tag {other}"),
         })
@@ -1424,7 +1428,7 @@ struct WorkerInit {
     startup_rec_doms: Vec<Option<Vec<Range<usize>>>>,
     /// For each startup memo (`op_idx`) containing any `Value::Lazy` handle registered in
     /// `Machine::shared_cups`, records `(lazy_idx, name)` pairs in `visit_lazy_values`
-    /// traversal order so workers re-register the corresponding decoded `Rc<Lazy>` handles.
+    /// traversal order so workers re-register the corresponding decoded `LazySet` handles.
     shared_cup_memos: Vec<(usize, Vec<(usize, String)>)>,
     /// Same as `shared_cup_memos`, for each cached recursive-function domain set decoded from
     /// `startup_rec_doms`
@@ -1433,82 +1437,6 @@ struct WorkerInit {
     limits: Limits,
     deadline: Option<Instant>,
     has_live: bool,
-}
-
-/// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
-/// matches wire encoding/decoding order, so coordinator and worker traversals assign
-/// identical indices to every nested `Rc<Lazy>`.
-fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
-        Value::Set(xs) | Value::Seq(xs, _) => {
-            for x in xs.iter() {
-                visit_lazy_values(x, f);
-            }
-        }
-        Value::Rec(fs) => {
-            for (_, x) in fs.iter() {
-                visit_lazy_values(x, f);
-            }
-        }
-        Value::Fun(kv, _) => {
-            for (k, x) in kv.iter() {
-                visit_lazy_values(k, f);
-                visit_lazy_values(x, f);
-            }
-        }
-        Value::LazyFun(_) => {}
-        Value::Lazy(l) => {
-            f(l);
-            match &**l {
-                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => {}
-                Lazy::Held(xs, held) => {
-                    for x in xs.iter() {
-                        visit_lazy_values(x, f);
-                    }
-                    visit_lazy_values(held, f);
-                }
-                Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => visit_lazy_values(s, f),
-                Lazy::FailedFilter(s, passed, _) => {
-                    visit_lazy_values(s, f);
-                    for x in passed.iter() {
-                        visit_lazy_values(x, f);
-                    }
-                }
-                Lazy::FunSet(d, r) => {
-                    visit_lazy_values(d, f);
-                    visit_lazy_values(r, f);
-                }
-                Lazy::RecSet(fs) => {
-                    for (_, s) in fs {
-                        visit_lazy_values(s, f);
-                    }
-                }
-                Lazy::Product(ss) => {
-                    for s in ss {
-                        visit_lazy_values(s, f);
-                    }
-                }
-                Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                    visit_lazy_values(a, f);
-                    visit_lazy_values(b, f);
-                }
-                Lazy::Unreduced(xs, _, origin) => {
-                    for x in xs.iter() {
-                        visit_lazy_values(x, f);
-                    }
-                    match origin {
-                        Origin::Filter(s, _) => visit_lazy_values(s, f),
-                        Origin::Cap(a, b) | Origin::Diff(a, b) => {
-                            visit_lazy_values(a, f);
-                            visit_lazy_values(b, f);
-                        }
-                        Origin::Enum => {}
-                    }
-                }
-            }
-        }
-    }
 }
 
 enum Job {
@@ -2043,6 +1971,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                 guard.armed = false;
                 return;
             };
+            value::clear_sources(&v);
             *op.memo.borrow_mut() = Some(v);
         }
     }
@@ -2060,6 +1989,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                     guard.armed = false;
                     return;
                 };
+                value::clear_sources(&v);
                 sets.push(v);
             }
             *op.rec_dom.borrow_mut() = Some(sets);
@@ -2075,7 +2005,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                 if let Some((target_idx, name)) = hits.get(next)
                     && *target_idx == lazy_idx
                 {
-                    m.push_shared_cup(Rc::clone(l), name.clone());
+                    m.push_shared_cup(l.clone(), name.clone());
                     next += 1;
                 }
                 lazy_idx += 1;
@@ -2099,7 +2029,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                 if let Some((target_idx, name)) = hits.get(next)
                     && *target_idx == lazy_idx
                 {
-                    m.push_shared_cup(Rc::clone(l), name.clone());
+                    m.push_shared_cup(l.clone(), name.clone());
                     next += 1;
                 }
                 lazy_idx += 1;
@@ -3184,7 +3114,7 @@ mod tests {
     use super::*;
 
     fn interval(lo: i64, hi: i64) -> Value {
-        Value::Lazy(Rc::new(Lazy::Interval(lo, hi)))
+        Value::Lazy(LazySet::new(Lazy::Interval(lo, hi)))
     }
 
     fn int_set(xs: &[i64]) -> Value {
@@ -3548,7 +3478,7 @@ mod tests {
             ArithmeticFault::InvalidPower,
         ] {
             let err = DeferredFault::Arithmetic(op, "failure".into());
-            let value = Value::Lazy(Rc::new(Lazy::FailedFilter(
+            let value = Value::Lazy(LazySet::new(Lazy::FailedFilter(
                 int_set(&[1]),
                 budget.items(vec![]).unwrap(),
                 err.clone(),
@@ -3573,12 +3503,12 @@ mod tests {
         let base_ranked = atoms.len();
         let budget = Budget::OUTSIDE_EVAL;
 
-        let sub = Value::Lazy(Rc::new(Lazy::Subset(
+        let sub = Value::Lazy(LazySet::new(Lazy::Subset(
             Value::set(vec![Value::Int(1)], budget, true).unwrap(),
         )));
-        let cup = Rc::new(Lazy::cup(sub.clone(), sub));
-        let cup_val = Value::Lazy(Rc::clone(&cup));
-        let prod = Value::Lazy(Rc::new(Lazy::Product(vec![
+        let cup = LazySet::new(Lazy::cup(sub.clone(), sub));
+        let cup_val = Value::Lazy(cup.clone());
+        let prod = Value::Lazy(LazySet::new(Lazy::Product(vec![
             cup_val.clone(),
             Value::set(vec![Value::Int(0)], budget, true).unwrap(),
         ])));
@@ -3597,7 +3527,7 @@ mod tests {
         let mut hits = Vec::new();
         let mut idx = 0usize;
         visit_lazy_values(&rec, &mut |l| {
-            if Rc::ptr_eq(l, &cup) {
+            if LazySet::ptr_eq(l, &cup) {
                 hits.push(idx);
             }
             idx += 1;
@@ -3618,7 +3548,7 @@ mod tests {
         let mut next = 0usize;
         visit_lazy_values(&decoded, &mut |l| {
             if hits.get(next) == Some(&dec_idx) {
-                decoded_cups.push(Rc::clone(l));
+                decoded_cups.push(l.clone());
                 next += 1;
             }
             dec_idx += 1;

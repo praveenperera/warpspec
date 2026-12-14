@@ -362,6 +362,7 @@ fn enumerate_actions(
     sink: &mut Sink<'_>,
     index: Option<usize>,
 ) -> Result<u64, NextFault> {
+    s.iter().for_each(value::clear_sources);
     let recovering = matches!(sink, Sink::Recovery(..));
     let mut e = Enum {
         m,

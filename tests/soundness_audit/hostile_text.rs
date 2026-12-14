@@ -159,14 +159,24 @@ Inv == x[""] = 1
 #[test]
 fn external_records_with_non_name_keys_stop_before_printing() {
     for (module, read, data) in [
-        ("Json", r#"JsonDeserialize("data")"#, r#"{"":1,"a b":2}"#),
+        (
+            "Json",
+            r#"JsonDeserialize("data")"#,
+            br#"{"":1,"a b":2}"#.as_slice(),
+        ),
         (
             "Json",
             r#"ndJsonDeserialize("data")"#,
-            "1\n{\"ok\":[{\"a b\":2}]}\n",
+            b"1\n{\"ok\":[{\"a b\":2}]}\n",
         ),
-        ("CSV", r#"CSVRead(<<"", "a b">>, ",", "data")"#, "1,2\n"),
-        ("CBOR", "FromCBOR(<<161, 96, 1>>)", ""),
+        ("CSV", r#"CSVRead(<<"", "a b">>, ",", "data")"#, b"1,2\n"),
+        ("CBOR", "FromCBOR(<<161, 96, 1>>)", b""),
+        // TLC's IOSerialize(JsonDeserialize("data"), "r.vos", TRUE) on the first JSON input
+        (
+            "IOUtils",
+            r#"IODeserialize("data", TRUE)"#,
+            include_bytes!("fixtures/non_name_fields.vos"),
+        ),
     ] {
         let dir = tempdir().unwrap();
         let path = dir.path().join("data");
@@ -194,6 +204,12 @@ fn an_invalid_environment_field_only_blocks_the_whole_record() {
     let dir = tempdir().unwrap();
     for (expr, exit, prints) in [
         ("IOEnv.WS_FIELD", 0, json!(["\"value\""])),
+        (
+            r#"IF "WS_N" \in DOMAIN IOEnv THEN atoi(IOEnv.WS_N) ELSE 3"#,
+            0,
+            json!(["17"]),
+        ),
+        (r#""a b" \in DOMAIN IOEnv"#, 0, json!(["TRUE"])),
         ("IOEnv", 1, json!([])),
     ] {
         let tla = format!(
@@ -212,6 +228,7 @@ fn an_invalid_environment_field_only_blocks_the_whole_record() {
             ])
             .env("a b", "other")
             .env("WS_FIELD", "value")
+            .env("WS_N", "17")
             .output()
             .unwrap();
             let v = json(&out);
@@ -226,5 +243,38 @@ fn an_invalid_environment_field_only_blocks_the_whole_record() {
                 assert_eq!(v["trace"], json!(null), "{v}");
             }
         }
+    }
+}
+
+#[test]
+fn compiled_environment_domain_includes_non_field_names() {
+    let dir = tempdir().unwrap();
+    let tla = r#"---- MODULE M ----
+EXTENDS Integers, FiniteSets, IOUtils, TLC
+VARIABLE x
+ASSUME PrintT(Cardinality(DOMAIN IOEnv) > 0)
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let (spec, cfg) = write_spec(dir.path(), "M", tla, "INIT Init\nNEXT Next\n");
+    for backend in ["jit", "rustc"] {
+        let out = crate::harness::warpspec(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ])
+        .env("a b", "other")
+        .output()
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["prints"], json!(["TRUE"]), "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{v}");
+        assert_eq!(v["stats"]["generated"], 2, "{v}");
     }
 }
