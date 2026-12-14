@@ -1,4 +1,4 @@
-# Checks for pull requests to master, merge groups and pushes to master
+# Checks for pull requests to master, merge groups, pushes to master, and manual runs
 #
 #   lint     internal-ID lint, formatting, clippy with warnings denied, and lockfiles that
 #            match the manifests (the workspace, xtask and the standalone host crate), on Linux
@@ -19,9 +19,9 @@
 #            runner's GPU is one the Metal backend accepts, the Metal crate's smoke tests and
 #            check.rs's Metal module; without one, the tests named for Metal skip. Split into
 #            two parallel jobs (core and tlc) so each finishes well inside the job timeout
-#   windows  the generator's tests, the cache-file crate's tests (junctions included),
-#            warpspec's unit tests and the same CLI suites on Windows, split into two
-#            parallel jobs (core and tlc) so each finishes well inside the job timeout
+#   windows  generator, cache-file, unit and core CLI tests alongside a separate tlc job.
+#            Pull requests check Windows CLI and file handling; merge groups, master pushes
+#            and manual runs run all of tlc.rs, as does nightly-soundness.yml
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
 #
@@ -115,8 +115,8 @@ jobs:
           python3 scripts/check_internal_ids.py --self-test
           python3 scripts/check_internal_ids.py
 
-      - name: Check release run verification
-        run: python3 -m unittest discover -s scripts -p '*verify_release_runs*'
+      - name: Check CI scripts
+        run: python3 -m unittest discover -s scripts
 
       - name: Check PR commits and title for internal IDs
         if: github.event_name == 'pull_request'
@@ -424,7 +424,7 @@ jobs:
           - part: tlc
             save: false
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.part == 'tlc' && 90 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'tlc' && github.event_name != 'pull_request' && 120 || 60 }}
     defaults:
       run:
         shell: bash
@@ -443,6 +443,11 @@ jobs:
           shared-key: windows
           save-if: ${{ matrix.save }}
 
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        if: matrix.part == 'tlc' && github.event_name == 'pull_request'
+        with:
+          python-version: "3.13"
+
       - name: Generator, unit and CLI tests (${{ matrix.part }})
         env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
@@ -454,9 +459,10 @@ jobs:
             cargo test --locked -p warpspec-cachefile
             # shellcheck disable=SC2086 # the lists are words
             cargo test --locked -p warpspec --bins $CLI_TESTS_CORE -- $SKIP_SLOW
+          elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/ci_tests.py run windows-tlc-smoke
           else
-            # shellcheck disable=SC2086 # the list is words
-            cargo test --locked -p warpspec --test tlc -- $SKIP_SLOW
+            cargo test --locked -p warpspec --test tlc
           fi
 
   # the action as a workflow uses it, from this checkout: it installs the release matching
