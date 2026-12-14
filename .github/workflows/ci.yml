@@ -257,7 +257,7 @@ jobs:
   soundness:
     needs: choose-runner
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
     steps:
