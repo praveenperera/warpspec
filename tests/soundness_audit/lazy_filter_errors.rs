@@ -702,47 +702,155 @@ fn only_a_new_composite_wraps_a_module_membership_error() {
         ("[{1} -> Nat]", "<<TRUE>>"),
         ("[a : Nat]", "[a |-> TRUE]"),
     ] {
-        for cached in [false, true] {
-            let rhs = if cached {
-                "C".to_owned()
-            } else {
-                format!("({set})")
-            };
-            let tla = format!(
-                r"---- MODULE M ----
+        let defs = format!("C == {set}");
+        replay_error(&defs, &format!(r"{candidate} \in C"), 255);
+        check_replay(&defs, &format!(r"{candidate} \in ({set})"), 75, true);
+    }
+}
+
+/// TLC replays the same failing membership or listing through different receivers
+fn replay_error(defs: &str, op: &str, exit: i32) {
+    check_replay(defs, op, exit, false);
+}
+
+fn check_replay(defs: &str, op: &str, exit: i32, require_compiled: bool) {
+    let tla = format!(
+        r"---- MODULE M ----
 EXTENDS Integers, FiniteSets, TLC
 VARIABLE n
-C == {set}
+{defs}
 Init == n = 0
-Next == n = 0 /\ n' = 1 /\ {candidate} \in {rhs}
+Next == n = 0 /\ n' = 1 /\ {op}
 ====
 "
-            );
-            for backend in BACKENDS.into_iter().chain(["interp"]) {
-                for (mode, (code, v)) in
-                    crate::support::check_modes(&tla, &cfg(false), &[], backend)
-                {
-                    let at = format!("{tla} {mode}: {v}");
-                    if matches!(backend, "jit" | "rustc") && cached && code == Some(1) {
-                        assert_eq!(v["result"], "stopped", "{at}");
-                        assert_eq!(v["stats"], Value::Null, "{at}");
-                        assert_eq!(v["violation"], Value::Null, "{at}");
-                        assert_eq!(v["trace"], Value::Null, "{at}");
-                        continue;
-                    }
-                    assert_eq!(code, Some(if cached { 255 } else { 75 }), "{at}");
-                    assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
-                    let counts = if v["compiled_bfs"].is_object() {
-                        &v["compiled_bfs"]
-                    } else {
-                        &v["stopped_bfs"]
-                    };
-                    assert_eq!(counts["generated"], 1, "{at}");
-                    assert_eq!(counts["distinct"], 1, "{at}");
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in crate::support::check_modes(&tla, &cfg(false), &[], backend) {
+            let at = format!("{tla} {backend} {mode}: {v}");
+            if !require_compiled && matches!(backend, "jit" | "rustc") && code == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["stats"], Value::Null, "{at}");
+                assert_eq!(v["violation"], Value::Null, "{at}");
+                if v["error"]["kind"] == "generation" {
+                    assert_eq!(v["trace"], Value::Null, "{at}");
+                } else {
+                    assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
                     assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}");
                     assert_eq!(v["trace"][0]["tla"], serde_json::json!({"n":"0"}), "{at}");
                 }
+                continue;
             }
+            assert_eq!(code, Some(exit), "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            let counts = if v["compiled_bfs"].is_object() {
+                &v["compiled_bfs"]
+            } else {
+                &v["stopped_bfs"]
+            };
+            assert_eq!(counts["generated"], 1, "{at}");
+            assert_eq!(counts["distinct"], 1, "{at}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}");
+            assert_eq!(v["trace"][0]["tla"], serde_json::json!({"n":"0"}), "{at}");
+        }
+    }
+}
+
+#[test]
+fn filters_keep_the_source_of_their_captured_base() {
+    for (set, op, exit) in [
+        (r"{x \in SUBSET F : TRUE}", r"\E q \in C : TRUE", 255),
+        (r"{x \in SUBSET F : TRUE}", "Cardinality(C) = 1", 255),
+        (r"{x \in F \X {1} : TRUE}", r"C \subseteq C", 255),
+        (
+            r"{x \in {z \in SUBSET F : TRUE} : TRUE}",
+            "Cardinality(C) = 1",
+            255,
+        ),
+        (
+            r"{x \in SUBSET F : TRUE}",
+            r"\E q \in {y \in SUBSET F : TRUE} : TRUE",
+            75,
+        ),
+        ("SUBSET F", r"\E q \in (C \cup {}) : TRUE", 75),
+        (r"F \cup {<<0,1>>}", r"Cardinality({} \cup C) = 1", 75),
+        (
+            "SUBSET F\ng == [x \\in C |-> 0]",
+            r"\E q \in DOMAIN g : TRUE",
+            75,
+        ),
+    ] {
+        let defs = format!(
+            r"F == {{p \in (0..1) \X (0..1) : 6 \div p[1] > 0}}
+C == {set}"
+        );
+        replay_error(&defs, op, exit);
+    }
+}
+
+#[test]
+fn set_operators_attach_a_source_even_when_they_return_an_operand() {
+    for rhs in [
+        r"(C \cup {})",
+        r"({} \cup C)",
+        r"(C \cap C)",
+        r"(C \ C)",
+        "UNION {C}",
+        "DOMAIN f",
+    ] {
+        replay_error(
+            r"C == Nat \X {1}
+f == [x \in C |-> 0]",
+            &format!(r"<<TRUE,1>> \in {rhs}"),
+            75,
+        );
+    }
+    replay_error("", r"TRUE \in (Nat \cup {})", 75);
+    replay_error("", r"LET D == Nat \X {1} IN <<TRUE,1>> \in D", 75);
+}
+
+#[test]
+fn indirect_membership_does_not_give_a_cached_set_a_source() {
+    for op in [
+        r"LET D == C IN <<TRUE,1>> \in D",
+        r"<<TRUE,1>> \in Wrap(C)",
+        r"<<TRUE,1>> \in <<C>>[1]",
+        r"<<TRUE,1>> \in [a |-> C].a",
+        r"Mem(<<TRUE,1>>, C)",
+        r"\E S \in {C} : <<TRUE,1>> \in S",
+        r"LET G == E1 IN [a |-> TRUE] \in G",
+        r"<<TRUE>> \in <<E2>>[1]",
+        r"<<TRUE,1>> \notin [a |-> C].a",
+        r"<<TRUE,1>> \in (IF n=0 THEN C ELSE Nat \X {2})",
+    ] {
+        replay_error(
+            r"C == Nat \X {1}
+E1 == [a : Nat]
+E2 == [{1} -> Nat]
+Wrap(S) == S
+Mem(x, S) == x \in S",
+            op,
+            255,
+        );
+    }
+}
+
+#[test]
+fn successful_indirect_membership_still_compiles() {
+    let tla = r"---- MODULE M ----
+EXTENDS Integers
+VARIABLE n
+C == Nat \X {1}
+Mem(x,S) == x \in S
+Init == n = 0
+Next == n = 0 /\ n' = 1 /\ Mem(<<n,1>>, C)
+====
+";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in crate::support::check_modes(tla, &cfg(false), &[], backend) {
+            assert_eq!(code, Some(0), "{mode}: {v}");
+            assert_eq!(v["stats"]["generated"], 2, "{mode}: {v}");
+            assert_eq!(v["stats"]["distinct"], 2, "{mode}: {v}");
+            assert_eq!(v["trace"], Value::Null, "{mode}: {v}");
         }
     }
 }

@@ -104,6 +104,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // replay applies the enclosing error scopes once, including to memoized checks
         sub.pred_scopes.clear();
         sub.demote_module_since = None;
+        sub.uncertain_membership_since = None;
         sub.demote_all_since = None;
         let mut inner = env.clone();
         let mut cursors = Vec::new();

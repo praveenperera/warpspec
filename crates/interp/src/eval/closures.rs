@@ -1,4 +1,4 @@
-//! Trace the values that survive a simulation trace, including cycles through LET memos
+//! Trace values across evaluation boundaries, including cycles through LET memos
 
 use super::{Binding, Cached, CachedEnv, Closure, Env, Machine, Memo, SnapCtx, SnapSt};
 use crate::error::{Fault, R};
@@ -97,6 +97,7 @@ impl Visited {
 /// sets, so a value nested `n` deep can reference `2^n` paths to one allocation: each shared
 /// allocation and frame is walked once, and every step counts against the time limit
 struct Reachable<'b> {
+    clear_sources: bool,
     functions: Vec<bool>,
     filters: Vec<bool>,
     pending: BudgetedVec<Handle>,
@@ -159,6 +160,9 @@ impl Reachable<'_> {
             }
             Value::Lazy(l) => {
                 if self.first_visit(std::ptr::from_ref(&**l))? {
+                    if self.clear_sources {
+                        l.clear_source();
+                    }
                     self.set(l)?;
                 }
                 Ok(())
@@ -263,29 +267,48 @@ impl Reachable<'_> {
 }
 
 impl<'p> Machine<'p> {
+    /// FastTool already built these values before TLC replays the action.
+    /// Only follow the stored root, including sets captured by its closures
+    pub(crate) fn clear_sources(&self, v: &Value) -> R<()> {
+        if !v.has_model() {
+            return Ok(());
+        }
+        if !crate::par::value_holds_opaque(v) {
+            crate::value::clear_inline_sources(v);
+            return Ok(());
+        }
+        let mut live = self.closure_walk(true)?;
+        live.value(v)?;
+        self.follow_closures(&mut live)
+    }
+
+    fn closure_walk(&self, clear_sources: bool) -> R<Reachable<'_>> {
+        let functions = self.lazy_funs.borrow().len();
+        let filters = self.lazy_filters.borrow().len();
+        Ok(Reachable {
+            clear_sources,
+            pending: BudgetedVec::with_capacity(functions + filters, Some(&self.memory), || {
+                "live lazy closures".into()
+            })?,
+            functions: vec![false; functions],
+            filters: vec![false; filters],
+            frames: Visited::default(),
+            shared: Visited::default(),
+            budget: self.budget(),
+            gate: &self.memory,
+        })
+    }
+
     /// A trace boundary has no active evaluation stack or pending successor
     pub(crate) fn reclaim_closures(
         &self,
         initial: &[Vec<Value>],
         props: &ResolvedProps<'p>,
     ) -> R<()> {
-        let mut funs = self.lazy_funs.borrow_mut();
-        let mut filters = self.lazy_filters.borrow_mut();
-        let count = funs.len() + filters.len();
-        if count == 0 {
+        if self.lazy_funs.borrow().len() + self.lazy_filters.borrow().len() == 0 {
             return Ok(());
         }
-        let mut live = Reachable {
-            pending: BudgetedVec::with_capacity(count, Some(&self.memory), || {
-                "live lazy closures".into()
-            })?,
-            functions: vec![false; funs.len()],
-            filters: vec![false; filters.len()],
-            frames: Visited::default(),
-            shared: Visited::default(),
-            budget: self.budget(),
-            gate: &self.memory,
-        };
+        let mut live = self.closure_walk(false)?;
         live.values(initial.iter().flatten())?;
         // property quantifiers and LET bindings are resolved once for all traces
         for prop in props
@@ -329,6 +352,15 @@ impl<'p> Machine<'p> {
                 live.value(v)?;
             }
         }
+        self.follow_closures(&mut live)?;
+        self.lazy_funs.borrow_mut().sweep(&live.functions);
+        self.lazy_filters.borrow_mut().sweep(&live.filters);
+        Ok(())
+    }
+
+    fn follow_closures(&self, live: &mut Reachable<'_>) -> R<()> {
+        let funs = self.lazy_funs.borrow();
+        let filters = self.lazy_filters.borrow();
         while let Some(id) = live.pending.pop() {
             match id {
                 Handle::Function(id) => {
@@ -349,8 +381,6 @@ impl<'p> Machine<'p> {
                 }
             }
         }
-        funs.sweep(&live.functions);
-        filters.sweep(&live.filters);
         Ok(())
     }
 }

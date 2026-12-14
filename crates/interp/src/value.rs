@@ -87,8 +87,8 @@ pub(crate) fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&LazySet)) {
     }
 }
 
-/// TLC replays an action with its constants and predecessor already built by FastTool
-pub(crate) fn clear_sources(v: &Value) {
+/// Clear sources in a value with no handles into the closure arenas
+pub(crate) fn clear_inline_sources(v: &Value) {
     // the cached flag includes every lazy set except integer intervals
     if v.has_model() {
         visit_lazy_values(v, &mut LazySet::clear_source);

@@ -562,7 +562,7 @@ impl crate::kind::HasSetRep for Value {
 ///
 /// Source belongs to the object, never its structural equality or hash. TLC's
 /// FastTool builds constants and earlier states without a source. CallStackTool
-/// attaches one to new sets when it replays the failing action
+/// attaches one to the result of a set operator when it replays the failing action
 #[derive(Clone)]
 pub struct LazySet(Rc<LazyObject>);
 
@@ -572,9 +572,11 @@ struct LazyObject {
 }
 
 impl LazySet {
-    /// A set built in the expression being evaluated
+    /// A set built in the expression being evaluated. Module values come
+    /// from Java overrides, outside Tool's calls to setSource
     pub fn new(set: Lazy) -> Self {
-        Self::with_source(set, true)
+        let sourced = !matches!(set, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_));
+        Self::with_source(set, sourced)
     }
 
     fn with_source(set: Lazy, sourced: bool) -> Self {
@@ -594,6 +596,11 @@ impl LazySet {
         Rc::ptr_eq(&a.0, &b.0)
     }
 
+    /// Whether listing one union builds the other, even through a new source
+    pub fn shares_listing(&self, other: &Self) -> bool {
+        matches!((&**self, &**other), (Lazy::Cup(_, _, a), Lazy::Cup(_, _, b)) if Rc::ptr_eq(&a.0, &b.0))
+    }
+
     /// A value available before TLC starts replay has no source
     pub fn clear_source(&self) {
         self.0.sourced.set(false);
@@ -608,20 +615,16 @@ impl LazySet {
         }
     }
 
-    // size and member on a user set throw the module's own exception.
     // CallStackTool copies SetPredValue without its source. A held set
     // delegates to the original object, which still owns its source
     fn composite_fault(&self, fault: Fault) -> Fault {
         match &**self {
+            Lazy::Interval(..) | Lazy::Held(..) | Lazy::Filter(_) | Lazy::FailedFilter(..) => fault,
             Lazy::Nat
             | Lazy::Int
             | Lazy::Strings
             | Lazy::Seq(_)
-            | Lazy::Interval(..)
-            | Lazy::Held(..)
-            | Lazy::Filter(_)
-            | Lazy::FailedFilter(..) => fault,
-            Lazy::Subset(_)
+            | Lazy::Subset(_)
             | Lazy::FunSet(..)
             | Lazy::RecSet(_)
             | Lazy::Product(_)
@@ -1520,6 +1523,21 @@ impl Value {
             Value::Rec(fs) => fs.has_model(),
             Value::Fun(kv, _) => kv.has_model(),
             Value::LazyFun(_) => true,
+        }
+    }
+
+    /// Attach the operator's source to its result without changing a cached
+    /// operand. A normalized set still delegates membership to the original
+    pub fn at_source(self) -> Self {
+        match self {
+            Self::Lazy(l) if !l.0.sourced.get() => {
+                let set = match &*l {
+                    Lazy::Held(xs, base) => Lazy::Held(xs.clone(), base.clone().at_source()),
+                    set => set.clone(),
+                };
+                Self::Lazy(LazySet::with_source(set, true))
+            }
+            v => v,
         }
     }
 
@@ -5095,6 +5113,23 @@ mod tests {
             assert_eq!(f.to_string(), want);
             assert_eq!(f.to_tla_string(B).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn a_new_source_shares_listing_but_leaves_the_cached_operand_unsourced() {
+        let cached = LazySet::new(Lazy::cup(Value::empty_set(), Value::Lazy(Lazy::Nat.into())));
+        cached.clear_source();
+        let operand = Value::Lazy(cached.clone());
+        let result = operand.clone().at_source();
+        assert!(matches!(&result, Value::Lazy(set) if cached.shares_listing(set)));
+        assert!(matches!(
+            member(&Value::TRUE, &result, B),
+            Err(Fault::Sourced(_))
+        ));
+        assert!(matches!(
+            member(&Value::TRUE, &operand, B),
+            Err(Fault::Module(_))
+        ));
     }
 
     #[test]

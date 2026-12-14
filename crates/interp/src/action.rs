@@ -362,7 +362,6 @@ fn enumerate_actions(
     sink: &mut Sink<'_>,
     index: Option<usize>,
 ) -> Result<u64, NextFault> {
-    s.iter().for_each(value::clear_sources);
     let recovering = matches!(sink, Sink::Recovery(..));
     let mut e = Enum {
         m,
@@ -389,6 +388,7 @@ fn enumerate_actions(
             split::SplitFailure::Startup(m) => Fault::unsupported(m),
         })
         .and_then(|actions| {
+            s.iter().try_for_each(|v| m.clear_sources(v))?;
             let selected = index.map_or(actions, |i| &actions[i..=i]);
             for action in selected {
                 if !e.go(action.pred, &action.env, None, &action.act)? {

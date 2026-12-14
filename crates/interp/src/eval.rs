@@ -1367,6 +1367,11 @@ impl<'p> Machine<'p> {
             Expr::Lambda(_) | Expr::OpRef(_) => {
                 Err(Fault::unsupported("an operator used as a value"))
             }
+            // Tool.setSource applies even when the operation returns an
+            // operand, as with an empty union or a function's sole domain
+            Expr::Builtin(bi @ (Bi::Union | Bi::Intersect | Bi::SetMinus | Bi::BigUnion | Bi::Domain | Bi::Subset), args) => {
+                self.builtin(*bi, args, env, cx).map(Value::at_source)
+            }
             Expr::Builtin(bi, args) => self.builtin(*bi, args, env, cx),
             Expr::And(xs) => {
                 for x in xs {
@@ -2119,7 +2124,7 @@ impl<'p> Machine<'p> {
                     let sorted = matches!(keep, Keep::Global(_));
                     match keep {
                         Keep::Global(memo) => {
-                            value::clear_sources(&v);
+                            self.clear_sources(&v)?;
                             *memo.borrow_mut() = Some(v.clone());
                         }
                         Keep::Let(memo) => memo.put(&xcx, &v),
@@ -2612,7 +2617,7 @@ impl<'p> Machine<'p> {
         }
         let op = &self.prog.ops[id as usize];
         for v in &sets {
-            value::clear_sources(v);
+            self.clear_sources(v)?;
             if let Value::Lazy(l) = v
                 && self.shared_cup_direct(l).is_none()
                 && self.shared_repeat(v)?
@@ -2972,7 +2977,7 @@ impl<'p> Machine<'p> {
         if value::holds_unsorted(&v) {
             return Ok(v);
         }
-        value::clear_sources(&v);
+        self.clear_sources(&v)?;
         if let Value::Lazy(l) = &v
             && self.shared_repeat(&v)?
         {
@@ -3161,7 +3166,7 @@ impl<'p> Machine<'p> {
         self.shared_cups
             .borrow()
             .iter()
-            .find(|(c, _)| LazySet::ptr_eq(c, lazy))
+            .find(|(c, _)| c.shares_listing(lazy))
             .map(|(_, name)| name.clone())
     }
 
@@ -3176,7 +3181,7 @@ impl<'p> Machine<'p> {
             let Value::Lazy(l) = set else {
                 return None;
             };
-            if let Some((_, name)) = shared.iter().find(|(c, _)| LazySet::ptr_eq(c, l)) {
+            if let Some((_, name)) = shared.iter().find(|(c, _)| c.shares_listing(l)) {
                 return Some(name.as_str());
             }
             match &**l {

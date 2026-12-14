@@ -1971,7 +1971,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                 guard.armed = false;
                 return;
             };
-            value::clear_sources(&v);
+            value::clear_inline_sources(&v);
             *op.memo.borrow_mut() = Some(v);
         }
     }
@@ -1989,7 +1989,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                     guard.armed = false;
                     return;
                 };
-                value::clear_sources(&v);
+                value::clear_inline_sources(&v);
                 sets.push(v);
             }
             *op.rec_dom.borrow_mut() = Some(sets);
