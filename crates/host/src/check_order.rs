@@ -627,10 +627,10 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     init_props: &[(&'static str, u32)],
     state_bits: &mut [u64],
 ) -> Result<Option<InitialConformFail>> {
-    if check_state_atoms {
-        if let Some(failed) = crate::rt::at_level(0, || temporal_init_error::<P>(state, state_bits)) {
-            return Ok(Some(InitialConformFail::TemporalAtom(failed - 1)));
-        }
+    if check_state_atoms
+        && let Some(failed) = crate::rt::at_level(0, || temporal_init_error::<P>(state, state_bits))
+    {
+        return Ok(Some(InitialConformFail::TemporalAtom(failed - 1)));
     }
     if check_invariants {
         let code = crate::rt::at_level(0, || P::invariants_hold(state));

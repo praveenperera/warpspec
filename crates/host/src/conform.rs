@@ -487,17 +487,17 @@ impl<P: Spec> Engine<'_, P> {
                 return Ok(Some(CheckFail { kind, name: name.to_string() }));
             }
         }
-        if !self.checks.action.is_empty() {
-            if let Some(fail) = crate::rt::at_level(parent_level, || crate::check_order::eval_action_props::<P>(from, to, step_bits)) {
-                let (kind, name) = match fail {
-                    crate::check_order::ActionFail::Error(k) => {
-                        let a = self.checks.action[k].1;
-                        ("property evaluation error", atom_property::<P>(self.checks.action, a))
-                    }
-                    crate::check_order::ActionFail::Violated(k) => ("action property", self.checks.action[k].0.to_string()),
-                };
-                return Ok(Some(CheckFail { kind, name }));
-            }
+        if !self.checks.action.is_empty()
+            && let Some(fail) = crate::rt::at_level(parent_level, || crate::check_order::eval_action_props::<P>(from, to, step_bits))
+        {
+            let (kind, name) = match fail {
+                crate::check_order::ActionFail::Error(k) => {
+                    let a = self.checks.action[k].1;
+                    ("property evaluation error", atom_property::<P>(self.checks.action, a))
+                }
+                crate::check_order::ActionFail::Violated(k) => ("action property", self.checks.action[k].0.to_string()),
+            };
+            return Ok(Some(CheckFail { kind, name }));
         }
         Ok(None)
     }

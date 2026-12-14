@@ -487,10 +487,10 @@ fn kept_action_fault<P: Spec>(cur: &P::St, t: &P::St, bits: &mut Vec<u64>) -> Op
 /// Next generates go into `tally`, `path` and `ex` are scratch space
 fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>) -> Walk<P::St> {
     let worker = crate::rt::Worker::default();
-    worker.scope(|| walk_on::<P>(&worker, plan, id, block, stop, tally, path, ex))
+    worker.scope(|| walk_on::<P>(&worker, plan, id, block, stop, tally, (path, ex)))
 }
 
-fn walk_on<P: Spec>(worker: &crate::rt::Worker, plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>) -> Walk<P::St> {
+fn walk_on<P: Spec>(worker: &crate::rt::Worker, plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, (path, ex): (&mut Vec<P::St>, &mut Expansion<P::St>)) -> Walk<P::St> {
     let mut rng = Rng::for_trace(plan.seed, id);
     // Independent stream for interleaving kept vs pruned/overflow candidates in `-generate`,
     // keeping `rng` aligned with `cli/src/sim_file.rs` on Init and kept-successor picks
@@ -1097,10 +1097,11 @@ fn ends_pruned_at<P: Spec>(mut path: trace::Path<P::St>, code: u32, ord: usize) 
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     crate::rt::set_level(path.states.len() as u64);
-    crate::rt::task(|| P::traced_pruned(last, &mut |k, c, it| {
+    let worker = crate::rt::Worker::default();
+    worker.scope(|| P::traced_pruned(last, &mut |k, c, it| {
         if found.is_none() && c == code {
             if seen == ord {
-                found = Some(trace::PrunedEnd::successor(k, it));
+                found = Some(trace::PrunedEnd::successor(&worker, k, it));
             }
             seen += 1;
         }

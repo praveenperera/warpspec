@@ -424,12 +424,6 @@ pub fn expand_begin() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpansionReads(Vec<(u64, Option<i64>)>);
 
-impl ExpansionReads {
-    pub(crate) fn current() -> Self {
-        callback::with(Worker::reads)
-    }
-}
-
 /// Whether register `i` is set, as read `fx`
 pub fn reg_has(fx: u64, i: i64) -> bool {
     callback::with(|worker| worker.read(fx, i)).is_some()

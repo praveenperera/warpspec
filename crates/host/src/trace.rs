@@ -311,8 +311,8 @@ pub enum PrunedEnd {
 }
 
 impl PrunedEnd {
-    pub(crate) fn successor(slot: u32, it: &[u64]) -> Self {
-        Self::Successor { slot, it: it.to_vec(), reads: crate::rt::ExpansionReads::current() }
+    pub(crate) fn successor(worker: &crate::rt::Worker, slot: u32, it: &[u64]) -> Self {
+        Self::Successor { slot, it: it.to_vec(), reads: worker.reads() }
     }
 }
 
@@ -664,7 +664,7 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
             // continued violations need their effects before the search advances
             Some(fx) if mode == CheckMode::Bfs || !runtime.one_worker => {
                 if let Some(verified) = crate::rt::recover(|worker| {
-                    replay::<P>(worker, &plan, p, overflow, fx, t, &mut pass, &mut second)
+                    replay::<P>(worker, &plan, p, overflow, fx, t, (&mut pass, &mut second))
                         .filter(|d| d.outcome().settled() && !d.outcome().exits_run())
                 }) { return verified; }
                 tr::EffectEvidence::NotReplayed
@@ -694,7 +694,7 @@ impl<St> GenSink<St> for UntilFault {
 }
 
 /// Replay only TLC's walks, from the registers the previous walk left behind
-fn replay<P: Spec>(worker: &crate::rt::Worker, plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, t: TraceArgs, first: &mut tr::PassEvidence, second: &mut tr::PassEvidence) -> Option<tr::DecidedRecovery> {
+fn replay<P: Spec>(worker: &crate::rt::Worker, plan: &tr::RecoveryPlan, p: &Path<P::St>, overflow: Option<OverflowAction>, fx: crate::rt::RecoveryEffects, t: TraceArgs, (first, second): (&mut tr::PassEvidence, &mut tr::PassEvidence)) -> Option<tr::DecidedRecovery> {
     use tr::RecoveryVisibility::TlcVisibleEffects;
     let cap = t.max_set_size;
     let visible = |phase| plan.effects(phase) == Some(TlcVisibleEffects);
@@ -1995,9 +1995,10 @@ pub fn ends_pruned<P: Spec>(mut path: Path<P::St>, code: u32) -> Result<Path<P::
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     crate::rt::set_level(path.states.len() as u64);
-    crate::rt::task(|| P::traced_pruned(last, &mut |k, c, it| {
+    let worker = crate::rt::Worker::default();
+    worker.scope(|| P::traced_pruned(last, &mut |k, c, it| {
         if found.is_none() && c == code {
-            found = Some(PrunedEnd::successor(k, it));
+            found = Some(PrunedEnd::successor(&worker, k, it));
         }
     }));
     crate::rt::mute(was);
