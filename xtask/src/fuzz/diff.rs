@@ -1546,6 +1546,19 @@ fn still_fails(
     })
 }
 
+/// Whether TLC's `Bfs` outcome accepts the shrunk case as a spec for `sig`
+fn tlc_parses_for_shrink(outcome: &Outcome, sig: &Signature) -> bool {
+    match outcome {
+        Outcome::Unanswered(Unanswered::Tlc) => false,
+        Outcome::Rejected(_) => {
+            sig.kinds
+                .is_some_and(|(reference, _)| reference == outcome.label())
+                || (matches!(sig.field, Field::ExitCode) && sig.eval_codes.is_none())
+        }
+        _ => true,
+    }
+}
+
 /// Whether `sig` still fails on the case in `dir` and TLC takes the case as a spec
 fn fails_where_tlc_parses(
     oracles: &Oracles,
@@ -1558,7 +1571,7 @@ fn fails_where_tlc_parses(
         CheckResult::Mismatch { mismatches } => mismatches.iter().any(|m| m.signature() == *sig),
         _ => false,
     };
-    Ok(fails && s.tlc(TlcMode::Bfs)?.outcome != Outcome::Unanswered(Unanswered::Tlc))
+    Ok(fails && tlc_parses_for_shrink(&s.tlc(TlcMode::Bfs)?.outcome, sig))
 }
 
 fn shrink_case(
@@ -2856,5 +2869,51 @@ mod tests {
         assert!(msg.contains("no runnable checks"), "{msg}");
         assert!(msg.contains("dfid"), "{msg}");
         assert!(msg.contains("random_tlc_order"), "{msg}");
+    }
+
+    #[test]
+    fn shrink_gate_rejects_broken_specs_unless_mismatch_is_rejection() {
+        let fault = Signature {
+            check: Check::Bfs,
+            field: Field::Fault,
+            kinds: None,
+            eval_codes: None,
+        };
+        assert!(tlc_parses_for_shrink(&Outcome::Pass, &fault));
+        assert!(!tlc_parses_for_shrink(
+            &Outcome::Unanswered(Unanswered::Tlc),
+            &fault
+        ));
+        assert!(!tlc_parses_for_shrink(&Outcome::Rejected(150), &fault));
+
+        let eval_code = Signature {
+            check: Check::Bfs,
+            field: Field::ExitCode,
+            kinds: None,
+            eval_codes: Some((Some(75), Some(255))),
+        };
+        assert!(!tlc_parses_for_shrink(&Outcome::Rejected(150), &eval_code));
+
+        let rejected_verdict = Signature {
+            check: Check::Bfs,
+            field: Field::Verdict,
+            kinds: Some(("rejected", "pass")),
+            eval_codes: None,
+        };
+        assert!(tlc_parses_for_shrink(
+            &Outcome::Rejected(151),
+            &rejected_verdict
+        ));
+
+        let rejected_code = Signature {
+            check: Check::Bfs,
+            field: Field::ExitCode,
+            kinds: None,
+            eval_codes: None,
+        };
+        assert!(tlc_parses_for_shrink(
+            &Outcome::Rejected(150),
+            &rejected_code
+        ));
     }
 }

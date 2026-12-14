@@ -582,6 +582,7 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
                 stop = None;
             } else if line.starts_with("Error: ")
                 && !line.starts_with("Error: The behavior up to this point is:")
+                && !line.starts_with("Error: The following behavior constitutes a counter-example:")
             {
                 // a later evaluation error owns its own trace, even if TLC prints it twice
                 stop.get_or_insert(offset);
