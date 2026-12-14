@@ -4470,19 +4470,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 /// room. A guard's stays truncated, which the guard raises or refuses as it reads it
 impl Sites {
     fn truncation(&self, target: &EvalTarget) -> Kind {
-        let id = self.intern(Site {
-            why: Why::Cut,
-            at: self
-                .store
-                .borrow()
-                .as_deref()
-                .unwrap_or("Append")
-                .to_string(),
-            detail: "the capacity its CONSTRAINT's cap gives it".into(),
-        });
+        const DETAIL: &str = "the capacity its CONSTRAINT's cap gives it";
         match target.assigned {
-            Some(a) if !(a.holds_seq && target.here) => Kind::Overflow(id),
-            _ => Kind::Truncated(id),
+            Some(a) if !(a.holds_seq && target.here) => self.overflow(Why::Cut, "Append", DETAIL),
+            // a pruned check can become a stop after the store has ended
+            _ => Kind::Truncated(self.intern(Site {
+                why: Why::Cut,
+                at: "Append".into(),
+                detail: DETAIL.into(),
+            })),
         }
     }
 }

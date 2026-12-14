@@ -376,7 +376,7 @@ impl Decoder<'_> {
                 let n = self.array_head(start, "tag 258 must enclose an array")?;
                 let xs = self.items(n)?;
                 self.distinct(start, &xs, "element")?;
-                Ok(CV::set(&Default::default(), xs))
+                Ok(CV::set(&self.ranks.order.tracker, xs))
             }
             TAG_FUNCTION => {
                 let complaint = "tag 33000 must enclose an array of [key, value] arrays";

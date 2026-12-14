@@ -1205,8 +1205,9 @@ impl<P: Spec> Engine<'_, P> {
                 // a successor the model could not build never matches, and says why here
                 let mut notes: Vec<String> = Vec::new();
                 for fs in f {
-                    let id = fs.rep_node();
-                    let note = match P::overflow_action(&self.nodes[id].state, trace::PrunedChecks::Checked) {
+                    let node = &self.nodes[fs.rep_node()];
+                    let overflow = crate::rt::at_level(node.level, || P::overflow_action(&node.state, trace::PrunedChecks::Checked));
+                    let note = match overflow {
                         Some(OverflowAction::Slot { slot: k, .. }) => format!("from a state matched at line {}, action {} overflowed the state encoding or raised an evaluation error, so its successors are missing", prev_line.unwrap_or(0), trace::op_name(slot_name::<P>(k))),
                         Some(OverflowAction::Unnamed) => format!("from a state matched at line {}, an action overflowed the state encoding or raised an evaluation error, so its successors are missing", prev_line.unwrap_or(0)),
                         None => continue,

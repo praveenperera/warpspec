@@ -71,7 +71,7 @@ impl std::hash::Hash for Name {
 
 impl PartialEq for Name {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text && self.cmp(other).is_eq()
+        self.text == other.text
     }
 }
 
@@ -103,14 +103,19 @@ impl PartialOrd for Name {
 
 impl Ord for Name {
     fn cmp(&self, other: &Self) -> Ordering {
-        if std::rc::Rc::ptr_eq(self.order.as_ranks(), other.order.as_ranks()) {
-            return self.order.cmp_names(&self.text, &other.text);
+        if self == other {
+            return Ordering::Equal;
         }
-        // retained values can come from different rounds or independent models
-        let rank = |name: &Name| name.order.rank(&name.text).unwrap_or(usize::MAX);
-        rank(self)
-            .cmp(&rank(other))
-            .then_with(|| self.text.cmp(&other.text))
+        let order = self.order.cmp_names(&self.text, &other.text);
+        // retries can retain names from an earlier pass. Both tables must
+        // record comparisons of unranked names before startup closes
+        if !std::rc::Rc::ptr_eq(self.order.as_ranks(), other.order.as_ranks())
+            && order != other.order.cmp_names(&self.text, &other.text)
+        {
+            // independent models can have opposite interning orders
+            return self.text.cmp(&other.text);
+        }
+        order
     }
 }
 
