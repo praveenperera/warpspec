@@ -423,10 +423,12 @@ jobs:
         include:
           - part: core
             save: true
+            timeout: 90
           - part: tlc
             save: false
+            timeout: ${{ github.event_name == 'pull_request' && 60 || 120 }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.part == 'tlc' && github.event_name != 'pull_request' && 120 || 60 }}
+    timeout-minutes: ${{ matrix.timeout }}
     defaults:
       run:
         shell: bash
