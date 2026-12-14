@@ -4008,7 +4008,7 @@ impl Members {
                     return Ok(Self::Interval(*a, len));
                 }
                 Lazy::Subset(s) => {
-                    let base = s.members_for_enum(budget)?;
+                    let base = s.members_for_enum(budget).map_err(Fault::wrapped)?;
                     if base.len() < 63 {
                         let len = 1u128 << base.len();
                         return Ok(Self::Subset(base, len));
@@ -4088,35 +4088,16 @@ impl Members {
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
-                // `SetOfTuplesValue.elements()` first calls `this.isEmpty()` (checking factors
-                // left-to-right so `1 \X {}` errors on `1` while `{} \X Nat` and `Nat \X [f : {}]`
-                // return empty without enumerating `Nat`), then lazily walks each factor's
-                // `elements()` preserving raw repeats and order.
                 Lazy::Product(ss) => {
-                    if value_is_empty(set, budget)? {
-                        return Ok(Self::Listed(Items::small(Vec::new())));
-                    }
-                    let mut factors = Vec::with_capacity(ss.len());
-                    for s in ss {
-                        let m = Self::of(s, budget)?;
-                        if m.len() == 0 {
-                            return Ok(Self::Listed(Items::small(Vec::new())));
-                        }
-                        if m.has_prefix_fault() {
-                            return Err(Fault::unsupported(
-                                "enumerating a Cartesian product containing a lazy filtered set \
+                    let product = Self::product(set, ss, budget)?;
+                    if product.has_prefix_fault() {
+                        return Err(Fault::unsupported(
+                            "enumerating a Cartesian product containing a lazy filtered set \
                                  whose predicate fails, whose lookahead order depends on TLC's \
                                  enumerator",
-                            ));
-                        }
-                        factors.push(m);
+                        ));
                     }
-                    if let Some(len) = factors
-                        .iter()
-                        .try_fold(1u128, |acc, f| acc.checked_mul(f.len()))
-                    {
-                        return Ok(Self::Product { sets: factors, len });
-                    }
+                    return Ok(product);
                 }
                 Lazy::Union(s) => {
                     return Self::of_union(set, s, budget, false);
@@ -4181,6 +4162,29 @@ impl Members {
             }
         }
         Ok(Self::Listed(set.members_for_enum(budget)?))
+    }
+
+    /// SetOfTuplesValue.elements catches errors opening the factors, including
+    /// the first lookup for isEmpty, before nextElement walks them outside the catch
+    fn product(set: &Value, ss: &[Value], budget: value::Budget<'_>) -> R<Self> {
+        if value_is_empty(set, budget).map_err(Fault::wrapped)? {
+            return Ok(Self::Listed(Items::small(Vec::new())));
+        }
+        let mut sets = Vec::with_capacity(ss.len());
+        for s in ss {
+            let m = Self::of(s, budget).map_err(Fault::wrapped)?;
+            if m.len() == 0 {
+                return Ok(Self::Listed(Items::small(Vec::new())));
+            }
+            sets.push(m);
+        }
+        let len = sets
+            .iter()
+            .try_fold(1u128, |n, m| n.checked_mul(m.len()))
+            .ok_or_else(|| {
+                Fault::unsupported("enumerating a Cartesian product larger than u128")
+            })?;
+        Ok(Self::Product { sets, len })
     }
 
     /// Walks `UNION s` in TLC's `UnionValue.elements()` order, accepting a strictly sorted
@@ -4259,7 +4263,23 @@ impl Members {
         if let Value::Lazy(l) = set {
             match &**l {
                 Lazy::Interval(..) | Lazy::Subset(_) => return Self::of(set, budget),
-                Lazy::FunSet(..) | Lazy::RecSet(..) | Lazy::Product(..) => {
+                Lazy::Product(ss) => {
+                    // toSetEnum walks every tuple before sorting. Asking a union for
+                    // its size here would wrap a later predicate error too early
+                    let m = Self::product(set, ss, budget)?;
+                    if m.has_prefix_fault() {
+                        for i in 0..m.len() {
+                            budget.tick()?;
+                            m.get(i, budget)?;
+                            budget.check_set_size((i + 1).min(u64::MAX as u128) as u64)?;
+                        }
+                    }
+                    budget.check_set_size(m.len().min(u64::MAX as u128) as u64)?;
+                    if m.sorted() {
+                        return Ok(m);
+                    }
+                }
+                Lazy::FunSet(..) | Lazy::RecSet(..) => {
                     // TLC's `toSetEnum` appends raw elements into a `ValueVec` before sorting
                     // and deduplicating, so `-maxSetSize` bounds the raw element count (`m.len()`),
                     // not only the deduplicated `lazy_len`.

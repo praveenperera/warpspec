@@ -26929,6 +26929,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     #[inline(never)]
     fn ev_field(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         let Ast::Field(r, f) = e else { unreachable!() };
+        // a projection does not need to print the whole environment as a record
+        if let Ast::Ident(n) = &**r
+            && let Some(Ast::Apply(op, args)) = self.global_def(env, n)
+            && op == crate::bundled::JAVA_OVERRIDE
+            && let [Ast::Str(id)] = args.as_slice()
+            && id == "IOUtils!IOEnv"
+        {
+            cx.lazy_dom = None;
+            cx.fn_origins = OriginTree::default();
+            return self
+                .with_effects(|b| b.env_field(f))
+                .ok_or(crate::cv::Fault::EffectRequired)?
+                .map(V::C);
+        }
         // `TLCGet("config").f` reads one field of TLC's run settings, which builds no record
         if let Some(v) = self.config_field(env, r, f) {
             cx.lazy_dom = None;

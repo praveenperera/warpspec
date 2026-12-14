@@ -421,6 +421,14 @@ impl<V: Data, B: Build<V>> Decoder<'_, V, B> {
     fn function(&self, start: usize, kv: Vec<(V, V)>) -> R<V> {
         let keys: Vec<V> = kv.iter().map(|(k, _)| k.clone()).collect();
         self.distinct(start, &keys, "key")?;
+        // CBOR converts a map with only string keys to a RecordValue
+        if keys.iter().all(|k| matches!(k.view(), View::Str(_))) {
+            for key in &keys {
+                if let View::Str(name) = key.view() {
+                    crate::external_field(V::text(name))?;
+                }
+            }
+        }
         // the Java builds a function on the keys it read, which `DOMAIN` lists
         self.build.function(kv)
     }

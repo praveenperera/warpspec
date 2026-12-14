@@ -1555,7 +1555,7 @@ impl<'p> Machine<'p> {
         let names = cols
             .iter()
             .map(|c| match c {
-                Value::Str(n) => Ok(n.clone()),
+                Value::Str(n) => warpspec_value::external_field(n.as_str()).map(|_| n.clone()),
                 _ => Err(Fault::eval(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),

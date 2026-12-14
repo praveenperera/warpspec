@@ -517,3 +517,42 @@ TypeOK == s \subseteq (0..4) \X (0..4) /\ n \in 0..4 /\ t \in 0..4
         }
     }
 }
+
+#[test]
+fn filter_errors_follow_the_enumerating_operation() {
+    let union = format!(r"{DIV} \cup {{<<n, 1>>}}");
+    for (set, op, exit) in [
+        (DIV, r"\E q \in SUBSET s' : t' = 0", 75),
+        (DIV, r"s' \subseteq s' /\ t' = 0", 75),
+        (DIV, r"\E q \in s' : t' = 0", 255),
+        (DIV, r"(\A q \in s' : TRUE) /\ t' = 0", 255),
+        (DIV, r"t' = CHOOSE q \in s' : TRUE", 255),
+        // the singleton gives TLC a first tuple before the predicate fails
+        (DIV, r"\E q \in s' \X {1} : t' = 0", 75),
+        (&union, r"\E q \in s' \X {1} : t' = 0", 255),
+    ] {
+        let tla = module(&format!(r"n' = 1 /\ s' = {set} /\ {op}"));
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg(true), &[], backend) {
+                if matches!(backend, "jit" | "rustc") {
+                    assert_eq!(code, Some(1), "{op} {at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{op} {at}: {v}");
+                    assert_eq!(v["stats"], Value::Null, "{op} {at}: {v}");
+                    assert_eq!(v["violation"], Value::Null, "{op} {at}: {v}");
+                    continue;
+                }
+                assert_eq!(code, Some(exit), "{op} {at}: {v}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{op} {at}: {v}");
+                assert_eq!(stopped_counts(&v), (1, 1, 1), "{op} {at}: {v}");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{op} {at}: {v}");
+                assert_eq!(
+                    v["trace"][0]["tla"],
+                    serde_json::json!({
+                        "n": "0", "s": "{<<0, 0>>, <<1, 0>>, <<1, 1>>}", "t": "0"
+                    }),
+                    "{op} {at}: {v}"
+                );
+            }
+        }
+    }
+}

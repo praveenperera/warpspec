@@ -1092,7 +1092,7 @@ pub struct Builtins {
     io: Io,
     /// Notes for the model's header, such as a print that is not shown
     notes: Vec<String>,
-    env: Option<CV>,
+    env: Option<BTreeMap<String, String>>,
     /// Whether the definitions TLC computes before the ASSUMEs are being evaluated, where a
     /// file write happens as in an ASSUME
     startup: bool,
@@ -3059,7 +3059,17 @@ impl Builtins {
                         .into()
                 })
             }),
-            ("IOUtils!IOEnv", []) => Ok(self.env()),
+            ("IOUtils!IOEnv", []) => self
+                .env()
+                .iter()
+                .map(|(k, v)| {
+                    Ok((
+                        warpspec_value::external_field(k)?.to_owned(),
+                        CV::Str(v.clone()),
+                    ))
+                })
+                .collect::<R<_>>()
+                .map(CV::rec),
             ("IOUtils!atoi", [CV::Str(s)]) => s
                 .parse::<i32>()
                 .map(|i| CV::Int(i as i64))
@@ -3227,28 +3237,36 @@ impl Builtins {
         })
     }
 
-    fn env(&mut self) -> CV {
+    /// Read one variable without constructing a record from unrelated names
+    pub(crate) fn env_field(&mut self, name: &str) -> R<CV> {
+        self.java_effect(JavaOverride::IoEnv)?;
+        self.env()
+            .get(name)
+            .cloned()
+            .map(CV::Str)
+            .ok_or_else(|| eval_error(format!("no field {name} in IOEnv")))
+    }
+
+    fn env(&mut self) -> &BTreeMap<String, String> {
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
         let env_overrides = &self.config.env;
-        self.env
-            .get_or_insert_with(|| {
-                let mut vars: BTreeMap<String, String> = std::env::vars_os()
-                    .map(|(k, v)| {
-                        (
-                            k.to_string_lossy().into_owned(),
-                            v.to_string_lossy().into_owned(),
-                        )
-                    })
-                    .collect();
-                for (k, v) in env_overrides {
-                    match v {
-                        Some(v) => vars.insert(k.clone(), v.clone()),
-                        None => vars.remove(k),
-                    };
-                }
-                CV::rec(vars.into_iter().map(|(k, v)| (k, CV::Str(v))).collect())
-            })
-            .clone()
+        self.env.get_or_insert_with(|| {
+            let mut vars: BTreeMap<String, String> = std::env::vars_os()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            for (k, v) in env_overrides {
+                match v {
+                    Some(v) => vars.insert(k.clone(), v.clone()),
+                    None => vars.remove(k),
+                };
+            }
+            vars
+        })
     }
 
     /// What the Java gives for an argument TLC holds as a function where it takes only a
@@ -3754,7 +3772,7 @@ impl Builtins {
         let names = cols
             .iter()
             .map(|c| match c {
-                CV::Str(n) => Ok(n.clone()),
+                CV::Str(n) => warpspec_value::external_field(n).map(str::to_owned),
                 _ => Err(eval_error(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),
@@ -5942,7 +5960,7 @@ fn from_json(j: &serde_json::Value) -> R<CV> {
         J::Array(xs) => CV::Tup(xs.iter().map(from_json).collect::<R<_>>()?),
         J::Object(m) => CV::rec(
             m.iter()
-                .map(|(k, v)| Ok((k.clone(), from_json(v)?)))
+                .map(|(k, v)| Ok((warpspec_value::external_field(k)?.to_owned(), from_json(v)?)))
                 .collect::<R<_>>()?,
         ),
         J::Bool(b) => CV::Bool(*b),
@@ -6515,6 +6533,11 @@ mod tests {
         ]);
         let j = json_node(&v, None, HeldFields::NORMALIZED).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
+        assert!(matches!(
+            from_json(&serde_json::from_str(&j).unwrap()),
+            Err(warpspec_value::Fault::Unsupported(_))
+        ));
+        let j = j.replace("\"2\"", "\"key\"");
         let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
         // sets come back as sequences and functions as records, as in TLC
         assert_eq!(back.field("n").unwrap(), CV::Int(3));
@@ -6524,7 +6547,7 @@ mod tests {
         );
         assert_eq!(
             back.field("f").unwrap(),
-            CV::rec(vec![("2".into(), CV::Int(0))])
+            CV::rec(vec![("key".into(), CV::Int(0))])
         );
     }
 

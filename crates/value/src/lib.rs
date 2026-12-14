@@ -53,3 +53,14 @@ pub use val::{
     walkable, write_str_lit,
 };
 pub use warpspec_sema::{Atom, Interner};
+
+/// A field whose record and string-domain function have the same TLC text
+pub fn external_field(name: &str) -> R<&str> {
+    if warpspec_intern::is_name(name) {
+        Ok(name)
+    } else {
+        Err(Fault::unsupported(format!(
+            "an external record field {name:?} that TLC prints differently from a function key"
+        )))
+    }
+}

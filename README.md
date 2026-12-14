@@ -99,6 +99,8 @@ warpspec upgrade                                     # update to the latest rele
 
 WarpSpec prints a function with a nonempty domain as a record when every key is a string that TLC accepts as a field name. For example, `"a" :> 1` prints as `[a |-> 1]`. An empty key keeps the function form `("" :> 1)`.
 
+When a JSON object, CSV row, CBOR map with string keys, or environment record has a field such as `""` or `"a b"`, WarpSpec stops with an unsupported input error.
+
 If the search cannot identify the first failure in TLC’s order, it stops with an error instead of reporting a different failure.
 
 See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, plus [docs/pcal.md](docs/pcal.md) and [docs/conform.md](docs/conform.md).

@@ -155,3 +155,76 @@ Inv == x[""] = 1
         }
     }
 }
+
+#[test]
+fn external_records_with_non_name_keys_stop_before_printing() {
+    for (module, read, data) in [
+        ("Json", r#"JsonDeserialize("data")"#, r#"{"":1,"a b":2}"#),
+        (
+            "Json",
+            r#"ndJsonDeserialize("data")"#,
+            "1\n{\"ok\":[{\"a b\":2}]}\n",
+        ),
+        ("CSV", r#"CSVRead(<<"", "a b">>, ",", "data")"#, "1,2\n"),
+        ("CBOR", "FromCBOR(<<161, 96, 1>>)", ""),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("data");
+        std::fs::write(&path, data).unwrap();
+        let read = read.replace("\"data\"", &format!("\"{}\"", path.display()));
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, {module}\nVARIABLE x\nASSUME PrintT({read})\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\n", &[], backend)
+            {
+                assert_eq!(code, Some(1), "{read} {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{read} {at}: {v}");
+                assert_eq!(v["prints"], json!([]), "{read} {at}: {v}");
+                assert_eq!(v["stats"], json!(null), "{read} {at}: {v}");
+                assert_eq!(v["trace"], json!(null), "{read} {at}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_invalid_environment_field_only_blocks_the_whole_record() {
+    let dir = tempdir().unwrap();
+    for (expr, exit, prints) in [
+        ("IOEnv.WS_FIELD", 0, json!(["\"value\""])),
+        ("IOEnv", 1, json!([])),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS IOUtils, TLC\nVARIABLE x\nASSUME PrintT({expr})\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = crate::harness::warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .env("a b", "other")
+            .env("WS_FIELD", "value")
+            .output()
+            .unwrap();
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{expr} {backend}: {v}");
+            assert_eq!(v["prints"], prints, "{expr} {backend}: {v}");
+            if exit == 0 {
+                assert_eq!(v["stats"]["distinct"], 1, "{v}");
+                assert_eq!(v["stats"]["generated"], 2, "{v}");
+            } else {
+                assert_eq!(v["result"], "stopped", "{v}");
+                assert_eq!(v["stats"], json!(null), "{v}");
+                assert_eq!(v["trace"], json!(null), "{v}");
+            }
+        }
+    }
+}

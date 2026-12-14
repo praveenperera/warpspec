@@ -652,7 +652,7 @@ fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> 
         J::Object(m) => Value::rec(
             m.iter()
                 .map(|(k, v)| {
-                    let k = interner.atom(k);
+                    let k = interner.atom(warpspec_value::external_field(k)?);
                     Ok((k, from_json(v, interner, budget)?))
                 })
                 .collect::<R<_>>()?,
@@ -1389,6 +1389,11 @@ mod tests {
         );
         let j = to_json(&v, Budget::OUTSIDE_EVAL).unwrap();
         assert_eq!(j, r#"{"n":3,"s":[1,2],"t":["a\nb",false],"f":{"2":0}}"#);
+        assert!(matches!(
+            json_file_value(&j, "d.json", &i, Budget::OUTSIDE_EVAL),
+            Err(Fault::Unsupported(_))
+        ));
+        let j = j.replace("\"2\"", "\"key\"");
         let back = json_file_value(&j, "d.json", &i, Budget::OUTSIDE_EVAL).unwrap();
         let get = |f: &str| {
             back.apply(&s(&i, f), Budget::OUTSIDE_EVAL)
@@ -1397,7 +1402,7 @@ mod tests {
         };
         assert_eq!(get("n"), Value::Int(3));
         assert_eq!(get("s"), seq(vec![Value::Int(1), Value::Int(2)]));
-        assert_eq!(get("f"), rec(&i, vec![("2", Value::Int(0))]));
+        assert_eq!(get("f"), rec(&i, vec![("key", Value::Int(0))]));
         assert_eq!(get("t"), seq(vec![s(&i, "a\nb"), Value::FALSE]));
     }
 

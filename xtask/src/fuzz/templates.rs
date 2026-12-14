@@ -2097,10 +2097,13 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
         _ => (filter.clone(), "filter_alone"),
     };
     features.insert(rhs_feature);
-    let (later, later_feature) = match rng.below(4) {
+    let (later, later_feature) = match rng.below(7) {
         0 => ("\\E q \\in s' : t' = q[1]", "later_exists"),
         1 => ("t' \\in {q[2] : q \\in s'}", "later_map"),
         2 => ("t' = Cardinality(s') % 5", "later_count"),
+        3 => (r"\E q \in SUBSET s' : t' = 0", "later_subset"),
+        4 => (r"s' \subseteq s' /\ t' = 0", "later_subseteq"),
+        5 => (r"\E q \in s' \X {1} : t' = 0", "later_product"),
         _ => ("t' = t", "later_none"),
     };
     features.insert(later_feature);
@@ -2977,6 +2980,9 @@ mod tests {
                     "later_exists",
                     "later_map",
                     "later_count",
+                    "later_subset",
+                    "later_subseteq",
+                    "later_product",
                     "later_none",
                     "view",
                 ][..],

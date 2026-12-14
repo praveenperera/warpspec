@@ -4899,6 +4899,11 @@ fn unreduced_member(
 /// `a \subseteq b`, enumerating `a` first so an empty `a` accepts any `b` as TLC's
 /// `EnumerableValue.isSubsetEq` does
 pub fn subseteq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
+    // EnumerableValue.isSubsetEq catches failures both opening and walking the enumeration
+    subseteq_inner(a, b, budget).map_err(Fault::wrapped)
+}
+
+fn subseteq_inner(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
     // TLC's SubsetValue.isSubsetEq tests `SUBSET S \subseteq SUBSET T` as `S \subseteq T`
     // without listing either powerset, where S is a set TLC can walk (any but `Nat`, `Int`,
     // `STRING` and `Seq(S)`); a set held inside a value is the SubsetValue TLC built
@@ -4929,7 +4934,7 @@ pub fn subseteq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         }
         for i in p..=q {
             budget.tick()?;
-            if !member(&Value::Int(i), b, budget).map_err(Fault::demote_module)? {
+            if !member(&Value::Int(i), b, budget)? {
                 return Ok(false);
             }
         }
@@ -4937,7 +4942,7 @@ pub fn subseteq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
     }
     for x in a.members_for_enum(budget)?.iter() {
         budget.tick()?;
-        if !member(x, b, budget).map_err(Fault::demote_module)? {
+        if !member(x, b, budget)? {
             return Ok(false);
         }
     }
