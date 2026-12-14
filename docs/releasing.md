@@ -23,7 +23,7 @@ On a fresh checkout, fetch the pinned test inputs. Then use the
 [audit runner](../xtask/README.md#run-soundness-audit-shards) locally or in the cloud:
 
 ```bash
-scripts/fetch_test_corpus.sh
+cargo fetch-corpus
 cargo xtask audit-shards 1/18 2/18 --workers 4 --json-out local.json
 cargo xtask audit-shards --all --workers 60 --test-timeout-secs 900 --json-out audit.json
 ```
@@ -52,7 +52,7 @@ SHA-256 and queue job ID in `$inputs/cargo_less_smoke.json`. Assemble the
 evidence on the clean candidate checkout with the other queued results.
 
 ```bash
-python3 scripts/release_evidence.py "$inputs" > evidence.json
+cargo xtask release-evidence "$inputs" > evidence.json
 cargo xtask verify release-record generate --version "${tag#v}" --commit "$sha" \
   --previous-commit "$previous_sha" --evidence evidence.json --archives-dir dist --out release-record.json
 cargo xtask verify release-record verify release-record.json --version "${tag#v}" \

@@ -120,61 +120,6 @@ fn nightly_runs_every_adversarial_template_with_community_modules() {
 }
 
 #[test]
-fn collector_reads_the_producers_check_summary_and_libtest_output() {
-    use std::collections::BTreeMap;
-    use xtask::fuzz::diff::{
-        Check, CheckSummary,
-        coverage::{Terminal, Threshold},
-    };
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let row = CheckSummary {
-        threshold: Threshold {
-            min_compared: 25,
-            min_coverage_pct: 50,
-        },
-        mode: Check::Jit.mode(),
-        mandatory: true,
-        outcomes: std::iter::repeat_n(Terminal::Matched, 100).collect(),
-        reasons: BTreeMap::new(),
-        actual_backend: BTreeMap::from([("jit".into(), 100)]),
-        matched_backend: BTreeMap::from([("jit".into(), 100)]),
-        cache: BTreeMap::from([("built", 100)]),
-        shortfall: None,
-    };
-    let raw = json!({"template":"random","specs":100,"passed":true,"failures":[],"mismatches":[],
-                     "comparisons":row.outcomes,"per_check":{"jit":row}});
-    fs::write(tmp.path().join("summary.json"), raw.to_string()).unwrap();
-    fs::write(tmp.path().join("audit.log"),"test a::b ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out\n").unwrap();
-    let output = Command::new("python3")
-        .current_dir(root.join("scripts"))
-        .args([
-            "-c",
-            r#"
-import json, sys
-from pathlib import Path
-from release_evidence import campaign, tests
-base = Path(sys.argv[1])
-print(json.dumps([campaign(base / "summary.json"), tests(base / "audit.log", 17)]))
-"#,
-        ])
-        .arg(tmp.path())
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let fixture = release::evidence(&"a".repeat(40), vec![], b"archive");
-    assert_eq!(
-        result[0]["per_check"]["jit"],
-        fixture["summaries"]["fuzz_diff"][0]["per_check"]["jit"]
-    );
-    assert_eq!(result[1], json!(["a::b"]));
-}
-
-#[test]
 fn audit_pool_shares_work_but_not_caches_and_rejects_incomplete_runs() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;

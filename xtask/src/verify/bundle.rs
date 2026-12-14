@@ -739,33 +739,34 @@ pub fn gpu_run(bundle: &Path) -> Result<bool> {
     Ok(bad == 0 && gates)
 }
 
-/// `cargo xtask verify gpu-modal`: runs the bundle on one Modal L40S through
-/// `scripts/gpu_verify_modal.py` and copies its results back to `out`; the container's
-/// `verify gpu-run` gets `sanitizers` as its `GPU_SANITIZERS`
+/// Run the Modal client separately so the bundle needs no cloud dependencies
 pub fn gpu_modal(
     root: &Path,
     bundle: Option<&Path>,
     out: Option<&Path>,
     sanitizers: &gpu_run::CudaSanitizers,
 ) -> Result<bool> {
-    let mut cmd = Command::new("modal");
-    cmd.arg("run")
-        .arg(root.join("scripts/gpu_verify_modal.py"))
+    let archive = match bundle {
+        Some(path) => util::absolute(path)?,
+        None => util::cache_dir()?.join("gpu-verify.tgz"),
+    };
+    let dest = match out {
+        Some(path) => util::absolute(path)?,
+        None => root.join("results/gpu/modal-l40s"),
+    };
+    Ok(util::cargo()
         .current_dir(root)
-        // the container sees none of this process's environment, so the list goes as an
-        // argument of the local entrypoint
-        .arg("--sanitizers")
-        .arg(sanitizers.to_string());
-    if let Some(o) = out {
-        cmd.arg("--out").arg(util::absolute(o)?);
-    }
-
-    if let Some(b) = bundle {
-        cmd.env("GPU_VERIFY_BUNDLE", util::absolute(b)?);
-    }
-
-    Ok(cmd
-        .status()
-        .wrap_err("starting modal; pip install modal and run modal setup")?
+        .args([
+            "run",
+            "--locked",
+            "--quiet",
+            "--manifest-path",
+            "xtask/modal/Cargo.toml",
+            "--",
+        ])
+        .arg(archive)
+        .arg(dest)
+        .env("GPU_SANITIZERS", sanitizers.to_string())
+        .status()?
         .success())
 }

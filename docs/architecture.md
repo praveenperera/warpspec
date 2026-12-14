@@ -1153,7 +1153,7 @@ On the GPU, every sanitizer gate of `cargo xtask verify gpu-suite` (the `check`,
 | `npm/` | The `warpspec` npm package, its four platform packages and `npm/scripts/npm.mjs`, which versions, stages, smoke-tests and publishes them |
 | `skills/warpspec/` | Agent skill for modelling and checking with `warpspec check --json` |
 | `xtask/` | Rust maintenance CLI (`cargo xtask`) for builds, model generation, sweeps, benchmarks, TLC oracles, feature scans, differential testing against TLC with FuzzTLA and generated specs ([docs/fuzzing.md](fuzzing.md)) and Modal GPU verification |
-| `scripts/` | `install.sh` and `install.ps1` (end-user installers for Linux and macOS, and for Windows), `gpu_verify_modal.py` (Modal entrypoint), `check_sweep.py` (every regression model through `warpspec check`, against TLC's counts) and `JfrSplit.java` (TLC JFR profiler helper) |
+| `scripts/` | `install.sh` and `install.ps1` (end-user installers for Linux and macOS, and for Windows), CI test selection, release run checks, and `JfrSplit.java` (TLC JFR profiler helper) |
 | `results/` | Raw JSON, TLC logs, sweep tables and profiles behind the published numbers |
 
-The TLC and tla-mc oracle scripts expect `tla2tools.jar` v1.8.0, CommunityModules and tla-mc in the gitignored `tools/` and `third_party/`, and the tlaplus/Examples checkout in `corpus/examples`. tla-mc is a benchmark comparison only; nothing shipped uses it.
+The TLC and tla-mc oracle commands expect `tla2tools.jar` v1.8.0, CommunityModules and tla-mc in the gitignored `tools/` and `third_party/`, and the tlaplus/Examples checkout in `corpus/examples`. tla-mc is a benchmark comparison only; nothing shipped uses it.

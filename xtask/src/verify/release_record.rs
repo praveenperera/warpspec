@@ -38,13 +38,13 @@ pub const SIDECAR_SUFFIX: &str = ".sha256";
 
 // scripts/ci_tests.py partitions the release audit into exactly 18 jobs
 pub(crate) const AUDIT_SHARDS: u32 = 18;
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct TestInventory {
     cross_product: Vec<String>,
     audits: PlatformAudits,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct PlatformAudits {
     macos: [AuditTests; AUDIT_SHARDS as usize],
     linux: [AuditTests; AUDIT_SHARDS as usize],
@@ -57,7 +57,7 @@ pub(crate) enum Platform {
     Linux,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct AuditTests {
     passed: u64,
     tests_sha256: Sha256Digest,
@@ -693,6 +693,7 @@ impl From<ShardInventory> for RawShardInventory {
 
 mod summaries;
 use summaries::Summaries;
+pub(crate) use summaries::collect;
 
 /// A comparison suite a release must report
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

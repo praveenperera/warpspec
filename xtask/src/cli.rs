@@ -59,6 +59,37 @@ pub struct Cli {
 /// A task group
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
+    /// Check repository files, commits and PR text for internal IDs
+    CheckInternalIds(crate::ids::Options),
+    /// Collect release evidence or refresh the test inventory
+    ReleaseEvidence(crate::verify::release_record::collect::Options),
+    /// Compare the CLI with the regression manifest
+    CheckSweep {
+        warpspec: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        flags: Vec<String>,
+    },
+    /// Render the Homebrew formula for a release
+    Homebrew { tag: String, sums: Option<PathBuf> },
+    /// Regenerate the PlusCal translation fixtures
+    PcalRegen {
+        #[arg(env = "TLA2TOOLS_JAR")]
+        jar: Option<PathBuf>,
+    },
+    /// Record a PlusCal explode fixture from a copy of a spec
+    PcalOracle {
+        spec: PathBuf,
+        output: PathBuf,
+        #[arg(long, env = "TLA2TOOLS_JAR")]
+        jar: Option<PathBuf>,
+    },
+    /// Profile both one-worker PaxosCommit checkers with Callgrind
+    ProfilePaxos {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        host: Option<PathBuf>,
+    },
     /// The cuda-oxide toolchain and the PTX and host builds
     #[command(subcommand)]
     Build(BuildCmd),
@@ -266,7 +297,7 @@ pub enum VerifyCmd {
         #[arg(long)]
         bundle: Option<PathBuf>,
     },
-    /// Run the bundle on one Modal L40S through scripts/gpu_verify_modal.py
+    /// Run the bundle on one Modal L40S
     GpuModal {
         /// The bundle archive (default ~/.cache/tla-gpu/gpu-verify.tgz)
         #[arg(long, env = "GPU_VERIFY_BUNDLE")]
@@ -887,6 +918,15 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     let root = util::repo_root(root_arg.as_deref())?;
     let cache = util::cache_dir()?;
     match cli.cmd {
+        Cmd::CheckInternalIds(opts) => crate::ids::run(&root, opts)?,
+        Cmd::ReleaseEvidence(opts) => release_record::collect::run(&root, opts)?,
+        Cmd::CheckSweep { warpspec, flags } => crate::check_sweep::run(&root, &warpspec, &flags)?,
+        Cmd::Homebrew { tag, sums } => crate::maintenance::homebrew(&root, &tag, sums.as_deref())?,
+        Cmd::PcalRegen { jar } => crate::maintenance::regen(&root, jar)?,
+        Cmd::PcalOracle { spec, output, jar } => {
+            crate::maintenance::oracle(&root, &spec, &output, jar)?
+        }
+        Cmd::ProfilePaxos { out, host } => crate::profile::run(&root, out, host)?,
         Cmd::ScanFeatures(_) | Cmd::Fuzz(_) => unreachable!("handled before the root is needed"),
         Cmd::PackageCheck { verbose } => return Ok(code(package_check::run(&root, verbose)?)),
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,

@@ -1,5 +1,3 @@
-# Homebrew formula for the praveenperera/tap tap, rendered from this template by render.sh;
-# the rendered file is Formula/warpspec.rb in the tap, which is published with a release
 class Warpspec < Formula
   desc "Explicit-state TLA+ model checker for NVIDIA and Apple silicon GPUs, or every CPU core"
   homepage "https://github.com/praveenperera/warpspec"

@@ -50,7 +50,7 @@ pub fn run(root: &RepoRoot, command: BenchCommand) -> Result<()> {
 /// The release host binary built under ~/.cache/tla-gpu/target-host
 const DEFAULT_HOST: &str = ".cache/tla-gpu/target-host/release/warpspec-host";
 /// The compact-set host binary built under ~/.cache/tla-gpu/target-compact
-const COMPACT_HOST: &str = ".cache/tla-gpu/target-compact/release/warpspec-host";
+pub(crate) const COMPACT_HOST: &str = ".cache/tla-gpu/target-compact/release/warpspec-host";
 
 #[derive(Debug, Args)]
 pub struct HostBinArgs {

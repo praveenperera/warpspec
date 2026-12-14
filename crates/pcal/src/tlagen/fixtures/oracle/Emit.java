@@ -178,7 +178,7 @@ public class Emit {
             PcalSymTab.ProcessEntry p = (PcalSymTab.ProcessEntry) o;
             out.append("ProcessEntry { name: " + q(p.name) + ".to_string(), is_eq: " + p.isEq + ", id: " + expr(p.id) + ", decls: " + vdecls(p.decls) + ", i_pc: " + opt(p.iPC) + ", ast: " + process(p.ast, false) + " }, ");
         }
-        out.append("], disambiguate_report: vec![], error_report: String::new(), i_pc: " + opt(st.iPC) + " }\n}\n\n");
+        out.append("], disambiguate_report: vec![], error_report: String::new(), error_at: None, i_pc: " + opt(st.iPC) + " }\n}\n\n");
         out.append("fn flags_" + fn + "() -> ParseFlags {\nParseFlags { omit_pc: " + ParseAlgorithm.omitPC + ", omit_stuttering_when_done: " + ParseAlgorithm.omitStutteringWhenDone + ", has_default_initialization: " + ParseAlgorithm.hasDefaultInitialization + " }\n}\n");
         System.out.print(out);
     }

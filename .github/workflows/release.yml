@@ -19,7 +19,7 @@
 #   warpspec-<tag>-x86_64-apple-darwin.tar.gz
 #   warpspec-<tag>-x86_64-pc-windows-msvc.zip
 #   SHA256SUMS.txt, every archive's .sha256 line in one file, which `warpspec upgrade` and
-#     packaging/homebrew/render.sh read
+#     `cargo xtask homebrew` read
 #   install.sh
 #   install.ps1
 #
@@ -87,6 +87,8 @@ on:
       - xtask/src/package_smoke.rs
       - xtask/src/publish.rs
       - xtask/src/verify/release_record.rs
+      - xtask/src/verify/release_record/**
+      - results/examples-revision.txt
       - scripts/verify_release_runs.py
       - scripts/ci_tests.py
       - Cargo.toml
@@ -626,7 +628,7 @@ jobs:
           previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$CANDIDATE^")
           # use the tag's reference data with the current verifier on a manual retry
           for file in results/tlc-suite/baseline.tsv results/examples-models.tsv \
-            results/examples-oracle.tsv results/release-inventory.json scripts/fetch_test_corpus.sh
+            results/examples-oracle.tsv results/release-inventory.json results/examples-revision.txt
           do
             git show "$CANDIDATE:$file" > "$file"
           done

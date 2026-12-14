@@ -102,7 +102,7 @@ jobs:
           save-if: ${{ matrix.save }}
 
       - name: Fetch the corpus and libraries the tests parse
-        run: bash scripts/fetch_test_corpus.sh
+        run: cargo fetch-corpus
 
       - name: Soundness audit
         env:

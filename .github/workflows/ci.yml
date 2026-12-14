@@ -110,10 +110,21 @@ jobs:
           fetch-depth: ${{ github.event_name == 'pull_request' && 200 || 1 }}
           persist-credentials: false
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: lint
+
       - name: Check tracked files for internal IDs
-        run: |
-          python3 scripts/check_internal_ids.py --self-test
-          python3 scripts/check_internal_ids.py
+        run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids
 
       - name: Check release run verification
         run: python3 -m unittest discover -s scripts -p '*verify_release_runs*'
@@ -132,22 +143,9 @@ jobs:
             git fetch --no-tags --depth=200 --filter=blob:none origin "$BASE_SHA" "refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head"
             HEAD_REF="refs/remotes/origin/pr-head"
           fi
-          python3 scripts/check_internal_ids.py \
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids \
             --commit-range "${BASE_SHA}..${HEAD_REF}" \
             --check-env "PR title" PR_TITLE
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            . -> target
-            xtask -> target
-          shared-key: lint
 
       - name: Lockfiles match the manifests
         run: |
@@ -159,11 +157,15 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path xtask/Cargo.toml --check
+          cargo fmt --manifest-path xtask/fetch-corpus/Cargo.toml --check
+          cargo fmt --manifest-path xtask/modal/Cargo.toml --check
 
       - name: Clippy
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path xtask/fetch-corpus/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path xtask/modal/Cargo.toml --all-targets -- -D warnings
 
       - name: Package check
         run: cargo run --locked --manifest-path xtask/Cargo.toml -- package-check
@@ -237,7 +239,7 @@ jobs:
           save-if: ${{ matrix.save }}
 
       - name: Fetch the corpus and libraries the tests parse
-        run: bash scripts/fetch_test_corpus.sh
+        run: cargo fetch-corpus
 
       - name: Tests
         env:
@@ -280,7 +282,7 @@ jobs:
           cargo test --locked -p warpspec --test soundness_audit --no-run
       - name: Check the Linux release inventory
         run: |
-          python3 scripts/release_evidence.py . --inventory > "$RUNNER_TEMP/inventory.json"
+          cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
           diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
         timeout-minutes: 3
@@ -293,7 +295,7 @@ jobs:
           cargo xtask select-audit --run-parity --base "$BASE" > "$RUNNER_TEMP/modules"
           cat "$RUNNER_TEMP/modules"
           if [ -s "$RUNNER_TEMP/modules" ]; then
-            bash scripts/fetch_test_corpus.sh
+            cargo fetch-corpus
           fi
           python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules"
 

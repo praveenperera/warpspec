@@ -11,9 +11,11 @@ use crate::fuzz::setup::FUZZTLA_REV as STOCK;
 use crate::fuzz::templates::Template;
 use crate::verify::tlc_suite::{self, Class, WarpspecResult};
 
+#[path = "collect.rs"]
+pub(crate) mod collect;
 const BASELINE: &str = include_str!("../../../../results/tlc-suite/baseline.tsv");
 const MODELS: &str = include_str!("../../../../results/examples-models.tsv");
-const FETCH: &str = include_str!("../../../../scripts/fetch_test_corpus.sh");
+const EXAMPLES: &str = include_str!("../../../../results/examples-revision.txt");
 const ORACLE: &str = include_str!("../../../../results/examples-oracle.tsv");
 
 json_objects!(
@@ -384,10 +386,7 @@ fn stock_complete(a: &AggregateSummary) -> Result<bool> {
 
 impl Corpus {
     fn check(&self, expected: &Expected, invalid: &mut impl FnMut(String)) -> Result<()> {
-        let pin = FETCH
-            .lines()
-            .find_map(|l| l.strip_prefix("fetch corpus/examples tlaplus/Examples "));
-        if pin != Some(self.examples.as_str())
+        if EXAMPLES.trim() != self.examples.as_str()
             || self.previous != expected.previous
             || self.previous == expected.commit
         {

@@ -46,7 +46,7 @@ pub struct Options {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Shard(u32);
+pub(crate) struct Shard(pub(crate) u32);
 
 impl FromStr for Shard {
     type Err = Report;
@@ -116,7 +116,7 @@ fn build(root: &Path) -> Result<PathBuf> {
     bin.ok_or_else(|| eyre!("cargo did not report the soundness_audit executable"))
 }
 
-fn listed(output: &str) -> Result<Vec<&str>> {
+pub(crate) fn listed(output: &str) -> Result<Vec<&str>> {
     let mut names: Vec<_> = output
         .lines()
         .filter_map(|line| line.strip_suffix(": test"))
@@ -134,7 +134,7 @@ fn listed(output: &str) -> Result<Vec<&str>> {
 }
 
 // scripts/ci_tests.py takes names[k-1::18] for each one-based shard k
-fn partition<'a>(names: &'a [&'a str]) -> impl Iterator<Item = (Shard, &'a str)> {
+pub(crate) fn partition<'a>(names: &'a [&'a str]) -> impl Iterator<Item = (Shard, &'a str)> {
     (1..=AUDIT_SHARDS)
         .map(Shard)
         .cycle()

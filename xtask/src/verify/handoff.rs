@@ -460,7 +460,7 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
         ));
     }
 
-    let mut ids = Cmd::new("python3", &["scripts/check_internal_ids.py", "--files"]);
+    let mut ids = cargo(&["xtask", "check-internal-ids", "--files"]);
     if opts.allow_dirty {
         ids = ids.arg("--include-untracked");
     }
@@ -1124,8 +1124,7 @@ mod tests {
             format!("check: {j} fmt --all --check"),
             format!("check: {j} fmt --manifest-path xtask/Cargo.toml --check"),
             format!("check: {j} fmt --manifest-path crates/host/Cargo.toml --check"),
-            "check: python3 scripts/check_internal_ids.py --files --commit-range abc123..HEAD"
-                .to_string(),
+            format!("check: {j} xtask check-internal-ids --files --commit-range abc123..HEAD"),
             format!("check: {j} clippy --locked --workspace --all-targets -- -D warnings"),
             format!(
                 "check: {j} clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D \

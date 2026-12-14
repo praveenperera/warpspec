@@ -1,3 +1,4 @@
 [alias]
 # --quiet keeps cargo's Finished and Running lines out of the commands' output
 xtask = "run --quiet --manifest-path xtask/Cargo.toml --"
+fetch-corpus = "run --quiet --locked --manifest-path xtask/fetch-corpus/Cargo.toml --"

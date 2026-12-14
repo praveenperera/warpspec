@@ -1,7 +1,7 @@
 //! The fixtures are the exploded ASTs, symbol tables and parser flags pcal.trans 1.12 builds for
 //! small algorithms, dumped as Rust by a harness around the Java classes, and the `.expected`
 //! files are the lines pcal.trans writes between `BEGIN TRANSLATION` and `END TRANSLATION`.
-//! `fixtures/oracle/regen.sh` rebuilds them from the `.tla` sources next to it
+//! `cargo xtask pcal-regen` rebuilds them from the `.tla` sources in `fixtures/oracle`
 
 use std::rc::Rc;
 

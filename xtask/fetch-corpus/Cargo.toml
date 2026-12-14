@@ -1,0 +1,8 @@
+[package]
+name = "fetch-corpus"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# every test job needs the inputs before it builds the workspace
+[workspace]

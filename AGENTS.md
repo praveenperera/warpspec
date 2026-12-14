@@ -102,5 +102,5 @@ place left open somewhere else.
   review-round IDs (such as `Wave <N>`, `Track <N>`, `Phase <N>`, `Gate <N>`, `PR #<N> r<N>`,
   `P0-<N>`, `(r<N>)`, or `v0<N>-roadmap`) in tracked code, comments, docs, PR titles/bodies, or
   commit messages. Describe the behavior, regression, or invariant directly instead.
-- CI enforces this with `scripts/check_internal_ids.py` on tracked files and on pull request
+- CI enforces this with `cargo xtask check-internal-ids` on tracked files and on pull request
   commits and titles.

@@ -275,7 +275,7 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 
 ### Homebrew
 
-`packaging/homebrew/warpspec.rb.in` is the formula template for the `praveenperera/tap` tap, and `packaging/homebrew/render.sh vX.Y.Z SHA256SUMS.txt` fills in a release's version and checksums. The tap is not published yet; it will be published with a release. A Homebrew install is upgraded with `brew upgrade warpspec`, never by `warpspec upgrade`.
+`packaging/homebrew/warpspec.rb.in` is the formula template for the `praveenperera/tap` tap, and `cargo xtask homebrew vX.Y.Z SHA256SUMS.txt` fills in a release's version and checksums. The tap is not published yet; it will be published with a release. A Homebrew install is upgraded with `brew upgrade warpspec`, never by `warpspec upgrade`.
 
 ## Exit codes
 

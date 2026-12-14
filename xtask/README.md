@@ -18,7 +18,6 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/compact_check.py` | `cargo xtask verify compact [--gpu] [--wide] [--load L] HOST MODEL[:SLOTS[:FRONTIER]]...` |
 | `scripts/gpu_verify.py build` | `cargo xtask verify gpu-build` |
 | `scripts/gpu_verify.py run` | `./xtask verify gpu-run` inside the unpacked bundle |
-| `modal run scripts/gpu_verify_modal.py` | `cargo xtask verify gpu-modal` (the Modal entrypoint stays in Python) |
 | `scripts/gpu-run.sh TAG [PHASES]` | `cargo xtask verify gpu-suite TAG [PHASES] [--sanitizers memcheck,racecheck,synccheck]` |
 | `scripts/tlc.sh` | `cargo xtask tlc run` |
 | `scripts/tlc_bench.sh` | `cargo xtask tlc bench` |
@@ -35,12 +34,28 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/cpu-submit.sh` | `cargo xtask submit cpu` |
 | `scripts/gpu-submit.sh` | `cargo xtask submit gpu` |
 
+## Repository tools
+
+Run these commands from the checkout root.
+
+| Command | Result |
+| --- | --- |
+| `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
+| `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. Use `--cpu` for a CPU run. |
+| `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
+| `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
+| `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
+| `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
+| `cargo xtask profile-paxos [--host PATH] [--out DIR]` | Run Callgrind on both single-worker checkers on x86-64 Linux. Reports go to `_scratch/paxos-profile` by default. |
+
+Both PlusCal commands use a JDK and read `TLA2TOOLS_JAR` or `tools/tla2tools.jar`.
+
 ## Checking a change before handoff
 
 `cargo xtask verify handoff` maps each file changed since `--base` (default `origin/master`,
 else `HEAD~1`) to the package that owns it, from `cargo metadata`, and runs that change's
 checks one at a time: the workflow structure check, actionlint on changed workflows when it
-is on `PATH`, `cargo fmt --check`, `scripts/check_internal_ids.py`, clippy with
+is on `PATH`, `cargo fmt --check`, `cargo xtask check-internal-ids`, clippy with
 `-D warnings`, and each touched package's unit tests (`--lib` for the workspace crates,
 `crates/host` and `xtask`, `--bin` for the root binary). Integration tests do not run
 automatically: changed files under `tests/` or a package's own `tests/` are listed as notes,
@@ -364,7 +379,7 @@ does not identify the commit that produced the executable.
 ## Release records
 
 Use a clean checkout of the candidate with full history and release tags.
-Run `scripts/fetch_test_corpus.sh` to fetch the pinned Examples checkout and its
+Run `cargo fetch-corpus` to fetch the pinned Examples checkout and its
 submodules. Install Java, `tla2tools.jar`, `CommunityModules-deps.jar` and the GitHub CLI. Use a new input directory for each commit. Run long jobs and
 all GPU checks through the hardware queue.
 
@@ -394,22 +409,22 @@ Collect these inputs in `$inputs` on the candidate commit.
 set -e
 inputs=_scratch/release-inputs
 mkdir -p "$inputs/fuzz"
-python3 scripts/release_evidence.py "$inputs" --run tlc-suite
+cargo xtask release-evidence "$inputs" --run tlc-suite
 for family in random override symmetry hostile-text multiplicity runtime-set-tuple \
   lazy-function infinite-compare subseq temporal tlcget-key runtime-class-set \
   continued-deadlock community-io statement-cache mixed-failures simulation-order
 do
-  python3 scripts/release_evidence.py "$inputs/fuzz" --run "$family"
+  cargo xtask release-evidence "$inputs/fuzz" --run "$family"
 done
-python3 scripts/release_evidence.py "$inputs" --run cross-product
+cargo xtask release-evidence "$inputs" --run cross-product
 for k in {1..18}
 do
-  python3 scripts/release_evidence.py "$inputs" --run "audit-$k"
+  cargo xtask release-evidence "$inputs" --run "audit-$k"
 done
 # Download the draft archives to dist and collect the smoke result before assembly.
 previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' HEAD^)
 previous_sha=$(git rev-parse "$previous^{commit}")
-python3 scripts/release_evidence.py "$inputs" > evidence.json
+cargo xtask release-evidence "$inputs" > evidence.json
 cargo xtask verify release-record generate --version 0.5.0 --commit "$(git rev-parse HEAD)" \
   --previous-commit "$previous_sha" --evidence evidence.json --archives-dir dist --out release-record.json
 cargo xtask verify release-record verify release-record.json --version 0.5.0 \
@@ -430,7 +445,7 @@ affected platform. This command retains the other platform's audit results.
 Linux CI compares the reference with the native test lists.
 
 ```bash
-python3 scripts/release_evidence.py . --inventory > inventory.tmp &&
+cargo xtask release-evidence . --inventory > inventory.tmp &&
   mv inventory.tmp results/release-inventory.json
 ```
 
@@ -502,8 +517,8 @@ nightly toolchain with `rust-src` and says how to install whichever is missing.
 `--sanitizers memcheck` (`GPU_SANITIZERS`, which `verify gpu-run` reads too) runs a subset.
 The suite's dry pass checks each tool's flags on `/usr/bin/true` before the suite runs anything
 on the GPU, and `verify gpu-run` refuses a bad `GPU_SANITIZERS` before its corpus pass.
-`verify gpu-modal --sanitizers` (or `GPU_SANITIZERS`) passes the list to the Modal
-container's `verify gpu-run`.
+`cargo xtask verify gpu-modal --sanitizers` (or `GPU_SANITIZERS`) passes the list to the Modal
+container’s `verify gpu-run`. The Rust client uses the active profile in `~/.modal.toml` or the Modal token environment variables. It runs one L40S sandbox for up to 20 minutes. Upload and verification share 17 minutes. The client saves `run.log` and the result directories under `--out`.
 
 ## The sharded GPU verification bundle
 
