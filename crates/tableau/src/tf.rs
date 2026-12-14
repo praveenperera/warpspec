@@ -92,6 +92,7 @@ impl Tf {
     }
 
     /// Keep all operands in evaluation order until the tableau consumes the formula
+    #[cfg(feature = "frontend")]
     pub(crate) fn ordered_neg(self) -> Tf {
         match self {
             Self::And(xs) => Self::Or(xs.into_iter().map(Self::ordered_neg).collect()),
