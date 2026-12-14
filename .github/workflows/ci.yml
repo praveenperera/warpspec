@@ -19,9 +19,9 @@
 #            runner's GPU is one the Metal backend accepts, the Metal crate's smoke tests and
 #            check.rs's Metal module; without one, the tests named for Metal skip. Split into
 #            two parallel jobs (core and tlc) so each finishes well inside the job timeout
-#   windows  generator, cache-file, unit and core CLI tests alongside a separate tlc job.
-#            Pull requests check Windows CLI and file handling; merge groups, master pushes
-#            and manual runs run all of tlc.rs, as does nightly-soundness.yml
+#   windows  generator, cache-file, unit and core CLI tests alongside TLC tests.
+#            Pull requests check Windows CLI and file handling. Merge groups, master pushes
+#            and manual runs split all of tlc.rs across six parallel jobs
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
 #
@@ -177,10 +177,15 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      windows_matrix: ${{ steps.plan.outputs.windows_matrix }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.13"
 
       - id: plan
         env:
@@ -190,6 +195,11 @@ jobs:
             python3 scripts/ci_tests.py matrix --include-soundness >> "$GITHUB_OUTPUT"
           else
             python3 scripts/ci_tests.py matrix >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/ci_tests.py windows-matrix --pull-request >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_tests.py windows-matrix >> "$GITHUB_OUTPUT"
           fi
 
   tests:
@@ -415,20 +425,14 @@ jobs:
           cargo test --locked -p warpspec --test check metal:: -- --test-threads 2
 
   windows:
-    needs: choose-runner
-    name: windows (${{ matrix.part }})
+    needs: [choose-runner, test-plan]
+    name: windows (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: core
-            save: true
-            timeout: 90
-          - part: tlc
-            save: false
-            timeout: ${{ github.event_name == 'pull_request' && 60 || 120 }}
+        include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.timeout }}
+    timeout-minutes: ${{ matrix.part == 'core' && 90 || 60 }}
     defaults:
       run:
         shell: bash
@@ -448,7 +452,7 @@ jobs:
           save-if: ${{ matrix.save }}
 
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
-        if: matrix.part == 'tlc' && github.event_name == 'pull_request'
+        if: matrix.part == 'tlc'
         with:
           python-version: "3.13"
 
@@ -456,6 +460,7 @@ jobs:
         env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
           PART: ${{ matrix.part }}
+          SHARD: ${{ matrix.shard }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           if [ "$PART" = "core" ]; then
@@ -466,7 +471,7 @@ jobs:
           elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             python3 scripts/ci_tests.py run windows-tlc-smoke
           else
-            cargo test --locked -p warpspec --test tlc
+            python3 scripts/ci_tests.py run windows-tlc "$SHARD"
           fi
 
   # the action as a workflow uses it, from this checkout: it installs the release matching

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Test selection for CI and the soundness audit
 
-ci.yml's matrix comes from `matrix`, and each of its jobs runs one part with `run`, so the
-parts and the shards are decided here alone:
+The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
 
   crates             cargo test for every workspace crate but warpspec, doc tests included
   cli                warpspec's unit tests and every integration suite not listed below
   <separate suite>   an unsharded warpspec suite in SEPARATE_CLI, run in its own job
   xtask              xtask's tests but the ones that need TLC
   windows-tlc-smoke  Windows CLI, file and compiled backend checks for pull requests
+  windows-tlc K/6    one sixth of tlc.rs on Windows outside pull requests
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
 A suite is split test by test: its tests, as `--list` names them, are sorted and the Kth
@@ -22,6 +22,8 @@ SEPARATE_CLI.
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
   ci_tests.py matrix --soundness-only       only RELEASE_ONLY_SHARDED shards
+  ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
+  ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
   ci_tests.py fast-audit                    runs fixed soundness regressions
   ci_tests.py affected-audit FILE           runs the modules from select-audit
@@ -44,8 +46,15 @@ SHARDED = {"check": 4}
 # so use 18 shards to leave time for compilation and the other tests in each job
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
 
-# all sharded warpspec suites, whether run on PRs or only before release
+# Linux suites excluded from cli because they run in their own shards
 ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
+
+# Windows splits tlc independently of the Linux cli job
+WINDOWS_TLC_SHARDS = 6
+SHARDED_PARTS = {
+    **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
+    "windows-tlc": ("tlc", WINDOWS_TLC_SHARDS),
+}
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -130,7 +139,7 @@ def validate_groups():
     if separate_overlap:
         fail("suites in both sharded groups and SEPARATE_CLI: "
              + ", ".join(sorted(separate_overlap)))
-    for suite, n in ALL_SHARDED.items():
+    for suite, n in SHARDED_PARTS.values():
         if n < 1:
             fail(f"{suite} must have at least 1 shard, not {n}")
 
@@ -178,6 +187,18 @@ def matrix(include_soundness=False, soundness_only=False):
     print("matrix=" + json.dumps({"include": parts}, separators=(",", ":")))
 
 
+def windows_matrix(pull_request=False):
+    validate_groups()
+    parts = [{"name": "core", "part": "core", "save": True}]
+    if pull_request:
+        parts.append({"name": "tlc", "part": "tlc", "save": False})
+    else:
+        for k in range(1, WINDOWS_TLC_SHARDS + 1):
+            shard = f"{k}/{WINDOWS_TLC_SHARDS}"
+            parts.append({"name": f"tlc {shard}", "part": "tlc", "shard": shard, "save": False})
+    print("windows_matrix=" + json.dumps(parts, separators=(",", ":")))
+
+
 def listed(suite):
     """The tests in warpspec's `suite`, as libtest lists them, sorted"""
     out = cargo("test", "--locked", "-p", "warpspec", "--test", suite, "--",
@@ -193,16 +214,18 @@ def shards(names, n):
     return [names[k::n] for k in range(n)]
 
 
-def parse_shard(suite, shard):
+def parse_shard(part, shard, expected):
+    if shard is None:
+        fail(f"{part} runs as shards: run {part} K/{expected}")
     try:
         k, n = (int(x) for x in shard.split("/"))
     except ValueError:
         fail(f"a shard is K/N, not {shard!r}")
-    if n != ALL_SHARDED.get(suite):
-        fail(f"{suite} runs in {ALL_SHARDED.get(suite)} shards, not {n}")
+    if n != expected:
+        fail(f"{part} runs in {expected} shards, not {n}")
     if not 1 <= k <= n:
         fail(f"no shard {k} of {n}")
-    return k, n
+    return k
 
 
 def check_shard_args(extra):
@@ -220,8 +243,9 @@ def check_shard_args(extra):
                  f"it accepts: {', '.join(sorted(SHARD_FLAGS | SHARD_OPTIONS))}")
 
 
-def run_shard(suite, shard, extra):
-    k, n = parse_shard(suite, shard)
+def run_shard(part, shard, extra):
+    suite, n = SHARDED_PARTS[part]
+    k = parse_shard(part, shard, n)
     check_shard_args(extra)
     threads = SHARD_THREADS.get(suite)
     if threads is not None and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
@@ -266,9 +290,7 @@ def run_exact(suite, names, total, extra):
 
 def run(part, shard, extra):
     validate_groups()
-    if part in ALL_SHARDED:
-        if shard is None:
-            fail(f"{part} runs as shards: run {part} K/{ALL_SHARDED[part]}")
+    if part in SHARDED_PARTS:
         run_shard(part, shard, extra)
         return
     if shard is not None:
@@ -307,13 +329,14 @@ def run(part, shard, extra):
         fail(f"no part {part}")
 
 
-def plan(suite):
-    """Prints `suite`'s shards and checks that every test is in exactly one"""
+def plan(part):
+    """Prints the shards of a part and checks that every test is in exactly one"""
     validate_groups()
-    if suite not in ALL_SHARDED:
-        fail(f"{suite} is not in SHARDED or RELEASE_ONLY_SHARDED")
+    if part not in SHARDED_PARTS:
+        fail(f"{part} is not sharded")
+    suite, n = SHARDED_PARTS[part]
     names = listed(suite)
-    split = shards(names, ALL_SHARDED[suite])
+    split = shards(names, n)
     seen = [name for shard in split for name in shard]
     if sorted(seen) != names or len(set(seen)) != len(seen):
         fail(f"{suite}'s shards do not cover its {len(names)} tests exactly once")
@@ -366,6 +389,10 @@ def main(argv):
             matrix(include_soundness=True)
         case ["matrix", "--soundness-only"] if not extra:
             matrix(soundness_only=True)
+        case ["windows-matrix"] if not extra:
+            windows_matrix()
+        case ["windows-matrix", "--pull-request"] if not extra:
+            windows_matrix(pull_request=True)
         case ["run", part]:
             run(part, None, extra)
         case ["run", part, shard]:
