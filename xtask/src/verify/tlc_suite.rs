@@ -23,17 +23,25 @@
 //!
 //! Each model gets one class, its terminal outcome:
 //!
-//! - `match`: the same exit code, named violation, trace values, prints and counts. On a pass warpspec must report every
+//! - `match`: the same exit code, named violation, trace values, prints and counts, subject to
+//!   the witness rules below. On a pass warpspec must report every
 //!   count TLC reports (generated and distinct states, and the search depth where TLC prints
 //!   it); on a violation or error with the same exit code, each count both report must agree
 //! - `expected_unsupported`: warpspec refused the model at generation (exit 1,
 //!   `stopped:generation`), or stopped on its own encoding's limit (exit 1,
-//!   `stopped:encoding_overflow`), so it gave no answer
+//!   `stopped:encoding_overflow`), or hit a parallel replay limit with multiple threads
 //! - `mismatch`: any other difference, such as a different verdict or count
 //! - `timeout`: either checker ran past `--timeout`
 //! - `harness_error`: either checker's report is missing or malformed, such as when the JVM
 //!   could not start TLC or warpspec printed no valid JSON report, so there is no verdict to
 //!   compare; never cached, never recorded in a baseline, and it always fails
+//!
+//! TLC checks liveness after BFS. Either checker may find a different cycle or a different
+//! declared temporal violation. Compare lasso structure and state fields. ALIAS requires
+//! exact values for equal lengths and the same initial record for different lengths.
+//! Random draws can also change counts and finite trace values. Compare
+//! the verdict, named property, trace shape and prints in those cases. Both checkers use
+//! one search thread by default.
 //!
 //! The totals derive from those outcomes: `compared` is `match` plus `mismatch`, and refusals,
 //! timeouts, harness errors and the models the run skipped (cfgs with no spec to pair, and
@@ -61,7 +69,7 @@
 //! models extend its modules (`examples/bcastByz` extends Functions, `qlearning/Counter` CSV),
 //! which warpspec bundles
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -79,6 +87,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use warpspec_syntax::{cfg, lower};
 
 use crate::util::{Waited, capture};
 
@@ -237,8 +246,20 @@ fn pair<'s>(cfg: &str, specs: &'s [String]) -> Option<&'s str> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observed {
     pub(super) property: Option<String>,
+    multiple_starts: bool,
+    trace: TraceKind,
     states: Vec<BTreeMap<String, String>>,
     prints: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum TraceKind {
+    #[default]
+    Finite,
+    Lasso(usize),
+    InitialEvaluation,
+    FormatException,
+    Unaliased(String),
 }
 
 // TLC's user file has one line per print, while the report wraps long values
@@ -255,15 +276,151 @@ fn print_tokens(lines: &[String]) -> impl Iterator<Item = &str> {
     })
 }
 
+#[derive(Default)]
+struct Comparison {
+    config: Option<cfg::Config>,
+    random: bool,
+    parallel: bool,
+}
+
+impl Comparison {
+    fn for_model(m: &Model, threads: usize) -> Result<Self> {
+        // rejected configs are suite inputs too. Without a parsed config keep exact checks
+        let config = cfg::parse_file(&m.dir.join(&m.cfg)).ok();
+        let src = fs::read(m.dir.join(format!("{}.tla", m.spec)))?;
+        let random = config
+            .as_ref()
+            .zip(std::str::from_utf8(&src).ok())
+            .is_some_and(|(c, src)| draws_randomly(src, c));
+        Ok(Self {
+            config,
+            random,
+            parallel: threads > 1,
+        })
+    }
+}
+
+// only calls reachable from a configured search predicate can change the search
+fn draws_randomly(src: &str, config: &cfg::Config) -> bool {
+    use lower::Ast;
+    if !src.contains("RandomSubset") && !src.contains("RandomElement") {
+        return false;
+    }
+    let Ok(module) = warpspec_syntax::parse("model", src).and_then(|m| lower::lower(&m)) else {
+        return false;
+    };
+    let mut pending: Vec<_> = config
+        .specification
+        .iter()
+        .chain(&config.init)
+        .chain(&config.next)
+        .chain(&config.constraints)
+        .chain(&config.action_constraints)
+        .map(cfg::Name::as_str)
+        .collect();
+    let mut visited = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        let Some(def) = module.defs.iter().find(|d| d.name == name) else {
+            continue;
+        };
+        let mut expressions = vec![&def.body];
+        while let Some(expr) = expressions.pop() {
+            if let Ast::Apply(op, _) = expr {
+                let provider = match op.as_str() {
+                    "RandomSubset" => Some("Randomization"),
+                    "RandomElement" => Some("TLC"),
+                    _ => None,
+                };
+                if provider.is_some_and(|p| module.extends.iter().any(|e| e == p))
+                    && !module.defs.iter().any(|d| d.name == *op)
+                    && !config.replacements().any(|(n, _)| n.as_str() == op)
+                {
+                    return true;
+                }
+            }
+            if let Ast::Ident(n) | Ast::Apply(n, _) = expr {
+                pending.push(n);
+            }
+            expressions.extend(lower::children(expr));
+        }
+    }
+    false
+}
+
 impl Observed {
-    fn difference(&self, other: &Self) -> Option<String> {
-        if self.property.is_some() && self.property != other.property {
+    fn difference(
+        &self,
+        other: &Self,
+        rules: &Comparison,
+        exit: i32,
+        depth: Option<u64>,
+    ) -> Option<String> {
+        let config = rules.config.as_ref();
+        let alias = config.and_then(|c| c.alias.as_ref());
+        let lasso = matches!(self.trace, TraceKind::Lasso(_)) && exit == 13;
+        // either traversal can find a different failing property, especially when TLC
+        // reduces by symmetry. Only declared names qualify, and only for a lasso
+        let property_matches = match config {
+            Some(c)
+                if lasso
+                    && !c.properties.is_empty()
+                    && (self.property.is_none() || (c.properties.len() > 1 && !rules.random)) =>
+            {
+                c.properties
+                    .iter()
+                    .any(|p| Some(p.as_str()) == other.property.as_deref())
+            }
+            _ => (self.property.is_none() && exit != 11) || self.property == other.property,
+        };
+        if !property_matches {
             return Some(format!(
                 "violated property: TLC {:?}, warpspec {:?}",
                 self.property, other.property
             ));
         }
-        if self.states != other.states {
+        let structured = || {
+            other.states.first().is_some_and(|first| {
+                !first.is_empty()
+                    && other.states.iter().all(|state| {
+                        state.keys().eq(first.keys())
+                            && state.values().all(|v| !v.trim().is_empty())
+                    })
+            })
+        };
+        let traces_match = match (&self.trace, &other.trace) {
+            (TraceKind::FormatException, TraceKind::Unaliased(name)) => {
+                alias.is_some_and(|a| a.as_str() == name)
+                    && structured()
+                    && depth == Some(other.states.len() as u64)
+            }
+            (TraceKind::InitialEvaluation, TraceKind::Finite) if self.states.is_empty() => {
+                other.states.is_empty() || (other.states.len() == 1 && structured())
+            }
+            (TraceKind::Lasso(_), TraceKind::Lasso(_)) if config.is_some() => {
+                // multiple generated starts can collapse to one symmetry representative
+                // in TLC, while the unreduced search can start at another member
+                if alias.is_some() && self.states.len() == other.states.len() {
+                    self.trace == other.trace && self.states == other.states
+                } else {
+                    structured()
+                        && self.states.first().is_some_and(|s| {
+                            s.keys().eq(other.states[0].keys())
+                                && (*s == other.states[0]
+                                    || (alias.is_none() && (self.multiple_starts || rules.random)))
+                        })
+                }
+            }
+            (TraceKind::Finite, TraceKind::Finite)
+                if rules.random && alias.is_none() && !self.states.is_empty() =>
+            {
+                structured() && self.states[0].keys().eq(other.states[0].keys())
+            }
+            _ => self.trace == other.trace && self.states == other.states,
+        };
+        if !traces_match {
             return Some(format!(
                 "trace differs (TLC {} states, warpspec {})",
                 self.states.len(),
@@ -387,11 +544,16 @@ impl Recorded {
 
 /// The class of a model TLC ran as `tlc` and warpspec as `ws`, with why
 pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
+    compare(tlc, ws, &Comparison::default())
+}
+
+fn compare(tlc: &Run, ws: &Run, rules: &Comparison) -> (Class, String) {
     let (
         Run::Done {
             observed: expected,
             exit: te,
             error: terr,
+            depth,
             ..
         },
         Run::Done {
@@ -418,7 +580,22 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
         };
     };
     if te == we {
-        return match count_mismatch(*te, tlc, ws).or_else(|| expected.difference(actual)) {
+        if (rules.random
+            || matches!(
+                expected.trace,
+                TraceKind::Lasso(_) | TraceKind::FormatException
+            ))
+            && matches!(te, 12 | 13)
+            && wres != "violation"
+        {
+            return (Class::Mismatch, format!("expected a violation, got {wres}"));
+        }
+        let count_error = if rules.random {
+            None
+        } else {
+            count_mismatch(*te, tlc, ws)
+        };
+        return match count_error.or_else(|| expected.difference(actual, rules, *te, *depth)) {
             Some(why) => (Class::Mismatch, why),
             None => (Class::Match, String::new()),
         };
@@ -427,7 +604,7 @@ pub fn classify(tlc: &Run, ws: &Run) -> (Class, String) {
     // stops with no verdict of TLC's
     let refused = *we == 1 && wres == "stopped:generation";
     let overflowed = *we == 1 && wres == "stopped:encoding_overflow";
-    if refused || overflowed {
+    if refused || overflowed || (*we == 1 && rules.parallel && wres == "stopped:recount_limit") {
         return (Class::ExpectedUnsupported, werr.clone());
     }
     // a verdict TLC does not reach, or one it reaches that warpspec misses
@@ -517,8 +694,48 @@ pub fn tlc_run(exit: i32, output: &str) -> Run {
         .find(|l| l.starts_with("Error: "))
         .map(|l| clip(l.trim_start_matches("Error: "), 160).to_string())
         .unwrap_or_default();
+    let trace = if exit == 13 {
+        output
+            .lines()
+            .find_map(|line| {
+                if let Some(back) = line.strip_prefix("Back to state ") {
+                    return back.split_once(':')?.0.parse().ok().map(TraceKind::Lasso);
+                }
+                let n = line.strip_prefix("State ")?.strip_suffix(": Stuttering")?;
+                n.parse::<usize>()
+                    .ok()?
+                    .checked_sub(1)
+                    .map(TraceKind::Lasso)
+            })
+            .unwrap_or_default()
+    } else if exit == 75
+        && depth == Some(1)
+        && output.contains("Computing initial states...")
+        && !output.contains("Finished computing initial states")
+        && !output.contains("While working on the initial state:")
+    {
+        TraceKind::InitialEvaluation
+    } else if output.contains(
+        "Error: The behavior up to this point is:\nError: TLC threw an unexpected exception.",
+    ) && output.contains("The exception was a java.util.IllegalFormatConversionException")
+    {
+        TraceKind::FormatException
+    } else {
+        TraceKind::Finite
+    };
     let observed = Observed {
-        property: super::conformance::violated_property(output),
+        multiple_starts: output.lines().any(|line| {
+            line.strip_prefix("Finished computing initial states: ")
+                .and_then(|s| s.split_once(' '))
+                .and_then(|(n, _)| n.parse::<u64>().ok())
+                .is_some_and(|n| n > 1)
+        }),
+        trace,
+        property: if exit == 11 {
+            None
+        } else {
+            super::conformance::violated_property(output)
+        },
         states: super::traces::parse_tlc_trace(output)
             .into_iter()
             .map(|step| {
@@ -563,6 +780,7 @@ fn tlc_done(
 /// The fields of warpspec's `--json` report the suite reads
 #[derive(Deserialize)]
 struct WarpspecReport {
+    alias: Option<Alias>,
     cpu_backend: Option<super::conformance::Engine>,
     cache: Option<Cache>,
     violation: Option<Violation>,
@@ -582,6 +800,12 @@ struct WarpspecReport {
 }
 
 #[derive(Deserialize)]
+struct Alias {
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Cache {
     hit: Option<bool>,
 }
@@ -589,10 +813,18 @@ struct Cache {
 #[derive(Deserialize)]
 struct Violation {
     property: Option<String>,
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Step {
+    state: Option<usize>,
+    unaliased: Option<Original>,
+    tla: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Original {
     tla: BTreeMap<String, String>,
 }
 
@@ -600,6 +832,12 @@ struct Step {
 struct Lasso {
     stem: Vec<Step>,
     cycle: Vec<Step>,
+    back_to: BackTo,
+}
+
+#[derive(Deserialize)]
+struct BackTo {
+    state: usize,
 }
 
 #[derive(Deserialize)]
@@ -724,13 +962,51 @@ fn parse_report(exit: i32, report: &str, requested: Option<Backend>) -> Run {
             return no_verdict(format!("requested {requested:?}, got {actual_backend:?}"));
         }
     }
-    let steps = match (r.trace, r.lasso_trace) {
+    let (trace, steps) = match (r.trace, r.lasso_trace) {
         (Some(_), Some(_)) => return no_verdict("two counterexamples".into()),
-        (Some(steps), None) => steps,
-        (None, Some(lasso)) => lasso.stem.into_iter().chain(lasso.cycle).collect(),
-        (None, None) => vec![],
+        (Some(steps), None) => {
+            let trace = match r.alias {
+                Some(a)
+                    if a.error.as_ref().is_some_and(|e| e.contains("_format"))
+                        && !steps.is_empty()
+                        && steps
+                            .iter()
+                            .all(|s| s.unaliased.as_ref().is_some_and(|u| u.tla == s.tla)) =>
+                {
+                    TraceKind::Unaliased(a.name)
+                }
+                _ => TraceKind::Finite,
+            };
+            (trace, steps)
+        }
+        (None, Some(lasso)) => {
+            if !r.violation.as_ref().is_some_and(|v| {
+                matches!(v.kind.as_deref(), Some("temporal" | "liveness"))
+                    && v.property.as_ref().is_some_and(|p| !p.is_empty())
+            }) {
+                return no_verdict("lasso without a named temporal violation".into());
+            }
+            let back = lasso.back_to.state;
+            if exit != 13 || lasso.cycle.is_empty() || back != lasso.stem.len() + 1 {
+                return no_verdict("invalid lasso cycle or back edge".into());
+            }
+            (
+                TraceKind::Lasso(back),
+                lasso.stem.into_iter().chain(lasso.cycle).collect(),
+            )
+        }
+        (None, None) => (TraceKind::Finite, vec![]),
     };
+    if steps
+        .iter()
+        .enumerate()
+        .any(|(i, s)| s.state.is_some_and(|n| n != i + 1))
+    {
+        return no_verdict("invalid counterexample state number".into());
+    }
     let observed = Box::new(Observed {
+        multiple_starts: false,
+        trace,
         property: r.violation.and_then(|v| v.property),
         states: steps
             .into_iter()
@@ -1074,7 +1350,7 @@ pub fn tlc_suite(opts: &SuiteOpts) -> Result<bool> {
                 let t1 = Instant::now();
                 let ws = run_warpspec(opts, m)?;
                 let warpspec_s = t1.elapsed().as_secs_f64();
-                let (class, detail) = classify(&tlc, &ws);
+                let (class, detail) = compare(&tlc, &ws, &Comparison::for_model(m, opts.threads)?);
                 println!("{:<22} {}", class.label(), m.name);
                 Ok(Row {
                     model: m.clone(),
@@ -1312,7 +1588,7 @@ fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
 }
 
 /// Version tag mixed into portable oracle cache keys so format changes never alias older entries
-const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v4";
+const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v6";
 
 /// Monotonic suffix for atomic cache temp files across parallel workers
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1437,7 +1713,9 @@ const JVM: [&str; 3] = [
 
 /// TLC's flags. A fixed seed and fingerprint polynomial make a run repeatable, and so worth
 /// caching; by default TLC draws both at random
-const TLC_FLAGS: [&str; 7] = [
+const TLC_FLAGS: [&str; 9] = [
+    "-lncheck",
+    "final",
     "-workers",
     "1",
     "-noGenerateSpecTE",
@@ -1957,6 +2235,229 @@ pub fn fetch(root: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    fn rules(text: &str) -> Comparison {
+        Comparison {
+            config: Some(cfg::parse("M.cfg", text).unwrap()),
+            ..Comparison::default()
+        }
+    }
+
+    #[test]
+    fn a_lasso_needs_a_cycle_back_edge_and_the_declared_fields() {
+        let tlc = tlc_run(
+            13,
+            &TLC_LIVE.replace("Temporal properties were", "Temporal property Live was"),
+        );
+        let mut report: Value = serde_json::from_str(WS_LIVE).unwrap();
+        let verdict =
+            |v: &Value, cfg: &str| compare(&tlc, &warpspec_run(13, &v.to_string()), &rules(cfg)).0;
+        let single = "PROPERTY Live";
+        let alias = "PROPERTY Live ALIAS A";
+        report["lasso_trace"] = serde_json::json!({
+            "stem":[{"tla":{"x":"0"}}], "cycle":[{"tla":{"x":"2"}}], "back_to":{"state":2}
+        });
+        assert_eq!(verdict(&report, single), Class::Match);
+        assert_eq!(verdict(&report, alias), Class::Match);
+        report["lasso_trace"]["stem"][0]["tla"]["x"] = "7".into();
+        assert_eq!(verdict(&report, single), Class::Mismatch);
+        assert_eq!(verdict(&report, alias), Class::Mismatch);
+        let several = tlc_run(
+            13,
+            &TLC_LIVE.replace(
+                "Starting...",
+                "Finished computing initial states: 2 states generated, with 1 of them distinct at",
+            ),
+        );
+        let ws = warpspec_run(13, &report.to_string());
+        assert_eq!(compare(&several, &ws, &rules(single)).0, Class::Match);
+        assert_eq!(compare(&several, &ws, &rules(alias)).0, Class::Mismatch);
+        report["lasso_trace"]["stem"][0]["tla"]["x"] = "0".into();
+        report["lasso_trace"]["cycle"][0]["tla"] = serde_json::json!({"y":"2"});
+        assert_eq!(verdict(&report, single), Class::Mismatch);
+        assert_eq!(verdict(&report, alias), Class::Mismatch);
+        report["lasso_trace"]["cycle"][0]["tla"] = serde_json::json!({"x":"2"});
+        for n in [0, 1, 3] {
+            report["lasso_trace"]["back_to"]["state"] = n.into();
+            assert_eq!(verdict(&report, single), Class::HarnessError);
+        }
+        report["lasso_trace"]["back_to"]["state"] = 2.into();
+        report["lasso_trace"]["cycle"] = serde_json::json!([]);
+        assert_eq!(verdict(&report, single), Class::HarnessError);
+        report["lasso_trace"] = Value::Null;
+        assert_eq!(verdict(&report, single), Class::Mismatch);
+        report["trace"] = serde_json::json!([{"tla":{"x":"0"}}]);
+        assert_eq!(verdict(&report, single), Class::Mismatch);
+    }
+
+    #[test]
+    fn only_declared_temporal_alternatives_match() {
+        let tlc = tlc_run(
+            13,
+            &TLC_LIVE.replace("Temporal properties were", "Temporal property Live was"),
+        );
+        let alternative = warpspec_run(13, &WS_LIVE.replace("Live", "Other"));
+        for cfg in [
+            "PROPERTY Live PROPERTY Other",
+            "SYMMETRY S PROPERTIES Live Other",
+        ] {
+            assert_eq!(compare(&tlc, &alternative, &rules(cfg)).0, Class::Match);
+        }
+        for cfg in [
+            "PROPERTY Live",
+            "SYMMETRY S PROPERTY Live",
+            "PROPERTY Live Third",
+        ] {
+            assert_eq!(compare(&tlc, &alternative, &rules(cfg)).0, Class::Mismatch);
+        }
+        for change in [r#"{"x":"1"}"#, r#"{"raw":"0"}"#] {
+            let ws = warpspec_run(13, &WS_LIVE.replace(r#"{"x":"0"}"#, change));
+            assert_eq!(
+                compare(&tlc, &ws, &rules("PROPERTY Live ALIAS A")).0,
+                Class::Mismatch
+            );
+        }
+        let initial = tlc_run(
+            13,
+            "TLC2 Version T\nError: Property Init is violated by the initial state:\nx = 0\nFinished in 1s",
+        );
+        let ws = warpspec_run(
+            13,
+            r#"{"result":"violation","exit_code":13,"violation":{"property":"Other"},"trace":[{"tla":{"x":"0"}}]}"#,
+        );
+        assert_eq!(
+            compare(&initial, &ws, &rules("PROPERTIES Init Other")).0,
+            Class::Mismatch
+        );
+    }
+
+    #[test]
+    fn random_search_keeps_the_verdict_property_and_trace_structure() {
+        let mut comparison = rules("INIT Init NEXT Next");
+        let cfg = comparison.config.as_ref().unwrap();
+        let src = "---- MODULE M ----\nEXTENDS TLC\nPick == RandomElement({1,2})\nInit == Pick = 1\nNext == TRUE\n====";
+        comparison.random = draws_randomly(src, cfg);
+        assert!(comparison.random);
+        assert!(!draws_randomly(&src.replace("Pick = 1", "TRUE"), cfg));
+        assert!(!draws_randomly(
+            src,
+            rules("INIT Next INVARIANT Init").config.as_ref().unwrap()
+        ));
+        assert!(!draws_randomly(
+            &src.replace(
+                "RandomElement({1,2})",
+                "\"RandomElement({1})\" (* RandomElement({1}) *)"
+            ),
+            cfg
+        ));
+        assert!(draws_randomly(
+            &src.replace("TLC", "Randomization")
+                .replace("RandomElement(", "RandomSubset(1,"),
+            cfg
+        ));
+        let tlc = tlc_run(12, TLC_INV);
+        let mut v: Value = serde_json::from_str(WS_INV).unwrap();
+        let class = |v: &Value| compare(&tlc, &warpspec_run(12, &v.to_string()), &comparison).0;
+        v["stopped_bfs"]["distinct"] = 5.into();
+        v["trace"][1]["tla"]["x"] = "9".into();
+        assert_eq!(class(&v), Class::Match);
+        for (key, value) in [
+            ("violation", serde_json::json!({"property":"Other"})),
+            ("trace", serde_json::json!([])),
+            ("trace", serde_json::json!([{"tla":{}}])),
+            ("prints", serde_json::json!(["1"])),
+            ("result", "error".into()),
+        ] {
+            let mut changed = v.clone();
+            changed[key] = value;
+            assert_eq!(class(&changed), Class::Mismatch);
+        }
+        assert_eq!(
+            compare(&tlc, &warpspec_run(0, WS_PASS), &comparison).0,
+            Class::Mismatch
+        );
+    }
+
+    #[test]
+    fn deadlock_keeps_only_the_first_behavior() {
+        let log = TLC_INV.replace("Invariant Inv is violated.", "Deadlock reached.")
+            .replace("7 states generated", "Error: Temporal property Secondary was violated.\nError: The following behavior constitutes a counter-example:\nState 1: <Initial predicate>\nx = 9\n\n7 states generated");
+        let Run::Done { observed, .. } = tlc_run(11, &log) else {
+            panic!()
+        };
+        assert_eq!(observed.property, None);
+        assert_eq!(observed.states.len(), 3);
+        assert_eq!(observed.states[2]["x"], "2");
+    }
+
+    #[test]
+    fn initial_errors_compare_printed_values_and_limit_unprinted_paths() {
+        let log = "TLC2 Version T\nComputing initial states...\nError: bad value\nWhile working on the initial state:\nx = 1\n\nError: The error occurred when TLC was evaluating the nested\nThe depth of the complete state graph search is 1.\nFinished in 1s";
+        let report = |steps: &str| {
+            warpspec_run(
+                75,
+                &format!(r#"{{"exit_code":75,"result":"error","trace":[{steps}]}}"#),
+            )
+        };
+        let step = r#"{"state":1,"action":"Initial predicate","tla":{"x":"1"}}"#;
+        let tlc = tlc_run(75, log);
+        assert_eq!(classify(&tlc, &report(step)).0, Class::Match);
+        assert_eq!(
+            classify(&tlc, &report(&step.replace(r#""1""#, r#""2""#))).0,
+            Class::Mismatch
+        );
+        assert_eq!(classify(&tlc, &report("")).0, Class::Mismatch);
+        let unprinted = tlc_run(
+            75,
+            &log.replace("While working on the initial state:\nx = 1\n", ""),
+        );
+        assert_eq!(classify(&unprinted, &report(step)).0, Class::Match);
+        assert_eq!(
+            classify(
+                &unprinted,
+                &report(&format!(r#"{step},{{"tla":{{"x":"2"}}}}"#))
+            )
+            .0,
+            Class::Mismatch
+        );
+    }
+
+    #[test]
+    fn format_exception_requires_the_preserved_original_path() {
+        let tlc = tlc_run(
+            12,
+            "TLC2 Version T\nError: Invariant Inv is violated.\nError: The behavior up to this point is:\nError: TLC threw an unexpected exception.\nThe exception was a java.util.IllegalFormatConversionException\nThe depth of the complete state graph search is 1.\nFinished in 1s",
+        );
+        let report = r#"{"exit_code":12,"result":"violation","violation":{"property":"Inv"},"alias":{"name":"A","error":"ALIAS A: the ALIAS's _format"},"trace":[{"tla":{"x":"1"},"unaliased":{"tla":{"x":"1"}}}]}"#;
+        let class = |s: &str| compare(&tlc, &warpspec_run(12, s), &rules("ALIAS A")).0;
+        assert_eq!(class(report), Class::Match);
+        for changed in [
+            report.replace("_format", "unknown"),
+            report.replace("unaliased", "missing"),
+            report.replacen(r#""1""#, r#""9""#, 1),
+        ] {
+            assert_eq!(class(&changed), Class::Mismatch);
+        }
+    }
+
+    #[test]
+    fn replay_limits_are_only_expected_with_multiple_threads() {
+        let tlc = tlc_run(12, TLC_INV);
+        let ws = done(1, None, "stopped:recount_limit");
+        assert_eq!(classify(&tlc, &ws).0, Class::Mismatch);
+        assert_eq!(
+            compare(
+                &tlc,
+                &ws,
+                &Comparison {
+                    parallel: true,
+                    ..Comparison::default()
+                }
+            )
+            .0,
+            Class::ExpectedUnsupported
+        );
+    }
+
     fn done(exit: i32, distinct: Option<u64>, result: &str) -> Run {
         Run::Done {
             observed: Box::default(),
@@ -2205,7 +2706,7 @@ mod tests {
     const TLC_LIVE: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nStarting... (2026-12-03 22:38:43)\nError: Temporal properties were violated.\nError: The following behavior constitutes a counter-example:\nState 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering\n12 states generated, 6 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 4.\nFinished in 00s at (2026-12-03 22:38:43)\n";
 
     /// warpspec's report on that violation
-    const WS_LIVE: &str = "{\"result\":\"violation\",\"exit_code\":13,\"stats\":{\"distinct\":6,\"generated\":12,\"depth\":4,\"init\":1,\"widest_level\":2,\"seconds\":0.0,\"distinct_per_s\":0.0,\"generated_per_s\":0.0},\"violation\":{\"kind\":\"liveness\",\"property\":\"Live\"},\"lasso_trace\":{\"stem\":[],\"cycle\":[{\"tla\":{\"x\":\"0\"}}]},\"error\":null}\n";
+    const WS_LIVE: &str = "{\"result\":\"violation\",\"exit_code\":13,\"stats\":{\"distinct\":6,\"generated\":12,\"depth\":4,\"init\":1,\"widest_level\":2,\"seconds\":0.0,\"distinct_per_s\":0.0,\"generated_per_s\":0.0},\"violation\":{\"kind\":\"liveness\",\"property\":\"Live\"},\"lasso_trace\":{\"back_to\":{\"state\":1},\"stem\":[],\"cycle\":[{\"tla\":{\"x\":\"0\"}}]},\"error\":null}\n";
 
     /// TLC's report on an invariant violation, stopped mid-level with states left on the queue
     const TLC_INV: &str = "TLC2 Version 2026.12.01.201816 (rev: faafd17)\nStarting... (2026-12-03 22:38:43)\nError: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 1\n\nState 3: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 2\n\n7 states generated, 4 distinct states found, 2 states left on queue.\nThe depth of the complete state graph search is 3.\nFinished in 00s at (2026-12-03 22:38:43)\n";
@@ -2243,11 +2744,17 @@ mod tests {
             ],
             ..Observed::default()
         };
-        assert_eq!(tlc.difference(&ws), None);
+        assert_eq!(tlc.difference(&ws, &Comparison::default(), 0, None), None);
         ws.prints[1] = ws.prints[1].replace("a  b", "a b");
-        assert!(tlc.difference(&ws).is_some());
+        assert!(
+            tlc.difference(&ws, &Comparison::default(), 0, None)
+                .is_some()
+        );
         ws.prints = vec![format!("{}  42", tlc.prints[0])];
-        assert!(tlc.difference(&ws).is_some());
+        assert!(
+            tlc.difference(&ws, &Comparison::default(), 0, None)
+                .is_some()
+        );
     }
 
     #[test]
@@ -2527,7 +3034,8 @@ mod tests {
                     states: ["0", "1", "2"]
                         .map(|x| BTreeMap::from([("x".into(), x.into())]))
                         .into(),
-                    prints: vec![]
+                    prints: vec![],
+                    ..Observed::default()
                 }),
                 exit: 12,
                 distinct: Some(4),
@@ -2579,6 +3087,7 @@ mod tests {
                 11,
                 &WS_INV
                     .replace("\"result\":\"violation\"", "\"result\":\"deadlock\"")
+                    .replace(r#""violation":{"property":"Inv"}"#, r#""violation":null"#)
                     .replace("\"exit_code\":12", "\"exit_code\":11")
                     .replacen(
                         "\"generated\":7,",
@@ -2719,13 +3228,13 @@ mod tests {
         let t = Duration::from_secs(120);
         fs::write(
             &path,
-            r#"{"Done":{"observed":{"property":null,"states":[],"prints":[]},"exit":0,"distinct":null,"generated":2,"depth":1,"result":"","error":""}}"#,
+            r#"{"Done":{"observed":{"property":null,"multiple_starts":false,"trace":"Finite","states":[],"prints":[]},"exit":0,"distinct":null,"generated":2,"depth":1,"result":"","error":""}}"#,
         )
         .unwrap();
         assert_eq!(read_cached(&path, t), None);
         fs::write(
             &path,
-            r#"{"Done":{"observed":{"property":null,"states":[],"prints":[]},"exit":0,"distinct":1,"generated":2,"depth":1,"result":"","error":""}}"#,
+            r#"{"Done":{"observed":{"property":null,"multiple_starts":false,"trace":"Finite","states":[],"prints":[]},"exit":0,"distinct":1,"generated":2,"depth":1,"result":"","error":""}}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -2818,13 +3327,25 @@ mod tests {
         assert!(!suite_passes(&Run::Timeout, 0, WS_PASS, "mismatch"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_cached_suite_checks_an_alternate_cycle() {
+        let tlc = tlc_run(13, TLC_LIVE);
+        let mut v: Value = serde_json::from_str(WS_LIVE).unwrap();
+        v["cpu_backend"] = "jit".into();
+        v["lasso_trace"]["cycle"] = serde_json::json!([{"tla":{"x":"0"}},{"tla":{"x":"1"}}]);
+        assert!(suite_passes(&tlc, 13, &v.to_string(), "match"));
+        v["lasso_trace"]["back_to"]["state"] = 2.into();
+        assert!(!suite_passes(&tlc, 13, &v.to_string(), "match"));
+    }
+
     #[test]
     fn runs_tlc_with_a_fixed_seed_and_polynomial() {
         let m = row("M", Class::Match).model;
         let args = command_line(&m, "cp", "meta", "prints").join(" ");
         assert!(
             args.ends_with(
-                "-cp cp tlc2.TLC -workers 1 -noGenerateSpecTE -seed 0 -fp 0 -userFile prints -metadir meta -config M.cfg M"
+                "-cp cp tlc2.TLC -lncheck final -workers 1 -noGenerateSpecTE -seed 0 -fp 0 -userFile prints -metadir meta -config M.cfg M"
             ),
             "{args}"
         );

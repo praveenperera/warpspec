@@ -731,7 +731,7 @@ pub struct TlcSuiteArgs {
     #[arg(long, default_value_t = 2)]
     pub jobs: usize,
     /// warpspec's CPU threads on each model
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 1)]
     pub threads: usize,
     /// One checker's limit on one model, in seconds
     #[arg(long, default_value_t = 120)]

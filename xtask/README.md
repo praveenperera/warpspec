@@ -137,18 +137,34 @@ needs a JSON report whose `exit_code` is the process's exit status, whose `resul
 on a pass its generated, distinct and depth counts. warpspec's counts are tier 0's
 `stopped_bfs` (TLC's totals where a failure stopped the search), else its `stats`; a
 compiled runner's `compiled_bfs` is never compared. Each model gets exactly one class. It
-is a `match` when the exit codes agree and so do the counts: on a pass, every count TLC
-reports (generated and distinct states, and the search depth); on a violation or error,
-each count both report. It is `expected_unsupported` when warpspec refused it at
-generation (exit 1 `stopped:generation`) or stopped on its own encoding's limit (exit 1
-`stopped:encoding_overflow`), a `mismatch` for anything else, a `timeout` (`--timeout`
+is a `match` when the exit codes, named violation, trace, prints and counts agree.
+On a pass, warpspec must report all counts that TLC reports. On a violation or error,
+the suite compares each count that both report.
+
+- A deadlock ends the comparison at the first trace. The suite ignores secondary temporal errors.
+- A liveness trace must have a nonempty cycle and a link back to its first state.
+  The checkers can find different cycles or different declared properties in a model
+  with several temporal properties. The suite compares state fields and, for a single
+  initial state, its values. With `ALIAS`, equal-length traces must match exactly.
+  For different lengths, the initial record and the field names must agree.
+- Calls to `RandomSubset` or `RandomElement` in the search can change counts and paths.
+  The suite still checks the verdict, named property, trace structure and printed output.
+- The suite compares initial states that TLC prints. If evaluation stops during
+  initialization before TLC prints the state, warpspec can supply one state.
+  If Java rejects an alias format before it prints the trace, warpspec must report
+  the format error and preserve the original states through the reported depth.
+
+The class is `expected_unsupported` for an exit 1 refusal at generation
+(`stopped:generation`), an encoding limit (`stopped:encoding_overflow`), or a replay
+limit (`stopped:recount_limit`) with more than one thread. Other classes are
+`mismatch` for a difference, `timeout` (`--timeout`
 seconds, 120 by default, for either checker), or a `harness_error` when either report is
 missing or malformed, as when the JVM cannot load TLC, so there is no verdict. The summary
 counts the compared models as matches plus mismatches, with refusals, timeouts, harness
 errors and skipped models (cfgs with no spec, models `--only` leaves out) apart.
-`--jobs` (2) models run at once, each
-warpspec run with `--threads` (4) workers and TLC with one, so the machine stays usable. TLC
-runs with `-seed 0 -fp 0`, and its verdicts (and timeouts, tagged with their timeout
+By default, two models run at once (`--jobs 2`). Both checkers use one worker
+per model (`--threads 1` for warpspec). TLC checks liveness after the search
+with `-lncheck final -seed 0 -fp 0`. Its verdicts (and timeouts, tagged with their timeout
 duration) are cached under `target/tlc-suite-cache` (override with `--tlc-cache` or
 `TLC_SUITE_CACHE`) under a machine-portable key built from the pinned `TLAPLUS_REV`, the
 portable TLC flags, the Java `.class` overrides under `test-model`, the model's relative

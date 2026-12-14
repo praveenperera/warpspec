@@ -310,6 +310,10 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
     let mut last: Option<String> = None;
     let mut on = false;
     for line in text.lines() {
+        // a deadlock can be followed by a second, unrelated temporal counterexample
+        if on && line.starts_with("Error: ") {
+            break;
+        }
         if line.starts_with("Error: The behavior up to this point is:")
             || line.starts_with("Error: The following behavior constitutes a counter-example:")
         {
@@ -317,8 +321,9 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
             continue;
         }
         // an initial state that violates an invariant is printed alone, with no State header
-        if (line.starts_with("Error: Invariant ") || line.starts_with("Error: Property "))
-            && line.ends_with(" is violated by the initial state:")
+        if line == "While working on the initial state:"
+            || ((line.starts_with("Error: Invariant ") || line.starts_with("Error: Property "))
+                && line.ends_with(" is violated by the initial state:"))
         {
             on = true;
             states.push(TlcState {

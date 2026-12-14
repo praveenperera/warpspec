@@ -257,6 +257,7 @@ fn command_lines_parse_into_typed_options() {
         panic!("not tlc-suite")
     };
     assert_eq!(a.tlc_cache, Some(PathBuf::from("/tmp/tlc-oracle-cache")));
+    assert_eq!(a.threads, 1);
     assert_eq!(a.jobs, 4);
 
     let cli = Cli::try_parse_from([
