@@ -6,16 +6,39 @@
 //! such as `"node-1"` included. Members print in this arena's order (see [`crate::order`])
 
 use std::fmt::{self, Write};
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::arena::InternArena;
 use crate::value::{ArenaVal, Handle};
 
-/// Whether TLC prints a record field as a bare name: letters, digits and `_` with at least
-/// one letter, and not a fairness prefix
+/// Whether TLC's FcnRcdValue.isName permits a bare field name
 pub fn is_name(n: &str) -> bool {
-    n.chars().all(|c| c == '_' || c.is_alphanumeric())
-        && n.chars().any(char::is_alphabetic)
-        && (n.len() < 4 || !(n.starts_with("WF_") || n.starts_with("SF_")))
+    use GeneralCategory::{
+        DecimalNumber, LowercaseLetter, ModifierLetter, OtherLetter, TitlecaseLetter,
+        UppercaseLetter,
+    };
+
+    if n.len() > 3 && (n.starts_with("WF_") || n.starts_with("SF_")) {
+        return false;
+    }
+    let mut letter = false;
+    for c in n.chars() {
+        // Java tests individual UTF-16 units, so neither surrogate can be a letter
+        if c.len_utf16() != 1 {
+            return false;
+        }
+        if c == '_' {
+            continue;
+        }
+        match get_general_category(c) {
+            UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter => {
+                letter = true
+            }
+            DecimalNumber => {}
+            _ => return false,
+        }
+    }
+    letter
 }
 
 /// Writes `s` as a TLA+ string literal with TLC's escapes

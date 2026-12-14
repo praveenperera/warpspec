@@ -13,6 +13,7 @@ links = "warpspec_intern"
 build = "build.rs"
 
 [dependencies]
+unicode-general-category = "1.1"
 
 [[bench]]
 name = "intern"

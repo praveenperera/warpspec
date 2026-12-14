@@ -110,3 +110,48 @@ fn helper_text_in_a_sparse_trace_prints_as_tlc() {
         );
     }
 }
+
+#[test]
+fn string_functions_use_record_syntax_only_for_names() {
+    let tla = r#"---- MODULE M ----
+EXTENDS TLC, Naturals
+VARIABLE x
+r == [k \in {"", "$x"} |-> 0]
+Keys == {"sp_build_9_9(", "", "$x"}
+ASSUME PrintT([a |-> 1, b |-> 2])
+ASSUME PrintT([k \in {"a", "b"} |-> 1])
+ASSUME PrintT(r)
+ASSUME PrintT("a" :> 1)
+ASSUME PrintT("" :> 0)
+ASSUME PrintT([r EXCEPT ![""] = 1])
+Init == x = [k \in Keys |-> 0]
+Next == UNCHANGED x
+TypeOK == x \in [Keys -> 0..1]
+Inv == x[""] = 1
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], backend) {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(
+                v["prints"],
+                json!([
+                    "[a |-> 1, b |-> 2]",
+                    "[a |-> 1, b |-> 1]",
+                    r#"("" :> 0 @@ "$x" :> 0)"#,
+                    "[a |-> 1]",
+                    r#"("" :> 0)"#,
+                    r#"("" :> 1 @@ "$x" :> 0)"#
+                ]),
+                "{at}: {v}"
+            );
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+            assert_eq!(
+                v["trace"][0]["tla"]["x"], r#"("" :> 0 @@ "$x" :> 0 @@ "sp_build_9_9(" :> 0)"#,
+                "{at}: {v}"
+            );
+        }
+    }
+}

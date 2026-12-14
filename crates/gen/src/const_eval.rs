@@ -5651,7 +5651,7 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
             o.push('}');
         }
         // TLC prints a function from strings as a record only when every string is a name
-        CV::Rec(fs) if !fs.iter().all(|(n, _)| is_field_name(n)) => {
+        CV::Rec(fs) if !fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => {
             let fs = record_in_order(v, fs, ord, held);
             o.push('(');
             for (i, (n, x)) in fs.iter().enumerate() {
@@ -5698,13 +5698,6 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
             Err(_) => write_sym(o, s, ord, held.member()),
         },
     }
-}
-
-/// Whether `s` is a TLA+ name, which TLC prints a record's field as: letters, digits and
-/// underscores, at least one a letter
-fn is_field_name(s: &str) -> bool {
-    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// Record `v`'s fields `fs`, held as `held`, in the order TLC prints them (`Printer::fields`),

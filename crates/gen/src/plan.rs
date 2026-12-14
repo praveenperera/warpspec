@@ -783,7 +783,7 @@ pub(crate) fn cv_tla(c: &CV) -> String {
         return match c {
             CV::Tup(xs) => format!("<<{}>>", join(xs, ", ")),
             CV::Set(xs) => format!("{{{}}}", join(xs, ", ")),
-            CV::Rec(fs) if fs.iter().all(|(n, _)| warpspec_abi::is_field_name(n)) => {
+            CV::Rec(fs) if fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => {
                 let fs: Vec<String> = fs
                     .iter()
                     .map(|(n, x)| format!("{n} |-> {}", cv_tla(x)))
@@ -853,7 +853,7 @@ impl Shape {
 
 /// Whether TLC prints a function whose domain holds `k` as a record, when every key is one
 pub(crate) fn is_field(k: &CV) -> bool {
-    matches!(k, CV::Str(n) if warpspec_abi::is_field_name(n))
+    matches!(k, CV::Str(n) if warpspec_intern::is_name(n))
 }
 
 /// A record's fields or a function's domain, as keys

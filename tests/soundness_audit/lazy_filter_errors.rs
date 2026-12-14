@@ -477,3 +477,43 @@ ASSUME {} \subseteq {n \in SUBSET {Print(1, 1)} : PrintT("wrong")}
         assert_eq!(v["prints"], serde_json::json!(["1  1"]), "{v}");
     }
 }
+
+#[test]
+fn normalized_union_enumeration_keeps_the_division_error() {
+    let tla = r"---- MODULE M ----
+EXTENDS TLC, Integers, FiniteSets
+VARIABLES s, n, t
+Init == s = {<<0, 0>>} \cup ({1} \X (0..1)) /\ n = 0 /\ t = 0
+Next == /\ n < 2
+        /\ n' = n + 1
+        /\ s' = (IF n % 2 = 0 THEN {p \in s : 6 \div (p[1] - 1) > 0} ELSE s) \cup {<<n, 1>>}
+        /\ \E q \in s' : t' = q[1]
+TypeOK == s \subseteq (0..4) \X (0..4) /\ n \in 0..4 /\ t \in 0..4
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT TypeOK\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], backend) {
+            // only the interpreter knows whether the state holds a lazy filter at run time
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                assert_eq!(v["trace"], Value::Null, "{at}: {v}");
+                assert_eq!(v["stats"], Value::Null, "{at}: {v}");
+                continue;
+            }
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(stopped_counts(&v), (1, 1, 1), "{at}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+            assert_eq!(
+                v["trace"][0]["tla"],
+                serde_json::json!({
+                    "n": "0", "s": "{<<0, 0>>, <<1, 0>>, <<1, 1>>}", "t": "0"
+                }),
+                "{at}: {v}"
+            );
+        }
+    }
+}

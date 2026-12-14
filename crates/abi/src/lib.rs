@@ -80,14 +80,6 @@ pub const WIDTHS: &[usize] = &[
 /// Maximum supported state width in 64-bit words (4 KiB per state).
 pub const MAX_WORDS: usize = 512;
 
-/// Whether TLC prints a function with string `n` in its domain as a record field
-/// (FcnRcdValue.isName): letters, digits and underscores with a letter, and no WF_ or SF_
-pub fn is_field_name(n: &str) -> bool {
-    n.chars().all(|c| c == '_' || c.is_alphanumeric())
-        && n.chars().any(char::is_alphabetic)
-        && (n.len() < 4 || !(n.starts_with("WF_") || n.starts_with("SF_")))
-}
-
 #[cfg(test)]
 mod tests {
     use std::string::String;

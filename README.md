@@ -97,6 +97,8 @@ warpspec cache status                                # inspect or clean the mode
 warpspec upgrade                                     # update to the latest release
 ```
 
+WarpSpec prints a function with a nonempty domain as a record when every key is a string that TLC accepts as a field name. For example, `"a" :> 1` prints as `[a |-> 1]`. An empty key keeps the function form `("" :> 1)`.
+
 If the search cannot identify the first failure in TLC’s order, it stops with an error instead of reporting a different failure.
 
 See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, plus [docs/pcal.md](docs/pcal.md) and [docs/conform.md](docs/conform.md).

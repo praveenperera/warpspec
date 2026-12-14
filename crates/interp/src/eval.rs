@@ -4275,7 +4275,7 @@ impl Members {
                 _ => {}
             }
         }
-        Ok(Self::Listed(set.members(budget)?))
+        Ok(Self::Listed(set.normalized_members(budget)?))
     }
 
     /// The set of `picked`, members taken from these in order: sorted as they are, unless
@@ -4591,6 +4591,40 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn except_keeps_non_name_keys_quoted() {
+        let names = value::Interner::default();
+        let budget = value::Budget::OUTSIDE_EVAL;
+        let key = Value::Str(names.atom(""));
+        let f = Value::fun(
+            vec![
+                (key.clone(), Value::Int(0)),
+                (Value::Str(names.atom("$x")), Value::Int(0)),
+            ],
+            Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        let updated = replace_at(&f, &key, Value::Int(1), budget).unwrap();
+        assert_eq!(updated.to_string(), r#"("" :> 1 @@ "$x" :> 0)"#);
+    }
+
+    #[test]
+    fn normalized_union_walk_keeps_the_predicate_exception() {
+        let budget = value::Budget::OUTSIDE_EVAL;
+        let fault = DeferredFault::Assert("predicate".into());
+        let filter = Value::Lazy(Rc::new(Lazy::FailedFilter(
+            Value::Lazy(Rc::new(Lazy::Interval(1, 2))),
+            Items::small(vec![Value::Int(1)]),
+            fault.clone(),
+        )));
+        let union = Value::Lazy(Rc::new(Lazy::cup(filter, Value::empty_set())));
+        let walk = Members::of(&union, budget).unwrap();
+        assert_eq!(walk.get(0, budget).unwrap(), Value::Int(1));
+        assert_eq!(walk.get(1, budget).unwrap_err(), fault.to_fault());
+        assert!(matches!(Members::normalized(&union, budget), Err(f) if f == fault.to_fault()));
+    }
 
     fn dummy_let_group() -> LetGroup {
         LetGroup {

@@ -881,19 +881,24 @@ impl Value {
     /// The members of a set, listed under `budget` (enforcing TLC's `ValueVec` set bound, as
     /// `toSetEnum` does)
     pub fn members(&self, budget: Budget<'_>) -> R<Items<Value>> {
-        self.members_inner(budget, true)
+        self.members_inner(budget, Listing::ValueOperation)
+    }
+
+    /// TLC's elements(NORMALIZED) calls toSetEnum directly, outside a sourced value operation
+    pub fn normalized_members(&self, budget: Budget<'_>) -> R<Items<Value>> {
+        self.members_inner(budget, Listing::Normalized)
     }
 
     /// The members of a set for lazy iteration (`.elements()` in TLC), which does not grow a
     /// `ValueVec` and therefore does not trigger `-maxSetSize`
     pub fn members_for_enum(&self, budget: Budget<'_>) -> R<Items<Value>> {
-        self.members_inner(budget, false)
+        self.members_inner(budget, Listing::Elements)
     }
 
-    fn members_inner(&self, budget: Budget<'_>, check_bound: bool) -> R<Items<Value>> {
+    fn members_inner(&self, budget: Budget<'_>, listing: Listing) -> R<Items<Value>> {
         match self {
             Value::Set(xs) => Ok(xs.clone()),
-            Value::Lazy(l) => match materialize_inner(l, budget, check_bound)? {
+            Value::Lazy(l) => match listing.list(l, budget)? {
                 Value::Set(xs) => Ok(xs),
                 _ => unreachable!("a lazy set lists to a set"),
             },
@@ -1137,7 +1142,7 @@ impl Value {
             Value::Model(m) => out.push_str(m.as_str()),
             Value::Set(xs) => list(out, "{", xs, "}")?,
             Value::Seq(xs, _) => list(out, "<<", xs, ">>")?,
-            Value::Rec(fs) => {
+            Value::Rec(fs) if fs.iter().all(|(n, _)| warpspec_intern::is_name(n.as_str())) => {
                 out.push('[');
                 for (i, (n, v)) in fs.iter().enumerate() {
                     if i > 0 {
@@ -1150,6 +1155,20 @@ impl Value {
                     room(out, 0)?;
                 }
                 out.push(']');
+            }
+            Value::Rec(fs) => {
+                out.push('(');
+                for (i, (n, v)) in fs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" @@ ");
+                    }
+                    Value::Str(n.clone()).write_as(out, mode)?;
+                    room(out, 0)?;
+                    out.push_str(" :> ");
+                    v.write_as(out, mode)?;
+                    room(out, 0)?;
+                }
+                out.push(')');
             }
             Value::Fun(kv, _) => {
                 out.push('(');
@@ -3590,7 +3609,8 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
         }
         Lazy::Unreduced(xs, Walk::Sorted, _) | Lazy::Held(xs, _) => Some(xs.len() as u64),
         Lazy::Unreduced(_, Walk::Elements, _) => Some(
-            materialize_inner(l, budget, false)?
+            Listing::Elements
+                .list(l, budget)?
                 .members_for_enum(budget)?
                 .len() as u64,
         ),
@@ -3598,7 +3618,7 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
             if is_unlisted(l) {
                 None
             } else {
-                match materialize_inner(l, budget, false) {
+                match Listing::Elements.list(l, budget) {
                     Ok(v) => Some(v.members_for_enum(budget)?.len() as u64),
                     Err(Fault::Unsupported(_)) => None,
                     Err(f) => return Err(f),
@@ -3746,7 +3766,27 @@ pub fn subset_at(base: &[Value], mut i: u64) -> Value {
 /// A lazy set listed under `budget` (enforcing TLC's `ValueVec` set bound), or Unsupported
 /// when it is infinite or too large
 pub fn materialize(l: &Lazy, budget: Budget<'_>) -> R<Value> {
-    materialize_inner(l, budget, true)
+    Listing::ValueOperation.list(l, budget)
+}
+
+#[derive(Clone, Copy)]
+enum Listing {
+    Elements,
+    Normalized,
+    ValueOperation,
+}
+
+impl Listing {
+    fn list(self, l: &Lazy, budget: Budget<'_>) -> R<Value> {
+        let result = materialize_inner(l, budget, !matches!(self, Self::Elements));
+        // SetCupValue and UnionValue catch exceptions in size, fingerprint, etc.
+        // their toSetEnum and nextElement let the original predicate fault escape
+        if matches!(self, Self::ValueOperation) && matches!(l, Lazy::Cup(..) | Lazy::Union(_)) {
+            result.map_err(|f| f.wrapped().sourced())
+        } else {
+            result
+        }
+    }
 }
 
 fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
@@ -3830,18 +3870,8 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 "Attempted to enumerate the non-enumerable set {s}"
             )));
         }
-        // TLC's SetCupValue.toSetEnum / size wraps any RuntimeException from listing a
-        // side (such as a SetPredValue dividing by zero) in FingerprintException (exit 75)
-        let sourced = |f: Fault| match f {
-            Fault::Module(m)
-            | Fault::Arithmetic(_, m)
-            | Fault::Assert(m)
-            | Fault::Overflow(m)
-            | Fault::Undefined(m) => Fault::Sourced(m),
-            other => other,
-        };
-        let ma = a.members_for_enum(budget).map_err(sourced)?;
-        let mb = b.members_for_enum(budget).map_err(sourced)?;
+        let ma = a.members_for_enum(budget)?;
+        let mb = b.members_for_enum(budget)?;
         let total = (ma.len() as u64).saturating_add(mb.len() as u64);
         if check_bound {
             budget.check_set_size(total)?;
@@ -3868,17 +3898,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 "Attempted to enumerate the non-enumerable set UNION {s}"
             )));
         }
-        // TLC's UnionValue.toSetEnum / convertAndCache wraps any RuntimeException from
-        // enumerating `s` or any member of `s` in FingerprintException (exit 75)
-        let sourced = |f: Fault| match f {
-            Fault::Module(m)
-            | Fault::Arithmetic(_, m)
-            | Fault::Assert(m)
-            | Fault::Overflow(m)
-            | Fault::Undefined(m) => Fault::Sourced(m),
-            other => other,
-        };
-        let ms = union_outer_members(s, budget).map_err(sourced)?;
+        let ms = union_outer_members(s, budget)?;
         let mut xs = Vec::new();
         for m in ms.iter() {
             budget.tick()?;
@@ -3887,7 +3907,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                     "Attempted to enumerate UNION {s}, but member {m} is non-enumerable"
                 )));
             }
-            let mm = m.members_for_enum(budget).map_err(sourced)?;
+            let mm = m.members_for_enum(budget)?;
             let next_total = (xs.len() as u64).saturating_add(mm.len() as u64);
             if check_bound {
                 budget.check_set_size(next_total)?;
@@ -3902,7 +3922,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 budget.push(&mut xs, x.clone())?;
             }
         }
-        return Value::set_unsized(xs, budget, check_bound).map_err(sourced);
+        return Value::set_unsized(xs, budget, check_bound);
     }
     match lazy_len(l, budget)? {
         Some(n) => {
@@ -4957,6 +4977,51 @@ mod tests {
     use warpspec_sema::Interner;
 
     const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+
+    #[test]
+    fn one_non_name_quotes_the_entire_function_domain() {
+        let names = Interner::default();
+        let function = |key: &str| {
+            Value::fun(
+                vec![
+                    (Value::Str(names.atom("a")), Value::Int(1)),
+                    (Value::Str(names.atom(key)), Value::Int(2)),
+                ],
+                Dom::Listed,
+                B,
+            )
+            .unwrap()
+        };
+        for key in ["2a", "_a", "WF_", "SF_", "é", "a٣"] {
+            assert_eq!(function(key).to_string(), format!("[a |-> 1, {key} |-> 2]"));
+        }
+        for key in ["", "$x", "___", "123", "WF_x", "SF_1", "a²", "𐐀", "a\n\""] {
+            let f = function(key);
+            let want = format!("(\"a\" :> 1 @@ {} :> 2)", warpspec_intern::str_lit(key));
+            assert_eq!(f.to_string(), want);
+            assert_eq!(f.to_tla_string(B).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn union_operations_wrap_faults_but_enumeration_preserves_them() {
+        let lazy = |l| Value::Lazy(Rc::new(l));
+        let fault =
+            DeferredFault::Arithmetic(crate::ArithmeticFault::DivisionByZero, "division".into());
+        let filter = lazy(Lazy::FailedFilter(
+            interval(0, 1),
+            Items::small(vec![]),
+            fault.clone(),
+        ));
+        let cup = lazy(Lazy::cup(Value::empty_set(), filter.clone()));
+        let nested = lazy(Lazy::cup(cup.clone(), Value::empty_set()));
+        let union = lazy(Lazy::Union(Value::set_sorted(Items::small(vec![filter]))));
+        for set in [cup, nested, union] {
+            assert_eq!(set.normalized_members(B).err(), Some(fault.to_fault()));
+            assert_eq!(set.members_for_enum(B).err(), Some(fault.to_fault()));
+            assert_eq!(tlc_size(&set, B), Err(Fault::Sourced("division".into())));
+        }
+    }
 
     /// TLC's `Seq(S)` answers `isEmpty()` with FALSE, so a function set over it has one member
     /// for a singleton codomain and none for an empty one (TLC 2026.11.28)

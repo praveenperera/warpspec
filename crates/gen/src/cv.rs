@@ -2457,6 +2457,14 @@ impl fmt::Display for CV {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            CV::Rec(fs) if !fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => write!(
+                f,
+                "({})",
+                fs.iter()
+                    .map(|(k, v)| format!("{} :> {v}", warpspec_intern::str_lit(k)))
+                    .collect::<Vec<_>>()
+                    .join(" @@ ")
+            ),
             CV::Rec(fs) => write!(
                 f,
                 "[{}]",

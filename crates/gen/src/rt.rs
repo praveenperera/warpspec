@@ -1256,20 +1256,14 @@ fn shape(keys: &[&CV]) -> Shape {
         .all(|(i, k)| **k == CV::Int(i as i64 + 1))
     {
         Shape::Seq
-    } else if keys.iter().all(|k| matches!(k, CV::Str(n) if is_name(n))) {
+    } else if keys
+        .iter()
+        .all(|k| matches!(k, CV::Str(n) if warpspec_intern::is_name(n)))
+    {
         Shape::Rec
     } else {
         Shape::Fun
     }
-}
-
-/// Whether TLC prints a function with string `n` in its domain as a record field
-/// (FcnRcdValue.isName)
-fn is_name(n: &str) -> bool {
-    n.chars().all(|c| c == '_' || c.is_alphanumeric())
-        && n.chars().any(char::is_alphabetic)
-        && !n.starts_with("WF_")
-        && !n.starts_with("SF_")
 }
 
 /// Constant `c` on one line, as TLC's `toString` writes it

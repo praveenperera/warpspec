@@ -208,7 +208,7 @@ impl Builder {
                 if kv.iter().all(|(k, _)| matches!(k, Val::Int(i) if *i > 0 && *i as u64 <= kv.len() as u64)) {
                     kv.sort_by_key(|(k, _)| match k { Val::Int(i) => *i, _ => unreachable!() });
                     Val::Seq(kv.into_iter().map(|(_, v)| v).collect())
-                } else if kv.iter().all(|(k, _)| matches!(k, Val::Str(n) if warpspec_abi::is_field_name(n))) {
+                } else if kv.iter().all(|(k, _)| matches!(k, Val::Str(n) if warpspec_intern::is_name(n))) {
                     Val::Rec(kv.into_iter().map(|(k, v)| match k { Val::Str(n) => (n, v), _ => unreachable!() }).collect())
                 } else {
                     Val::Fun(kv)
