@@ -1326,6 +1326,47 @@ impl Parser<'_> {
     }
 }
 
+/// Whether a packed trace lost the distinction between a listed set and a SUBSET
+/// expression TLC displays by its base, including inside a tuple, record or function
+pub fn ambiguous_powerset(step: &Value) -> bool {
+    use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
+
+    // avoid parsing ordinary traces. A listed powerset has a power of two members,
+    // each of which is a set, including the empty set
+    fn candidate(v: &Value) -> bool {
+        match v {
+            Value::Object(fs) => fs.values().any(candidate),
+            Value::Array(xs) => {
+                (xs.len() >= 1 << TLC_LISTED_SUBSET_BASE
+                    && xs.len().is_power_of_two()
+                    && xs.iter().all(Value::is_array))
+                    || xs.iter().any(candidate)
+            }
+            _ => false,
+        }
+    }
+    fn ambiguous(v: &CV) -> bool {
+        match v {
+            CV::Set(xs) => {
+                (xs.len() >= 1 << TLC_LISTED_SUBSET_BASE && v.powerset_base().is_some())
+                    || xs.iter().any(ambiguous)
+            }
+            CV::Tup(xs) => xs.iter().any(ambiguous),
+            CV::Rec(fs) => fs.iter().any(|(_, x)| ambiguous(x)),
+            CV::Fun(fs) => fs.iter().any(|(k, x)| ambiguous(k) || ambiguous(x)),
+            CV::Bool(_) | CV::Int(_) | CV::Model(_) | CV::Str(_) | CV::Sym(_) => false,
+        }
+    }
+    step["vars"].as_object().is_some_and(|vars| {
+        vars.iter().any(|(name, v)| {
+            candidate(v)
+                && step["tla"][name]
+                    .as_str()
+                    .and_then(|s| parse_value(s, &HashSet::new()).ok())
+                    .is_none_or(|v| ambiguous(&v))
+        })
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -91,6 +91,28 @@ impl Tf {
         }
     }
 
+    /// Keep all operands in evaluation order until the tableau consumes the formula
+    pub(crate) fn ordered_neg(self) -> Tf {
+        match self {
+            Self::And(xs) => Self::Or(xs.into_iter().map(Self::ordered_neg).collect()),
+            Self::Or(xs) => Self::And(xs.into_iter().map(Self::ordered_neg).collect()),
+            Self::Always(x) => Self::Eventually(Box::new(x.ordered_neg())),
+            Self::Eventually(x) => Self::Always(Box::new(x.ordered_neg())),
+            leaf => leaf.neg(),
+        }
+    }
+
+    /// Apply the tableau reductions after retaining any observable lasso evaluation order
+    pub fn simplified(self) -> Tf {
+        match self {
+            Self::And(xs) => Self::and(xs.into_iter().map(Self::simplified).collect()),
+            Self::Or(xs) => Self::or(xs.into_iter().map(Self::simplified).collect()),
+            Self::Always(x) => Self::always(x.simplified()),
+            Self::Eventually(x) => Self::eventually(x.simplified()),
+            leaf => leaf,
+        }
+    }
+
     /// The formula with its atoms renumbered through `st` and `sp`, an atom mapped to `Err(b)`
     /// replaced by the Boolean b
     pub fn fold(&self, st: &[Result<usize, bool>], sp: &[Result<usize, bool>]) -> Tf {

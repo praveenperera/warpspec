@@ -219,9 +219,9 @@ Goal == []<>P
 /// TLC prints P's `<<"atom", x>>` as its liveness checker evaluates P, interleaved with
 /// Next's prints (once per outgoing edge in `LiveCheck.addNextState` since `<>[]~P` is in
 /// `checkAction`). Tier 0 (`AUTO_COLD`) follows TLC's schedule and reproduces every search
-/// print in order; the compiled backends still refuse before the search runs
+/// print in order, then replays Next and the property on the lasso
 #[test]
-fn a_printing_state_predicate_in_a_property_is_refused() {
+fn a_printing_state_predicate_replays_on_the_lasso() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nPROPERTY Goal\n";
     for b in BACKENDS {
@@ -247,6 +247,9 @@ fn a_printing_state_predicate_in_a_property_is_refused() {
                     "<<\"atom\", 2>>",
                     "<<\"next\", 3>>",
                     "<<\"atom\", 3>>",
+                    "<<\"next\", 0>>",
+                    "<<\"atom\", 0>>",
+                    "<<\"atom\", 2>>",
                 ],
                 "{at}"
             );
@@ -465,7 +468,7 @@ Prop == <>[](Print(x, x = TRUE) /\ TLCGet("diameter") > 0)
     assert_eq!(v["stats"]["distinct"], 1, "{at}");
     assert_eq!(v["stats"]["generated"], 2, "{at}");
     assert_eq!(v["stats"]["depth"], 1, "{at}");
-    assert_eq!(prints(&v), ["FALSE  FALSE"], "{at}");
+    assert_eq!(prints(&v), ["FALSE  FALSE", "FALSE  FALSE"], "{at}");
 
     let dia_pass = r#"---- MODULE DiaPass ----
 EXTENDS Naturals, TLC
@@ -769,4 +772,230 @@ Inv == x < 2
             }
         }
     }
+}
+
+/// TLC repeats the prefix that ran before the exception, including a failed
+/// membership test inside the argument of the next Print
+#[test]
+fn init_evaluation_error_repeats_only_the_printed_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    for (value, fault) in [
+        ("\"a\"", "x \\in Nat"),
+        ("\"a\"", "x \\in Int"),
+        ("1", "x \\in STRING"),
+        ("1", "A[1] = 1"),
+    ] {
+        let tla = format!(
+            r#"---- MODULE InitPrint ----
+EXTENDS TLC, Integers
+CONSTANT A
+VARIABLE x
+Init == x = {value} /\ Print("before", TRUE) /\ Print({fault}, TRUE) /\ PrintT("after")
+Next == UNCHANGED x
+===="#
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(
+                dir.path(),
+                "InitPrint",
+                &tla,
+                "INIT Init\nNEXT Next\nCONSTANT A = ModelValue\n",
+                b,
+                &[],
+            );
+            assert_eq!(code, Some(75), "{b} {fault}: {v}");
+            assert_eq!(v["error"]["kind"], "init_evaluation");
+            assert_eq!(
+                prints(&v),
+                ["\"before\"  TRUE", "\"before\"  TRUE"],
+                "{b} {fault}: {v}"
+            );
+            assert!(v["trace"].is_null());
+            assert_eq!(v["stopped_bfs"]["generated"], 0, "{v}");
+        }
+    }
+    let tla = r#"---- MODULE Register ----
+EXTENDS TLC, Naturals
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == /\ x = 1
+        /\ Print(TLCGet(1), TRUE)
+        /\ TLCSet(1, TLCGet(1) + 1)
+        /\ "a" \in Nat
+Next == UNCHANGED x
+===="#;
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(
+            dir.path(),
+            "Register",
+            tla,
+            "INIT Init\nNEXT Next\n",
+            b,
+            &[],
+        );
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(prints(&v), ["0  TRUE", "1  TRUE"], "{b}: {v}");
+        assert_eq!(v["stopped_bfs"]["generated"], 0);
+        assert!(v["trace"].is_null());
+    }
+}
+
+#[test]
+fn unsupported_lasso_alias_withholds_the_counterexample() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = r#"---- MODULE AliasLoop ----
+EXTENDS TLC
+VARIABLE x
+Init == x = FALSE
+Next == x' = ~x
+Spec == Init /\ [][Next]_x
+Fair == Spec /\ WF_x(Next)
+Prop == <>(x # x)
+Show == [flag |-> x, props |-> TLCGet("spec").impliedtemporals]
+===="#;
+    for spec in ["Spec", "Fair"] {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let cfg = format!("SPECIFICATION {spec}\nPROPERTY Prop\nALIAS Show\n");
+            let (code, v) = check(dir.path(), "AliasLoop", tla, &cfg, b, &[]);
+            assert_eq!(code, Some(1), "{b} {spec}: {v}");
+            assert_eq!(v["error"]["kind"], "generation");
+            assert_eq!(v["result"], "stopped");
+            for field in ["lasso_trace", "trace", "violation", "stats"] {
+                assert!(v[field].is_null(), "{field}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_powerset_trace_preserves_the_interval_expression() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\n";
+    for expr in [
+        "SUBSET (1..7)",
+        "<<SUBSET (1..7)>>",
+        "[s |-> SUBSET (1..7)]",
+    ] {
+        let tla = format!(
+            r"---- MODULE Power ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = {expr}
+Next == x # x /\ UNCHANGED x
+===="
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(dir.path(), "Power", &tla, cfg, b, &[]);
+            if matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{b}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
+                assert!(v["trace"].is_null());
+            } else {
+                assert_eq!(code, Some(11), "{b}: {v}");
+                assert_eq!(v["trace"][0]["tla"]["x"], expr);
+                assert_eq!(v["trace"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
+    let nested = r"---- MODULE Nested ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = SUBSET ((SUBSET {1,2,3}) \ {{}})
+Next == x # x /\ UNCHANGED x
+====";
+    let (code, v) = check(dir.path(), "Nested", nested, cfg, "interp", &[]);
+    assert_eq!(code, Some(11), "{v}");
+    assert_eq!(
+        v["trace"][0]["tla"]["x"],
+        "SUBSET ({{1}, {2}, {3}, {1, 2}, {1, 3}, {2, 3}, {1, 2, 3}})"
+    );
+    let pass = r"---- MODULE Power ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = SUBSET (1..7)
+Next == UNCHANGED x
+====";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(dir.path(), "Power", pass, cfg, b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["stats"]["generated"], 2);
+        assert_eq!(v["stats"]["distinct"], 1);
+        assert!(v["trace"].is_null());
+    }
+    let fail = pass.replace("====", "Inv == x # x\n====");
+    for b in ["jit", "rustc"] {
+        let (code, v) = check(
+            dir.path(),
+            "Power",
+            &fail,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            b,
+            &["--continue"],
+        );
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "generation");
+        assert!(v["trace"].is_null() && v["violations"].is_null());
+    }
+}
+
+#[test]
+fn lasso_recovery_runs_all_initial_states_and_the_closing_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = r#"---- MODULE Loop ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in {0,1} /\ PrintT(<<"init",x>>)
+Next == PrintT("next") /\ x' = (x+2)%4
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Prop == []<>(x = 5)
+===="#;
+    let init = ["<<\"init\", 0>>", "<<\"init\", 1>>"];
+    let expected = [init.as_slice(), &["\"next\""; 16], &init, &["\"next\""; 2]].concat();
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(
+            dir.path(),
+            "Loop",
+            tla,
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            b,
+            &[],
+        );
+        if matches!(b, "jit" | "rustc") {
+            assert_eq!(code, Some(1), "{b}: {v}");
+            assert_eq!(v["error"]["kind"], "generation");
+            assert!(v["lasso_trace"].is_null());
+            continue;
+        }
+        assert_eq!(code, Some(13), "{b}: {v}");
+        assert_eq!(prints(&v), expected);
+        assert_eq!(v["stats"]["generated"], 6);
+        assert_eq!(v["stats"]["distinct"], 4);
+        let lasso = &v["lasso_trace"];
+        assert_eq!(lasso["cycle"][0]["vars"]["x"], 0);
+        assert_eq!(lasso["cycle"][1]["vars"]["x"], 2);
+        assert_eq!(lasso["back_to"], json!({"state":1,"action":"Next"}));
+    }
+
+    // the first component TLC completes needs a longer stem than stuttering at zero
+    let choice = r"---- MODULE ChoicePrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == PrintT(x) /\ x' = IF x = 0 THEN 1 ELSE x
+Spec == Init /\ [][Next]_x
+Prop == []<>(x = 5)
+====";
+    let (code, v) = check(
+        dir.path(),
+        "ChoicePrint",
+        choice,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        "interp",
+        &[],
+    );
+    assert_eq!(code, Some(13), "{v}");
+    assert_eq!(prints(&v), ["0", "1", "0"]);
+    assert_eq!(v["lasso_trace"]["stem"][0]["vars"]["x"], 0);
+    assert_eq!(v["lasso_trace"]["cycle"][0]["vars"]["x"], 1);
+    assert_eq!(v["lasso_trace"]["back_to"]["action"], "Stuttering");
 }

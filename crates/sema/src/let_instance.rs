@@ -22,7 +22,9 @@ impl Scopes<'_> {
             return None;
         };
         (sym.kind == SymKind::Definition
-            && sym.arity > 0
+            // SANY gives even a nullary operator a separate body when it
+            // copies the declaring module under substitutions
+            && (sym.arity > 0 || self.substitutes(module))
             && !sym.standard
             && !shadow::is_java_bundled(module))
         .then(|| self.root_node(name))?
@@ -118,10 +120,14 @@ impl LetOverrides {
                     .collect();
                 Rc::new(Def {
                     name: format!("$root/{}", r.name),
-                    body: Ast::Apply(
-                        r.name.clone(),
-                        params.iter().cloned().map(Ast::Ident).collect(),
-                    ),
+                    body: if params.is_empty() {
+                        Ast::Ident(r.name.clone())
+                    } else {
+                        Ast::Apply(
+                            r.name.clone(),
+                            params.iter().cloned().map(Ast::Ident).collect(),
+                        )
+                    },
                     params,
                     op_arity: target.op_arity.clone(),
                     in_recursive: false,

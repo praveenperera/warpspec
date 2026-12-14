@@ -31,6 +31,7 @@ pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
 use warpspec_value::draw::{DrawCall, Input, StartupDraw};
+use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
 use warpspec_value::{Budget, Interner};
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
@@ -5368,10 +5369,6 @@ pub fn sort_seq(xs: Vec<CV>, mut less: impl FnMut(&CV, &CV) -> R<bool>) -> R<CV>
 /// fewer members than this, and writes it as an expression otherwise
 const TLC_ENUM_BOUND: u64 = 2000;
 
-/// TLC lists `SUBSET S` it writes when `S` has fewer members than this, and writes it as
-/// `SUBSET S` otherwise
-const TLC_LISTED_SUBSET_BASE: usize = 7;
-
 /// Raises the errors TLC's `ToString` raises writing `v`, and refuses a set TLC would write as
 /// an expression, which [`write_tlc`] lists: TLC lists a set it holds described only when it
 /// is small, and fails where counting or listing it fails
@@ -5389,7 +5386,7 @@ fn check_strict_string(v: &CV) -> R<()> {
         // members on
         CV::Set(_)
             if v.powerset_base()
-                .is_some_and(|b| b.len() >= TLC_LISTED_SUBSET_BASE) =>
+                .is_some_and(|b| b.len() as u64 >= TLC_LISTED_SUBSET_BASE) =>
         {
             return as_written();
         }
@@ -5440,7 +5437,7 @@ fn check_strict_string(v: &CV) -> R<()> {
             Err(format!("ToString of {v}, which TLC lists past -maxSetSize to write").into())
         }
         Sym::Subset(b) => {
-            if b.tlc_size()? < TLC_LISTED_SUBSET_BASE as u64 {
+            if b.tlc_size()? < TLC_LISTED_SUBSET_BASE {
                 members(v)
             } else {
                 as_written()

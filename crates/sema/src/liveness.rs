@@ -7,6 +7,39 @@
 use crate::Level;
 use warpspec_syntax::lower::Ast;
 
+/// Substitution context carried by SpecProcessor.processConfigProps
+#[derive(Clone, Copy, Default)]
+pub struct PropertyScope<'a> {
+    // a bare INSTANCE also pushes substitutions, with an empty prefix
+    prefix: Option<&'a str>,
+}
+
+impl<'a> PropertyScope<'a> {
+    /// Enter the SubstInNode around a copied definition
+    pub fn enter(self, name: &'a str, substituted: bool) -> Self {
+        if substituted {
+            Self {
+                prefix: Some(name.rsplit_once('!').map_or("", |(prefix, _)| prefix)),
+            }
+        } else {
+            self
+        }
+    }
+
+    /// TLC only binds arguments when no substitutions are pending
+    pub fn unfolds(self, arity: usize) -> bool {
+        arity == 0 || self.prefix.is_none()
+    }
+
+    /// Recover the source symbol as written inside the copied definition
+    pub fn symbol(self, name: &str) -> &str {
+        self.prefix
+            .and_then(|prefix| name.strip_prefix(prefix))
+            .and_then(|rest| rest.strip_prefix('!'))
+            .unwrap_or(name)
+    }
+}
+
 /// The check selected by SpecProcessor.processConfigProps, carrying its evaluation target
 #[derive(Debug, PartialEq)]
 pub enum Property<N, S> {

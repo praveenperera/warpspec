@@ -851,12 +851,16 @@ pub(super) fn check(
         fair.iter().copied(),
     );
     let inits = p.inits(&clock.m.memory)?;
-    // LiveCheck checks the first component completed along a simulated walk
+    // observable replay must use the first completed component, as LiveCheck does
     let scc = search(
         &p,
         &rules,
         &inits,
-        Search::check(g.view, m.prog.simulate_mode),
+        if g.use_tlc_schedule() {
+            Search::First
+        } else {
+            Search::check(g.view, m.prog.simulate_mode)
+        },
         &mut clock,
     )?;
     if !scc.found_any {
@@ -1459,7 +1463,7 @@ mod tests {
             tableau_props: Vec::new(),
             tableau_atoms: Vec::new(),
             source_atoms: Vec::new(),
-            live_effects: false,
+            replay: None,
             schedule: Default::default(),
         };
 

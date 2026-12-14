@@ -1076,13 +1076,20 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             && !self.m.prog.init_sources.is_empty()
             && self.next.iter().any(Option::is_none);
         let r = self.step(e, env, k, act);
-        if building
+        if self.init
             && r.is_err()
-            && let Some(crate::check::InitDiagnostic::Predicate { stack, .. }) =
-                self.m.init_diagnostic.borrow_mut().as_mut()
             && let Some(source) = self.init_source(e)
         {
-            stack.insert(0, source.position.clone());
+            use crate::check::InitDiagnostic;
+            match self.m.init_diagnostic.borrow_mut().as_mut() {
+                Some(InitDiagnostic::Evaluation { stack, .. }) if building || stack.is_empty() => {
+                    stack.insert(0, source.position.clone())
+                }
+                Some(InitDiagnostic::Predicate { stack, .. }) if building => {
+                    stack.insert(0, source.position.clone())
+                }
+                _ => {}
+            }
         }
         if r.is_err() && self.failed_in.is_none() {
             self.failed_in = Some(act.name.clone());

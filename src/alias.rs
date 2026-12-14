@@ -231,6 +231,7 @@ pub fn apply(
         ..AliasReport::default()
     };
     let req = request(draft, verdict);
+    let lasso = draft.lasso_trace.is_some();
     if !req.steps.is_empty() {
         let what = format!("ALIAS {}", run.name);
         let replay =
@@ -248,6 +249,7 @@ pub fn apply(
             Err(Fallback::Stop(why)) => {
                 *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why));
             }
+            Err(Fallback::Unprinted(e)) if lasso => return Err(Stop::new(StopKind::Generation, e)),
             Err(Fallback::Unprinted(e)) => {
                 report.error = Some(format!("{e}; the trace prints the states' variables"));
             }
@@ -263,6 +265,15 @@ pub fn apply(
                 let mut found = Vec::new();
                 match rewrite_all(draft, verdict, &results, &mut found) {
                     Ok(()) => {
+                        // a refused expression gives no evidence of the fields TLC prints
+                        if lasso
+                            && let Some(message) = found.iter().find_map(|u| match &u.why {
+                                Why::Refused(m) => Some(m),
+                                Why::Failed(_) | Why::NotRecord => None,
+                            })
+                        {
+                            return Err(Stop::new(StopKind::Generation, message.clone()));
+                        }
                         (report.warnings, report.error) = findings(&run.name, found, run.unaliased);
                         draft.finalizer_writes = writes;
                         // a safety trace whose last state prints through the VIEW ends where
@@ -276,6 +287,7 @@ pub fn apply(
                                 .as_str()
                                 .is_some_and(|s| !s.ends_with('\n'));
                     }
+                    Err(e) if lasso => return Err(Stop::new(StopKind::Generation, e)),
                     Err(e) => {
                         (
                             draft.trace,

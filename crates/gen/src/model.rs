@@ -365,6 +365,10 @@ impl<'a> Gen<'a> {
             match a {
                 Ast::Ident(n) if !self.vars.contains(n) => {
                     let n = self.subst.get(n).map_or(n.as_str(), String::as_str);
+                    // the full property split owns names inside a substitution context
+                    if self.substituted_copies.contains(n) {
+                        break;
+                    }
                     match self.defs.get(n) {
                         Some(d) if d.params.is_empty() => (name, a) = (n.to_string(), &d.body),
                         _ => break,

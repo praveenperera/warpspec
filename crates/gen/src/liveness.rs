@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use warpspec_lir::ir::BinOp;
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::level::LevelSemantics;
-use warpspec_sema::liveness::{self, Property, Setup, always_name};
+use warpspec_sema::liveness::{self, Property, PropertyScope, Setup, always_name};
 use warpspec_syntax::lower::{Ast, Bound};
 use warpspec_tableau::frontend::{
     self, Atoms, ConstValue, HostAtoms, PlanInput, PropertyHost, Shape, Translator,
@@ -304,7 +304,8 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
 
 /// Where a conjunct of a PROPERTY sits
 #[derive(Clone)]
-struct Site {
+struct Site<'a> {
+    scope: PropertyScope<'a>,
     /// The name TLC reports a check this conjunct becomes by, the one
     /// `SpecProcessor.processConfigProps` threads down: the PROPERTY's own name, then where
     /// each conjunct or `\A` body it enters is written, or the name of each definition or
@@ -314,10 +315,11 @@ struct Site {
     depth: u32,
 }
 
-impl Site {
+impl<'a> Site<'a> {
     /// The conjunct or `\A` body `a` of the conjunct sitting here, named where it is written
-    fn below(&self, g: &Gen<'_>, property: &str, a: &Ast) -> R<Site> {
+    fn below(&self, g: &Gen<'_>, property: &str, a: &Ast) -> R<Site<'a>> {
         Ok(Site {
+            scope: self.scope,
             by: conjunct_name(g, property, a)?,
             depth: self.depth + 1,
         })
@@ -1094,17 +1096,39 @@ impl<'a> Live<'a> {
     /// Unfolds `a` as `SpecProcessor.processConfigProps` does: leaves declared `RECURSIVE`
     /// operator applications whole at every level (including temporal level), whereas
     /// [`Self::unfold`] follows `Liveness.astToLiveAppl` and expands them at temporal level
-    fn unfold_config(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<Option<(&'a Ast, Env<'a>)>> {
-        if matches!(a, Ast::Apply(n, _) if g.is_declared_recursive(env, n)) {
+    fn unfold_config(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        scope: PropertyScope<'a>,
+    ) -> R<Option<(&'a Ast, Env<'a>, PropertyScope<'a>)>> {
+        if matches!(a, Ast::Apply(n, args) if !scope.unfolds(args.len()) || g.is_declared_recursive(env, n))
+        {
             return Ok(None);
         }
-        Self::unfold(g, a, env)
+        let next = match a {
+            Ast::Ident(n) | Ast::Apply(n, _) => {
+                let wrapped = crate::stage::instance_role(env, n).map_or_else(
+                    || {
+                        lookup(env, n).is_none()
+                            && g.substituted_copies.contains(g.subst.get(n).unwrap_or(n))
+                    },
+                    |role| role == warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
+                );
+                scope.enter(n, wrapped)
+            }
+            _ => scope,
+        };
+        Ok(Self::unfold(g, a, env)?.map(|(b, e)| (b, e, next)))
     }
 
     /// Adds `[]p`, for a state predicate p reached under the name `by`, as an invariant
-    fn always(&mut self, by: &str, p: &'a Ast, env: &Env<'a>) {
-        self.invs
-            .push((always_name(by, p).to_string(), p, env.clone()));
+    fn always(&mut self, at: &Site<'_>, p: &'a Ast, env: &Env<'a>) {
+        self.invs.push((
+            at.scope.symbol(always_name(&at.by, p)).to_string(),
+            p,
+            env.clone(),
+        ));
     }
 
     /// The scopes of a bounded quantifier over constant domains
@@ -1172,6 +1196,7 @@ impl<'a> Live<'a> {
             return Ok(());
         }
         let at = Site {
+            scope: PropertyScope::default(),
             by: name.to_string(),
             depth: 0,
         };
@@ -1182,10 +1207,16 @@ impl<'a> Live<'a> {
     /// through its conjuncts, the bounded `\A`s it unrolls and the definitions it calls, at
     /// any level, which it refuses as a tautology (`SpecProcessor.processConfigProps`)
     pub fn empty_forall(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
-        Self::empty_forall_in(g, a, env, 0)
+        Self::empty_forall_in(g, a, env, PropertyScope::default(), 0)
     }
 
-    fn empty_forall_in(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> bool {
+    fn empty_forall_in(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        scope: PropertyScope<'a>,
+        depth: usize,
+    ) -> bool {
         // TLC does not unroll a recursive operator here
         if depth > 256 {
             return false;
@@ -1193,20 +1224,22 @@ impl<'a> Live<'a> {
         match a {
             Ast::And(xs) => xs
                 .iter()
-                .any(|x| Self::empty_forall_in(g, x, env, depth + 1)),
+                .any(|x| Self::empty_forall_in(g, x, env, scope, depth + 1)),
             Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
                 Ok(all) => {
                     all.is_empty()
                         || all
                             .iter()
-                            .any(|e| Self::empty_forall_in(g, body, e, depth + 1))
+                            .any(|e| Self::empty_forall_in(g, body, e, scope, depth + 1))
                 }
                 Err(_) => false,
             },
-            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold_config(g, a, env) {
-                Ok(Some((b, e))) => Self::empty_forall_in(g, b, &e, depth + 1),
-                _ => false,
-            },
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => {
+                match Self::unfold_config(g, a, env, scope) {
+                    Ok(Some((b, e, scope))) => Self::empty_forall_in(g, b, &e, scope, depth + 1),
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -1217,10 +1250,16 @@ impl<'a> Live<'a> {
     /// invariant. Its `\A`s are taken to range over some value, as one over none is refused
     /// before this, and nothing is evaluated
     pub fn has_temporal_conjunct(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
-        Self::temporal_conjunct_in(g, a, env, 0)
+        Self::temporal_conjunct_in(g, a, env, PropertyScope::default(), 0)
     }
 
-    fn temporal_conjunct_in(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> bool {
+    fn temporal_conjunct_in(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        scope: PropertyScope<'a>,
+        depth: usize,
+    ) -> bool {
         // a recursive operator is not unrolled, as TLC keeps it whole
         if depth > 256 {
             return Self::bound(g, a, env) == Level::Temporal;
@@ -1231,14 +1270,14 @@ impl<'a> Live<'a> {
         match a {
             Ast::And(xs) => xs
                 .iter()
-                .any(|x| Self::temporal_conjunct_in(g, x, env, depth + 1)),
-            Ast::Quant(true, _, body) => Self::temporal_conjunct_in(g, body, env, depth + 1),
+                .any(|x| Self::temporal_conjunct_in(g, x, env, scope, depth + 1)),
+            Ast::Quant(true, _, body) => Self::temporal_conjunct_in(g, body, env, scope, depth + 1),
             Ast::Temporal("[]", _) => matches!(
                 liveness::property(a, |x| crate::level::Levels(g).bound(x, env)),
                 Property::Temporal(_)
             ),
-            _ => match Self::unfold_config(g, a, env) {
-                Ok(Some((b, e))) => Self::temporal_conjunct_in(g, b, &e, depth + 1),
+            _ => match Self::unfold_config(g, a, env, scope) {
+                Ok(Some((b, e, scope))) => Self::temporal_conjunct_in(g, b, &e, scope, depth + 1),
                 _ => true,
             },
         }
@@ -1256,7 +1295,7 @@ impl<'a> Live<'a> {
         env: &Env<'a>,
         held: &dyn Fn(&str) -> Option<CV>,
     ) -> Option<Refused> {
-        Self::refused_in(g, a, env, held, 0).err()
+        Self::refused_in(g, a, env, held, PropertyScope::default(), 0).err()
     }
 
     fn refused_in(
@@ -1264,6 +1303,7 @@ impl<'a> Live<'a> {
         a: &'a Ast,
         env: &Env<'a>,
         held: &dyn Fn(&str) -> Option<CV>,
+        scope: PropertyScope<'a>,
         depth: usize,
     ) -> Result<(), Refused> {
         // TLC does not unroll a recursive operator here
@@ -1278,32 +1318,41 @@ impl<'a> Live<'a> {
         match a {
             Ast::And(xs) => xs
                 .iter()
-                .try_for_each(|x| Self::refused_in(g, x, env, held, depth + 1)),
+                .try_for_each(|x| Self::refused_in(g, x, env, held, scope, depth + 1)),
             Ast::Bool(b) => value(if *b { "TRUE" } else { "FALSE" }, CV::Bool(*b)),
             Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
                 Ok(all) if all.is_empty() => Err(Refused::EmptyForall),
                 Ok(all) => all
                     .iter()
-                    .try_for_each(|e| Self::refused_in(g, body, e, held, depth + 1)),
+                    .try_for_each(|e| Self::refused_in(g, body, e, held, scope, depth + 1)),
                 Err(_) => Ok(()),
             },
             Ast::Ident(n) if lookup(env, n).is_none() && !g.vars.contains(n) => match held(n) {
                 Some(v) => value(n, v),
-                None => match Self::unfold_config(g, a, env) {
-                    Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
+                None => match Self::unfold_config(g, a, env, scope) {
+                    Ok(Some((b, e, scope))) => Self::refused_in(g, b, &e, held, scope, depth + 1),
                     _ => Ok(()),
                 },
             },
-            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold_config(g, a, env) {
-                Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
-                _ => Ok(()),
-            },
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => {
+                match Self::unfold_config(g, a, env, scope) {
+                    Ok(Some((b, e, scope))) => Self::refused_in(g, b, &e, held, scope, depth + 1),
+                    _ => Ok(()),
+                }
+            }
             _ => Ok(()),
         }
     }
 
     /// One conjunct of PROPERTY `name`, sitting at `at`
-    fn conjunct(&mut self, g: &Gen<'a>, name: &str, at: Site, a: &'a Ast, env: &Env<'a>) -> R<()> {
+    fn conjunct(
+        &mut self,
+        g: &Gen<'a>,
+        name: &str,
+        at: Site<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+    ) -> R<()> {
         // TLC overflows its stack on a recursive definition here
         if at.depth > MAX_SPLIT_DEPTH {
             return Err(format!(
@@ -1356,12 +1405,13 @@ impl<'a> Live<'a> {
                 let java = matches!(a, Ast::Ident(n) | Ast::Apply(n, _)
                     if lookup(env, n).is_none()
                         && g.java_defs.contains(g.subst.get(n).unwrap_or(n)));
-                if !java && let Some((b, e)) = Self::unfold_config(g, a, env)? {
+                if !java && let Some((b, e, scope)) = Self::unfold_config(g, a, env, at.scope)? {
                     let by = match self.def_name(g, a, env) {
-                        Some(def) => def.to_string(),
+                        Some(def) => at.scope.symbol(def).to_string(),
                         None => at.by,
                     };
                     let at = Site {
+                        scope,
                         by,
                         depth: at.depth + 1,
                     };
@@ -1371,7 +1421,7 @@ impl<'a> Live<'a> {
         }
         let by = at.by.as_str();
         match liveness::property(a, |x| crate::level::Levels(g).bound(x, env)) {
-            Property::Invariant(p) => self.always(by, p, env),
+            Property::Invariant(p) => self.always(&at, p, env),
             _ if self.split == Split::SafetyOnly => return Ok(()),
             Property::Initial(a) => {
                 let k =

@@ -12,6 +12,7 @@
 
 mod act;
 mod alias;
+pub use alias::ambiguous_powerset;
 mod bundled;
 #[cfg(feature = "fixtures")]
 mod catalog;

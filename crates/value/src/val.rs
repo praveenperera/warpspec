@@ -1203,6 +1203,9 @@ impl Value {
                     Writing::Strict(budget) => write_strict_lazy(out, l, budget)?,
                     // an unlisted set prints as written, since listing it fails and its
                     // failure prints the set
+                    Writing::Diagnostic if let Some(expr) = l.subset_expression() => {
+                        expr.write_unlisted(out)
+                    }
                     Writing::Diagnostic if is_unlisted(l) => l.write_unlisted(out),
                     Writing::Diagnostic => match materialize(l, Budget::OUTSIDE_EVAL) {
                         Ok(v) => v.write_tla(out),
@@ -1257,6 +1260,7 @@ impl Value {
                 }
             }
             Value::LazyFun(_) => json!("<function>"),
+            Value::Lazy(l) if l.subset_expression().is_some() => json!(self.to_string()),
             Value::Lazy(l) => match materialize(l, Budget::OUTSIDE_EVAL) {
                 Ok(v) => v.to_json(),
                 Err(_) => {
@@ -2440,7 +2444,7 @@ const TLC_ENUM_BOUND: u64 = 2000;
 
 /// TLC lists `SUBSET S` it writes when `S` has fewer members than this, and writes it as
 /// `SUBSET S` otherwise
-const TLC_LISTED_SUBSET_BASE: u64 = 7;
+pub const TLC_LISTED_SUBSET_BASE: u64 = 7;
 
 /// The lazy set `l`, other than an interval, `Nat`, `Int`, `STRING` or `Seq(S)`, as TLC's
 /// `ToString` writes it, with TLC's sizes deciding whether it is listed and TLC's syntax for
@@ -2488,7 +2492,7 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
                 return listed(out);
             }
             match s {
-                Value::Lazy(b) if matches!(**b, Lazy::Interval(..)) => {
+                Value::Lazy(b) if b.parenthesized_base() => {
                     out.push_str("SUBSET (");
                     written(s, out)?;
                     out.push(')');
@@ -2853,6 +2857,35 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
 }
 
 impl Lazy {
+    /// TLC's ParenthesizedSubset marker follows the original lazy set through normalization
+    fn parenthesized_base(&self) -> bool {
+        match self {
+            Self::Held(_, Value::Lazy(base)) => base.parenthesized_base(),
+            Self::Interval(..)
+            | Self::Cup(..)
+            | Self::Cap(..)
+            | Self::Diff(..)
+            | Self::Unreduced(_, _, Origin::Cap(..) | Origin::Diff(..)) => true,
+            _ => false,
+        }
+    }
+
+    /// Fingerprinting lists a powerset but TLC still prints its original expression
+    fn subset_expression(&self) -> Option<&Lazy> {
+        let original = match self {
+            Lazy::Held(_, Value::Lazy(held)) => &**held,
+            _ => self,
+        };
+        match original {
+            Lazy::Subset(s)
+                if tlc_size(s, Budget::OUTSIDE_EVAL).is_ok_and(|n| n >= TLC_LISTED_SUBSET_BASE) =>
+            {
+                Some(original)
+            }
+            _ => None,
+        }
+    }
+
     /// The set as an expression, without listing it
     fn write_unlisted(&self, out: &mut String) {
         let infix = |out: &mut String, xs: &[&Value], op: &str| {
@@ -2866,7 +2899,13 @@ impl Lazy {
         match self {
             Lazy::Subset(s) => {
                 out.push_str("SUBSET ");
-                s.write_tla(out);
+                if matches!(s, Value::Lazy(b) if b.parenthesized_base()) {
+                    out.push('(');
+                    s.write_tla(out);
+                    out.push(')');
+                } else {
+                    s.write_tla(out);
+                }
             }
             Lazy::FunSet(d, r) => {
                 out.push('[');
@@ -5041,6 +5080,20 @@ mod tests {
             lazy_len(&Lazy::Interval(i64::MIN, i64::MAX - 1), B).unwrap(),
             Some(u64::MAX)
         );
+    }
+
+    #[test]
+    fn a_fingerprinted_powerset_keeps_tlcs_display_threshold() {
+        for n in [6, 7] {
+            let mut v = Value::Lazy(Rc::new(Lazy::Subset(interval(1, n))));
+            normalize_for_fingerprint(&mut v, B).unwrap();
+            if n == 6 {
+                assert_eq!(v.to_json().as_array().unwrap().len(), 64);
+            } else {
+                assert_eq!(v.to_string(), "SUBSET (1..7)");
+                assert_eq!(v.to_json(), json!("SUBSET (1..7)"));
+            }
+        }
     }
 
     fn interval(a: i64, b: i64) -> Value {
