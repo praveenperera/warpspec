@@ -1741,6 +1741,7 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
     let mut sources = check_spec(args, &mut uses)?;
     // every value made from here on, the cfg's included, takes TLC's order of the names
     let mut order = tlc_order(args, &sources);
+    order.tracker.domain = Some(session.name_domain.clone());
     order.tracker.pending = session.undecided.clone();
     let cfg::Cfg {
         base: mut cfg,

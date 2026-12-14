@@ -25,14 +25,14 @@ use crate::stage::{Forms, TlcOrder, unknown_form};
 #[derive(Clone)]
 pub struct Name {
     text: String,
-    order: warpspec_sema::TlcNameOrder,
+    order: OrderTracker,
 }
 
 impl Name {
     pub(crate) fn renamed(&self, text: String) -> Self {
         Self::new(text, &self.order)
     }
-    pub(crate) fn new(text: String, order: &warpspec_sema::TlcNameOrder) -> Self {
+    pub(crate) fn new(text: String, order: &OrderTracker) -> Self {
         Self {
             text,
             order: order.clone(),
@@ -71,7 +71,7 @@ impl std::hash::Hash for Name {
 
 impl PartialEq for Name {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
+        self.order.domain_key() == other.order.domain_key() && self.text == other.text
     }
 }
 
@@ -103,19 +103,12 @@ impl PartialOrd for Name {
 
 impl Ord for Name {
     fn cmp(&self, other: &Self) -> Ordering {
-        if self == other {
-            return Ordering::Equal;
-        }
-        let order = self.order.cmp_names(&self.text, &other.text);
-        // retries can retain names from an earlier pass. Both tables must
-        // record comparisons of unranked names before startup closes
-        if !std::rc::Rc::ptr_eq(self.order.as_ranks(), other.order.as_ranks())
-            && order != other.order.cmp_names(&self.text, &other.text)
-        {
-            // independent models can have opposite interning orders
-            return self.text.cmp(&other.text);
-        }
-        order
+        // unrelated generations can have opposite name orders. Their keys
+        // must never interleave, even when two names have identical text
+        self.order
+            .domain_key()
+            .cmp(&other.order.domain_key())
+            .then_with(|| self.order.ranks.cmp_names(&self.text, &other.text))
     }
 }
 
@@ -1493,7 +1486,7 @@ impl CV {
                 }
                 let names: Vec<Name> = fs
                     .into_iter()
-                    .map(|(n, _)| Name::new(n, &s.tracker.ranks))
+                    .map(|(n, _)| Name::new(n, &s.tracker))
                     .collect();
                 Box::new(
                     Choices::new(parts)
@@ -2388,11 +2381,17 @@ const MAX_ORDER_LIST: u128 = 1 << 16;
 /// Records a comparison which cannot follow TLC in this generation
 #[derive(Clone, Debug, Default)]
 pub struct OrderTracker {
+    /// Retries share a domain. Unscoped literal values use lexical order
+    pub(crate) domain: Option<std::rc::Rc<()>>,
     pub(crate) ranks: warpspec_sema::TlcNameOrder,
     pub(crate) pending: std::rc::Rc<RefCell<Option<String>>>,
 }
 
 impl OrderTracker {
+    fn domain_key(&self) -> Option<*const ()> {
+        self.domain.as_ref().map(std::rc::Rc::as_ptr)
+    }
+
     pub(crate) fn take(&self) -> Option<String> {
         self.pending.take()
     }

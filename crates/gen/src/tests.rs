@@ -1045,9 +1045,19 @@ fn failed_generation_preserves_prior_model_and_output() {
     let other_a = other.names.string("alpha".into());
     let other_z = other.names.string("zeta".into());
     assert!(other_a < other_z);
-    assert_eq!(other_a, a);
-    assert_eq!(other_z.cmp(&z), std::cmp::Ordering::Equal);
-    assert_eq!(z.cmp(&other_a), other_a.cmp(&z).reverse());
+    let names = [a.clone(), other_z, z.clone(), other_a];
+    let ordered: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(ordered.len(), 4);
+    for x in &names {
+        assert!(ordered.contains(x));
+        for y in &names {
+            for z in &names {
+                if x < y && y < z {
+                    assert!(x < z);
+                }
+            }
+        }
+    }
     assert!(z < a);
     assert_eq!(crate::emit::file(&model, &report), source);
     let failed = generate_with(

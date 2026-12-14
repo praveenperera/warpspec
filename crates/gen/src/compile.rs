@@ -1112,8 +1112,13 @@ fn compile_staged(
                 if args.simulate_depth.is_some() && live.temporal.is_empty() {
                     None
                 } else {
-                    let c = sym::canon(feedback.clone(), g.layout.as_ref().unwrap(), &gens)
-                        .map_err(e)?;
+                    let c = sym::canon(
+                        &g.order.tracker,
+                        feedback.clone(),
+                        g.layout.as_ref().unwrap(),
+                        &gens,
+                    )
+                    .map_err(e)?;
                     notes.push(match c.walk {
                         sym::Walk::Whole { order } => format!(
                             "SYMMETRY {n}: fingerprints the least of each state's {order} images"
@@ -1138,8 +1143,13 @@ fn compile_staged(
                 "VIEW {vn} together with SYMMETRY {sn} and temporal PROPERTIES is not supported in compiled mode"
             );
         }
-        let fixed =
-            sym::fixed_vars(feedback.clone(), g.layout.as_ref().unwrap(), &sym_gens).map_err(e)?;
+        let fixed = sym::fixed_vars(
+            &g.order.tracker,
+            feedback.clone(),
+            g.layout.as_ref().unwrap(),
+            &sym_gens,
+        )
+        .map_err(e)?;
         if crate::startup::view_uses_unfixed_or_runtime(&g, body, &fixed) {
             bail!(
                 "VIEW {vn} together with SYMMETRY {sn} is not supported: TLC fingerprints the view of each orbit's least state in its value order, which the generator's symmetry reduction does not reproduce"

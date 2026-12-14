@@ -5740,7 +5740,7 @@ pub struct TlcOrder {
 
 impl TlcOrder {
     pub(crate) fn name(&self, text: String) -> crate::cv::Name {
-        crate::cv::Name::new(text, &self.tracker.ranks)
+        crate::cv::Name::new(text, &self.tracker)
     }
     pub(crate) fn string(&self, text: String) -> CV {
         CV::Str(self.name(text))
@@ -5753,6 +5753,7 @@ impl TlcOrder {
         TlcOrder {
             empty: Rc::default(),
             tracker: crate::cv::OrderTracker {
+                domain: Some(Rc::default()),
                 ranks: warpspec_sema::TlcNameOrder::new(names),
                 ..Default::default()
             },
@@ -32919,6 +32920,34 @@ impl<'s, 'a> HeldScope<'s, 'a> {
 #[cfg(test)]
 mod tests {
     use super::{Cx, Kind, Log, Raise, Root, Temp};
+
+    #[test]
+    fn promoted_truncation_keeps_its_append_site_after_the_store() {
+        use super::{Assigned, EvalTarget, Sites, Why};
+
+        let sites = Sites::default();
+        sites.store.replace(Some("queue".into()));
+        let target = EvalTarget {
+            assigned: Some(Assigned {
+                cap: Some(2),
+                holds_seq: true,
+            }),
+            here: true,
+            ..Default::default()
+        };
+        let check = sites.truncation(&target);
+        assert!(matches!(check, Kind::Truncated(_)));
+        sites.store.take();
+        let model_sites = sites.snapshot();
+        let Kind::Overflow(id) = check.stopping() else {
+            panic!("a promoted truncation must stop")
+        };
+        assert_eq!(model_sites.len(), 1);
+        let site = &model_sites[id.0 as usize - 1];
+        assert_eq!(site.why, Why::Cut);
+        assert_eq!(site.at, "Append");
+        assert_eq!(sites.snapshot(), model_sites);
+    }
 
     #[test]
     fn projection_after_except_keeps_both_bound_obligations() {

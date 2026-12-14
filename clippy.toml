@@ -1,5 +1,5 @@
 # a filter's listed flag is shared state TLC keeps on the one filter object, and the value's
 # equality and hashing ignore it
 # comparison diagnostics never participate in a symbolic set’s equality, hash or ordering
-# name equality and hashing use text, and NameRanks tracks placed names to preserve order
+# name keys keep an immutable generation identity, and NameRanks protects placed names
 ignore-interior-mutability = ["warpspec_interp::value::Listed", "warpspec_gen::cv::OrderTracker", "warpspec_gen::cv::Name"]

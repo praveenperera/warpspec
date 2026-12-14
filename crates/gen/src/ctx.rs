@@ -10,6 +10,7 @@ use crate::const_eval::{DiskReplay, Io};
 /// One generation, including retries that must observe the same external effects
 #[derive(Default)]
 pub(crate) struct GenSession {
+    pub(crate) name_domain: Rc<()>,
     pub(crate) undecided: Rc<RefCell<Option<String>>>,
     pub(crate) meta: Rc<crate::meta::MetaSink>,
     pub(crate) nullable: Cell<crate::ty::Nullable>,
