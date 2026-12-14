@@ -5169,9 +5169,18 @@ State 6: <Send>
         let v = json(&short);
         assert_eq!(v["backend"], "metal");
         assert!(v["trace"].is_null(), "{v}");
+        let notes = v["notes"].as_array().expect("notes");
         assert!(
-            v["notes"].as_array().expect("notes").contains(&Value::from(
-                "no counterexample trace: the trace search passed --trace-limit (2 states); rerun with a higher --trace-limit, which bounds the states the trace search keeps"
+            notes.iter().any(|note| note.as_str().is_some_and(|s| {
+                s.starts_with("the GPU trace search could not settle")
+                    && s.contains("passed --trace-limit (2 states)")
+                    && s.ends_with("the CPU runner settles it")
+            })),
+            "{v}"
+        );
+        assert!(
+            notes.contains(&Value::from(
+                "no counterexample trace: the trace search passed --trace-limit (2)"
             )),
             "{v}"
         );
@@ -5217,36 +5226,30 @@ State 6: <Send>
         let one_tla = one_tla.to_str().expect("utf-8 temp dir");
         let one_inv = one_inv.to_str().expect("utf-8 temp dir");
 
-        let traced = run(&["check", one_tla, one_inv, "--gpu", "--json"]);
-        assert_eq!(traced.status.code(), Some(12), "{}", stdout(&traced));
-        let v = json(&traced);
-        assert_eq!(v["backend"], "metal", "{v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{v}");
-        assert!(v["trace"].is_null(), "{v}");
-        let notes = v["notes"].as_array().expect("notes");
-        assert!(
-            notes
-                .iter()
-                .any(|n| n.as_str().is_some_and(|s| s.contains(decode_why))),
-            "{v}"
-        );
-        assert!(
-            notes.iter().any(|n| n
-                .as_str()
-                .is_some_and(|s| s.starts_with("no counterexample trace:"))),
-            "{v}"
-        );
-
-        let untraced = run(&["check", one_tla, one_inv, "--gpu", "--json", "--no-trace"]);
-        assert_eq!(untraced.status.code(), Some(12), "{}", stdout(&untraced));
-        let v = json(&untraced);
-        assert_eq!(v["backend"], "metal", "{v}");
-        assert!(
-            !v["notes"].as_array().into_iter().flatten().any(|n| n
-                .as_str()
-                .is_some_and(|n| n.starts_with("no counterexample trace"))),
-            "{v}"
-        );
+        // recovery must settle the verdict even when the caller hides the trace
+        for out in [
+            run(&["check", one_tla, one_inv, "--gpu", "--json"]),
+            run(&["check", one_tla, one_inv, "--gpu", "--json", "--no-trace"]),
+        ] {
+            assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+            let v = json(&out);
+            assert_eq!(v["backend"], "metal", "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert!(v["trace"].is_null(), "{v}");
+            let notes = v["notes"].as_array().expect("notes");
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.as_str().is_some_and(|s| s.contains(decode_why))),
+                "{v}"
+            );
+            assert!(
+                notes.iter().any(|n| n
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("no counterexample trace:"))),
+                "{v}"
+            );
+        }
     }
 
     #[test]
@@ -5834,10 +5837,11 @@ State 6: <Send>
         );
 
         let out = live(&[]);
-        assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
         let v = json(&out);
         assert_eq!(v["backend"], "cpu", "{v}");
         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+        assert_eq!(v["error"]["kind"], "runner", "{v}");
 
         // without the PROPERTIES, the GPU simulates
         let out = live(&["--gpu", "--skip-liveness"]);

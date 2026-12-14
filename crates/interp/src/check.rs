@@ -244,6 +244,15 @@ pub enum InvariantErrorAt {
 /// queueing it, and every step's `[][A]_v`, and the first error it raises gives the exit
 pub use warpspec_abi::check_order::ReplayOutcome as Replay;
 
+enum InitReplay {
+    Evaluation(Fault),
+    Live {
+        atom: String,
+        message: String,
+        raised: Raised,
+    },
+}
+
 /// A false check TLC reports during its second pass over Init after a temporal state
 /// predicate raised an error in `LiveCheck.addInitState`
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,6 +289,11 @@ pub enum InitDiagnostic {
         message: String,
         stack: Vec<String>,
         nested: bool,
+        prints: Vec<Vec<String>>,
+    },
+    /// Output repeated by CallStackTool when evaluating Init raises an exception
+    Evaluation {
+        stack: Vec<String>,
         prints: Vec<Vec<String>>,
     },
     /// An initial value failed to fingerprint after Init produced the state
@@ -2742,6 +2756,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let (m, prog, init) = (self.m, self.prog, self.init);
         let mut next = vec![None; prog.vars.len()];
+        let before = m.prints.borrow().len();
         m.level.set(0);
         // Init's first choice may be walked on the workers, its states taken here in order;
         // the pool it starts searches Next too unless a worker gave a member up
@@ -2858,14 +2873,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 .as_mut()
                 .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
             m.enter_stage(crate::eval::Stage::Ordered);
-            let before = m.prints.borrow().len();
             let out = enumerate_init(m, init, &mut next, &mut sink, fork);
-            // ModelChecker repeats Init with CallStackTool, including its PrintT output
-            if let Some(InitDiagnostic::Predicate { prints, .. }) =
-                m.init_diagnostic.borrow_mut().as_mut()
-            {
-                *prints = m.prints.borrow()[before..].to_vec();
-            }
             m.enter_stage(crate::eval::Stage::Search);
             out
         };
@@ -2912,13 +2920,8 @@ impl<'m, 'p> Search<'m, 'p> {
                         Some(t),
                     ));
                 }
-                Fault::Eval(message)
-                | Fault::Sourced(message)
-                | Fault::Undefined(message)
-                | Fault::Module(message)
-                | Fault::Arithmetic(_, message)
-                | Fault::Overflow(message)
-                | Fault::Assert(message) => {
+                fault if fault.is_tlc_error() => {
+                    let message = fault.to_string();
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
                         let mut snap = self.stats.clone();
                         snap.depth = self.depth();
@@ -2931,6 +2934,9 @@ impl<'m, 'p> Search<'m, 'p> {
                             || None,
                         );
                         return Ok((Verdict::Continued(cont.finish()), None));
+                    }
+                    if m.prints.borrow().len() > before {
+                        return self.replay_init(InitReplay::Evaluation(fault), &mut level);
                     }
                     let at = InitStep::Predicate;
                     return Ok((Verdict::InitError { message, at }, None));
@@ -2954,7 +2960,14 @@ impl<'m, 'p> Search<'m, 'p> {
             ));
         }
         if let Some((atom, message, raised)) = live_init_err {
-            return self.replay_init_after_live_error(atom, message, raised, &mut level);
+            return self.replay_init(
+                InitReplay::Live {
+                    atom,
+                    message,
+                    raised,
+                },
+                &mut level,
+            );
         }
         if let Some((message, raised)) = checking {
             if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
@@ -4772,16 +4785,11 @@ impl<'m, 'p> Search<'m, 'p> {
         )))
     }
 
-    /// Runs TLC's second pass over Init (`doInit(callStackTool, true)`) after `LiveCheck.addInitState`
-    /// raised an error on an initial state during Pass 1. `self.seen` still holds every state
-    /// admitted in Pass 1 (including the state that threw in `addInitState`), so Pass 2 skips
-    /// `addInitState` on already-seen states while forcing invariants and initial properties on
-    /// every state and running `addInitState` on any later unseen initial states.
-    fn replay_init_after_live_error(
+    /// CallStackTool repeats Init with the registers and seen states of the first pass
+    /// It forces initial checks even on repeats but adds only new states to LiveCheck
+    fn replay_init(
         &mut self,
-        atom: String,
-        message: String,
-        pass1_raised: Raised,
+        cause: InitReplay,
         level: &mut BudgetedVec<u32>,
     ) -> R<(Verdict, Option<Trace>)> {
         enum Pass2 {
@@ -4807,6 +4815,12 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let (m, prog, init) = (self.m, self.prog, self.init);
         let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
+        if matches!(cause, InitReplay::Evaluation(_)) && m.init_diagnostic.borrow().is_none() {
+            m.init_diagnostic.replace(Some(InitDiagnostic::Evaluation {
+                stack: Vec::new(),
+                prints: Vec::new(),
+            }));
+        }
         let mut next = vec![None; prog.vars.len()];
         let mut pass2_gen = 0u64;
         let mut pass2_past: Option<u64> = None;
@@ -4972,6 +4986,46 @@ impl<'m, 'p> Search<'m, 'p> {
             let out = enumerate_init(m, init, &mut next, &mut sink, None);
             m.enter_stage(crate::eval::Stage::Search);
             out
+        };
+        let (atom, message, pass1_raised) = match cause {
+            InitReplay::Evaluation(fault) => {
+                // a different failure on replay can change TLC's diagnostic and exit
+                match res {
+                    Err(f) if f.fault.is_refusal() => return Err(f.fault),
+                    Err(f) if f.partial.is_none() && f.fault == fault && pass2_stop.is_none() => {}
+                    _ => {
+                        return Err(Fault::unsupported(
+                            "Init did not repeat its evaluation error",
+                        ));
+                    }
+                }
+                let prints = m.prints.borrow_mut().split_off(effects.0);
+                let mut diagnostic = m.init_diagnostic.borrow_mut();
+                match diagnostic.as_mut() {
+                    Some(
+                        InitDiagnostic::Predicate { prints: lines, .. }
+                        | InitDiagnostic::Evaluation { prints: lines, .. },
+                    ) => *lines = prints,
+                    None | Some(InitDiagnostic::Fingerprint { .. }) => {
+                        return Err(Fault::unsupported(
+                            "a fingerprint error while replaying Init",
+                        ));
+                    }
+                }
+                self.stats.generated = pass2_gen;
+                return Ok((
+                    Verdict::InitError {
+                        message: fault.to_string(),
+                        at: InitStep::Predicate,
+                    },
+                    None,
+                ));
+            }
+            InitReplay::Live {
+                atom,
+                message,
+                raised,
+            } => (atom, message, raised),
         };
         if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
             return Err(Fault::unsupported(
@@ -6277,20 +6331,23 @@ impl<'m, 'p> Search<'m, 'p> {
     /// [`Self::first_initial_of_view`]'s walk over Init's states
     fn first_initial_of_view_in(&self, to: u32) -> R<List<Value>> {
         let (m, prog) = (self.m, self.prog);
-        let want = &self.seen.keys[to as usize];
+        let want = self.replay_key(to);
         let mut buf = vec![None; prog.vars.len()];
         let mut found: Option<List<Value>> = None;
         m.level.set(0);
         let res = {
             let found = &mut found;
             let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                // Tool.getState enumerates all of Init even after it finds the fingerprint
+                if found.is_some() {
+                    return Ok(true);
+                }
                 let t = t.to_list();
                 let (key, norm_t) = self.key_and_state(&t, 1)?;
                 let t = norm_t.unwrap_or(t);
                 m.level.set(0);
-                if key == *want {
+                if key == want {
                     *found = Some(t);
-                    return Ok(false);
                 }
                 Ok(true)
             };
@@ -6306,7 +6363,7 @@ impl<'m, 'p> Search<'m, 'p> {
     /// [`Self::first_of_view`]'s walk over the successors
     fn first_of_view_in(&self, from: &List<Value>, to: u32) -> R<Option<(Label, List<Value>)>> {
         let (m, prog) = (self.m, self.prog);
-        let want = &self.seen.keys[to as usize];
+        let want = self.replay_key(to);
         let cap = prog.max_set_size;
         let mut buf = vec![None; prog.vars.len()];
         // the match and the action it is in, once found
@@ -6347,7 +6404,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let (key, norm_t) = key_res?;
                 let t = norm_t.unwrap_or(t);
                 m.level.set(1);
-                if key == *want {
+                if key == want {
                     *matched = Some((split, act.label(), t));
                 }
                 Ok(true)
@@ -6446,6 +6503,13 @@ impl<'m, 'p> Search<'m, 'p> {
             enumerate_named(m, from, &mut buf, &mut sink)
         };
         (res.is_ok() && !over).then_some(out)
+    }
+
+    /// The same key as key_and_state, including when the state itself is the key
+    fn replay_key(&self, to: u32) -> Value {
+        self.seen.keys.get(to as usize).cloned().unwrap_or_else(|| {
+            Value::tuple(Items::small_shared(self.nodes[to as usize].state.clone()))
+        })
     }
 
     /// The kept node whose key is `key`
@@ -6735,6 +6799,33 @@ impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
 }
 
 impl live::Replay for ViewReplay<'_, '_, '_> {
+    fn recover_lasso(&self, path: &[u32]) -> R<List<Value>> {
+        let s = self.search;
+        let level = s.m.level.get();
+        let next = s.m.next_level.get();
+        let mut from = s.first_initial_of_view_in(path[0])?;
+        for &to in &path[1..] {
+            let (_, state) = s
+                .first_of_view_in(&from, to)?
+                .ok_or_else(|| recovery("a lasso step Next does not give again"))?;
+            from = state;
+        }
+        s.m.level.set(level);
+        s.m.next_level.set(next);
+        Ok(from)
+    }
+
+    fn close_cycle(&self, from: &List<Value>, to: u32) -> R<()> {
+        let s = self.search;
+        let level = s.m.level.get();
+        let next = s.m.next_level.get();
+        let step = s.first_of_view_in(from, to);
+        s.m.level.set(level);
+        s.m.next_level.set(next);
+        step?.ok_or_else(|| recovery("a missing lasso closing action"))?;
+        Ok(())
+    }
+
     fn number(&self, s: &List<Value>) -> R<u32> {
         let h = Value::seq_hash(s.iter());
         let gate = &self.search.m.memory;

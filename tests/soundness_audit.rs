@@ -404,3 +404,6 @@ mod lazy_subset_nonset;
 
 #[path = "soundness_audit/interacting_failures.rs"]
 mod interacting_failures;
+
+#[path = "soundness_audit/property_instances.rs"]
+mod property_instances;

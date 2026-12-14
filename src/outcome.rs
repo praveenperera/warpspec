@@ -3180,6 +3180,29 @@ fn decode_record(
         _ => return Err(bad()),
     };
     let ending = RunnerEnding::decode(success, v, stop, stats.clone(), simulation.as_ref())?;
+    if [
+        v.get("trace"),
+        v.pointer("/counterexample/stem"),
+        v.pointer("/counterexample/cycle"),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        v.get("violations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.get("trace")),
+    )
+    .filter_map(Value::as_array)
+    .flatten()
+    .any(warpspec_gen::ambiguous_powerset)
+    {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "a packed trace cannot recover the original SUBSET expression",
+        ));
+    }
     let mut trace = v.get("trace").cloned();
     let mut stopped_dfid = None;
     let mut level_overflow = false;
@@ -3223,11 +3246,17 @@ fn decode_record(
             trace = found.primary().trace.clone();
             Verdict::continued(found, stats)
         }
-        RunnerEnding::Property { kind, property } => Verdict::PropertyViolated {
-            kind,
-            property,
-            stats: stats.map(Box::new),
-        },
+        RunnerEnding::Property { kind, property } => {
+            let mut stats = stats;
+            if let (Some(stats), Some(StopTotals::Compiled(stop))) = (&mut stats, &stopped_bfs) {
+                stats.search.queue = stop.queue;
+            }
+            Verdict::PropertyViolated {
+                kind,
+                property,
+                stats: stats.map(Box::new),
+            }
+        }
         RunnerEnding::Temporal { property, lasso } => Verdict::LivenessViolated {
             property,
             lasso: Some(lasso),

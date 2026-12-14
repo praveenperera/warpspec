@@ -2017,7 +2017,18 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         )),
         Verdict::Error(EvalError::Init(reason)) if draft.init_diagnostic.is_some() => {
             use warpspec_interp::{FingerprintSource, InitDiagnostic};
+            let stack_message = |stack: &[String]| {
+                let stack = stack.iter().enumerate()
+                    .map(|(i, s)| format!("{i}. {s}"))
+                    .collect::<Vec<_>>().join("\n");
+                Msg::new(2103, Class::Error, format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{stack}\n\n"))
+            };
             match draft.init_diagnostic.as_ref().unwrap() {
+                InitDiagnostic::Evaluation { stack, .. } => {
+                    out.push(Msg::new(CODE_GENERAL, Class::Error, reason));
+                    out.0.extend(diagnostic.by_ref());
+                    out.push(stack_message(stack));
+                }
                 InitDiagnostic::Fingerprint { state, source } => {
                     out.push(Msg::new(2102, Class::Error, format!("{reason}.\nWhile working on the initial state:\n{state}\n")));
                     match source {
@@ -2038,10 +2049,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                     }
                     out.push(msg);
                     out.0.extend(diagnostic.by_ref());
-                    let stack = stack.iter().enumerate()
-                        .map(|(i, s)| format!("{i}. {s}"))
-                        .collect::<Vec<_>>().join("\n");
-                    out.push(Msg::new(2103, Class::Error, format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{stack}\n\n")));
+                    out.push(stack_message(stack));
                 }
             }
         }

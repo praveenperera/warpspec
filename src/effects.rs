@@ -381,8 +381,10 @@ impl Execution {
                 )
                 .map_err(refused)?;
         }
-        if let Some(warpspec_interp::InitDiagnostic::Predicate { prints, .. }) =
-            &mut draft.init_diagnostic
+        use warpspec_interp::InitDiagnostic;
+        if let Some(
+            InitDiagnostic::Predicate { prints, .. } | InitDiagnostic::Evaluation { prints, .. },
+        ) = &mut draft.init_diagnostic
         {
             let lines = crate::interp::print_lines(&std::mem::take(prints));
             self.search_prints(&lines)?;

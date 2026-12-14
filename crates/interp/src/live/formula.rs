@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use warpspec_sema::level::LevelSemantics;
-use warpspec_sema::liveness::{self, Form, Property, Setup};
+use warpspec_sema::liveness::{self, Form, Property, PropertyScope, Setup};
 use warpspec_tableau::Tf;
 use warpspec_tableau::frontend::{
     self, Atoms, ConstValue, PlanInput, PropertyHost, Scoped, Shape, TableauError, TemporalCheck,
@@ -67,10 +67,15 @@ pub(crate) struct Plan<'p> {
     /// exact TLC order and multiplicity when the spec calls runtime operators (`Print`,
     /// `PrintT`, `TLCSet`, `TLCGet`)
     pub schedule: Schedule,
-    /// Whether liveness atom evaluation should follow `schedule` with effects enabled (when
+    /// Original atoms and formulas for effectful evaluation in TLC order (when
     /// the spec calls runtime operators, has no VIEW, and no solution has a multi-node
     /// tableau whose back-edges TLC's `TableauLiveChecker` would re-expand)
-    pub live_effects: bool,
+    pub replay: Option<LassoProperties<'p>>,
+}
+
+pub(crate) struct LassoProperties<'p> {
+    pub atoms: Atoms<&'p Expr, Env<'p>>,
+    pub formulas: Vec<Tf>,
 }
 
 /// The refusal of PROPERTYs whose temporal conjuncts no behavior can violate
@@ -241,6 +246,7 @@ fn resolve_props_inner<'p>(m: &Machine<'p>, out: &mut ResolvedProps<'p>) -> Resu
                     skip,
                     out,
                     &mut skipped_here,
+                    PropertyScope::default(),
                     0,
                 )?;
                 if skipped_here && !skipped_opaque.iter().any(|p| p == property) {
@@ -369,6 +375,7 @@ fn split_prop<'p>(
     skip: bool,
     out: &mut ResolvedProps<'p>,
     skipped: &mut bool,
+    scope: PropertyScope<'p>,
     depth: u32,
 ) -> Result<(), Stop> {
     if depth > MAX_DEPTH {
@@ -378,6 +385,13 @@ fn split_prop<'p>(
     }
     let prog = m.prog;
     let d = depth + 1;
+    let global = |n: &'p str| scope.enter(n, prog.action_source.substituted.contains(n));
+    let local = |ld: &'p crate::ir::LetDef| {
+        scope.enter(
+            &ld.name,
+            ld.instance == warpspec_syntax::lower::InstanceRole::SubstitutedCopy,
+        )
+    };
     let loc_of = |x: &'p Expr| -> &str {
         prog.prop_locs
             .get(&(x as *const Expr as usize))
@@ -393,12 +407,14 @@ fn split_prop<'p>(
     match e {
         Expr::Let(g, body) => {
             let next = let_frame(g, env, LetFrom::Expression);
-            return split_prop(m, property, name, whole, body, &next, skip, out, skipped, d);
+            return split_prop(
+                m, property, name, whole, body, &next, skip, out, skipped, scope, d,
+            );
         }
         Expr::And(xs) => {
             for x in xs {
                 let by = loc_of(x);
-                split_prop(m, property, by, false, x, env, skip, out, skipped, d)?;
+                split_prop(m, property, by, false, x, env, skip, out, skipped, scope, d)?;
             }
             return Ok(());
         }
@@ -413,12 +429,14 @@ fn split_prop<'p>(
                 }
                 let by = loc_of(body);
                 for en in all {
-                    split_prop(m, property, by, false, body, &en, skip, out, skipped, d)?;
+                    split_prop(
+                        m, property, by, false, body, &en, skip, out, skipped, scope, d,
+                    )?;
                 }
                 return Ok(());
             }
         }
-        Expr::Call(id, args) => {
+        Expr::Call(id, args) if scope.unfolds(args.len()) => {
             let op = &prog.ops[*id as usize];
             if !op.recursive && op.params.len() == args.len() {
                 if op.library {
@@ -448,7 +466,17 @@ fn split_prop<'p>(
                         };
                     }
                     return split_prop(
-                        m, property, &op.name, whole, &op.body, &None, skip, out, skipped, d,
+                        m,
+                        property,
+                        scope.symbol(&op.name),
+                        whole,
+                        &op.body,
+                        &None,
+                        skip,
+                        out,
+                        skipped,
+                        global(&op.name),
+                        d,
                     );
                 }
                 let bindings: Vec<Binding<'p>> = args
@@ -459,7 +487,17 @@ fn split_prop<'p>(
                     .map_err(fault_to_stop)?;
                 let call_env = push(&None, bindings);
                 return split_prop(
-                    m, property, &op.name, whole, &op.body, &call_env, skip, out, skipped, d,
+                    m,
+                    property,
+                    scope.symbol(&op.name),
+                    whole,
+                    &op.body,
+                    &call_env,
+                    skip,
+                    out,
+                    skipped,
+                    global(&op.name),
+                    d,
                 );
             }
         }
@@ -480,7 +518,9 @@ fn split_prop<'p>(
                     )));
                 }
                 Binding::Arg(x, aenv, _) | Binding::Thunk(x, aenv) => {
-                    return split_prop(m, property, name, whole, x, aenv, skip, out, skipped, d);
+                    return split_prop(
+                        m, property, name, whole, x, aenv, skip, out, skipped, scope, d,
+                    );
                 }
                 Binding::Let(ld, ..) if ld.params.is_empty() && !ld.recursive => {
                     return split_prop(
@@ -493,6 +533,7 @@ fn split_prop<'p>(
                         skip,
                         out,
                         skipped,
+                        local(ld),
                         d,
                     );
                 }
@@ -511,7 +552,17 @@ fn split_prop<'p>(
                                     )));
                                 }
                                 return split_prop(
-                                    m, property, by, whole, &op.body, &None, skip, out, skipped, d,
+                                    m,
+                                    property,
+                                    by,
+                                    whole,
+                                    &op.body,
+                                    &None,
+                                    skip,
+                                    out,
+                                    skipped,
+                                    global(&op.name),
+                                    d,
                                 );
                             }
                         }
@@ -526,12 +577,13 @@ fn split_prop<'p>(
                                 skip,
                                 out,
                                 skipped,
+                                local(ld),
                                 d,
                             );
                         }
                         Closure::Lambda(lam, f) if lam.params == 0 => {
                             return split_prop(
-                                m, property, by, whole, &lam.body, &f, skip, out, skipped, d,
+                                m, property, by, whole, &lam.body, &f, skip, out, skipped, scope, d,
                             );
                         }
                         _ => {}
@@ -540,7 +592,7 @@ fn split_prop<'p>(
                 _ => {}
             }
         }
-        Expr::CallLocal(s, args) => {
+        Expr::CallLocal(s, args) if scope.unfolds(args.len()) => {
             let (b, frame) = lookup(env, *s);
             match b {
                 Binding::Let(ld, ..) if !ld.recursive && ld.params.len() == args.len() => {
@@ -557,7 +609,17 @@ fn split_prop<'p>(
                         push(&fenv, bindings)
                     };
                     return split_prop(
-                        m, property, &ld.name, whole, &ld.body, &call_env, skip, out, skipped, d,
+                        m,
+                        property,
+                        &ld.name,
+                        whole,
+                        &ld.body,
+                        &call_env,
+                        skip,
+                        out,
+                        skipped,
+                        local(ld),
+                        d,
                     );
                 }
                 Binding::Op(c) => {
@@ -586,8 +648,17 @@ fn split_prop<'p>(
                                     push(&None, bindings)
                                 };
                                 return split_prop(
-                                    m, property, by, whole, &op.body, &call_env, skip, out,
-                                    skipped, d,
+                                    m,
+                                    property,
+                                    by,
+                                    whole,
+                                    &op.body,
+                                    &call_env,
+                                    skip,
+                                    out,
+                                    skipped,
+                                    global(&op.name),
+                                    d,
                                 );
                             }
                         }
@@ -607,7 +678,17 @@ fn split_prop<'p>(
                                 push(&fenv, bindings)
                             };
                             return split_prop(
-                                m, property, by, whole, &ld.body, &call_env, skip, out, skipped, d,
+                                m,
+                                property,
+                                by,
+                                whole,
+                                &ld.body,
+                                &call_env,
+                                skip,
+                                out,
+                                skipped,
+                                local(ld),
+                                d,
                             );
                         }
                         Closure::Lambda(lam, f) if lam.params as usize == args.len() => {
@@ -622,7 +703,8 @@ fn split_prop<'p>(
                                 push(&f, bindings)
                             };
                             return split_prop(
-                                m, property, by, whole, &lam.body, &call_env, skip, out, skipped, d,
+                                m, property, by, whole, &lam.body, &call_env, skip, out, skipped,
+                                scope, d,
                             );
                         }
                         _ => {}
@@ -654,9 +736,12 @@ fn split_prop<'p>(
         env: env.clone(),
     };
     match liveness::classify(node, form, |x| crate::level::bound(&prog.ops, x, env)) {
-        Property::Invariant(p) => out
-            .invariants
-            .push(scoped(always_expr_name(prog, name, p, env), p)),
+        Property::Invariant(p) => out.invariants.push(scoped(
+            scope
+                .symbol(&always_expr_name(prog, name, p, env))
+                .to_string(),
+            p,
+        )),
         Property::BareAction => return Err(action_level_error(name)),
         _ if skip => *skipped = true,
         Property::Initial(p) => out.init_props.push(scoped(name.to_string(), p)),
@@ -1188,11 +1273,16 @@ impl<'m, 'p> Build<'m, 'p> {
         let prog = m.prog;
         let (mut fair, mut assume) = (Vec::new(), Vec::new());
         let mut tr = Translator::new(&self.host, &mut self.atoms);
+        let mut ordered = Vec::new();
         for item in liveness::setup(&prog.fairness, temporal) {
             match item {
                 Setup::Assumption(f) => tr.fairness(f, &None, &mut fair, &mut assume)?,
                 Setup::Property(part) => {
-                    let f = tr.formula(&part.property, part.expr, &part.env)?;
+                    let f = tr.ordered_formula(&part.property, part.expr, &part.env)?;
+                    if prog.live_runtime {
+                        ordered.push(f.clone());
+                    }
+                    let f = f.simplified();
                     self.temporal.push((part.property.clone(), f));
                 }
             }
@@ -1290,7 +1380,10 @@ impl<'m, 'p> Build<'m, 'p> {
             tableau_atoms,
             source_atoms,
             schedule: plan.schedule,
-            live_effects,
+            replay: live_effects.then_some(LassoProperties {
+                atoms: self.atoms,
+                formulas: ordered,
+            }),
         }))
     }
 }

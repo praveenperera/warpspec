@@ -703,8 +703,7 @@ pub(crate) fn fallback(
     if report.mode == Mode::Exhaustive
         && opts.backend != BackendChoice::Gpu
         && (matches!(&v, Verdict::Error(EvalError::Init(_)))
-            || (opts.generator.max_set_size.is_some()
-                && matches!(&v, Verdict::Stopped(s) if s.kind == StopKind::Generation)))
+            || matches!(&v, Verdict::Stopped(s) if s.kind == StopKind::Generation))
         && generator.effects.lock().can_retry().is_ok()
         && let Ok(inputs) = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
     {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Linux test parts of .github/workflows/ci.yml and soundness-audit.yml
+"""Test selection for CI and the soundness audit
 
 ci.yml's matrix comes from `matrix`, and each of its jobs runs one part with `run`, so the
 parts and the shards are decided here alone:
@@ -8,6 +8,7 @@ parts and the shards are decided here alone:
   cli                warpspec's unit tests and every integration suite not listed below
   <separate suite>   an unsharded warpspec suite in SEPARATE_CLI, run in its own job
   xtask              xtask's tests but the ones that need TLC
+  windows-tlc-smoke  Windows CLI, file and compiled backend checks for pull requests
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
 A suite is split test by test: its tests, as `--list` names them, are sorted and the Kth
@@ -65,6 +66,22 @@ SHARD_THREADS = {"check": 1, "soundness_audit": 2}
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
 SEPARATE_CLI = {"cache_eviction"}
+
+# Windows PRs check process exits, stream framing, paths and both compiled CPU backends
+WINDOWS_TLC_SMOKE = {
+    "tlc_and_check_exit_as_tlc_does",
+    "tlc_continue_exits_as_tlc_does",
+    "tool_frames_every_message_as_tlc_does",
+    "tool_writes_nothing_outside_its_frames",
+    "user_file_takes_the_prints",
+    "dumps_are_written_among_the_postconditions",
+    "a_dump_that_cannot_be_written_stops_the_rest",
+    "checks_after_the_run_read_the_disk_and_startup_as_tlc",
+    "the_install_path_is_not_known",
+    "a_cfg_tlc_cannot_read_stops_it_before_sany",
+    "view_prints_the_states_as_tlc_does",
+    "the_config_record_is_the_runs",
+}
 
 # unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
 # a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time
@@ -241,8 +258,8 @@ def run_exact(suite, names, total, extra):
     if (ran, filtered) != (len(names), total - len(names)):
         fail(f"{suite} was given {len(names)} of {total} tests, but libtest ran {ran} and "
              f"filtered out {filtered}")
-    if suite == "soundness_audit" and ignored:
-        fail(f"{ignored} ignored soundness tests")
+    if suite in {"soundness_audit", "tlc"} and ignored:
+        fail(f"{ignored} ignored {suite} tests")
     if status != 0:
         sys.exit(status)
 
@@ -257,7 +274,10 @@ def run(part, shard, extra):
     if shard is not None:
         fail(f"{part} is not sharded")
     tail = ["--", *extra] if extra else []
-    if part == "crates":
+    if part == "windows-tlc-smoke":
+        check_shard_args(extra)
+        run_fixed("tlc", WINDOWS_TLC_SMOKE, extra)
+    elif part == "crates":
         cargo("test", "--locked", "--workspace", "--exclude", "warpspec", *tail)
     elif part == "cli":
         excluded = set(ALL_SHARDED) | SEPARATE_CLI
@@ -311,15 +331,19 @@ FAST_AUDIT = {
 }
 
 
-def audit(modules=None):
+def run_fixed(suite, selected, extra):
+    names = listed(suite)
+    missing = selected.difference(names)
+    if missing:
+        fail(f"no {suite} tests named {sorted(missing)}")
+    run_exact(suite, sorted(selected), len(names), extra)
+
+
+def audit(modules):
     names = listed("soundness_audit")
-    if modules is None:
-        selected = FAST_AUDIT
-        missing = selected.difference(names)
-    else:
-        requested = set(Path(modules).read_text().splitlines())
-        selected = {n for n in names if n.partition("::")[0] in requested}
-        missing = requested - {n.partition("::")[0] for n in selected}
+    requested = set(Path(modules).read_text().splitlines())
+    selected = {n for n in names if n.partition("::")[0] in requested}
+    missing = requested - {n.partition("::")[0] for n in selected}
     if missing:
         fail(f"no audit tests for {sorted(missing)}")
     if selected:
@@ -333,7 +357,7 @@ def main(argv):
         args, extra = argv[:i], argv[i + 1:]
     match args:
         case ["fast-audit"] if not extra:
-            audit()
+            run_fixed("soundness_audit", FAST_AUDIT, [])
         case ["affected-audit", modules] if not extra:
             audit(modules)
         case ["matrix"] if not extra:

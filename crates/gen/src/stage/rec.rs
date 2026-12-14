@@ -74,10 +74,8 @@ pub(super) enum Wrap<'a> {
 pub(super) struct Plan<'a> {
     /// LET definitions around the test, outermost first
     lets: Vec<Wrap<'a>>,
-    cond: &'a Ast,
-    /// whether the step arm is the one taken where `cond` holds
-    step_when: bool,
-    base: &'a Ast,
+    /// Tests on the path to the recursive call, with the non-recursive arm of each
+    exits: Vec<Exit<'a>>,
     /// LET definitions around the step's chain, outermost first
     step_lets: Vec<Wrap<'a>>,
     /// the recursive call's arguments
@@ -85,6 +83,13 @@ pub(super) struct Plan<'a> {
     acc: Acc,
     left: Vec<Part<'a>>,
     right: Vec<Part<'a>>,
+}
+
+#[derive(Debug)]
+struct Exit<'a> {
+    cond: &'a Ast,
+    step_when: bool,
+    base: &'a Ast,
 }
 
 /// Whether `a` names `n`
@@ -146,17 +151,27 @@ impl<'a> Plan<'a> {
             }
         };
         let mut lets = Vec::new();
-        let Ast::If(c, x, y) = strip(body, &mut lets)? else {
-            return None;
-        };
-        if mentions(c, n) {
+        let mut step = strip(body, &mut lets)?;
+        let mut exits = Vec::new();
+        while let Ast::If(cond, x, y) = step {
+            if mentions(cond, n) {
+                return None;
+            }
+            let (step_when, base, next) = match (mentions(x, n), mentions(y, n)) {
+                (true, false) => (true, &**y, &**x),
+                (false, true) => (false, &**x, &**y),
+                _ => return None,
+            };
+            exits.push(Exit {
+                cond,
+                step_when,
+                base,
+            });
+            step = next;
+        }
+        if exits.is_empty() {
             return None;
         }
-        let (step_when, base, step) = match (mentions(x, n), mentions(y, n)) {
-            (true, false) => (true, &**y, &**x),
-            (false, true) => (false, &**x, &**y),
-            _ => return None,
-        };
         let mut step_lets = Vec::new();
         let step = strip(step, &mut step_lets)?;
         let (acc, parts) = match step {
@@ -192,9 +207,7 @@ impl<'a> Plan<'a> {
         let (i, args) = at?;
         Some(Plan {
             lets,
-            cond: c,
-            step_when,
-            base,
+            exits,
             step_lets,
             args,
             acc,
@@ -408,6 +421,47 @@ fn offset_ids(l: &mut Lay) {
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
     Gen<'a, B, C>
 {
+    /// Short-circuit the tests leading to the recursive call. After the loop the
+    /// last remaining arm is known, so only the earlier pure tests are needed
+    fn rec_guards(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        plan: &Plan<'a>,
+        finished: bool,
+    ) -> R<(V, Vec<(V, &'a Ast)>)> {
+        let mut reached = V::C(CV::Bool(true));
+        let mut cases = Vec::new();
+        for (i, exit) in plan.exits.iter().enumerate() {
+            if matches!(reached, V::C(CV::Bool(false))) {
+                break;
+            }
+            if finished && i + 1 == plan.exits.len() {
+                cases.push((reached.clone(), exit.base));
+                break;
+            }
+            let Some(test) =
+                self.ev_bool_reached_raising_cuts(cx, env, &reached, true, exit.cond)?
+            else {
+                return Err(UNROLL.into());
+            };
+            let step = if exit.step_when {
+                test
+            } else {
+                self.not(cx, test)?
+            };
+            if finished {
+                let taken = self.not(cx, step.clone())?;
+                let guard = self.and(cx, reached.clone(), taken)?;
+                if !matches!(guard, V::C(CV::Bool(false))) {
+                    cases.push((guard, exit.base));
+                }
+            }
+            reached = self.and(cx, reached, step)?;
+        }
+        Ok((reached, cases))
+    }
+
     /// Calls recursive operator `op`, named `n`, on `args`, some known only at run time, as a
     /// loop; None where its body does not recurse as a loop computes or does not stage as one,
     /// for the caller to unroll it as before
@@ -616,11 +670,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
     }
 
-    fn rec_part(&self, cx: &mut Cx, env: &Env<'a>, c: &V, want: bool, p: Part<'a>) -> R<Option<V>> {
+    fn rec_part(&self, cx: &mut Cx, env: &Env<'a>, c: &V, p: Part<'a>) -> R<Option<V>> {
         Ok(match p {
-            Part::Expr(e) => self.ev_reached(cx, env, c, want, e)?,
+            Part::Expr(e) => self.ev_reached(cx, env, c, true, e)?,
             Part::Elem(e) => self
-                .ev_reached(cx, env, c, want, e)?
+                .ev_reached(cx, env, c, true, e)?
                 .map(|x| V::Tup(vec![x])),
         })
     }
@@ -698,29 +752,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let cur = self.rec_read(cx, src, lay, at, lts)?;
         let env = self.rec_env(ps, scope, args, comps, &cur);
         let env = self.rec_wraps(cx, env, &plan.lets)?;
-        let c = self.ev(cx, &env, plan.cond)?;
-        let stop = if plan.step_when {
-            self.not(cx, c.clone())?
-        } else {
-            c.clone()
-        };
+        let (c, _) = self.rec_guards(cx, &env, plan, false)?;
+        let stop = self.not(cx, c.clone())?;
         let stop_code = bv(&stop)?;
         let mut next = cur.clone();
         if !matches!(stop, V::C(CV::Bool(true))) {
-            let want = plan.step_when;
             let ok = (|| -> R<Option<()>> {
                 // the step's guards hold below; `Outer::leave` drops the conds they push
                 if let V::B(cs) = &c {
-                    cx.conds.push(if want {
-                        cs.clone()
-                    } else {
-                        Root::from(&cs).not()
-                    });
+                    cx.conds.push(cs.clone());
                 }
                 let env2 = self.rec_wraps(cx, env.clone(), &plan.step_lets)?;
                 let mut left = Vec::new();
                 for p in &plan.left {
-                    let Some(v) = self.rec_part(cx, &env2, &c, want, *p)? else {
+                    let Some(v) = self.rec_part(cx, &env2, &c, *p)? else {
                         return Ok(None);
                     };
                     left.push(v);
@@ -730,14 +775,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     if !vary[i] {
                         continue;
                     }
-                    let Some(v) = self.ev_reached(cx, &env2, &c, want, a)? else {
+                    let Some(v) = self.ev_reached(cx, &env2, &c, true, a)? else {
                         return Ok(None);
                     };
                     nargs.push((i, v));
                 }
                 let mut right = Vec::new();
                 for p in &plan.right {
-                    let Some(v) = self.rec_part(cx, &env2, &c, want, *p)? else {
+                    let Some(v) = self.rec_part(cx, &env2, &c, *p)? else {
                         return Ok(None);
                     };
                     right.push(v);
@@ -750,7 +795,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let combine = |cx: &mut Cx, a: V, b: V| -> R<V> {
                     match &guard {
                         Some(cs) => {
-                            Self::under(cx, cs, want, |cx| self.rec_combine(cx, plan.acc, a, b))
+                            Self::under(cx, cs, true, |cx| self.rec_combine(cx, plan.acc, a, b))
                         }
                         None => self.rec_combine(cx, plan.acc, a, b),
                     }
@@ -940,7 +985,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let n = cx.conds.len();
                 let env = self.rec_env(ps, scope, args, comps, &fin);
                 let env = self.rec_wraps(cx, env, &plan.lets)?;
-                let v = self.ev(cx, &env, plan.base);
+                let v = if let [exit] = plan.exits.as_slice() {
+                    self.ev(cx, &env, exit.base)
+                } else {
+                    let (_, cases) = self.rec_guards(cx, &env, plan, true)?;
+                    self.select_cases(
+                        cx,
+                        cases.into_iter(),
+                        |_, case| Ok(case),
+                        |cx, base| self.ev(cx, &env, base),
+                    )
+                };
                 cx.conds.truncate(n);
                 let mut v = v?;
                 for (k, c) in comps.iter().enumerate() {

@@ -4814,6 +4814,12 @@ impl<'a> Loader<'a> {
                     self.safety_parts(&by, x, false, out, depth + 1)?;
                 }
             }
+            // keep the call so the runtime split enters its substitution context
+            Ast::Ident(n) if self.substituted_copies.contains(n) => out.push(Part::Opaque {
+                name: name.to_string(),
+                whole,
+                ast: a,
+            }),
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
                 let (inner, x) = self.unfold_named(a);
                 self.safety_parts(inner.unwrap_or(name), x, whole, out, depth + 1)?

@@ -57,9 +57,9 @@ pub(crate) struct Recorder<'p> {
     pub init: BudgetedVec<u32>,
     /// Each state's atom bits, `sw` words a state
     pub sbits: BudgetedVec<u64>,
-    /// Which `(state, atom)` bits have already been evaluated under `plan.live_effects`, so a
+    /// Which `(state, atom)` bits have already been evaluated under `use_tlc_schedule()`, so a
     /// later evaluation returning a different truth value is refused rather than overwriting
-    /// an earlier result (empty when `!plan.live_effects`)
+    /// an earlier result (empty when `!use_tlc_schedule()`)
     sbits_set: BudgetedVec<u64>,
     pub sw: usize,
     /// State `s`'s edges are `dst[off[s]..off[s + 1]]`, each with `ew` words of step atom bits
@@ -134,7 +134,71 @@ impl<'p> Recorder<'p> {
     /// Whether this recorder evaluates liveness atoms using TLC's `OrderOfSolution` schedule
     /// with effects enabled
     pub fn use_tlc_schedule(&self) -> bool {
-        self.plan.live_effects
+        self.plan.replay.is_some()
+    }
+
+    /// TLC evaluates each implied temporal again to name the violated properties
+    pub(super) fn replay_properties(&self, m: &Machine<'p>, path: &[u32], cycle: usize) -> R<()> {
+        let Some(replay) = &self.plan.replay else {
+            return Ok(());
+        };
+        for f in &replay.formulas {
+            // TLC emits a separate diagnostic on a failed attribution. Do not
+            // publish a lasso without that diagnostic
+            self.on_lasso(m, path, cycle, 0, f, &replay.atoms)
+                .map_err(|fault| {
+                    if fault.is_tlc_error() {
+                        Fault::unsupported(format!(
+                            "attributing a temporal violation raised {fault}"
+                        ))
+                    } else {
+                        fault
+                    }
+                })?;
+        }
+        Ok(())
+    }
+
+    fn on_lasso(
+        &self,
+        m: &Machine<'p>,
+        path: &[u32],
+        cycle: usize,
+        i: usize,
+        f: &warpspec_tableau::Tf,
+        atoms: &warpspec_tableau::frontend::Atoms<&'p Expr, Env<'p>>,
+    ) -> R<bool> {
+        use warpspec_tableau::Tf;
+        m.budget().tick()?;
+        let state = |at: usize| &self.states[path[at] as usize];
+        let eval = |x, at| self.on_lasso(m, path, cycle, at, x, atoms);
+        Ok(match f {
+            Tf::Bool(b) => *b,
+            Tf::State(k, positive) => eval_state_body(m, &atoms.state[*k], state(i))? == *positive,
+            Tf::Step(k, positive) => {
+                let next = if i + 1 == path.len() { cycle } else { i + 1 };
+                eval_step_body(m, &atoms.step[*k], state(i), state(next))? == *positive
+            }
+            Tf::And(xs) | Tf::Or(xs) => {
+                let all = matches!(f, Tf::And(_));
+                for x in xs {
+                    if eval(x, i)? != all {
+                        return Ok(!all);
+                    }
+                }
+                all
+            }
+            Tf::Always(x) | Tf::Eventually(x) => {
+                let all = matches!(f, Tf::Always(_));
+                // LNAll and LNEven visit the remaining stem then the entire cycle in order
+                for at in i.min(cycle)..path.len() {
+                    if eval(x, at)? != all {
+                        return Ok(!all);
+                    }
+                }
+                all
+            }
+        })
     }
 
     fn set_state_bit(&mut self, id: u32, atom: usize, val: bool) -> Result<(), ScheduleError> {
@@ -282,7 +346,7 @@ impl<'p> Recorder<'p> {
             .projected_growth(states)
             .saturating_add(self.init.projected_growth(states))
             .saturating_add(self.sbits.projected_growth(states * self.sw))
-            .saturating_add(if self.plan.live_effects {
+            .saturating_add(if self.use_tlc_schedule() {
                 self.sbits_set.projected_growth(states * self.sw)
             } else {
                 0
@@ -309,7 +373,7 @@ impl<'p> Recorder<'p> {
                 .sbits
                 .try_reserve_admitted(states * self.sw, gate)
                 .is_err()
-            || (self.plan.live_effects
+            || (self.use_tlc_schedule()
                 && self
                     .sbits_set
                     .try_reserve_admitted(states * self.sw, gate)
@@ -387,7 +451,7 @@ impl<'p> Recorder<'p> {
         self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
             format!("the liveness graph of {} states", self.states.len())
         })?;
-        if self.plan.live_effects {
+        if self.use_tlc_schedule() {
             self.sbits_set
                 .resize(at + self.sw, 0, Some(&m.memory), || {
                     format!("the liveness graph of {} states", self.states.len())
@@ -416,7 +480,7 @@ impl<'p> Recorder<'p> {
         t: &List<Value>,
     ) -> R<Option<(String, AtomFault)>> {
         self.admit_state(m, id, t, true)?;
-        if self.plan.live_effects {
+        if self.use_tlc_schedule() {
             let prev_level = m.level.replace(1);
             let n_sols = self.plan.schedule.solutions.len();
             let mut res = Ok(());
@@ -1299,18 +1363,17 @@ impl<'p> Recorder<'p> {
     ) -> StepFaults {
         let mut out = StepFaults::default();
         let saved = self
-            .plan
-            .live_effects
+            .use_tlc_schedule()
             .then(|| (m.prints.borrow().len(), m.regs.borrow().clone()));
         let eval_st = |a: &Atom<'p>, st: &[Value]| {
-            if self.plan.live_effects {
+            if self.use_tlc_schedule() {
                 state_atom(m, a, st)
             } else {
                 state_atom_raw(m, a, st)
             }
         };
         let eval_sp = |a: &Atom<'p>, from: &[Value], to: &[Value]| {
-            if self.plan.live_effects {
+            if self.use_tlc_schedule() {
                 step_atom(m, a, from, to)
             } else {
                 step_atom_raw(m, a, from, to)

@@ -626,10 +626,22 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
     /// The temporal formula `e` of PROPERTY `name` in `env`; anything outside the fragment TLC
     /// checks is the host's refusal
     pub fn formula(&mut self, name: &str, e: &'p H::Node, env: &H::Env) -> Result<Tf, H::Error> {
+        self.tr(name, e, env, 0).map(Tf::simplified)
+    }
+
+    /// Formula in source order for TLC’s separate evaluation on a counterexample
+    pub fn ordered_formula(
+        &mut self,
+        name: &str,
+        e: &'p H::Node,
+        env: &H::Env,
+    ) -> Result<Tf, H::Error> {
         self.tr(name, e, env, 0)
     }
 
     fn tr(&mut self, name: &str, e: &'p H::Node, env: &H::Env, depth: u32) -> Result<Tf, H::Error> {
+        let always = |x| Tf::Always(Box::new(x));
+        let eventually = |x| Tf::Eventually(Box::new(x));
         if depth > MAX_UNFOLD_DEPTH {
             return Err(self.too_deep(name));
         }
@@ -664,19 +676,19 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 for x in xs {
                     ys.push(self.tr(name, x, env, d)?);
                 }
-                Tf::and(ys)
+                Tf::And(ys)
             }
             Shape::Or(xs) => {
                 let mut ys = Vec::with_capacity(xs.len());
                 for x in xs {
                     ys.push(self.tr(name, x, env, d)?);
                 }
-                Tf::or(ys)
+                Tf::Or(ys)
             }
-            Shape::Not(x) => self.tr(name, x, env, d)?.neg(),
+            Shape::Not(x) => self.tr(name, x, env, d)?.ordered_neg(),
             Shape::Implies(p, q) => {
                 let p = self.tr(name, p, env, d)?;
-                Tf::or(vec![p.neg(), self.tr(name, q, env, d)?])
+                Tf::Or(vec![p.ordered_neg(), self.tr(name, q, env, d)?])
             }
             Shape::Always(x) => match self.host.shape(x, env) {
                 Shape::Square { act, sub } => {
@@ -685,7 +697,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                         env,
                         format!("{name}: [A]_v"),
                     );
-                    Tf::always(Tf::Step(k, true))
+                    always(Tf::Step(k, true))
                 }
                 // []<><<A>>_v, the one form TLC takes <><<A>>_v in
                 Shape::Eventually(y) => match self.host.shape(y, env) {
@@ -695,11 +707,11 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                             env,
                             format!("{name}: <<A>>_v"),
                         );
-                        Tf::always(Tf::eventually(Tf::Step(k, true)))
+                        always(eventually(Tf::Step(k, true)))
                     }
-                    _ => Tf::always(Tf::eventually(self.tr(name, y, env, d)?)),
+                    _ => always(eventually(self.tr(name, y, env, d)?)),
                 },
-                _ => Tf::always(self.tr(name, x, env, d)?),
+                _ => always(self.tr(name, x, env, d)?),
             },
             Shape::Eventually(x) => match self.host.shape(x, env) {
                 Shape::Angle { act, sub } => {
@@ -708,34 +720,34 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                         env,
                         format!("{name}: <<A>>_v"),
                     );
-                    Tf::eventually(Tf::Step(k, true))
+                    eventually(Tf::Step(k, true))
                 }
-                _ => Tf::eventually(self.tr(name, x, env, d)?),
+                _ => eventually(self.tr(name, x, env, d)?),
             },
             // P ~> Q is [](P => <>Q)
             Shape::LeadsTo(p, q) => {
                 let p = self.tr(name, p, env, d)?;
                 let q = self.tr(name, q, env, d)?;
-                Tf::always(Tf::or(vec![p.neg(), Tf::eventually(q)]))
+                always(Tf::Or(vec![p.ordered_neg(), eventually(q)]))
             }
             Shape::Fair { strong, sub, act } => {
                 let word = if strong { "SF" } else { "WF" };
                 let (en, st) = self.fair_atoms(sub, act, env, &format!("{name}: {word}"));
-                let taken = Tf::always(Tf::eventually(Tf::Step(st, true)));
+                let taken = always(eventually(Tf::Step(st, true)));
                 // WF: []<>~EN \/ []<><<A>>_v; SF: <>[]~EN \/ []<><<A>>_v
                 let off = if strong {
-                    Tf::eventually(Tf::always(Tf::State(en, false)))
+                    eventually(always(Tf::State(en, false)))
                 } else {
-                    Tf::always(Tf::eventually(Tf::State(en, false)))
+                    always(eventually(Tf::State(en, false)))
                 };
-                Tf::or(vec![off, taken])
+                Tf::Or(vec![off, taken])
             }
             Shape::Quant(univ, binds, body) => {
                 let mut ys = Vec::new();
                 for en in self.host.instances(binds, env)? {
                     ys.push(self.tr(name, body, &en, d)?);
                 }
-                if univ { Tf::and(ys) } else { Tf::or(ys) }
+                if univ { Tf::And(ys) } else { Tf::Or(ys) }
             }
             // IF c THEN F ELSE G: TLC evaluates c on the empty state (short-circuiting even
             // temporal guards like `TRUE \/ <>P`) and builds the branch it picks, or else builds
@@ -746,7 +758,10 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 None => {
                     let c = self.tr(name, c, env, d)?;
                     let (x, y) = (self.tr(name, x, env, d)?, self.tr(name, y, env, d)?);
-                    Tf::or(vec![Tf::and(vec![c.clone(), x]), Tf::and(vec![c.neg(), y])])
+                    Tf::Or(vec![
+                        Tf::And(vec![c.clone(), x]),
+                        Tf::And(vec![c.ordered_neg(), y]),
+                    ])
                 }
             },
             // TLC reads an argument by its level and cannot translate a temporal one
@@ -900,7 +915,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         env: &H::Env,
         assume: &mut Vec<Tf>,
     ) -> Result<(), H::Error> {
-        let f = self.tr("SPECIFICATION", e, env, 0)?;
+        let f = self.formula("SPECIFICATION", e, env)?;
         assume.push(f);
         Ok(())
     }

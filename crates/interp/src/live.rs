@@ -40,6 +40,10 @@ use product::{Stems, view_refusal};
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
 /// numbered once met
 pub(crate) trait Replay {
+    /// Run the initial predicate and actions TLC uses to recover a lasso
+    fn recover_lasso(&self, path: &[u32]) -> R<List<Value>>;
+    /// Recover the action on the final non-stuttering step after naming the properties
+    fn close_cycle(&self, from: &List<Value>, to: u32) -> R<()>;
     /// The number of state `s`, which it is given if it has none yet
     fn number(&self, s: &List<Value>) -> R<u32>;
     /// The state numbered `n`
@@ -61,9 +65,9 @@ pub(crate) trait Replay {
 
 /// The first check that fails over the graph `g` records, with its PROPERTY and lasso, or
 /// None when every check holds; a graph of views replays its lasso through `replay`
-pub(crate) fn check(
-    m: &Machine<'_>,
-    g: &Recorder<'_>,
+pub(crate) fn check<'p>(
+    m: &Machine<'p>,
+    g: &Recorder<'p>,
     replay: Option<&dyn Replay>,
 ) -> R<Option<(String, Lasso)>> {
     let plan = &g.plan;
@@ -72,8 +76,17 @@ pub(crate) fn check(
         let Some(out) = product::check(m, g, property, &c.tableau, &plan.fair)? else {
             continue;
         };
+        if !m.prog.simulate_mode
+            && m.prog.live_runtime
+            && (!g.use_tlc_schedule() || replay.is_none())
+            && m.prints.borrow().len() > m.startup_prints()
+        {
+            return Err(Fault::unsupported(
+                "lasso recovery cannot repeat the search prints in TLC order",
+            ));
+        }
         let lasso = match (g.view, replay) {
-            (false, _) => render(m, g, property, out.stem, out.cycle)?,
+            (false, _) => render(m, g, property, out.stem, out.cycle, replay)?,
             // the replay checks are bounded by the states they may meet rather than by the
             // time limit, which would hand a check whose search is done to the compiled
             // pipeline only to make the same checks there after its compile
@@ -413,12 +426,13 @@ fn op_name(action: &str) -> &str {
 /// `{"stem": [state], "cycle": [state], "back_to": {"state", "action"}}`. Stuttering steps
 /// (a state repeated) are dropped, as a temporal property cannot tell a behavior from one
 /// with stuttering steps added or removed, so a cycle of one state stutters there forever
-fn render(
-    m: &Machine<'_>,
-    g: &Recorder<'_>,
+fn render<'p>(
+    m: &Machine<'p>,
+    g: &Recorder<'p>,
     property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
+    replay: Option<&dyn Replay>,
 ) -> R<Lasso> {
     cycle.dedup();
     while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
@@ -437,6 +451,15 @@ fn render(
         "Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n"
     );
     let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
+    if g.use_tlc_schedule()
+        && let Some(replay) = replay
+    {
+        let last = replay.recover_lasso(&all)?;
+        g.replay_properties(m, &all, stem.len())?;
+        if cycle.len() > 1 {
+            replay.close_cycle(&last, cycle[0])?;
+        }
+    }
     let (mut stem_json, mut cycle_json) = (Vec::new(), Vec::new());
     for (i, &s) in all.iter().enumerate() {
         let l = (i > 0).then(|| label(all[i - 1], s));

@@ -335,6 +335,12 @@ impl<'a> Scopes<'a> {
         s
     }
 
+    /// Whether SANY wraps copied definitions from this scope in substitutions
+    pub(crate) fn substitutes(&self, module: &str) -> bool {
+        self.scope(module)
+            .is_some_and(|sc| sc.values().any(|s| s.kind != SymKind::Definition))
+    }
+
     fn build_scope(&self, m: &str) -> Option<HashMap<String, Sym>> {
         let (md, standard) = self.module(m)?;
         let mut out = HashMap::new();
@@ -342,7 +348,7 @@ impl<'a> Scopes<'a> {
             let Some(scope) = self.scope(from) else {
                 return;
             };
-            let substitutes = scope.values().any(|s| s.kind != SymKind::Definition);
+            let substitutes = self.substitutes(from);
             for (n, sym) in scope.iter() {
                 let mut sym = sym.clone();
                 if sym.local {
@@ -360,10 +366,7 @@ impl<'a> Scopes<'a> {
                     // a non-local bare INSTANCE that does not wrap keeps the original
                     // OpDefNode, while a LOCAL or wrapping bare INSTANCE creates a new
                     // declaration
-                    let wraps = substitutes
-                        && self
-                            .scope(body_owner)
-                            .is_some_and(|sc| sc.values().any(|s| s.kind != SymKind::Definition));
+                    let wraps = substitutes && self.substitutes(body_owner);
                     if wraps || local {
                         sym.node = Node::Copied {
                             by: m.to_string(),
