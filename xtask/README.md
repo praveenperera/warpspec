@@ -149,8 +149,10 @@ the suite compares each count that both report.
   For different lengths, the initial record and the field names must agree.
 - Calls to `RandomSubset` or `RandomElement` in the search can change counts and paths.
   The suite still checks the verdict, named property, trace structure and printed output.
-- The suite compares initial states that TLC prints. If evaluation stops during
-  initialization before TLC prints the state, warpspec can supply one state.
+- The suite compares initial states that TLC prints. On an initial evaluation error
+  (exit 75 or 151 at depth 1 before initial state generation finishes), any initial state
+  warpspec reports must match TLC's printed state (or be a single structured state if TLC
+  printed none), and warpspec may omit the trace.
   If Java rejects an alias format before it prints the trace, warpspec must report
   the format error and preserve the original states through the reported depth.
 

@@ -341,8 +341,8 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
         {
             break;
         }
-        if line.starts_with("State ") {
-            if let Some((_, after)) = line.split_once('<') {
+        if let Some(after_colon) = state_header_body(line) {
+            if let Some((_, after)) = after_colon.split_once('<') {
                 let inner = after.trim_end_matches('>');
                 let action = bare_action(inner.split(" line ").next().unwrap_or(inner));
                 states.push(TlcState {
@@ -372,6 +372,14 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
         }
     }
     states
+}
+
+/// Returns the text after `State <n>: ` when `line` is a TLC trace state header, so a
+/// TLA+ variable named `State` (such as `State = <<"INIT", "INIT">>`) is not mistaken for one
+fn state_header_body(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("State ")?;
+    let (num, body) = rest.split_once(": ")?;
+    (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(body)
 }
 
 /// Canonicalizes TLA+ value text with set members, record fields and function pairs sorted
@@ -969,5 +977,35 @@ State 3: <Send(p1,\"a\") line 14, col 1 to line 15, col 5 of module M>
         assert_eq!(compare_states(&exact, &tlc), StateMatch::Exact);
         assert_eq!(compare_states(&differ, &tlc), StateMatch::Differ);
         assert_eq!(compare_states(&alias, &tlc), StateMatch::Alias);
+    }
+
+    #[test]
+    fn variable_named_state_with_tuple_value_is_not_a_state_header() {
+        let violated = "\
+Error: Property Init is violated by the initial state:
+State = <<\"INIT\", \"INIT\">>
+
+Finished in 00s
+";
+        let trace = parse_tlc_trace(violated);
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].action, "Initial predicate");
+        assert_eq!(
+            trace[0].vars.get("State").map(String::as_str),
+            Some("<<\"INIT\", \"INIT\">>")
+        );
+
+        let working = "\
+While working on the initial state:
+State = <<\"INIT\", \"INIT\">>
+
+Error: The error occurred when TLC was evaluating the nested
+";
+        let trace = parse_tlc_trace(working);
+        assert_eq!(trace.len(), 1);
+        assert_eq!(
+            trace[0].vars.get("State").map(String::as_str),
+            Some("<<\"INIT\", \"INIT\">>")
+        );
     }
 }

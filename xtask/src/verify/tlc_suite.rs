@@ -396,8 +396,12 @@ impl Observed {
                     && structured()
                     && depth == Some(other.states.len() as u64)
             }
-            (TraceKind::InitialEvaluation, TraceKind::Finite) if self.states.is_empty() => {
-                other.states.is_empty() || (other.states.len() == 1 && structured())
+            (TraceKind::InitialEvaluation, TraceKind::Finite) => {
+                if self.states.is_empty() {
+                    other.states.is_empty() || (other.states.len() == 1 && structured())
+                } else {
+                    other.states.is_empty() || self.states == other.states
+                }
             }
             (TraceKind::Lasso(_), TraceKind::Lasso(_)) if config.is_some() => {
                 // multiple generated starts can collapse to one symmetry representative
@@ -708,11 +712,10 @@ pub fn tlc_run(exit: i32, output: &str) -> Run {
                     .map(TraceKind::Lasso)
             })
             .unwrap_or_default()
-    } else if exit == 75
+    } else if matches!(exit, 75 | 151)
         && depth == Some(1)
         && output.contains("Computing initial states...")
         && !output.contains("Finished computing initial states")
-        && !output.contains("While working on the initial state:")
     {
         TraceKind::InitialEvaluation
     } else if output.contains(
@@ -1588,7 +1591,7 @@ fn run_warpspec(opts: &SuiteOpts, m: &Model) -> Result<Run> {
 }
 
 /// Version tag mixed into portable oracle cache keys so format changes never alias older entries
-const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v6";
+const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v7";
 
 /// Monotonic suffix for atomic cache temp files across parallel workers
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2392,33 +2395,58 @@ mod tests {
     #[test]
     fn initial_errors_compare_printed_values_and_limit_unprinted_paths() {
         let log = "TLC2 Version T\nComputing initial states...\nError: bad value\nWhile working on the initial state:\nx = 1\n\nError: The error occurred when TLC was evaluating the nested\nThe depth of the complete state graph search is 1.\nFinished in 1s";
-        let report = |steps: &str| {
+        let report = |exit: i32, steps: &str| {
             warpspec_run(
-                75,
-                &format!(r#"{{"exit_code":75,"result":"error","trace":[{steps}]}}"#),
+                exit,
+                &format!(r#"{{"exit_code":{exit},"result":"error","trace":[{steps}]}}"#),
             )
         };
         let step = r#"{"state":1,"action":"Initial predicate","tla":{"x":"1"}}"#;
-        let tlc = tlc_run(75, log);
-        assert_eq!(classify(&tlc, &report(step)).0, Class::Match);
-        assert_eq!(
-            classify(&tlc, &report(&step.replace(r#""1""#, r#""2""#))).0,
-            Class::Mismatch
-        );
-        assert_eq!(classify(&tlc, &report("")).0, Class::Mismatch);
+        for exit in [75, 151] {
+            let tlc = tlc_run(exit, log);
+            assert_eq!(classify(&tlc, &report(exit, step)).0, Class::Match);
+            assert_eq!(classify(&tlc, &report(exit, "")).0, Class::Match);
+            assert_eq!(
+                classify(&tlc, &report(exit, &step.replace(r#""1""#, r#""2""#))).0,
+                Class::Mismatch
+            );
+            assert_eq!(
+                classify(
+                    &tlc,
+                    &report(exit, &format!(r#"{step},{{"tla":{{"x":"2"}}}}"#))
+                )
+                .0,
+                Class::Mismatch
+            );
+        }
         let unprinted = tlc_run(
             75,
             &log.replace("While working on the initial state:\nx = 1\n", ""),
         );
-        assert_eq!(classify(&unprinted, &report(step)).0, Class::Match);
+        assert_eq!(classify(&unprinted, &report(75, step)).0, Class::Match);
+        assert_eq!(classify(&unprinted, &report(75, "")).0, Class::Match);
         assert_eq!(
             classify(
                 &unprinted,
-                &report(&format!(r#"{step},{{"tla":{{"x":"2"}}}}"#))
+                &report(75, &format!(r#"{step},{{"tla":{{"x":"2"}}}}"#))
             )
             .0,
             Class::Mismatch
         );
+
+        // initial property violation still requires an exact state even when the variable is named State
+        let prop_log = "TLC2 Version T\nComputing initial states...\nError: Property Init is violated by the initial state:\nState = <<\"INIT\", \"INIT\">>\n\nFinished in 00s\n";
+        let tlc_prop = tlc_run(13, prop_log);
+        let ws_prop = warpspec_run(
+            13,
+            r#"{"exit_code":13,"result":"violation","violation":{"kind":"initial","property":"Init"},"trace":[{"state":1,"action":"Initial predicate","tla":{"State":"<<\"INIT\", \"INIT\">>"}}]}"#,
+        );
+        assert_eq!(classify(&tlc_prop, &ws_prop).0, Class::Match);
+        let ws_empty = warpspec_run(
+            13,
+            r#"{"exit_code":13,"result":"violation","violation":{"kind":"initial","property":"Init"},"trace":[]}"#,
+        );
+        assert_eq!(classify(&tlc_prop, &ws_empty).0, Class::Mismatch);
     }
 
     #[test]
