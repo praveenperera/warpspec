@@ -1,11 +1,80 @@
 """Selection checks for the CI test runner"""
 
 import io
+import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import ci_tests as ci
+
+
+class WindowsShards(unittest.TestCase):
+    def matrix(self, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            ci.main(["windows-matrix", *args])
+        key, value = output.getvalue().split("=", 1)
+        self.assertEqual(key, "windows_matrix")
+        return json.loads(value)
+
+    def test_pull_request_runs_core_and_one_smoke_job(self):
+        self.assertEqual(self.matrix("--pull-request"), [
+            {"name": "core", "part": "core", "save": True},
+            {"name": "tlc", "part": "tlc", "save": False},
+        ])
+
+    def test_linux_cli_keeps_the_full_tlc_suite(self):
+        with redirect_stdout(io.StringIO()) as output:
+            ci.main(["matrix"])
+        jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
+        self.assertEqual([job["part"] for job in jobs],
+                         ["crates", "cli", "cache_eviction", "xtask", *["check"] * 4])
+        with patch.object(ci, "cli_suites", return_value=["check", "tlc"]), \
+                patch.object(ci, "cargo") as cargo:
+            ci.main(["run", "cli"])
+        cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
+                                      "--test", "tlc")
+
+    def test_full_matrix_runs_the_six_planned_shards_once(self):
+        core, *jobs = self.matrix()
+        self.assertEqual(core, {"name": "core", "part": "core", "save": True})
+        self.assertEqual(jobs, [
+            {"name": f"tlc {k}/6", "part": "tlc", "shard": f"{k}/6", "save": False}
+            for k in range(1, 7)
+        ])
+        names = list("abcdefghijklm")
+        with patch.object(ci, "listed", return_value=names) as listed, \
+                patch.object(ci, "run_exact") as run, redirect_stdout(io.StringIO()) as plan, \
+                redirect_stderr(io.StringIO()):
+            ci.main(["plan", "windows-tlc"])
+            listed.assert_called_once_with("tlc")
+            for i, job in enumerate(jobs):
+                mine = names[i::6]
+                ci.main(["run", "windows-tlc", job["shard"], "--", "--quiet"])
+                run.assert_called_once_with("tlc", mine, len(names), ["--quiet"])
+                run.reset_mock()
+                expected = f"tlc {job['shard']}: {len(mine)} tests\n"
+                self.assertIn(expected + "".join(f"  {name}\n" for name in mine), plan.getvalue())
+
+    def test_invalid_shards_and_filters_stop_before_listing(self):
+        for args in [[], ["bad"], ["0/6"], ["7/6"], ["1/5"], ["1/6", "--", "filter"],
+                     ["1/6", "--", "--skip", "a"], ["1/6", "--", "--ignored"]]:
+            with self.subTest(args=args), patch.object(ci, "listed") as listed, \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                ci.main(["run", "windows-tlc", *args])
+            self.assertEqual(error.exception.code, 2)
+            listed.assert_not_called()
+
+    def test_ignored_tlc_test_fails_the_shard(self):
+        with patch.object(ci, "listed", return_value=list("abcdef")), \
+                patch.object(ci.subprocess, "Popen") as process, redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            process.return_value.stdout = [
+                "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 5 filtered out\n"
+            ]
+            process.return_value.wait.return_value = 0
+            ci.main(["run", "windows-tlc", "1/6"])
+        self.assertEqual(error.exception.code, 2)
 
 
 class WindowsSmoke(unittest.TestCase):
