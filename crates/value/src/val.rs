@@ -1225,6 +1225,21 @@ impl Value {
         Ok(())
     }
 
+    // compareToInterval checks the key class even for untyped model values
+    pub(crate) fn check_interval_key(&self, key: &Value, b: Budget<'_>) -> R<()> {
+        if matches!(
+            self,
+            Self::Fun(_, Dom::Interval) | Self::Seq(_, Dom::Interval | Dom::Tuple)
+        ) && !matches!(key, Self::Int(_))
+        {
+            return Err(Fault::eval(format!(
+                "Attempted to compare an integer with non-integer:\n{}.",
+                crate::formats::ppr(&key.to_tla_string(b)?)
+            )));
+        }
+        Ok(())
+    }
+
     /// The domain of a function, in the form it was built in
     pub fn domain(&self, budget: Budget<'_>) -> R<Value> {
         self.prepare_domain(budget)?;
@@ -1456,7 +1471,7 @@ impl Value {
             Value::LazyFun(id) => match mode {
                 Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
                     Ok(v) => {
-                        if holds_multi_field_record(&v) {
+                        if has_unknown_record_order(&v) {
                             return Err(Fault::unsupported(
                                 "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
                             ));
@@ -2186,23 +2201,10 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
-            let a_intv = matches!(
-                a,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
-            );
-            let b_intv = matches!(
-                b,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
-            );
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 budget.tick()?;
-                // `FcnRcdValue.compareToInterval` / `compareOtherInterval` require every key
-                // of the non-interval side to be an `IntValue`, even untyped model values
-                if (a_intv && !matches!(q, Value::Int(_)))
-                    || (b_intv && !matches!(p, Value::Int(_)))
-                {
-                    return Err(clash("compare", p, q));
-                }
+                a.check_interval_key(q, budget)?;
+                b.check_interval_key(p, budget)?;
                 match cmp(p, q, budget)? {
                     Ordering::Equal => {}
                     o => return Ok(o),
@@ -2707,7 +2709,7 @@ pub fn set_len(v: &Value, budget: Budget<'_>) -> R<Option<u64>> {
 pub fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
     Ok(match l {
         Lazy::Any => false,
-        Lazy::Perms(_) => true,
+        Lazy::Perms(base) => finite_val(base, budget)?,
         Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         Lazy::Interval(..) => true,
         Lazy::Seq(s) => finite_val(s, budget)? && tlc_is_empty(s, budget)?,
@@ -2919,7 +2921,7 @@ fn write_strict_lazy(out: &mut String, set: &LazySet, budget: Budget<'_>) -> R<(
         }
         Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
             Ok(v) => {
-                if holds_multi_field_record(&v) {
+                if has_unknown_record_order(&v) {
                     return Err(Fault::unsupported(
                         "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
                     ));
@@ -3862,38 +3864,40 @@ pub fn unsorted_enum(v: &Value) -> Option<&Items<Value>> {
     }
 }
 
-/// Whether `v` holds a record of two or more fields, written or listed anywhere in it:
-/// TLC's `ToString` prints a record it has not normalized with its fields as built, which
-/// the interpreter, holding every record sorted, does not keep
+/// Whether a multi-field record occurs anywhere in the stored value
 pub fn holds_multi_field_record(v: &Value) -> bool {
+    any_record(v, |fs| fs.len() > 1)
+}
+
+// a materialized graph can include records from engines that retained only sorted fields
+fn has_unknown_record_order(v: &Value) -> bool {
+    any_record(v, |fs| fs.len() > 1 && !fs.0.tracks_order())
+}
+
+fn any_record(v: &Value, test: fn(&Items<(Atom, Value)>) -> bool) -> bool {
+    let visit = |child: &Value| any_record(child, test);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
         }
-        Value::Rec(fs, _) => fs.len() > 1 || fs.iter().any(|(_, x)| holds_multi_field_record(x)),
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_multi_field_record),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| holds_multi_field_record(k) || holds_multi_field_record(x)),
+        Value::Rec(fs, _) => test(fs) || fs.iter().any(|(_, x)| visit(x)),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(visit),
+        Value::Fun(kv, _) => kv.iter().any(|(k, x)| visit(k) || visit(x)),
         Value::Lazy(l) => match &**l {
             Lazy::Any => false,
-            Lazy::Perms(base) => holds_multi_field_record(base),
+            Lazy::Perms(base) => visit(base),
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
             // TLC sorts a record set's fields as it builds it (`SetOfRcdsValue`) and lists
             // its members normalized
-            Lazy::RecSet(fs) => fs.iter().any(|(_, x)| holds_multi_field_record(x)),
-            Lazy::Subset(x) | Lazy::Seq(x) | Lazy::Union(x) => holds_multi_field_record(x),
+            Lazy::RecSet(fs) => fs.iter().any(|(_, x)| visit(x)),
+            Lazy::Subset(x) | Lazy::Seq(x) | Lazy::Union(x) => visit(x),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                holds_multi_field_record(a) || holds_multi_field_record(b)
+                visit(a) || visit(b)
             }
-            Lazy::Product(xs) => xs.iter().any(holds_multi_field_record),
-            Lazy::Unreduced(xs, ..) => xs.iter().any(holds_multi_field_record),
-            Lazy::Held(xs, held) => {
-                xs.iter().any(holds_multi_field_record) || holds_multi_field_record(held)
-            }
-            Lazy::FailedFilter(base, passed, _) => {
-                holds_multi_field_record(base) || passed.iter().any(holds_multi_field_record)
-            }
+            Lazy::Product(xs) => xs.iter().any(visit),
+            Lazy::Unreduced(xs, ..) => xs.iter().any(visit),
+            Lazy::Held(xs, held) => xs.iter().any(visit) || visit(held),
+            Lazy::FailedFilter(base, passed, _) => visit(base) || passed.iter().any(visit),
         },
     }
 }
@@ -4660,7 +4664,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             }
             budget.compare_function(x)?;
             match x.graph(budget)? {
-                Some(kv) => crate::stdlib::is_permutation(kv, base, budget),
+                Some(kv) => crate::stdlib::is_permutation(x, kv, base, budget),
                 None => wrong(),
             }
         }

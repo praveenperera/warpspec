@@ -593,6 +593,14 @@ impl<T> List<T> {
         );
     }
 
+    // normalization hides the original slots but preserves the evidence of field order
+    pub(crate) fn tracks_order(&self) -> bool {
+        matches!(
+            self.header().order.get().map(Box::as_ref),
+            Some(EntryOrder::Insertion { .. })
+        )
+    }
+
     pub(crate) fn insertion_order(&self) -> Option<&[usize]> {
         match self.header().order.get()?.as_ref() {
             EntryOrder::Insertion { slots, normalized } if !normalized.get() => Some(slots),

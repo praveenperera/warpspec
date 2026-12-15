@@ -41,13 +41,19 @@ pub(crate) fn permutations(set: &Value, sequences: bool, b: Budget<'_>) -> R<Val
     Ok(Value::set_sorted(b.items(out)?))
 }
 
-pub(crate) fn is_permutation(kv: Vec<(Value, Value)>, base: &Value, b: Budget<'_>) -> R<bool> {
+pub(crate) fn is_permutation(
+    candidate: &Value,
+    kv: Vec<(Value, Value)>,
+    base: &Value,
+    b: Budget<'_>,
+) -> R<bool> {
     if kv.len() as u64 != crate::tlc_size(base, b)? {
         return Ok(false);
     }
     let domain = base.members(b)?;
     for ((key, _), expected) in kv.iter().zip(domain.iter()) {
         b.tick()?;
+        candidate.check_interval_key(expected, b)?;
         if !eq(key, expected, b)? {
             return Ok(false);
         }

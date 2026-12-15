@@ -252,6 +252,7 @@ impl Value {
             Self::Fun(kv, _) => kv.snapshot_iter().try_for_each(|(_, v)| visit(v))?,
             Self::Lazy(l) => match &**l {
                 Lazy::Held(_, base)
+                | Lazy::Perms(base)
                 | Lazy::Union(base)
                 | Lazy::Subset(base)
                 | Lazy::FailedFilter(base, ..) => visit(base)?,
@@ -276,10 +277,10 @@ impl Value {
                 | Lazy::Int
                 | Lazy::Strings
                 | Lazy::Interval(..)
-                | Lazy::Seq(_)
-                | Lazy::Perms(_) => {}
+                | Lazy::Seq(_) => {}
             },
-            Self::LazyFun(_) | Self::Bool(_) | Self::Int(_) | Self::Model(_) | Self::Str(_) => {}
+            Self::LazyFun(id) => visit(&b.lazy_eval()?.fun_domain(*id)?)?,
+            Self::Bool(_) | Self::Int(_) | Self::Model(_) | Self::Str(_) => {}
         }
         self.normalize_order()
     }

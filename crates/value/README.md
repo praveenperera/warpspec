@@ -64,3 +64,10 @@ compare an exception message. Only typed faults with verified text can
 decide a match. The current exact cases are division by zero and zero
 raised to zero. String-only diagnostics cause a refusal even if the text
 matches. This restriction does not change a fault's exit classification.
+
+Deep normalization visits a lazy function's domain and a permutation
+set's base. CSVWrite therefore updates shared record order inside both.
+Permutation membership checks domain size before requiring integer keys
+for interval functions and tuples. ChiSquare converts both arguments
+before reading the counts. TLCFP uses the same interval size check as
+other value operations.

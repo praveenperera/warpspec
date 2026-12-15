@@ -700,45 +700,46 @@ fn preallocated_results_and_enumerators_bypass_set_growth_limits() {
     );
 }
 
+use warpspec_value::{LazyEval, LazyFilterId, LazyFunId, R};
+struct Functions(Vec<Value>);
+impl LazyEval for Functions {
+    fn fun_materialize(&self, id: LazyFunId) -> R<Value> {
+        self.0
+            .get(id.0 as usize)
+            .cloned()
+            .ok_or_else(|| Fault::eval("infinite domain"))
+    }
+    fn fun_source(&self, id: LazyFunId) -> Option<String> {
+        (id.0 == 4).then(|| {
+            r"[n \in Nat |-> <expression line 5, col 52 to line 5, col 52 of module Probe>]"
+                .to_owned()
+        })
+    }
+    fn fun_domain(&self, id: LazyFunId) -> R<Value> {
+        if id.0 == 4 {
+            return Ok(lazy(Lazy::Nat));
+        }
+        self.fun_materialize(id)?.domain(B)
+    }
+    fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>> {
+        self.fun_materialize(id)?.apply(k, B)
+    }
+    fn filter_base(&self, _: LazyFilterId) -> R<Value> {
+        unreachable!()
+    }
+    fn filter_member(&self, _: LazyFilterId, _: &Value) -> R<bool> {
+        unreachable!()
+    }
+    fn filter_is_empty(&self, _: LazyFilterId) -> R<bool> {
+        unreachable!()
+    }
+    fn filter_materialize(&self, _: LazyFilterId) -> R<Value> {
+        unreachable!()
+    }
+}
+
 #[test]
 fn svg_requires_record_elements_but_file_operators_convert_functions() {
-    use warpspec_value::{LazyEval, LazyFilterId, LazyFunId, R};
-    struct Functions(Vec<Value>);
-    impl LazyEval for Functions {
-        fn fun_materialize(&self, id: LazyFunId) -> R<Value> {
-            self.0
-                .get(id.0 as usize)
-                .cloned()
-                .ok_or_else(|| Fault::eval("infinite domain"))
-        }
-        fn fun_source(&self, id: LazyFunId) -> Option<String> {
-            (id.0 == 4).then(|| {
-                r"[n \in Nat |-> <expression line 5, col 52 to line 5, col 52 of module Probe>]"
-                    .to_owned()
-            })
-        }
-        fn fun_domain(&self, id: LazyFunId) -> R<Value> {
-            if id.0 == 4 {
-                return Ok(lazy(Lazy::Nat));
-            }
-            self.fun_materialize(id)?.domain(B)
-        }
-        fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>> {
-            self.fun_materialize(id)?.apply(k, B)
-        }
-        fn filter_base(&self, _: LazyFilterId) -> R<Value> {
-            unreachable!()
-        }
-        fn filter_member(&self, _: LazyFilterId, _: &Value) -> R<bool> {
-            unreachable!()
-        }
-        fn filter_is_empty(&self, _: LazyFilterId) -> R<bool> {
-            unreachable!()
-        }
-        fn filter_materialize(&self, _: LazyFilterId) -> R<Value> {
-            unreachable!()
-        }
-    }
     let i = Interner::default();
     let s = |name: &str| Value::Str(i.atom(name));
     let f = Value::insertion_function(vec![(s("a"), Int(1))], B).unwrap();
@@ -1531,4 +1532,91 @@ fn module_argument_diagnostics_retain_tlc_operator_names() {
         assert!(matches!(error, Fault::Module(_)));
         assert_eq!(error.message(), expected);
     }
+}
+
+#[test]
+fn permutation_membership_requires_integer_keys_for_interval_domains() {
+    let i = Interner::default();
+    let m = Value::Model(i.atom("m1"));
+    let perms = lazy(Lazy::Perms(set(vec![m.clone()])));
+    for dom in [Dom::Tuple, Dom::Interval] {
+        let f = Value::Seq(Items::small(vec![m.clone()]), dom);
+        assert!(
+            matches!(member(&f,&perms,B),Err(Fault::Eval(msg)) if msg == "Attempted to compare an integer with non-integer:\nm1.")
+        );
+    }
+    let shifted = Value::fun(vec![(Int(3), m.clone())], Dom::Interval, B).unwrap();
+    assert!(matches!(member(&shifted, &perms, B), Err(Fault::Eval(_))));
+    assert!(!member(&tuple(vec![m.clone(), m.clone()]), &perms, B).unwrap());
+    let f = Value::fun(vec![(m.clone(), m)], Dom::Listed, B).unwrap();
+    assert!(!member(&f, &lazy(Lazy::Perms(set(vec![Int(1)]))), B).unwrap());
+    let rec = Value::rec(vec![(i.atom("a"), Int(1))], B).unwrap();
+    assert!(!member(&rec, &perms, B).unwrap());
+}
+
+#[test]
+fn chi_square_converts_both_functions_before_casting_counts() {
+    let text = Value::Str(Interner::default().atom("a"));
+    let invalid = tuple(vec![text.clone(), Int(1)]);
+    let valid = tuple(vec![Int(1), Int(1)]);
+    let mixed = set(vec![Int(1), text]);
+    let chi = |a, c| formats::chi_square(a, c, "0.05", B);
+    assert!(matches!(chi(&invalid,&Int(1)), Err(Fault::Module(m)) if m.contains("<local1>")));
+    for (a, c) in [(&mixed, &valid), (&valid, &mixed)] {
+        assert!(matches!(chi(a,c), Err(Fault::Eval(m)) if m.contains("compare")));
+    }
+    let actual = graph(&[(2, 1), (1, 1)]);
+    assert!(
+        matches!(chi(&invalid,&actual), Err(Fault::Eval(m)) if m.contains("StringValue cannot be cast"))
+    );
+    assert_eq!(keys(&actual), [Int(1), Int(2)]);
+}
+
+#[test]
+fn csv_deep_normalizes_lambda_domains_and_permutation_bases() {
+    let i = Interner::with_order(["a", "b"].map(String::from));
+    let input = r#"{"b":2,"a":1}"#;
+    let record = || formats::json_file_value(input, "input", &i, B).unwrap();
+    let r = record();
+    let subset = set(vec![r.clone()]);
+    let graph = warpspec_value::fun_sorted(
+        vec![(Value::empty_set(), Int(1)), (subset, Int(1))],
+        Dom::Listed,
+        B,
+    )
+    .unwrap();
+    let functions = Functions(vec![graph]);
+    let b = B.with_eval(&functions);
+    let args = tuple(vec![Value::LazyFun(LazyFunId(0))]);
+    assert_eq!(formats::to_json(&r, B).unwrap(), input);
+    assert_eq!(
+        formats::csv_write("%s", &args, b).unwrap(),
+        format!("({{}} :> 1 @@ {{[a |-> 1, b |-> 2]}} :> 1){NEWLINE}")
+    );
+    assert_eq!(formats::to_json(&r, B).unwrap(), r#"{"a":1,"b":2}"#);
+    let r = record();
+    let args = tuple(vec![lazy(Lazy::Perms(set(vec![r.clone()])))]);
+    assert_eq!(formats::to_json(&r, B).unwrap(), input);
+    assert_eq!(
+        formats::csv_write("%s", &args, B).unwrap(),
+        format!("{{([a |-> 1, b |-> 2] :> [a |-> 1, b |-> 2])}}{NEWLINE}")
+    );
+    assert_eq!(formats::to_json(&r, B).unwrap(), r#"{"a":1,"b":2}"#);
+}
+
+#[test]
+fn fingerprint_checks_interval_size_before_iteration() {
+    let fp = tlc_ext::ValueFp64::new(0).unwrap();
+    let interval = lazy(Lazy::Interval(0, i32::MAX.into()));
+    assert!(
+        matches!(fp.tlc_fp(&interval,B), Err(Fault::Eval(m)) if m == "Size of interval value exceeds the maximum representable size (32bits): 0..2147483647.")
+    );
+}
+
+#[test]
+fn symbolic_permutation_finiteness_follows_the_base() {
+    let finite = |base| stdlib::is_finite_set(&lazy(Lazy::Perms(base)), B);
+    assert!(finite(set(vec![Int(1), Int(2)])).unwrap());
+    assert!(!finite(lazy(Lazy::Nat)).unwrap());
+    assert!(matches!(finite(Int(1)), Err(Fault::Eval(_))));
 }

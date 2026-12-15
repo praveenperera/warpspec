@@ -79,12 +79,9 @@ impl ValueFp64 {
             }
             Value::Lazy(l) => match &**l {
                 Lazy::Interval(lo, hi) => {
-                    let len = if hi < lo {
-                        0
-                    } else {
-                        i32::try_from(i128::from(*hi) - i128::from(*lo) + 1)
-                            .map_err(|_| Fault::overflow("TLCFP: interval too large"))?
-                    };
+                    // IntervalValue.size raises a core error before any member is visited
+                    let len = i32::try_from(crate::tlc_size(v, budget)?)
+                        .expect("interval size is checked by TLC");
                     let mut fp = f.set_value(fp, len);
                     for i in *lo..=*hi {
                         budget.tick()?;

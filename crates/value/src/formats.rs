@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use crate::diagnostic::{Method, Position, argument};
 use crate::error::{Fault, R};
-use crate::{Atom, Budget, Interner, Items, RecordForm, Value};
+use crate::{Atom, Budget, Interner, Items, RecordForm, Value, unsorted_enum};
 
 const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
@@ -606,32 +606,35 @@ fn gson_int(n: &serde_json::Number) -> R<i64> {
 /// the order of their functions' domains, a record's in its stored order, which is TLC's
 pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<'_>) -> R<Value> {
     let bad = |m: String| Fault::eval(format!("ChiSquare: {m}"));
-    // the Java pairs the counts by position, each function's in TLC's order of its domain
-    let counts = |f: &Value, slot| -> R<Vec<i64>> {
-        let f = f.to_fcn_rcd(budget)?.ok_or_else(|| {
+    // Java normalizes and converts both arguments before it casts the first count
+    let convert = |f: &Value, slot| -> R<Value> {
+        if unsorted_enum(f).is_some() {
+            f.members(budget)
+                .map_err(|fault| Method::ChiSquare.wrap(fault.wrapped()))?;
+        }
+        let f = materialized(f, budget)?;
+        f.normalize_order()?;
+        f.to_fcn_rcd(budget)?.ok_or_else(|| {
             Method::ChiSquare.null(&format!(
                 r#"Cannot invoke "tlc2.value.impl.Value.toString()" because "<local{slot}>" is null"#,
             ))
-        })?;
-        f.normalize_order()?;
-        let values: Vec<Value> = match &f {
-            Value::Rec(fs, _) => fs.iter().map(|(_, v)| v.clone()).collect(),
-            _ => f
-                .graph(budget)?
-                .expect("converted function has a graph")
-                .into_iter()
-                .map(|(_, v)| v)
-                .collect(),
-        };
-        values
-            .into_iter()
-            .map(|v| match v {
-                Value::Int(i) => Ok(i),
-                v => Err(bad(format!("the count {v} is no integer"))),
-            })
-            .collect()
+        })
     };
-    let (e, o) = (counts(expected, 0)?, counts(actual, 1)?);
+    let expected = convert(expected, 0)?;
+    let actual = convert(actual, 1)?;
+    let counts = |f: &Value| -> R<Vec<i64>> {
+        let count = |v: &Value| match v {
+            Value::Int(i) => Ok(*i),
+            _ => Err(Method::ChiSquare.cast(v)),
+        };
+        match f {
+            Value::Seq(xs, _) => budget.try_collect(xs.iter().map(count)),
+            Value::Rec(fs, _) => budget.try_collect(fs.iter().map(|(_, v)| count(v))),
+            Value::Fun(kv, _) => budget.try_collect(kv.iter().map(|(_, v)| count(v))),
+            _ => unreachable!("converted function has a graph"),
+        }
+    };
+    let (e, o) = (counts(&expected)?, counts(&actual)?);
     let alpha = java_parse_double(alpha)
         .ok_or_else(|| bad(format!("the significance \"{alpha}\" is not a number")))??;
     // a NaN passes the Java's range check, and its test then never rejects
