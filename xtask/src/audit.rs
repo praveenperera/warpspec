@@ -923,7 +923,6 @@ mod tests {
             ("crates/value/src/formats.rs", "hostile_text"),
             ("crates/gen/src/univ.rs", "record_order"),
             ("crates/gen/src/stage.rs", "quantifier_bounds"),
-            ("crates/gen/src/stage/quant.rs", "sorted_domains"),
             ("crates/host/src/trace.rs", "trace_validation"),
         ] {
             for change in [Change::Present(path), Change::Deleted(path)] {
@@ -931,6 +930,24 @@ mod tests {
                 assert!(selected.contains(name), "{path}: {selected:?}");
                 assert!(selected.len() <= 16, "{path}: {selected:?}");
             }
+        }
+    }
+
+    #[test]
+    fn quantifier_changes_select_expression_and_filtered_init_regressions() {
+        let inventory = inventory();
+        let path = "crates/gen/src/stage/quant.rs";
+        let mut expected = BTreeSet::from([
+            "connected_components",
+            "filtered_init",
+            "gen_error_class",
+            "invariant_order",
+            "lazy_sets",
+            "union_staging",
+        ]);
+        expected.extend(VALUES);
+        for change in [Change::Present(path), Change::Deleted(path)] {
+            assert_eq!(inventory.select([change]).unwrap(), expected);
         }
     }
 
@@ -957,21 +974,33 @@ mod tests {
                 .map(Change::Present),
             )
             .unwrap();
-        assert!(selected.len() <= 20, "{selected:?}");
-        for name in [
-            "membership",
-            "membership_eval",
-            "membership_kinds",
-            "stored_sets",
-            "trace_validation",
-            "quantifier_bounds",
-            "sorted_domains",
-            "hostile_text",
-            "lazy_filter_errors",
-            "let_effects",
-        ] {
-            assert!(selected.contains(name), "{name}");
-        }
+        assert_eq!(
+            selected,
+            BTreeSet::from([
+                "connected_components",
+                "evaluation_order",
+                "gen_error_class",
+                "hostile_text",
+                "intern_order",
+                "interp_recursion_ops",
+                "invariant_order",
+                "lazy_apply",
+                "lazy_filter_errors",
+                "lazy_sets",
+                "let_effects",
+                "membership",
+                "membership_eval",
+                "membership_kinds",
+                "quantifier_bounds",
+                "sorted_domains",
+                "stored_sets",
+                "tier0_values",
+                "trace_validation",
+                "union_staging",
+                "value_fingerprints",
+                "value_order",
+            ])
+        );
     }
 
     #[test]
