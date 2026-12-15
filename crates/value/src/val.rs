@@ -2235,6 +2235,13 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             }
             Ok(Ordering::Equal)
         }
+        (Value::Str(_) | Value::Int(_) | Value::Bool(_), _) => {
+            let kind = a.describe();
+            Err(Fault::eval(format!(
+                "Attempted to compare {kind} {a} with non-{kind}:\n{}",
+                crate::formats::ppr(&b.to_tla_string(budget)?)
+            )))
+        }
         _ => Err(clash("compare", a, b)),
     }
 }
@@ -3102,13 +3109,18 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
                 Ok(len)
             }
         }
+        // a literal already owns its vector. size forces its deferred comparison errors
+        Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => Ok(v.members(budget)?.len() as u64),
         // TLC normalizes the set to size it, which -maxSetSize bounds
         Lazy::Unreduced(..) => Ok(materialize(l, budget)?.members(budget)?.len() as u64),
         Lazy::Held(xs, _) => Ok(xs.len() as u64),
         Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => Err(Fault::eval(
-            format!("Attempted to compute the number of elements in {v}, which TLC cannot list"),
-        )),
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Err(Fault::eval(format!(
+            "Attempted to compute the number of elements in the overridden value {v}."
+        ))),
+        Lazy::Diff(..) => Err(Fault::eval(format!(
+            "Attempted to compute the number of elements in {v}, which TLC cannot list"
+        ))),
         Lazy::Union(_) => {
             if definitely_non_enumerable(v, budget)? {
                 Err(Fault::eval(format!(
@@ -3426,31 +3438,29 @@ pub fn strictly_sorted(xs: &[Value], budget: Budget<'_>) -> R<bool> {
     Ok(true)
 }
 
-/// Sorts and deduplicates `xs` in TLC's order, checking `budget` as it compares and deduplicates
+/// Insert each member into the sorted prefix as TLC's `ValueVec.sort(true)` does
 pub fn sort_dedup_with(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<()> {
-    // ValueVec compares the incoming element against the sorted prefix
-    try_sort_by(xs, budget, |a, b| cmp(b, a, budget).map(Ordering::reverse))?;
-    let mut err = None;
-    xs.dedup_by(|b, a| {
-        if err.is_some() {
-            return false;
-        }
-        if let Err(f) = budget.tick() {
-            err.get_or_insert(f);
-            return false;
-        }
-        match eq(a, b, budget) {
-            Ok(e) => e,
-            Err(f) => {
-                err.get_or_insert(f);
-                false
+    // compareTo may force only its receiver. Both the midpoint and the first
+    // equal comparison are observable, so a general sort followed by equals is unsafe
+    let mut placed = 0;
+    'incoming: for read in 0..xs.len() {
+        let (mut lo, mut hi) = (0, placed);
+        while lo < hi {
+            budget.tick()?;
+            let mid = lo + (hi - lo) / 2;
+            match cmp(&xs[read], &xs[mid], budget)? {
+                Ordering::Less => hi = mid,
+                Ordering::Greater => lo = mid + 1,
+                Ordering::Equal => continue 'incoming,
             }
         }
-    });
-    match err {
-        Some(f) => Err(f),
-        None => Ok(()),
+        // skipped duplicates occupy the gap between the prefix and the unread tail
+        xs.swap(placed, read);
+        xs[lo..=placed].rotate_right(1);
+        placed += 1;
     }
+    xs.truncate(placed);
+    Ok(())
 }
 
 /// A stable sort by a fallible comparison, stopping at the first that fails, checking

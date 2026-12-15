@@ -704,6 +704,9 @@ use warpspec_value::{LazyEval, LazyFilterId, LazyFunId, R};
 struct Functions(Vec<Value>);
 impl LazyEval for Functions {
     fn fun_materialize(&self, id: LazyFunId) -> R<Value> {
+        if id.0 == 4 {
+            warpspec_value::tlc_size(&self.fun_domain(id)?, B)?;
+        }
         self.0
             .get(id.0 as usize)
             .cloned()
@@ -736,6 +739,43 @@ impl LazyEval for Functions {
     fn filter_materialize(&self, _: LazyFilterId) -> R<Value> {
         unreachable!()
     }
+}
+
+#[test]
+fn cardinality_sorts_with_the_incoming_member_as_receiver() {
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    let names = Interner::with_order((1..=22).map(|i| format!("m{i}")));
+    let count = |xs| stdlib::cardinality(&Value::enumeration(xs, b).unwrap(), b);
+    for n in [1, 2, 22] {
+        let mut xs: Vec<_> = (1..=n)
+            .rev()
+            .map(|i| Value::Model(names.atom(&format!("m{i}"))))
+            .collect();
+        xs.push(Value::LazyFun(LazyFunId(4)));
+        let fault = count(xs).unwrap_err();
+        assert!(matches!(fault, Fault::Sourced(_)));
+        assert_eq!(
+            fault.message(),
+            "Attempted to compute the number of elements in the overridden value Nat."
+        );
+    }
+    for mut xs in [
+        vec![Int(2), Int(1)],
+        vec![Int(1), Int(2), Int(3)],
+        vec![Int(2), Int(2), Int(1), Int(3)],
+    ] {
+        xs.push(Value::Str(names.atom("a")));
+        let fault = count(xs).unwrap_err();
+        assert_eq!(
+            fault.message(),
+            "Attempted to compare string \"a\" with non-string:\n2"
+        );
+    }
+    assert_eq!(
+        count(vec![Int(2), Int(2), Int(1), Int(3), Int(2)]).unwrap(),
+        Int(3)
+    );
 }
 
 #[test]

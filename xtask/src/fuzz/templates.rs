@@ -1417,6 +1417,26 @@ const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[
 /// `DOMAIN` and operator arguments that TLC never forces (#457), beside ones it does
 fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["lazy_function"]);
+    if rng.chance(1, 8) {
+        features.insert("lambda_sort");
+        let n = *rng.pick(&[1, 2, 22]);
+        let mut models: Vec<_> = (1..=n).map(|i| format!("m{i}")).collect();
+        let constants = models
+            .iter()
+            .map(|m| format!("{m} = {m}"))
+            .collect::<Vec<_>>();
+        let names = models.join(", ");
+        models.reverse();
+        let prefix = models.join(", ");
+        let body = format!(
+            "CONSTANTS {names}\nVARIABLE x\nF == [n \\in Nat |-> n]\nInit == x = 0\nNext == x = 0 /\\ x' = Cardinality({{{prefix}, F}})\n"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&constants, &[], "", false),
+            features,
+        };
+    }
     let k = rng.range(2, 4);
     let err = *rng.pick(&LAZY_ERRORS);
     let f = format!("[t \\in BOOLEAN |-> {err}]");
@@ -2906,6 +2926,7 @@ mod tests {
                     "record_dot",
                     "op_arg",
                     "lazy_apply",
+                    "lambda_sort",
                     "forced_late",
                     "guarded_div",
                     "domain",

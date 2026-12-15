@@ -900,7 +900,7 @@ impl<'a> WireReader<'a> {
     ) -> Option<bool> {
         let tag = self.u8();
         if matches!(tag, TAG_ORDERED_FUNCTION | TAG_ORDERED_RECORD)
-            || (exact_dom && v.insertion_order().is_some())
+            || (exact_dom && v.normalization() == warpspec_value::Normalization::Insertion)
         {
             return None;
         }

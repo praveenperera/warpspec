@@ -13,6 +13,49 @@ use crate::support::{
     steps_follow_tlc, write_spec,
 };
 
+/// A model value can compare with a lambda without listing its domain. The incoming
+/// lambda is the receiver here, so TLC must count Nat even after sorting a long prefix
+#[test]
+fn cardinality_forces_an_incoming_lambda_after_model_values() {
+    for n in [1, 2, 22] {
+        let mut names: Vec<_> = (1..=n).map(|i| format!("m{i}")).collect();
+        let mut cfg = String::from("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+        for name in &names {
+            cfg.push_str(&format!("CONSTANT {name} = {name}\n"));
+        }
+        let constants = names.join(", ");
+        names.reverse();
+        let prefix = names.join(", ");
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS {constants}
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = Cardinality({{{prefix}, F}})
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], backend) {
+                let case = format!("{at}, {n} models: {v}");
+                // compiled engines can refuse an infinite domain during generation
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "generation", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+}
+
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
 /// `backend`
 fn check(
