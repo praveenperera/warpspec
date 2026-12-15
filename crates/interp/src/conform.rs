@@ -1549,7 +1549,7 @@ fn value_matches_json(val: &Value, expected: &Json, budget: Budget<'_>) -> bool 
                 }
             }
             match val {
-                Value::Rec(fs) => {
+                Value::Rec(fs, _) => {
                     fs.len() == obj.len()
                         && fs.iter().all(|(k, v)| {
                             obj.get(k.as_str())

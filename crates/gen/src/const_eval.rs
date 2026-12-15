@@ -3064,7 +3064,13 @@ impl Builtins {
                 .iter()
                 .map(|(k, v)| {
                     Ok((
-                        warpspec_value::external_field(k)?.to_owned(),
+                        if warpspec_intern::is_name(k) {
+                            k.clone()
+                        } else {
+                            return Err(warpspec_value::Fault::unsupported(format!(
+                                "IOEnv field {k:?} with unknown order"
+                            )));
+                        },
                         CV::Str(v.clone()),
                     ))
                 })
@@ -3658,7 +3664,7 @@ impl Builtins {
     }
 
     fn json_serialize(&mut self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
-        if !matches!(v, CV::Tup(_) | CV::Rec(_)) {
+        if !matches!(v, CV::Tup(_)) && v.record_fields().is_none() {
             return Err(eval_error(format!(
                 "JsonSerialize of {v}, which is not a sequence or record"
             )));
@@ -3733,7 +3739,8 @@ impl Builtins {
     /// record first (`CSV.writeRecord`), so its fields and every record in its values are in
     /// TLC's order of names, which `record_fields` keeps
     fn csv_write_record(&mut self, r: &CV, delim: &str, headers: bool, path: &str) -> R<CV> {
-        let fields = record_fields(r)
+        let fields = r
+            .record_fields()
             .ok_or_else(|| eval_error(format!("CSVWriteRecord of {r}, which is not a record")))?;
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         let mut text = String::new();
@@ -3778,7 +3785,7 @@ impl Builtins {
         let names = cols
             .iter()
             .map(|c| match c {
-                CV::Str(n) => warpspec_value::external_field(n).map(str::to_owned),
+                CV::Str(n) => Ok(n.clone()),
                 _ => Err(eval_error(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),
@@ -3851,7 +3858,8 @@ impl Builtins {
         }
         let vars: Vec<(String, String)> = match env {
             None => Vec::new(),
-            Some(e) => record_fields(e)
+            Some(e) => e
+                .record_fields()
                 .ok_or_else(|| {
                     eval_error(format!(
                         "{op} of the environment {e}, which is not a record"
@@ -4444,7 +4452,8 @@ impl Builtins {
         let attrs_v = e
             .field("attrs")
             .map_err(|_| bad(format!("{e} has no field attrs")))?;
-        let attrs = record_fields(&attrs_v)
+        let attrs = attrs_v
+            .record_fields()
             .ok_or_else(|| bad(format!("the attributes {attrs_v} are not a record")))?;
         let attrs = self.held_order(&attrs_v, &attrs, held.field("attrs"), SvgRead::Attrs)?;
         let mut out = format!("<{name}");
@@ -4874,7 +4883,7 @@ fn java_malformed_len(b: &[u8]) -> usize {
 /// charset the generator does not reproduce, and an error for another format, whose
 /// definition TLC then evaluates and fails on
 fn txt_options(opts: &CV, op: &str) -> R<Option<TxtOptions>> {
-    let Some(fields) = record_fields(opts) else {
+    let Some(fields) = opts.record_fields() else {
         return Ok(None);
     };
     let get = |n: &str| fields.iter().find(|(k, _)| k == n).map(|(_, v)| v);
@@ -4922,15 +4931,6 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
         }
     }
     -1
-}
-
-/// The fields of `v` when TLC can take it as a record: a record, or `<<>>` as the empty one
-fn record_fields(v: &CV) -> Option<Vec<(String, CV)>> {
-    match v {
-        CV::Rec(fs) => Some(fs.clone()),
-        CV::Tup(xs) if xs.is_empty() => Some(Vec::new()),
-        _ => None,
-    }
 }
 
 /// The members of finite set `s` in value order, or the error TLC's Randomization gives
@@ -5282,10 +5282,9 @@ impl UndirectedNodes {
 /// the edges whose endpoints are both nodes, as a set of sets. A graph TLC would stop on, as
 /// one that is no record or whose node or edge field is no set it can list, is refused, as is
 /// one whose nodes and endpoints are not all scalars of one kind (`UndirectedNodes`). TLC reads
-/// the graph with `toRcd`, which stops on a function with any key that is no string, and a
-/// function whose keys are all strings is a `CV::Rec`, so any other value is refused
+/// the graph with `toRcd`, which stops on a function with any key that is no string
 pub fn connected_components(g: &CV) -> R<CV> {
-    let CV::Rec(fields) = g else {
+    let Some(fields) = g.record_fields() else {
         return Err(
             format!("UndirectedGraphs!ConnectedComponents of {g}, which is no record").into(),
         );
@@ -5674,20 +5673,6 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
             }
             o.push('}');
         }
-        // TLC prints a function from strings as a record only when every string is a name
-        CV::Rec(fs) if !fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => {
-            let fs = record_in_order(v, fs, ord, held);
-            o.push('(');
-            for (i, (n, x)) in fs.iter().enumerate() {
-                if i > 0 {
-                    o.push_str(" @@ ");
-                }
-                write_tlc(o, &CV::Str(n.clone()), ord, HeldFields::NORMALIZED);
-                o.push_str(" :> ");
-                write_tlc(o, x, ord, held.field(n));
-            }
-            o.push(')');
-        }
         CV::Rec(fs) => {
             let fs = record_in_order(v, fs, ord, held);
             o.push('[');
@@ -5966,7 +5951,7 @@ fn from_json(j: &serde_json::Value) -> R<CV> {
         J::Array(xs) => CV::Tup(xs.iter().map(from_json).collect::<R<_>>()?),
         J::Object(m) => CV::rec(
             m.iter()
-                .map(|(k, v)| Ok((warpspec_value::external_field(k)?.to_owned(), from_json(v)?)))
+                .map(|(k, v)| Ok((k.clone(), from_json(v)?)))
                 .collect::<R<_>>()?,
         ),
         J::Bool(b) => CV::Bool(*b),
@@ -6539,11 +6524,6 @@ mod tests {
         ]);
         let j = json_node(&v, None, HeldFields::NORMALIZED).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
-        assert!(matches!(
-            from_json(&serde_json::from_str(&j).unwrap()),
-            Err(warpspec_value::Fault::Unsupported(_))
-        ));
-        let j = j.replace("\"2\"", "\"key\"");
         let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
         // sets come back as sequences and functions as records, as in TLC
         assert_eq!(back.field("n").unwrap(), CV::Int(3));
@@ -6553,7 +6533,7 @@ mod tests {
         );
         assert_eq!(
             back.field("f").unwrap(),
-            CV::rec(vec![("key".into(), CV::Int(0))])
+            CV::rec(vec![("2".into(), CV::Int(0))])
         );
     }
 

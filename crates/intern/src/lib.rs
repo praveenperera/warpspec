@@ -24,6 +24,7 @@
 //! that models `warpspec-gen` generates call for state variables holding interned values
 
 mod arena;
+mod bmp;
 mod error;
 pub mod ffi;
 mod fmt;

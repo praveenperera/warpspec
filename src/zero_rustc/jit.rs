@@ -787,6 +787,16 @@ pub(crate) fn arena_val(a: &InternArena, x: u32) -> Val {
         ArenaVal::Model(m) => Val::Model(gm::model_name(a, *m).to_string()),
         ArenaVal::Set(xs) => Val::Set(each(xs)),
         ArenaVal::Seq(xs) => Val::Seq(each(xs)),
+        ArenaVal::Record(fs) if !a.prints_as_record(fs) => Val::Fun(
+            fs.iter()
+                .map(|(n, x)| {
+                    (
+                        Val::Str(gm::str_of(a, *n).to_string()),
+                        arena_val(a, x.raw()),
+                    )
+                })
+                .collect(),
+        ),
         ArenaVal::Record(fs) => Val::Rec(
             fs.iter()
                 .map(|(n, x)| (gm::str_of(a, *n).to_string(), arena_val(a, x.raw())))

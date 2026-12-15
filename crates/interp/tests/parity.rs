@@ -4842,7 +4842,12 @@ InvFilterSubsetFin == IsFiniteSet({y \in SUBSET F : TRUE})
 InvWalkDiff == ENABLED (x' \in (F \ {}))
 ====
 "#;
-    for inv in ["InvPass", "InvEnabledDirect", "InvUnionFin"] {
+    for inv in [
+        "InvPass",
+        "InvEnabledDirect",
+        "InvUnionFin",
+        "InvFilterSubsetFin",
+    ] {
         let r = check_temp(
             "FailedFilterPrefix",
             prefix_tla,
@@ -4852,6 +4857,16 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         )
         .expect("checked");
         assert_eq!(r.verdict, Verdict::Passed, "{inv}");
+        assert_eq!(
+            (
+                r.stats.distinct,
+                r.stats.generated,
+                r.stats.depth,
+                r.stats.queue
+            ),
+            (1, 2, 1, 0),
+            "{inv}"
+        );
     }
 
     let r = check_temp(
@@ -4910,7 +4925,6 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvEnabledFun",
         "InvCapRed",
         "InvUnionSubsetFin",
-        "InvFilterSubsetFin",
         "InvWalkDiff",
     ] {
         let err = check_temp(

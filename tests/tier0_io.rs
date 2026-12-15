@@ -215,12 +215,7 @@ const FIXTURES: &[(&str, &str, i32, Interp)] = &[
         Interp::Refuses("ToString of a value holding a record of several fields"),
     ),
     // {1, "a"}, which TLC sorts only once SetToSeq compares its members
-    (
-        "tests/specs/review",
-        "SetToSeqMixed",
-        10,
-        Interp::Refuses("sorting a set"),
-    ),
+    ("tests/specs/review", "SetToSeqMixed", 10, Interp::Exits(10)),
     (
         "tests/specs/review",
         "SetToSeqInterned",

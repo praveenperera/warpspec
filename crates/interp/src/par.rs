@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use warpspec_value::ArithmeticFault;
+use warpspec_value::{ArithmeticFault, RecordForm};
 
 use crate::action::{
     FannedState, Label, LabelArgs, Sink, Succ, Window, WindowEnd, enumerate_named,
@@ -175,6 +175,14 @@ const TAG_HELD: u8 = 13; // u32 len + values + held value
 const TAG_LAZY_OTHER: u8 = 14; // subtag + payload
 const TAG_SAME_AS_PARENT: u8 = 15; // top-level variable slot identical to parent
 const TAG_VAR_REF: u8 = 16; // u8 var index referencing the successor state's own variable (e.g. VIEW)
+const TAG_STRING_FUNCTION: u8 = 17;
+
+fn record_tag(form: RecordForm) -> u8 {
+    match form {
+        RecordForm::Record => TAG_REC,
+        RecordForm::Function => TAG_STRING_FUNCTION,
+    }
+}
 
 const LAZY_NAT: u8 = 0;
 const LAZY_INT: u8 = 1;
@@ -305,8 +313,8 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
-        Value::Rec(fs) => {
-            buf.push(TAG_REC);
+        Value::Rec(fs, form) => {
+            buf.push(record_tag(*form));
             write_u32(buf, fs.len() as u32);
             for (k, x) in fs.iter() {
                 write_atom(buf, k, base_ranked, fresh);
@@ -503,10 +511,10 @@ fn encode_key_with_refs(
         }
         return start..buf.len();
     }
-    if let Value::Rec(fs) = k
+    if let Value::Rec(fs, form) = k
         && fs.iter().any(|(_, x)| find_var_ref(x, succ).is_some())
     {
-        buf.push(TAG_REC);
+        buf.push(record_tag(*form));
         write_u32(buf, fs.len() as u32);
         for (a, x) in fs.iter() {
             write_atom(buf, a, base_ranked, fresh);
@@ -645,7 +653,12 @@ impl<'a> WireReader<'a> {
                 }
                 intern(Value::Seq(budget.items(out)?, dom))?
             }
-            TAG_REC => {
+            tag @ (TAG_REC | TAG_STRING_FUNCTION) => {
+                let form = if tag == TAG_REC {
+                    RecordForm::Record
+                } else {
+                    RecordForm::Function
+                };
                 let len = self.u32() as usize;
                 let mut out = budget.vec(len)?;
                 for _ in 0..len {
@@ -653,7 +666,7 @@ impl<'a> WireReader<'a> {
                     let v = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                     out.push((k, v));
                 }
-                intern(Value::Rec(budget.items(out)?))?
+                intern(Value::Rec(budget.items(out)?, form))?
             }
             TAG_FUN => {
                 let dom = u8_to_dom(self.u8());
@@ -880,7 +893,10 @@ impl<'a> WireReader<'a> {
                 }
                 Some(true)
             }
-            (TAG_REC, Value::Rec(fs)) => {
+            (TAG_REC | TAG_STRING_FUNCTION, Value::Rec(fs, form)) => {
+                if exact_dom && tag != record_tag(*form) {
+                    return Some(false);
+                }
                 let len = self.u32() as usize;
                 if len != fs.len() {
                     return Some(false);
@@ -1145,7 +1161,7 @@ fn skip_value(r: &mut WireReader<'_>) {
                 skip_value(r);
             }
         }
-        TAG_REC => {
+        TAG_REC | TAG_STRING_FUNCTION => {
             let len = r.u32() as usize;
             for _ in 0..len {
                 skip_atom(r);
@@ -2142,7 +2158,7 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
         Value::LazyFun(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_opaque),
-        Value::Rec(fs) => fs.iter().any(|(_, x)| value_holds_opaque(x)),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| value_holds_opaque(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, x)| value_holds_opaque(k) || value_holds_opaque(x)),
@@ -2181,7 +2197,7 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
             false
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_filter),
-        Value::Rec(fs) => fs.iter().any(|(_, x)| value_holds_filter(x)),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| value_holds_filter(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, x)| value_holds_filter(k) || value_holds_filter(x)),
@@ -3170,6 +3186,17 @@ mod tests {
             );
         };
 
+        let record = Value::rec(vec![(a.clone(), Value::Int(1))], budget).unwrap();
+        let function = Value::fun(
+            vec![(Value::Str(a.clone()), Value::Int(1))],
+            Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        check_pair(function.clone(), record.clone(), true, false);
+        check_pair(record, function.clone(), true, false);
+        check_pair(function.clone(), function, true, true);
+
         // Top-level intervals against listed sets (non-empty, empty, and mismatches).
         check_pair(interval(1, 3), int_set(&[1, 2, 3]), true, false);
         check_pair(interval(1, 3), int_set(&[1, 2, 4]), false, false);
@@ -3522,6 +3549,7 @@ mod tests {
                     ),
                 ])
                 .unwrap(),
+            RecordForm::Record,
         );
 
         let mut hits = Vec::new();

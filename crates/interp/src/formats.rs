@@ -408,7 +408,7 @@ pub(crate) fn txt_options(opts: &Value, op: &str) -> R<Option<TxtOptions>> {
 /// The fields of `v` when TLC can take it as a record: a record, or `<<>>` as the empty one
 fn record_fields(v: &Value) -> Option<&[(Atom, Value)]> {
     match v {
-        Value::Rec(fs) => Some(fs),
+        Value::Rec(fs, _) => Some(fs),
         Value::Seq(xs, _) if xs.is_empty() => Some(&[]),
         _ => None,
     }
@@ -454,7 +454,7 @@ pub(crate) fn to_json_object(v: &Value, budget: Budget<'_>) -> R<String> {
 
 /// The text JsonSerialize writes for `v`, which must be a sequence or record
 pub(crate) fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
-    if !matches!(v, Value::Seq(..) | Value::Rec(_)) {
+    if !matches!(v, Value::Seq(..) | Value::Rec(..)) {
         return Err(Fault::eval(format!(
             "JsonSerialize of {v}, which is not a sequence or record"
         )));
@@ -559,7 +559,7 @@ fn write_json(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
         Value::Str(s) | Value::Model(s) => json_string(o, s.as_str()),
         Value::Seq(xs, _) => write_json_array(o, xs, budget)?,
         Value::Set(_) | Value::Lazy(_) => write_json_array(o, &v.members(budget)?, budget)?,
-        Value::Rec(_) | Value::Fun(..) => write_json_object(o, v, budget)?,
+        Value::Rec(..) | Value::Fun(..) => write_json_object(o, v, budget)?,
         Value::LazyFun(id) => {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             write_json(o, &mat, budget)?;
@@ -588,7 +588,7 @@ fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
         return write_json_object(o, &mat, budget);
     }
     let pairs: Vec<(String, &Value)> = match v {
-        Value::Rec(fs) => fs
+        Value::Rec(fs, _) => fs
             .iter()
             .map(|(a, x)| (a.as_str().to_string(), x))
             .collect(),
@@ -652,7 +652,7 @@ fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> 
         J::Object(m) => Value::rec(
             m.iter()
                 .map(|(k, v)| {
-                    let k = interner.atom(warpspec_value::external_field(k)?);
+                    let k = interner.atom(k);
                     Ok((k, from_json(v, interner, budget)?))
                 })
                 .collect::<R<_>>()?,
@@ -694,7 +694,7 @@ pub(crate) fn chi_square(
     // the Java pairs the counts by position, each function's in TLC's order of its domain
     let counts = |f: &Value| -> R<Vec<i64>> {
         let values: Vec<Value> = match f {
-            Value::Rec(fs) => fs.iter().map(|(_, v)| v.clone()).collect(),
+            Value::Rec(fs, _) => fs.iter().map(|(_, v)| v.clone()).collect(),
             _ => f
                 .graph(budget)?
                 .ok_or_else(|| bad(format!("{f} is not a function")))?
@@ -874,7 +874,7 @@ fn ln_gamma(x: f64) -> f64 {
 /// that the element is a record TLC holds as one rather than as a function
 pub(crate) fn svg_elem(e: &Value) -> R<String> {
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
-    let Value::Rec(fs) = e else {
+    let Value::Rec(fs, _) = e else {
         return Err(bad(format!("an SVG element must be a record, not {e}")));
     };
     let get = |f: &str| field(fs, f).ok_or_else(|| bad(format!("{e} has no field {f}")));
@@ -904,7 +904,7 @@ pub(crate) fn svg_elem(e: &Value) -> R<String> {
     );
     let children: Vec<&Value> = match get("children")? {
         Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(cs) => cs.iter().map(|(_, v)| v).collect(),
+        Value::Rec(cs, _) => cs.iter().map(|(_, v)| v).collect(),
         Value::Fun(kv, _) => kv.iter().map(|(_, v)| v).collect(),
         v => return Err(bad(format!("the children {v} are not a tuple or function"))),
     };
@@ -935,7 +935,7 @@ pub(crate) fn point_on_line(
     budget: Budget<'_>,
 ) -> R<Value> {
     let at = |p: &Value, f: &str| match p {
-        Value::Rec(fs) => match field(fs, f) {
+        Value::Rec(fs, _) => match field(fs, f) {
             Some(Value::Int(i)) => int32("PointOnLine", i),
             _ => Err(no_integer(p, f)),
         },
@@ -1389,11 +1389,6 @@ mod tests {
         );
         let j = to_json(&v, Budget::OUTSIDE_EVAL).unwrap();
         assert_eq!(j, r#"{"n":3,"s":[1,2],"t":["a\nb",false],"f":{"2":0}}"#);
-        assert!(matches!(
-            json_file_value(&j, "d.json", &i, Budget::OUTSIDE_EVAL),
-            Err(Fault::Unsupported(_))
-        ));
-        let j = j.replace("\"2\"", "\"key\"");
         let back = json_file_value(&j, "d.json", &i, Budget::OUTSIDE_EVAL).unwrap();
         let get = |f: &str| {
             back.apply(&s(&i, f), Budget::OUTSIDE_EVAL)
@@ -1402,7 +1397,7 @@ mod tests {
         };
         assert_eq!(get("n"), Value::Int(3));
         assert_eq!(get("s"), seq(vec![Value::Int(1), Value::Int(2)]));
-        assert_eq!(get("f"), rec(&i, vec![("key", Value::Int(0))]));
+        assert_eq!(get("f"), rec(&i, vec![("2", Value::Int(0))]));
         assert_eq!(get("t"), seq(vec![s(&i, "a\nb"), Value::FALSE]));
     }
 

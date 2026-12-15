@@ -1640,7 +1640,7 @@ impl Cx {
         let in_module = self
             .demote_module_since
             .is_some_and(|s| log_ix.is_none_or(|i| i < s));
-        if (in_module && kind == Kind::Error(Raise::Module)) || kind == Kind::Error(Raise::Core) {
+        if in_module && kind == Kind::Error(Raise::Module) {
             if self
                 .uncertain_membership_since
                 .is_some_and(|s| log_ix.is_none_or(|i| i < s))
@@ -23805,8 +23805,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// The graph `g` as `op`, one of TLC's graph overrides, reads it with `toRcd`: a function
     /// whose keys are all strings is the record of them, and one that may have a key that is
     /// no string, which TLC stops on, is refused, where selecting its node and edge fields
-    /// alone would answer. A constant function whose keys are all strings is a `CV::Rec`, so a
-    /// constant `CV::Fun` holds such a key
+    /// alone would answer
     fn graph_record(op: &str, g: &V) -> R<V> {
         let refused =
             || format!("{op} of a graph that may be a function with a key that is no string");
@@ -23819,7 +23818,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 })
                 .collect::<R<_>>()
                 .map(V::Rec),
-            V::E(u, _) if u.list.iter().any(|c| matches!(c, CV::Fun(_))) => Err(refused().into()),
+            V::E(u, _)
+                if u.list
+                    .iter()
+                    .any(|c| matches!(c, CV::Fun(_)) && c.record_fields().is_none()) =>
+            {
+                Err(refused().into())
+            }
             V::Map { keys, .. } if keys.list.iter().any(|k| !matches!(k, CV::Str(_))) => {
                 Err(refused().into())
             }

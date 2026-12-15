@@ -298,13 +298,15 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure, a value outside warpspec's state encoding that no widening holds (`encoding_overflow`, a limit of warpspec's own that TLC does not share) |
 
+The interpreter sorts the members of a set such as `{1, "a"}` before it evaluates a filter or a quantifier over that set. TLC cannot compare these members. The error occurs even if the filter would discard every member. A filter over `SUBSET S` can stay unevaluated until an operation needs its members.
+
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.
 
 Set operators give their result a source even when they return an operand. For example, if `C == Nat \X {1}`, testing `<<TRUE,1>> \in C` in the action gives exit 255. Testing the same tuple in `C \cup {}` or `{} \cup C` gives exit 75. Reading `C` through a parameter, tuple or record preserves its original source.
 
 For a set built in the action, exit 75 applies when the error occurs while TLC counts a union with `Cardinality`, sorts the outer set of a `UNION`, lists or tests membership in a `SUBSET`, or checks `\subseteq` on a newly built left operand. In a Cartesian product, the initial check for an empty factor also catches the error. A later error while listing tuples gives exit 255. So does a predicate error while `\E`, `\A` or `CHOOSE` walks a filter or a binary union directly. A compiled check stops without a verdict if it cannot determine which set caught a membership error.
 
-If `IODeserialize` reads a record with a field name such as `""` or `"a b"`, the check stops with exit 1 before printing the record. You can still test any environment variable name with `k \in DOMAIN IOEnv`. The JIT and rustc backends can also list `DOMAIN IOEnv` when some names cannot be record fields.
+The interpreter preserves all record fields from `IODeserialize`, including `""` and `"a b"`. You can still test any environment variable name with `k \in DOMAIN IOEnv`. The JIT and rustc backends can also list `DOMAIN IOEnv` when some names cannot be record fields.
 
 In a breadth-first check, a 32-bit integer overflow in `Next`, `CONSTRAINT`, or `ACTION_CONSTRAINT` exits 255 with or without `--tlc-ints`. Both modes report a confirmed arithmetic overflow as `int_overflow` and include the operation in `error.computing`. Other module failures such as division by zero use `next_evaluation`. A constraint error counts the generated successor and includes it in the trace. An error in `Next` stops at the parent state. If the runner gives conflicting results, the check exits 1 without a verdict.
 

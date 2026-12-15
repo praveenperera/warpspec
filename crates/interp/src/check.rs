@@ -1628,7 +1628,7 @@ impl ValShape {
                 m.insert(xs.len(), xs.iter().map(Self::of).collect());
                 Self::Seq(m)
             }
-            Value::Rec(fs) => {
+            Value::Rec(fs, _) => {
                 let names: Vec<Atom> = fs.iter().map(|(n, _)| n.clone()).collect();
                 let fields = fs.iter().map(|(n, x)| (n.clone(), Self::of(x))).collect();
                 let mut m = BTreeMap::new();
@@ -1740,7 +1740,7 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
         Value::Model(_) => !type_changing,
         Value::Set(xs) => !type_changing && !ValShape::all(xs.iter()).bad(),
         Value::Seq(xs, _) => xs.iter().all(|x| value_orbit_safe(x, type_changing)),
-        Value::Rec(fs) => fs.iter().all(|(_, x)| value_orbit_safe(x, type_changing)),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| value_orbit_safe(x, type_changing)),
         Value::Fun(kv, _) => {
             let keys_move = kv.iter().any(|(k, _)| k.has_model());
             if keys_move && (type_changing || ValShape::all(kv.iter().map(|(_, x)| x)).bad()) {
@@ -2040,13 +2040,15 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
             budget.items(budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?)?,
             *dom,
         ),
-        Value::Rec(fs) => Value::rec(
-            budget.try_collect(
-                fs.iter()
-                    .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?))),
+        Value::Rec(fs, form) => Value::Rec(
+            budget.items(
+                budget.try_collect(
+                    fs.iter()
+                        .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?))),
+                )?,
             )?,
-            budget,
-        )?,
+            *form,
+        ),
         Value::Fun(kv, dom) => Value::fun(
             budget.try_collect(
                 kv.iter()
@@ -7003,6 +7005,16 @@ mod tests {
             Value::seq(vec![Value::Model(b), Value::Int(1)], budget).unwrap()
         );
         let _ = crate::value::eq(&q, &s, budget).unwrap();
+        let f = Value::fun(
+            vec![(Value::Str(i.atom("0")), Value::Model(a))],
+            crate::value::Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(
+            permute(&f, &p, budget).unwrap().to_string(),
+            r#"("0" :> b)"#
+        );
     }
 
     #[test]

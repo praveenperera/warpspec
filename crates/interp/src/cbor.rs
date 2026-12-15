@@ -282,7 +282,11 @@ mod tests {
     #[test]
     fn empty_record_and_function_encode_as_empty_tuple() {
         assert_eq!(
-            encode(&Value::Rec(Items::empty()), "ToCBOR", Budget::OUTSIDE_EVAL),
+            encode(
+                &Value::Rec(Items::empty(), warpspec_value::RecordForm::Record),
+                "ToCBOR",
+                Budget::OUTSIDE_EVAL
+            ),
             Ok(vec![128])
         );
         assert_eq!(

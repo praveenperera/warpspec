@@ -223,7 +223,8 @@ impl Shaped {
                 ..
             } if xs.is_empty() => Some(Vec::new()),
             v @ Shaped::Val {
-                value: CV::Rec(_), ..
+                value: CV::Rec(_) | CV::Fun(_),
+                ..
             } => match v.val() {
                 Val::Rec(fs) => Some(fs),
                 // a function on strings that are no names prints as pairs, but is a record
@@ -244,16 +245,12 @@ impl Shaped {
     fn field(&self, f: &str) -> Option<Shaped> {
         match self {
             Shaped::Rec(fs) => fs.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone()),
-            Shaped::Val {
-                value: CV::Rec(fs),
-                hint,
-                ..
-            } => fs.iter().find(|(n, _)| n == f).map(|(_, v)| Shaped::Val {
-                value: v.clone(),
+            Shaped::Val { value, hint, .. } => value.field(f).ok().map(|v| Shaped::Val {
+                value: v,
                 hint: hint.field(f),
                 fun: false,
             }),
-            _ => None,
+            Shaped::Tup(_) => None,
         }
     }
 }

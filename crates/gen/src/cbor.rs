@@ -162,6 +162,9 @@ impl Build<CV> for Ranks<'_> {
     fn set(&self, xs: Vec<CV>) -> R<CV> {
         Ok(CV::set(xs))
     }
+    fn record(&self, fields: Vec<(String, CV)>) -> R<CV> {
+        Ok(CV::rec(fields))
+    }
     fn function(&self, kv: Vec<(CV, CV)>) -> R<CV> {
         Ok(CV::fun(kv))
     }

@@ -43,7 +43,11 @@ pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
         }
         CV::Fun(_) | CV::Rec(_) => {
             let kv = c.graph().expect("function graph");
-            let shape = Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>());
+            let shape = if matches!(c, CV::Rec(_)) {
+                Shape::Rec
+            } else {
+                Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            };
             out.push(Op::Open(match shape {
                 Shape::Seq => abi::KIND_SEQ,
                 Shape::Rec => abi::KIND_REC,

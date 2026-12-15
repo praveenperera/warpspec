@@ -501,9 +501,10 @@ impl<'p> Machine<'p> {
                 .iter()
                 .try_for_each(|v| self.record_order_holds(&op.name(), v))?,
             (Java::SvgElemToString, [e]) => self.svg_attrs_order_holds(e)?,
-            (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars), ..]) => vars
-                .iter()
-                .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?,
+            (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars, _), ..]) => {
+                vars.iter()
+                    .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?
+            }
             _ => {}
         }
         let i = &self.prog.interner;
@@ -570,7 +571,7 @@ impl<'p> Machine<'p> {
             // the Java picks the JSON form by how TLC holds the value: a function on 1..n is
             // an array, a tuple an object keyed from 0, a function on strings an object and a
             // record no array
-            (Java::ToJsonArray, [v @ Value::Rec(_)]) => {
+            (Java::ToJsonArray, [v @ Value::Rec(..)]) => {
                 match self.held_if_ambiguous(v, &args[0], env) {
                     Held::Function => Ok(str_of(&formats::to_json_object(v, budget)?)),
                     Held::Plain => Ok(str_of(&formats::to_json_array(v, budget)?)),
@@ -587,7 +588,7 @@ impl<'p> Machine<'p> {
             }
             (Java::ToJsonObject, [v]) => Ok(str_of(&formats::to_json_object(v, budget)?)),
             (Java::JsonSerialize, [Value::Str(p), v]) => {
-                if !matches!(v, Value::Seq(..) | Value::Rec(_)) {
+                if !matches!(v, Value::Seq(..) | Value::Rec(..)) {
                     return Err(Fault::eval(format!(
                         "JsonSerialize of {v}, which is not a sequence or record"
                     )));
@@ -912,7 +913,7 @@ impl<'p> Machine<'p> {
                 "DyadicRationals!Reduce of {p}, {why}, which TLC's Java reports in its own words"
             )))
         };
-        let Value::Rec(fs) = p else {
+        let Value::Rec(fs, _) = p else {
             return decline("no record");
         };
         let i = &self.prog.interner;
@@ -1076,7 +1077,7 @@ impl<'p> Machine<'p> {
         };
         fn lookup_field(g: &Value, key: crate::value::Atom) -> R<Option<&Value>> {
             match g {
-                Value::Rec(fs) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
+                Value::Rec(fs, _) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
                 Value::Fun(es, _) if es.iter().all(|(k, _)| matches!(k, Value::Str(_))) => Ok(es
                     .iter()
                     .find(|(k, _)| matches!(k, Value::Str(a) if *a == key))
@@ -1169,7 +1170,7 @@ impl<'p> Machine<'p> {
         };
         let budget = self.budget();
         let i = &self.prog.interner;
-        let Value::Rec(fs) = g else {
+        let Value::Rec(fs, _) = g else {
             return decline("which is no record");
         };
         let field = |n: &str| {
@@ -1519,7 +1520,7 @@ impl<'p> Machine<'p> {
     /// each as TLC prints it, joined by `delim`, appended as lines in TLC's order of the names
     fn csv_write_record(&self, r: &Value, delim: &str, headers: bool, path: &Atom) -> R<Value> {
         let fields: Vec<(Atom, Value)> = match r {
-            Value::Rec(fs) => fs.to_vec(),
+            Value::Rec(fs, _) => fs.to_vec(),
             Value::Seq(xs, _) if xs.is_empty() => Vec::new(),
             _ => {
                 return Err(Fault::eval(format!(
@@ -1555,7 +1556,7 @@ impl<'p> Machine<'p> {
         let names = cols
             .iter()
             .map(|c| match c {
-                Value::Str(n) => warpspec_value::external_field(n.as_str()).map(|_| n.clone()),
+                Value::Str(n) => Ok(n.clone()),
                 _ => Err(Fault::eval(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),
@@ -1770,7 +1771,7 @@ impl<'p> Machine<'p> {
     /// [`Machine::record_order_holds`] for SVGElemToString, which writes each element's
     /// attributes in their order and reads the rest of an element by name
     fn svg_attrs_order_holds(&self, e: &Value) -> R<()> {
-        let Value::Rec(fs) = e else {
+        let Value::Rec(fs, _) = e else {
             return Ok(());
         };
         for (k, v) in fs.iter() {
@@ -1780,7 +1781,7 @@ impl<'p> Machine<'p> {
                     Value::Seq(xs, _) | Value::Set(xs) => {
                         xs.iter().try_for_each(|c| self.svg_attrs_order_holds(c))?
                     }
-                    Value::Rec(cs) => {
+                    Value::Rec(cs, _) => {
                         // the Java writes children held in a record in that record's order
                         if cs.len() > 1 {
                             self.record_order_holds("SVG!SVGElemToString", v)?;
@@ -1856,7 +1857,7 @@ impl<'p> Machine<'p> {
         }
         let vars: Vec<(String, String)> = match vars {
             None => Vec::new(),
-            Some(Value::Rec(fs)) => fs
+            Some(Value::Rec(fs, _)) => fs
                 .iter()
                 // TLC passes a string as it is and any other value as it prints it
                 .map(|(k, v)| {
@@ -2163,7 +2164,7 @@ impl<'p> Machine<'p> {
     /// function or the tuple or record it equals; any other value is the one it is
     fn held_if_ambiguous(&self, v: &Value, e: &'p Expr, env: &Env<'p>) -> Held {
         match v {
-            Value::Seq(..) | Value::Rec(_) => self.held(e, env, 0),
+            Value::Seq(..) | Value::Rec(..) => self.held(e, env, 0),
             Value::Fun(..) | Value::LazyFun(_) => Held::Function,
             _ => Held::Plain,
         }
@@ -2282,7 +2283,7 @@ impl<'p> Machine<'p> {
         if h != Held::Plain || depth > HELD_DEPTH {
             return if h == Held::Plain { Held::Unknown } else { h };
         }
-        let Value::Rec(fs) = v else {
+        let Value::Rec(fs, _) = v else {
             return Held::Plain;
         };
         let Some(kids) = fs
@@ -2294,7 +2295,7 @@ impl<'p> Machine<'p> {
         };
         let kids: Vec<&Value> = match kids {
             Value::Seq(xs, _) => xs.iter().collect(),
-            Value::Rec(cs) => cs.iter().map(|(_, c)| c).collect(),
+            Value::Rec(cs, _) => cs.iter().map(|(_, c)| c).collect(),
             _ => return Held::Plain,
         };
         if kids.is_empty() {
@@ -2619,7 +2620,7 @@ impl<'p> Machine<'p> {
             return Ok(Value::empty_seq());
         }
         let i = &self.prog.interner;
-        let is_empty_ce_shape = if let Value::Rec(fs) = &ce {
+        let is_empty_ce_shape = if let Value::Rec(fs, _) = &ce {
             fs.len() == 2
                 && i.get("state").is_some_and(|sa| {
                     fs.iter()
@@ -3258,7 +3259,7 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
     let pos_int = |x: &Value| matches!(x, Value::Int(n) if *n > 0);
     match v {
         Value::Seq(xs, _) => Ok(xs.iter().all(pos_int)),
-        Value::Rec(fs) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
+        Value::Rec(fs, _) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
         Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
         Value::LazyFun(id) => {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
@@ -3280,7 +3281,7 @@ fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
     }
     let values: Vec<&Value> = match v {
         Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(fs) => fs.iter().map(|(_, x)| x).collect(),
+        Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
         Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
         Value::Lazy(l) => match &**l {
             Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),

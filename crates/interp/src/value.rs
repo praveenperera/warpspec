@@ -22,7 +22,7 @@ pub(crate) fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&LazySet)) {
                 visit_lazy_values(x, f);
             }
         }
-        Value::Rec(fs) => {
+        Value::Rec(fs, _) => {
             for (_, x) in fs.iter() {
                 visit_lazy_values(x, f);
             }

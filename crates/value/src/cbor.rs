@@ -110,6 +110,8 @@ pub trait Build<V: Data> {
     fn sequence(&self, xs: Vec<V>) -> R<V>;
     /// Normalize distinct members
     fn set(&self, xs: Vec<V>) -> R<V>;
+    /// Preserve the record returned by TLC for a nonempty map on strings
+    fn record(&self, fields: Vec<(V::Name, V)>) -> R<V>;
     /// Normalize a graph with distinct keys according to its domain
     fn function(&self, kv: Vec<(V, V)>) -> R<V>;
     /// Restore a decoded set compressed by canonical construction
@@ -421,15 +423,19 @@ impl<V: Data, B: Build<V>> Decoder<'_, V, B> {
     fn function(&self, start: usize, kv: Vec<(V, V)>) -> R<V> {
         let keys: Vec<V> = kv.iter().map(|(k, _)| k.clone()).collect();
         self.distinct(start, &keys, "key")?;
-        // CBOR converts a map with only string keys to a RecordValue
-        if keys.iter().all(|k| matches!(k.view(), View::Str(_))) {
-            for key in &keys {
-                if let View::Str(name) = key.view() {
-                    crate::external_field(V::text(name))?;
-                }
-            }
+        // the override converts a nonempty string domain to a RecordValue, even for "0"
+        if !kv.is_empty() && keys.iter().all(|k| matches!(k.view(), View::Str(_))) {
+            let fields = kv
+                .into_iter()
+                .map(|(k, v)| {
+                    let View::Str(name) = k.view() else {
+                        unreachable!()
+                    };
+                    (name.clone(), v)
+                })
+                .collect();
+            return self.build.record(fields);
         }
-        // the Java builds a function on the keys it read, which `DOMAIN` lists
         self.build.function(kv)
     }
 

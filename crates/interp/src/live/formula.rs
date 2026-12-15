@@ -947,7 +947,7 @@ fn is_concrete_key(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(is_concrete_key),
-        Value::Rec(fs) => fs.iter().all(|(_, x)| is_concrete_key(x)),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| is_concrete_key(x)),
         Value::Fun(ps, _) => ps
             .iter()
             .all(|(k, x)| is_concrete_key(k) && is_concrete_key(x)),

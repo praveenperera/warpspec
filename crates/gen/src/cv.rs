@@ -1,8 +1,7 @@
 //! Constant TLA+ values, known when the model is generated
 //!
-//! Sets are kept sorted and deduplicated, records sorted by field name (`name_cmp`), a function whose
-//! domain is 1..n is stored as a tuple, and one whose domain is a nonempty set of strings
-//! as a record, so derived equality is TLA+ equality as TLC decides it.
+//! Sets are sorted and deduplicated. A record and a function on the same fields
+//! have one value identity even when TLC prints them differently.
 //! Infinite or large sets that are only ever tested for membership stay symbolic
 //!
 //! Values are ordered as TLC orders them, which decides `CHOOSE` and the order sets are
@@ -18,22 +17,79 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use crate::stage::{Forms, TlcOrder, unknown_form};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Eq)]
 pub enum CV {
     Bool(bool),
     Int(i64),
     Str(String),
-    /// a model value from the cfg
+    /// A model value from the cfg
     Model(String),
-    /// a sequence, or any function with domain 1..n
+    /// A sequence, or any function with domain 1..n
     Tup(Vec<CV>),
     Rec(Vec<(String, CV)>),
     Fun(Vec<(CV, CV)>),
     Set(Vec<CV>),
     Sym(Box<Sym>),
+}
+
+// record and function keys compare by value even when a decoder must keep their forms apart
+impl PartialEq for CV {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) | (Self::Model(a), Self::Model(b)) => a == b,
+            (Self::Set(a), Self::Set(b)) | (Self::Tup(a), Self::Tup(b)) => a == b,
+            (Self::Sym(a), Self::Sym(b)) => a == b,
+            (Self::Rec(a), Self::Rec(b)) => a == b,
+            (Self::Fun(a), Self::Fun(b)) => a == b,
+            (Self::Rec(fs), Self::Fun(kv)) | (Self::Fun(kv), Self::Rec(fs)) => {
+                fs.len() == kv.len()
+                    && fs
+                        .iter()
+                        .zip(kv)
+                        .all(|((name, v), (k, x))| matches!(k, Self::Str(n) if n == name) && v == x)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Hash for CV {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        if !matches!(self, Self::Rec(_) | Self::Fun(_)) {
+            std::mem::discriminant(self).hash(h);
+        }
+        match self {
+            Self::Bool(v) => v.hash(h),
+            Self::Int(v) => v.hash(h),
+            Self::Str(v) | Self::Model(v) => v.hash(h),
+            Self::Tup(xs) | Self::Set(xs) => xs.hash(h),
+            Self::Sym(s) => s.hash(h),
+            Self::Fun(kv) => {
+                kv.len().hash(h);
+                for (k, x) in kv {
+                    match k {
+                        Self::Str(name) => name.hash(h),
+                        _ => k.hash(h),
+                    }
+                    x.hash(h);
+                }
+            }
+            Self::Rec(fs) => {
+                fs.len().hash(h);
+                for (name, x) in fs {
+                    // hash each field like the string key in the equivalent function graph
+                    name.hash(h);
+                    x.hash(h);
+                }
+            }
+        }
+    }
 }
 
 /// A set described rather than listed
@@ -435,7 +491,7 @@ impl FcnRepr {
 
     /// The form of a canonical constant with keys `ks`, which `CV::fun` gives it
     pub(crate) fn of_keys(ks: &[&CV]) -> Self {
-        if !ks.is_empty() && ks.iter().all(|k| matches!(k, CV::Str(_))) {
+        if !ks.is_empty() && ks.iter().all(|k| crate::plan::is_field(k)) {
             Self::Record
         } else if ks
             .iter()
@@ -868,15 +924,6 @@ impl CV {
         }
     }
 
-    /// Which representation of a function a value is, to break a tie between two of them
-    fn fun_form(&self) -> u8 {
-        match self {
-            CV::Tup(_) => 0,
-            CV::Rec(_) => 1,
-            _ => 2,
-        }
-    }
-
     /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
     /// `SUBSET b` form, the one `CV::powerset` gives it
     pub fn set(xs: Vec<CV>) -> CV {
@@ -1007,7 +1054,7 @@ impl CV {
     }
 
     /// A function from its graph; domain 1..n (or empty) becomes a tuple, and a nonempty
-    /// domain of strings a record, as TLC makes them equal
+    /// domain of field names a record, which has the same printed form
     pub fn fun(mut kv: Vec<(CV, CV)>) -> CV {
         kv.sort_by(|a, b| a.0.cmp(&b.0));
         kv.dedup_by(|a, b| a.0 == b.0);
@@ -1018,7 +1065,7 @@ impl CV {
         if is_seq {
             return CV::Tup(kv.into_iter().map(|(_, v)| v).collect());
         }
-        if kv.iter().all(|(k, _)| matches!(k, CV::Str(_))) {
+        if kv.iter().all(|(k, _)| crate::plan::is_field(k)) {
             return CV::Rec(
                 kv.into_iter()
                     .map(|(k, v)| match k {
@@ -1088,6 +1135,24 @@ impl CV {
         }
     }
 
+    /// The fields of this value as TLC converts it to a record: a record, or a function on strings,
+    /// the empty function being the empty record. None for anything else
+    pub(crate) fn record_fields(&self) -> Option<Vec<(String, CV)>> {
+        let fs = match self {
+            CV::Rec(fs) => fs.clone(),
+            CV::Tup(xs) if xs.is_empty() => Vec::new(),
+            CV::Fun(kv) => kv
+                .iter()
+                .map(|(k, v)| match k {
+                    CV::Str(s) => Some((s.clone(), v.clone())),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        Some(fs)
+    }
+
     pub fn apply(&self, arg: &CV) -> R<CV> {
         match (self, arg) {
             (CV::Tup(xs), CV::Int(i)) if *i >= 1 && (*i as usize) <= xs.len() => {
@@ -1114,6 +1179,7 @@ impl CV {
                 .find(|(n, _)| n == f)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
+            CV::Fun(_) => self.apply(&CV::Str(f.to_owned())),
             // TLC's error, as selecting a field is applying the record to its name
             _ => Err(eval_error(format!("field {f} of a non-record {self}"))),
         }
@@ -2233,9 +2299,7 @@ impl Ord for CV {
                 |i| a[i].0.cmp(&b[i].0),
                 |i| a[i].1.cmp(&b[i].1),
             ),
-            // a tuple, record and function compare as functions, by their graphs; two
-            // representations never hold one graph, as a function on 1..n is a tuple and one
-            // on strings a record, but the tie still breaks one way so the order stays total
+            // a record and a function on the same strings can have different printed forms
             (CV::Tup(_) | CV::Rec(_) | CV::Fun(_), CV::Tup(_) | CV::Rec(_) | CV::Fun(_)) => {
                 let (a, b) = (self.graph().unwrap(), o.graph().unwrap());
                 cmp_fun(
@@ -2244,7 +2308,7 @@ impl Ord for CV {
                     |i| a[i].0.cmp(&b[i].0),
                     |i| a[i].1.cmp(&b[i].1),
                 )
-                .then_with(|| self.fun_form().cmp(&o.fun_form()))
+                .then_with(|| matches!(o, CV::Tup(_)).cmp(&matches!(self, CV::Tup(_))))
             }
             // values of different kinds order by kind before any form compares them, so two
             // descriptions, one finite and one not, cannot order apart from their kinds
@@ -2456,14 +2520,6 @@ impl fmt::Display for CV {
                     .map(|x| x.to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
-            ),
-            CV::Rec(fs) if !fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => write!(
-                f,
-                "({})",
-                fs.iter()
-                    .map(|(k, v)| format!("{} :> {v}", warpspec_intern::str_lit(k)))
-                    .collect::<Vec<_>>()
-                    .join(" @@ ")
             ),
             CV::Rec(fs) => write!(
                 f,
@@ -2824,7 +2880,18 @@ mod tests {
         let interner = warpspec_sema::Interner::with_order(names);
         let budget = warpspec_value::Budget::OUTSIDE_EVAL;
 
-        // Strings and records sort by UniqueString intern order (z before a).
+        let record = CV::rec(vec![("0".into(), CV::Int(1))]);
+        let function = CV::fun(vec![(CV::Str("0".into()), CV::Int(1))]);
+        assert_eq!(record, function);
+        assert_eq!(record.cmp(&function), std::cmp::Ordering::Equal);
+        assert!(std::collections::HashSet::from([record.clone()]).contains(&function));
+        for (v, text) in [(record, "[0 |-> 1]"), (function, r#"("0" :> 1)"#)] {
+            assert_eq!(v.to_string(), text);
+            assert_eq!(v.to_value(&interner, budget).unwrap().to_string(), text);
+            assert_eq!(crate::layout::value(&v).to_tla(), text);
+        }
+
+        // strings and records sort by UniqueString intern order (z before a)
         let cv_set = CV::set(vec![CV::Str("a".into()), CV::Str("z".into())]);
         let val_set = cv_set.to_value(&interner, budget).unwrap();
         assert_eq!(val_set.to_string(), "{\"z\", \"a\"}");

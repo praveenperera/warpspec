@@ -157,25 +157,33 @@ Inv == x[""] = 1
 }
 
 #[test]
-fn external_records_with_non_name_keys_stop_before_printing() {
-    for (module, read, data) in [
+fn external_records_keep_their_field_names() {
+    for (module, read, data, text) in [
         (
             "Json",
             r#"JsonDeserialize("data")"#,
             br#"{"":1,"a b":2}"#.as_slice(),
+            "[ |-> 1, a b |-> 2]",
         ),
         (
             "Json",
             r#"ndJsonDeserialize("data")"#,
             b"1\n{\"ok\":[{\"a b\":2}]}\n",
+            "<<1, [ok |-> <<[a b |-> 2]>>]>>",
         ),
-        ("CSV", r#"CSVRead(<<"", "a b">>, ",", "data")"#, b"1,2\n"),
-        ("CBOR", "FromCBOR(<<161, 96, 1>>)", b""),
+        (
+            "CSV",
+            r#"CSVRead(<<"", "a b">>, ",", "data")"#,
+            b"1,2\n",
+            r#"<<[ |-> "1", a b |-> "2"]>>"#,
+        ),
+        ("CBOR", "FromCBOR(<<161, 96, 1>>)", b"", "[ |-> 1]"),
         // TLC's IOSerialize(JsonDeserialize("data"), "r.vos", TRUE) on the first JSON input
         (
             "IOUtils",
             r#"IODeserialize("data", TRUE)"#,
             include_bytes!("fixtures/non_name_fields.vos"),
+            "[ |-> 1, a b |-> 2]",
         ),
     ] {
         let dir = tempdir().unwrap();
@@ -189,11 +197,15 @@ fn external_records_with_non_name_keys_stop_before_printing() {
             for (at, (code, v)) in
                 crate::support::check_modes(&tla, "INIT Init\nNEXT Next\n", &[], backend)
             {
-                assert_eq!(code, Some(1), "{read} {at}: {v}");
-                assert_eq!(v["result"], "stopped", "{read} {at}: {v}");
-                assert_eq!(v["prints"], json!([]), "{read} {at}: {v}");
-                assert_eq!(v["stats"], json!(null), "{read} {at}: {v}");
-                assert_eq!(v["trace"], json!(null), "{read} {at}: {v}");
+                if module == "IOUtils" && matches!(backend, "jit" | "rustc") {
+                    assert_eq!(code, Some(1), "{read} {at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{read} {at}: {v}");
+                    assert_eq!(v["prints"], json!([]), "{read} {at}: {v}");
+                } else {
+                    assert_eq!(code, Some(0), "{read} {at}: {v}");
+                    assert_eq!(v["prints"], json!([text]), "{read} {at}: {v}");
+                    assert_eq!(counts(&v), (1, 2, 1), "{read} {at}: {v}");
+                }
             }
         }
     }
@@ -276,5 +288,42 @@ Next == UNCHANGED x
         assert_eq!(v["prints"], json!(["TRUE"]), "{backend}: {v}");
         assert_eq!(v["stats"]["distinct"], 1, "{v}");
         assert_eq!(v["stats"]["generated"], 2, "{v}");
+    }
+}
+
+/// TLC keeps a RecordValue's field syntax through EXCEPT and state storage
+#[test]
+fn a_record_and_its_equal_function_keep_their_own_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    std::fs::write(&path, r#"{"0":1}"#).unwrap();
+    let tla = format!(
+        r#"---- MODULE M ----
+EXTENDS TLC, Json
+VARIABLE x
+rec == JsonDeserialize("{}")
+fn == "0" :> 1
+ASSUME PrintT(<<rec, fn, rec = fn, [rec EXCEPT !["0"] = 2]>>)
+Init == x = rec
+Next == UNCHANGED x
+Inv == x # fn
+====
+"#,
+        path.display()
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], backend) {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(
+                v["prints"],
+                json!([r#"<<[0 |-> 1], ("0" :> 1), TRUE, [0 |-> 2]>>"#]),
+                "{at}: {v}"
+            );
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["x"], "[0 |-> 1]", "{at}: {v}");
+            assert_eq!(v["trace"][0]["vars"]["x"], json!({"0":1}), "{at}: {v}");
+        }
     }
 }

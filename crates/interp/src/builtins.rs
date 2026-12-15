@@ -986,7 +986,7 @@ impl<'p> Machine<'p> {
         let el = self.closure_of(&args[2], env)?;
         let budget = self.budget();
         let i = &self.prog.interner;
-        let Value::Rec(fs) = &g else {
+        let Value::Rec(fs, _) = &g else {
             return Err(Fault::eval(format!(
                 "DotDiGraph: first argument {g} is not a graph record"
             )));
@@ -1281,8 +1281,7 @@ impl<'p> Machine<'p> {
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
         let a_unlisted = matches!(&a, Value::Lazy(l) if is_unlisted(l));
         let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
-        let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
-        let reducible = red(&a) || red(&b);
+        let reducible = is_reducible(&a) || is_reducible(&b);
         if !reducible
             && (a_unlisted
                 || b_unlisted
@@ -1292,9 +1291,9 @@ impl<'p> Machine<'p> {
             return Ok(Value::Lazy(LazySet::new(Lazy::Cap(a, b))));
         }
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
-        let (small, other) = if red(&a) {
+        let (small, other) = if is_reducible(&a) {
             (a, b)
-        } else if red(&b) {
+        } else if is_reducible(&b) {
             (b, a)
         } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
             (a, b)
@@ -1339,7 +1338,7 @@ impl<'p> Machine<'p> {
             return Ok(Value::Lazy(LazySet::new(Lazy::Diff(a, b))));
         }
         let written = value::unsorted_enum(&a).cloned();
-        let reducible = is_reducible(&a) || written.is_some();
+        let reducible = is_reducible(&a);
         let budget = self.budget();
         let ma = match &written {
             Some(xs) => Members::Walk(xs.clone()),

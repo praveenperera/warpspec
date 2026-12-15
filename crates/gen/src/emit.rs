@@ -2107,12 +2107,14 @@ fn cv_calls(c: &CV, o: &mut String) {
             xs.iter().for_each(|x| cv_calls(x, o));
             o.push_str("v.close(); ");
         }
-        // a record holds any function on strings, which TLC prints as pairs when a string
-        // is no name
         CV::Rec(_) | CV::Fun(_) => {
             let kv = c.graph().unwrap();
             let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-            let shape = Shape::of(&keys);
+            let shape = if matches!(c, CV::Rec(_)) {
+                Shape::Rec
+            } else {
+                Shape::of(&keys)
+            };
             write!(o, "v.open(Kind::{}); ", shape.kind()).unwrap();
             for (k, x) in &kv {
                 shape.key(k, o);
@@ -2283,7 +2285,11 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
         }
         Ty::Rec(_) | Ty::Fun(_) => {
             let kids = keys_of(t);
-            let shape = Shape::of(&kids.iter().map(|k| &k.0).collect::<Vec<_>>());
+            let shape = if matches!(t, Ty::Rec(_)) {
+                Shape::Rec
+            } else {
+                Shape::of(&kids.iter().map(|k| &k.0).collect::<Vec<_>>())
+            };
             write!(
                 o,
                 "{{ let r{l}: u64 = {raw}; v.open(Kind::{}); ",
@@ -2470,7 +2476,11 @@ fn lay_calls(lay: &Lay, l: usize, us: &mut Univs, o: &mut String) -> usize {
                 Lay::Fun(kv) => kv.iter().map(|(k, x)| (k.clone(), x)).collect(),
                 _ => unreachable!(),
             };
-            let shape = Shape::of(&kids.iter().map(|k| &k.0).collect::<Vec<_>>());
+            let shape = if matches!(lay, Lay::Rec(_)) {
+                Shape::Rec
+            } else {
+                Shape::of(&kids.iter().map(|k| &k.0).collect::<Vec<_>>())
+            };
             write!(o, "v.open(Kind::{}); ", shape.kind()).unwrap();
             let mut d = 0;
             for (k, x) in kids {
@@ -2801,9 +2811,11 @@ const DYN_VISIT: &str = r#"
                 v.close();
             }
             ArenaVal::Record(fs) => {
-                v.open(Kind::Rec);
+                let record = a.prints_as_record(fs);
+                v.open(if record { Kind::Rec } else { Kind::Fun });
                 for (n, x) in fs.iter() {
-                    v.field(gm::str_of(a, *n));
+                    let key = gm::str_of(a, *n);
+                    if record { v.field(key); } else { v.string(key); }
                     dyn_visit(x.raw(), v);
                 }
                 v.close();

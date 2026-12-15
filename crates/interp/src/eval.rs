@@ -2065,7 +2065,7 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::SetMinus, args) if args.len() == 2 => {
                 let a = self.eval(&args[0], env, cx)?;
                 let b = self.eval(&args[1], env, cx)?;
-                if !value::is_reducible(&a) && value::unsorted_enum(&a).is_none() {
+                if !value::is_reducible(&a) {
                     let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
                     return Ok(in_a && !value::member(x, &b, budget).map_err(Fault::demote_module)?);
                 }
@@ -2075,8 +2075,7 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::Intersect, args) if args.len() == 2 => {
                 let a = self.eval(&args[0], env, cx)?;
                 let b = self.eval(&args[1], env, cx)?;
-                let red = |v: &Value| value::is_reducible(v) || value::unsorted_enum(v).is_some();
-                if !red(&a) && !red(&b) {
+                if !value::is_reducible(&a) && !value::is_reducible(&b) {
                     let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
                     return Ok(in_a && value::member(x, &b, budget).map_err(Fault::demote_module)?);
                 }
@@ -3441,7 +3440,7 @@ impl<'p> Machine<'p> {
                 (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
                 )),
-                (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
+                (Value::Rec(..), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not a string, of {v}"),
                 )),
                 // TLC fails a function it holds on an interval at a key that is no integer,
@@ -3512,7 +3511,7 @@ impl<'p> Machine<'p> {
             (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, which is not an integer, of {v}"
             ))),
-            (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(format!(
+            (Value::Rec(..), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, which is not a string, of {v}"
             ))),
             (Value::Fun(_, Dom::Interval), k) if !matches!(k, Value::Int(_)) => {
@@ -4408,7 +4407,7 @@ impl Members {
                     let v = s.get(si, budget)?.normalized(budget)?;
                     rec.push((a.clone(), v));
                 }
-                Value::Rec(budget.items(rec)?)
+                Value::Rec(budget.items(rec)?, warpspec_value::RecordForm::Record)
             }
             Self::Product { sets, .. } => {
                 let plen = sets.len();
@@ -4596,7 +4595,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             v[i] = new;
             Value::Seq(budget.items(v)?, *dom)
         }
-        Value::Rec(fs) => {
+        Value::Rec(fs, form) => {
             let Value::Str(a) = k else {
                 unreachable!("a record's key is a string")
             };
@@ -4604,7 +4603,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
-            Value::Rec(budget.items(v)?)
+            Value::Rec(budget.items(v)?, *form)
         }
         Value::Fun(kv, dom) => {
             let mut v = budget.vec_of(kv)?;

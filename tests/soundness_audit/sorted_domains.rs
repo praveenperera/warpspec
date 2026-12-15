@@ -11,22 +11,13 @@ use crate::support::{
 
 #[test]
 fn a_mixed_kind_set_enumeration_stops_every_compiled_run_as_tlc_does() {
-    // tier 0 declines to rank the sort error, so every run gives the compiled tier's answer
-    let declined = |want| Expect {
-        tier0: Tlc::Refused,
-        compiled: want,
-        compact: want,
-    };
     for module in ["SortFalsePass", "SortFalsePassExists", "SortDisagrees"] {
-        assert_every_run(module, &[], &declined(Tlc::Evaluation));
+        assert_every_run(module, &[], &Expect::everywhere(Tlc::Evaluation));
         assert_promoted(module, &Tlc::Evaluation);
     }
     let late = [json!({"x": 0, "s": "a"}), json!({"x": 1, "s": "a"})];
-    assert_every_run(
-        "SortFalsePassLate",
-        &[],
-        &declined(Tlc::InvEvaluation(&late)),
-    );
+    let want = Tlc::InvReplay(76, &late, (2, 0));
+    assert_every_run("SortFalsePassLate", &[], &Expect::everywhere(want));
     // promoted before tier 0 searches, under each storage
     let spill = tempfile::tempdir().expect("a spill directory");
     let spill = spill.path().join("spill");
@@ -49,7 +40,7 @@ fn a_mixed_kind_set_enumeration_stops_every_compiled_run_as_tlc_does() {
             &format!("SortFalsePassLate promoted {storage:?}"),
             code,
             v,
-            &Tlc::InvEvaluation(&late),
+            &want,
         );
     }
 }

@@ -143,7 +143,7 @@ impl Reachable<'_> {
                 }
                 Ok(())
             }
-            Value::Rec(fs) => {
+            Value::Rec(fs, _) => {
                 if self.first_items(fs)? {
                     self.values(fs.iter().map(|(_, v)| v))?;
                 }
