@@ -448,8 +448,8 @@ set -e
 inputs=_scratch/release-inputs
 mkdir -p "$inputs/fuzz"
 cargo xtask release-evidence "$inputs" --run tlc-suite
-for family in random override symmetry hostile-text multiplicity runtime-set-tuple \
-  lazy-function infinite-compare subseq temporal tlcget-key runtime-class-set \
+for family in random override module-overrides symmetry hostile-text multiplicity runtime-set-tuple \
+  lazy-function infinite-compare subseq temporal tlcget-key set-quantifier runtime-class-set \
   continued-deadlock community-io statement-cache mixed-failures simulation-order
 do
   cargo xtask release-evidence "$inputs/fuzz" --run "$family"
@@ -468,6 +468,11 @@ cargo xtask verify release-record generate --version 0.5.0 --commit "$(git rev-p
 cargo xtask verify release-record verify release-record.json --version 0.5.0 \
   --commit "$(git rev-parse HEAD)" --previous-commit "$previous_sha" --archives-dir dist
 ```
+
+To repeat a fuzz campaign, add `--seed` to its capture command, for example
+`cargo xtask release-evidence "$inputs/fuzz" --run temporal --seed 1797294272814469051`.
+Use a fresh output directory. Only fuzz templates accept a seed. Without it,
+`fuzz diff` chooses a seed as usual.
 
 The collector checks the exact test list of each audit shard. It builds the previous
 stable release and candidate from Git archives and runs every exhaustive Examples model
