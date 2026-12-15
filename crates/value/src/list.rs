@@ -538,6 +538,7 @@ impl Hasher for Prehashed {
 
 enum EntryOrder {
     Unbuilt,
+    Normalized,
     Unsortable(crate::DeferredFault),
     Insertion {
         slots: Vec<usize>,
@@ -598,8 +599,18 @@ impl<T> List<T> {
     pub(crate) fn tracks_order(&self) -> bool {
         matches!(
             self.header().order.get().map(Box::as_ref),
-            Some(EntryOrder::Insertion { .. })
+            Some(EntryOrder::Insertion { .. } | EntryOrder::Normalized)
         )
+    }
+
+    pub(crate) fn retain_normalized_order(&self) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Normalized))
+                .is_ok()
+        );
     }
 
     pub(crate) fn insertion_order(&self) -> Option<&[usize]> {

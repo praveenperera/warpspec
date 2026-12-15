@@ -388,6 +388,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                     Lazy::Any => buf.push(LAZY_ANY),
                     Lazy::Perms(s) => {
                         buf.push(LAZY_PERMS);
+                        buf.push(u8::from(l.permutation_listing().is_some_and(Listed::known)));
                         encode_value(buf, s, base_ranked, fresh);
                     }
                     Lazy::Nat => buf.push(LAZY_NAT),
@@ -762,9 +763,16 @@ impl<'a> WireReader<'a> {
             TAG_LAZY_OTHER => {
                 let lazy = match self.u8() {
                     LAZY_ANY => Lazy::Any,
-                    LAZY_PERMS => Lazy::Perms(
-                        self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
-                    ),
+                    LAZY_PERMS => {
+                        let known = self.u8() != 0;
+                        let base =
+                            self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        let p = LazySet::new(Lazy::Perms(base));
+                        if known {
+                            p.permutation_listing().expect("permutation listing").set();
+                        }
+                        return Ok(Value::Lazy(p));
+                    }
                     LAZY_NAT => Lazy::Nat,
                     LAZY_INT => Lazy::Int,
                     LAZY_STRINGS => Lazy::Strings,
@@ -1285,8 +1293,8 @@ fn skip_value(r: &mut WireReader<'_>) {
         }
         TAG_LAZY_OTHER => match r.u8() {
             LAZY_ANY | LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
-            LAZY_SUBSET | LAZY_SEQ | LAZY_PERMS => skip_value(r),
-            LAZY_UNION => {
+            LAZY_SUBSET | LAZY_SEQ => skip_value(r),
+            LAZY_UNION | LAZY_PERMS => {
                 r.u8();
                 skip_value(r);
             }
@@ -3751,10 +3759,11 @@ mod tests {
     #[test]
     fn wire_preserves_symbolic_sets_and_union_listing() {
         for known in [false, true] {
-            let v = Value::Lazy(LazySet::union(
-                Value::Lazy(Lazy::Perms(Value::Lazy(Lazy::Any.into())).into()),
-                Listed::of(known),
-            ));
+            let permutations = LazySet::new(Lazy::Perms(Value::Lazy(Lazy::Any.into())));
+            if known {
+                permutations.permutation_listing().unwrap().set();
+            }
+            let v = Value::Lazy(LazySet::union(Value::Lazy(permutations), Listed::of(known)));
             let mut buf = Vec::new();
             let mut fresh = false;
             encode_value(&mut buf, &v, 0, &mut fresh);
@@ -3764,6 +3773,10 @@ mod tests {
             assert_eq!(decoded, v);
             let Value::Lazy(l) = decoded else { panic!() };
             assert_eq!(l.union_listing().unwrap().known(), known);
+            let Lazy::Union(Value::Lazy(p)) = &*l else {
+                panic!()
+            };
+            assert_eq!(p.permutation_listing().unwrap().known(), known);
             buf.push(TAG_TRUE);
             let mut reader = WireReader::new(&buf);
             skip_value(&mut reader);

@@ -41,6 +41,37 @@ pub(crate) fn permutations(set: &Value, sequences: bool, b: Budget<'_>) -> R<Val
     Ok(Value::set_sorted(b.items(out)?))
 }
 
+// a normalized SetEnumValue searches the lexicographic permutation at each
+// midpoint. Unrank just that function instead of allocating n! functions
+pub(crate) fn search_permutations(x: &Value, base: &Value, b: Budget<'_>) -> R<bool> {
+    let domain = base.members(b)?;
+    let n = domain.len();
+    let count = (1..=n)
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| Fault::unsupported("permutation count exceeds the address space"))?;
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut rank = mid;
+        let mut block = count;
+        let mut available = b.vec_of(&domain)?;
+        let mut graph = b.vec(n)?;
+        for key in domain.iter() {
+            b.tick()?;
+            block /= available.len();
+            graph.push((key.clone(), available.remove(rank / block)));
+            rank %= block;
+        }
+        let f = fun_sorted(graph, Dom::Listed, b)?;
+        match crate::cmp(x, &f, b)? {
+            std::cmp::Ordering::Less => hi = mid,
+            std::cmp::Ordering::Greater => lo = mid + 1,
+            std::cmp::Ordering::Equal => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn is_permutation(
     candidate: &Value,
     kv: Vec<(Value, Value)>,
@@ -54,7 +85,7 @@ pub(crate) fn is_permutation(
     for ((key, _), expected) in kv.iter().zip(domain.iter()) {
         b.tick()?;
         candidate.check_interval_key(expected, crate::val::IntervalCheck::Equality, b)?;
-        if !eq(key, expected, b)? {
+        if !eq(expected, key, b)? {
             return Ok(false);
         }
     }
@@ -64,7 +95,7 @@ pub(crate) fn is_permutation(
     'entry: for (_, v) in kv {
         for (taken, candidate) in used.iter_mut().zip(domain.iter()) {
             b.tick()?;
-            if !*taken && eq(&v, candidate, b)? {
+            if !*taken && eq(candidate, &v, b)? {
                 *taken = true;
                 continue 'entry;
             }
@@ -131,9 +162,10 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
     // a listed prefix and a compatible singleton need only one allocation
     if matches!(a, Value::Set(_))
         && let [x] = &right[..]
-        && crate::val::concrete_with(x, &left, b)?
+        && crate::val::concrete(x)
+        && left.iter().all(crate::val::concrete)
     {
-        let Err(at) = left.binary_search(x) else {
+        let Err(at) = crate::val::search(x, &left, b).map_err(Fault::demote_module)? else {
             return Ok(a);
         };
         b.check_set_size(left.len() as u64 + 1)?;
@@ -512,51 +544,93 @@ impl Bitwise {
     }
 }
 
-/// Functions!IsInjective compares the images, including fields of record sets
-pub fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
-    let index_order = matches!(v, Value::Seq(_, Dom::Tuple | Dom::Interval));
-    let function = v.to_fcn_rcd(budget)?;
-    let values: Vec<&Value> = match function.as_ref().unwrap_or(v) {
-        Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
-        Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
-        Value::Lazy(l) => match &**l {
-            Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),
-            _ => {
-                return Err(Fault::unsupported(format!(
-                    "Functions!IsInjective of the set {v}, which TLC's Java fails on"
-                )));
+// Arrays.sort starts with a natural run, then binary-inserts the remaining
+// elements of a short array. An incoming lambda can fail only as receiver
+fn sort_images<T>(values: &mut [T], image: impl Fn(&T) -> &Value, b: Budget<'_>) -> R<()> {
+    if values.len() < 2 {
+        return Ok(());
+    }
+    let compare = |a: &T, c: &T| {
+        b.tick()?;
+        crate::cmp(image(a), image(c), b)
+    };
+    let descending = compare(&values[1], &values[0])?.is_lt();
+    let mut end = 2;
+    while end < values.len() && compare(&values[end], &values[end - 1])?.is_lt() == descending {
+        end += 1;
+    }
+    if descending {
+        values[..end].reverse();
+    }
+    if end == values.len() {
+        return Ok(());
+    }
+    if values.len() >= 32 {
+        if !values.iter().all(|x| crate::val::concrete(image(x))) {
+            return Err(Fault::unsupported(
+                "sorting multiple Java runs of deferred function images",
+            ));
+        }
+        return crate::try_sort_by(values, b, compare);
+    }
+    for at in end..values.len() {
+        let (mut lo, mut hi) = (0, at);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if compare(&values[at], &values[mid])?.is_lt() {
+                hi = mid
+            } else {
+                lo = mid + 1
             }
-        },
+        }
+        values[lo..=at].rotate_right(1);
+    }
+    Ok(())
+}
+
+/// Functions!IsInjective sorts only a private tuple conversion
+pub fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
+    let function = v.to_fcn_rcd(budget)?;
+    let f = function.as_ref().unwrap_or(v);
+    if let Value::Seq(xs, _) = f
+        && !matches!(v, Value::Seq(_, Dom::Tuple | Dom::Interval))
+    {
+        let mut values = budget.vec_of(xs)?;
+        sort_images(&mut values, |x| x, budget)?;
+        for pair in values.windows(2) {
+            budget.tick()?;
+            if eq(&pair[0], &pair[1], budget)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let values = match f {
+        Value::Seq(xs, _) => budget.collect(xs.iter())?,
+        Value::Rec(fs, _) => budget.collect(fs.snapshot_iter().map(|(_, x)| x))?,
+        Value::Fun(kv, _) => budget.collect(kv.snapshot_iter().map(|(_, x)| x))?,
+        Value::Lazy(l) if let Lazy::RecSet(fs) = &**l => {
+            budget.collect(fs.iter().map(|(_, s)| s))?
+        }
         _ => {
-            return Err(Fault::unsupported(format!(
-                "Functions!IsInjective of {v}, which is not a function and which TLC's Java fails on"
-            )));
+            return Err(argument(
+                Position::Only,
+                "IsInjective",
+                "function",
+                v,
+                budget,
+            ));
         }
     };
-    // Functions uses index order for tuples and one-based intervals. Other conversions
-    // can sort a copy first, so a comparison fault may be unreachable in Java
-    let mut injective = true;
     for (i, a) in values.iter().enumerate() {
         for b in &values[i + 1..] {
-            // the pairs grow as the square of the length, so a long tuple must still see the
-            // deadline and cancellation
             budget.tick()?;
-            match eq(a, b, budget) {
-                Ok(true) if index_order => return Ok(false),
-                Ok(true) => injective = false,
-                Ok(false) => {}
-                Err(e) if !index_order && e.is_tlc_error() => {
-                    return Err(Fault::unsupported(format!(
-                        "Functions!IsInjective over values TLC's Java may compare in another order: {}",
-                        e.message()
-                    )));
-                }
-                Err(e) => return Err(e),
+            if eq(a, b, budget)? {
+                return Ok(false);
             }
         }
     }
-    Ok(injective)
+    Ok(true)
 }
 
 /// The three operator arguments to CausalOrder
@@ -619,13 +693,13 @@ pub fn causal_order(
         let host = match host_of(&hosts, &id) {
             Some(h) => h,
             None => {
-                hosts.push(id.clone());
+                budget.push(&mut hosts, id.clone())?;
                 hosts.len() - 1
             }
         };
         let mut known = Vec::new();
         for d in dom.members(budget)?.iter() {
-            known.push((d.clone(), time_of(&vc, d)?));
+            budget.push(&mut known, (d.clone(), time_of(&vc, d)?))?;
         }
         lines.push(Line {
             host,
@@ -642,7 +716,7 @@ pub fn causal_order(
                     "with a clock naming {d}, which logged no line, where the Java fails"
                 )));
             };
-            line.clock.push((h, t));
+            budget.push(&mut line.clock, (h, t))?;
         }
     }
     let keys = budget.try_collect(hosts.iter().map(clock_key))?;
@@ -754,12 +828,12 @@ pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
         .ok_or_else(|| argument(Position::Only, "AntiFunction", "functions", f, b))?;
     // stable sorting keeps the first preimage in domain order for each image
     let mut inverse = b.collect(entries.into_iter().map(|(k, v)| (v, k)))?;
-    crate::try_sort_by(&mut inverse, b, |a, c| crate::cmp(&a.0, &c.0, b))?;
+    sort_images(&mut inverse, |x| &x.0, b)?;
     let mut out: Vec<(Value, Value)> = b.vec(inverse.len())?;
     for (image, key) in inverse {
         b.tick()?;
         if let Some((prior, _)) = out.last()
-            && eq(prior, &image, b)?
+            && eq(&image, prior, b)?
         {
             continue;
         }

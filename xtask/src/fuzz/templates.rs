@@ -1417,6 +1417,45 @@ const LAZY_ERRORS: [&str; 3] = ["(1 :> 1)[2]", "CHOOSE y \\in {} : TRUE", "<<>>[
 /// `DOMAIN` and operator arguments that TLC never forces (#457), beside ones it does
 fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["lazy_function"]);
+    if rng.chance(1, 12) {
+        features.insert("unlisted_membership");
+        let predicate = rng.pick(&[
+            r"\E S \in {{SUBSET Nat}} : m1 \in S",
+            r"\E S \in {{UNION {Nat}}} : m1 \in S",
+            r"\E S \in {{{SUBSET Nat}}} : {m1} \in S",
+            r"m1 \in {SUBSET Nat : i \in {1}}",
+            r"m1 \in ({SUBSET Nat} \cup {})",
+            r"m1 \in UNION {{SUBSET Nat}}",
+            r"\E S \in {{m1, m2}} : F \in S",
+            r"\E S \in {{m1}} : F \in S",
+            r"\E S \in {{<<1, m1>>, <<1, m2>>}} : <<1, F>> \in S",
+            r"m1 \in ({m1, m2} \cup {F})",
+            r"F \in ({m1} \cup {m2})",
+            r"F \in UNION {{m1}, {m2}}",
+            r"F \in Range(<<m1, m2>>)",
+            r"<<F>> \in AllSubSeqs(<<m1>>)",
+            r"LET S == {m1,m2} IN (F \in S) \/ (F \in S)",
+            r"AntiFunction(<<m1, F>>)[m1] = 1",
+            r"~((F :> m1) \in Permutations({m1}))",
+            r"~(((m1 :> F) @@ (m2 :> m1)) \in Permutations({m1, m2}))",
+            r"IsInjective((1 :> m1) @@ (2 :> F))",
+        ]);
+        return TextSpec {
+            module: format!(
+                r"---- MODULE {MODULE} ----
+EXTENDS Naturals, FiniteSets, TLC, Functions, SequencesExt
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = IF ({predicate}) THEN 1 ELSE 2
+====
+"
+            ),
+            cfg: cfg(&["m1 = m1".into(), "m2 = m2".into()], &[], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 8) {
         features.insert("lambda_sort");
         let first = rng.chance(1, 2);
@@ -2945,6 +2984,7 @@ mod tests {
                     "lazy_apply",
                     "lambda_sort",
                     "asymmetric_literal",
+                    "unlisted_membership",
                     "forced_late",
                     "guarded_div",
                     "domain",

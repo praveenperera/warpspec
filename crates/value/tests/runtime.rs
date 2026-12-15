@@ -2108,6 +2108,7 @@ fn sorted_search_forces_the_incoming_function_before_a_model_value() {
     let i = Interner::with_order(["m1", "m2"].map(String::from));
     let m1 = Value::Model(i.atom("m1"));
     let x = set(vec![m1.clone(), Value::Model(i.atom("m2"))]);
+    stdlib::cardinality(&x, B).unwrap();
     let functions = Functions(Vec::new());
     let b = B.with_eval(&functions);
     let f = Value::LazyFun(LazyFunId(4));
@@ -2161,4 +2162,119 @@ fn nested_model_types_and_unlisted_functions_keep_tlc_comparisons() {
     assert_eq!(later.normalization(), Normalization::Insertion);
     assert_eq!(stdlib::cardinality(&s, B).unwrap(), Int(1));
     assert_eq!(later.normalization(), Normalization::Normalized);
+}
+
+#[test]
+fn model_membership_changes_only_after_listing() {
+    let i = Interner::with_order(["m1", "m2"].map(String::from));
+    let models = [Value::Model(i.atom("m1")), Value::Model(i.atom("m2"))];
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    let f = Value::LazyFun(LazyFunId(4));
+    let singles = models.clone().map(|m| set(vec![m]));
+    for s in [
+        set(models.to_vec()),
+        stdlib::range(&tuple(models.to_vec()), b).unwrap(),
+        stdlib::cup(singles[0].clone(), singles[1].clone(), b).unwrap(),
+        stdlib::union(set(singles.to_vec()), b).unwrap(),
+    ] {
+        assert!(!member(&f, &s, b).unwrap());
+        assert_eq!(stdlib::cardinality(&s, b).unwrap(), Int(2));
+        assert!(member(&f, &s, b).is_err());
+    }
+    let subseqs = stdlib::all_sub_seqs(&tuple(vec![models[0].clone()]), b).unwrap();
+    assert!(!member(&tuple(vec![f]), &subseqs, b).unwrap());
+}
+
+#[test]
+fn permutation_aliases_switch_to_search_on_cardinality() {
+    let i = Interner::with_order(["m1", "m2"].map(String::from));
+    let m = Value::Model(i.atom("m1"));
+    let n = Value::Model(i.atom("m2"));
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    let f = Value::LazyFun(LazyFunId(4));
+    for (base, entries, count) in [
+        (set(vec![m.clone()]), vec![(f.clone(), m.clone())], 1),
+        (
+            set(vec![m.clone(), n.clone()]),
+            vec![(m.clone(), f.clone()), (n, m.clone())],
+            2,
+        ),
+    ] {
+        let candidate = Value::insertion_function(entries, b).unwrap();
+        let perms = lazy(Lazy::Perms(base));
+        let held = set(vec![perms.clone()]).members(b).unwrap()[0].clone();
+        assert!(!member(&candidate, &held, b).unwrap());
+        assert_eq!(stdlib::cardinality(&held, b).unwrap(), Int(count));
+        for alias in [&perms, &held] {
+            assert_eq!(alias.normalization(), Normalization::Normalized);
+            assert!(matches!(member(&candidate, alias, b), Err(Fault::Eval(_))));
+        }
+    }
+}
+
+#[test]
+fn java_image_sort_compares_the_incoming_lambda_first() {
+    let functions = Functions(Vec::new());
+    let b = B.with_eval(&functions);
+    let m = Value::Model(Interner::default().atom("m1"));
+    let f = Value::LazyFun(LazyFunId(4));
+    let images = Items::small(vec![m.clone(), f.clone()]);
+    let t = Value::tuple(images.clone());
+    assert!(stdlib::is_injective(&t, b).unwrap());
+    assert!(matches!(stdlib::anti_function(&t, b), Err(Fault::Eval(_))));
+    assert!(matches!(
+        stdlib::is_injective(&Value::Seq(images, Dom::Listed), b),
+        Err(Fault::Eval(_))
+    ));
+    assert!(matches!(
+        Value::fun(vec![(m, Int(1)), (f, Int(2))], Dom::Listed, b),
+        Err(Fault::MaybeEval(_))
+    ));
+}
+
+#[test]
+fn fingerprint_rebuild_preserves_known_record_order() {
+    let i = Interner::with_order(["a", "b"].map(String::from));
+    let record = Value::insertion_record(
+        vec![
+            (i.atom("b"), Int(2)),
+            (i.atom("a"), lazy(Lazy::Perms(set(vec![Int(1)])))),
+        ],
+        B,
+    )
+    .unwrap()
+    .normalized_for_fingerprint(B)
+    .unwrap();
+    let functions = Functions(vec![record]);
+    assert_eq!(
+        Value::LazyFun(LazyFunId(0))
+            .to_tla_string(B.with_eval(&functions))
+            .unwrap(),
+        "[a |-> {<<1>>}, b |-> 2]"
+    );
+}
+
+#[test]
+fn varying_shapes_sort_without_losing_clash_order() {
+    let i = Interner::with_order(["a", "b"].map(String::from));
+    let one = Value::rec(vec![(i.atom("a"), Int(1))], B).unwrap();
+    let two = Value::rec(vec![(i.atom("a"), Int(2)), (i.atom("b"), Int(0))], B).unwrap();
+    let other = Value::rec(vec![(i.atom("b"), Int(3))], B).unwrap();
+    let records = set(vec![two.clone(), other.clone(), one.clone(), two.clone()]);
+    assert_eq!(
+        records.members(B).unwrap().as_ref(),
+        &[one.clone(), other, two]
+    );
+    let bad = Value::rec(vec![(i.atom("a"), Value::Str(i.atom("a")))], B).unwrap();
+    let clash = set(vec![one.clone(), bad.clone()]);
+    assert_eq!(
+        warpspec_value::unsorted_enum(&clash).unwrap().as_ref(),
+        &[one.clone(), bad.clone()]
+    );
+    assert_eq!(
+        clash.members(B).err().unwrap().message(),
+        cmp(&bad, &one, B).unwrap_err().message()
+    );
 }

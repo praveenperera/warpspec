@@ -82,20 +82,18 @@ the right operand. A symbolic permutation set has TLC's enumeration
 class before its items are stored. Use `Value::members` to obtain those
 items when `set_enum_items` returns `None`.
 
-Sets of compatible scalars and normalized compound values use a stable
-sort after a linear check for a common shape. This check includes nested
-values, function domains and model types. The first equal member keeps
-its original domain form. Binary search compares the incoming value
-with the stored member, which can force a lazy function.
-Other sets follow TLC's binary insertion order. Each incoming
-member compares itself with the midpoint of the sorted prefix. The first
-equal comparison discards the duplicate. This order matters when only
-one side of a comparison forces a lazy function. Cardinality forces any
-comparison that a set literal deferred.
+Concrete values can have different tuple lengths, record fields or
+function domains. A linear scan checks their order. If necessary, a
+stable sort orders indices so the first equal member keeps its domain
+form. If a comparison fails, the original order remains available for
+TLC's binary insertion algorithm.
 
-A literal stays in written order when a comparison can fail in one
-direction or change a member's iteration order. Membership scans that order until a successful listing
-shares the sorted members with all references to the same literal.
+Literals with untyped model values, lazy values or unnormalized members
+keep their written order, including inside tuples and records. Membership
+asks each stored member whether it equals the incoming value. After
+Cardinality or fingerprinting lists the set, binary search asks the
+incoming value to compare itself with the stored member. This change
+can force a lazy function. Permutations share this state across aliases.
 Worker messages preserve both orders. Fingerprinting also forces the
 members themselves. BagToSet checks deferred key errors and normalizes
 keys it compares without changing the bag's iteration order.

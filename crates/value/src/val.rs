@@ -133,7 +133,6 @@ pub struct Budget<'a> {
 enum Comparison {
     Tlc,
     Storage,
-    LiteralProbe,
 }
 
 #[derive(Clone, Copy)]
@@ -187,14 +186,7 @@ impl<'a> Budget<'a> {
     fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
             Comparison::Tlc => v.normalize_order(),
-            Comparison::LiteralProbe if v.normalization() == crate::Normalization::Insertion => {
-                Err(Fault::maybe_eval(
-                    "comparing a function would normalize its domain",
-                ))
-            }
-            Comparison::Storage | Comparison::LiteralProbe => {
-                v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault()))
-            }
+            Comparison::Storage => v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault())),
         }
     }
 
@@ -212,10 +204,6 @@ impl<'a> Budget<'a> {
 
     /// The evaluator callback, or `Unsupported` outside evaluation
     pub fn lazy_eval(&self) -> R<&'a dyn LazyEval> {
-        // probing a literal must never execute a function body or filter predicate
-        if matches!(self.comparison, Comparison::LiteralProbe) {
-            return Err(Fault::maybe_eval("comparing a deferred set member"));
-        }
         self.eval.ok_or_else(|| {
             Fault::unsupported("evaluating an opaque lazy value outside the interpreter")
         })
@@ -672,6 +660,7 @@ struct LazyObject {
 enum ListingState {
     None,
     Union(Listed),
+    Permutations(Listed),
     Literal(Rc<OnceCell<Items<Value>>>),
 }
 
@@ -687,6 +676,7 @@ impl LazySet {
         };
         let listing = match set {
             Lazy::Union(_) => ListingState::Union(Listed::default()),
+            Lazy::Perms(_) => ListingState::Permutations(Listed::default()),
             Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
                 ListingState::Literal(Rc::default())
             }
@@ -737,6 +727,25 @@ impl LazySet {
         match (&**self, &self.0.listing) {
             (Lazy::Cup(_, _, listed), _) | (_, ListingState::Union(listed)) => Some(listed),
             _ => None,
+        }
+    }
+
+    /// Shared normalization state of a symbolic permutation enumeration
+    pub fn permutation_listing(&self) -> Option<&Listed> {
+        if let Lazy::Held(_, Value::Lazy(base)) = &**self {
+            return base.permutation_listing();
+        }
+        match &self.0.listing {
+            ListingState::Permutations(listed) => Some(listed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn list_permutations(&self, b: Budget<'_>) {
+        if matches!(b.comparison, Comparison::Tlc)
+            && let Some(listed) = self.permutation_listing()
+        {
+            listed.set();
         }
     }
 
@@ -1085,36 +1094,10 @@ impl Value {
         if matches!(xs.as_slice(), [x] if x.is_fcn()) {
             return Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum));
         }
-        if xs.len() < 2 {
-            return Ok(Self::Set(budget.items(xs)?));
-        }
         if sort_concrete(&mut xs, budget)? {
-            return Ok(Self::Set(budget.items(xs)?));
-        }
-        if xs
-            .iter()
-            .any(|x| x.normalization() == crate::Normalization::Insertion)
-        {
-            return Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum));
-        }
-        let mut sorted = budget.vec_of(&xs)?;
-        let probe_budget = Budget {
-            comparison: Comparison::LiteralProbe,
-            ..storage
-        };
-        let probe = sort_dedup_by(&mut sorted, probe_budget, |a, b| {
-            let order = cmp(a, b, probe_budget)?;
-            if cmp(b, a, probe_budget)? != order.reverse() {
-                return Err(Fault::maybe_eval("asymmetric set comparison"));
-            }
-            Ok(order)
-        });
-        match unsorted(probe, "a set") {
-            Ok(()) => Ok(Self::Set(budget.items(sorted)?)),
-            Err(Fault::MaybeEval(_)) => {
-                Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum))
-            }
-            Err(f) => Err(f),
+            Ok(Self::Set(budget.items(xs)?))
+        } else {
+            Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum))
         }
     }
 
@@ -1156,7 +1139,13 @@ impl Value {
             normalize_in_place(v, budget)?;
         }
         unsorted(
-            try_sort_by(&mut kv, budget, |a, b| cmp(&a.0, &b.0, budget)),
+            try_sort_by(&mut kv, budget, |a, b| {
+                let order = cmp(&a.0, &b.0, budget)?;
+                if cmp(&b.0, &a.0, budget)? != order.reverse() {
+                    return Err(Fault::unsupported("inconsistent function key order"));
+                }
+                Ok(order)
+            }),
             "a function's keys",
         )?;
         fun_sorted(kv, dom, budget)
@@ -1392,6 +1381,17 @@ impl Value {
             Value::LazyFun(id) => return budget.lazy_eval()?.fun_materialize(*id)?.graph(budget),
             _ => return Ok(None),
         }))
+    }
+
+    // comparisons have already checked the domain fault, so explicit keys
+    // can be borrowed even during the many comparisons of a set sort
+    fn comparison_graph(&self, b: Budget<'_>) -> R<std::borrow::Cow<'_, [(Value, Value)]>> {
+        match self {
+            Self::Fun(kv, _) => Ok(std::borrow::Cow::Borrowed(kv)),
+            _ => Ok(std::borrow::Cow::Owned(
+                self.graph(b)?.expect("function graph"),
+            )),
+        }
     }
 
     /// `f[k]`, or None when `k` is not in the domain; an error where TLC cannot compare `k`
@@ -2165,10 +2165,46 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
         budget.compare_function(a)?;
         budget.compare_function(b)?
     }
+    cmp_prepared(a, b, budget)
+}
+
+// concrete sorts have already checked every domain. Keep the common paths
+// small so comparisons can skip repeated normalization checks
+#[inline]
+fn cmp_prepared(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
         (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
+        (Value::Seq(x, _), Value::Seq(y, _)) => match x.len().cmp(&y.len()) {
+            Ordering::Equal => cmp_list(x, y, budget),
+            o => Ok(o),
+        },
+        (Value::Rec(x, _), Value::Rec(y, _)) => {
+            match x.len().cmp(&y.len()) {
+                Ordering::Equal => {}
+                o => return Ok(o),
+            }
+            for ((p, _), (q, _)) in x.iter().zip(y.iter()) {
+                match p.cmp(q) {
+                    Ordering::Equal => {}
+                    o => return Ok(o),
+                }
+            }
+            for ((_, p), (_, q)) in x.iter().zip(y.iter()) {
+                match cmp(p, q, budget)? {
+                    Ordering::Equal => {}
+                    o => return Ok(o),
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        _ => cmp_other(a, b, budget),
+    }
+}
+
+fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
+    match (a, b) {
         (Value::Model(x), Value::Model(y)) => {
             if x == y {
                 return Ok(Ordering::Equal);
@@ -2262,45 +2298,19 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 o => Ok(o),
             }
         }
-        (Value::Seq(x, _), Value::Seq(y, _)) => match x.len().cmp(&y.len()) {
-            Ordering::Equal => cmp_list(x, y, budget),
-            o => Ok(o),
-        },
-        (Value::Rec(x, _), Value::Rec(y, _)) => {
-            match x.len().cmp(&y.len()) {
-                Ordering::Equal => {}
-                o => return Ok(o),
-            }
-            for ((p, _), (q, _)) in x.iter().zip(y.iter()) {
-                match p.cmp(q) {
-                    Ordering::Equal => {}
-                    o => return Ok(o),
-                }
-            }
-            for ((_, p), (_, q)) in x.iter().zip(y.iter()) {
-                match cmp(p, q, budget)? {
-                    Ordering::Equal => {}
-                    o => return Ok(o),
-                }
-            }
-            Ok(Ordering::Equal)
-        }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             cmp(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
             mixed(a, b)?;
-            let (g, h) = (
-                a.graph(budget)?.unwrap_or_default(),
-                b.graph(budget)?.unwrap_or_default(),
-            );
+            let (g, h) = (a.comparison_graph(budget)?, b.comparison_graph(budget)?);
             // TLC's `FcnRcdValue.compareTo` compares cardinality before inspecting domains
             match g.len().cmp(&h.len()) {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
-            for ((p, _), (q, _)) in g.iter().zip(&h) {
+            for ((p, _), (q, _)) in g.iter().zip(h.iter()) {
                 budget.tick()?;
                 a.check_interval_key(q, IntervalCheck::Left, budget)?;
                 b.check_interval_key(p, IntervalCheck::Right, budget)?;
@@ -2309,7 +2319,7 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                     o => return Ok(o),
                 }
             }
-            for ((_, p), (_, q)) in g.iter().zip(&h) {
+            for ((_, p), (_, q)) in g.iter().zip(h.iter()) {
                 budget.tick()?;
                 match cmp(p, q, budget)? {
                     Ordering::Equal => {}
@@ -2482,14 +2492,11 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         }
         _ if a.is_fcn() && b.is_fcn() => {
             mixed(a, b)?;
-            let (g, h) = (
-                a.graph(budget)?.unwrap_or_default(),
-                b.graph(budget)?.unwrap_or_default(),
-            );
+            let (g, h) = (a.comparison_graph(budget)?, b.comparison_graph(budget)?);
             if g.len() != h.len() {
                 return Ok(false);
             }
-            for ((p, _), (q, _)) in g.iter().zip(&h) {
+            for ((p, _), (q, _)) in g.iter().zip(h.iter()) {
                 budget.tick()?;
                 a.check_interval_key(q, IntervalCheck::Equality, budget)?;
                 b.check_interval_key(p, IntervalCheck::Equality, budget)?;
@@ -2497,7 +2504,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
                     return Ok(false);
                 }
             }
-            for ((_, p), (_, q)) in g.iter().zip(&h) {
+            for ((_, p), (_, q)) in g.iter().zip(h.iter()) {
                 budget.tick()?;
                 if !eq(p, q, budget)? {
                     return Ok(false);
@@ -3174,7 +3181,13 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
     };
     match &**l {
         Lazy::Any => Err(Fault::eval("ANY has no size")),
-        Lazy::Perms(_) => lazy_len(l, budget)?.filter(|n| *n <= MAX).ok_or_else(over),
+        Lazy::Perms(_) => {
+            let n = lazy_len(l, budget)?
+                .filter(|n| *n <= MAX)
+                .ok_or_else(over)?;
+            l.list_permutations(budget);
+            Ok(n)
+        }
         Lazy::Interval(a, b) => {
             let n = interval_len(*a, *b);
             if n > MAX {
@@ -3199,7 +3212,10 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => Ok(v.members(budget)?.len() as u64),
         // TLC normalizes the set to size it, which -maxSetSize bounds
         Lazy::Unreduced(..) => Ok(materialize(l, budget)?.members(budget)?.len() as u64),
-        Lazy::Held(xs, _) => Ok(xs.len() as u64),
+        Lazy::Held(xs, _) => {
+            l.list_permutations(budget);
+            Ok(xs.len() as u64)
+        }
         Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Err(Fault::eval(format!(
             "Attempted to compute the number of elements in the overridden value {v}."
@@ -3529,14 +3545,6 @@ pub fn sort_dedup_with(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<()> {
     if sort_concrete(xs, budget)? {
         return Ok(());
     }
-    sort_dedup_by(xs, budget, |a, b| cmp(a, b, budget))
-}
-
-fn sort_dedup_by(
-    xs: &mut Vec<Value>,
-    budget: Budget<'_>,
-    compare: impl Fn(&Value, &Value) -> R<Ordering>,
-) -> R<()> {
     // compareTo may force only its receiver. Both the midpoint and the first
     // equal comparison are observable, so a general sort followed by equals is unsafe
     let mut placed = 0;
@@ -3545,7 +3553,7 @@ fn sort_dedup_by(
         while lo < hi {
             budget.tick()?;
             let mid = lo + (hi - lo) / 2;
-            match compare(&xs[read], &xs[mid])? {
+            match cmp(&xs[read], &xs[mid], budget)? {
                 Ordering::Less => hi = mid,
                 Ordering::Greater => lo = mid + 1,
                 Ordering::Equal => continue 'incoming,
@@ -3560,62 +3568,55 @@ fn sort_dedup_by(
     Ok(())
 }
 
-// a common shape proves every pair compares in structural order without forcing
-// either operand. Pairwise comparability with one untyped model value would not
-// suffice: two typed values could still clash with each other
-fn same_concrete_shape(a: &Value, b: &Value) -> bool {
-    use crate::Normalization::Normalized;
-    match (a, b) {
-        (Value::Int(_), Value::Int(_))
-        | (Value::Bool(_), Value::Bool(_))
-        | (Value::Str(_), Value::Str(_)) => true,
-        (Value::Model(x), Value::Model(y)) => model_type(x) == model_type(y),
-        (Value::Seq(x, _), Value::Seq(y, _)) | (Value::Set(x), Value::Set(y)) => {
-            x.len() == y.len()
-                && a.normalization() == Normalized
-                && b.normalization() == Normalized
-                && x.iter()
-                    .zip(y.iter())
-                    .all(|(p, q)| same_concrete_shape(p, q))
-        }
-        (Value::Rec(x, _), Value::Rec(y, _)) => {
-            x.len() == y.len()
-                && a.normalization() == Normalized
-                && b.normalization() == Normalized
-                && x.iter()
-                    .zip(y.iter())
-                    .all(|((k, p), (l, q))| k == l && same_concrete_shape(p, q))
-        }
-        (Value::Fun(x, _), Value::Fun(y, _)) => {
-            x.len() == y.len()
-                && a.normalization() == Normalized
-                && b.normalization() == Normalized
-                && x.iter().zip(y.iter()).all(|((k, p), (l, q))| {
-                    same_concrete_shape(k, l) && k == l && same_concrete_shape(p, q)
-                })
-        }
-        _ => false,
+// only concrete values with symmetric comparisons can be probed without
+// publishing a listing or changing the receiver of a later membership check
+pub(crate) fn concrete(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) => true,
+        Value::Model(m) => model_type(m).is_some(),
+        Value::Lazy(_) | Value::LazyFun(_) => false,
+        Value::Set(xs) => xs.iter().all(concrete),
+        _ if v.normalization() != crate::Normalization::Normalized => false,
+        Value::Seq(xs, _) => xs.iter().all(concrete),
+        Value::Rec(fs, _) => fs.iter().all(|(_, v)| concrete(v)),
+        Value::Fun(kv, _) => kv.iter().all(|(k, v)| concrete(k) && concrete(v)),
     }
-}
-
-pub(crate) fn concrete_with(first: &Value, rest: &[Value], budget: Budget<'_>) -> R<bool> {
-    for x in rest {
-        budget.tick()?;
-        if !same_concrete_shape(first, x) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn sort_concrete(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<bool> {
-    if let Some((first, rest)) = xs.split_first()
-        && !concrete_with(first, rest, budget)?
-    {
-        return Ok(false);
+    let b = budget.for_storage();
+    let mut ordered = true;
+    for (i, x) in xs.iter().enumerate() {
+        b.tick()?;
+        if !concrete(x) {
+            return Ok(false);
+        }
+        if ordered && i > 0 {
+            match cmp_prepared(x, &xs[i - 1], b) {
+                Ok(order) => ordered = !order.is_lt(),
+                Err(_) => return Ok(false),
+            }
+        }
     }
-    // stable sorting retains the first representative, including its domain form
-    try_sort_by(xs, budget, |a, b| Ok(a.cmp(b)))?;
+    if !ordered {
+        // sort indices so a clash can restart TLC's insertion sequence on the
+        // original vector. The stable order keeps the first equal representative
+        let mut order = b.collect(0..xs.len())?;
+        if try_sort_by(&mut order, b, |&i, &j| cmp_prepared(&xs[i], &xs[j], b)).is_err() {
+            return Ok(false);
+        }
+        for start in 0..order.len() {
+            b.tick()?;
+            let mut at = start;
+            while order[at] != start {
+                let next = order[at];
+                xs.swap(at, next);
+                order[at] = at;
+                at = next;
+            }
+            order[at] = at;
+        }
+    }
     xs.dedup();
     Ok(true)
 }
@@ -3920,6 +3921,8 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
             let fields = budget.items(out)?;
             if fs.0.unbuilt() {
                 fields.0.retain_unbuilt()
+            } else if fs.0.tracks_order() {
+                fields.0.retain_normalized_order();
             }
             *v = Value::Rec(fields, *form);
             Ok(())
@@ -3958,6 +3961,7 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
                     return Ok(());
                 }
                 Lazy::Held(xs, held) => {
+                    l.list_permutations(budget);
                     let mut out = budget.vec_of(xs)?;
                     let held = held.clone();
                     for x in &mut out {
@@ -4227,6 +4231,7 @@ pub fn fingerprinted(v: &Value) {
         Value::Lazy(l) => match &**l {
             Lazy::Held(xs, held) => {
                 mark_union_listed(held);
+                l.list_permutations(Budget::OUTSIDE_EVAL);
                 if let Value::Lazy(h) = held
                     && let Lazy::Unreduced(_, _, Origin::Filter(_, listed)) = &**h
                 {
@@ -4438,6 +4443,9 @@ impl Listing {
                 .map_err(|f| l.caught(f));
         }
         let result = materialize_inner(l, budget, !matches!(self, Self::Elements));
+        if result.is_ok() {
+            l.list_permutations(budget);
+        }
         // nextElement and toSetEnum walk outside the union's handler
         if matches!(self, Self::ValueOperation) && matches!(**l, Lazy::Cup(..) | Lazy::Union(_)) {
             result.map_err(|f| l.caught(f))
@@ -4788,22 +4796,30 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
     }
 }
 
+// ValueVec.search compares the incoming value against the midpoint
+pub(crate) fn search(x: &Value, xs: &[Value], budget: Budget<'_>) -> R<Result<usize, usize>> {
+    let mut lo = 0;
+    let mut hi = xs.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        match cmp(x, &xs[mid], budget).map_err(Fault::wrapped)? {
+            Ordering::Less => hi = mid,
+            Ordering::Greater => lo = mid + 1,
+            Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
 /// `x \in s`, as TLC decides it
 pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
     match s {
-        Value::Set(xs) => {
-            let mut lo = 0;
-            let mut hi = xs.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                // SetEnumValue.member wraps faults from forcing a lazy comparison
-                match cmp(x, &xs[mid], budget).map_err(Fault::wrapped)? {
-                    Ordering::Less => hi = mid,
-                    Ordering::Greater => lo = mid + 1,
-                    Ordering::Equal => return Ok(true),
-                }
-            }
-            Ok(false)
+        Value::Set(xs) => Ok(search(x, xs, budget)?.is_ok()),
+        Value::Lazy(l)
+            if let Lazy::Perms(base) = &**l
+                && l.permutation_listing().is_some_and(Listed::known) =>
+        {
+            crate::stdlib::search_permutations(x, base, budget).map_err(Fault::wrapped)
         }
         Value::Lazy(l) => match l.sorted_literal() {
             Some(xs) => member(x, &Value::Set(xs.clone()), budget),

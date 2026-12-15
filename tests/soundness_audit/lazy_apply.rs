@@ -14,6 +14,72 @@ use crate::support::{
 };
 
 #[test]
+fn unlisted_enumerations_and_java_functions_keep_the_comparison_receiver() {
+    let cases = [
+        (r"\E S \in {{SUBSET Nat}} : m1 \in S", None),
+        (r"\E S \in {{UNION {Nat}}} : m1 \in S", None),
+        (r"\E S \in {{{SUBSET Nat}}} : {m1} \in S", None),
+        (r"m1 \in {SUBSET Nat : i \in {1}}", None),
+        (r"m1 \in ({SUBSET Nat} \cup {})", None),
+        (r"m1 \in UNION {{SUBSET Nat}}", None),
+        (r"\E S \in {{m1, m2}} : F \in S", Some(false)),
+        (r"\E S \in {{m1}} : F \in S", Some(false)),
+        (
+            r"\E S \in {{<<1, m1>>, <<1, m2>>}} : <<1, F>> \in S",
+            Some(false),
+        ),
+        (r"m1 \in ({m1, m2} \cup {F})", Some(true)),
+        (r"F \in ({m1} \cup {m2})", Some(false)),
+        (r"F \in UNION {{m1}, {m2}}", Some(false)),
+        (r"F \in Range(<<m1, m2>>)", Some(false)),
+        (r"<<F>> \in AllSubSeqs(<<m1>>)", Some(false)),
+        (r"LET S == {m1,m2} IN (F \in S) \/ (F \in S)", Some(false)),
+        (r"AntiFunction(<<m1, F>>)[m1] = 1", None),
+        (r"~((F :> m1) \in Permutations({m1}))", Some(true)),
+        (
+            r"~(((m1 :> F) @@ (m2 :> m1)) \in Permutations({m1, m2}))",
+            Some(true),
+        ),
+        (r"IsInjective((1 :> m1) @@ (2 :> F))", None),
+        (
+            r"\E P \in {Permutations({m1})} : Cardinality(P) = 1 /\ (F :> m1) \in P",
+            None,
+        ),
+        (
+            r"\E P \in {Permutations({m1,m2})} : Cardinality(P) = 2 /\ ((m1 :> F) @@ (m2 :> m1)) \in P",
+            None,
+        ),
+    ];
+    for (predicate, expected) in cases {
+        let want = if expected == Some(true) { 1 } else { 2 };
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets, TLC, Functions, SequencesExt
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = IF ({predicate}) THEN 1 ELSE 2
+Inv == x = 0 \/ x = {want}
+====
+"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+        for (at, (code, v)) in crate::support::check_modes(&spec, cfg, &[], "interp") {
+            let case = format!("{at} {predicate}: {v}");
+            if expected.is_some() {
+                assert_eq!(code, Some(0), "{case}");
+                assert_eq!(counts(&v), (2, 2, 2), "{case}");
+            } else {
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn asymmetric_literals_preserve_membership_order_until_forced() {
     use crate::harness::AUTO_COLD;
     use crate::support::check_modes;

@@ -444,7 +444,7 @@ impl<'p> Machine<'p> {
                             budget.check_set_size(xs.len() as u64)?;
                         }
                     }
-                    return Value::set_unsized(xs, budget, false);
+                    return Value::enumeration(xs, budget);
                 }
                 // TLC's `SetEnumValue.cup` returns `b` directly when `this` is empty, and
                 // `OPCODE_cup` dispatches to `val2.cup(val1)` when only `val2` is Reducible, so
@@ -842,19 +842,9 @@ impl<'p> Machine<'p> {
                         "Permutations of a set of {n} members"
                     )));
                 }
-                let mut out = Vec::new();
-                let mut idx: Vec<usize> = (0..n).collect();
-                // up to 9! functions, so the deadline is checked as each is built
-                let budget = self.budget();
-                permute(&mut idx, 0, &mut |p| {
-                    budget.tick()?;
-                    let kv =
-                        budget.collect(s.iter().zip(p).map(|(k, &j)| (k.clone(), s[j].clone())))?;
-                    budget.push(&mut out, value::fun_sorted(kv, Dom::Listed, budget)?)
-                })?;
-                // TLC's Permutations pre-sizes `new ValueVec(n!)`, which -maxSetSize never
-                // bounds
-                Value::set_unsized(out, budget, false)
+                // Permutations is a SetEnumValue whose first membership scans the
+                // generated functions. Cardinality switches it to binary search
+                Ok(Value::Lazy(Lazy::Perms(Value::Set(s)).into()))
             }
             Bi::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
@@ -1387,7 +1377,7 @@ impl<'p> Machine<'p> {
             };
             for x in inner.iter() {
                 budget.tick()?;
-                if matches!(x, Value::Lazy(_)) || x.needs_fingerprint_norm() {
+                if matches!(x, Value::Lazy(_)) || x.has_model() || x.needs_fingerprint_norm() {
                     has_lazy = true;
                 }
                 budget.push(&mut xs, x.clone())?;

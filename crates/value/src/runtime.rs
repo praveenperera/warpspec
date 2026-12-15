@@ -105,6 +105,10 @@ impl Value {
     pub fn normalization(&self) -> Normalization {
         match self {
             Self::Lazy(l) => match &**l {
+                _ if l.permutation_listing().is_some_and(crate::Listed::known) => {
+                    Normalization::Normalized
+                }
+                _ if l.permutation_listing().is_some() => Normalization::Insertion,
                 Lazy::Held(..) | Lazy::Interval(..) => Normalization::Normalized,
                 _ if l.union_listing().is_some_and(crate::Listed::known) => {
                     Normalization::Normalized
@@ -259,8 +263,11 @@ impl Value {
             Self::Rec(fs, _) => fs.snapshot_iter().try_for_each(|(_, v)| visit(v))?,
             Self::Fun(kv, _) => kv.snapshot_iter().try_for_each(|(_, v)| visit(v))?,
             Self::Lazy(l) => match &**l {
+                Lazy::Perms(base) => {
+                    visit(base)?;
+                    l.list_permutations(b);
+                }
                 Lazy::Held(_, base)
-                | Lazy::Perms(base)
                 | Lazy::Union(base)
                 | Lazy::Subset(base)
                 | Lazy::FailedFilter(base, ..) => visit(base)?,
