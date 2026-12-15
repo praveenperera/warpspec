@@ -87,6 +87,418 @@ fn check_fixtures(root: &Path, source: &Path, tokens: TokenStream) -> Result<()>
     Ok(())
 }
 
+// exercise fixture loading, tier selection and storage modes when the harness changes
+const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_guard"];
+
+// these owners share value evaluation, ordering and printable representations
+const VALUES: &[&str] = &[
+    "membership",
+    "membership_eval",
+    "membership_kinds",
+    "stored_sets",
+    "trace_validation",
+    "quantifier_bounds",
+    "sorted_domains",
+    "hostile_text",
+];
+
+const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
+const RULES: &[(&str, &[&str])] = &[
+    ("Cargo.", &["startup"]),
+    ("build.rs", &["startup"]),
+    ("crates/abi/", &["widths", "emitted_stop"]),
+    (
+        "crates/abi/src/check_order",
+        &["first_stop", "check_order", "check_order_table"],
+    ),
+    (
+        "crates/abi/src/effect_gate",
+        &["startup_effects", "speculative", "runtime_effects"],
+    ),
+    ("crates/abi/src/fault", &["replay_raise", "trace_rebuild"]),
+    ("crates/abi/src/lib", &["trace_validation", "hostile_text"]),
+    (
+        "crates/abi/src/stop",
+        &["first_stop", "stop_cause", "stop_totals"],
+    ),
+    (
+        "crates/abi/src/trace_recovery",
+        &["trace_rebuild", "replay_raise"],
+    ),
+    ("crates/cachefile/", &["tier0_race"]),
+    ("crates/cranelift/", ENGINE_TESTS),
+    ("crates/cuda/", ENGINE_TESTS),
+    ("crates/gen/", &["invariant_order", "gen_error_class"]),
+    (
+        "crates/gen/src/act",
+        &[
+            "assigned",
+            "composition",
+            "filtered_init",
+            "multiplicity",
+            "primed_split",
+            "successor_order",
+        ],
+    ),
+    ("crates/gen/src/cbor", &["cbor"]),
+    ("crates/gen/src/cfg", &["config_props", "property_setup"]),
+    (
+        "crates/gen/src/const_eval",
+        &["fresh_constants", "argument_order"],
+    ),
+    (
+        "crates/gen/src/direct_lir",
+        &[
+            "view_symmetry_cmp",
+            "intern_order",
+            "emitted_stop",
+            "trace_rebuild",
+            "pruned_invariant",
+            "constraint_errors",
+            "quantifier_bounds",
+            "empty_forms",
+            "domain_forms",
+            "liveness_atoms",
+        ],
+    ),
+    (
+        "crates/gen/src/direct_lir/runtime",
+        &["membership_eval", "stored_sets", "sorted_domains"],
+    ),
+    ("crates/gen/src/emit", &["emitted_stop", "trace_rebuild"]),
+    ("crates/gen/src/fp64", &["fingerprint", "lazy_fingerprint"]),
+    ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
+    ("crates/gen/src/level", &["level_bounds"]),
+    ("crates/gen/src/liveness", &["temporal_shape"]),
+    ("crates/gen/src/model", &["fuzztla", "enabled_overflow"]),
+    ("crates/gen/src/possible", &["possible_dump"]),
+    ("crates/gen/src/rt", VALUES),
+    (
+        "crates/gen/src/shadow",
+        &["shadowing", "standard_replacement"],
+    ),
+    ("crates/gen/src/stage", &["union_staging", "lazy_sets"]),
+    ("crates/gen/src/stage", VALUES),
+    (
+        "crates/gen/src/stage/expr",
+        &["lazy_apply", "argument_order", "lazy_filter_errors"],
+    ),
+    (
+        "crates/gen/src/stage/java_ops",
+        &["tlcget_keys", "assert_error_text", "tlc_module_errors"],
+    ),
+    ("crates/gen/src/stage/map", &["maps", "bag_dispatch"]),
+    (
+        "crates/gen/src/stage/member",
+        &["function_sets", "record_order", "lazy_subset_nonset"],
+    ),
+    (
+        "crates/gen/src/stage/narrow",
+        &["interval_sizes", "observed_sizes"],
+    ),
+    (
+        "crates/gen/src/stage/operand",
+        &["argument_order", "isfiniteset_order"],
+    ),
+    (
+        "crates/gen/src/stage/quant",
+        &["quantifier_bounds", "sorted_domains", "filtered_init"],
+    ),
+    (
+        "crates/gen/src/stage/rtfun",
+        &["lazy_apply", "seq_emptiness"],
+    ),
+    (
+        "crates/gen/src/stage/set_build",
+        &["lazy_union", "lazy_filter_errors", "runtime_class_sets"],
+    ),
+    (
+        "crates/gen/src/stage/stored",
+        &["interval_set_rep", "lazy_fingerprint"],
+    ),
+    (
+        "crates/gen/src/startup",
+        &["startup", "startup_scope", "fresh_constants"],
+    ),
+    (
+        "crates/gen/src/sym",
+        &[
+            "symmetry_sets",
+            "view_symmetry_cmp",
+            "intern_order",
+            "symmetry_storage",
+        ],
+    ),
+    ("crates/gen/src/text", &["hostile_text", "strict_text"]),
+    ("crates/gen/src/view", &["view"]),
+    ("crates/gpu/", ENGINE_TESTS),
+    ("crates/host/", &["stop_counts", "symmetry_storage"]),
+    (
+        "crates/host/src/check_order",
+        &["init_check_order", "check_order", "check_order_table"],
+    ),
+    (
+        "crates/host/src/continue_check",
+        &["continue_invariants", "invariant_replay"],
+    ),
+    (
+        "crates/host/src/explore",
+        &[
+            "same_level",
+            "table_growth_order",
+            "dense_bitmap",
+            "first_failure",
+            "pruned_invariant",
+        ],
+    ),
+    (
+        "crates/host/src/init_order",
+        &["init_tlc_order", "init_check_order", "init_order"],
+    ),
+    (
+        "crates/host/src/liveness",
+        &["liveness_atoms", "liveness_after_stop"],
+    ),
+    (
+        "crates/host/src/simulate",
+        &[
+            "tlc_seed",
+            "sim_effects",
+            "tlcget_modes",
+            "sim_order",
+            "sim_stats",
+        ],
+    ),
+    (
+        "crates/host/src/trace",
+        &["trace_validation", "invariant_replay", "trace_rebuild"],
+    ),
+    ("crates/intern/", &["intern_order"]),
+    ("crates/intern/src/arena", &["intern_unlift", "allocation"]),
+    ("crates/intern/src/fmt", VALUES),
+    (
+        "crates/intern/src/ops",
+        &["intern_unlift", "maps", "bag_dispatch"],
+    ),
+    (
+        "crates/intern/src/order",
+        &["record_order", "sorted_domains"],
+    ),
+    ("crates/intern/src/value", VALUES),
+    ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
+    (
+        "crates/interp/src/action",
+        &["assigned", "composition", "multiplicity"],
+    ),
+    (
+        "crates/interp/src/builtins",
+        &["tlcget_keys", "tlc_module_errors", "assert_error_text"],
+    ),
+    ("crates/interp/src/cbor", &["cbor"]),
+    (
+        "crates/interp/src/diag",
+        &["assert_error_text", "tlc_module_errors"],
+    ),
+    ("crates/interp/src/eval", VALUES),
+    ("crates/interp/src/formats", VALUES),
+    (
+        "crates/interp/src/fp64",
+        &["fingerprint", "lazy_fingerprint"],
+    ),
+    ("crates/interp/src/level", &["level_bounds"]),
+    (
+        "crates/interp/src/live",
+        &["skipped_liveness", "property_instances"],
+    ),
+    (
+        "crates/interp/src/load",
+        &["fresh_constants", "startup_scope", "property_setup"],
+    ),
+    ("crates/interp/src/memory", &["allocation"]),
+    (
+        "crates/interp/src/simulate",
+        &["sim_effects", "tlc_seed", "tlcget_modes"],
+    ),
+    ("crates/interp/src/value", VALUES),
+    ("crates/interp/tests/specs/", VALUES),
+    ("crates/kernels/", ENGINE_TESTS),
+    ("crates/lir/", ENGINE_TESTS),
+    ("crates/metal/", ENGINE_TESTS),
+    (
+        "crates/modules/",
+        &[
+            "chi_square_boundary",
+            "connected_components",
+            "bag_dispatch",
+            "standard_replacement",
+            "java_folds",
+        ],
+    ),
+    ("crates/pcal/", &["startup_errors"]),
+    ("crates/ptx/", ENGINE_TESTS),
+    ("crates/ptx/fixtures/", &["liveness_atoms"]),
+    ("crates/sema/", &["operator_scope", "instance_refs"]),
+    ("crates/sema/src/actions", &["action_split", "primed_split"]),
+    ("crates/sema/src/cfg", &["config_props", "property_setup"]),
+    (
+        "crates/sema/src/evaluation",
+        &["argument_order", "isfiniteset_order"],
+    ),
+    ("crates/sema/src/jvm", &["jvm_properties"]),
+    (
+        "crates/sema/src/let_instance",
+        &["let_instance_params", "local_instance", "let_instance_java"],
+    ),
+    (
+        "crates/sema/src/level",
+        &["level_bounds", "constant_subscript"],
+    ),
+    (
+        "crates/sema/src/liveness",
+        &["temporal_shape", "property_names"],
+    ),
+    (
+        "crates/sema/src/overrides",
+        &["overrides", "local_instance"],
+    ),
+    (
+        "crates/sema/src/spec_processor",
+        &["spec_conjuncts", "property_instances", "instance_enabled"],
+    ),
+    ("crates/store/", &["symmetry_storage", "full_table"]),
+    ("crates/store/src/dense", &["dense_bitmap"]),
+    (
+        "crates/store/src/fp",
+        &["fixed_table", "table_growth_order", "fingerprint"],
+    ),
+    ("crates/store/src/memory", &["allocation"]),
+    (
+        "crates/syntax/",
+        &["surrogates", "shadowing", "strict_text", "cfg_reading"],
+    ),
+    ("crates/tableau/", &["tableau_constants", "temporal_shape"]),
+    (
+        "crates/tableau/src/product",
+        &[
+            "liveness_atoms",
+            "liveness_after_stop",
+            "view_liveness",
+            "symmetry_liveness",
+        ],
+    ),
+    ("crates/trace/", &["trace_validation", "trace_rebuild"]),
+    (
+        "crates/value/",
+        &[
+            "value_fingerprints",
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+        ],
+    ),
+    ("crates/value/src/cbor", &["cbor"]),
+    ("crates/value/src/draw", &["shared_draws", "tlc_seed"]),
+    (
+        "crates/value/src/kind",
+        &["membership_kinds", "runtime_class_sets"],
+    ),
+    (
+        "crates/value/src/lib",
+        &["hostile_text", "trace_validation"],
+    ),
+    (
+        "crates/value/src/list",
+        &["record_order", "interval_sizes", "observed_sizes"],
+    ),
+    ("crates/value/src/memory", &["allocation"]),
+    (
+        "crates/value/src/obligation",
+        &["lazy_filter_errors", "lazy_fingerprint", "lazy_union"],
+    ),
+    ("crates/value/src/val", VALUES),
+    ("specs/", &["first_failure"]),
+    (
+        "specs/regress/",
+        &[
+            "first_failure",
+            "stop_counts",
+            "successor_order",
+            "liveness_atoms",
+            "primed_split",
+            "symmetry_liveness",
+            "view_liveness",
+        ],
+    ),
+    ("specs/regress/Lift", &["intern_unlift"]),
+    ("specs/regress/RuntimeErrorPrint", &["trace_rebuild"]),
+    ("specs/regress/SameLevel", &["same_level"]),
+    ("specs/regress/Sym", &["view_symmetry_cmp", "bag_dispatch"]),
+    ("specs/regress/Unlift", &["intern_unlift"]),
+    ("src/", &["startup_checks", "exit_codes"]),
+    (
+        "src/check",
+        &["skipped_liveness", "continue_invariants", "property_setup"],
+    ),
+    (
+        "src/effects",
+        &[
+            "startup_effects",
+            "runtime_effects",
+            "init_effects",
+            "effect_order",
+            "speculative",
+            "print_order",
+        ],
+    ),
+    ("src/generator", &["generator_record", "startup_errors"]),
+    ("src/interp", &["tier0_values"]),
+    (
+        "src/outcome",
+        &[
+            "first_stop",
+            "stop_cause",
+            "stop_totals",
+            "stop_order_totals",
+            "replay_raise",
+            "after_run",
+            "interacting_failures",
+        ],
+    ),
+    ("src/postcondition", &["possible_dump"]),
+    ("src/symmetry", &["symmetry_liveness"]),
+    ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
+    ("src/trace_dump", &["trace_validation"]),
+    (
+        "src/zero_rustc",
+        &[
+            "emitted_stop",
+            "trace_rebuild",
+            "tier0_race",
+            "view_symmetry_cmp",
+            "intern_order",
+            "pruned_invariant",
+        ],
+    ),
+    (SUITE, SHARED_TESTS),
+    ("tests/soundness_audit/fixtures/", &["hostile_text"]),
+    ("tests/soundness_audit/support.rs", SHARED_TESTS),
+    (
+        "tests/specs/",
+        &[
+            "effect_order",
+            "lazy_sets",
+            "first_stop",
+            "emitted_stop",
+            "tier0_race",
+        ],
+    ),
+    ("tests/specs/FamilyCut", &["trace_rebuild"]),
+    ("tests/specs/Quant", &["quantifier_bounds"]),
+    ("tests/specs/review/StartupEffects", &["let_instance_java"]),
+    ("tests/specs/tlc_ints/", &["multiplicity"]),
+    ("tests/support/", SHARED_TESTS),
+];
+
 struct Inventory {
     root: PathBuf,
     modules: BTreeMap<String, String>,
@@ -127,8 +539,8 @@ impl Inventory {
             }
         }
         ensure!(!modules.is_empty(), "empty soundness audit inventory");
-        let names: BTreeSet<_> = modules.values().collect();
-        ensure!(names.len() == modules.len(), "duplicate audit module");
+        let declared: BTreeSet<_> = modules.values().map(String::as_str).collect();
+        ensure!(declared.len() == modules.len(), "duplicate audit module");
         // deleting only a declaration must not silently remove coverage
         for entry in fs::read_dir(root.join("tests/soundness_audit"))? {
             let path = entry?.path();
@@ -143,6 +555,16 @@ impl Inventory {
                 );
             }
         }
+        let mapped = RULES
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            mapped == declared,
+            "unknown audit modules {:?}, unmapped audit modules {:?}",
+            mapped.difference(&declared),
+            declared.difference(&mapped)
+        );
         Ok(Self {
             root: root.to_owned(),
             modules,
@@ -151,50 +573,35 @@ impl Inventory {
 
     fn select<'a>(&self, paths: impl IntoIterator<Item = Change<'a>>) -> Result<BTreeSet<&str>> {
         let mut selected = BTreeSet::new();
-        let mut shared = false;
         for change in paths {
             let (Change::Present(path) | Change::Deleted(path)) = change;
             if let Some(name) = self.modules.get(path) {
                 selected.insert(name.as_str());
-            } else if path.ends_with(".md") {
                 continue;
-            } else if FIXTURES.iter().any(|prefix| path.starts_with(prefix)) {
-                if matches!(change, Change::Present(_)) {
-                    ensure!(
-                        self.root.join(path).is_file(),
-                        "missing audit fixture {path}"
-                    );
-                }
-                // tests also construct fixture paths at run time
-                shared = true;
-            } else if let Some(crate_path) = path.strip_prefix("crates/") {
-                if matches!(change, Change::Present(_)) {
-                    let name = crate_path.split('/').next().unwrap();
-                    ensure!(
-                        self.root
-                            .join("crates")
-                            .join(name)
-                            .join("Cargo.toml")
-                            .is_file(),
-                        "unmapped audit path {path:?}"
-                    );
-                }
-                shared = true;
-            } else if matches!(
-                path,
-                SUITE
-                    | "tests/soundness_audit/support.rs"
-                    | "build.rs"
-                    | "Cargo.toml"
-                    | "Cargo.lock"
-            ) || path.starts_with("src/")
-                || path.starts_with("tests/support/")
+            }
+            if path.ends_with(".md") {
+                continue;
+            }
+            if matches!(change, Change::Present(_))
+                && FIXTURES.iter().any(|prefix| path.starts_with(prefix))
             {
-                shared = true;
-            } else if matches!(change, Change::Deleted(_)) {
-                // retired modules have no tests at HEAD; a rename also has an addition
+                ensure!(
+                    self.root.join(path).is_file(),
+                    "missing audit fixture {path}"
+                );
+            }
+            // a file can affect both its subsystem and a more specific operation
+            let mut matched = false;
+            for &(prefix, names) in RULES {
+                if path.starts_with(prefix) {
+                    selected.extend(names.iter().copied());
+                    matched = true;
+                }
+            }
+            if matched || matches!(change, Change::Deleted(_)) {
                 continue;
-            } else if path.starts_with("tests/soundness_audit/") {
+            }
+            if path.starts_with("tests/soundness_audit/") {
                 bail!("unknown audit path {path:?}");
             } else if ![
                 ".github/",
@@ -223,9 +630,6 @@ impl Inventory {
             {
                 bail!("unmapped audit path {path:?}");
             }
-        }
-        if shared {
-            selected.extend(self.modules.values().map(String::as_str));
         }
         Ok(selected)
     }
@@ -310,13 +714,9 @@ mod tests {
             ("src/outcome.rs", "stop_totals"),
             ("src/zero_rustc/jit.rs", "trace_rebuild"),
         ] {
-            assert!(
-                inventory
-                    .select([Change::Present(path)])
-                    .unwrap()
-                    .contains(module),
-                "{path}"
-            );
+            let selected = inventory.select([Change::Present(path)]).unwrap();
+            assert!(selected.contains(module), "{path}: {selected:?}");
+            assert!(selected.len() <= 16, "{path}: {selected:?}");
         }
     }
 
@@ -337,39 +737,60 @@ mod tests {
     }
 
     #[test]
-    fn shared_changes_cover_every_audit_file_and_each_file_selects_only_itself() {
+    fn every_declared_module_has_a_rule_and_an_exact_file_match() {
         let inventory = inventory();
-        let mut expected = BTreeSet::new();
-        for entry in fs::read_dir(root().join("tests/soundness_audit")).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("support.rs") {
-                let name = path.file_stem().unwrap().to_str().unwrap();
-                let relative = format!("tests/soundness_audit/{name}.rs");
-                assert_eq!(
-                    inventory.select([Change::Present(&relative)]).unwrap(),
-                    BTreeSet::from([name])
-                );
-                expected.insert(name.to_owned());
+        let mut reached = BTreeSet::new();
+        for &(prefix, names) in RULES {
+            let (dir, stem) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+            let example = fs::read_dir(root().join(dir))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .find(|file| file.starts_with(stem) && !file.ends_with(".md"))
+                .unwrap_or_else(|| panic!("no file for {prefix}"));
+            let relative = format!("{prefix}{}", &example[stem.len()..]);
+            let selected = inventory.select([Change::Deleted(&relative)]).unwrap();
+            for &name in names {
+                assert!(selected.contains(name), "{prefix} did not select {name}");
+                reached.insert(name);
             }
         }
-        let expected = expected.iter().map(String::as_str).collect::<BTreeSet<_>>();
-        assert!(expected.contains("membership_eval"));
-        for path in [
-            "crates/value/src/val.rs",
-            "crates/interp/src/eval.rs",
-            "crates/gen/src/stage.rs",
-            "crates/intern/src/fmt.rs",
-            "crates/abi/src/lib.rs",
-            "crates/host/src/lib.rs",
-            "src/outcome.rs",
-            "tests/support/harness.rs",
-            "tests/soundness_audit/support.rs",
-            "tests/specs/tlc/LaterFalse.tla",
-            "specs/regress/SplitPrime.cfg",
-            "tests/soundness_audit/fixtures/non_name_fields.vos",
+        assert_eq!(
+            reached,
+            inventory.modules.values().map(String::as_str).collect()
+        );
+        for (file, name) in &inventory.modules {
+            assert_eq!(
+                inventory.select([Change::Present(file)]).unwrap(),
+                BTreeSet::from([name.as_str()])
+            );
+        }
+    }
+
+    #[test]
+    fn shared_inputs_select_focused_regressions_on_both_sides_of_a_rename() {
+        let inventory = inventory();
+        for (path, name) in [
+            ("tests/support/harness.rs", "symmetry_storage"),
+            ("tests/soundness_audit/support.rs", "let_effects"),
+            (SUITE, "unfiltered_guard"),
+            ("tests/specs/tlc/LaterFalse.tla", "emitted_stop"),
+            ("specs/regress/SplitPrime.cfg", "primed_split"),
+            (
+                "tests/soundness_audit/fixtures/non_name_fields.vos",
+                "hostile_text",
+            ),
+            ("crates/intern/src/fmt.rs", "trace_validation"),
+            ("crates/value/src/val.rs", "membership_eval"),
+            ("crates/interp/src/eval.rs", "stored_sets"),
+            ("crates/interp/src/formats.rs", "hostile_text"),
+            ("crates/gen/src/stage.rs", "quantifier_bounds"),
+            ("crates/gen/src/stage/quant.rs", "sorted_domains"),
+            ("crates/host/src/trace.rs", "trace_validation"),
         ] {
             for change in [Change::Present(path), Change::Deleted(path)] {
-                assert_eq!(inventory.select([change]).unwrap(), expected, "{path}");
+                let selected = inventory.select([change]).unwrap();
+                assert!(selected.contains(name), "{path}: {selected:?}");
+                assert!(selected.len() <= 16, "{path}: {selected:?}");
             }
         }
     }
@@ -397,6 +818,7 @@ mod tests {
                 .map(Change::Present),
             )
             .unwrap();
+        assert!(selected.len() <= 16, "{selected:?}");
         for name in [
             "membership",
             "membership_eval",

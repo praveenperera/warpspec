@@ -345,17 +345,20 @@ python3 scripts/ci_tests.py affected-audit modules.txt
 With `--run-parity`, changes to Rust emission, symmetry or direct lowering also run
 the Cranelift differential and direct lowering parity suites.
 The selector compares the base commit with HEAD, including both paths of renames.
-Changes under `src/` or `crates/`, including deletions, select every audit module.
-The same applies to the root build script and Cargo files, the audit declaration
-file, shared test helpers and fixtures. A change to one audit module selects only
-that module. For example, editing `membership.rs` selects `membership` alone.
+Each changed or deleted source file selects the tests from all matching path
+rules. Changes to value evaluation, formatting and staging share a set of tests
+for membership, stored sets, domain order, quantifiers, text and traces.
+Shared harness changes select tests for fixture loading, storage and the filter
+guard. A change to one audit module selects only that module. For example,
+editing `membership.rs` selects `membership` alone.
 Removed modules add no tests. Documentation and automation can select no tests.
 
 The selector reads module names and paths from `tests/soundness_audit.rs` and
-prints each selected name once in sorted order. It stops on an unknown source
+prints each selected name once in sorted order. Every declared test module must
+have a rule, and every rule must name existing modules. It stops on an unknown source
 path, an undeclared audit file, a missing module, or a missing fixture named by
-an include macro or a literal spec path. Tests also build paths at run time,
-so fixture changes select all modules even when no literal names the file.
+an include macro or a literal spec path. Fixture paths also have selection
+rules for tests that construct file names at run time.
 Run the affected tests only after the selector succeeds. CI always runs the fast
 checks for evaluation errors, trace values, state counts and repeated effects.
 The nightly workflow runs all 18 shards and the TLC differential campaigns.
