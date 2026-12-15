@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::support::{BACKENDS, check, modes, write_spec};
+use crate::support::{BACKENDS, check, check_modes, modes, write_spec};
 
 fn trace(report: &Value) -> Value {
     let steps = report["trace"].as_array().expect("error trace");
@@ -411,11 +411,89 @@ fn bag_tuple_overflow_precedes_the_invalid_count() {
     for expr in [
         "BagOfAll(Zero, <<2147483647, 1, FALSE>>)",
         "BagCardinality(<<2147483647, 1, UNION {Nat}>>)",
+        "BagCardinality(<<2147483647, 1, {1, TRUE}>>)",
         "BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)",
         "BagCardinality(IF x = 0 THEN <<2147483647, x + 1, UNION {Nat}>> ELSE <<1>>)",
     ] {
         bag_case(expr, "", 255, "int_overflow");
     }
+}
+
+// A backend that cannot keep a lazy set until the diagnostic must stop
+// before it reports a different exit or a partial successor count
+fn deferred_argument((expr, unsupported): (&str, &[&str])) {
+    let tla = format!(
+        "---- MODULE M ----
+EXTENDS TLC, Integers, Sequences, FiniteSets, Bags, TLCExt, Randomization
+VARIABLE x
+Init == x = 0
+Next == x' = {expr}
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+            if unsupported.contains(&backend) {
+                assert_eq!(code, Some(1), "{mode}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["kind"], "generation");
+                assert!(v["stats"].is_null() && v["compiled_bfs"].is_null());
+                assert!(v["violation"].is_null() && v["trace"].is_null());
+            } else {
+                assert_eq!(code, Some(75), "{mode}: {v}");
+                assert_eq!(v["error"]["kind"], "next_evaluation");
+                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(trace(&v), json!([{"x":"0"}]));
+            }
+        }
+    }
+}
+
+crate::support::case_tests! {
+    deferred_diagnostics, deferred_argument;
+    subset => ("SubSeq(<<SUBSET {1, TRUE}>>, 2, 2)", &["interp"]),
+    product => (r"SubSeq(<<{1, TRUE} \X {1}>>, 2, 2)", &["interp"]),
+    cup => (r"SubSeq(<<Nat \cup {1, TRUE}>>, 2, 2)", &["interp"]),
+    functions => ("SubSeq(<<[{1, TRUE} -> {1}]>>, 2, 2)", &["interp"]),
+    records => ("SubSeq(<<[a : {1, TRUE}]>>, 2, 2)", &["interp"]),
+    permutations => ("IF x = 0 THEN IsFiniteSet(Permutations(SUBSET {1, TRUE})) ELSE FALSE", &["interp"]),
+    failed_filter => (r"SubSeq(<<{y \in {1} : <<1>>[2] = 1}>>, 2, 2)", &["jit", "rustc"]),
+    register => ("TLCSet({1, TRUE}, 1)", &["jit", "rustc"]),
+    model_value => ("TLCModelValue({1, TRUE})", &["jit", "rustc"]),
+    random_size => ("RandomSubset({1, TRUE}, {1})", &["jit", "rustc"]),
+}
+
+crate::support::case_tests! {
+    printed_sets, normalized_members;
+    runtime => ("Len({x, TRUE})", 75),
+    nested => ("Len({{x}, {TRUE}})", 75),
+    guarded => ("Len(IF x = 0 THEN {x, TRUE} ELSE 1..x)", 75),
+    inactive => ("Len(IF x = 0 THEN {1, 2} ELSE {x, TRUE})", 255),
+    separate => ("Len(IF x = 0 THEN {x} ELSE {TRUE})", 255),
+    bag => ("BagToSet({x, TRUE})", 75),
+    slice => ("SubSeq({1, TRUE}, 1, 1)", 75),
+    bound => ("SubSeq(<<1>>, {1, TRUE}, 1)", 75),
+    range => ("SubSeq(<<{1, TRUE}>>, 2, 2)", 75),
+    record => ("SubSeq(<<[a |-> {1, TRUE}]>>, 2, 2)", 75),
+    sequences => ("SubSeq(<<Seq({1, TRUE})>>, 2, 2)", 75),
+    string_concat => (r#""a" \o {1, TRUE}"#, 75),
+    concat => (r"<<1>> \o {1, TRUE}", 75),
+    copies => ("CopiesIn(1, <<FALSE, {1, TRUE}>>)", 75),
+    sum => ("(1 :> FALSE @@ 2 :> {1, TRUE}) (+) EmptyBag", 75),
+    difference => (r"{1, TRUE} \ominus EmptyBag", 75),
+    subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75),
+    cardinality => ("Cardinality(<<{1, TRUE}>>)", 75),
+    permutations => ("Permutations(<<{1, TRUE}>>)", 75),
+    first_count => ("BagCardinality(<<{1, TRUE}, 2147483647, 1>>)", 75),
+    unordered_first => ("BagCardinality((3 :> {1, TRUE}) @@ (1 :> 2147483647) @@ (2 :> 1))", 1),
+    unordered_last => ("BagCardinality((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> {1, TRUE}))", 1),
+    copied_function => ("BagOfAll(LAMBDA k : k, (1 :> {1, TRUE}))", 1),
+    copied_tuple => ("BagOfAll(LAMBDA k : k, <<{1, TRUE}>>)", 1),
+    subset_size => ("Cardinality(SUBSET {1, TRUE})", 75),
+    product_size => (r"Cardinality({1, TRUE} \X {1})", 75),
+    singleton_range => ("Cardinality([{1, TRUE} -> {1}])", 0),
+    filtered_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 1})", 255),
 }
 
 #[test]
@@ -601,6 +679,8 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     replay_module_errors, later_successor;
+    unsorted_argument => ("Len({x, TRUE})", 75),
+    filtered_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 1})", 255),
     selected_overflow => ("BagCardinality(IF x = 0 THEN <<2147483647, 1, UNION {Nat}>> ELSE <<1>>)", 255),
     subseq_argument => ("SubSeq(<<UNION {Nat}>>, 2, 2)", 75),
     cardinality_nat => ("Cardinality(Nat)", 255),

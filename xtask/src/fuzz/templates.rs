@@ -831,6 +831,18 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
                 13 if keys.len() == 3 && v == 2 => {
                     ("bad_bag_count", "CopiesIn(1, <<FALSE, UNION {Nat}>>)")
                 }
+                14 if keys.len() == 3 && v == 2 => match rng.below(4) {
+                    0 => ("unsorted_argument", "Len({n, TRUE})"),
+                    1 => ("copied_set_count", "BagOfAll(MapKey, <<{n, TRUE}>>)"),
+                    2 => (
+                        "filtered_union_argument",
+                        r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ n = 1})",
+                    ),
+                    _ => (
+                        "permutation_subset",
+                        "IsFiniteSet(Permutations(SUBSET {1, TRUE}))",
+                    ),
+                },
                 15 if keys.len() == 3 && v == 2 => (
                     "selected_bag_diagnostic",
                     "BagCardinality(IF n = 0 THEN UNION {Nat} ELSE (1 :> 1))",
@@ -2840,7 +2852,7 @@ mod tests {
     fn each_template_reaches_its_bug_class() {
         let features = |t: Template| -> BTreeSet<&'static str> {
             // the override cases also split on the key class, domain size and value range
-            let seeds = if t == Template::Override { 512 } else { 200 };
+            let seeds = if t == Template::Override { 2048 } else { 200 };
             (0..seeds)
                 .flat_map(|s| t.generate(s).unwrap().features)
                 .collect()
@@ -2891,6 +2903,10 @@ mod tests {
             "selected_bag_overflow",
             "permutation_sort",
             "subseq_diagnostic",
+            "unsorted_argument",
+            "copied_set_count",
+            "filtered_union_argument",
+            "permutation_subset",
             "selected_cardinality",
             "selected_bag",
         ] {

@@ -45,7 +45,7 @@ pub use obligation::{Carried, Evidence, Facts, Obligation, ObligationSet, Site, 
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet,
     Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp, definitely_non_enumerable,
-    eq, failed_filter_error, fingerprinted, finite, finite_val, fun_sorted,
+    eq, failed_filter_error, fingerprinted, finite, finite_val, formatting_raises_core, fun_sorted,
     holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
     is_reducible, is_set_enum, is_unlisted, lazy_len, materialize, member, model_type, same,
     set_enum_items, set_len, sort_dedup_with, strictly_sorted, subset_at, subseteq, tlc_enumerable,

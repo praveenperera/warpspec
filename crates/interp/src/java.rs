@@ -720,7 +720,7 @@ impl<'p> Machine<'p> {
                 // two additions can overflow before the diagnostic for a later count
                 if entries.len() > 2
                     && !crate::builtins::ordered_domain(bag)
-                    && crate::value::holds_unlisted_union(bag)
+                    && crate::value::formatting_raises_core(bag)
                 {
                     return Err(Fault::unsupported(
                         "BagCardinality with unknown order of overflow and formatting",

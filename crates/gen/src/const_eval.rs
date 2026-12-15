@@ -5338,7 +5338,7 @@ pub fn permutations(s: &CV, order: &TlcOrder) -> R<CV> {
     }
     let xs = s.elems()?;
     if crate::stage::sort_stops(&xs, order) {
-        return Err(eval_error(format!(
+        return Err(crate::cv::eval_error(format!(
             "Permutations of {s}, whose members TLC cannot compare"
         )));
     }

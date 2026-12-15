@@ -10475,18 +10475,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // `1..1000001`, `Permutations(S)`, `SUBSET`, products, record sets. TLC asks the
             // size of each part first, which fails on `[0..2147483647 -> {0}]` although it
             // has one member, and on a set it cannot list
-            V::C(c @ CV::Sym(_)) => Ok(V::C(CV::Int(c.tlc_size_in(Some(&self.order))? as i64))),
-            V::C(CV::Set(xs)) => {
-                if sort_stops(xs, &self.order) {
-                    return Err(eval_error(
-                        "Cardinality of a set with incomparable elements".into(),
-                    ));
+            V::C(c @ (CV::Sym(_) | CV::Set(_))) => match c.tlc_size_in(Some(&self.order)) {
+                Ok(n) => Ok(V::C(CV::Int(n as i64))),
+                Err(f) if f.is_tlc_error() && self.raising() => {
+                    self.check(cx, false.into(), Self::eval_error_check_kind(&f));
+                    Ok(V::C(CV::Int(0)))
                 }
-                let n = i32::try_from(xs.len()).ok().ok_or_else(|| {
-                    eval_error(format!("Cardinality of {s:?} overflows TLC's integers"))
-                })?;
-                Ok(V::C(CV::Int(n as i64)))
-            }
+                Err(f) => Err(f),
+            },
             V::C(c) => Ok(V::C(CV::Int(c.elems()?.len() as i64))),
             V::Set(_, ws) => {
                 self.check_set_sort(cx, s)?;
@@ -20929,7 +20925,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if matches!(valid, V::C(CV::Bool(true))) {
             return Ok(());
         }
-        let forced = self.formats_union(cx, arg)?;
+        let forced = self.formatting_raises_core(cx, arg)?;
         let safe = self.not(cx, forced.clone())?;
         let formatted = self.or(cx, valid.clone(), safe)?;
         let module = self.or(cx, valid, forced)?;
@@ -20938,53 +20934,61 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(())
     }
 
-    /// Whether printing this runtime value forces enumeration of a deferred union
-    fn formats_union(&self, cx: &mut Cx, v: &V) -> R<V> {
+    /// Whether printing this argument fails before the module exception.
+    /// The checks belong to the diagnostic, so capture them without raising
+    /// them on paths where the module accepts the argument
+    fn formatting_raises_core(&self, cx: &mut Cx, v: &V) -> R<V> {
         let boolean = |b| V::C(CV::Bool(b));
         let mut parts = Vec::new();
+        if matches!(v, V::Set(..) | V::Elems(_) | V::Sparse(..))
+            || matches!(v, V::X(s) if matches!(&**s, SetX::Guarded(_)))
+        {
+            let (_, fails) = self.errors_apart(cx, |cx| self.check_set_sort(cx, v))?;
+            parts.push(fails);
+        }
         match v {
-            V::C(c) => return Ok(boolean(c.holds_unlisted_union()?)),
+            V::C(c) => return Ok(boolean(c.formatting_raises_core()?)),
             V::I(_) | V::B(_) => return Ok(boolean(false)),
             V::E(u, index) => {
                 for (i, c) in u.list.iter().enumerate() {
-                    if c.holds_unlisted_union()? {
+                    if c.formatting_raises_core()? {
                         parts.push(V::B(Root::from(index).binary(BinOp::Eq, Root::from(&i))));
                     }
                 }
             }
             V::Set(u, words) => {
                 for (i, c) in u.list.iter().enumerate() {
-                    if c.holds_unlisted_union()? {
+                    if c.formatting_raises_core()? {
                         parts.push(self.dom_bit(cx, words, i));
                     }
                 }
             }
             V::Tup(xs) | V::Elems(xs) => {
                 for x in xs {
-                    parts.push(self.formats_union(cx, x)?);
+                    parts.push(self.formatting_raises_core(cx, x)?);
                 }
             }
             V::Rec(fields) => {
                 for (_, x) in fields {
-                    parts.push(self.formats_union(cx, x)?);
+                    parts.push(self.formatting_raises_core(cx, x)?);
                 }
             }
             V::Fun(entries) => {
                 for (k, x) in entries {
-                    if k.holds_unlisted_union()? {
+                    if k.formatting_raises_core()? {
                         return Ok(boolean(true));
                     }
-                    parts.push(self.formats_union(cx, x)?);
+                    parts.push(self.formatting_raises_core(cx, x)?);
                 }
             }
             V::Map {
                 keys, dom, vals, ..
             } => {
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
-                    let held = if k.holds_unlisted_union()? {
+                    let held = if k.formatting_raises_core()? {
                         boolean(true)
                     } else {
-                        self.formats_union(cx, x)?
+                        self.formatting_raises_core(cx, x)?
                     };
                     let present = self.dom_bit(cx, dom, i);
                     parts.push(self.and(cx, present, held)?);
@@ -20993,7 +20997,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             V::Var(u, index, fields) => {
                 let shape = V::E(u.clone(), index.clone());
                 for (name, x) in fields {
-                    let held = self.formats_union(cx, x)?;
+                    let held = self.formatting_raises_core(cx, x)?;
                     if !matches!(held, V::C(CV::Bool(false))) {
                         let present = self.has_field(cx, &shape, name)?;
                         parts.push(self.and(cx, present, held)?);
@@ -21002,18 +21006,33 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             V::RtFun(_, entries) => {
                 for (key, present, value) in entries {
-                    let k = self.formats_union(cx, key)?;
-                    let x = self.formats_union(cx, value)?;
+                    let k = self.formatting_raises_core(cx, key)?;
+                    let x = self.formatting_raises_core(cx, value)?;
                     let held = self.or(cx, k, x)?;
                     parts.push(self.and(cx, present.clone(), held)?);
                 }
             }
             V::X(sx) => match &**sx {
-                SetX::Union(_) => return Ok(boolean(true)),
-                SetX::Tagged { set, .. } => return self.formats_union(cx, set),
+                SetX::Union(outer) => {
+                    // UnionValue.toString lists only the active members. A
+                    // potential conflict in the universe need not occur
+                    if let V::C(CV::Set(members)) = outer {
+                        return match union_outer_stops(members, &self.order) {
+                            Stops::Always => Ok(boolean(true)),
+                            _ => Err("formatting a union of uncertain comparison order".into()),
+                        };
+                    }
+                    let (listed, fails) = self.errors_apart(cx, |cx| {
+                        self.check_set_sort(cx, outer)?;
+                        self.union_of(cx, outer.clone(), SetBuild::Listed)
+                    })?;
+                    let nested = self.formatting_raises_core(cx, &listed)?;
+                    return self.or(cx, fails, nested);
+                }
+                SetX::Tagged { set, .. } => return self.formatting_raises_core(cx, set),
                 SetX::Guarded(entries) => {
                     for (x, present) in entries {
-                        let held = self.formats_union(cx, x)?;
+                        let held = self.formatting_raises_core(cx, x)?;
                         parts.push(self.and(cx, present.clone(), held)?);
                     }
                 }
@@ -21021,12 +21040,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let c = self
                         .const_cv(v)
                         .ok_or("formatting a deferred runtime set")?;
-                    return Ok(boolean(c.holds_unlisted_union()?));
+                    return Ok(boolean(c.formatting_raises_core()?));
                 }
             },
             V::Sparse(..) => {
                 for (x, present) in self.sp_members(cx, v)? {
-                    let held = self.formats_union(cx, &x)?;
+                    let held = self.formatting_raises_core(cx, &x)?;
                     parts.push(self.and(cx, present, held)?);
                 }
             }
@@ -21038,7 +21057,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 for k in 1..=cap.ok_or("formatting an unbounded sequence")? {
                     let i = V::C(CV::Int(k as i64));
                     let x = self.seq_at(cx, t, code, &i)?;
-                    let held = self.formats_union(cx, &x)?;
+                    let held = self.formatting_raises_core(cx, &x)?;
                     let present = self.arith(cx, "<=", i, len.clone())?;
                     parts.push(self.and(cx, present, held)?);
                 }
@@ -21086,7 +21105,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 V::Rec(fields) => fields.len() > 2,
                 V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => false,
             };
-            if may_overflow_first && !matches!(self.formats_union(cx, bag)?, V::C(CV::Bool(false)))
+            if may_overflow_first
+                && !matches!(self.formatting_raises_core(cx, bag)?, V::C(CV::Bool(false)))
             {
                 return Err("BagCardinality with unknown order of overflow and formatting".into());
             }
@@ -21167,8 +21187,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // TLC can copy a symbolic count and fail only when fingerprinting the
         // successor. Materializing it here would lose that generated state
         for (_, count) in &entries {
-            if !matches!(self.formats_union(cx, count)?, V::C(CV::Bool(false))) {
-                return Err("copying a nonenumerable union as a bag count".into());
+            if !matches!(
+                self.formatting_raises_core(cx, count)?,
+                V::C(CV::Bool(false))
+            ) {
+                return Err("copying a bag count that fails during fingerprinting".into());
             }
         }
         let result = V::Fun(self.tlc_sorted(entries)?);
@@ -22029,8 +22052,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(V::C(CV::Sym(Box::new(Sym::Seq(c)))))
             }
             ("SubSeq", [V::Seq(t, c, _), m, k]) => self.seq_subseq(cx, t, c, m, k),
-            ("SubSeq", [arg @ V::C(s), V::C(CV::Int(m)), V::C(CV::Int(k))]) => {
-                let xs = s.tuple_graph().ok_or("SubSeq of a non-sequence")?;
+            ("SubSeq", [arg, V::C(CV::Int(m)), V::C(CV::Int(k))])
+                if let Some(xs) = seq_graph(arg) =>
+            {
                 let (m, k, len) = (*m, *k, xs.len() as i64);
                 // TLC's SubSeq needs a sequence, is <<>> whenever m > k, and otherwise needs
                 // 1 <= m and k <= Len(s), each an error where it is reached
@@ -22038,8 +22062,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.check_argument(cx, V::C(CV::Bool(false)), arg)?;
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
-                Ok(V::C(CV::Tup(if lo <= hi {
-                    xs[(lo - 1) as usize..hi as usize].to_vec()
+                Ok(norm(V::Tup(if lo <= hi {
+                    xs[(lo - 1) as usize..hi as usize]
+                        .iter()
+                        .map(|(_, x)| x.clone())
+                        .collect()
                 } else {
                     Vec::new()
                 })))

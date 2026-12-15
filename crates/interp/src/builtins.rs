@@ -429,10 +429,10 @@ impl<'p> Machine<'p> {
         // TLC has counted the successor
         if entries
             .iter()
-            .any(|(_, count)| value::holds_unlisted_union(count))
+            .any(|(_, count)| value::formatting_raises_core(count))
         {
             return Err(Fault::unsupported(
-                "copying a nonenumerable union as a bag count",
+                "copying a bag count that fails during fingerprinting",
             ));
         }
         Value::fun(entries, Dom::Listed, budget)
@@ -781,11 +781,6 @@ impl<'p> Machine<'p> {
             // size(), such as counting SUBSET Nat, keeps its own class
             Bi::Cardinality => match ev(0)? {
                 v if tlc_enumerable(&v) => {
-                    if value::unsorted_enum(&v).is_some()
-                        && let Some(fault) = value::unsorted_error(&v, self.budget())
-                    {
-                        return Err(fault);
-                    }
                     count(value::tlc_size(&v, self.budget())?, "Cardinality")
                 }
                 v => Err(Fault::module_argument(

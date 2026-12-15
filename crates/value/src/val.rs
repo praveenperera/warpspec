@@ -28,7 +28,7 @@ use std::time::Instant;
 use serde_json::{Value as Json, json};
 use warpspec_sema::Atom;
 
-use crate::error::{DeferredFault, Fault, R};
+use crate::error::{DeferredFault, EvalErrorKind, Fault, R};
 use crate::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT};
 use crate::list::{List, Part, mix};
 use crate::memory::{ADMIT_FROM, Gate};
@@ -2780,7 +2780,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
             }
         }
         // TLC normalizes the set to size it, which -maxSetSize bounds
-        Lazy::Unreduced(..) => Ok(materialize(l, budget)?.members(budget)?.len() as u64),
+        Lazy::Unreduced(..) => Ok(v.members(budget)?.len() as u64),
         Lazy::Held(xs, _) => Ok(xs.len() as u64),
         Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => Err(Fault::eval(
@@ -3571,30 +3571,40 @@ pub fn holds_multi_field_record(v: &Value) -> bool {
 /// `swallow` in TLC and throws an uncaught `RuntimeException` when TLC formats an initial
 /// state error (exit 255)
 pub fn holds_unlisted_union(v: &Value) -> bool {
+    contains_lazy(v, |l| matches!(l, Lazy::Union(_)) && is_unlisted(l))
+}
+
+/// Whether printing a rejected argument raises a core error before Java can
+/// construct the module exception. A failed predicate keeps its own error class
+pub fn formatting_raises_core(v: &Value) -> bool {
+    contains_lazy(v, |l| match l {
+        Lazy::Union(_) => is_unlisted(l),
+        Lazy::Unreduced(_, _, Origin::Enum) => true,
+        Lazy::FailedFilter(_, _, err) => err.eval_error_kind() == EvalErrorKind::Core,
+        _ => false,
+    })
+}
+
+fn contains_lazy(v: &Value, test: fn(&Lazy) -> bool) -> bool {
+    let contains = |x: &Value| contains_lazy(x, test);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
         }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unlisted_union),
-        Value::Rec(fs) => fs.iter().any(|(_, x)| holds_unlisted_union(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| holds_unlisted_union(k) || holds_unlisted_union(x)),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains),
+        Value::Rec(fs) => fs.iter().any(|(_, x)| contains(x)),
+        Value::Fun(kv, _) => kv.iter().any(|(k, x)| contains(k) || contains(x)),
+        Value::Lazy(l) if test(l) => true,
         Value::Lazy(l) => match &**l {
-            Lazy::Union(_) if is_unlisted(l) => true,
-            Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) => holds_unlisted_union(s),
+            Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) => contains(s),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
-                holds_unlisted_union(a) || holds_unlisted_union(b)
+                contains(a) || contains(b)
             }
-            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| holds_unlisted_union(s)),
-            Lazy::Product(ss) => ss.iter().any(holds_unlisted_union),
-            Lazy::Unreduced(xs, ..) => xs.iter().any(holds_unlisted_union),
-            Lazy::Held(xs, held) => {
-                xs.iter().any(holds_unlisted_union) || holds_unlisted_union(held)
-            }
-            Lazy::FailedFilter(base, passed, _) => {
-                holds_unlisted_union(base) || passed.iter().any(holds_unlisted_union)
-            }
+            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| contains(s)),
+            Lazy::Product(ss) => ss.iter().any(contains),
+            Lazy::Unreduced(xs, ..) => xs.iter().any(contains),
+            Lazy::Held(xs, held) => xs.iter().any(contains) || contains(held),
+            Lazy::FailedFilter(base, passed, _) => contains(base) || passed.iter().any(contains),
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
         },
     }
@@ -5089,6 +5099,43 @@ mod tests {
     use warpspec_sema::Interner;
 
     const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+
+    #[test]
+    fn module_diagnostics_force_the_nested_set_they_print() {
+        let bad = Value::enumeration(vec![Value::Int(1), Value::Bool(true)], B).unwrap();
+        let good = Value::enumeration(vec![Value::Int(1)], B).unwrap();
+        let name = Interner::default().atom("a");
+        for set in [
+            Lazy::Subset(bad.clone()),
+            Lazy::Seq(bad.clone()),
+            Lazy::FunSet(bad.clone(), good.clone()),
+            Lazy::RecSet(vec![(name, bad.clone())]),
+            Lazy::Product(vec![bad.clone(), good.clone()]),
+            Lazy::cup(Value::Lazy(LazySet::new(Lazy::Nat)), bad.clone()),
+            Lazy::Cap(bad.clone(), good.clone()),
+            Lazy::Diff(bad, good.clone()),
+            Lazy::FailedFilter(
+                good.clone(),
+                B.items(vec![]).unwrap(),
+                DeferredFault::Eval("index".into()),
+            ),
+        ] {
+            let tuple = Value::tuple(B.items(vec![Value::Lazy(LazySet::new(set))]).unwrap());
+            assert!(
+                matches!(Fault::module_argument(&tuple, "range"), Fault::Eval(_)),
+                "{tuple}"
+            );
+        }
+        let filter = Value::Lazy(LazySet::new(Lazy::FailedFilter(
+            good,
+            B.items(vec![]).unwrap(),
+            DeferredFault::Module("division".into()),
+        )));
+        assert!(matches!(
+            Fault::module_argument(&filter, "range"),
+            Fault::Module(_)
+        ));
+    }
 
     #[test]
     fn one_non_name_quotes_the_entire_function_domain() {

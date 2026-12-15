@@ -375,11 +375,10 @@ impl Refusal {
 pub type R<T> = Result<T, Fault>;
 
 impl Fault {
-    /// An override that formats its rejected argument can fail in UnionValue.toString
-    /// before it constructs the module exception
+    /// Account for errors while printing the argument before Java throws
     pub fn module_argument(v: &crate::Value, message: impl Into<String>) -> Self {
-        if crate::holds_unlisted_union(v) {
-            Self::eval(format!("Attempted to enumerate {v}"))
+        if crate::formatting_raises_core(v) {
+            Self::eval(format!("Failed to format the argument {v}"))
         } else {
             Self::module(message)
         }

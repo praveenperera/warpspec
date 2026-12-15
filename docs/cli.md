@@ -56,7 +56,9 @@ A bare `INSTANCE` keeps the Java overrides of the top-level module that defines 
 
 `BagCardinality` checks each count before adding it. For example, `BagCardinality(<<2147483647, 1, UNION {Nat}>>)` overflows before it checks the third count. If the order is unknown and can change which error occurs first, warpspec stops with exit 1. It also stops if copying a count would force an infinite union before TLC counts the successor.
 
-When TLC reports a bad count, it prints the whole bag. If that operation must enumerate an infinite union, successor evaluation exits 75. A failed conversion to a function in `BagIn`, `CopiesIn` or `(+)` exits 255 before TLC prints the bag.
+When TLC reports a bad count, it prints the whole bag. If it must enumerate an infinite union or sort incomparable members such as `{1, TRUE}`, successor evaluation exits 75. A failed conversion to a function in `BagIn`, `CopiesIn` or `(+)` exits 255 before TLC prints the bag.
+
+TLC can copy a count in `BagOfAll` and discover the error only after it counts the successor. If warpspec cannot delay that error, it stops with exit 1 and omits the state counts.
 
 For membership in a set of sets, TLC can find a match before it compares an invalid member. If the compiled search cannot establish the comparison order, it stops with exit 1 and gives no verdict.
 
@@ -320,7 +322,11 @@ Compiled backends can stop with exit 1 when they cannot determine the order of t
 
 `Permutations` sorts its input before it builds the permutations. In a successor, `Permutations({1, TRUE})` exits 75 because TLC cannot compare the two members. The same error in an assumption exits 10.
 
+`Cardinality` sorts a set when it needs the size of that set. For example, `Cardinality(SUBSET {1, TRUE})` exits 75 during successor evaluation. But `Cardinality([{1, TRUE} -> {1}])` returns 1 because a function with a single possible output does not require a count of its inputs.
+
 Sequence operators print an invalid argument when they report an error. For example, `SubSeq(<<UNION {Nat}>>, 2, 2)` exits 75 during successor evaluation because the range error makes TLC print the sequence. An empty slice with the bounds 2 and 1 succeeds.
+
+Printing a rejected argument can require TLC to sort a set inside it. For example, `Len({1, TRUE})` exits 75 because the comparison fails. With `Len({1, 2})`, printing succeeds and TLC reports the sequence error with exit 255. Only members of the selected set affect the result.
 
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.
 

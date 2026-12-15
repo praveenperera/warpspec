@@ -501,6 +501,9 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         (12, FaultKind::UnknownError),
         (13, FaultKind::EvalError),
         (14, FaultKind::EvalError),
+        (15, FaultKind::EvalError),
+        (16, FaultKind::EvalError),
+        (17, FaultKind::ModuleError),
     ] {
         let s = [x];
         let got = ptx_traced(&p, m.meta.words, 1, &s).unwrap();

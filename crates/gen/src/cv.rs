@@ -658,7 +658,14 @@ impl CV {
             ))
         };
         let sym = match self {
-            CV::Set(xs) => return Ok(xs.len() as u64),
+            CV::Set(xs) => {
+                if crate::stage::sort_stops(xs, ord.unwrap_or(&TlcOrder::default())) {
+                    return Err(eval_error(
+                        "Cardinality of a set with incomparable elements".into(),
+                    ));
+                }
+                return Ok(i32::try_from(xs.len()).map_err(|_| over())? as u64);
+            }
             CV::Sym(sym) => sym,
             _ => {
                 return Err(eval_error(format!(
@@ -2679,9 +2686,9 @@ fn tlc_product_size<'a>(
 }
 
 impl CV {
-    /// Whether formatting this argument forces a UnionValue to enumerate
-    pub(crate) fn holds_unlisted_union(&self) -> R<bool> {
-        Ok(warpspec_value::holds_unlisted_union(
+    /// Whether printing this argument raises a core error
+    pub(crate) fn formatting_raises_core(&self) -> R<bool> {
+        Ok(warpspec_value::formatting_raises_core(
             &self.diagnostic_value()?,
         ))
     }
@@ -2741,7 +2748,7 @@ impl CV {
                 for x in xs {
                     out.push(x.to_value(interner, budget)?);
                 }
-                Value::set(out, budget, false)
+                Value::enumeration(out, budget)
             }
             CV::Sym(sym) => match &**sym {
                 Sym::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
