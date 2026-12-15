@@ -1158,8 +1158,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         match t {
             Ty::Enum(u) => {
-                let Value::Set(list) =
-                    self.order.tracker.stage_set(u.list.iter().cloned().chain([x.clone()]).collect())
+                let Value::Set(list) = self
+                    .order
+                    .tracker
+                    .stage_set(u.list.iter().cloned().chain([x.clone()]).collect())
                 else {
                     return None;
                 };
@@ -1175,7 +1177,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         match (s, t) {
             (Ty::Set(u), Ty::Set(w)) => {
                 let list =
-                    Value::canonical_members(u.list.iter().chain(&w.list).cloned().collect()).ok()?;
+                    Value::canonical_members(u.list.iter().chain(&w.list).cloned().collect())
+                        .ok()?;
                 Some(Ty::Set(Rc::new(Univ::new(list))))
             }
             (

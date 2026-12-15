@@ -688,7 +688,11 @@ impl Io {
     pub fn apply(&self) -> R<Record> {
         // writes a process run already performed, as TLC had performed them by then
         let (done, mut before) = self.flushed.clone();
-        apply_writes(&mut self.generation.borrow_mut(), &self.writes[done.min(self.writes.len())..], &mut before)?;
+        apply_writes(
+            &mut self.generation.borrow_mut(),
+            &self.writes[done.min(self.writes.len())..],
+            &mut before,
+        )?;
         Ok(Record {
             files: before,
             ran: self.ran.clone(),
@@ -705,9 +709,9 @@ fn apply_writes(run: &mut Generation, writes: &[Write], before: &mut Snapshot) -
         before
             .entry(w.path.clone())
             .or_insert_with(|| on_disk_now(&w.path));
-            let (gate, start) = run.live()?;
-            let permit = gate.authorize_write(start).map_err(|e| e.to_string())?;
-            w.apply(permit)?;
+        let (gate, start) = run.live()?;
+        let permit = gate.authorize_write(start).map_err(|e| e.to_string())?;
+        w.apply(permit)?;
     }
     Ok(())
 }
@@ -745,7 +749,11 @@ pub(crate) enum Generation {
     Private(SpeculativeLedger),
 }
 
-impl Default for Generation { fn default() -> Self { Self::new(false) } }
+impl Default for Generation {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
 
 impl Generation {
     pub(crate) fn new(private: bool) -> Self {
@@ -767,9 +775,7 @@ impl Generation {
     fn live(&mut self) -> R<(&mut EffectGate, &LiveStartup)> {
         match self {
             Self::Live(gate, start) => Ok((gate, start)),
-            Self::Private(_) => {
-                Err("a speculative generation cannot change the world".into())
-            }
+            Self::Private(_) => Err("a speculative generation cannot change the world".into()),
         }
     }
 
@@ -877,7 +883,6 @@ impl EffectBuiltins {
             slot,
         }
     }
-
 
     pub(crate) fn for_session(
         config: Config,
@@ -2477,7 +2482,10 @@ impl Builtins {
                         let j = self.below(i as u64 + 1) as usize;
                         xs.swap(i, j);
                     }
-                    Ok(self.order.tracker.stage_fun(domain.into_iter().zip(xs).collect()))
+                    Ok(self
+                        .order
+                        .tracker
+                        .stage_fun(domain.into_iter().zip(xs).collect()))
                 }
                 Lazy::Interval(lo, hi) if hi >= lo => {
                     let span: u128 = (*hi as i128 - *lo as i128 + 1) as u128;
@@ -2751,7 +2759,10 @@ impl Builtins {
                         };
                         copies.extend(std::iter::repeat_n(idle.clone(), workers as usize - 1));
                     }
-                    named.push((self.order.string(POSSIBLE_REGISTER.into()), Value::tuple_entries(copies)));
+                    named.push((
+                        self.order.string(POSSIBLE_REGISTER.into()),
+                        Value::tuple_entries(copies),
+                    ));
                 }
                 Ok(match named.is_empty() {
                     true => Value::tuple_entries(Vec::new()),
@@ -3066,6 +3077,9 @@ impl Builtins {
         classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<Value>> {
+        if let Some(result) = self.community_method(op, args) {
+            return Some(result);
+        }
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         Some(match (op, args) {
             ("SequencesExt!SetToSeq", [s]) => self.set_to_seq(s),
@@ -3169,6 +3183,9 @@ impl Builtins {
         classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<Value>> {
+        if let Some(result) = self.community_method(op, args) {
+            return Some(result);
+        }
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         if let Some(r) = self.java_classes(op, args, classes) {
             return Some(r);
@@ -3177,21 +3194,7 @@ impl Builtins {
             return Some(r);
         }
         Some(match (op, args) {
-            // the Java lists the set as TLC normalizes it
-            ("SequencesExt!SetToSeq", [s]) if !matches!(s, Value::Set(_) | Value::Lazy(_)) => {
-                Err(eval_error(format!("SetToSeq of {s}, which is not a set")))
-            }
-            ("SequencesExt!SetToSeq", [s]) => s.elems().and_then(|xs| {
-                if crate::stage::sort_stops(&xs, &self.order) {
-                    return Err(eval_error(format!(
-                        "SetToSeq of {s}, whose members TLC cannot compare"
-                    )));
-                }
-                self.order.sort(&xs).map(Value::tuple_entries).ok_or_else(|| {
-                    format!("SetToSeq of {s}, whose members' TLC order the generator does not know")
-                        .into()
-                })
-            }),
+            ("SequencesExt!SetToSeq", [s]) => self.set_to_seq(s),
             ("IOUtils!IOEnv", []) => {
                 let order = self.order.clone();
                 self.env()
@@ -3288,6 +3291,12 @@ impl Builtins {
         })
     }
 
+    fn community_method(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
+        let method = JavaOverride::qualified(op)?;
+        warpspec_value::stdlib::community_method(method, args, self.order.budget())
+            .map(|result| result.and_then(crate::univ::Record::for_layout))
+    }
+
     fn set_to_seq(&self, s: &Value) -> R<Value> {
         let b = self.order.budget();
         let listed;
@@ -3336,7 +3345,7 @@ impl Builtins {
         if !matches!(v, Value::Str(_)) && !names_known(v, &self.order) {
             return Err(refuse("the order of names is unknown"));
         }
-        let ordered = ordered_for_fp(v,budget)?;
+        let ordered = ordered_for_fp(v, budget)?;
         let fp = ValueFp64::new(self.fingerprint_index().unwrap_or(0))?;
         let result = fp.tlc_fp(&ordered, budget).map_err(|e| {
             if e.is_refusal() || matches!(e, warpspec_value::Fault::Overflow(_)) {
@@ -3356,8 +3365,9 @@ impl Builtins {
         for name in vars.keys() {
             order.intern(name, crate::univ::MadeAt::AfterSearch)?;
         }
-        Ok(order.tracker.stage_set(vars.keys().cloned().map(|s| order.string(s)).collect(),
-        ))
+        Ok(order
+            .tracker
+            .stage_set(vars.keys().cloned().map(|s| order.string(s)).collect()))
     }
 
     /// Read one variable without constructing a record from unrelated names
@@ -3432,7 +3442,12 @@ impl Builtins {
 
     /// IOUtils requires tuples for commands and templates and records for TXT options.
     /// A failed options cast returns an error record
-    fn java_classes(&mut self, op: &str, args: &[Value], classes: &[HeldClass]) -> Option<R<Value>> {
+    fn java_classes(
+        &mut self,
+        op: &str,
+        args: &[Value],
+        classes: &[HeldClass],
+    ) -> Option<R<Value>> {
         let fcn = |i: usize| classes.get(i) == Some(&HeldClass::Function);
         let not_seq = |name: &str, i: usize| {
             Some(Err(eval_error(format!(
@@ -4027,7 +4042,13 @@ impl Builtins {
     /// with `params` as Java's `String.format` does for the template operators, in the I/O
     /// directory with the environment plus `env`, and gives its exit value and output. TLC
     /// runs it each time it evaluates the call
-    fn exec(&mut self, op: &'static str, env: Option<&Value>, cmd: &Value, params: Option<&Value>) -> R<Value> {
+    fn exec(
+        &mut self,
+        op: &'static str,
+        env: Option<&Value>,
+        cmd: &Value,
+        params: Option<&Value>,
+    ) -> R<Value> {
         if !self.process_frame() {
             return Err(Self::process_refusal(op));
         }
@@ -4123,7 +4144,8 @@ impl Builtins {
                     Self::run_process(&self.config, permit, op, &argv, &vars)?
                 } else {
                     self.flush_writes()?;
-                    { let mut run = self.io.generation.borrow_mut();
+                    {
+                        let mut run = self.io.generation.borrow_mut();
                         let (gate, start) = run.live()?;
                         let permit = gate.authorize_process(start).map_err(|e| e.to_string())?;
                         Self::run_process(&self.config, permit, op, &argv, &vars)
@@ -4179,7 +4201,11 @@ impl Builtins {
             let (done, before) = &mut self.disk.borrow_mut().flushed;
             let start = (*done).max(self.startup_writes);
             if start < io.writes.len() {
-                apply_writes(&mut self.io.generation.borrow_mut(), &io.writes[start..], before)?;
+                apply_writes(
+                    &mut self.io.generation.borrow_mut(),
+                    &io.writes[start..],
+                    before,
+                )?;
                 *done = io.writes.len();
             }
             Ok(())
@@ -4834,7 +4860,9 @@ fn ring_node(order: &TlcOrder, args: [&Value; 5]) -> R<Value> {
 
 /// TLC casts the argument before it can read any record fields
 fn svg_record(op: &str, value: &Value, class: Option<&HeldClass>) -> R<()> {
-    if !matches!(value, Value::Rec(_, warpspec_value::RecordForm::Record)) || class == Some(&HeldClass::Function) {
+    if !matches!(value, Value::Rec(_, warpspec_value::RecordForm::Record))
+        || class == Some(&HeldClass::Function)
+    {
         return Err(eval_error(format!("{op} expected a record, got {value}")));
     }
     match class {
@@ -4844,7 +4872,13 @@ fn svg_record(op: &str, value: &Value, class: Option<&HeldClass>) -> R<()> {
 }
 
 /// SVG's PointOnLine(from, to, k): `from` moved a `k`th of the way to `to`
-fn point_on_line(order: &TlcOrder, from: &Value, to: &Value, k: &Value, classes: &[HeldClass]) -> R<Value> {
+fn point_on_line(
+    order: &TlcOrder,
+    from: &Value,
+    to: &Value,
+    k: &Value,
+    classes: &[HeldClass],
+) -> R<Value> {
     // both Java parameters require RecordValue, even for a function printed as a record
     for (i, p) in [from, to].into_iter().enumerate() {
         svg_record("PointOnLine", p, classes.get(i))?;
@@ -4934,7 +4968,6 @@ const JAVA_TYPED: &[&str] = &[
     "CBOR!CBORDeserialize",
     "Statistics!ChiSquare",
 ];
-
 
 /// What every refusal of an operator TLC evaluates for each state says, so the generator
 /// can add where the spec calls it
@@ -5223,7 +5256,8 @@ pub fn permutations(s: &Value, order: &TlcOrder) -> R<Value> {
         }
         perms = next;
     }
-    Ok(order.tracker.stage_set(perms
+    Ok(order.tracker.stage_set(
+        perms
             .into_iter()
             .map(|p| {
                 order.tracker.stage_fun(
@@ -5748,7 +5782,11 @@ fn json_snapshot(v: &Value, ord: Option<&Printer>, held: &HeldFields) -> R<Value
                 .into_iter()
                 .map(|(n, x)| {
                     Ok((
-                        fs.iter().find(|(key,_)| key == &n).expect("existing record key").0.clone(),
+                        fs.iter()
+                            .find(|(key, _)| key == &n)
+                            .expect("existing record key")
+                            .0
+                            .clone(),
                         json_snapshot(&x, ord, held.field(&n))?,
                     ))
                 })
@@ -6014,7 +6052,10 @@ mod tests {
             Value::stage_listed(vec![Value::Int(2), Value::Int(1)]),
             crate::stage::TlcOrder::default().record(vec![
                 ("b".into(), Value::Bool(true)),
-                ("a".into(), crate::stage::TlcOrder::default().model("m".into())),
+                (
+                    "a".into(),
+                    crate::stage::TlcOrder::default().model("m".into()),
+                ),
             ]),
             Value::stage_fun(vec![(Value::Int(2), s("x")), (Value::Int(3), s("y"))]),
             Value::tuple_entries(vec![]),
@@ -6052,8 +6093,7 @@ mod tests {
         );
         assert_eq!(
             connected_components(&g).unwrap(),
-            Value::stage_listed(vec![set(&[1, 2]), set(&[3]), set(&[4])]
-            )
+            Value::stage_listed(vec![set(&[1, 2]), set(&[3]), set(&[4])])
         );
         // edges that are no sets add nothing
         let g = graph(ints(&[1, 2]), ints(&[1]));
@@ -6063,7 +6103,10 @@ mod tests {
         );
         // strings and model values join as integers do
         let g = graph(
-            vec![crate::stage::TlcOrder::default().model("m1".into()), crate::stage::TlcOrder::default().model("m2".into())],
+            vec![
+                crate::stage::TlcOrder::default().model("m1".into()),
+                crate::stage::TlcOrder::default().model("m2".into()),
+            ],
             vec![Value::stage_listed(vec![
                 crate::stage::TlcOrder::default().model("m1".into()),
                 crate::stage::TlcOrder::default().model("m2".into()),
@@ -6084,7 +6127,9 @@ mod tests {
         // a record node beside a tuple endpoint of another size
         refused(graph(
             vec![rec(Value::Int(1))],
-            vec![Value::stage_listed(vec![Value::tuple_entries(ints(&[1, 2]))])],
+            vec![Value::stage_listed(vec![Value::tuple_entries(ints(&[
+                1, 2,
+            ]))])],
         ));
         // a function node beside a function endpoint
         refused(graph(
@@ -6094,7 +6139,10 @@ mod tests {
             ])],
             vec![Value::stage_listed(vec![Value::stage_fun(vec![
                 (Value::Int(1), Value::Int(1)),
-                (crate::stage::TlcOrder::default().model("m1".into()), Value::Int(1)),
+                (
+                    crate::stage::TlcOrder::default().model("m1".into()),
+                    Value::Int(1),
+                ),
             ])])],
         ));
         // a set node, equal to its endpoint, TLC cannot normalize
@@ -6107,7 +6155,9 @@ mod tests {
         refused(graph(vec![Value::Int(1), s("x")], vec![]));
         refused(graph(
             ints(&[1, 2]),
-            vec![Value::stage_listed(vec![crate::stage::TlcOrder::default().model("m1".into())])],
+            vec![Value::stage_listed(vec![
+                crate::stage::TlcOrder::default().model("m1".into()),
+            ])],
         ));
         refused(graph(
             vec![],
@@ -6124,8 +6174,7 @@ mod tests {
                 vec![Value::stage_listed(vec![m("A_a"), m("A_b")])]
             ))
             .unwrap(),
-            Value::stage_listed(vec![Value::stage_listed(vec![m("A_a"), m("A_b")])]
-            )
+            Value::stage_listed(vec![Value::stage_listed(vec![m("A_a"), m("A_b")])])
         );
         refused(graph(vec![m("A_a"), m("B_a")], vec![]));
         refused(graph(
@@ -6177,8 +6226,7 @@ mod tests {
     #[test]
     fn replay_checks_subset_count_and_expected_size_even_for_the_same_domain() {
         let domain = Value::stage_listed(vec![Value::Int(1), Value::Int(2)]);
-        let result = Value::stage_listed(vec![Value::stage_listed(vec![Value::Int(2)])],
-        );
+        let result = Value::stage_listed(vec![Value::stage_listed(vec![Value::Int(2)])]);
         let key = |n| Input::new(&warpspec_value::Value::Int(n), Budget::OUTSIDE_EVAL).unwrap();
         let call = DrawCall::RandomSetOfSubsets(
             key(1),
@@ -6227,9 +6275,9 @@ mod tests {
                 TlcOrder::default(),
             );
             b.enter(FrameKind::Assume, "ASSUME");
-            let set = crate::univ::OrderTracker::default().describe(Lazy::Subset(Value::stage_listed(
-                (1..=40).map(Value::Int).collect(),
-            )));
+            let set = crate::univ::OrderTracker::default().describe(Lazy::Subset(
+                Value::stage_listed((1..=40).map(Value::Int).collect()),
+            ));
             let v = b
                 .tlc("RandomElement", std::slice::from_ref(&set), &[])
                 .unwrap()
@@ -6405,11 +6453,14 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            permutations(&Value::stage_listed(vec![Value::Int(1), Value::Int(2)]), &order)
-                .unwrap()
-                .elems()
-                .unwrap()
-                .len(),
+            permutations(
+                &Value::stage_listed(vec![Value::Int(1), Value::Int(2)]),
+                &order
+            )
+            .unwrap()
+            .elems()
+            .unwrap()
+            .len(),
             2
         );
     }
@@ -6426,7 +6477,8 @@ mod tests {
             TlcOrder::default(),
         );
         let ints = |n: i64| Value::stage_listed((1..=n).map(Value::Int).collect());
-        let product = crate::univ::OrderTracker::default().describe(Lazy::Product(vec![ints(4), ints(4)]));
+        let product =
+            crate::univ::OrderTracker::default().describe(Lazy::Product(vec![ints(4), ints(4)]));
         let interval = crate::univ::OrderTracker::default().describe(Lazy::Interval(1, 12));
         for v in [
             ints(11),
@@ -6470,7 +6522,9 @@ mod tests {
         assert_eq!(iv(-1, 12).subseteq_in(&nat, None), Ok(false));
         assert_eq!(iv(1, 12).subseteq_in(&iv(0, 12), None), Ok(true));
         assert_eq!(iv(1, 12).subseteq_in(&iv(2, 12), None), Ok(false));
-        let cup = crate::univ::OrderTracker::default().cup(nat.clone(), strings.clone()).unwrap();
+        let cup = crate::univ::OrderTracker::default()
+            .cup(nat.clone(), strings.clone())
+            .unwrap();
         assert_eq!(iv(0, 2_147_483_647).subseteq_in(&cup, None), Ok(true));
         // walked member by member where the first operand does not hold them all
         let listed = Value::stage_listed((0..=20).map(Value::Int).collect());
@@ -6727,7 +6781,9 @@ mod tests {
         assert_eq!(
             pure.read_builtins(|b| b.java_pure(
                 "IOUtils!IOExec",
-                &[Value::tuple_entries(vec![crate::stage::TlcOrder::default().string("echo".into())])],
+                &[Value::tuple_entries(vec![
+                    crate::stage::TlcOrder::default().string("echo".into())
+                ])],
                 &[crate::const_eval::HeldClass::Plain],
                 &[]
             )),
@@ -6819,11 +6875,10 @@ mod tests {
             (Value::Int(-5), -389910166),
             (
                 Value::stage_listed(vec![
-                        Value::stage_listed(vec![Value::Int(2)]),
-                        Value::stage_listed(vec![Value::Int(1), Value::Int(3)]),
-                        Value::stage_listed(vec![]),
-                    ],
-                ),
+                    Value::stage_listed(vec![Value::Int(2)]),
+                    Value::stage_listed(vec![Value::Int(1), Value::Int(3)]),
+                    Value::stage_listed(vec![]),
+                ]),
                 -1281910619,
             ),
         ] {
@@ -6949,31 +7004,39 @@ fn names_known(v: &Value, ord: &TlcOrder) -> bool {
 }
 
 // the order installed for fingerprinting can include names interned after construction
-fn ordered_for_fp(v: &Value, b:Budget<'_>) -> R<Value> {
+fn ordered_for_fp(v: &Value, b: Budget<'_>) -> R<Value> {
     Ok(match v {
-        Value::Set(xs) => Value::set(xs.iter().map(|v|ordered_for_fp(v,b)).collect::<R<_>>()?, b, true)?,
+        Value::Set(xs) => Value::set(
+            xs.iter().map(|v| ordered_for_fp(v, b)).collect::<R<_>>()?,
+            b,
+            true,
+        )?,
         Value::Seq(xs, dom) => Value::Seq(
-            b.items(xs.iter().map(|v|ordered_for_fp(v,b)).collect::<R<_>>()?)?,
+            b.items(xs.iter().map(|v| ordered_for_fp(v, b)).collect::<R<_>>()?)?,
             *dom,
         ),
         Value::Rec(fs, form) => {
             let mut fields = fs
                 .iter()
-                .map(|(n, x)| Ok((n.clone(), ordered_for_fp(x,b)?)))
+                .map(|(n, x)| Ok((n.clone(), ordered_for_fp(x, b)?)))
                 .collect::<R<Vec<_>>>()?;
             fields.sort_by(|a, b| a.0.cmp(&b.0));
             Value::Rec(b.items(fields)?, *form)
         }
         Value::Fun(kv, dom) => Value::fun(
             kv.iter()
-                .map(|(k, x)| Ok((ordered_for_fp(k,b)?, ordered_for_fp(x,b)?)))
+                .map(|(k, x)| Ok((ordered_for_fp(k, b)?, ordered_for_fp(x, b)?)))
                 .collect::<R<_>>()?,
             *dom,
             b,
         )?,
         Value::Lazy(s) if !matches!(&**s, Lazy::Interval(..)) => {
             let xs = v.members(b)?;
-            Value::set(xs.iter().map(|v|ordered_for_fp(v,b)).collect::<R<_>>()?, b, true)?
+            Value::set(
+                xs.iter().map(|v| ordered_for_fp(v, b)).collect::<R<_>>()?,
+                b,
+                true,
+            )?
         }
         _ => v.clone(),
     })

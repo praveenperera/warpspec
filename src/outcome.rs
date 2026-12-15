@@ -600,7 +600,7 @@ impl InvariantReplay {
                 state,
             }) => {
                 let check = *check;
-                match (*kind,name.as_deref(),state) {
+                match (*kind, name.as_deref(), state) {
                     (Some(kind), _, _) => Self::Raised { check, kind },
                     (None, Some(name), Some(state))
                         if matches!(

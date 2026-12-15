@@ -1055,7 +1055,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 Lazy::RecSet(fs) => {
                     let mut fs = fs.clone();
-                    fs.sort_by(|a,b| a.0.cmp(&b.0));
+                    fs.sort_by(|a, b| a.0.cmp(&b.0));
                     LazySet::RecSet(
                         fs.iter()
                             .map(|(n, x)| Ok((self.h_str(n)?, self.lazy_set(x)?)))

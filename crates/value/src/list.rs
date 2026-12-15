@@ -539,41 +539,46 @@ impl Hasher for Prehashed {
 #[derive(Debug, Default)]
 pub struct OrderLog(std::cell::RefCell<Vec<Vec<std::rc::Weak<Cell<bool>>>>>);
 impl OrderLog {
-/// Isolate normalization of shared insertion orders in a speculative evaluation
-pub fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
-    let Err(value) = self.try_order(|| Err::<std::convert::Infallible, T>(evaluate()));
-    value
-}
-
-/// Commit normalization only if the operation succeeds, including in an enclosing probe
-pub(crate) fn try_order<T, E>(&self, evaluate: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-    struct Restore<'a> { owner: &'a OrderLog,
-        committed: bool,
+    /// Isolate normalization of shared insertion orders in a speculative evaluation
+    pub fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
+        let Err(value) = self.try_order(|| Err::<std::convert::Infallible, T>(evaluate()));
+        value
     }
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            { let mut scopes = self.owner.0.borrow_mut();
-                let log = scopes.pop().expect("active normalization");
-                if self.committed {
-                    if let Some(parent) = scopes.last_mut() {
-                        parent.extend(log);
-                    }
-                } else {
-                    for flag in log {
-                        if let Some(flag) = flag.upgrade() {
-                            flag.set(false);
+
+    /// Commit normalization only if the operation succeeds, including in an enclosing probe
+    pub(crate) fn try_order<T, E>(&self, evaluate: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        struct Restore<'a> {
+            owner: &'a OrderLog,
+            committed: bool,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut scopes = self.owner.0.borrow_mut();
+                    let log = scopes.pop().expect("active normalization");
+                    if self.committed {
+                        if let Some(parent) = scopes.last_mut() {
+                            parent.extend(log);
+                        }
+                    } else {
+                        for flag in log {
+                            if let Some(flag) = flag.upgrade() {
+                                flag.set(false);
+                            }
                         }
                     }
                 }
             }
         }
+        self.0.borrow_mut().push(Vec::new());
+        let mut restore = Restore {
+            owner: self,
+            committed: false,
+        };
+        let result = evaluate();
+        restore.committed = result.is_ok();
+        result
     }
-    self.0.borrow_mut().push(Vec::new());
-    let mut restore = Restore {owner:self,  committed: false };
-    let result = evaluate();
-    restore.committed = result.is_ok();
-    result
-}
 }
 
 enum EntryOrder {
@@ -681,7 +686,11 @@ impl<T> List<T> {
             self.header().order.get().map(Box::as_ref)
             && !normalized.replace(true)
         {
-            if let Some(log) = log && let Some(scope) = log.0.borrow_mut().last_mut() { scope.push(std::rc::Rc::downgrade(normalized)); }
+            if let Some(log) = log
+                && let Some(scope) = log.0.borrow_mut().last_mut()
+            {
+                scope.push(std::rc::Rc::downgrade(normalized));
+            }
         }
     }
 }

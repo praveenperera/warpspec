@@ -79,7 +79,13 @@ impl Record {
                 };
             }
         }
-        if let RecordMode::Search(order) = mode && fs.iter().filter(|(n,_)| order.rank(n).is_none()).nth(1).is_some() {
+        if let RecordMode::Search(order) = mode
+            && fs
+                .iter()
+                .filter(|(n, _)| order.rank(n).is_none())
+                .nth(1)
+                .is_some()
+        {
             return Err("a record with several fields whose order depends on the search".into());
         }
         Ok(Value::record_entries(fs))
@@ -125,7 +131,7 @@ pub(crate) trait Staged {
     fn input_record(fs: Vec<(Atom, Value)>, mode: RecordMode<'_>) -> R<Value>;
     fn stage_rec(fs: Vec<(Atom, Value)>) -> Value;
     fn stage_fun(kv: Vec<(Value, Value)>) -> Value;
-    fn sorted_graph(kv: Vec<(Value,Value)>) -> Value;
+    fn sorted_graph(kv: Vec<(Value, Value)>) -> Value;
     fn numeric_record(&self) -> bool;
     fn int_extent(&self) -> Option<(i64, i64)>;
     fn stage_graph(&self) -> Option<Vec<(Value, Value)>>;
@@ -154,7 +160,8 @@ impl Staged for Value {
     }
     fn check_union_enumeration(&self) -> R<()> {
         if matches!(self, Value::Lazy(s) if matches!(**s, Lazy::Cup(..) | Lazy::Union(_)))
-            && warpspec_value::definitely_non_enumerable(self, Budget::OUTSIDE_EVAL)? {
+            && warpspec_value::definitely_non_enumerable(self, Budget::OUTSIDE_EVAL)?
+        {
             return Err(eval_error(format!("Attempted to enumerate {self}")));
         }
         Ok(())
@@ -162,14 +169,20 @@ impl Staged for Value {
     fn formatting_raises_core(&self) -> R<bool> {
         match warpspec_value::check_diagnostic(self) {
             Ok(()) => Ok(false),
-            Err(f) if f.class().eval_error_kind() == Some(warpspec_value::EvalErrorKind::Core) => Ok(true),
+            Err(f) if f.class().eval_error_kind() == Some(warpspec_value::EvalErrorKind::Core) => {
+                Ok(true)
+            }
             Err(f) => Err(f),
         }
     }
-    fn argument_error(&self, message: String) -> Fault { Fault::module_argument(self, message) }
+    fn argument_error(&self, message: String) -> Fault {
+        Fault::module_argument(self, message)
+    }
     fn canonical_members(xs: Vec<Value>) -> Result<Vec<Value>, Vec<Value>> {
         let set = Self::stage_listed(xs);
-        if let Some(base) = set.powerset_base() && base.len() > LISTED_SUBSET_BASE {
+        if let Some(base) = set.powerset_base()
+            && base.len() > LISTED_SUBSET_BASE
+        {
             return Err(base);
         }
         let Self::Set(xs) = set else { unreachable!() };
@@ -185,10 +198,7 @@ impl Staged for Value {
         Value::Set(entries(xs))
     }
     fn record_entries(fs: Vec<(Atom, Value)>) -> Value {
-        Value::Rec(
-            entries(fs),
-            RecordForm::Record,
-        )
+        Value::Rec(entries(fs), RecordForm::Record)
     }
     /// Whether TLC can fingerprint this value as a state's: it normalizes every set it holds
     /// by listing its members, so a described set must be finite and, with `tlc_ints`, have a
@@ -747,7 +757,6 @@ impl Staged for Value {
         }
     }
 
-
     /// The set of `xs`, listed whatever it is
     fn stage_listed(mut xs: Vec<Value>) -> Value {
         xs.sort();
@@ -773,7 +782,6 @@ impl Staged for Value {
         (b.len() < usize::BITS as usize && xs.len() == 1 << b.len()).then_some(b.to_vec())
     }
 
-
     /// A record read from input, before the compiler can normalize or intern it
     fn try_rec(fs: Vec<(Atom, Value)>) -> R<Value> {
         Self::input_record(fs, RecordMode::Compile)
@@ -781,7 +789,7 @@ impl Staged for Value {
 
     /// Finalizers replay interpreted inputs without building a packed model
     fn input_record(mut fs: Vec<(Atom, Value)>, mode: RecordMode<'_>) -> R<Value> {
-        fs.sort_by(|a,b| a.0.cmp(&b.0));
+        fs.sort_by(|a, b| a.0.cmp(&b.0));
         Record::in_order(fs, mode)
     }
 
@@ -796,7 +804,7 @@ impl Staged for Value {
         kv.sort_by(|a, b| a.0.cmp(&b.0));
         Self::sorted_graph(kv)
     }
-    fn sorted_graph(mut kv: Vec<(Value,Value)>) -> Value {
+    fn sorted_graph(mut kv: Vec<(Value, Value)>) -> Value {
         kv.dedup_by(|a, b| a.0 == b.0);
         let is_seq = kv
             .iter()
@@ -912,7 +920,11 @@ impl Staged for Value {
                 .find(|(n, _)| n == f)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
-            Value::Fun(kv, _) => kv.iter().find(|(k,_)| matches!(k,Value::Str(n) if n == f)).map(|(_,x)|x.clone()).ok_or_else(||eval_error(format!("no field {f} in {self}"))),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .find(|(k, _)| matches!(k,Value::Str(n) if n == f))
+                .map(|(_, x)| x.clone())
+                .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
             // TLC's error, as selecting a field is applying the record to its name
             _ => Err(eval_error(format!("field {f} of a non-record {self}"))),
         }
@@ -932,7 +944,8 @@ impl Staged for Value {
                     unreachable!("not constructed during staging")
                 }
                 Lazy::FunSet(..) | Lazy::RecSet(_) | Lazy::Product(_) => {
-                    let Value::Set(xs) = Value::stage_listed(self.stage_members()?.collect()) else {
+                    let Value::Set(xs) = Value::stage_listed(self.stage_members()?.collect())
+                    else {
                         unreachable!()
                     };
                     Ok(xs.to_vec())
@@ -2225,11 +2238,17 @@ pub(crate) struct OrderTracker {
 }
 
 impl OrderTracker {
-    pub(crate) fn stage_fun(&self, mut kv: Vec<(Value,Value)>) -> Value { self.ranks.sort_value_by(&mut kv, |a,b| a.0.cmp(&b.0)); Value::sorted_graph(kv) }
+    pub(crate) fn stage_fun(&self, mut kv: Vec<(Value, Value)>) -> Value {
+        self.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
+        Value::sorted_graph(kv)
+    }
     /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
     /// `SUBSET b` form, the one `self.powerset` gives it
     pub(crate) fn stage_set(&self, xs: Vec<Value>) -> Value {
-        let mut xs = xs; self.ranks.sort_value_by(&mut xs, Ord::cmp); xs.dedup(); let s = Value::set_entries(xs);
+        let mut xs = xs;
+        self.ranks.sort_value_by(&mut xs, Ord::cmp);
+        xs.dedup();
+        let s = Value::set_entries(xs);
         match s.powerset_base() {
             Some(b) if b.len() > LISTED_SUBSET_BASE => {
                 self.describe(Lazy::Subset(Value::set_entries(b)))
@@ -2296,54 +2315,63 @@ impl OrderTracker {
             _ => Err("union of a non-set".into()),
         }
     }
-    pub(crate) fn take(&self) -> Option<String> { self.pending.take() }
-    pub(crate) fn undecided(&self) -> bool { self.pending.borrow().is_some() }
+    pub(crate) fn take(&self) -> Option<String> {
+        self.pending.take()
+    }
+    pub(crate) fn undecided(&self) -> bool {
+        self.pending.borrow().is_some()
+    }
     pub(crate) fn describe(&self, set: Lazy) -> Value {
-        Value::Lazy(warpspec_value::LazySet::staged(set, std::rc::Rc::new(self.clone())))
+        Value::Lazy(warpspec_value::LazySet::staged(
+            set,
+            std::rc::Rc::new(self.clone()),
+        ))
     }
     fn record(&self, a: &Value, b: &Value) {
-        self.pending.borrow_mut().get_or_insert_with(|| format!("{} and {}", a.brief(), b.brief()));
+        self.pending
+            .borrow_mut()
+            .get_or_insert_with(|| format!("{} and {}", a.brief(), b.brief()));
     }
 }
 
 impl warpspec_value::val::SetOrder for OrderTracker {
-/// Keep layout keys distinct until the generator can refuse an ambiguous representation
-fn compare(&self, a: &Value, b: &Value) -> Option<Ordering> {
-    let size = match (a.count(), b.count()) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => return None,
-    };
-    if size.is_ne() || a == b {
-        return Some(size);
-    }
-    let listing = |v: &Value| match v {
-        Value::Set(xs) => Some(xs.to_vec()),
-        _ if v.count()? <= 1 << 16 => v.elems().ok(),
-        _ => None,
-    };
-    let order = match (listing(a), listing(b)) {
-        (Some(x), Some(y)) => {
-            let ord = TlcOrder { tracker: self.clone() };
-            if ord.cmp_list(&x, &y).is_none()
-            {
-                self.record(a, b);
-            }
-            let order = x.cmp(&y);
-            if order.is_ne() {
-                return Some(order);
-            }
-            Ordering::Equal
+    /// Keep layout keys distinct until the generator can refuse an ambiguous representation
+    fn compare(&self, a: &Value, b: &Value) -> Option<Ordering> {
+        let size = match (a.count(), b.count()) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return None,
+        };
+        if size.is_ne() || a == b {
+            return Some(size);
         }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    };
-    self.record(a, b);
-    order.is_ne().then_some(order)
-}
-
+        let listing = |v: &Value| match v {
+            Value::Set(xs) => Some(xs.to_vec()),
+            _ if v.count()? <= 1 << 16 => v.elems().ok(),
+            _ => None,
+        };
+        let order = match (listing(a), listing(b)) {
+            (Some(x), Some(y)) => {
+                let ord = TlcOrder {
+                    tracker: self.clone(),
+                };
+                if ord.cmp_list(&x, &y).is_none() {
+                    self.record(a, b);
+                }
+                let order = x.cmp(&y);
+                if order.is_ne() {
+                    return Some(order);
+                }
+                Ordering::Equal
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        self.record(a, b);
+        order.is_ne().then_some(order)
+    }
 }
 
 /// Compare same-sized finite descriptions only when their members have known TLC order

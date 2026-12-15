@@ -144,7 +144,10 @@ enum SizeCheck {
 
 impl<'a> Budget<'a> {
     /// Track insertion order changes in the current evaluation
-    pub fn with_order_log(mut self, log: &'a crate::list::OrderLog) -> Self { self.order_log = Some(log); self }
+    pub fn with_order_log(mut self, log: &'a crate::list::OrderLog) -> Self {
+        self.order_log = Some(log);
+        self
+    }
     /// No deadline and the default set bound, for work outside evaluating the spec: printing
     /// a value in a message or trace, ordering values, and building the cfg's constants. The
     /// spec's evaluation always runs under its machine's budget, which carries the run's
@@ -2136,8 +2139,12 @@ fn function_order(a: &Value, b: &Value) -> Ordering {
 
 fn set_order(a: &Value, b: &Value) -> Ordering {
     for x in [a, b] {
-        if let Value::Lazy(set) = x && let Some(owner) = &set.0.order {
-            return owner.compare(a, b).unwrap_or_else(|| structural_set_order(a, b));
+        if let Value::Lazy(set) = x
+            && let Some(owner) = &set.0.order
+        {
+            return owner
+                .compare(a, b)
+                .unwrap_or_else(|| structural_set_order(a, b));
         }
     }
     structural_set_order(a, b)
@@ -2389,7 +2396,7 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             cmp(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
-            mixed(a, b)?;
+            check_record_conversion(a, b, "compare")?;
             let (g, h) = (a.comparison_graph(budget)?, b.comparison_graph(budget)?);
             // TLC's `FcnRcdValue.compareTo` compares cardinality before inspecting domains
             match g.len().cmp(&h.len()) {
@@ -2425,45 +2432,23 @@ fn cmp_other(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     }
 }
 
-/// Refuses to compare a record with a non-empty tuple or non-record function: warpspec
-/// represents both `RecordValue` (`[a |-> 1]`) and string-domain `FcnRcdValue` (`"a" :> 1`)
-/// as `Value::Rec`, whereas TLC's `RecordValue.compareTo` rejects non-records while
-/// `FcnRcdValue.compareTo` converts them
-fn mixed(a: &Value, b: &Value) -> R<()> {
-    if matches!(a, Value::Rec(_, RecordForm::Function))
-        || matches!(b, Value::Rec(_, RecordForm::Function))
-    {
-        return Ok(());
+/// RecordValue converts the right operand before comparing sizes. Tuples and
+/// functions use their function graphs when tuple conversion fails
+fn check_record_conversion(a: &Value, b: &Value, operation: &str) -> R<()> {
+    if matches!(a, Value::Rec(_, RecordForm::Record)) {
+        let converts = match b {
+            Value::Rec(..) => true,
+            Value::Seq(xs, dom) => xs.is_empty() && *dom != Dom::Interval,
+            Value::Fun(kv, dom) => {
+                *dom != Dom::Interval && kv.iter().all(|(k, _)| matches!(k, Value::Str(_)))
+            }
+            _ => false,
+        };
+        if !converts {
+            return Err(clash(operation, a, b));
+        }
     }
-    // TLC finds <<>> unequal to, and before, any other function, whatever it is built as
-    let empty = |v: &Value| matches!(v, Value::Seq(xs, _) if xs.is_empty());
-    // a record tests the other side as a record, which a function built on an interval is
-    // not even when empty, while `<<>>` is the empty record
-    if matches!(a, Value::Rec(..)) && matches!(b, Value::Seq(xs, Dom::Interval) if xs.is_empty()) {
-        return Err(Fault::unsupported(format!(
-            "comparing record {a} with {b}, which TLC fails to compare when it built {b} on an \
-             interval"
-        )));
-    }
-    if empty(a) || empty(b) {
-        return Ok(());
-    }
-    if matches!(
-        (a, b),
-        (Value::Fun(..), Value::Fun(..))
-            | (Value::Fun(..), Value::Seq(..))
-            | (Value::Seq(..), Value::Fun(..))
-    ) {
-        return Ok(());
-    }
-    if std::mem::discriminant(a) == std::mem::discriminant(b) {
-        return Ok(());
-    }
-    Err(Fault::unsupported(format!(
-        "comparing {} {a} with {} {b}, which TLC decides by how it built them",
-        a.describe(),
-        b.describe()
-    )))
+    Ok(())
 }
 
 fn cmp_list(a: &[Value], b: &[Value], budget: Budget<'_>) -> R<Ordering> {
@@ -2577,7 +2562,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             eq(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
-            mixed(a, b)?;
+            check_record_conversion(a, b, "check equality of")?;
             let (g, h) = (a.comparison_graph(budget)?, b.comparison_graph(budget)?);
             if g.len() != h.len() {
                 return Ok(false);

@@ -134,10 +134,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Ok(None);
         }
         // the base is reached on every set, at the end of the chain of calls
-        let base_env = self
-            .round
-            .frames
-            .bind(scope, fold.set, Bind::Val(V::C(Value::set_entries(vec![]))));
+        let base_env =
+            self.round
+                .frames
+                .bind(scope, fold.set, Bind::Val(V::C(Value::set_entries(vec![]))));
         let mut acc = self.ev(cx, &base_env, fold.base)?;
         // each partial value is chosen by whether the set holds its member, which is one
         // value for a scalar but not for a sequence or set that grows per member, whose

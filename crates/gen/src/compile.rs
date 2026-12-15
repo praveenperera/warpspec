@@ -22,7 +22,7 @@ use crate::{
     flush_init_prints, hinted, init_eval_error, init_failed, init_invariants_may_fail,
     later_init_acts, let_register_write,
 };
-use crate::{act, alias, const_eval, univ, emit, liveness, rt, stage, sym, ty};
+use crate::{act, alias, const_eval, emit, liveness, rt, stage, sym, ty, univ};
 use act::{SpecParts, SpecTemporal};
 use color_eyre::eyre::{Result, bail, eyre};
 use stage::{Cx, Env, Gen, Raise, V};
@@ -65,9 +65,9 @@ pub(crate) fn compile(
                         leaves: promoted.clone(),
                         cause: e,
                     }
-                .into()
-            }
-        });
+                    .into()
+                }
+            });
         // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
         // whether two forms of one set are equal, so neither the model nor an error such as a
         // false ASSUME would be TLC's
@@ -1113,12 +1113,8 @@ fn compile_staged(
                 if args.simulate_depth.is_some() && live.temporal.is_empty() {
                     None
                 } else {
-                    let c = sym::canon(
-                        feedback.clone(),
-                        g.layout.as_ref().unwrap(),
-                        &gens,
-                    )
-                    .map_err(e)?;
+                    let c = sym::canon(feedback.clone(), g.layout.as_ref().unwrap(), &gens)
+                        .map_err(e)?;
                     notes.push(match c.walk {
                         sym::Walk::Whole { order } => format!(
                             "SYMMETRY {n}: fingerprints the least of each state's {order} images"
@@ -1143,12 +1139,8 @@ fn compile_staged(
                 "VIEW {vn} together with SYMMETRY {sn} and temporal PROPERTIES is not supported in compiled mode"
             );
         }
-        let fixed = sym::fixed_vars(
-            feedback.clone(),
-            g.layout.as_ref().unwrap(),
-            &sym_gens,
-        )
-        .map_err(e)?;
+        let fixed =
+            sym::fixed_vars(feedback.clone(), g.layout.as_ref().unwrap(), &sym_gens).map_err(e)?;
         if crate::startup::view_uses_unfixed_or_runtime(&g, body, &fixed) {
             bail!(
                 "VIEW {vn} together with SYMMETRY {sn} is not supported: TLC fingerprints the view of each orbit's least state in its value order, which the generator's symmetry reduction does not reproduce"
@@ -1649,8 +1641,7 @@ fn compile_staged(
     // before this point depended on `seen`, `untracked`, expose Init's forms
     // before staging Next, invariants and liveness so the pass settles without a full restage
     // when Next adds no further form
-    if !g.read_seen.get() && view_def.is_none() && init_pruned.is_empty()
-    {
+    if !g.read_seen.get() && view_def.is_none() && init_pruned.is_empty() {
         let s = g.seen.borrow().clone();
         let u = s.untracked();
         g.untracked = u.repr();

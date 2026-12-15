@@ -1344,7 +1344,9 @@ fn dispatch_on_worker(
     // the same check for a generation and each evaluation after the check, so none of them
     // writes over what it reads, its --io-replay record or imported modules included
     refuse_shared_outputs(&args)?;
-    session.generation.replace(const_eval::Generation::new(args.no_effects || post.is_some()));
+    session.generation.replace(const_eval::Generation::new(
+        args.no_effects || post.is_some(),
+    ));
     if let Some(input) = &args.explain_error {
         return explain::explain_error(session, &args, input);
     }

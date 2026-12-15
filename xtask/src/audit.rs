@@ -93,6 +93,8 @@ const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_g
 // these owners share value evaluation, ordering and printable representations
 const RECORDS: &[&str] = &["hostile_text", "trace_validation"];
 const VALUES: &[&str] = &[
+    "evaluation_order",
+    "value_order",
     "membership",
     "membership_eval",
     "membership_kinds",
@@ -151,6 +153,15 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/gen/src/cfg", &["config_props", "property_setup"]),
     ("crates/gen/src/compile", &["let_effects"]),
     (
+        "crates/gen/src/ctx",
+        &[
+            "startup_effects",
+            "let_effects",
+            "runtime_effects",
+            "value_order",
+        ],
+    ),
+    (
         "crates/gen/src/const_eval",
         &[
             "fresh_constants",
@@ -160,8 +171,8 @@ const RULES: &[(&str, &[&str])] = &[
             "hostile_text",
         ],
     ),
-    ("crates/gen/src/cv", VALUES),
-    ("crates/gen/src/cv.rs", &["record_order"]),
+    ("crates/gen/src/univ", VALUES),
+    ("crates/gen/src/univ.rs", &["record_order"]),
     (
         "crates/gen/src/direct_lir",
         &[
@@ -199,6 +210,8 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/stage",
         &[
+            "evaluation_order",
+            "value_order",
             "connected_components",
             "union_staging",
             "lazy_sets",
@@ -332,12 +345,14 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/cbor", &["cbor"]),
     ("crates/interp/src/check", &["lazy_filter_errors"]),
     (
-        "crates/interp/src/diag",
+        "crates/value/src/diagnostic",
         &["assert_error_text", "tlc_module_errors"],
     ),
     (
         "crates/interp/src/eval",
         &[
+            "evaluation_order",
+            "value_order",
             "lazy_apply",
             "membership",
             "membership_eval",
@@ -351,9 +366,13 @@ const RULES: &[(&str, &[&str])] = &[
             "let_effects",
         ],
     ),
-    ("crates/interp/src/formats", VALUES),
+    ("crates/value/src/formats", VALUES),
     (
-        "crates/interp/src/fp64",
+        "crates/value/src/file",
+        &["startup_effects", "runtime_effects", "speculative"],
+    ),
+    (
+        "crates/value/src/tlc_ext",
         &["fingerprint", "lazy_fingerprint"],
     ),
     ("crates/interp/src/java.rs", RECORDS),
@@ -472,6 +491,20 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/value/src/obligation",
         &["lazy_filter_errors", "lazy_fingerprint", "lazy_union"],
     ),
+    (
+        "crates/value/src/bags",
+        &["bag_dispatch", "evaluation_order"],
+    ),
+    (
+        "crates/value/src/stdlib",
+        &[
+            "evaluation_order",
+            "lazy_apply",
+            "overrides",
+            "sorted_domains",
+        ],
+    ),
+    ("crates/value/src/runtime", VALUES),
     ("crates/value/src/val", VALUES),
     ("specs/", &["first_failure"]),
     (
@@ -844,7 +877,7 @@ mod tests {
         assert_eq!(reached_from_source, expected_from_source);
         // the generator and interpreter share value and record semantics
         for path in [
-            "crates/gen/src/cv.rs",
+            "crates/gen/src/univ.rs",
             "crates/gen/src/stage.rs",
             "crates/interp/src/eval.rs",
         ] {
@@ -887,8 +920,8 @@ mod tests {
             ("crates/sema/src/order.rs", "startup_scope"),
             ("crates/value/src/val.rs", "membership_eval"),
             ("crates/interp/src/eval.rs", "stored_sets"),
-            ("crates/interp/src/formats.rs", "hostile_text"),
-            ("crates/gen/src/cv.rs", "record_order"),
+            ("crates/value/src/formats.rs", "hostile_text"),
+            ("crates/gen/src/univ.rs", "record_order"),
             ("crates/gen/src/stage.rs", "quantifier_bounds"),
             ("crates/gen/src/stage/quant.rs", "sorted_domains"),
             ("crates/host/src/trace.rs", "trace_validation"),
@@ -918,7 +951,7 @@ mod tests {
                     "crates/value/src/val.rs",
                     "crates/intern/src/fmt.rs",
                     "crates/interp/src/eval.rs",
-                    "crates/interp/src/formats.rs",
+                    "crates/value/src/formats.rs",
                     "crates/gen/src/stage.rs",
                 ]
                 .map(Change::Present),

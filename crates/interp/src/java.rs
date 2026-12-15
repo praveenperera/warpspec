@@ -148,6 +148,10 @@ implemented! {
     IsInjective,
     AntiFunction,
     AllSubSeqs,
+    Contains,
+    RemoveFirst,
+    Suffixes,
+    IsPrefix,
     AssertError,
     TlcDefer,
     TlcCache,
@@ -227,6 +231,12 @@ impl Java {
                     | ChiSquare
                     | SetToSeq
                     | SetToSeqs
+                    | AllSubSeqs
+                    | AntiFunction
+                    | Contains
+                    | RemoveFirst
+                    | Suffixes
+                    | IsPrefix
                     | NodeOfRingNetwork
                     | PointOnLine
                     | DyadicReduce
@@ -536,6 +546,9 @@ impl<'p> Machine<'p> {
                     .join(", ")
             ))
         };
+        if let Some(result) = stdlib::community_method(op.id(), &vals, budget) {
+            return result;
+        }
         match (op, vals.as_slice()) {
             (Java::IoEnv, []) => Err(Fault::unsupported(
                 "IOUtils!IOEnv as a whole record, whose names and values TLC interns in a Java hash map's order (IOEnv.name reads one variable)",
@@ -633,9 +646,11 @@ impl<'p> Machine<'p> {
                 Ok(Value::TRUE)
             }
             (Java::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
-            (Java::SvgElemToString, [e]) => Ok(str_of(&formats::svg_elem_checked(e, budget, &|v| {
-                self.record_order_holds("SVG!SVGElemToString", v)
-            })?)),
+            (Java::SvgElemToString, [e]) => {
+                Ok(str_of(&formats::svg_elem_checked(e, budget, &|v| {
+                    self.record_order_holds("SVG!SVGElemToString", v)
+                })?))
+            }
             (Java::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
             }
@@ -676,14 +691,12 @@ impl<'p> Machine<'p> {
             (Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs, _) => {
                 self.eval(fallback.expect("callback body"), env, cx)
             }
-            (Java::SetToSeqs, [s]) => stdlib::set_to_seqs(s, budget),
             (Java::LongestCommonPrefix, [s]) => stdlib::longest_common_prefix(s, i, budget),
             (Java::IsABag, [v]) => bags::is_a_bag(v, budget).map(Value::Bool),
             (Java::BagIn, [x, bag]) => bags::bag_in(x, bag, budget).map(Value::Bool),
             (Java::CopiesIn, [x, bag]) => bags::copies_in(x, bag, budget),
             (Java::BagCardinality, [bag]) => bags::bag_cardinality(bag, budget),
             (Java::BagCup, [a, b]) => bags::bag_cup(a, b, budget),
-            (Java::IsInjective, [v]) => stdlib::is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);

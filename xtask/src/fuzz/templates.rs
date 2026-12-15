@@ -1873,6 +1873,17 @@ fn subseq_bound(rng: &mut Rng) -> &'static str {
 /// sequence, in `Init`, actions and invariants (#460)
 fn subseq_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["subseq"]);
+    if rng.chance(1, 6) {
+        features.insert("subsequence_argument");
+        let argument = rng.pick(&["[a |-> 1]", "FALSE", "{}", "<<1, 1>>"]);
+        return TextSpec {
+            module: format!(
+                "---- MODULE {MODULE} ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == AllSubSeqs({argument}) /= {{}}\n====\n"
+            ),
+            cfg: cfg(&[], &["Inv".into()], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 5) {
         features.insert("empty_tuple_enum");
         let bound = rng.pick(&["0", "x", "x - x", "Len(logs[2]) + x"]);

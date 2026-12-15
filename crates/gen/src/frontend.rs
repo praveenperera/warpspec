@@ -2035,7 +2035,10 @@ pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Fro
             (key, cfg_cv(&order, v))
         });
         // the sort is stable and keeps the first of equal keys, so the first entry wins, as in TLC
-        tables.push((cfg::table_name(&t.name), order.tracker.stage_fun(graph.collect())));
+        tables.push((
+            cfg::table_name(&t.name),
+            order.tracker.stage_fun(graph.collect()),
+        ));
         cfg.substitutions.push((t.name, def));
     }
     // a definition of the root module's scope the cfg gives a value is that value wherever

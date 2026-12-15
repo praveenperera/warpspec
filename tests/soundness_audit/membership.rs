@@ -1286,7 +1286,7 @@ fn a_set_as_built_is_searched_member_by_member() {
     let holds = Tlc::Holds((2, 3, 2));
     let mut stored_rec = Step::new("PermStoredRec", r"f \notin Permutations(1..2)", holds);
     stored_rec.f = Some(("[a |-> 1]", "[a |-> 1]"));
-    let mut def = Step::new("PermDefRec", r"[a |-> 1] \notin P", Tlc::StopsUnsure);
+    let mut def = Step::new("PermDefRec", r"[a |-> 1] \notin P", Tlc::Errs);
     def.defs = "P == Permutations(1..2)";
     let mut stored_set = Step::new("PermStoredSet", r"[a |-> 1] \notin f", Tlc::StopsUnsure);
     stored_set.f = Some(("Permutations(1..2)", "Permutations(1..2)"));

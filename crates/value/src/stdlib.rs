@@ -227,8 +227,11 @@ pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
             "Attempted to compute cardinality of the value\n{value}"
         )));
     }
-    let n = i32::try_from(crate::tlc_size(v, b).map_err(|f| match f { Fault::Sourced(m) => Fault::eval(m), other => other })?)
-        .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
+    let n = i32::try_from(crate::tlc_size(v, b).map_err(|f| match f {
+        Fault::Sourced(m) => Fault::eval(m),
+        other => other,
+    })?)
+    .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
     Ok(Value::Int(n.into()))
 }
 
@@ -447,9 +450,20 @@ pub fn select_in_seq(
 pub fn remove_first_match(
     seq: &Value,
     b: Budget<'_>,
+    predicate: impl FnMut(&Value) -> R<bool>,
+) -> R<Value> {
+    remove_matching(seq, b, "RemoveFirstMatch", predicate)
+}
+
+fn remove_matching(
+    seq: &Value,
+    b: Budget<'_>,
+    op: &'static str,
     mut predicate: impl FnMut(&Value) -> R<bool>,
 ) -> R<Value> {
-    let xs = tuple(seq, b)?;
+    let xs = seq
+        .tuple_items(b)?
+        .ok_or_else(|| argument(Position::First, op, "sequence", seq, b))?;
     for (i, x) in xs.iter().enumerate() {
         b.tick()?;
         if predicate(x)? {
@@ -738,7 +752,11 @@ pub fn causal_order(
 
 /// Contains compares the sequence elements from left to right
 pub fn contains_in_seq(seq: &Value, x: &Value, b: Budget<'_>) -> R<bool> {
-    for v in tuple(seq, b)?.iter() {
+    for v in seq
+        .tuple_items(b)?
+        .ok_or_else(|| argument(Position::Only, "Contains", "sequence", seq, b))?
+        .iter()
+    {
         b.tick()?;
         if eq(v, x, b)? {
             return Ok(true);
@@ -749,7 +767,7 @@ pub fn contains_in_seq(seq: &Value, x: &Value, b: Budget<'_>) -> R<bool> {
 
 /// RemoveFirst drops only the first equal element
 pub fn remove_first(seq: &Value, x: &Value, b: Budget<'_>) -> R<Value> {
-    remove_first_match(seq, b, |v| eq(v, x, b))
+    remove_matching(seq, b, "RemoveFirst", |v| eq(v, x, b))
 }
 
 /// IsPrefix compares only the required prefix, after checking the lengths
@@ -781,7 +799,9 @@ pub fn is_prefix(prefix: &Value, seq: &Value, b: Budget<'_>) -> R<bool> {
 
 /// Suffixes includes the empty tuple
 pub fn suffixes(seq: &Value, b: Budget<'_>) -> R<Value> {
-    let xs = tuple(seq, b)?;
+    let xs = seq
+        .tuple_items(b)?
+        .ok_or_else(|| argument(Position::Only, "Suffixes", "sequence", seq, b))?;
     let mut out = Vec::new();
     for i in (0..=xs.len()).rev() {
         b.tick()?;
@@ -880,4 +900,24 @@ pub fn k_subset_members(k: i32, set: &Value, b: Budget<'_>) -> R<crate::Items<Va
         }
     }
     b.items(out)
+}
+
+/// Evaluate pure CommunityModules methods that take only TLA+ values
+pub fn community_method(
+    op: warpspec_sema::overrides::JavaOverride,
+    args: &[Value],
+    b: Budget<'_>,
+) -> Option<R<Value>> {
+    use warpspec_sema::overrides::JavaOverride as Id;
+    Some(match (op, args) {
+        (Id::AllSubSeqs, [seq]) => all_sub_seqs(seq, b),
+        (Id::AntiFunction, [f]) => anti_function(f, b),
+        (Id::SetToSeqs, [set]) => set_to_seqs(set, b),
+        (Id::Contains, [seq, x]) => contains_in_seq(seq, x, b).map(Value::Bool),
+        (Id::RemoveFirst, [seq, x]) => remove_first(seq, x, b),
+        (Id::Suffixes, [seq]) => suffixes(seq, b),
+        (Id::IsPrefix, [prefix, seq]) => is_prefix(prefix, seq, b).map(Value::Bool),
+        (Id::IsInjective, [f]) => is_injective(f, b).map(Value::Bool),
+        _ => return None,
+    })
 }

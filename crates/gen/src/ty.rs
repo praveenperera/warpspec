@@ -555,7 +555,8 @@ impl Ty {
             if same {
                 let mut out = Vec::new();
                 for (i, n) in names.iter().enumerate() {
-                    let vals = order.tracker.stage_set(xs.iter()
+                    let vals = order.tracker.stage_set(
+                        xs.iter()
                             .map(|x| {
                                 if let Value::Rec(f, _) = x {
                                     f[i].1.clone()
@@ -571,8 +572,9 @@ impl Ty {
             }
         }
         if xs.iter().all(|x| matches!(x, Value::Set(_))) {
-            let all = order.tracker.stage_set(xs.iter().flat_map(|x| x.elems().unwrap()).collect(),
-            );
+            let all = order
+                .tracker
+                .stage_set(xs.iter().flat_map(|x| x.elems().unwrap()).collect());
             return Ok(Ty::Set(Rc::new(Univ::new(all.elems()?))));
         }
         if xs.iter().all(|x| matches!(x, Value::Fun(_, _))) {
@@ -592,7 +594,9 @@ impl Ty {
             }) {
                 let mut out = Vec::new();
                 for k in &d0 {
-                    let vals = order.tracker.stage_set(xs.iter().map(|x| x.stage_apply(k).unwrap()).collect());
+                    let vals = order
+                        .tracker
+                        .stage_set(xs.iter().map(|x| x.stage_apply(k).unwrap()).collect());
                     out.push((k.clone(), Ty::of_set(order, &vals)?));
                 }
                 return Ok(Ty::Fun(out));
@@ -1028,7 +1032,9 @@ impl Ty {
         if all.len() <= MAX_SEQ_ENUM
             || !all.iter().any(|x| matches!(x, Value::Rec(_, _)))
             || !all.iter().any(untyped)
-            || !all.iter().all(|x| matches!(x, Value::Rec(_, _)) || untyped(x))
+            || !all
+                .iter()
+                .all(|x| matches!(x, Value::Rec(_, _)) || untyped(x))
             || nullable.get() == Nullable::Enum
         {
             return Ok(None);

@@ -1,6 +1,6 @@
 //! State shared by the attempts to generate one model
 
-use crate::{univ::Value, ty::Reach};
+use crate::{ty::Reach, univ::Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;

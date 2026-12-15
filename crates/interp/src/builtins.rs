@@ -444,10 +444,13 @@ impl<'p> Machine<'p> {
         let ev = |i: usize| self.eval(&args[i], env, cx);
         let seq_of = |v: &Value, op: &str| {
             self.to_tuple(v)?.ok_or_else(|| {
-                Fault::module_argument(v, format!(
-                    "Attempted to apply {op} to {} {v}, which is not a sequence",
-                    v.describe()
-                ))
+                Fault::module_argument(
+                    v,
+                    format!(
+                        "Attempted to apply {op} to {} {v}, which is not a sequence",
+                        v.describe()
+                    ),
+                )
             })
         };
         // TLC evaluates every argument of an operator its Java overrides, left to right, before
@@ -1781,7 +1784,6 @@ fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Memb
         ))),
     }
 }
-
 
 /// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,
 /// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other

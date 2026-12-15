@@ -18,9 +18,7 @@ use crate::stage::{
 };
 use crate::stage::{PredRaise, Raise};
 use crate::univ::Staged;
-use crate::univ::{
-    CapSide, Lazy, R, TlcEnumerableClass, Value, cap_enumerated_side,
-};
+use crate::univ::{CapSide, Lazy, R, TlcEnumerableClass, Value, cap_enumerated_side};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -1967,11 +1965,14 @@ impl<
     /// The set of members `ms`, each in it where its condition holds
     fn members_set(&self, cx: &mut Cx, ms: Vec<(Value, V)>) -> R<V> {
         if ms.iter().all(|(_, g)| matches!(g, V::C(Value::Bool(_)))) {
-            return Ok(V::C(self.order.tracker.stage_set(ms.into_iter()
-                    .filter(|(_, g)| matches!(g, V::C(Value::Bool(true))))
-                    .map(|(x, _)| x)
-                    .collect(),
-            )));
+            return Ok(V::C(
+                self.order.tracker.stage_set(
+                    ms.into_iter()
+                        .filter(|(_, g)| matches!(g, V::C(Value::Bool(true))))
+                        .map(|(x, _)| x)
+                        .collect(),
+                ),
+            ));
         }
         self.dom_to_set(cx, ms)
     }

@@ -54,6 +54,8 @@ The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to
 
 A bare `INSTANCE` keeps the Java overrides of the top-level module that defines each operator. A nested module with the same name uses its own definitions. In `Bags`, `BagIn` and `CopiesIn` check only the selected count. It must be an integer. `BagIn` is true only for a positive count. `BagCardinality` and `(+)` require all counts to be positive integers.
 
+The sequence and function operators in `SequencesExt` and `Functions` use TLC’s Java argument rules. For example, `AllSubSeqs([a |-> 1])` fails with exit code 75 in an initial invariant.
+
 `BagUnion` and `BagOfAll` copy the first count for each output key. When a key occurs again, both counts must be integers. A failed conversion exits 75 during successor evaluation. A sum outside the signed 32-bit range exits 255. TLC calls the mapping operator in the order the bag stores its keys. If warpspec cannot recover that order for a bag with multiple keys, it stops with exit 1 before calling the operator.
 
 `BagCardinality` checks each count before adding it. For example, `BagCardinality(<<2147483647, 1, UNION {Nat}>>)` overflows before it checks the third count. If the order is unknown and can change which error occurs first, warpspec stops with exit 1. It also stops if copying a count would force an infinite union before TLC counts the successor.

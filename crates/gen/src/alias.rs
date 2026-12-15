@@ -853,7 +853,8 @@ pub fn fold(order: &crate::stage::TlcOrder, v: V) -> Option<Value> {
                 .map(|v| fold(order, v))
                 .collect::<Option<_>>()?,
         ),
-        V::Elems(xs) => order.tracker.stage_set(xs.into_iter()
+        V::Elems(xs) => order.tracker.stage_set(
+            xs.into_iter()
                 .map(|v| fold(order, v))
                 .collect::<Option<_>>()?,
         ),
@@ -1090,7 +1091,11 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
 /// A printed trace, register or startup value read back for replay only
 ///
 /// `models` are the model values a name reads as before any set it could name
-pub fn parse_value(order: &crate::stage::TlcOrder, text: &str, models: &HashSet<String>) -> R<Value> {
+pub fn parse_value(
+    order: &crate::stage::TlcOrder,
+    text: &str,
+    models: &HashSet<String>,
+) -> R<Value> {
     parse_value_with_bound(order, text, models, crate::univ::DEFAULT_MAX_SET_SIZE)
 }
 
@@ -1433,7 +1438,10 @@ mod tests {
         let models = HashSet::from(["Nat".to_string(), "BOOLEAN".to_string()]);
         assert_eq!(
             parse_value(&Default::default(), "<<Nat, BOOLEAN>>", &models).unwrap(),
-            Value::tuple_entries(vec![crate::stage::TlcOrder::default().model("Nat".into()), crate::stage::TlcOrder::default().model("BOOLEAN".into())])
+            Value::tuple_entries(vec![
+                crate::stage::TlcOrder::default().model("Nat".into()),
+                crate::stage::TlcOrder::default().model("BOOLEAN".into())
+            ])
         );
         // intervals read back as sets (or symbolic intervals past value_vec_bound),
         // including inside aggregates

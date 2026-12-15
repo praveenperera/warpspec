@@ -128,7 +128,9 @@ pub(crate) fn stage(g: &Gen, cx: &mut Cx, v: &V, out: &mut Vec<Call>) -> crate::
             for (k, x) in kv {
                 match (shape, k) {
                     (Shape::Seq, _) => {}
-                    (Shape::Rec, Value::Str(name)) => out.push(Literal(Op::Field(name.to_string()))),
+                    (Shape::Rec, Value::Str(name)) => {
+                        out.push(Literal(Op::Field(name.to_string())))
+                    }
                     _ => constant(k, out),
                 }
                 stage(g, cx, x, out)?;

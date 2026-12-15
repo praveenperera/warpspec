@@ -193,8 +193,8 @@ impl Over {
 
 #[cfg(test)]
 mod tests {
-    use crate::univ::Staged;
     use super::*;
+    use crate::univ::Staged;
 
     #[test]
     fn places_read_back_as_the_reps_they_record() {

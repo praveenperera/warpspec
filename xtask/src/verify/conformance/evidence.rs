@@ -171,8 +171,6 @@ impl Evidence {
                     Some(outcome @ ("false" | "failed")) => {
                         evidence.postcondition_failure = Some((name, outcome.to_owned()))
                     }
-                    // a finalizer may explain a stop without supplying an answer to compare
-                    Some("refused" | "unknown") if report["result"] == "stopped" => {}
                     _ => return Err("invalid postcondition outcome".into()),
                 }
             }

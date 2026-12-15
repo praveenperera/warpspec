@@ -731,8 +731,9 @@ impl<'a> Emit<'a, '_> {
                         .list
                         .iter()
                         .map(|s| {
-                            s.elems()
-                                .is_ok_and(|xs| xs.iter().any(|x| matches!(x, Value::Str(k) if k == n)))
+                            s.elems().is_ok_and(|xs| {
+                                xs.iter().any(|x| matches!(x, Value::Str(k) if k == n))
+                            })
                         })
                         .collect();
                     let mut c = conds.to_vec();
@@ -1211,7 +1212,12 @@ fn images<'a>(
                     l,
                     Lay::Leaf(_, Ty::Seq { .. }) | Lay::Wide(_, Ty::Seq { .. })
                 ) {
-                    cache.feedback.encoding.dyn_want.borrow_mut().insert(n.clone(), why.to_string());
+                    cache
+                        .feedback
+                        .encoding
+                        .dyn_want
+                        .borrow_mut()
+                        .insert(n.clone(), why.to_string());
                 }
                 return Err(why);
             }
@@ -1289,7 +1295,11 @@ fn decimal_product(xs: &[usize]) -> String {
 }
 
 /// State variables whose packed values every generator in `gens` leaves unchanged
-pub fn fixed_vars(feedback: Rc<crate::ctx::Feedback>, layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
+pub fn fixed_vars(
+    feedback: Rc<crate::ctx::Feedback>,
+    layout: &Layout,
+    gens: &[Perm],
+) -> R<BTreeSet<String>> {
     fn ty_fixed<'a>(t: &'a Ty, p: &Perm, path: &str, cache: &mut SymCache<'a>) -> R<bool> {
         Ok(match t {
             Ty::Dyn => false,
@@ -1349,7 +1359,10 @@ pub fn fixed_vars(feedback: Rc<crate::ctx::Feedback>, layout: &Layout, gens: &[P
             }
         })
     }
-    let mut cache = SymCache { feedback, ..Default::default() };
+    let mut cache = SymCache {
+        feedback,
+        ..Default::default()
+    };
     let mut out = BTreeSet::new();
     for (n, l) in &layout.vars {
         let mut is_fixed = true;
@@ -1375,7 +1388,10 @@ pub fn canon(feedback: Rc<crate::ctx::Feedback>, layout: &Layout, gens: &[Perm])
             return Err(format!("{name}: SYMMETRY needs the whole variable in the arena").into());
         }
     }
-    let mut cache = SymCache { feedback, ..Default::default() };
+    let mut cache = SymCache {
+        feedback,
+        ..Default::default()
+    };
     let comps = components(gens);
     if comps.len() > 1 {
         let mut tables = HashMap::new();
@@ -2386,7 +2402,11 @@ mod tests {
             table: Vec::new(),
             arena_temps: None,
         };
-        let group = generators(&[crate::stage::TlcOrder::default().model("a".into()), crate::stage::TlcOrder::default().model("b".into())]).unwrap();
+        let group = generators(&[
+            crate::stage::TlcOrder::default().model("a".into()),
+            crate::stage::TlcOrder::default().model("b".into()),
+        ])
+        .unwrap();
         let err = canon_src(&layout(sparse(1, 10000)), &group)
             .expect_err("sparse sets of different encodings must be refused");
         assert!(
@@ -2409,8 +2429,14 @@ mod tests {
             .flat_map(|a| {
                 ["p1", "p2"].into_iter().map(move |p| {
                     crate::stage::TlcOrder::default().record(vec![
-                        ("addr".into(), crate::stage::TlcOrder::default().model(a.into())),
-                        ("proc".into(), crate::stage::TlcOrder::default().model(p.into())),
+                        (
+                            "addr".into(),
+                            crate::stage::TlcOrder::default().model(a.into()),
+                        ),
+                        (
+                            "proc".into(),
+                            crate::stage::TlcOrder::default().model(p.into()),
+                        ),
                     ])
                 })
             })
@@ -2436,7 +2462,10 @@ mod tests {
                             crate::stage::TlcOrder::default().model("p1".into()),
                             Lay::Leaf(pos(0, 0), seq_ty.clone()),
                         ),
-                        (crate::stage::TlcOrder::default().model("p2".into()), Lay::Leaf(pos(1, 1), seq_ty)),
+                        (
+                            crate::stage::TlcOrder::default().model("p2".into()),
+                            Lay::Leaf(pos(1, 1), seq_ty),
+                        ),
                     ]),
                 ),
                 ("count".into(), Lay::Leaf(pos(2, 2), Ty::int_range(0, 3))),
@@ -2445,7 +2474,11 @@ mod tests {
             table: Vec::new(),
             arena_temps: None,
         };
-        let mut gens = generators(&[crate::stage::TlcOrder::default().model("p1".into()), crate::stage::TlcOrder::default().model("p2".into())]).unwrap();
+        let mut gens = generators(&[
+            crate::stage::TlcOrder::default().model("p1".into()),
+            crate::stage::TlcOrder::default().model("p2".into()),
+        ])
+        .unwrap();
         gens.extend(
             generators(&[
                 crate::stage::TlcOrder::default().model("a1".into()),
@@ -2454,7 +2487,8 @@ mod tests {
             ])
             .unwrap(),
         );
-        let c = canon(Default::default(), &layout, &gens).expect("coupled two-component symmetry canonicalizes");
+        let c = canon(Default::default(), &layout, &gens)
+            .expect("coupled two-component symmetry canonicalizes");
         assert_eq!(c.walk.images(), 12);
         let fixed = fixed_vars(Default::default(), &layout, &gens).expect("fixed_vars succeeds");
         assert_eq!(fixed, BTreeSet::from(["count".to_string()]));

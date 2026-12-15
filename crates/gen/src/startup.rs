@@ -1784,9 +1784,12 @@ pub(crate) fn cfg_cv(order: &stage::TlcOrder, v: &cfg::Value) -> Value {
         cfg::Value::Str(s) => order.string(s.clone()),
         cfg::Value::Bool(b) => Value::Bool(*b),
         cfg::Value::Model(s) => order.model(s.clone()),
-        cfg::Value::Set(xs) => order.tracker.stage_set(xs.iter().map(|v| cfg_cv(order, v)).collect(),
-        ),
-        cfg::Value::Tuple(xs) => Value::tuple_entries(xs.iter().map(|v| cfg_cv(order, v)).collect()),
+        cfg::Value::Set(xs) => order
+            .tracker
+            .stage_set(xs.iter().map(|v| cfg_cv(order, v)).collect()),
+        cfg::Value::Tuple(xs) => {
+            Value::tuple_entries(xs.iter().map(|v| cfg_cv(order, v)).collect())
+        }
     }
 }
 

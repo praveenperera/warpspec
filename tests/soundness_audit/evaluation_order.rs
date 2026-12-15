@@ -808,3 +808,23 @@ crate::support::case_tests! {
     sample_size => ("RandomSubset(-1, {})", 75),
     sample_subsets => ("RandomSetOfSubsets(1, 0, 0)", 255),
 }
+
+#[test]
+fn all_sub_seqs_rejects_a_record_in_the_initial_invariant() {
+    let tla = "---- MODULE M ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == AllSubSeqs([a |-> 1]) /= {}\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(tla, cfg, &[], backend) {
+            assert_eq!(code, Some(75), "{mode}: {v}");
+            assert_eq!(v["result"], "error", "{mode}: {v}");
+            if v["cpu_backend"] == "interp" {
+                assert_eq!(v["error"]["invariant"], "Inv");
+                assert_eq!(interrupted(&v), [1, 1, 1, 1]);
+                assert_eq!(trace(&v), json!([{"x":"0"}]));
+            } else {
+                assert_eq!(v["error"]["kind"], "init_evaluation", "{mode}: {v}");
+                assert!(v["trace"].is_null() && v["stats"].is_null());
+            }
+        }
+    }
+}

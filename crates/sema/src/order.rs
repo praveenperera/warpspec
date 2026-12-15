@@ -348,8 +348,12 @@ impl Atom {
     /// A name ranked by its generation, including names interned after construction
     pub fn staged(s: &str, domain: Option<Rc<()>>, ranks: TlcNameOrder) -> Self {
         Self(Rc::new(AtomData {
-            interner_id: 0, rank: 0, staged: Some((domain, ranks)), uncertain: None,
-            text: s.into(), model_type: model_type(s),
+            interner_id: 0,
+            rank: 0,
+            staged: Some((domain, ranks)),
+            uncertain: None,
+            text: s.into(),
+            model_type: model_type(s),
         }))
     }
 
@@ -409,8 +413,10 @@ impl PartialEq for Atom {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
-            || (self.0.staged.is_some() && other.0.staged.is_some()
-            && self.domain() == other.domain() && self.as_str() == other.as_str())
+            || (self.0.staged.is_some()
+                && other.0.staged.is_some()
+                && self.domain() == other.domain()
+                && self.as_str() == other.as_str())
     }
 }
 
@@ -442,7 +448,12 @@ impl Ord for Atom {
             Ordering::Equal
         } else if self.0.interner_id == 0 && other.0.interner_id == 0 {
             self.domain().cmp(&other.domain()).then_with(|| {
-                self.0.staged.as_ref().expect("staged ranks").1.cmp_names(self.as_str(), other.as_str())
+                self.0
+                    .staged
+                    .as_ref()
+                    .expect("staged ranks")
+                    .1
+                    .cmp_names(self.as_str(), other.as_str())
             })
         } else if self.0.interner_id == other.0.interner_id {
             // Ord must remain total for internal collections. A result that used

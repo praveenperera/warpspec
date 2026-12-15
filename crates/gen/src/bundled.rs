@@ -66,6 +66,13 @@ const EVALUATED: &[Id] = &[
     Id::Host,
     Id::Clock,
     Id::SetToSeq,
+    Id::AllSubSeqs,
+    Id::AntiFunction,
+    Id::SetToSeqs,
+    Id::Contains,
+    Id::RemoveFirst,
+    Id::Suffixes,
+    Id::IsPrefix,
     Id::KSubset,
 ];
 
@@ -301,6 +308,7 @@ const BUILTIN: &[Id] = &[
     Id::PrintT,
     Id::Assert,
     Id::Range,
+    Id::IsInjective,
     Id::FoldFunctionOnSet,
     Id::FoldSet,
 ];

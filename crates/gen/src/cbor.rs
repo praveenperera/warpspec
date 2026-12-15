@@ -148,10 +148,7 @@ impl Build<Value> for Ranks<'_> {
         Ok(self.order.tracker.stage_set(xs))
     }
     fn record(&self, fields: Vec<(warpspec_value::Atom, Value)>) -> R<Value> {
-        Value::input_record(
-            fields,
-            self.mode,
-        )
+        Value::input_record(fields, self.mode)
     }
     fn function(&self, kv: Vec<(Value, Value)>) -> R<Value> {
         Ok(self.order.tracker.stage_fun(kv))
@@ -180,7 +177,8 @@ mod tests {
     }
 
     fn rec(fs: &[(&str, Value)]) -> Value {
-        crate::stage::TlcOrder::default().record(fs.iter().map(|(k, v)| ((*k).into(), v.clone())).collect())
+        crate::stage::TlcOrder::default()
+            .record(fs.iter().map(|(k, v)| ((*k).into(), v.clone())).collect())
     }
 
     fn fun(kv: &[(Value, Value)]) -> Value {
@@ -341,8 +339,14 @@ mod tests {
             ),
             (
                 sym(Lazy::RecSet(vec![
-                    (crate::stage::TlcOrder::default().name("a".into()), set(&[i(1), i(2)])),
-                    (crate::stage::TlcOrder::default().name("b".into()), set(&[s("x")])),
+                    (
+                        crate::stage::TlcOrder::default().name("a".into()),
+                        set(&[i(1), i(2)]),
+                    ),
+                    (
+                        crate::stage::TlcOrder::default().name("b".into()),
+                        set(&[s("x")]),
+                    ),
                 ])),
                 vec![
                     217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 97, 120, 162, 97, 97, 2, 97, 98, 97,
@@ -383,7 +387,10 @@ mod tests {
             (
                 sym(Lazy::RecSet(vec![
                     (crate::stage::TlcOrder::default().name("a".into()), set(&[])),
-                    (crate::stage::TlcOrder::default().name("b".into()), sym(Lazy::Nat)),
+                    (
+                        crate::stage::TlcOrder::default().name("b".into()),
+                        sym(Lazy::Nat),
+                    ),
                 ])),
                 vec![217, 1, 2, 128],
             ),
@@ -393,7 +400,9 @@ mod tests {
             // TLC's FromCBOR(ToCBOR(v)) = v holds for every value here, a described set
             // coming back listed, and an empty one that cannot list itself as {}
             let listed = match &v {
-                Value::Lazy(_) => crate::univ::OrderTracker::default().stage_set(v.elems().unwrap_or_default()),
+                Value::Lazy(_) => {
+                    crate::univ::OrderTracker::default().stage_set(v.elems().unwrap_or_default())
+                }
                 _ => v.clone(),
             };
             assert_eq!(dec(&bytes), Ok(listed), "{v}");
@@ -402,7 +411,10 @@ mod tests {
 
     #[test]
     fn empty_record_and_function_encode_as_empty_tuple() {
-        assert_eq!(encode(&crate::stage::TlcOrder::default().record(vec![]), "ToCBOR"), Ok(vec![128]));
+        assert_eq!(
+            encode(&crate::stage::TlcOrder::default().record(vec![]), "ToCBOR"),
+            Ok(vec![128])
+        );
         assert_eq!(
             encode(&Value::function_entries(vec![]), "ToCBOR"),
             Ok(vec![128])
@@ -452,7 +464,9 @@ mod tests {
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                crate::univ::OrderTracker::default().cup(set(&[i(1)]), sym(Lazy::Nat)).unwrap(),
+                crate::univ::OrderTracker::default()
+                    .cup(set(&[i(1)]), sym(Lazy::Nat))
+                    .unwrap(),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (

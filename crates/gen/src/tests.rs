@@ -4640,7 +4640,10 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     assert!(!g.never_equal(&rec_sym, &rec_set));
 
     // never_equal: different field counts and missing fields are always unequal
-    let rec_bye = crate::stage::TlcOrder::default().record(vec![("kind".into(), crate::stage::TlcOrder::default().string("Bye".into()))]);
+    let rec_bye = crate::stage::TlcOrder::default().record(vec![(
+        "kind".into(),
+        crate::stage::TlcOrder::default().string("Bye".into()),
+    )]);
     assert!(g.never_equal(&rec_sym, &rec_bye));
 
     // vals_compare: constant records with same size and one incomparable shared field must be false
@@ -4651,14 +4654,22 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     ]));
     let r2 = V::C(crate::stage::TlcOrder::default().record(vec![
         ("a".into(), Value::Int(3)),
-        ("b".into(), crate::stage::TlcOrder::default().string("bad".into())),
+        (
+            "b".into(),
+            crate::stage::TlcOrder::default().string("bad".into()),
+        ),
     ]));
     assert!(!g.vals_compare(&r1, &r2));
 
     // vals_compare: runtime enum with mixed int/string values is NOT self-comparable
-    let mixed = Rc::new(Univ::new(vec![Value::Int(1), crate::stage::TlcOrder::default().string("a".into())]));
+    let mixed = Rc::new(Univ::new(vec![
+        Value::Int(1),
+        crate::stage::TlcOrder::default().string("a".into()),
+    ]));
     let e_int = Rc::new(Univ::new(vec![Value::Int(1)]));
-    let e_str = Rc::new(Univ::new(vec![crate::stage::TlcOrder::default().string("a".into())]));
+    let e_str = Rc::new(Univ::new(vec![
+        crate::stage::TlcOrder::default().string("a".into()),
+    ]));
     let rm1 = V::Rec(vec![(
         "k".into(),
         V::E(mixed.clone(), stage::temp::Temp(1).into()),
@@ -4677,7 +4688,10 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         cap_c: false,
     });
     let r_seq = V::Rec(vec![
-        ("kind".into(), V::C(crate::stage::TlcOrder::default().string("Log".into()))),
+        (
+            "kind".into(),
+            V::C(crate::stage::TlcOrder::default().string("Log".into())),
+        ),
         (
             "h".into(),
             V::Seq(
@@ -4688,7 +4702,10 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         ),
     ]);
     let r_const = V::C(crate::stage::TlcOrder::default().record(vec![
-        ("kind".into(), crate::stage::TlcOrder::default().string("Log".into())),
+        (
+            "kind".into(),
+            crate::stage::TlcOrder::default().string("Log".into()),
+        ),
         ("h".into(), Value::tuple_entries(vec![Value::Int(1)])),
     ]));
     assert!(g.vals_compare(&r_seq, &r_const));
@@ -4716,7 +4733,10 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         ("other".into(), Value::Int(0)),
     ]));
     let r_shape_b = V::Rec(vec![
-        ("tag".into(), V::C(crate::stage::TlcOrder::default().string("X".into()))),
+        (
+            "tag".into(),
+            V::C(crate::stage::TlcOrder::default().string("X".into())),
+        ),
         (
             "hist".into(),
             V::Seq(seq_ty, stage::temp::Temp(3).into(), stage::Repr::Tuple),
@@ -4727,18 +4747,24 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     // vals_compare: comparable function-valued fields `{[i \in {2} |-> 0]}` compare with
     // themselves, while same-size integer-domain vs untyped-model-domain functions stay false
     let f_int = Value::stage_fun(vec![(Value::Int(2), Value::Int(0))]);
-    let r_fun_self = V::C(crate::stage::TlcOrder::default().record(vec![(
-        "items".into(),
-        Value::stage_listed(vec![f_int]),
-    )]));
+    let r_fun_self = V::C(
+        crate::stage::TlcOrder::default()
+            .record(vec![("items".into(), Value::stage_listed(vec![f_int]))]),
+    );
     assert!(g.vals_compare(&r_fun_self, &r_fun_self));
     let f_int2 = Value::stage_fun(vec![
         (Value::Int(2), Value::Int(0)),
         (Value::Int(3), Value::Int(0)),
     ]);
     let f_mod2 = Value::stage_fun(vec![
-        (crate::stage::TlcOrder::default().model("M".into()), Value::Int(0)),
-        (crate::stage::TlcOrder::default().model("N".into()), Value::Int(0)),
+        (
+            crate::stage::TlcOrder::default().model("M".into()),
+            Value::Int(0),
+        ),
+        (
+            crate::stage::TlcOrder::default().model("N".into()),
+            Value::Int(0),
+        ),
     ]);
     assert!(!g.vals_compare(
         &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_int2)])),
@@ -4765,8 +4791,14 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         Value::Int(0),
     )]);
     let f_multi = Value::function_entries(vec![
-        (g.order.tracker.describe(Lazy::Interval(0, 1_000_000)), Value::Int(0)),
-        (g.order.tracker.describe(Lazy::Interval(1, 1_000_001)), Value::Int(1)),
+        (
+            g.order.tracker.describe(Lazy::Interval(0, 1_000_000)),
+            Value::Int(0),
+        ),
+        (
+            g.order.tracker.describe(Lazy::Interval(1, 1_000_001)),
+            Value::Int(1),
+        ),
     ]);
     assert!(!g.vals_compare(
         &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_iv1)])),
@@ -5033,10 +5065,10 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     // Append of a constant symbolic interval copies it without comparing or sizing it
     let mut cx = Cx::default();
-    let huge_iv = V::C(crate::univ::OrderTracker::default().describe(crate::univ::Lazy::Interval(
-        0,
-        i32::MAX as i64,
-    )));
+    let huge_iv = V::C(
+        crate::univ::OrderTracker::default()
+            .describe(crate::univ::Lazy::Interval(0, i32::MAX as i64)),
+    );
     let res = g
         .listed_append(&mut cx, &u, &stage::temp::Temp(10).into(), &huge_iv)
         .unwrap();
@@ -5265,7 +5297,9 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
     let mut missing = Vec::new();
     crate::stage::collect_missing_sparse_vals(&Default::default(), &have, &got, &mut missing);
     assert!(
-        missing.contains(&crate::stage::TlcOrder::default().record(vec![("a".into(), Value::Int(50))])),
+        missing.contains(
+            &crate::stage::TlcOrder::default().record(vec![("a".into(), Value::Int(50))])
+        ),
         "missing samples must include wider existing field `a = 50`, got {missing:?}"
     );
 
@@ -5565,7 +5599,7 @@ Next == x' = {expr}"
             "INIT Init\nNEXT Next\n",
             &[],
             |args| {
-                let mut front = crate::front(&Default::default(),args).unwrap();
+                let mut front = crate::front(&Default::default(), args).unwrap();
                 let g = crate::new_gen(
                     &front.modules,
                     &mut front.uses,
@@ -5587,7 +5621,6 @@ Next == x' = {expr}"
     }
 }
 
-
 #[test]
 fn csvpad_refuses_excessive_output_before_writing() {
     use crate::const_eval::{Builtins, Config};
@@ -5599,7 +5632,12 @@ fn csvpad_refuses_excessive_output_before_writing() {
         crate::stage::TlcOrder::default().string("c.csv".into()),
     ];
     assert!(matches!(
-        builtins.java("CSV!CSVWrite", &args, &[crate::const_eval::HeldClass::Plain; 3], &[]),
+        builtins.java(
+            "CSV!CSVWrite",
+            &args,
+            &[crate::const_eval::HeldClass::Plain; 3],
+            &[]
+        ),
         Some(Err(Fault::Unsupported(_)))
     ));
 }
@@ -5619,7 +5657,12 @@ fn csv_refuses_nested_sets_without_tlc_string_ranks() {
         crate::stage::TlcOrder::default().string("c.csv".into()),
     ];
     assert!(matches!(
-        builtins.java("CSV!CSVWrite", &args, &[crate::const_eval::HeldClass::Plain; 3], &[]),
+        builtins.java(
+            "CSV!CSVWrite",
+            &args,
+            &[crate::const_eval::HeldClass::Plain; 3],
+            &[]
+        ),
         Some(Err(Fault::Unsupported(_)))
     ));
 }

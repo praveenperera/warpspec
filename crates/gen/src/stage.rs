@@ -3726,7 +3726,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 skipped_fn_record: Rc::default(),
                 _marker: std::marker::PhantomData,
             };
-            let result = core.order.tracker.normalizations.isolated(|| core.rt.probe(|| f(&pure_g)));
+            let result = core
+                .order
+                .tracker
+                .normalizations
+                .isolated(|| core.rt.probe(|| f(&pure_g)));
             if core.rt.probing() && pure_g.skipped_fn_record.get() {
                 self.skipped_fn_record.set(true);
             }
@@ -4001,9 +4005,7 @@ pub(crate) fn v_temps(v: &V, out: &mut Vec<Temp>) {
 
 fn cacheable_constant(order: &TlcOrder, c: &Value) -> bool {
     // TLC retries a definition at its use site when startup normalization fails
-    !<Gen>::unnormalizable(c)
-        && c.normalize_constant(order.budget())
-            .is_ok()
+    !<Gen>::unnormalizable(c) && c.normalize_constant(order.budget()).is_ok()
 }
 
 /// Whether `e` is a subexpression `Gen::ev` memoizes when it is closed: one whose staging
@@ -5161,8 +5163,10 @@ fn shape<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCor
         V::Map { keys, .. } if keys.is_empty() => Value::tuple_entries(vec![]),
         // a runtime set by every member it may hold, so the type inferred from it holds them
         V::Set(u, _) => g.order.tracker.stage_set(u.list.clone()),
-        V::Elems(xs) => g.order.tracker.stage_set(xs.iter().map(|x| shape(g, x)).collect::<Option<_>>()?,
-        ),
+        V::Elems(xs) => g
+            .order
+            .tracker
+            .stage_set(xs.iter().map(|x| shape(g, x)).collect::<Option<_>>()?),
         V::X(sx) if let SetX::Tagged { set, .. } = &**sx => shape(g, set)?,
         // a runtime sequence by the empty one, which stands for the lengths it may take
         V::Seq(..) => Value::tuple_entries(vec![]),
@@ -5338,7 +5342,8 @@ fn possible<
             }
             (0..1usize << may.len())
                 .map(|m| {
-                    g.order.tracker.stage_set(may.iter()
+                    g.order.tracker.stage_set(
+                        may.iter()
                             .enumerate()
                             .filter(|(i, _)| m >> i & 1 != 0)
                             .map(|(_, x)| (*x).clone())
@@ -5445,7 +5450,10 @@ fn seq_graph(order: &TlcOrder, v: &V) -> Option<Vec<(Value, V)>> {
 /// TLC keeps the interval a tuple's domain is, while a constant on 1..n becomes a function
 fn regraph(order: &TlcOrder, like: &V, g: Vec<(Value, V)>) -> R<V> {
     let out = match like {
-        V::C(Value::Rec(fs, form)) if matches!(like, V::C(c) if c.insertion_order().is_some()) || fs.iter().any(|(n, _)| !crate::univ::Record::accepts(n)) => {
+        V::C(Value::Rec(fs, form))
+            if matches!(like, V::C(c) if c.insertion_order().is_some())
+                || fs.iter().any(|(n, _)| !crate::univ::Record::accepts(n)) =>
+        {
             let fields = g
                 .into_iter()
                 .map(|(k, v)| {
@@ -5455,7 +5463,10 @@ fn regraph(order: &TlcOrder, like: &V, g: Vec<(Value, V)>) -> R<V> {
                     Ok((n, x))
                 })
                 .collect::<R<_>>()?;
-            V::C(Value::Rec(fs.updated(fields, warpspec_value::Budget::OUTSIDE_EVAL)?, *form))
+            V::C(Value::Rec(
+                fs.updated(fields, warpspec_value::Budget::OUTSIDE_EVAL)?,
+                *form,
+            ))
         }
         V::Rec(_) | V::C(Value::Rec(_, _)) => V::Rec(
             g.into_iter()
@@ -5766,10 +5777,18 @@ pub struct TlcOrder {
 }
 
 impl TlcOrder {
-    pub(crate) fn budget(&self) -> warpspec_value::Budget<'_> { warpspec_value::Budget::OUTSIDE_EVAL.with_order_log(&self.tracker.normalizations) }
-    pub(crate) fn model(&self, text:String) -> Value { Value::Model(self.name(text)) }
+    pub(crate) fn budget(&self) -> warpspec_value::Budget<'_> {
+        warpspec_value::Budget::OUTSIDE_EVAL.with_order_log(&self.tracker.normalizations)
+    }
+    pub(crate) fn model(&self, text: String) -> Value {
+        Value::Model(self.name(text))
+    }
     pub(crate) fn name(&self, text: String) -> warpspec_value::Atom {
-        warpspec_value::Atom::staged(&text, self.tracker.domain.clone(), self.tracker.ranks.clone())
+        warpspec_value::Atom::staged(
+            &text,
+            self.tracker.domain.clone(),
+            self.tracker.ranks.clone(),
+        )
     }
     pub(crate) fn string(&self, text: String) -> Value {
         Value::Str(self.name(text))
@@ -5811,7 +5830,10 @@ impl TlcOrder {
     }
 
     pub(crate) fn intern_environment(&self, s: &str, at: crate::univ::MadeAt) -> R<()> {
-        self.tracker.ranks.intern_environment(s, at).map_err(Into::into)
+        self.tracker
+            .ranks
+            .intern_environment(s, at)
+            .map_err(Into::into)
     }
 
     pub(crate) fn unknown_environment(&self) {
@@ -6548,10 +6570,7 @@ fn set_empty(c: &Value, ord: &TlcOrder) -> R<bool> {
             | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
             Lazy::FunSet(d, r) => !set_empty(d, ord)? && set_empty(r, ord)?,
             Lazy::RecSet(fs) => {
-                let names: Vec<Value> = fs
-                    .iter()
-                    .map(|(n, _)| Value::Str(n.clone()))
-                    .collect();
+                let names: Vec<Value> = fs.iter().map(|(n, _)| Value::Str(n.clone())).collect();
                 match ord.members(&names.iter().collect::<Vec<_>>()) {
                     Some(o) => any_empty(o.into_iter().map(|i| &fs[i].1), ord)?,
                     None => any_empty_unordered(fs.iter().map(|(_, v)| v), ord)?,
@@ -8204,14 +8223,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let ka: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
                 let kb: Vec<&Value> = h.iter().map(|(k, _)| k).collect();
                 if ka != kb {
-                    return Ok(
-                        if domains_stop(&ka, repr_of(a), &kb, repr_of(b))
-                        {
-                            Tri::stop()
-                        } else {
-                            Tri::val(no())
-                        },
-                    );
+                    return Ok(if domains_stop(&ka, repr_of(a), &kb, repr_of(b)) {
+                        Tri::stop()
+                    } else {
+                        Tri::val(no())
+                    });
                 }
                 let order = self.order.members(&ka);
                 let items: Vec<(V, V, V)> = g
@@ -8750,7 +8766,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             V::C(Value::Seq(xs, _)) if xs.is_empty() => {
                 Ok(Some((V::C(self.order.tracker.stage_set(vec![])), vec![])))
             }
-            V::Tup(xs) if xs.is_empty() => Ok(Some((V::C(self.order.tracker.stage_set(vec![])), vec![]))),
+            V::Tup(xs) if xs.is_empty() => {
+                Ok(Some((V::C(self.order.tracker.stage_set(vec![])), vec![])))
+            }
             V::Var(..) | V::Rec(_) | V::Fun(_) | V::C(_) | V::Tup(_) | V::Seq(..) => {
                 Ok(rec_parts(&self.order, v))
             }
@@ -9243,18 +9261,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             (C(Value::Str(_) | Value::Model(_)), C(Value::Str(_) | Value::Model(_))) => {
                 let Value::Set(list) = self.order.tracker.stage_set(vec![
-                        if let C(x) = &a {
-                            x.clone()
-                        } else {
-                            unreachable!()
-                        },
-                        if let C(y) = &b {
-                            y.clone()
-                        } else {
-                            unreachable!()
-                        },
-                    ],
-                ) else {
+                    if let C(x) = &a {
+                        x.clone()
+                    } else {
+                        unreachable!()
+                    },
+                    if let C(y) = &b {
+                        y.clone()
+                    } else {
+                        unreachable!()
+                    },
+                ]) else {
                     unreachable!()
                 };
                 let u = Rc::new(Univ::new(list.to_vec()));
@@ -9420,7 +9437,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             (C(Value::Set(x)), C(Value::Set(y))) => {
                 let u = Rc::new(Univ::new(
-                    if let Value::Set(l) = self.order.tracker.stage_set(x.iter().chain(y).cloned().collect()) {
+                    if let Value::Set(l) = self
+                        .order
+                        .tracker
+                        .stage_set(x.iter().chain(y).cloned().collect())
+                    {
                         l.to_vec()
                     } else {
                         unreachable!()
@@ -9439,7 +9460,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let (Some(pa), Some(pb)) = (possible(self, &a), possible(self, &b)) else {
                         return Err(format!("cannot select between {a:?} and {b:?}").into());
                     };
-                    let Value::Set(list) = self.order.tracker.stage_set(pa.into_iter().chain(pb).collect())
+                    let Value::Set(list) = self
+                        .order
+                        .tracker
+                        .stage_set(pa.into_iter().chain(pb).collect())
                     else {
                         unreachable!()
                     };
@@ -9672,7 +9696,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Err(format!("expected a value of {:?}, got {v:?}", u.list).into());
                 };
                 ps.iter().for_each(|x| self.round.feedback.want(u, x));
-                if let (V::I(c), Some(Value::Int(lo)), Some(Value::Int(hi))) = (v, ps.first(), ps.last())
+                if let (V::I(c), Some(Value::Int(lo)), Some(Value::Int(hi))) =
+                    (v, ps.first(), ps.last())
                     && let Some(&base) = u.idx.get(&Value::Int(*lo))
                     && u.idx.get(&Value::Int(*hi)) == Some(&(base + (*hi - *lo) as usize))
                 {
@@ -10734,8 +10759,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         match (a, b) {
             (V::Set(u, _), V::Set(w, _)) if u != w => {
-                let Value::Set(l) =
-                    self.order.tracker.stage_set(u.list.iter().chain(&w.list).cloned().collect())
+                let Value::Set(l) = self
+                    .order
+                    .tracker
+                    .stage_set(u.list.iter().chain(&w.list).cloned().collect())
                 else {
                     unreachable!()
                 };
@@ -10780,7 +10807,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if extra.is_empty() {
             return Some(u);
         }
-        let Value::Set(list) = self.order.tracker.stage_set(u.list.iter().cloned().chain(extra).collect())
+        let Value::Set(list) = self
+            .order
+            .tracker
+            .stage_set(u.list.iter().cloned().chain(extra).collect())
         else {
             unreachable!()
         };
@@ -10848,16 +10878,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         .collect::<Option<_>>()?,
                 )
                 .ok(),
-            V::Fun(kv) => Some(self.order.tracker.stage_fun(
-                kv.iter()
-                    .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
-                    .collect::<Option<_>>()?,
-            )),
+            V::Fun(kv) => Some(
+                self.order.tracker.stage_fun(
+                    kv.iter()
+                        .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
+                        .collect::<Option<_>>()?,
+                ),
+            ),
             V::Tup(xs) => Some(Value::tuple_entries(
                 xs.iter().map(|x| self.const_cv(x)).collect::<Option<_>>()?,
             )),
-            V::Elems(xs) => Some(self.order.tracker.stage_set(xs.iter().map(|x| self.const_cv(x)).collect::<Option<_>>()?,
-            )),
+            V::Elems(xs) => Some(
+                self.order
+                    .tracker
+                    .stage_set(xs.iter().map(|x| self.const_cv(x)).collect::<Option<_>>()?),
+            ),
             // a bitset whose words may hold no member is the empty set
             V::Set(_, ws) if ws.iter().all(|(_, m)| *m == 0) => Some(Value::set_entries(vec![])),
             V::X(sx) => match &**sx {
@@ -11088,16 +11123,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         && y.elems().is_ok()
                     {
                         return Ok(V::C(
-                            self.order.tracker.describe(Lazy::Diff(x.clone(), y.clone())),
+                            self.order
+                                .tracker
+                                .describe(Lazy::Diff(x.clone(), y.clone())),
                         ));
                     }
                     let dom = self.domain_x(cx, sx)?;
                     if dom.iter().all(|(_, g)| matches!(g, V::C(Value::Bool(_)))) {
-                        return Ok(V::C(self.order.tracker.stage_set(dom.into_iter()
-                                .filter(|(_, g)| matches!(g, V::C(Value::Bool(true))))
-                                .map(|(x, _)| x)
-                                .collect(),
-                        )));
+                        return Ok(V::C(
+                            self.order.tracker.stage_set(
+                                dom.into_iter()
+                                    .filter(|(_, g)| matches!(g, V::C(Value::Bool(true))))
+                                    .map(|(x, _)| x)
+                                    .collect(),
+                            ),
+                        ));
                     }
                     self.dom_to_set(cx, dom)
                 }
@@ -11838,7 +11878,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     && y.elems().is_ok()
                 {
                     return Ok(V::C(
-                        self.order.tracker.describe(Lazy::Diff(x.clone(), y.clone())),
+                        self.order
+                            .tracker
+                            .describe(Lazy::Diff(x.clone(), y.clone())),
                     ));
                 }
                 return Ok(V::X(Box::new(SetX::Diff(Box::new(a), Box::new(b)))));
@@ -12178,7 +12220,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             if op == "\\" && x.is_finite_shape() == Some(false) && y.elems().is_ok() {
                 return Ok(V::C(
-                    self.order.tracker.describe(Lazy::Diff(x.clone(), y.clone())),
+                    self.order
+                        .tracker
+                        .describe(Lazy::Diff(x.clone(), y.clone())),
                 ));
             }
             let (x0, y0) = (x, y);
@@ -12230,9 +12274,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     SetBuild::Listed | SetBuild::Tested => Err(eval_error(format!(
                         "cannot compare elements of mixed kinds in {op}"
                     ))),
-                    SetBuild::Lazy if op == "\\cup" => Ok(V::C(self.order.tracker.cup_described(x0.clone(),
-                        y0.clone(),
-                    )?)),
+                    SetBuild::Lazy if op == "\\cup" => Ok(V::C(
+                        self.order.tracker.cup_described(x0.clone(), y0.clone())?,
+                    )),
                     SetBuild::Lazy => Err(format!(
                         "{op} of constant sets of mixed kinds, which TLC keeps lazy and compares \
                          only where it lists it"
@@ -12243,7 +12287,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             let pair_len = x.len() + y.len();
             let res = match op {
-                "\\cup" => self.order.tracker.stage_set(x.into_iter().chain(y).collect()),
+                "\\cup" => self
+                    .order
+                    .tracker
+                    .stage_set(x.into_iter().chain(y).collect()),
                 _ => {
                     // TLC lists the left operand of `\cap` (callers already put a Reducible
                     // right operand in `a`), switching to `b` only when `a`'s outer value class
@@ -12776,8 +12823,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         for (names, rows) in groups {
             let cols: Vec<Value> = (0..names.len())
                 .map(|i| {
-                    self.order.tracker.stage_set(rows.iter().map(|r| r[i].clone()).collect(),
-                    )
+                    self.order
+                        .tracker
+                        .stage_set(rows.iter().map(|r| r[i].clone()).collect())
                 })
                 .collect();
             let mut total = 1usize;
@@ -12986,8 +13034,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             FcnSet::Seq(_) | FcnSet::Product(_) | FcnSet::Rcds(_) => stop(cx),
             FcnSet::Fcns(d, c) => self.demote_module(cx, |cx| {
-                let keys = self.order.tracker.stage_set(g.iter().map(|(k, _)| k.clone()).collect(),
-                );
+                let keys = self
+                    .order
+                    .tracker
+                    .stage_set(g.iter().map(|(k, _)| k.clone()).collect());
                 let same = match d {
                     C(d) => match crate::univ::fn_domain_eq(&keys, d, &self.order) {
                         Ok(b) => C(Value::Bool(b)),
@@ -13040,7 +13090,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let len = self.seq_len(cx, t, code);
                 let mut acc = C(Value::Bool(false));
                 for n in 0..=cap {
-                    let dom = self.order.tracker.stage_set((1..=n as i64).map(Value::Int).collect());
+                    let dom = self
+                        .order
+                        .tracker
+                        .stage_set((1..=n as i64).map(Value::Int).collect());
                     match crate::univ::fn_domain_eq(&dom, d, &self.order) {
                         Ok(true) => {
                             let sets = vec![c.clone(); n];
@@ -13443,7 +13496,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         } else if picked.iter().all(|(v, g)| is_const(v) && is_const(g)) {
             // TLC's SetOfAll pushes every image into `new ValueVec()` before deduplicating
             self.check_set_size(members as usize)?;
-            let res = self.order.tracker.stage_set(picked
+            let res = self.order.tracker.stage_set(
+                picked
                     .into_iter()
                     .filter(|(_, g)| matches!(g, C(Value::Bool(true))))
                     .map(|(v, _)| if let C(c) = v { c } else { unreachable!() })
@@ -13452,7 +13506,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             C(res)
         } else if picked.iter().all(|(v, _)| is_const(v)) {
             // constant images of runtime members: a bitset over the images
-            let Value::Set(list) = self.order.tracker.stage_set(picked
+            let Value::Set(list) = self.order.tracker.stage_set(
+                picked
                     .iter()
                     .map(|(v, _)| {
                         if let C(c) = v {
@@ -13478,7 +13533,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let s = self.bits_to_set(cx, u, bits)?;
             self.bound_card(&s, members);
             s
-        } else if picked.iter().all(|(_, g)| matches!(g, C(Value::Bool(true)))) {
+        } else if picked
+            .iter()
+            .all(|(_, g)| matches!(g, C(Value::Bool(true))))
+        {
             norm_elems(
                 &self.order.tracker,
                 picked.into_iter().map(|(v, _)| v).collect(),
@@ -13711,7 +13769,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             return Err(SetBuild::unknown("UNION", &what).into());
         }
-        Ok(self.order.tracker.describe(Lazy::Union(Value::set_entries(members))))
+        Ok(self
+            .order
+            .tracker
+            .describe(Lazy::Union(Value::set_entries(members))))
     }
 
     /// Error raised when a lazy `SetX::Union(s)` is inspected (finiteness, membership, sizing
@@ -13751,8 +13812,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if let Ok(lists) = members.iter().map(Value::elems).collect::<R<Vec<_>>>() {
                         return self.union_unlisted(members, lists, build).map(V::C);
                     }
-                    if members.iter().all(|m| matches!(m, Value::Lazy(_) | Value::Set(_))) {
-                        return Ok(V::C(self.order.tracker.describe(Lazy::Union(Value::set_entries(members)))));
+                    if members
+                        .iter()
+                        .all(|m| matches!(m, Value::Lazy(_) | Value::Set(_)))
+                    {
+                        return Ok(V::C(
+                            self.order
+                                .tracker
+                                .describe(Lazy::Union(Value::set_entries(members))),
+                        ));
                     }
                 }
                 let mut acc = V::C(Value::set_entries(vec![]));
@@ -14636,7 +14704,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .map(|(n, x)| Some((n.clone(), self.ty_of(x)?)))
                     .collect::<Option<_>>()?,
             },
-            V::C(Value::Rec(_, _) | Value::Fun(_, _) | Value::Seq(_, _)) | V::Fun(_) | V::Tup(_) => {
+            V::C(Value::Rec(_, _) | Value::Fun(_, _) | Value::Seq(_, _))
+            | V::Fun(_)
+            | V::Tup(_) => {
                 let g = graph(&self.order, v)?;
                 let kv: Vec<(Value, Ty)> = g
                     .iter()
@@ -14669,8 +14739,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Some((lo, hi)) => Ty::int_range(lo, hi),
                 None => Ty::int_range(i32::MIN.into(), i32::MAX.into()),
             },
-            V::C(Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_)) => self.ty_of(v)?,
-            V::C(Value::Rec(_, _) | Value::Fun(_, _) | Value::Seq(_, _)) | V::Fun(_) | V::Tup(_) => {
+            V::C(Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_)) => {
+                self.ty_of(v)?
+            }
+            V::C(Value::Rec(_, _) | Value::Fun(_, _) | Value::Seq(_, _))
+            | V::Fun(_)
+            | V::Tup(_) => {
                 let kv: Vec<(Value, Ty)> = graph(&self.order, v)?
                     .iter()
                     .map(|(k, x)| Some((k.clone(), self.view_ty(x)?)))
@@ -15024,16 +15098,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 },
             ) => Ty::int_range(*alo.min(blo), *ahi.max(bhi)),
             (Ty::Enum(u), Ty::Enum(w)) => {
-                let Value::Set(list) =
-                    self.order.tracker.stage_set(u.list.iter().chain(&w.list).cloned().collect())
+                let Value::Set(list) = self
+                    .order
+                    .tracker
+                    .stage_set(u.list.iter().chain(&w.list).cloned().collect())
                 else {
                     unreachable!()
                 };
                 Ty::Enum(Rc::new(Univ::new(list.to_vec())))
             }
             (Ty::Set(u), Ty::Set(w)) if u.tag.is_none() && w.tag.is_none() => {
-                let Value::Set(list) =
-                    self.order.tracker.stage_set(u.list.iter().chain(&w.list).cloned().collect())
+                let Value::Set(list) = self
+                    .order
+                    .tracker
+                    .stage_set(u.list.iter().chain(&w.list).cloned().collect())
                 else {
                     unreachable!()
                 };
@@ -15064,7 +15142,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ => unreachable!(),
                 };
                 let ((sa, fa), (sb, fb)) = (parts(a), parts(b));
-                let Value::Set(list) = Value::stage_listed(sa.into_iter().chain(sb).collect()) else {
+                let Value::Set(list) = Value::stage_listed(sa.into_iter().chain(sb).collect())
+                else {
                     unreachable!()
                 };
                 let mut fields = fa;
@@ -15731,8 +15810,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let Value::Rec(fs, _) = v else {
                     return Err(bad().into());
                 };
-                let names = self.order.tracker.stage_set(fs.iter().map(|(n, _)| Value::Str(n.clone())).collect(),
-                );
+                let names = self
+                    .order
+                    .tracker
+                    .stage_set(fs.iter().map(|(n, _)| Value::Str(n.clone())).collect());
                 let mut m = *shapes.idx.get(&names).ok_or_else(bad)? as u128;
                 let mut off = clog2(shapes.len() as u128);
                 for (n, ft) in fields {
@@ -19632,7 +19713,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             "Nat" => self.order.tracker.describe(Lazy::Nat),
             "Int" => self.order.tracker.describe(Lazy::Int),
             "STRING" => self.order.tracker.describe(Lazy::Strings),
-            "BOOLEAN" => self.order.tracker.stage_set(vec![Value::Bool(false), Value::Bool(true)]),
+            "BOOLEAN" => self
+                .order
+                .tracker
+                .stage_set(vec![Value::Bool(false), Value::Bool(true)]),
             _ => match self
                 .with_effects(|b| b.tlc_name(n))
                 .unwrap_or_else(|| self.read_builtins(|b| b.tlc_name_pure(n)))
@@ -19698,7 +19782,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         p,
                         Carried::pure(op),
                         OriginTree::default(),
-                        BindingForm {rep: Some(BoundRep::SubstitutedOperator), written:None},
+                        BindingForm {
+                            rep: Some(BoundRep::SubstitutedOperator),
+                            written: None,
+                        },
                         InstanceRole::Plain,
                     );
                     continue;
@@ -20273,7 +20360,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.class_for(scope, e, depth, ClassRead::Argument)
     }
 
-    fn literal_register(&self, scope: HeldScope<'_, 'a>, e: &'a Ast, depth: usize) -> Option<Value> {
+    fn literal_register(
+        &self,
+        scope: HeldScope<'_, 'a>,
+        e: &'a Ast,
+        depth: usize,
+    ) -> Option<Value> {
         match e {
             Ast::Num(i) => Some(Value::Int(*i)),
             Ast::Str(s) => Some(self.order.string(s.clone())),
@@ -20340,10 +20432,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // a key can shadow a definition, and an empty domain never reads the body
                 let mut inner = env.clone();
                 for name in bounds.iter().flat_map(|b| &b.names) {
-                    inner = self
-                        .round
-                        .frames
-                        .bind(&inner, name, Bind::Val(V::C(Value::Bool(false))));
+                    inner =
+                        self.round
+                            .frames
+                            .bind(&inner, name, Bind::Val(V::C(Value::Bool(false))));
                 }
                 match self.class_for(
                     HeldScope::Env(&inner),
@@ -20360,7 +20452,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::Bin("@@", ..) if read == ClassRead::SvgChildren => Unknown,
             Ast::Intrinsic(Intrinsic::JavaOverride, args)
-                    if let [Ast::Str(op), key, default] = args.as_slice()
+                if let [Ast::Str(op), key, default] = args.as_slice()
                     && op == "TLCExt!TLCGetOrDefault" =>
             {
                 // a register value can equal its default but have a different Java class
@@ -20695,9 +20787,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             if ints[j] - ints[i] != (j - i) as i64 {
                                 break;
                             }
-                            out.push(self.order.tracker.stage_set(
-                                ints[i..=j].iter().map(|&x| Value::Int(x)).collect(),
-                            ));
+                            out.push(
+                                self.order.tracker.stage_set(
+                                    ints[i..=j].iter().map(|&x| Value::Int(x)).collect(),
+                                ),
+                            );
                         }
                     }
                     return (out.len() <= MAX_SPLIT).then_some(out);
@@ -20708,7 +20802,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Some(
                     (0..1u32 << may.len())
                         .map(|bits| {
-                            self.order.tracker.stage_set(may.iter()
+                            self.order.tracker.stage_set(
+                                may.iter()
                                     .enumerate()
                                     .filter(|(k, _)| bits >> k & 1 == 1)
                                     .map(|(_, &e)| u.list[e].clone())
@@ -21041,7 +21136,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         // the Java takes the log only as a tuple
         let xs = match log_cv {
-            Value::Seq(xs, _) if self.held_class(HeldScope::Env(env), log, 0) != HeldClass::Function => {
+            Value::Seq(xs, _)
+                if self.held_class(HeldScope::Env(env), log, 0) != HeldClass::Function =>
+            {
                 xs
             }
             l => {
@@ -21541,7 +21638,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                 }
             }
-            V::RtFun(fun) => { let (_, entries) = fun.listed()?;
+            V::RtFun(fun) => {
+                let (_, entries) = fun.listed()?;
                 for (key, present, value) in entries {
                     let k = self.formatting_raises_core(cx, key)?;
                     let x = self.formatting_raises_core(cx, value)?;
@@ -21642,7 +21740,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 })
                 .map(Some);
         }
-        let ordered_entries = if ordered { graph(&self.order, bag) } else { None };
+        let ordered_entries = if ordered {
+            graph(&self.order, bag)
+        } else {
+            None
+        };
         let Some(entries) = ordered_entries else {
             // checking every count up front is sound only if a sum cannot
             // overflow before a later diagnostic raises a different error
@@ -21663,7 +21765,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => false,
             };
             if may_overflow_first
-                && !matches!(self.formatting_raises_core(cx, bag)?, V::C(Value::Bool(false)))
+                && !matches!(
+                    self.formatting_raises_core(cx, bag)?,
+                    V::C(Value::Bool(false))
+                )
             {
                 return Err("BagCardinality with unknown order of overflow and formatting".into());
             }
@@ -21994,7 +22099,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     return self.ev(cx, &scope, body);
                 }
-                if let [Some(Value::Str(r)), Some(Value::Str(s)), Some(Value::Str(t))] = values.as_slice() {
+                if let [
+                    Some(Value::Str(r)),
+                    Some(Value::Str(s)),
+                    Some(Value::Str(t)),
+                ] = values.as_slice()
+                {
                     let result = replace_string(id, r, s, t)
                         .ok_or_else(|| crate::bundled::override_error(name))?;
                     return Ok(V::C(self.order.string(result)));
@@ -22496,7 +22606,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         }
         if let ("SubSeq", [s, m, k]) = (n, a.as_slice())
-            && (matches!(s, V::Seq(..) | V::C(Value::Str(_))) || seq_graph(&self.order, s).is_some())
+            && (matches!(s, V::Seq(..) | V::C(Value::Str(_)))
+                || seq_graph(&self.order, s).is_some())
         {
             for bound in [m, k] {
                 match top(bound) {
@@ -22548,7 +22659,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 return Ok(self.ti(cx, code, Some((lo, hi))));
             }
-            let Value::Set(list) = self.order.tracker.stage_set(outs.iter().map(|(_, r)| r.clone()).collect())
+            let Value::Set(list) = self
+                .order
+                .tracker
+                .stage_set(outs.iter().map(|(_, r)| r.clone()).collect())
             else {
                 unreachable!()
             };
@@ -22666,14 +22780,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.check_argument(cx, V::C(Value::Bool(false)), arg)?;
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
-                Ok(norm(&self.order, V::Tup(if lo <= hi {
-                    xs[(lo - 1) as usize..hi as usize]
-                        .iter()
-                        .map(|(_, x)| x.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                })))
+                Ok(norm(
+                    &self.order,
+                    V::Tup(if lo <= hi {
+                        xs[(lo - 1) as usize..hi as usize]
+                            .iter()
+                            .map(|(_, x)| x.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }),
+                ))
             }
             // a function on 1..n, such as `[1..2 -> S]`'s members or `[i \in 1..3 |-> i]`, is a
             // sequence; packed here when it or a bound is known only at run time
@@ -22748,6 +22865,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     Ok(V::C(p))
                 }
+            }
+            ("IsInjective", [f]) => {
+                if let Some(c) = self.const_cv(f) {
+                    return warpspec_value::stdlib::is_injective(&c, self.order.budget())
+                        .map(|b| V::C(Value::Bool(b)));
+                }
+                // for a single scalar type, no comparison can fail or depend on traversal order
+                let entries = graph(&self.order, f).ok_or("IsInjective needs a known domain")?;
+                let mut unique = V::C(Value::Bool(true));
+                for (i, (_, a)) in entries.iter().enumerate() {
+                    for (_, b) in &entries[i + 1..] {
+                        if !matches!(top(a), Some(Top::Int | Top::Bool | Top::Str))
+                            || top(a) != top(b)
+                        {
+                            return Err("IsInjective needs comparable images".into());
+                        }
+                        let equal = self.eq(cx, a, b)?;
+                        let distinct = self.not(cx, equal)?;
+                        unique = self.and(cx, unique, distinct)?;
+                    }
+                }
+                Ok(unique)
             }
             ("Range", [V::Seq(t, c, _)]) => {
                 // the elements present, over the universe of every value an element can take
@@ -23387,7 +23526,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     for (xs, g) in product(self, cx, parts)? {
                         let g = self.and(cx, hit.clone(), g)?;
                         if !matches!(g, V::C(Value::Bool(false))) {
-                            out.push((self.order.tracker.stage_fun(keys.iter().cloned().zip(xs).collect()), g));
+                            out.push((
+                                self.order
+                                    .tracker
+                                    .stage_fun(keys.iter().cloned().zip(xs).collect()),
+                                g,
+                            ));
                             if out.len() > MAX_RANGE {
                                 return Err(format!(
                                     "ranging over a runtime set of over {MAX_RANGE} candidates"
@@ -25916,7 +26060,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if outs.is_empty() {
             return Ok(None);
         }
-        let Value::Set(list) = self.order.tracker.stage_set(outs.iter().map(|(_, r)| r.clone()).collect())
+        let Value::Set(list) = self
+            .order
+            .tracker
+            .stage_set(outs.iter().map(|(_, r)| r.clone()).collect())
         else {
             unreachable!()
         };
@@ -26822,12 +26969,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.runtime_range(cx, &V::C(Value::Int(1)), &len)?
             }
             V::E(..) => self.enum_domain(cx, v)?.ok_or("DOMAIN of a non-function")?,
-            _ => V::C(self.order.tracker.stage_set(graph(&self.order, v)
-                    .ok_or("DOMAIN of a non-function")?
-                    .into_iter()
-                    .map(|(k, _)| k)
-                    .collect(),
-            )),
+            _ => V::C(
+                self.order.tracker.stage_set(
+                    graph(&self.order, v)
+                        .ok_or("DOMAIN of a non-function")?
+                        .into_iter()
+                        .map(|(k, _)| k)
+                        .collect(),
+                ),
+            ),
         })
     }
 
@@ -28095,7 +28245,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ok(())
         })?;
-        self.order.tracker.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
+        self.order
+            .tracker
+            .ranks
+            .sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
         // TLC keeps an interval domain, which decides how the function compares, so
         // a function on a set that happens to be 1..n is no tuple
         let like = if kv
@@ -30551,10 +30704,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let mut inner = env.clone();
                 for b in bounds {
                     for n in &b.names {
-                        inner = self
-                            .round
-                            .frames
-                            .bind(&inner, n, Bind::Val(V::C(Value::Bool(false))));
+                        inner =
+                            self.round
+                                .frames
+                                .bind(&inner, n, Bind::Val(V::C(Value::Bool(false))));
                     }
                 }
                 (dom, Some((&**body, inner)))
@@ -30732,9 +30885,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// How TLC searches the set `s` evaluates to, `y`, testing a value against it in place:
     /// as built where `s` is a literal or TLC's own `Permutations` of a nonempty set, the
-    /// sets TLC leaves unnormalized, and either way for any other, a definition's included,
-    /// which TLC may have evaluated once and normalized
+    /// sets TLC leaves unnormalized. A cached startup constant is normalized. Other sets
+    /// may have been normalized by an earlier use
     fn search_of(&self, env: &Env<'a>, s: &'a Ast, y: &V) -> Search {
+        if matches!(y, V::C(Value::Set(_)))
+            && matches!(self.how_held(env, s), HeldFields::Normalized)
+        {
+            return Search::Normalized;
+        }
         let as_built = match s {
             Ast::SetEnum(_) => true,
             // TLC builds `Permutations({})` as `{<<>>}` already normalized
@@ -30821,10 +30979,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 (Ast::SetMap(x, bounds), mut e) => {
                     for b in bounds.iter() {
                         for name in &b.names {
-                            e = self
-                                .round
-                                .frames
-                                .bind(&e, name, Bind::Val(V::C(Value::Bool(false))));
+                            e = self.round.frames.bind(
+                                &e,
+                                name,
+                                Bind::Val(V::C(Value::Bool(false))),
+                            );
                         }
                     }
                     match self.set_rep_at(cx, &e, x, depth)? {
@@ -32911,8 +33070,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 ).into());
             }
         };
-        let dom = self.order.tracker.stage_set(g.iter().map(|(k, _)| k.clone()).collect(),
-        );
+        let dom = self
+            .order
+            .tracker
+            .stage_set(g.iter().map(|(k, _)| k.clone()).collect());
         if !crate::univ::set_eq(&dom, &d)? {
             return Ok(V::C(Value::Bool(false)));
         }
@@ -32968,7 +33129,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// A set from a per-element condition over the elements of `s`
     fn set_from_bits(&self, cx: &mut Cx, s: &V, picked: Vec<(Value, V)>) -> R<V> {
         if picked.iter().all(|(_, g)| is_const(g)) {
-            let res = self.order.tracker.stage_set(picked
+            let res = self.order.tracker.stage_set(
+                picked
                     .into_iter()
                     .filter(|(_, g)| matches!(g, V::C(Value::Bool(true))))
                     .map(|(x, _)| x)
@@ -33514,16 +33676,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if let (V::C(f @ Value::Fun(..)), V::C(g @ Value::Fun(..))) = (&x, &y) {
                         let keys = keys(&kv);
                         self.order.require_order(&keys)?;
-                        let combined = warpspec_value::stdlib::override_function(
-                            f,
-                            g,
-                            self.order.budget(),
-                        )?;
+                        let combined =
+                            warpspec_value::stdlib::override_function(f, g, self.order.budget())?;
                         Some(crate::univ::Record::for_layout(combined)?)
                     } else {
                         None
                     };
-                self.order.tracker.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
+                self.order
+                    .tracker
+                    .ranks
+                    .sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
                 cx.fn_origins = OriginTree {
                     entries,
                     other,
@@ -33735,8 +33897,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     "unsupported: the interval {lo}..{hi} has {span} members, more than the {MAX_LISTED_RANGE} the generator lists; TLC tests membership in it without listing it"
                 ).into());
             }
-            return Ok(C(self.order.tracker.stage_set((*lo..=*hi).map(Value::Int).collect(),
-            )));
+            return Ok(C(self
+                .order
+                .tracker
+                .stage_set((*lo..=*hi).map(Value::Int).collect())));
         }
         self.runtime_range(cx, x, y)
     }
@@ -33800,8 +33964,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let mut space = Vec::new();
             for lo in alo..=ahi {
                 for hi in blo..=bhi {
-                    space.push(self.order.tracker.stage_set((lo..=hi).map(Value::Int).collect(),
-                    ));
+                    space.push(
+                        self.order
+                            .tracker
+                            .stage_set((lo..=hi).map(Value::Int).collect()),
+                    );
                 }
             }
             let Value::Set(space) = self.order.tracker.stage_set(space) else {
@@ -34110,7 +34277,7 @@ mod tests {
     #[test]
     fn projection_after_except_keeps_both_bound_obligations() {
         use super::{
-            Bind, BindingForm, Value, Carried, InstanceRole, Obligation, OriginTree, ProofSite, V,
+            Bind, BindingForm, Carried, InstanceRole, Obligation, OriginTree, ProofSite, V, Value,
         };
         use crate::startup::{CfgValues, builtins_config, new_gen};
 

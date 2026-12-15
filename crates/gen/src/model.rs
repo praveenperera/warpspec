@@ -1086,7 +1086,11 @@ pub(crate) fn bounded_rec_subset<'a>(
         ));
     }
     let base = g.order.tracker.describe(univ::Lazy::RecSet(listed));
-    Ty::of_set(&g.order, &g.order.tracker.describe(univ::Lazy::Subset(base))).map(Some)
+    Ty::of_set(
+        &g.order,
+        &g.order.tracker.describe(univ::Lazy::Subset(base)),
+    )
+    .map(Some)
 }
 
 /// The name `Ty::claimed` gives the leaf at `path`

@@ -370,7 +370,7 @@ pub fn to_json_object(v: &Value, budget: Budget<'_>) -> R<String> {
 pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
     // JsonSerialize checks conversions but writes the original value
     let v = v.tuple_candidate(budget)?;
-    if v.tuple_items(budget)?.is_none() && record_fields(&v,budget)?.is_none() {
+    if v.tuple_items(budget)?.is_none() && record_fields(&v, budget)?.is_none() {
         return Err(argument(
             Position::Second,
             "JsonSerialize",
@@ -814,7 +814,11 @@ pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
 }
 
 /// Render an SVG element after checking the order of each attribute record
-pub fn svg_elem_checked(e: &Value, b: Budget<'_>, check_order: &impl Fn(&Value) -> R<()>) -> R<String> {
+pub fn svg_elem_checked(
+    e: &Value,
+    b: Budget<'_>,
+    check_order: &impl Fn(&Value) -> R<()>,
+) -> R<String> {
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
     let Value::Rec(fs, RecordForm::Record) = e else {
         return Err(bad(format!("an SVG element must be a record, not {e}")));
@@ -827,7 +831,7 @@ pub fn svg_elem_checked(e: &Value, b: Budget<'_>, check_order: &impl Fn(&Value) 
     let name = string("name")?;
     let attrs = materialized(get("attrs")?, b)?;
     check_order(&attrs)?;
-    let fields = record_fields(&attrs,b)?
+    let fields = record_fields(&attrs, b)?
         .ok_or_else(|| bad(format!("the attributes {attrs} are not a record")))?;
     let mut out = format!("<{name}");
     for (n, v) in fields.snapshot_iter() {
@@ -1280,7 +1284,7 @@ pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
 /// CSVWriteRecord produces an optional header and a line of TLC values
 pub fn csv_write_record(v: &Value, delim: &str, headers: bool, b: Budget<'_>) -> R<String> {
     let v = materialized(v, b)?;
-    let fields = record_fields(&v,b)?
+    let fields = record_fields(&v, b)?
         .ok_or_else(|| argument(Position::Only, "CSVWriteRecord", "record", &v, b))?;
     v.deep_normalize(b)?;
     let mut out = String::new();

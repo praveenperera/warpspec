@@ -46,9 +46,9 @@ use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
 use crate::const_eval::{self, Finished, FrameKind};
+use crate::stage::{self, Cx, V};
 use crate::univ::Staged;
 use crate::univ::Value;
-use crate::stage::{self, Cx, V};
 use crate::{
     CfgValues, Front, OptionScope, alias, builtins_config, front, new_gen, new_option_gen,
     possible, postcondition_scope,
@@ -345,7 +345,13 @@ pub fn evaluate(
         g.builtins.stage_dump(&path, stage).map_err(|m| eyre!(m))?;
     }
     // without a search write, the replayed ASSUMEs give the exact final registers
-    let regs = parse_regs(&g.order, &req["regs"], &models, g.builtins.value_vec_bound())?.or_else(|| {
+    let regs = parse_regs(
+        &g.order,
+        &req["regs"],
+        &models,
+        g.builtins.value_vec_bound(),
+    )?
+    .or_else(|| {
         (!crate::startup::search_writes_registers(&g, &cfg)).then(|| {
             g.builtins
                 .int_registers()
@@ -510,11 +516,13 @@ pub fn evaluate(
         dumped.clear();
     } else if !args.no_effects {
         match post {
-            Some((post, writes)) => io.stage_post(
-                post.as_mut().expect("returned postcondition"),
-                writes,
-                prior,
-            ).inspect_err(|_| session.meta.withheld())?,
+            Some((post, writes)) => io
+                .stage_post(
+                    post.as_mut().expect("returned postcondition"),
+                    writes,
+                    prior,
+                )
+                .inspect_err(|_| session.meta.withheld())?,
             None => {
                 io.apply().map_err(|m| eyre!(m))?;
             }
@@ -676,9 +684,9 @@ fn dump_upto(
                         json!({"kind": "postcondition", "name": name, "location": at, "outcome": kind, "message": message}),
                     );
                 }
-                Err(m) => {
-                    Some(crate::univ::eval_message(&m).map_or_else(|| m.to_string(), str::to_string))
-                }
+                Err(m) => Some(
+                    crate::univ::eval_message(&m).map_or_else(|| m.to_string(), str::to_string),
+                ),
             },
             Err(m) => Some(m.clone()),
         };
@@ -1053,8 +1061,9 @@ fn action_at(
     module: &str,
     r: Option<warpspec_syntax::Range>,
 ) -> Value {
-    let n =
-        |f: fn(&warpspec_syntax::Range) -> u32| Value::Int(r.as_ref().map_or(0, |r| i64::from(f(r))));
+    let n = |f: fn(&warpspec_syntax::Range) -> u32| {
+        Value::Int(r.as_ref().map_or(0, |r| i64::from(f(r))))
+    };
     order.record(vec![
         ("name".into(), order.string(name.to_string())),
         (

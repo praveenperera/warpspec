@@ -866,7 +866,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.ordered_clash(cx, at, &pairs)
             }
             // functions on 1..n of two lengths are unequal before any element is compared
-            (V::Tup(_) | V::Fun(_), Value::Seq(_, _)) if super::seq_graph(&self.order, a).is_some() => {
+            (V::Tup(_) | V::Fun(_), Value::Seq(_, _))
+                if super::seq_graph(&self.order, a).is_some() =>
+            {
                 Ok((no(), no()))
             }
             (V::Set(..), Value::Set(_)) => {
@@ -2050,8 +2052,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut unsure = V::C(Value::Bool(false));
         for (ks, rows) in groups {
             // a listed function on as many keys, which TLC cannot compare with the map's
-            let (sure, maybe) =
-                self.domain_clash(cx, keys, dom, &V::C(self.order.tracker.stage_set(ks.clone())))?;
+            let (sure, maybe) = self.domain_clash(
+                cx,
+                keys,
+                dom,
+                &V::C(self.order.tracker.stage_set(ks.clone())),
+            )?;
             err = self.or(cx, err, sure)?;
             unsure = self.or(cx, unsure, maybe)?;
             let Some(ix) = ks
@@ -2107,7 +2113,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         const MAX_ROWS: usize = 1 << 14;
         let cols: Vec<Vec<Value>> = (0..ix.len())
             .map(|j| {
-                let Value::Set(c) = self.order.tracker.stage_set(rows.iter().map(|r| r[j].clone()).collect())
+                let Value::Set(c) = self
+                    .order
+                    .tracker
+                    .stage_set(rows.iter().map(|r| r[j].clone()).collect())
                 else {
                     unreachable!()
                 };
@@ -2901,7 +2910,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         let kind = if sorted {
                             Kind::Error(crate::stage::Raise::Core)
                         } else {
-                            self.round.sites.overflow(Why::Form, "comparison", "values it orders")
+                            self.round
+                                .sites
+                                .overflow(Why::Form, "comparison", "values it orders")
                         };
                         self.check(cx, bv(&ok)?, kind);
                     }

@@ -1411,7 +1411,10 @@ mod tests {
             Value::Int(-3),
             Value::stage_listed(vec![Value::Int(2), Value::Int(1)]),
             crate::stage::TlcOrder::default().record(vec![("x".into(), Value::Bool(true))]),
-            Value::function_entries(vec![(crate::stage::TlcOrder::default().model("p".into()), Value::Int(1))]),
+            Value::function_entries(vec![(
+                crate::stage::TlcOrder::default().model("p".into()),
+                Value::Int(1),
+            )]),
         ]);
         assert_eq!(
             tlc_text(&v),

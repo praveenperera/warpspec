@@ -258,6 +258,8 @@ pub(crate) enum Search {
     /// The set as an expression TLC evaluates in place just built it: a literal or
     /// `Permutations` of a nonempty set, which TLC leaves unnormalized
     AsBuilt,
+    /// TLC normalized a cached constant during startup
+    Normalized,
     /// A set TLC may have normalized first, such as a constant definition's, which TLC
     /// normalizes when it evaluates it once, or a state's, normalized for its fingerprint
     Either,
@@ -289,6 +291,9 @@ impl<'c> Members<'c> {
     /// Test membership using the function domain retained on the constant
     pub(crate) fn test(&self, x: &Value, ord: &TlcOrder) -> R<Option<bool>> {
         match self.s {
+            Value::Set(_) if self.search == Search::Normalized => {
+                warpspec_value::member(x, self.s, ord.budget()).map(Some)
+            }
             Value::Set(xs) => {
                 let shape = || {
                     self.shape
@@ -475,7 +480,7 @@ fn listed_mem<'s>(
             let _ = ord.cmp(e, x);
         }
         let bin = match search {
-            Search::AsBuilt => lin.clone(),
+            Search::AsBuilt | Search::Normalized => lin.clone(),
             Search::Either => cv_tlc_eq(x, e, ord),
         };
         for r in [&lin, &bin] {
@@ -571,7 +576,9 @@ fn sym_mem(x: &Value, s: &Value, sym: &Lazy, ord: &TlcOrder) -> R<Option<bool>> 
                 return x.outside_fn_set().map(Some);
             };
             // TLC compares the domains first, which stops as any comparison of sets may
-            let dom = ord.tracker.stage_set(g.iter().map(|(k, _)| k.clone()).collect());
+            let dom = ord
+                .tracker
+                .stage_set(g.iter().map(|(k, _)| k.clone()).collect());
             if !cv_tlc_eq(d, &dom, ord).map_err(demote_module_err)? {
                 return Ok(Some(false));
             }
@@ -727,9 +734,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         match e {
             V::C(c) if surely_comparable(x, tx, c, &self.order) => return Ok((no(), no())),
             V::C(c) if let V::C(xc) = x => {
-                let lin = cv_tlc_eq(c, xc, &self.order);
+                let lin = if search == Search::Normalized {
+                    cv_tlc_eq(xc, c, &self.order)
+                } else {
+                    cv_tlc_eq(c, xc, &self.order)
+                };
                 let bin = match search {
-                    Search::AsBuilt => lin.clone(),
+                    Search::AsBuilt | Search::Normalized => lin.clone(),
                     Search::Either => cv_tlc_eq(xc, c, &self.order),
                 };
                 for r in [&lin, &bin] {
@@ -752,9 +763,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 None => {}
             }
         }
-        let lin = self.tri(cx, e, x)?.err;
+        let lin = if search == Search::Normalized {
+            self.tri(cx, x, e)?.err
+        } else {
+            self.tri(cx, e, x)?.err
+        };
         let bin = match search {
-            Search::AsBuilt => lin.clone(),
+            Search::AsBuilt | Search::Normalized => lin.clone(),
             Search::Either => self.tri(cx, x, e)?.err,
         };
         let both = self.and(cx, lin.clone(), bin.clone())?;

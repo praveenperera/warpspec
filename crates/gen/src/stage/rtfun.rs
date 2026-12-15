@@ -147,7 +147,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     fn fn_domain(&self, f: &V) -> R<Option<V>> {
         Ok(match f {
             V::RtFun(fun) => Some(fun.listed()?.0.clone()),
-            _ => graph(&self.order, f).map(|g| V::C(self.order.tracker.stage_set(g.into_iter().map(|(k, _)| k).collect()))),
+            _ => graph(&self.order, f).map(|g| {
+                V::C(
+                    self.order
+                        .tracker
+                        .stage_set(g.into_iter().map(|(k, _)| k).collect()),
+                )
+            }),
         })
     }
 

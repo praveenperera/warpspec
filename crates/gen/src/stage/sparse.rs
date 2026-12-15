@@ -691,10 +691,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         use V::C;
         let (shapes, fields): (Vec<Value>, &[(String, Ty)]) = match t {
             Ty::Rec(fs) => (
-                vec![self.order.tracker.stage_set(fs.iter()
-                        .map(|(n, _)| self.order.string(n.clone()))
-                        .collect(),
-                )],
+                vec![
+                    self.order.tracker.stage_set(
+                        fs.iter()
+                            .map(|(n, _)| self.order.string(n.clone()))
+                            .collect(),
+                    ),
+                ],
                 fs,
             ),
             Ty::Var { shapes, fields } => (shapes.list.clone(), fields),
@@ -1844,8 +1847,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // its shape is the probe's
         let (mut reached, mf) = match (t, rec_parts(&self.order, m)) {
             (Ty::Var { .. }, Some((shape, mf))) => {
-                let names = self.order.tracker.stage_set(xf.iter().map(|(k, ..)| k.clone()).collect(),
-                );
+                let names = self
+                    .order
+                    .tracker
+                    .stage_set(xf.iter().map(|(k, ..)| k.clone()).collect());
                 let same = self.eq(cx, &shape, &V::C(names))?;
                 (
                     same,
