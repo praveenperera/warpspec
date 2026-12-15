@@ -24,7 +24,6 @@ Use one interner and evaluation budget for all values in a check.
   `tlc_ext` supplies fingerprints, model values, AssertError and ToTrace.
   The caller owns file access and the evaluation of expressions.
 
-The optional `symbolic` feature adds `Lazy::Any` and `Lazy::Perms`. Cargo
-unifies features across consumers. Enable it only when all consumers in a
-build handle these variants in exhaustive matches. Test the extended API with
-`cargo test --locked -p warpspec-value --features symbolic`.
+`Lazy::Any` and `Lazy::Perms` are always available. Pass the check's interner
+to `longest_common_prefix` for string results. Integer function keys print
+in sorted order without changing the order seen by bag operators.

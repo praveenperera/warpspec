@@ -118,10 +118,10 @@ fn size(n: usize) -> R<i32> {
 }
 
 /// TLCModelValue constructs the value without mutating the engine's model registry
-pub fn model_value(name: &Value) -> R<Value> {
+pub fn model_value(name: &Value, b: Budget<'_>) -> R<Value> {
     match name {
         Value::Str(s) => Ok(Value::Model(s.clone())),
-        _ => Err(Fault::eval("TLCModelValue expected a string")),
+        _ => Err(crate::module_argument("TLCModelValue", "a string", name, b)),
     }
 }
 
@@ -138,14 +138,18 @@ pub fn assert_error(expected: &str, result: R<Value>) -> R<bool> {
 }
 /// ToTrace for the numbered states of a native counterexample supplied by the engine
 pub fn to_trace(states: &Value, b: Budget<'_>) -> R<Value> {
+    let invalid = || crate::module_argument("ToTrace", "numbered states", states, b);
+    if !crate::tlc_enumerable(states) {
+        return Err(invalid());
+    }
     let mut numbered = Vec::new();
     for pair in states.members(b)?.iter() {
         b.tick()?;
         let Value::Seq(xs, _) = pair else {
-            return Err(Fault::eval("ToTrace requires numbered states"));
+            return Err(invalid());
         };
         let [Value::Int(n), state] = &xs[..] else {
-            return Err(Fault::eval("ToTrace requires numbered states"));
+            return Err(invalid());
         };
         b.push(&mut numbered, (*n, state.clone()))?;
     }

@@ -198,6 +198,8 @@ const LAZY_UNREDUCED: u8 = 10;
 const LAZY_CAP: u8 = 11;
 const LAZY_FAILED_FILTER: u8 = 12;
 const LAZY_UNION: u8 = 13;
+const LAZY_ANY: u8 = 14;
+const LAZY_PERMS: u8 = 15;
 
 const DEFERRED_EVAL: u8 = 0;
 const DEFERRED_SOURCED: u8 = 1;
@@ -353,6 +355,11 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
             other => {
                 buf.push(TAG_LAZY_OTHER);
                 match other {
+                    Lazy::Any => buf.push(LAZY_ANY),
+                    Lazy::Perms(s) => {
+                        buf.push(LAZY_PERMS);
+                        encode_value(buf, s, base_ranked, fresh);
+                    }
                     Lazy::Nat => buf.push(LAZY_NAT),
                     Lazy::Int => buf.push(LAZY_INT),
                     Lazy::Strings => buf.push(LAZY_STRINGS),
@@ -386,6 +393,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                     }
                     Lazy::Union(s) => {
                         buf.push(LAZY_UNION);
+                        buf.push(u8::from(l.union_listing().is_some_and(Listed::known)));
                         encode_value(buf, s, base_ranked, fresh);
                     }
                     Lazy::Cup(a, b, listed) => {
@@ -698,6 +706,10 @@ impl<'a> WireReader<'a> {
             }
             TAG_LAZY_OTHER => {
                 let lazy = match self.u8() {
+                    LAZY_ANY => Lazy::Any,
+                    LAZY_PERMS => Lazy::Perms(
+                        self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
+                    ),
                     LAZY_NAT => Lazy::Nat,
                     LAZY_INT => Lazy::Int,
                     LAZY_STRINGS => Lazy::Strings,
@@ -733,9 +745,11 @@ impl<'a> WireReader<'a> {
                     LAZY_SEQ => {
                         Lazy::Seq(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?)
                     }
-                    LAZY_UNION => Lazy::Union(
-                        self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
-                    ),
+                    LAZY_UNION => {
+                        let known = self.u8() != 0;
+                        let s = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        return Ok(Value::Lazy(LazySet::union(s, Listed::of(known))));
+                    }
                     LAZY_CUP => {
                         let listed = Listed::of(self.u8() != 0);
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
@@ -1185,8 +1199,12 @@ fn skip_value(r: &mut WireReader<'_>) {
             skip_value(r);
         }
         TAG_LAZY_OTHER => match r.u8() {
-            LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
-            LAZY_SUBSET | LAZY_SEQ | LAZY_UNION => skip_value(r),
+            LAZY_ANY | LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
+            LAZY_SUBSET | LAZY_SEQ | LAZY_PERMS => skip_value(r),
+            LAZY_UNION => {
+                r.u8();
+                skip_value(r);
+            }
             LAZY_CUP => {
                 let _ = r.u8();
                 skip_value(r);
@@ -2175,7 +2193,9 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
                     }
             }
             Lazy::Held(xs, held) => value_holds_opaque(held) || xs.iter().any(value_holds_opaque),
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => value_holds_opaque(s),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
+                value_holds_opaque(s)
+            }
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 value_holds_opaque(a) || value_holds_opaque(b)
             }
@@ -2184,7 +2204,7 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
             Lazy::FailedFilter(s, passed, _) => {
                 value_holds_opaque(s) || passed.iter().any(value_holds_opaque)
             }
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         },
     }
 }
@@ -2212,7 +2232,9 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
                 Origin::Enum => xs.iter().any(value_holds_filter),
             },
             Lazy::Held(xs, held) => value_holds_filter(held) || xs.iter().any(value_holds_filter),
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => value_holds_filter(s),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
+                value_holds_filter(s)
+            }
             Lazy::FailedFilter(s, passed, _) => {
                 value_holds_filter(s) || passed.iter().any(value_holds_filter)
             }
@@ -2221,7 +2243,12 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_filter(s)),
             Lazy::Product(ss) => ss.iter().any(value_holds_filter),
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
+            Lazy::Any
+            | Lazy::Interval(..)
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Filter(_) => false,
         },
     }
 }
@@ -3518,6 +3545,29 @@ mod tests {
                 panic!("expected a lazy filter")
             };
             assert!(matches!(lazy.as_ref(), Lazy::FailedFilter(_, _, decoded) if decoded == &err));
+        }
+    }
+
+    #[test]
+    fn wire_preserves_symbolic_sets_and_union_listing() {
+        for known in [false, true] {
+            let v = Value::Lazy(LazySet::union(
+                Value::Lazy(Lazy::Perms(Value::Lazy(Lazy::Any.into())).into()),
+                Listed::of(known),
+            ));
+            let mut buf = Vec::new();
+            let mut fresh = false;
+            encode_value(&mut buf, &v, 0, &mut fresh);
+            assert!(!fresh);
+            let decoded =
+                decode_value(&buf, &[], &Interner::default(), Budget::OUTSIDE_EVAL).unwrap();
+            assert_eq!(decoded, v);
+            let Value::Lazy(l) = decoded else { panic!() };
+            assert_eq!(l.union_listing().unwrap().known(), known);
+            buf.push(TAG_TRUE);
+            let mut reader = WireReader::new(&buf);
+            skip_value(&mut reader);
+            assert_eq!(reader.u8(), TAG_TRUE);
         }
     }
 

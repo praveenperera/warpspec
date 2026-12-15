@@ -49,16 +49,19 @@ pub enum ExactErr<T, E> {
 struct Header {
     // only unnormalized functions need a permutation of their canonical slots
     order: OnceCell<Box<EntryOrder>>,
-    /// How many lists point here.
-    strong: Cell<usize>,
     /// The parts' hash, [`UNKNOWN`] until computed.
     hash: Cell<u64>,
     len: usize,
+    // keep both flags beside the checked reference count in the same word
+    strong: Cell<u32>,
     /// Whether a model value is among the parts, once computed.
     model: Cell<Flag>,
     /// Whether any part holds an unlisted lazy value or lazy function, once computed.
     needs_fp: Cell<Flag>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Header>() == 32);
 
 /// A hash no list keeps, standing for one not yet computed.
 const UNKNOWN: u64 = 0;

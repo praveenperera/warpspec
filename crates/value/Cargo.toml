@@ -15,7 +15,3 @@ serde_json = { version = "1", features = ["preserve_order"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[features]
-# Consumers with exhaustive matches on Lazy opt in when they support symbolic sets
-symbolic = []

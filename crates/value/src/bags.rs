@@ -29,7 +29,7 @@ fn integer(v: &Value) -> R<i32> {
 fn add(x: i32, y: i32) -> R<Value> {
     x.checked_add(y)
         .map(|n| Value::Int(n.into()))
-        .ok_or_else(|| Fault::module(format!("Overflow when computing {x}+{y}")))
+        .ok_or_else(|| Fault::integer_overflow(&format!("{x}+{y}")))
 }
 
 fn valid(kv: &Graph) -> bool {
@@ -58,15 +58,13 @@ pub fn bag_cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
         let n = integer(&count)?;
         total = total
             .checked_add(n)
-            .ok_or_else(|| Fault::module(format!("Overflow when computing {total}+{n}")))?;
+            .ok_or_else(|| Fault::integer_overflow(&format!("{total}+{n}")))?;
     }
     Ok(Value::Int(total.into()))
 }
 
 fn lookup(op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i32> {
-    let entries = v
-        .snapshot(b)?
-        .ok_or_else(|| Fault::eval(format!("{op} requires a function")))?;
+    let entries = graph(op, v, b)?;
     for (k, count) in entries {
         b.tick()?;
         if eq(key, &k, b)? {
@@ -106,9 +104,8 @@ fn accumulate(out: &mut Graph, key: Value, count: Value, b: Budget<'_>) -> R<()>
 pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
     let a = left.snapshot(b)?;
     let c = right.snapshot(b)?;
-    // passing a failed conversion into IsABag throws before the module error
     let checked = |entries: Option<Graph>, v: &Value| {
-        let entries = entries.ok_or_else(|| Fault::eval("BagCup requires a function"))?;
+        let entries = entries.ok_or_else(|| module_argument("(+)", "a bag", v, b))?;
         if !valid(&entries) {
             return Err(module_argument("(+)", "a bag", v, b));
         }
@@ -243,7 +240,16 @@ pub fn fold_bag(
 ) -> R<Value> {
     for (k, n) in graph("FoldBag", bag, b)? {
         if !matches!(n, Value::Int(i) if i > 0) {
-            return Err(module_argument("FoldBag", "a positive multiplicity", &n, b));
+            let count = n.to_tla_string(b)?;
+            return Err(module_argument(
+                "FoldBag",
+                &format!(
+                    "a positive multiplicity instead of {} for key",
+                    crate::formats::ppr(&count)
+                ),
+                &k,
+                b,
+            ));
         }
         for _ in 0..integer(&n)? {
             b.tick()?;

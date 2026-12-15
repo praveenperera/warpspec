@@ -583,7 +583,6 @@ impl crate::kind::HasSetRep for Value {
     fn set_rep(&self) -> crate::kind::SetRep {
         match self {
             Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => crate::kind::SetRep::Interval,
-            #[cfg(feature = "symbolic")]
             Value::Lazy(l) if matches!(**l, Lazy::Perms(_)) => crate::kind::SetRep::Enum,
             Value::Lazy(_) => crate::kind::SetRep::Lazy,
             _ => crate::kind::SetRep::Enum,
@@ -610,9 +609,9 @@ impl LazySet {
     /// from Java overrides, outside Tool's calls to setSource
     pub fn new(set: Lazy) -> Self {
         let source = match set {
-            #[cfg(feature = "symbolic")]
-            Lazy::Any | Lazy::Perms(_) => SetSource::None,
-            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => SetSource::None,
+            Lazy::Any | Lazy::Perms(_) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
+                SetSource::None
+            }
             _ => SetSource::Expression,
         };
         let listing = matches!(set, Lazy::Union(_)).then(Listed::default);
@@ -647,7 +646,13 @@ impl LazySet {
         matches!((self.union_listing(),other.union_listing()), (Some(a),Some(b)) if Rc::ptr_eq(&a.0,&b.0))
     }
 
-    pub(crate) fn union_listing(&self) -> Option<&Listed> {
+    /// Restore a union with the listing state of the original object
+    pub fn union(s: Value, listed: Listed) -> Self {
+        Self::with_source(Lazy::Union(s), SetSource::Expression, Some(listed))
+    }
+
+    /// Shared listing marker of a union or binary union
+    pub fn union_listing(&self) -> Option<&Listed> {
         match &**self {
             Lazy::Cup(_, _, listed) => Some(listed),
             _ => self.0.union_listing.as_ref(),
@@ -672,9 +677,12 @@ impl LazySet {
     // delegates to the original object, which still owns its source
     fn composite_fault(&self, fault: Fault) -> Fault {
         match &**self {
-            #[cfg(feature = "symbolic")]
-            Lazy::Any | Lazy::Perms(_) => fault,
-            Lazy::Interval(..) | Lazy::Held(..) | Lazy::Filter(_) | Lazy::FailedFilter(..) => fault,
+            Lazy::Any
+            | Lazy::Perms(_)
+            | Lazy::Interval(..)
+            | Lazy::Held(..)
+            | Lazy::Filter(_)
+            | Lazy::FailedFilter(..) => fault,
             Lazy::Nat
             | Lazy::Int
             | Lazy::Strings
@@ -716,10 +724,8 @@ impl AsRef<Lazy> for LazySet {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Lazy {
     /// Universal set, which has no enumeration or equality operation
-    #[cfg(feature = "symbolic")]
     Any,
     /// Permutations of a finite domain, stored without listing its bijections
-    #[cfg(feature = "symbolic")]
     Perms(Value),
     /// `a..b`
     Interval(i64, i64),
@@ -1349,18 +1355,32 @@ impl Value {
                 out.push(')');
             }
             Value::Fun(kv, _) => {
-                out.push('(');
-                for (i, (k, v)) in self.snapshot_iter(kv).enumerate() {
+                // duplicate names can still print as a record before normalization fails
+                let record = self.sort_fault().is_some()
+                    && kv.iter().all(
+                        |(k, _)| matches!(k, Value::Str(n) if warpspec_intern::is_name(n.as_str())),
+                    );
+                out.push(if record { '[' } else { '(' });
+                for (i, (k, v)) in self
+                    .print_entries(kv, matches!(mode, Writing::Strict(_)))?
+                    .enumerate()
+                {
                     if i > 0 {
-                        out.push_str(" @@ ");
+                        out.push_str(if record { ", " } else { " @@ " });
                     }
-                    k.write_as(out, mode)?;
-                    room(out, 0)?;
-                    out.push_str(" :> ");
+                    if record && let Value::Str(n) = k {
+                        room(out, n.as_str().len())?;
+                        out.push_str(n.as_str());
+                        out.push_str(" |-> ");
+                    } else {
+                        k.write_as(out, mode)?;
+                        room(out, 0)?;
+                        out.push_str(" :> ");
+                    }
                     v.write_as(out, mode)?;
                     room(out, 0)?;
                 }
-                out.push(')');
+                out.push(if record { ']' } else { ')' });
             }
             Value::LazyFun(id) => match mode {
                 Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
@@ -1387,9 +1407,7 @@ impl Value {
                 Lazy::Interval(a, b) => {
                     let _ = write!(out, "{a}..{b}");
                 }
-                #[cfg(feature = "symbolic")]
                 Lazy::Any => out.push_str("ANY"),
-                #[cfg(feature = "symbolic")]
                 Lazy::Perms(base) if matches!(mode, Writing::Diagnostic) => {
                     out.push_str("Permutations(");
                     base.write_as(out, mode)?;
@@ -1649,9 +1667,7 @@ impl Value {
                 .any(|(k, v)| k.has_opaque_lazy() || v.has_opaque_lazy()),
             Value::Lazy(l) => match &**l {
                 Lazy::Filter(_) => true,
-                #[cfg(feature = "symbolic")]
                 Lazy::Any => false,
-                #[cfg(feature = "symbolic")]
                 Lazy::Perms(base) => base.has_opaque_lazy(),
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
                 Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
@@ -1779,7 +1795,6 @@ fn lists_interval(v: &Value, a: i64, b: i64) -> bool {
 /// Whether `a` and `b` are equal as TLC's `equals` finds them, the same where TLC cannot
 /// compare them being unequal
 pub fn same(a: &Value, b: &Value, budget: Budget<'_>) -> bool {
-    #[cfg(feature = "symbolic")]
     if matches!(a, Value::Lazy(l) if matches!(**l, Lazy::Any)) {
         return false;
     }
@@ -1849,7 +1864,6 @@ fn left_lazy_converts_before_model(l: &Lazy) -> bool {
 /// left-operand dispatch order
 fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Option<Value>> {
     match l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any | Lazy::Perms(_) => Ok(None),
         Lazy::Interval(..) => {
             // TLC's `IntervalValue.toSetEnum` sizes the interval first, failing past 2^31 - 1
@@ -2122,7 +2136,6 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         a.normalize_order()?;
         b.normalize_order()?
     }
-    #[cfg(feature = "symbolic")]
     if matches!(a, Value::Lazy(l) if matches!(**l, Lazy::Any)) && matches!(b, Value::Model(_)) {
         return Ok(false);
     }
@@ -2423,21 +2436,21 @@ pub fn is_empty_reducible(v: &Value) -> bool {
     }
 }
 
-/// Whether TLC's class for `v` implements `Enumerable`: every set except `Nat`, `Int`,
+/// Whether TLC's class for `v` implements `Enumerable`: every set except `ANY`, `Nat`, `Int`,
 /// `STRING`, and `Seq(S)` (which TLC holds as `UserValue`s)
 pub fn tlc_enumerable(v: &Value) -> bool {
     match v {
         Value::Set(_) => true,
-        #[cfg(feature = "symbolic")]
-        Value::Lazy(l) if matches!(**l, Lazy::Any) => false,
-        Value::Lazy(l) => !matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
+        Value::Lazy(l) => !matches!(
+            **l,
+            Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
+        ),
         _ => false,
     }
 }
 
 /// Whether TLC holds `v` as a `SetEnumValue` (sorted or unsorted)
 pub fn is_set_enum(v: &Value) -> bool {
-    #[cfg(feature = "symbolic")]
     if matches!(v, Value::Lazy(l) if matches!(**l, Lazy::Perms(_))) {
         return true;
     }
@@ -2463,9 +2476,7 @@ pub fn set_enum_items(v: &Value) -> Option<&Items<Value>> {
 pub fn is_unlisted(l: &Lazy) -> bool {
     let unlisted = |v: &Value| matches!(v, Value::Lazy(l) if is_unlisted(l));
     match l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any => true,
-        #[cfg(feature = "symbolic")]
         Lazy::Perms(_) => false,
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => true,
         Lazy::Interval(..) => false,
@@ -2550,9 +2561,7 @@ pub fn set_len(v: &Value, budget: Budget<'_>) -> R<Option<u64>> {
 /// is empty or T has at most one element
 pub fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
     Ok(match l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any => false,
-        #[cfg(feature = "symbolic")]
         Lazy::Perms(_) => true,
         Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         Lazy::Interval(..) => true,
@@ -2652,7 +2661,6 @@ fn is_empty(v: &Value) -> bool {
     match v {
         Value::Set(xs) => xs.is_empty(),
         Value::Lazy(l) => match &**l {
-            #[cfg(feature = "symbolic")]
             Lazy::Any | Lazy::Perms(_) => false,
             Lazy::Interval(a, b) => b < a,
             Lazy::Product(ss) => ss.iter().any(is_empty),
@@ -2688,7 +2696,6 @@ fn nonempty(v: &Value) -> bool {
     match v {
         Value::Set(xs) => !xs.is_empty(),
         Value::Lazy(l) => match &**l {
-            #[cfg(feature = "symbolic")]
             Lazy::Any | Lazy::Perms(_) => true,
             Lazy::Interval(a, b) => a <= b,
             Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Subset(_) | Lazy::Seq(_) => true,
@@ -2739,10 +2746,11 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
     match l {
         // TLC normalizes the set to write it, which -maxSetSize bounds; `UnionValue.toString`
         // lists the set without falling back to an expression, so an unlisted union fails
-        Lazy::Unreduced(..) | Lazy::Union(_) => listed(out),
-        #[cfg(feature = "symbolic")]
-        Lazy::Perms(_) => listed(out),
-        #[cfg(feature = "symbolic")]
+        Lazy::Unreduced(..) | Lazy::Perms(_) => listed(out),
+        Lazy::Union(_) => listed(out).map_err(|f| match f {
+            Fault::Sourced(message) => Fault::eval(message),
+            other => other,
+        }),
         Lazy::Any => {
             out.push_str("ANY");
             Ok(())
@@ -2913,9 +2921,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
     };
     match &**l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any => Err(Fault::eval("ANY has no size")),
-        #[cfg(feature = "symbolic")]
         Lazy::Perms(_) => lazy_len(l, budget)?.filter(|n| *n <= MAX).ok_or_else(over),
         Lazy::Interval(a, b) => {
             let n = interval_len(*a, *b);
@@ -3044,9 +3050,7 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         // TLC's IntervalValue.isEmpty() checks size() == 0 (enforcing the 32-bit bound),
         // while SetEnumValue / SetPredValue / SetCapValue / SetDiffValue / UnionValue
         // check elements().nextElement() == null without sorting or checking -maxSetSize
-        #[cfg(feature = "symbolic")]
         Lazy::Any => Err(Fault::eval("ANY has no emptiness test")),
-        #[cfg(feature = "symbolic")]
         Lazy::Perms(_) => Ok(false),
         Lazy::Interval(..) => Ok(tlc_size(v, budget)? == 0),
         Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => Ok(xs.is_empty()),
@@ -3386,8 +3390,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         return Ok(());
     };
     match &**l {
-        #[cfg(feature = "symbolic")]
-        Lazy::Any | Lazy::Perms(_) => return Ok(()),
+        Lazy::Any => return Ok(()),
         Lazy::Interval(a, b) => {
             let n = interval_len(*a, *b);
             if n > LIST_LIMIT {
@@ -3459,9 +3462,7 @@ pub fn definitely_non_enumerable(v: &Value, budget: Budget<'_>) -> R<bool> {
     match v {
         Value::Set(_) => Ok(false),
         Value::Lazy(l) => match &**l {
-            #[cfg(feature = "symbolic")]
             Lazy::Any => Ok(true),
-            #[cfg(feature = "symbolic")]
             Lazy::Perms(_) => Ok(false),
             Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(true),
             Lazy::Interval(..) | Lazy::Unreduced(..) | Lazy::Held(..) => Ok(false),
@@ -3642,9 +3643,7 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
                 Lazy::Unreduced(_, _, Origin::Enum) => return Ok(()),
                 Lazy::FailedFilter(_, _, err) => return Err(err.to_fault()),
                 // TLC's UserValue inherits Value.fingerPrint which fails immediately
-                #[cfg(feature = "symbolic")]
                 Lazy::Any => return Err(Fault::eval("cannot fingerprint ANY")),
-                #[cfg(feature = "symbolic")]
                 Lazy::Perms(_) => {}
                 Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
                     return Err(Fault::eval(format!(
@@ -3676,9 +3675,7 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
                 }
             }
             let mut listed = Listing::ValueOperation.list(&l, budget)?;
-            if let Lazy::Cup(_, _, cup_listed) = &*l {
-                cup_listed.set();
-            }
+            mark_union_listed(v);
             normalize_for_fingerprint(&mut listed, budget)?;
             let Value::Set(xs) = listed else {
                 unreachable!("a lazy set lists to a set");
@@ -3730,9 +3727,7 @@ pub fn holds_multi_field_record(v: &Value) -> bool {
             .iter()
             .any(|(k, x)| holds_multi_field_record(k) || holds_multi_field_record(x)),
         Value::Lazy(l) => match &**l {
-            #[cfg(feature = "symbolic")]
             Lazy::Any => false,
-            #[cfg(feature = "symbolic")]
             Lazy::Perms(base) => holds_multi_field_record(base),
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
             // TLC sorts a record set's fields as it builds it (`SetOfRcdsValue`) and lists
@@ -3782,9 +3777,7 @@ pub fn holds_unlisted_union(v: &Value) -> bool {
             Lazy::FailedFilter(base, passed, _) => {
                 holds_unlisted_union(base) || passed.iter().any(holds_unlisted_union)
             }
-            #[cfg(feature = "symbolic")]
             Lazy::Any => false,
-            #[cfg(feature = "symbolic")]
             Lazy::Perms(base) => holds_unlisted_union(base),
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
         },
@@ -3923,9 +3916,7 @@ pub fn fingerprinted(v: &Value) {
 /// How many members a lazy set has, or None when infinite or too many to count
 pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
     Ok(match l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any => None,
-        #[cfg(feature = "symbolic")]
         Lazy::Perms(base) => (1..=tlc_size(base, budget)?).try_fold(1u64, u64::checked_mul),
         Lazy::Interval(a, b) if *a == i64::MIN && *b == i64::MAX => None,
         Lazy::Interval(a, b) => Some(interval_len(*a, *b)),
@@ -4122,7 +4113,6 @@ impl Listing {
 }
 
 fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
-    #[cfg(feature = "symbolic")]
     if matches!(l, Lazy::Any) {
         return Err(Fault::eval("cannot enumerate ANY"));
     }
@@ -4264,7 +4254,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         Some(n) => {
             // TLC's IntervalValue.toSetEnum and SubsetValue.toSetEnum pre-allocate their
             // exact size, bypassing ValueVec.ensureCapacity and therefore -maxSetSize
-            if check_bound && !matches!(l, Lazy::Interval(..) | Lazy::Subset(_)) {
+            if check_bound && !matches!(l, Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_)) {
                 budget.check_set_size(n)?;
             }
             if n > LIST_LIMIT {
@@ -4300,9 +4290,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
     }
     match l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
-        #[cfg(feature = "symbolic")]
         Lazy::Perms(base) => crate::stdlib::permutations(base, false, budget),
         Lazy::Interval(a, b) => {
             let mut out = budget.vec(interval_len(*a, *b) as usize)?;
@@ -4520,10 +4508,11 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         }
     };
     match l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any => Ok(true),
-        #[cfg(feature = "symbolic")]
-        Lazy::Perms(base) => crate::stdlib::is_permutation(x, base, budget),
+        Lazy::Perms(base) => match x.graph(budget)? {
+            Some(kv) => crate::stdlib::is_permutation(kv, base, budget),
+            None => wrong(),
+        },
         Lazy::Interval(a, b) => match x {
             Value::Int(i) => Ok(a <= i && i <= b),
             // IntervalValue.member answers FALSE for an empty interval before it asks what
@@ -4719,9 +4708,7 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
         return Ok(());
     };
     match &**l {
-        #[cfg(feature = "symbolic")]
         Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
-        #[cfg(feature = "symbolic")]
         Lazy::Perms(base) => base.members(budget).map(drop),
         Lazy::Interval(..) | Lazy::Held(..) => Ok(()),
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => v.members_for_enum(budget).map(drop),
@@ -4842,9 +4829,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
     match v {
         Value::Set(xs) => Ok(xs.first().cloned()),
         Value::Lazy(l) => match &**l {
-            #[cfg(feature = "symbolic")]
             Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
-            #[cfg(feature = "symbolic")]
             Lazy::Perms(base) => Ok(Some(Value::fun(
                 budget.collect(base.members(budget)?.iter().map(|k| (k.clone(), k.clone())))?,
                 Dom::Listed,
@@ -5297,7 +5282,7 @@ fn interval_within(p: i64, q: i64, s: &Value) -> Option<bool> {
     match &**l {
         Lazy::Interval(r, t) => Some(*r <= p && q <= *t),
         Lazy::Nat => Some(p >= 0),
-        Lazy::Int => Some(true),
+        Lazy::Any | Lazy::Int => Some(true),
         Lazy::Cup(first, _, _) => interval_within(p, q, first).filter(|within| *within),
         _ => None,
     }

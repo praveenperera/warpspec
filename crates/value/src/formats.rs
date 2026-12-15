@@ -2,7 +2,16 @@
 use std::fmt::Write as _;
 
 use crate::error::{Fault, R};
-use crate::{Atom, Budget, Interner, RecordForm, Value};
+use crate::{Atom, Budget, Interner, RecordForm, Value, module_argument};
+
+const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+fn materialized(v: &Value, b: Budget<'_>) -> R<Value> {
+    match v {
+        Value::LazyFun(id) => b.lazy_eval()?.fun_materialize(*id),
+        _ => Ok(v.clone()),
+    }
+}
 
 /// Java's `String.format(template, params)` for the string parameters CSVWrite passes:
 /// `%[index$][flags][width][.precision]conversion`, where `index` is a position or `<` for
@@ -116,7 +125,7 @@ pub fn java_format(template: &str, params: &[String]) -> R<String> {
                     if let Some(w) = width {
                         return Err(fail(w.to_string()));
                     }
-                    out.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
+                    out.push_str(LINE_END);
                 } else {
                     out.push_str(&pad("%".into()));
                 }
@@ -276,12 +285,13 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
     body.parse::<f64>().ok().map(|x| Ok(sign(x)))
 }
 
-fn record_fields(v: &Value) -> Option<&[(Atom, Value)]> {
-    match v {
-        Value::Rec(fs, RecordForm::Record) => Some(fs),
+fn record_fields(v: &Value) -> R<Option<&[(Atom, Value)]>> {
+    v.normalize_order()?;
+    Ok(match v {
+        Value::Rec(fs, _) => Some(fs),
         Value::Seq(xs, _) if xs.is_empty() => Some(&[]),
         _ => None,
-    }
+    })
 }
 
 /// Field `f` of record fields `fs`
@@ -335,20 +345,23 @@ pub fn to_json_object(v: &Value, budget: Budget<'_>) -> R<String> {
 
 /// The text JsonSerialize writes for `v`, which must be a sequence or record
 pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
-    if !matches!(v, Value::Seq(..) | Value::Rec(..)) {
-        return Err(Fault::eval(format!(
-            "JsonSerialize of {v}, which is not a sequence or record"
-        )));
+    let v = materialized(v, budget)?;
+    if !matches!(v, Value::Seq(..)) && record_fields(&v)?.is_none() {
+        return Err(module_argument(
+            "JsonSerialize",
+            "a sequence or record",
+            &v,
+            budget,
+        ));
     }
-    to_json(v, budget)
+    to_json(&v, budget)
 }
 
 /// The text ndJsonSerialize writes for sequence `v`: each element's JSON on a line of its own
 pub fn nd_json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
-    let Value::Seq(xs, _) = v else {
-        return Err(Fault::eval(format!(
-            "ndJsonSerialize of {v}, which is not a sequence"
-        )));
+    let v = materialized(v, budget)?;
+    let Value::Seq(xs, _) = &v else {
+        return Err(module_argument("ndJsonSerialize", "a sequence", &v, budget));
     };
     let mut text = String::new();
     for x in xs.iter() {
@@ -479,7 +492,7 @@ fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
             .map(|(i, x)| (i.to_string(), x))
             .collect(),
         Value::Fun(kv, _) => v
-            .snapshot_iter(kv)
+            .print_entries(kv, true)?
             .map(|(k, x)| {
                 let key = match k {
                     Value::Str(s) => s.as_str().to_string(),
@@ -562,11 +575,12 @@ pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<
     let bad = |m: String| Fault::eval(format!("ChiSquare: {m}"));
     // the Java pairs the counts by position, each function's in TLC's order of its domain
     let counts = |f: &Value| -> R<Vec<i64>> {
+        f.normalize_order()?;
         let values: Vec<Value> = match f {
             Value::Rec(fs, _) => fs.iter().map(|(_, v)| v.clone()).collect(),
             _ => f
                 .graph(budget)?
-                .ok_or_else(|| bad(format!("{f} is not a function")))?
+                .ok_or_else(|| module_argument("ChiSquare", "a function", f, budget))?
                 .into_iter()
                 .map(|(_, v)| v)
                 .collect(),
@@ -740,9 +754,10 @@ fn ln_gamma(x: f64) -> f64 {
 
 /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
 /// names, its inner text with `<<` and `>>` escaped, then its children.
-pub fn svg_elem(e: &Value) -> R<String> {
+pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
+    let e = materialized(e, b)?;
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
-    let Value::Rec(fs, RecordForm::Record) = e else {
+    let Some(fs) = record_fields(&e)? else {
         return Err(bad(format!("an SVG element must be a record, not {e}")));
     };
     let get = |f: &str| field(fs, f).ok_or_else(|| bad(format!("{e} has no field {f}")));
@@ -751,8 +766,8 @@ pub fn svg_elem(e: &Value) -> R<String> {
         v => Err(bad(format!("the {f} {v} is not a string"))),
     };
     let name = string("name")?;
-    let attrs = get("attrs")?;
-    let attrs = record_fields(attrs)
+    let attrs = materialized(get("attrs")?, b)?;
+    let attrs = record_fields(&attrs)?
         .ok_or_else(|| bad(format!("the attributes {attrs} are not a record")))?;
     let mut out = format!("<{name}");
     for (n, v) in attrs {
@@ -770,14 +785,15 @@ pub fn svg_elem(e: &Value) -> R<String> {
             .replace("<<", "&lt;&lt;")
             .replace(">>", "&gt;&gt;"),
     );
-    let children: Vec<&Value> = match get("children")? {
-        Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(cs, _) => cs.iter().map(|(_, v)| v).collect(),
-        Value::Fun(kv, _) => kv.iter().map(|(_, v)| v).collect(),
-        v => return Err(bad(format!("the children {v} are not a tuple or function"))),
-    };
-    for c in children {
-        out.push_str(&svg_elem(c)?);
+    let children = get("children")?;
+    let entries = children.snapshot(b)?.ok_or_else(|| {
+        bad(format!(
+            "the children {children} are not a tuple or function"
+        ))
+    })?;
+    for (_, c) in entries {
+        b.tick()?;
+        out.push_str(&svg_elem(&c, b)?);
     }
     let _ = write!(out, "</{name}>");
     Ok(out)
@@ -1180,31 +1196,34 @@ mod pprint {
 
 /// CSVWrite produces one formatted line, including the terminating newline
 pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
-    let Value::Seq(xs, _) = v else {
-        return Err(Fault::eval("CSVWrite expected a sequence"));
+    let v = materialized(v, b)?;
+    let Value::Seq(xs, _) = &v else {
+        return Err(module_argument("CSVWrite", "a sequence", &v, b));
     };
     let params = b.try_collect(xs.iter().map(|v| v.to_tla_string(b)))?;
     let mut line = java_format(template, &params)?;
-    line.push('\n');
+    line.push_str(LINE_END);
     Ok(line)
 }
 
 /// CSVWriteRecord produces an optional header and a line of TLC values
 pub fn csv_write_record(v: &Value, delim: &str, headers: bool, b: Budget<'_>) -> R<String> {
-    let fields = record_fields(v).ok_or_else(|| Fault::eval("CSVWriteRecord expected a record"))?;
+    let v = materialized(v, b)?;
+    let fields =
+        record_fields(&v)?.ok_or_else(|| module_argument("CSVWriteRecord", "a record", &v, b))?;
     let mut out = String::new();
     if headers {
         out.push_str(
             &b.collect(fields.iter().map(|(n, _)| n.as_str()))?
                 .join(delim),
         );
-        out.push('\n')
+        out.push_str(LINE_END)
     }
     out.push_str(
         &b.try_collect(fields.iter().map(|(_, x)| x.to_tla_string(b)))?
             .join(delim),
     );
-    out.push('\n');
+    out.push_str(LINE_END);
     Ok(out)
 }
 
@@ -1216,15 +1235,16 @@ pub fn csv_read(
     i: &Interner,
     b: Budget<'_>,
 ) -> R<Value> {
-    let Value::Seq(cols, _) = columns else {
-        return Err(Fault::eval("CSVRead expected column names"));
+    let columns = materialized(columns, b)?;
+    let Value::Seq(cols, _) = &columns else {
+        return Err(module_argument("CSVRead", "column names", &columns, b));
     };
     let Some(text) = text else {
         return Ok(Value::empty_seq());
     };
     let names = b.try_collect(cols.iter().map(|c| match c {
         Value::Str(n) => Ok(n.clone()),
-        _ => Err(Fault::eval("CSVRead expected a string column name")),
+        _ => Err(module_argument("CSVRead", "a string column name", c, b)),
     }))?;
     let mut out = Vec::new();
     for line in java_lines(text) {
@@ -1393,14 +1413,14 @@ mod tests {
             r#"[{"k":1},[2]]"#
         );
         let set = Value::set(vec![Value::Int(1)], Budget::OUTSIDE_EVAL, true).unwrap();
-        assert_eq!(
-            eval_msg(json_file_text(&set, Budget::OUTSIDE_EVAL)),
-            "JsonSerialize of {1}, which is not a sequence or record"
-        );
-        assert_eq!(
-            eval_msg(nd_json_file_text(&set, Budget::OUTSIDE_EVAL)),
-            "ndJsonSerialize of {1}, which is not a sequence"
-        );
+        assert!(matches!(
+            json_file_text(&set, Budget::OUTSIDE_EVAL),
+            Err(Fault::Module(_))
+        ));
+        assert!(matches!(
+            nd_json_file_text(&set, Budget::OUTSIDE_EVAL),
+            Err(Fault::Module(_))
+        ));
 
         let back = nd_json_file_value(
             "{\"k\":1}\n\n  [2, 4294967297]  \r\n",
@@ -1538,15 +1558,10 @@ mod tests {
             )),
             "ChiSquare: 1 expected counts, fewer than 2"
         );
-        assert_eq!(
-            eval_msg(chi_square(
-                &Value::Int(1),
-                &even,
-                "0.05",
-                Budget::OUTSIDE_EVAL
-            )),
-            "ChiSquare: 1 is not a function"
-        );
+        assert!(matches!(
+            chi_square(&Value::Int(1), &even, "0.05", Budget::OUTSIDE_EVAL),
+            Err(Fault::Module(_))
+        ));
         assert!(
             (regularized_gamma_p(1.0, 1.0).expect("the series converges")
                 - (1.0 - (-1.0f64).exp()))
@@ -1578,7 +1593,7 @@ mod tests {
         );
         let g = elem("g", Value::empty_seq(), "", seq(vec![circle.clone()]));
         assert_eq!(
-            svg_elem(&g).unwrap(),
+            svg_elem(&g, Budget::OUTSIDE_EVAL).unwrap(),
             "<g><circle cx='1' stroke-width='2'>a&lt;&lt;b&gt;&gt;</circle></g>"
         );
         let bad = elem(
@@ -1588,11 +1603,11 @@ mod tests {
             Value::empty_seq(),
         );
         assert_eq!(
-            eval_msg(svg_elem(&bad)),
+            eval_msg(svg_elem(&bad, Budget::OUTSIDE_EVAL)),
             "SVGElemToString: the attribute cx is 1, not a string"
         );
         assert_eq!(
-            eval_msg(svg_elem(&Value::Int(3))),
+            eval_msg(svg_elem(&Value::Int(3), Budget::OUTSIDE_EVAL)),
             "SVGElemToString: an SVG element must be a record, not 3"
         );
     }

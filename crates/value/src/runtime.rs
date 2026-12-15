@@ -63,9 +63,7 @@ impl Value {
             Self::Seq(..) | Self::Fun(..) | Self::Rec(..) => C::FcnRcd,
             Self::Set(_) => C::SetEnum,
             Self::Lazy(l) => match &**l {
-                #[cfg(feature = "symbolic")]
                 Lazy::Any => C::Any,
-                #[cfg(feature = "symbolic")]
                 Lazy::Perms(_) => C::SetEnum,
                 Lazy::Nat => C::Nat,
                 Lazy::Int => C::Integers,
@@ -132,7 +130,15 @@ impl Value {
         }
         let mut indices = b.collect(0..entries.len())?;
         if let Err(fault) = try_sort_by(&mut indices, b, |&i, &j| {
-            cmp(&entries[i].0, &entries[j].0, b)
+            let (x, y) = (&entries[i].0, &entries[j].0);
+            let order = cmp(x, y, b)?;
+            if cmp(y, x, b)? != order.reverse() {
+                return Err(Fault::unsupported("inconsistent function key order"));
+            }
+            if i != j && order.is_eq() {
+                return Err(Fault::eval("duplicate function key"));
+            }
+            Ok(order)
         }) {
             // a snapshot can inspect the range without ever comparing the keys
             let fault = fault.into_deferred().map_err(crate::Refusal::into_fault)?;
@@ -142,9 +148,6 @@ impl Value {
         }
         let mut order = b.collect(0..entries.len())?;
         for (slot, &i) in indices.iter().enumerate() {
-            if slot > 0 && cmp(&entries[indices[slot - 1]].0, &entries[i].0, b)?.is_eq() {
-                return Err(Fault::eval("duplicate function key"));
-            }
             order[i] = slot;
         }
         let sorted = b.collect(indices.into_iter().map(|i| entries[i].clone()))?;
@@ -162,6 +165,23 @@ impl Value {
         let order = self.insertion_order();
         (0..xs.len()).map(move |i| &xs[order.map_or(i, |p| p[i])])
     }
+    // the tuple test sorts a copy only after all keys pass its integer check
+    pub(crate) fn print_entries<'a>(
+        &'a self,
+        kv: &'a [(Self, Self)],
+        strict: bool,
+    ) -> R<impl Iterator<Item = &'a (Self, Self)>> {
+        let order = if kv.iter().all(|(k, _)| matches!(k, Self::Int(_))) {
+            if strict && let Some(f) = self.sort_fault() {
+                return Err(f.to_fault());
+            }
+            None
+        } else {
+            self.insertion_order()
+        };
+        Ok((0..kv.len()).map(move |i| &kv[order.map_or(i, |p| p[i])]))
+    }
+
     pub(crate) fn insertion_order(&self) -> Option<&[usize]> {
         match self {
             Self::Seq(xs, _) => xs.0.insertion_order(),
@@ -232,8 +252,7 @@ pub fn module_argument(op: &str, expected: &str, value: &Value, b: Budget<'_>) -
             "{op} expected {expected}, got {}",
             crate::formats::ppr(&s)
         )),
-        Err(f) if f.is_refusal() => f,
-        Err(f) => Fault::eval(f.message()),
+        Err(f) => f,
     }
 }
 
@@ -242,6 +261,11 @@ pub fn flat_comparable(a: &Value, b: &Value) -> bool {
     use crate::{Clash, Facts, clash};
     if let (Some(x), Some(y)) = (a.scalar_top(), b.scalar_top()) {
         return clash(x, y) != Some(Clash::Error);
+    }
+    if a.normalization() != Normalization::Normalized
+        || b.normalization() != Normalization::Normalized
+    {
+        return false;
     }
     match (a, b) {
         (Value::Seq(xs, _), Value::Seq(ys, _)) => {

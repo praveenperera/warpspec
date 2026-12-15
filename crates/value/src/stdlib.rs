@@ -3,6 +3,7 @@ use crate::{Budget, Dom, Fault, Lazy, R, Value, eq, fun_sorted, member};
 
 /// All permutations of a finite set as sequences
 pub fn set_to_seqs(set: &Value, b: Budget<'_>) -> R<Value> {
+    enumerable("SetToSeqs", set, b)?;
     permutations(set, true, b)
 }
 
@@ -13,13 +14,12 @@ pub(crate) fn permutations(set: &Value, sequences: bool, b: Budget<'_>) -> R<Val
         .try_fold(1usize, usize::checked_mul)
         .filter(|c| *c as u64 <= crate::LIST_LIMIT)
         .ok_or_else(|| Fault::unsupported("too many permutations to list"))?;
-    b.check_set_size(count as u64)?;
     let mut out = b.vec(count)?;
     let mut p = b.collect(0..n)?;
     loop {
         b.tick()?;
         let values = p.iter().map(|&j| xs[j].clone());
-        let v = if sequences {
+        let v = if sequences && n != 0 {
             Value::tuple(b.items_from(n, values)?)
         } else {
             fun_sorted(b.collect(xs.iter().cloned().zip(values))?, Dom::Listed, b)?
@@ -38,11 +38,7 @@ pub(crate) fn permutations(set: &Value, sequences: bool, b: Budget<'_>) -> R<Val
     Ok(Value::set_sorted(b.items(out)?))
 }
 
-#[cfg(feature = "symbolic")]
-pub(crate) fn is_permutation(x: &Value, base: &Value, b: Budget<'_>) -> R<bool> {
-    let Some(kv) = x.graph(b)? else {
-        return Ok(false);
-    };
+pub(crate) fn is_permutation(kv: Vec<(Value, Value)>, base: &Value, b: Budget<'_>) -> R<bool> {
     if kv.len() as u64 != crate::tlc_size(base, b)? {
         return Ok(false);
     }
@@ -160,14 +156,32 @@ pub fn is_finite_set(v: &Value, b: Budget<'_>) -> R<bool> {
     }
 }
 
+fn enumerable(op: &str, set: &Value, b: Budget<'_>) -> R<()> {
+    if crate::tlc_enumerable(set) {
+        Ok(())
+    } else {
+        Err(crate::module_argument(op, "an enumerable set", set, b))
+    }
+}
+
 /// FoldSet supplies the element before the accumulator
 pub fn fold_set(
+    set: &Value,
+    acc: Value,
+    b: Budget<'_>,
+    op: impl FnMut(&Value, Value) -> R<Value>,
+) -> R<Value> {
+    enumerable("FoldSet", set, b)?;
+    fold_elements(set, acc, b, op)
+}
+
+fn fold_elements(
     set: &Value,
     mut acc: Value,
     b: Budget<'_>,
     mut op: impl FnMut(&Value, Value) -> R<Value>,
 ) -> R<Value> {
-    for x in set.members(b)?.iter() {
+    for x in set.members_for_enum(b)?.iter() {
         b.tick()?;
         acc = op(x, acc)?
     }
@@ -180,8 +194,9 @@ pub fn quantify(
     b: Budget<'_>,
     mut predicate: impl FnMut(&Value) -> R<bool>,
 ) -> R<Value> {
+    enumerable("Quantify", set, b)?;
     let mut n = 0;
-    for x in set.members(b)?.iter() {
+    for x in set.members_for_enum(b)?.iter() {
         b.tick()?;
         n += i64::from(predicate(x)?)
     }
@@ -207,7 +222,8 @@ pub fn fold_function(
             &domain
         }
     };
-    fold_set(set, acc, b, |k, a| {
+    enumerable("FoldFunction", set, b)?;
+    fold_elements(set, acc, b, |k, a| {
         op(
             &f.apply(k, b)?
                 .ok_or_else(|| Fault::eval("key outside function domain"))?,
@@ -331,12 +347,42 @@ pub fn remove_first_match(
     Ok(seq.clone())
 }
 
-/// LongestCommonPrefix of a nonempty set of sequences
-pub fn longest_common_prefix(s: &Value, b: Budget<'_>) -> R<Value> {
+/// LongestCommonPrefix of a nonempty set of tuples or strings
+///
+/// Refuses a string prefix if Java indexes past the end of a shorter operand
+/// or the result would contain half of a UTF-16 surrogate pair
+pub fn longest_common_prefix(s: &Value, interner: &crate::Interner, b: Budget<'_>) -> R<Value> {
+    enumerable("LongestCommonPrefix", s, b)?;
     let xs = s.members(b)?;
     let (first, rest) = xs
         .split_first()
-        .ok_or_else(|| Fault::unsupported("LongestCommonPrefix of the empty set"))?;
+        .ok_or_else(|| crate::module_argument("LongestCommonPrefix", "a nonempty set", s, b))?;
+    if let Value::Str(text) = first {
+        // Java compares UTF-16 code units against the first interned string
+        let mut prefix = b.collect(text.as_str().encode_utf16())?;
+        for v in rest {
+            if prefix.is_empty() {
+                break;
+            }
+            let Value::Str(other) = v else {
+                return Err(Fault::eval("expected a string"));
+            };
+            let mut units = other.as_str().encode_utf16();
+            for (i, &unit) in prefix.iter().enumerate() {
+                b.tick()?;
+                let next = units.next().ok_or_else(|| {
+                    Fault::unsupported("prefix length depends on TLC string interning order")
+                })?;
+                if next != unit {
+                    prefix.truncate(i);
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf16(&prefix)
+            .map_err(|_| Fault::unsupported("prefix ends within a surrogate pair"))?;
+        return Ok(Value::Str(interner.atom(&text)));
+    }
     let first = tuple(first, b)?;
     let mut n = first.len();
     for v in rest {
@@ -540,6 +586,9 @@ pub fn remove_first(seq: &Value, x: &Value, b: Budget<'_>) -> R<Value> {
 
 /// IsPrefix compares only the required prefix, after checking the lengths
 pub fn is_prefix(prefix: &Value, seq: &Value, b: Budget<'_>) -> R<bool> {
+    if let (Value::Str(p), Value::Str(s)) = (prefix, seq) {
+        return Ok(s.as_str().starts_with(p.as_str()));
+    }
     let p = tuple(prefix, b)?;
     let xs = tuple(seq, b)?;
     if p.len() > xs.len() {
@@ -560,7 +609,6 @@ pub fn suffixes(seq: &Value, b: Budget<'_>) -> R<Value> {
     let mut out = Vec::new();
     for i in (0..=xs.len()).rev() {
         b.tick()?;
-        b.check_set_size(out.len() as u64 + 1)?;
         b.push(&mut out, Value::tuple(b.items_of(&xs[i..])?))?
     }
     Ok(Value::set_sorted(b.items(out)?))
@@ -575,7 +623,6 @@ pub fn all_sub_seqs(seq: &Value, b: Budget<'_>) -> R<Value> {
     let mut out = Vec::new();
     for mask in 0..1usize << xs.len() {
         b.tick()?;
-        b.check_set_size(out.len() as u64 + 1)?;
         let items = xs
             .iter()
             .enumerate()
@@ -596,12 +643,13 @@ pub use warpspec_sema::overrides::replace_string;
 pub fn range(f: &Value, b: Budget<'_>) -> R<Value> {
     let entries = f
         .graph(b)?
-        .ok_or_else(|| crate::module_argument("Range", "a function", f, b))?;
+        .ok_or_else(|| Fault::eval("DOMAIN requires a function"))?;
     Value::enumeration(b.collect(entries.into_iter().map(|(_, v)| v))?, b)
 }
 
 /// AntiFunction chooses the first preimage in normalized domain order
 pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
+    f.normalize_order()?;
     let entries = f
         .graph(b)?
         .ok_or_else(|| crate::module_argument("AntiFunction", "a function", f, b))?;
@@ -631,7 +679,6 @@ pub fn k_subset_members(k: i32, set: &Value, b: Budget<'_>) -> R<crate::Items<Va
     let mut out = Vec::new();
     loop {
         b.tick()?;
-        b.check_set_size(out.len() as u64 + 1)?;
         if out.len() as u64 >= crate::LIST_LIMIT {
             return Err(Fault::unsupported("too many subsets to list"));
         }

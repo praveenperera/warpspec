@@ -176,8 +176,8 @@ impl Reachable<'_> {
                 self.mark(Handle::Filter(*id));
                 Ok(())
             }
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => self.value(s),
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => self.value(s),
             Lazy::Cup(a, b, _) | Lazy::FunSet(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 self.values([a, b])
             }

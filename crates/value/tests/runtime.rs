@@ -3,6 +3,7 @@ use warpspec_value::{
     Budget, Dom, Fault, Interner, Items, Lazy, Normalization, Origin, RuntimeClass as Class,
     SetSource, Value, Value::Int, bags, cmp, eq, formats, member, module_argument, stdlib, tlc_ext,
 };
+const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 const B: Budget<'static> = Budget::OUTSIDE_EVAL;
 fn lazy(l: Lazy) -> Value {
     Value::Lazy(l.into())
@@ -200,7 +201,7 @@ fn java_bag_subtraction_wraps_and_missing_counts_are_zero() {
     let empty = bags::empty_bag();
     assert!(matches!(
         bags::bag_cup(&Int(1), &empty, B),
-        Err(Fault::Eval(_))
+        Err(Fault::Module(_))
     ));
     assert!(matches!(
         bags::bag_cup(&tuple(vec![Int(0)]), &empty, B),
@@ -223,7 +224,7 @@ fn java_bag_subtraction_wraps_and_missing_counts_are_zero() {
     assert_eq!(bags::bag_diff(&min, &one, B).unwrap(), max);
     assert!(matches!(
         bags::bag_cup(&max, &one, B),
-        Err(Fault::Module(_))
+        Err(Fault::Overflow(_))
     ));
     assert!(matches!(
         bags::bag_cardinality(&neg, B),
@@ -308,7 +309,8 @@ fn sequence_callbacks_use_tlc_argument_and_comparison_order() {
     );
     assert!(stdlib::is_injective(&s, B).unwrap());
     assert_eq!(
-        stdlib::longest_common_prefix(&set(vec![s, tuple(vec![Int(3)])]), B).unwrap(),
+        stdlib::longest_common_prefix(&set(vec![s, tuple(vec![Int(3)])]), &Interner::default(), B)
+            .unwrap(),
         tuple(vec![Int(3)])
     );
 }
@@ -324,7 +326,7 @@ fn pure_java_conversions() {
     let i = Interner::default();
     let name = Value::Str(i.atom("a"));
     assert_eq!(
-        tlc_ext::model_value(&name).unwrap(),
+        tlc_ext::model_value(&name, B).unwrap(),
         Value::Model(i.atom("a"))
     );
     assert!(tlc_ext::assert_error("expected", Err(Fault::eval("expected"))).unwrap());
@@ -337,11 +339,11 @@ fn pure_java_conversions() {
     let rows = formats::csv_read(&columns, ",", Some("test\r\n"), &i, B).unwrap();
     assert_eq!(
         formats::csv_write_record(&rows.apply(&Int(1), B).unwrap().unwrap(), ",", true, B).unwrap(),
-        "a\n\"test\"\n"
+        format!("a{NEWLINE}\"test\"{NEWLINE}")
     );
     assert_eq!(
         formats::csv_write("%s", &tuple(vec![Int(3)]), B).unwrap(),
-        "3\n"
+        format!("3{NEWLINE}")
     );
 }
 
@@ -357,7 +359,6 @@ fn vector_clocks_order_receives_after_sends() {
     assert_eq!(ordered, tuple(vec![Int(1), Int(2)]));
 }
 
-#[cfg(feature = "symbolic")]
 #[test]
 fn any_and_permutations_do_not_require_enumeration() {
     let any = lazy(Lazy::Any);
@@ -457,4 +458,310 @@ fn union_size_caches_a_listing_but_keeps_the_outer_class() {
     assert_eq!(u.normalization(), Normalization::Normalized);
     assert_eq!(u.runtime_class(), Class::Union);
     assert_eq!(l.source(), SetSource::None);
+}
+
+#[test]
+fn printing_sorts_integer_snapshots_and_equality_normalizes_aliases() {
+    use warpspec_value::flat_comparable;
+    let f = graph(&[(3, 5), (1, 7)]);
+    assert_eq!(f.to_tla_string(B).unwrap(), "(1 :> 7 @@ 3 :> 5)");
+    assert_eq!(formats::to_json(&f, B).unwrap(), r#"{"1":7,"3":5}"#);
+    assert_eq!(keys(&f), [Int(3), Int(1)]);
+    assert_eq!(
+        formats::to_json(&graph(&[(2, 20), (0, 10)]), B).unwrap(),
+        r#"{"0":10,"2":20}"#
+    );
+    for xs in [vec![Int(2), Int(1)], vec![Int(2)]] {
+        let f = graph(&[(2, 1), (1, 2)]);
+        let t = tuple(xs);
+        assert!(!flat_comparable(&f, &t));
+        assert!(!flat_comparable(&t, &f));
+        assert_eq!(eq(&f, &t, B).unwrap(), f == t);
+        assert!(flat_comparable(&f, &t));
+        assert_eq!(keys(&f), [Int(1), Int(2)]);
+    }
+    let unbuilt = Value::fun(vec![(Int(1), Int(2))], Dom::Unbuilt, B).unwrap();
+    assert!(!flat_comparable(&unbuilt, &unbuilt));
+    let i = Interner::default();
+    let a = Value::Str(i.atom("a"));
+    let rec = Value::insertion_function(
+        vec![(Value::Str(i.atom("b")), Int(2)), (a.clone(), Int(1))],
+        B,
+    )
+    .unwrap();
+    assert!(!flat_comparable(&rec, &rec));
+    let duplicate =
+        Value::insertion_function(vec![(a.clone(), Int(1)), (a.clone(), Int(2))], B).unwrap();
+    assert_eq!(duplicate.apply(&a, B).unwrap(), Some(Int(1)));
+    assert_eq!(duplicate.to_tla_string(B).unwrap(), "[a |-> 1, a |-> 2]");
+    assert_eq!(duplicate.snapshot(B).unwrap().unwrap().len(), 2);
+    assert!(matches!(duplicate.normalize_order(), Err(Fault::Eval(_))));
+    let duplicate = graph(&[(1, 1), (1, 2)]);
+    assert_eq!(duplicate.apply(&Int(1), B).unwrap(), Some(Int(1)));
+    assert!(matches!(duplicate.to_tla_string(B), Err(Fault::Eval(_))));
+}
+
+#[test]
+fn module_errors_preserve_printing_faults_and_overflow() {
+    use warpspec_value::DeferredFault;
+    let filter = lazy(Lazy::FailedFilter(
+        lazy(Lazy::Interval(1, 3)),
+        Items::empty(),
+        DeferredFault::Module("division".into()),
+    ));
+    assert_eq!(
+        bags::bag_cardinality(&filter, B),
+        Err(Fault::module("division"))
+    );
+    let union = stdlib::union(set(vec![lazy(Lazy::Nat)]), B).unwrap();
+    let invalid = Value::insertion_function(vec![(union.clone(), Int(0))], B).unwrap();
+    assert!(matches!(
+        bags::fold_bag(&invalid, Int(0), B, |a, _| Ok(a)),
+        Err(Fault::Eval(_))
+    ));
+    let i = Interner::default();
+    for v in [&Int(1), &union] {
+        let faults = [
+            bags::bag_in(&Int(1), v, B).unwrap_err(),
+            bags::copies_in(&Int(1), v, B).unwrap_err(),
+            bags::bag_cup(v, &bags::empty_bag(), B).unwrap_err(),
+            formats::json_file_text(v, B).unwrap_err(),
+            formats::nd_json_file_text(v, B).unwrap_err(),
+            formats::csv_write("%s", v, B).unwrap_err(),
+            formats::csv_write_record(v, ",", true, B).unwrap_err(),
+            formats::csv_read(v, ",", None, &i, B).unwrap_err(),
+            formats::chi_square(v, &Int(1), "0.05", B).unwrap_err(),
+            tlc_ext::model_value(v, B).unwrap_err(),
+            tlc_ext::to_trace(v, B).unwrap_err(),
+        ];
+        for f in faults {
+            if v == &Int(1) {
+                assert!(matches!(f, Fault::Module(_)), "{f:?}");
+            } else {
+                assert!(matches!(f, Fault::Eval(_) | Fault::Sourced(_)), "{f:?}");
+            }
+        }
+    }
+    let max = Int(i32::MAX.into());
+    for f in [
+        bags::bag_cardinality(&tuple(vec![max.clone(), Int(1)]), B).unwrap_err(),
+        bags::bag_cup(&tuple(vec![max]), &tuple(vec![Int(1)]), B).unwrap_err(),
+    ] {
+        assert!(matches!(f, Fault::Overflow(_)));
+        assert_eq!(Fault::from_marked(f.clone().into_marked().unwrap()), f);
+    }
+}
+
+#[test]
+fn symbolic_membership_and_fingerprint_listing() {
+    let i = Interner::default();
+    for s in [Value::empty_set(), lazy(Lazy::Interval(1, 2))] {
+        let p = lazy(Lazy::Perms(s));
+        for x in [Int(1), Value::Model(i.atom("T_x"))] {
+            assert!(matches!(member(&x, &p, B), Err(Fault::Eval(_))));
+        }
+        assert!(!member(&Value::Model(i.atom("x")), &p, B).unwrap());
+    }
+    let small = lazy(Lazy::Perms(lazy(Lazy::Interval(1, 2))));
+    assert_eq!(
+        small.normalized(B).unwrap(),
+        set(vec![
+            tuple(vec![Int(1), Int(2)]),
+            tuple(vec![Int(2), Int(1)])
+        ])
+    );
+    assert!(
+        warpspec_value::subseteq(
+            &lazy(Lazy::Interval(-100000000, 100000000)),
+            &lazy(Lazy::Any),
+            B
+        )
+        .unwrap()
+    );
+    let union = lazy(Lazy::Union(set(vec![lazy(Lazy::Interval(1, 2))])));
+    assert_eq!(union.normalization(), Normalization::Lazy);
+    assert_eq!(
+        union.clone().normalized_for_fingerprint(B).unwrap(),
+        set(vec![Int(1), Int(2)])
+    );
+    assert_eq!(union.normalization(), Normalization::Normalized);
+}
+
+#[test]
+fn prefix_and_function_conversions_follow_java_order() {
+    let i = Interner::default();
+    let s = |text: &str| Value::Str(i.atom(text));
+    assert!(stdlib::is_prefix(&s("ab"), &s("abc"), B).unwrap());
+    assert!(!stdlib::is_prefix(&s("ac"), &s("abc"), B).unwrap());
+    assert_eq!(
+        stdlib::longest_common_prefix(&set(vec![s("abc"), s("abd")]), &i, B).unwrap(),
+        s("ab")
+    );
+    assert!(matches!(
+        stdlib::longest_common_prefix(&set(vec![s("long"), s("lo")]), &i, B),
+        Err(Fault::Unsupported(_))
+    ));
+    for x in [Value::empty_set(), Int(1)] {
+        assert!(matches!(
+            stdlib::longest_common_prefix(&x, &i, B),
+            Err(Fault::Module(_))
+        ));
+    }
+    for x in [lazy(Lazy::Nat), Int(1)] {
+        assert!(matches!(stdlib::set_to_seqs(&x, B), Err(Fault::Module(_))));
+        assert!(matches!(
+            stdlib::quantify(&x, B, |_| Ok(true)),
+            Err(Fault::Module(_))
+        ));
+        assert!(matches!(
+            stdlib::fold_function(&Value::empty_seq(), Some(&x), Int(0), B, |_, a| Ok(a)),
+            Err(Fault::Module(_))
+        ));
+    }
+    let empty = stdlib::set_to_seqs(&Value::empty_set(), B)
+        .unwrap()
+        .members(B)
+        .unwrap();
+    assert_eq!(empty.len(), 1);
+    assert_eq!(formats::to_json_object(&empty[0], B).unwrap(), "[]");
+    assert!(matches!(stdlib::range(&Int(1), B), Err(Fault::Eval(_))));
+    let f = graph(&[(2, 4), (1, 4)]);
+    assert_eq!(
+        stdlib::anti_function(&f, B)
+            .unwrap()
+            .apply(&Int(4), B)
+            .unwrap(),
+        Some(Int(1))
+    );
+    assert_eq!(keys(&f), [Int(1), Int(2)]);
+    let a = graph(&[(2, 5), (1, 10)]);
+    let b = graph(&[(2, 5), (1, 10)]);
+    assert_eq!(formats::chi_square(&a, &b, "0.05", B).unwrap(), Value::TRUE);
+    for v in [a, b] {
+        assert_eq!(keys(&v), [Int(1), Int(2)]);
+    }
+}
+
+#[test]
+fn preallocated_results_and_enumerators_bypass_set_growth_limits() {
+    let mut b = B;
+    b.max_set_size = 5;
+    let four = lazy(Lazy::Interval(1, 4));
+    for v in [
+        stdlib::set_to_seqs(&four, b).unwrap(),
+        lazy(Lazy::Perms(four)),
+    ] {
+        assert_eq!(v.members(b).unwrap().len(), 24);
+    }
+    let xs = tuple((1..=11).map(Int).collect());
+    assert_eq!(
+        stdlib::suffixes(&xs, b).unwrap().members(b).unwrap().len(),
+        12
+    );
+    assert_eq!(
+        stdlib::all_sub_seqs(&tuple((1..=4).map(Int).collect()), b)
+            .unwrap()
+            .members(b)
+            .unwrap()
+            .len(),
+        16
+    );
+    assert_eq!(
+        stdlib::k_subset_members(2, &lazy(Lazy::Interval(1, 6)), b)
+            .unwrap()
+            .len(),
+        15
+    );
+    let keys = Value::unreduced_walk(
+        Items::small((1..=11).map(Int).collect()),
+        true,
+        Origin::Diff(lazy(Lazy::Interval(1, 11)), Value::empty_set()),
+    );
+    let sum = |k: &Value, a: Value| Ok(Int(k.as_int()? + a.as_int()?));
+    assert_eq!(stdlib::fold_set(&keys, Int(0), b, sum).unwrap(), Int(66));
+    assert_eq!(
+        stdlib::fold_function(&xs, Some(&keys), Int(0), b, sum).unwrap(),
+        Int(66)
+    );
+}
+
+#[test]
+fn file_and_svg_operators_convert_lazy_and_string_keyed_functions() {
+    use warpspec_value::{LazyEval, LazyFilterId, LazyFunId, R};
+    struct Functions(Vec<Value>);
+    impl LazyEval for Functions {
+        fn fun_materialize(&self, id: LazyFunId) -> R<Value> {
+            Ok(self.0[id.0 as usize].clone())
+        }
+        fn fun_domain(&self, id: LazyFunId) -> R<Value> {
+            self.fun_materialize(id)?.domain(B)
+        }
+        fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>> {
+            self.fun_materialize(id)?.apply(k, B)
+        }
+        fn filter_base(&self, _: LazyFilterId) -> R<Value> {
+            unreachable!()
+        }
+        fn filter_member(&self, _: LazyFilterId, _: &Value) -> R<bool> {
+            unreachable!()
+        }
+        fn filter_is_empty(&self, _: LazyFilterId) -> R<bool> {
+            unreachable!()
+        }
+        fn filter_materialize(&self, _: LazyFilterId) -> R<Value> {
+            unreachable!()
+        }
+    }
+    let i = Interner::default();
+    let s = |name: &str| Value::Str(i.atom(name));
+    let f = Value::insertion_function(vec![(s("a"), Int(1))], B).unwrap();
+    let elem = |name: &str, children: Value| {
+        Value::insertion_function(
+            vec![
+                (s("name"), s(name)),
+                (
+                    s("attrs"),
+                    Value::insertion_function(vec![(s("id"), s(name))], B).unwrap(),
+                ),
+                (s("innerText"), s("")),
+                (s("children"), children),
+            ],
+            B,
+        )
+        .unwrap()
+    };
+    let children = Value::insertion_function(
+        vec![
+            (Int(2), elem("y", Value::empty_seq())),
+            (Int(1), elem("x", Value::empty_seq())),
+        ],
+        B,
+    )
+    .unwrap();
+    let root = elem("g", children.clone());
+    let functions = Functions(vec![f.clone(), tuple(vec![f.clone()]), root.clone()]);
+    let b = B.with_eval(&functions);
+    let handle = |id| Value::LazyFun(LazyFunId(id));
+    for v in [f, handle(0)] {
+        assert_eq!(
+            formats::csv_write_record(&v, ",", true, b).unwrap(),
+            format!("a{NEWLINE}1{NEWLINE}")
+        );
+        assert_eq!(formats::json_file_text(&v, b).unwrap(), r#"{"a":1}"#);
+    }
+    assert_eq!(
+        formats::nd_json_file_text(&handle(1), b).unwrap(),
+        "{\"a\":1}\n"
+    );
+    assert_eq!(
+        formats::json_file_text(&handle(1), b).unwrap(),
+        r#"[{"a":1}]"#
+    );
+    for v in [root, handle(2)] {
+        assert_eq!(
+            formats::svg_elem(&v, b).unwrap(),
+            "<g id='g'><y id='y'></y><x id='x'></x></g>"
+        );
+        assert_eq!(keys(&children), [Int(2), Int(1)]);
+    }
 }
