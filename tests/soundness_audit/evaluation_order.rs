@@ -564,8 +564,6 @@ crate::support::case_tests! {
     cardinality => ("Cardinality(<<{1, TRUE}>>)", 75),
     permutations => ("Permutations(<<{1, TRUE}>>)", 75),
     first_count => ("BagCardinality(<<{1, TRUE}, 2147483647, 1>>)", 75),
-    unordered_first => ("BagCardinality((3 :> {1, TRUE}) @@ (1 :> 2147483647) @@ (2 :> 1))", 1),
-    unordered_last => ("BagCardinality((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> {1, TRUE}))", 1),
     copied_function => ("BagOfAll(LAMBDA k : k, (1 :> {1, TRUE}))", 1),
     copied_tuple => ("BagOfAll(LAMBDA k : k, <<{1, TRUE}>>)", 1),
     subset_size => ("Cardinality(SUBSET {1, TRUE})", 75),
@@ -681,9 +679,18 @@ crate::support::case_tests! {
     valid_element => ("Len(Append(<<>>, UNION {Nat}))", 0),
 }
 
+// TLC visits the combined function in creation order. The interpreter keeps
+// that order, so an earlier overflow can precede a failure printing a count
+crate::support::case_tests! {
+    bag_diagnostics, checked_argument;
+    selected_unordered => ("BagCardinality(IF x = 0 THEN ((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> UNION {Nat})) ELSE (1 :> 1))", 255, &["jit", "rustc"]),
+    unordered_first => ("BagCardinality((3 :> {1, TRUE}) @@ (1 :> 2147483647) @@ (2 :> 1))", 75, &["jit", "rustc"]),
+    unordered_last => ("BagCardinality((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> {1, TRUE}))", 255, &["jit", "rustc"]),
+    unordered_total => ("BagCardinality((3 :> UNION {Nat}) @@ (1 :> 2147483647) @@ (2 :> 1))", 75, &["jit", "rustc"]),
+}
+
 crate::support::case_tests! {
     bag_order, normalized_members;
-    selected_unordered => ("BagCardinality(IF x = 0 THEN ((1 :> 2147483647) @@ (2 :> 1) @@ (3 :> UNION {Nat})) ELSE (1 :> 1))", 1),
     selected_invalid_first => ("BagCardinality(IF x = 0 THEN <<UNION {Nat}, 1, 2147483647>> ELSE <<1>>)", 75),
     // TLC calls F(2) first (255). Sorting would call F(1) first (75)
     combined => ("BagOfAll(F, (2 :> 1) @@ (1 :> 1))", 1),
@@ -705,7 +712,6 @@ crate::support::case_tests! {
     difference_wrap_negative => (r"IF ((1 :> 2147483647) \ominus (1 :> -1)) = EmptyBag THEN 1 ELSE 0", 0),
     invalid_count_diagnostic => ("BagCardinality(<<x, UNION {Nat}>>)", 75),
     diagnostic_before_overflow => ("BagCardinality(<<UNION {Nat}, 2147483647, 1>>)", 75),
-    unordered_total => ("BagCardinality((3 :> UNION {Nat}) @@ (1 :> 2147483647) @@ (2 :> 1))", 1),
     symbolic_result => ("BagOfAll(Id, <<UNION {Nat}>>)", 1),
 }
 
