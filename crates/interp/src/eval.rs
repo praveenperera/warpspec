@@ -429,7 +429,15 @@ impl SubstMemo {
 /// ranges over `SUBSET(opId' \X opId')`).
 pub(crate) struct StateMemo {
     vars: Vec<u32>,
-    last: RefCell<Option<(Vec<Value>, Value)>>,
+    last: RefCell<Option<(Vec<Value>, StateResult)>>,
+}
+
+#[derive(Clone)]
+enum StateResult {
+    Value(Value),
+    // only the passing members are immutable. The base and the filter each
+    // have a source and a listing lifetime belonging to one evaluation
+    Filter(Items<Value>, value::Walk),
 }
 
 impl std::fmt::Debug for StateMemo {
@@ -446,7 +454,7 @@ impl StateMemo {
         }
     }
 
-    fn get(&self, cx: &Ctx) -> Option<Value> {
+    fn lookup(&self, cx: &Ctx) -> Option<StateResult> {
         let borrow = self.last.borrow();
         let (keys, val) = borrow.as_ref()?;
         for (&v, k) in self.vars.iter().zip(keys.iter()) {
@@ -462,12 +470,35 @@ impl StateMemo {
         Some(val.clone())
     }
 
-    fn put(&self, cx: &Ctx, val: &Value) {
-        // a lazy object stored in a successor loses its source. Replaying
-        // the expression in another action must build a fresh object
-        if value::holds_unsorted(val) || val.needs_fingerprint_norm() {
-            return;
+    fn get<'p>(&self, m: &Machine<'p>, op: &'p OpDef, cx: &Ctx) -> R<Option<Value>> {
+        match self.lookup(cx) {
+            Some(StateResult::Value(v)) => Ok(Some(v)),
+            Some(StateResult::Filter(xs, walk)) => {
+                let Expr::SetFilter(b, _) = &op.body else {
+                    return Ok(None);
+                };
+                let base = m.eval(&b.set, &None, cx)?;
+                Ok(Some(Value::Lazy(LazySet::new(Lazy::Unreduced(
+                    xs,
+                    walk,
+                    Origin::Filter(base, Listed::default()),
+                )))))
+            }
+            None => Ok(None),
         }
+    }
+
+    fn put(&self, cx: &Ctx, val: &Value) {
+        let result = match val {
+            Value::Lazy(l)
+                if let Lazy::Unreduced(xs, walk, Origin::Filter(base, _)) = &**l
+                    && value::can_reuse_filter(base, xs) =>
+            {
+                StateResult::Filter(xs.clone(), *walk)
+            }
+            _ if value::holds_unsorted(val) || val.needs_fingerprint_norm() => return,
+            _ => StateResult::Value(val.clone()),
+        };
         let mut keys = Vec::with_capacity(self.vars.len());
         for &v in &self.vars {
             let cur = match cx.cur {
@@ -483,7 +514,7 @@ impl StateMemo {
             };
             keys.push(cur.clone());
         }
-        *self.last.borrow_mut() = Some((keys, val.clone()));
+        *self.last.borrow_mut() = Some((keys, result));
     }
 }
 
@@ -836,12 +867,18 @@ pub enum Draws {
     Startup,
 }
 
-/// The [`Stage`] evaluation is in, and how many prints startup made once evaluation left it.
+#[derive(Clone, Copy, Debug)]
+struct StartupEnd {
+    prints: usize,
+    interned: usize,
+}
+
+/// The current stage and the inputs available at the end of startup
 /// Only [`Machine::enter_stage`] moves it, so wherever startup ends the boundary is kept
 #[derive(Debug, Default)]
 pub(crate) struct StageCell {
     now: Cell<Stage>,
-    startup_prints: Cell<Option<usize>>,
+    startup_end: Cell<Option<StartupEnd>>,
 }
 
 impl StageCell {
@@ -948,9 +985,12 @@ impl<'p> Machine<'p> {
         let cell = &self.stage;
         if cell.now.get() == Stage::Startup
             && stage != Stage::Startup
-            && cell.startup_prints.get().is_none()
+            && cell.startup_end.get().is_none()
         {
-            cell.startup_prints.set(Some(self.prints.borrow().len()));
+            cell.startup_end.set(Some(StartupEnd {
+                prints: self.prints.borrow().len(),
+                interned: self.prog.interner.ranked(),
+            }));
         }
         cell.now.set(stage);
     }
@@ -960,9 +1000,9 @@ impl<'p> Machine<'p> {
     pub(crate) fn startup_prints(&self) -> usize {
         let made = self.prints.borrow().len();
         self.stage
-            .startup_prints
+            .startup_end
             .get()
-            .map_or(made, |n| n.min(made))
+            .map_or(made, |end| end.prints.min(made))
     }
 }
 
@@ -1077,6 +1117,7 @@ impl<'p> Machine<'p> {
             let draw = call
                 .try_map(|v| Input::new(v, self.budget()))
                 .and_then(|call| {
+                    value::check_replay_text(&value)?;
                     value
                         .to_tla_string(self.budget())
                         .map(|result| StartupDraw { call, result })
@@ -1106,7 +1147,18 @@ impl<'p> Machine<'p> {
             .startup_draws
             .replace(Ok(DrawRecorder::default()))?
             .finish();
-        let names = self.prog.interner.names_from(self.prog.interned_at_load);
+        for (key, v) in self.regs.borrow().iter() {
+            if matches!(key, Register::Index(_)) {
+                value::check_replay_text(v).map_err(|e| e.to_string())?;
+            }
+        }
+        let interner = &self.prog.interner;
+        let end = self
+            .stage
+            .startup_end
+            .get()
+            .map_or_else(|| interner.ranked(), |end| end.interned);
+        let names = interner.names_in(self.prog.interned_at_load..end);
         Ok(crate::ReplayInputs { draws, names })
     }
 
@@ -2736,7 +2788,7 @@ impl<'p> Machine<'p> {
                 return Ok(res);
             }
             if let Some(memo) = &op.state_memo {
-                if let Some(v) = memo.get(cx) {
+                if let Some(v) = memo.get(self, op, cx)? {
                     return Ok(Callable::Val(v));
                 }
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
@@ -3028,7 +3080,7 @@ impl<'p> Machine<'p> {
                 return Ok(v);
             }
             if let Some(memo) = &op.state_memo {
-                if let Some(v) = memo.get(cx) {
+                if let Some(v) = memo.get(self, op, cx)? {
                     return Ok(v);
                 }
                 let v = self.eval(&op.body, &None, cx)?;

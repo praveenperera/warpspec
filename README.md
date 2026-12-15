@@ -99,7 +99,7 @@ warpspec upgrade                                     # update to the latest rele
 
 WarpSpec prints a function with a nonempty domain as a record when every key is a string that TLC accepts as a field name. For example, `"a" :> 1` prints as `[a |-> 1]`. An empty key keeps the function form `("" :> 1)`.
 
-The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary files. For example, it prints `{"0":1}` as `[0 |-> 1]`. Aliases and postconditions keep these field names and their order. A cold default check can run this model in the interpreter. JIT, rustc, and GPU checks stop with exit 1 when a record field is not a TLC identifier. Use `--cpu --cpu-backend interp` for these records.
+The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary files. For example, it prints `{"0":1}` as `[0 |-> 1]`. Aliases and postconditions keep these field names and their order. If a field name makes the printed record ambiguous, replay stops with exit 1. A cold default check can run this model in the interpreter. JIT, rustc, and GPU checks stop with exit 1 when a record field is not a TLC identifier. Use `--cpu --cpu-backend interp` for these records.
 
 If the search cannot identify the first failure in TLC’s order, it stops with an error instead of reporting a different failure.
 

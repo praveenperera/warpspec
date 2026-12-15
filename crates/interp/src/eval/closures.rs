@@ -1,6 +1,8 @@
 //! Trace values across evaluation boundaries, including cycles through LET memos
 
-use super::{Binding, Cached, CachedEnv, Closure, Env, Machine, Memo, SnapCtx, SnapSt};
+use super::{
+    Binding, Cached, CachedEnv, Closure, Env, Machine, Memo, SnapCtx, SnapSt, StateResult,
+};
 use crate::error::{Fault, R};
 use crate::live::ResolvedProps;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
@@ -349,7 +351,10 @@ impl<'p> Machine<'p> {
                 && let Some((keys, v)) = memo.last.borrow().as_ref()
             {
                 live.values(keys)?;
-                live.value(v)?;
+                match v {
+                    StateResult::Value(v) => live.value(v)?,
+                    StateResult::Filter(xs, _) => live.values(xs.iter())?,
+                }
             }
         }
         self.follow_closures(&mut live)?;

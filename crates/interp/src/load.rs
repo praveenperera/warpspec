@@ -161,6 +161,8 @@ pub struct Program {
     pub(crate) user_action_constraints: usize,
     /// Whether the cfg names `_POSSIBLE` predicates, whose `_Track` the constraints end with
     pub(crate) possible: bool,
+    /// Whether the generator can read the printed states back as values
+    pub(crate) replay_trace: bool,
     pub(crate) view: Option<Expr>,
     /// Whether Init, Next, the VIEW, the fairness or a temporal PROPERTY reaches one of TLC's
     /// runtime operators, whose effects or values depend on when TLC evaluates them
@@ -4067,6 +4069,9 @@ impl<'a> Loader<'a> {
             action_constraints,
             user_action_constraints,
             possible: !cfg.possible.is_empty(),
+            replay_trace: cfg.alias.is_some()
+                || !cfg.postconditions.is_empty()
+                || !cfg.possible.is_empty(),
             view,
             live_runtime,
             symmetry,

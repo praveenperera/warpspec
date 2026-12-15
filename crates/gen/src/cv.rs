@@ -2149,7 +2149,7 @@ pub(crate) fn flat_comparable(a: &CV, b: &CV) -> bool {
         (CV::Tup(xs), CV::Tup(ys)) => {
             xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| flat_comparable(x, y))
         }
-        (CV::Rec(xs), CV::Rec(ys)) => {
+        (CV::Rec(xs) | CV::ReplayRecord(xs), CV::Rec(ys) | CV::ReplayRecord(ys)) => {
             xs.len() != ys.len()
                 || xs.iter().zip(ys).any(|((m, _), (n, _))| m != n)
                 || xs
@@ -2403,7 +2403,7 @@ impl Ord for CV {
                 |i| a[i].0.cmp(&b[i].0),
                 |i| a[i].1.cmp(&b[i].1),
             ),
-            // break ties for noncanonical graphs so ordering agrees with derived equality
+            // break ties for noncanonical graphs so ordering agrees with value equality
             (
                 CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
                 CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),

@@ -12,6 +12,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -408,18 +409,18 @@ impl Interner {
 
     /// Every interned name in rank order (first interned first).
     pub fn names(&self) -> Vec<String> {
-        self.names_from(0)
+        self.names_in(0..self.ranked())
     }
 
-    /// Names interned since a previous count, in rank order
-    pub fn names_from(&self, start: usize) -> Vec<String> {
+    /// Names interned between two snapshots of the rank count, in rank order
+    pub fn names_in(&self, ranks: Range<usize>) -> Vec<String> {
         let map = self.map.borrow();
-        if start >= map.len() {
+        if ranks.is_empty() {
             return Vec::new();
         }
         let mut ns: Vec<(u32, &str)> = map
             .values()
-            .filter(|a| a.rank() >= start)
+            .filter(|a| ranks.contains(&a.rank()))
             .map(|a| (a.0.rank, a.as_str()))
             .collect();
         ns.sort_unstable_by_key(|&(r, _)| r);

@@ -160,7 +160,14 @@ fn assert_record_refusal(at: &str, code: Option<i32>, v: &Value) {
     assert_eq!(code, Some(1), "{at}: {v}");
     assert_eq!(v["result"], "stopped", "{at}: {v}");
     assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
-    for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+    for field in [
+        "stats",
+        "trace",
+        "violation",
+        "simulation",
+        "compiled_bfs",
+        "stopped_bfs",
+    ] {
         assert_eq!(v[field], json!(null), "{at} {field}: {v}");
     }
     assert_eq!(v["prints"], json!([]), "{at}: {v}");
@@ -625,6 +632,107 @@ Inv == TRUE
                     v["postcondition"]["checked"][0]["outcome"], "true",
                     "{at}: {v}"
                 );
+            }
+        }
+    }
+}
+
+/// TLC rejects a function passed through another expression to either SVG override
+#[test]
+fn indirect_svg_arguments_keep_their_java_class() {
+    for p in [
+        "LET a == P IN a",
+        r"CHOOSE a \in {P} : TRUE",
+        "IF 1 = 1 THEN P ELSE Q",
+        "F(0)",
+        "<<P>>[1]",
+    ] {
+        for call in [
+            format!("PointOnLine({p}, Q, 2)"),
+            format!("PointOnLine(Q, {p}, 2)"),
+            format!("SVGElemToString({p})"),
+            format!(r#"SVGElemToString(SVGElem("svg", <<>>, <<{p}>>, ""))"#),
+        ] {
+            let tla = format!(
+                r#"---- MODULE M ----
+EXTENDS TLC, Naturals, SVG
+VARIABLE x
+P == ("x" :> 0 @@ "y" :> 0 @@ "name" :> "g" @@ "attrs" :> <<>> @@ "children" :> <<>> @@ "innerText" :> "")
+Q == [x |-> 4, y |-> 4]
+F(i) == P
+ASSUME PrintT({call})
+Init == x = 0
+Next == UNCHANGED x
+====
+"#
+            );
+            for b in BACKENDS.into_iter().chain(["interp"]) {
+                for (at, (code, v)) in
+                    crate::support::check_modes(&tla, "INIT Init\nNEXT Next\n", &[], b)
+                {
+                    let at = format!("{call} on {at}");
+                    match code {
+                        Some(10) => {
+                            assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+                        }
+                        _ => assert_record_refusal(&at, code, &v),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// TLC keeps one record inside a single tuple element. Its unquoted text can also
+/// denote two fields or two tuple elements, so replay must stop before parsing it
+#[test]
+fn ambiguous_external_fields_stop_before_replay() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    for field in ["a |-> 1, b", "], [a", "]", " a", "b "] {
+        std::fs::write(&path, json!({field: 2}).to_string()).unwrap();
+        for (setup, check, cfg) in [
+            (
+                "",
+                "A == [x |-> x, valid |-> Len(y) = 1 /\\ y[1] = rec]",
+                "INVARIANT Inv\nALIAS A",
+            ),
+            (
+                "ASSUME TLCSet(1, <<rec>>)",
+                "Post == Len(TLCGet(1)) = 1 /\\ TLCGet(1)[1] = rec",
+                "POSTCONDITION Post",
+            ),
+            (
+                "D == RandomElement({<<rec>>})",
+                r#"Post == Len(D) = 1 /\ D[1] = rec /\ TLCGet("distinct") = 2"#,
+                "POSTCONDITION Post",
+            ),
+            (
+                "",
+                r#"Post == PrintT(ToTrace(CounterExample))"#,
+                "INVARIANT Inv\nPOSTCONDITION Post",
+            ),
+        ] {
+            let tla = format!(
+                r#"---- MODULE M ----
+EXTENDS TLC, Naturals, Json, Sequences, TLCExt
+VARIABLES x, y
+rec == JsonDeserialize("{}")
+{setup}
+Init == x = 0 /\ y = <<rec>>
+Next == x' = 1 /\ UNCHANGED y
+Inv == x = 0
+{check}
+====
+"#,
+                path.display()
+            );
+            let cfg = format!("INIT Init\nNEXT Next\n{cfg}\n");
+            for b in BACKENDS.into_iter().chain(["interp"]) {
+                for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], b) {
+                    assert_record_refusal(&format!("{field:?} {check} on {at}"), code, &v);
+                }
             }
         }
     }

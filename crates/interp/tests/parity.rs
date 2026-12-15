@@ -48,7 +48,11 @@ fn mc_inner_serial_matches_tlc_counts_and_verdict() {
             workers: 4,
             ..Options::default()
         },
-        Limits::default(),
+        // fail here if each candidate order walks the entire powerset again
+        Limits {
+            max_elapsed: Some(Duration::from_secs(300)),
+            ..Limits::default()
+        },
     )
     .expect("MCInnerSerial checks");
     assert_eq!(r.verdict, Verdict::Passed);

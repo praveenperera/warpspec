@@ -1255,12 +1255,19 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
 /// when an EXCEPT update supplies the only key read
 #[test]
 fn mixed_domains_stay_lazy_until_a_function_is_listed() {
-    for inv in [
-        r#"<<[y \in {1, "a"} |-> 0], 1>>[2] = 1"#,
-        r#"LET f == [y \in {1, "a"} |-> 0] IN ([f EXCEPT ![1] = 2][1] = 2)"#,
+    for (definition, inv) in [
+        ("", r#"<<[y \in {1, "a"} |-> 0], 1>>[2] = 1"#),
+        (
+            "",
+            r#"LET f == [y \in {1, "a"} |-> 0] IN ([f EXCEPT ![1] = 2][1] = 2)"#,
+        ),
+        (
+            r#"f == [y \in {1, "a"} |-> 0]"#,
+            "[f EXCEPT ![1] = 2][1] = 2",
+        ),
     ] {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{definition}\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
         );
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         for b in BACKENDS.into_iter().chain(["interp"]) {

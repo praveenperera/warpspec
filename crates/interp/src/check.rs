@@ -6701,6 +6701,9 @@ pub(crate) fn show_state<'v>(
                         "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
                     ));
                 }
+                if prog.replay_trace {
+                    crate::value::check_replay_text(v)?;
+                }
                 v.write_tla(&mut shown);
             }
             None => shown.push_str("null"),

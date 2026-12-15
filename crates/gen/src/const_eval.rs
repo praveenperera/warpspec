@@ -2894,17 +2894,16 @@ impl Builtins {
     }
 
     /// A CommunityModules operator that TLC implements in Java, by its qualified name
-    /// `Module!Op`, applied to constant `args`, where `fcns` tells which of them TLC holds as functions
-    /// rather than as the tuples or records they equal; `None` when the generator does not
-    /// compute it
+    /// `Module!Op`, applied to constant `args`, with the Java class of each value
+    /// where known. Returns `None` for an operator the generator does not compute
     pub fn java(
         &mut self,
         op: &str,
         args: &[CV],
-        fcns: &[bool],
+        classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
-        let result = self.java_op(op, args, fcns, held)?;
+        let result = self.java_op(op, args, classes, held)?;
         Some(
             result
                 .and_then(|v| {
@@ -2935,7 +2934,7 @@ impl Builtins {
         &self,
         op: &str,
         args: &[CV],
-        fcns: &[bool],
+        classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
@@ -2971,17 +2970,10 @@ impl Builtins {
             {
                 self.decode_cbor(v)
             }
-            ("SVG!SVGElemToString", [e]) => {
-                if fcns.first().copied().unwrap_or(false) {
-                    Err(eval_error(format!(
-                        "SVGElemToString of {e}, a function rather than a record"
-                    )))
-                } else {
-                    self.svg_elem(e, held(0), true).map(CV::Str)
-                }
-            }
+            ("SVG!SVGElemToString", [e]) => svg_record("SVGElemToString", e, classes.first())
+                .and_then(|()| self.svg_elem(e, held(0), true).map(CV::Str)),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, fcns),
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, classes),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -3053,11 +3045,11 @@ impl Builtins {
         &mut self,
         op: &str,
         args: &[CV],
-        fcns: &[bool],
+        classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
-        if let Some(r) = self.java_classes(op, args, fcns) {
+        if let Some(r) = self.java_classes(op, args, classes) {
             return Some(r);
         }
         if let Some(r) = self.tlc_ext(op, args) {
@@ -3143,9 +3135,10 @@ impl Builtins {
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
-            ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0), false).map(CV::Str),
+            ("SVG!SVGElemToString", [e]) => svg_record("SVGElemToString", e, classes.first())
+                .and_then(|()| self.svg_elem(e, held(0), false).map(CV::Str)),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, fcns),
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, classes),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -3291,12 +3284,10 @@ impl Builtins {
         })
     }
 
-    /// What the Java gives for an argument TLC holds as a function where it takes only a
-    /// tuple (a process's command and template arguments) or a record (TXT options, an SVG
-    /// element): an evaluation error, or for the options, the error record the Java's cast
-    /// gives. A function in any other place passes, as it does in TLC
-    fn java_classes(&mut self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
-        let fcn = |i: usize| fcns.get(i).copied().unwrap_or(false);
+    /// IOUtils requires tuples for commands and templates and records for TXT options.
+    /// A failed options cast returns an error record
+    fn java_classes(&mut self, op: &str, args: &[CV], classes: &[HeldClass]) -> Option<R<CV>> {
+        let fcn = |i: usize| classes.get(i) == Some(&HeldClass::Function);
         let not_seq = |name: &str, i: usize| {
             Some(Err(eval_error(format!(
                 "The argument of {name} should be a sequence, but instead it is:\n{}",
@@ -3323,10 +3314,6 @@ impl Builtins {
             }
             "IOUtils!Serialize" if fcn(2) => cast("Serialize"),
             "IOUtils!Deserialize" if fcn(1) => cast("Deserialize"),
-            "SVG!SVGElemToString" if fcn(0) => Some(Err(eval_error(format!(
-                "SVGElemToString of {}, a function rather than a record",
-                args[0]
-            )))),
             _ => None,
         }
     }
@@ -4583,15 +4570,22 @@ fn ring_node(args: [&CV; 5]) -> R<CV> {
     Ok(point(x, y))
 }
 
+/// TLC casts the argument before it can read any record fields
+fn svg_record(op: &str, value: &CV, class: Option<&HeldClass>) -> R<()> {
+    if !matches!(value, CV::Rec(_) | CV::ReplayRecord(_)) || class == Some(&HeldClass::Function) {
+        return Err(eval_error(format!("{op} expected a record, got {value}")));
+    }
+    match class {
+        Some(HeldClass::Plain) => Ok(()),
+        _ => Err(format!("{op} needs a value known to be a TLC record").into()),
+    }
+}
+
 /// SVG's PointOnLine(from, to, k): `from` moved a `k`th of the way to `to`
-fn point_on_line(from: &CV, to: &CV, k: &CV, fcns: &[bool]) -> R<CV> {
+fn point_on_line(from: &CV, to: &CV, k: &CV, classes: &[HeldClass]) -> R<CV> {
     // both Java parameters require RecordValue, even for a function printed as a record
     for (i, p) in [from, to].into_iter().enumerate() {
-        if fcns.get(i) == Some(&true) || !matches!(p, CV::Rec(_) | CV::ReplayRecord(_)) {
-            return Err(eval_error(format!(
-                "PointOnLine expected a record, got {p}"
-            )));
-        }
+        svg_record("PointOnLine", p, classes.get(i))?;
     }
     let at = |p: &CV, f: &str| match p.field(f) {
         Ok(CV::Int(i)) => int32("PointOnLine", &i),
@@ -5545,6 +5539,17 @@ pub fn to_tlc_string_in(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> Str
     let mut s = String::new();
     write_tlc(&mut s, v, ord, held);
     s
+}
+
+/// The Java class before an equal tuple or record and function share a representation
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldClass {
+    /// A tuple, record or scalar
+    Plain,
+    /// A function, even when printed as a record or tuple
+    Function,
+    /// The class depends on evaluation
+    Unknown,
 }
 
 /// How TLC holds the records in a value it prints or writes without normalizing it
@@ -6918,7 +6923,7 @@ mod tests {
             pure.read_builtins(|b| b.java_pure(
                 "IOUtils!IOExec",
                 &[CV::Tup(vec![CV::Str("echo".into())])],
-                &[false],
+                &[HeldClass::Plain],
                 &[]
             )),
             Some(Err(crate::cv::Fault::EffectRequired))
@@ -6931,7 +6936,7 @@ mod tests {
                     CV::Tup(vec![CV::Int(1)]),
                     CV::Str("out.csv".into())
                 ],
-                &[false, false, false],
+                &[HeldClass::Plain; 3],
                 &[]
             )),
             Some(Err(crate::cv::Fault::EffectRequired))
@@ -6955,7 +6960,7 @@ mod tests {
         };
         let mut b = Builtins::new(config, TlcOrder::new(["zeta", "alpha"].map(String::from)));
         let mut fp = |v: CV| {
-            b.java("TLCExt!TLCFP", &[v], &[false], &[])
+            b.java("TLCExt!TLCFP", &[v], &[HeldClass::Plain], &[])
                 .expect("computed")
         };
         let st = |x: &str| CV::Str(x.into());

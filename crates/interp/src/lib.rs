@@ -70,7 +70,7 @@ pub use warpspec_value::draw::DrawRecord;
 pub struct ReplayInputs {
     /// Each startup choice in evaluation order
     pub draws: DrawRecord,
-    /// Names first interned during evaluation, in TLC's field order
+    /// Names first interned during startup, in TLC's field order
     pub names: Vec<String>,
 }
 
