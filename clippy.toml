@@ -1,3 +1,7 @@
-# a filter's listed flag is shared state TLC keeps on the one filter object, and the value's
-# equality and hashing ignore it
-ignore-interior-mutability = ["warpspec_interp::value::Listed"]
+# listing a filter does not affect its identity
+# runtime atoms have fixed ranks. Staged names use the generation and text for
+# identity, and NameRanks refuses a rank that would invalidate an earlier sort
+ignore-interior-mutability = [
+    "warpspec_value::val::Listed",
+    "warpspec_sema::order::TlcNameOrder",
+]

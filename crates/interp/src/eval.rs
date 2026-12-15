@@ -728,24 +728,16 @@ fn stack_here() -> usize {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Register {
     Index(i64),
-    Named { interner: u64, rank: usize },
+    Named(Atom),
 }
 
 impl Register {
-    // a runtime name has one immutable rank within its interner
-    pub(crate) fn named(s: &Atom) -> Self {
-        Self::Named {
-            interner: s.interner_id(),
-            rank: s.rank(),
-        }
-    }
-
     /// The register key `k` names, if it names one: a nonnegative integer or a string
     /// starting `s:`, which TLC keeps apart from its counters and settings
     pub(crate) fn of(k: &Value) -> Option<Self> {
         match k {
             Value::Int(i) if *i >= 0 => Some(Self::Index(*i)),
-            Value::Str(s) if s.as_str().starts_with(NAMED_PREFIX) => Some(Self::named(s)),
+            Value::Str(s) if s.as_str().starts_with(NAMED_PREFIX) => Some(Self::Named(s.clone())),
             _ => None,
         }
     }
