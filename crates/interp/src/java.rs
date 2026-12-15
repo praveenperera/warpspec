@@ -31,7 +31,9 @@ use crate::load::RecordOrder;
 use crate::value::{Atom, Budget, Dom, Lazy, Value, cmp, eq, fun_sorted};
 use crate::{cbor, formats};
 
-use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect, Observation};
+use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
+use warpspec_value::file::{self, FileWas, Update};
+warpspec_abi::effect_io!();
 
 /// Whether a file operation still needs permission to change the world
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +46,20 @@ pub enum StartupWrite {
 
 /// The caller that owns the run and decides whether a startup operation can proceed
 pub trait EffectObserver: std::fmt::Debug + Send + Sync {
-    /// Retains the original file for read-only replay of this startup
-    fn before_write(&self, path: &Path);
+    /// Execute one startup write while the owner holds its permit
+    fn write(&self, path: &Path, apply: &mut dyn FnMut(WorldWritePermit<'_>))
+    -> Result<(), String>;
+
+    /// Launch one startup command while the owner holds its permit
+    fn process(&self, launch: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String>;
+
+    /// Keep the structured line with this evaluation until publication
+    fn print(
+        &self,
+        startup: bool,
+        output: &mut Vec<Vec<String>>,
+        line: Vec<String>,
+    ) -> Result<(), String>;
 
     /// Accounts for a successful file write the earlier owner already performed
     fn startup_write(&self, path: &Path) -> StartupWrite;
@@ -310,16 +324,6 @@ impl Held {
 /// How far [`Machine::held`] follows definitions and arguments
 const HELD_DEPTH: u32 = 64;
 
-/// What a path held when an operator looked at it
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FileWas {
-    Missing,
-    Dir,
-    Bytes(Vec<u8>),
-    /// A file reading gave this error for
-    Unreadable(String),
-}
-
 /// What file `p` holds on disk now
 fn file_was(p: &Path) -> FileWas {
     if p.is_dir() {
@@ -355,10 +359,7 @@ fn is_link(p: &Path) -> bool {
 
 /// Whether this user may not open file `p` to write, which Java fails on
 fn write_denied(p: &Path) -> bool {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(p)
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    effect_io::probe_write(p).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// `p` with the part of it that exists spelled canonically, links followed
@@ -399,6 +400,24 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
 
 /// The line break Java's `System.lineSeparator` gives, which the CSV operators end lines with
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+impl PendingWrite {
+    fn pending(&self) -> file::Write<'_> {
+        file::Write {
+            path: &self.path,
+            data: &self.data,
+            update: if self.appends() {
+                Update::Append
+            } else {
+                Update::ReplaceWithParents
+            },
+        }
+    }
+
+    fn appends(&self) -> bool {
+        matches!(self.op, Java::CsvWrite | Java::CsvWriteRecord)
+    }
+}
 
 /// One ordered write whose multiplicity depends on whether TLC recovers a trace
 #[derive(Debug, PartialEq)]
@@ -827,36 +846,57 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
-    /// Refuses an operator that changes what lies outside the spec where tier 0 does not
-    /// perform it: during Init or Search, or when the enclosing check denies it
-    fn changes_world(&self, op: Java, what: &str) -> R<()> {
-        // ordered state writers buffer their bytes and never enter this path
+    pub(crate) fn print_line(&self, line: Vec<String>) -> R<()> {
+        let mut output = self.prints.borrow_mut();
+        if let Some(owner) = &self.prog.effects {
+            owner
+                .print(self.stage.get() == Stage::Startup, &mut output, line)
+                .map_err(Fault::unsupported)
+        } else {
+            // standalone evaluations have private output and no live world authority
+            let mut private = self.private_output.borrow_mut();
+            let ledger = private.get_or_insert_with(|| {
+                use warpspec_abi::effect_gate::{AfterSearch, EffectGate, SpeculativeRun};
+                EffectGate::new(AfterSearch::Nothing)
+                    .expect("private interpreter gate")
+                    .speculative_ledger(SpeculativeRun::Tier0)
+            });
+            ledger.buffer_print(&mut *output, line);
+            Ok(())
+        }
+    }
+
+    fn world_owner(&self, op: Java, what: &str) -> R<&dyn EffectObserver> {
         if self.stage.get() != Stage::Startup || self.cancellable() {
             return Err(Fault::unsupported(format!(
                 "{} {what}, which cannot run for each state outside ordered evaluation",
                 op.name()
             )));
         }
-        match &self.prog.effects {
-            Some(owner) => {
-                let effect = match op.reach() {
-                    Reach::Process => ExternalEffect::PROCESS_RUN,
-                    _ => ExternalEffect::FILE_WRITE,
-                };
-                owner
-                    .record(
-                        EffectEvent::External(effect),
-                        self.stage.get() == Stage::Startup,
-                    )
-                    .map_err(|why| Fault::unsupported(format!("{} {what}, {why}", op.name())))?;
-                self.changed_world.set(true);
-                Ok(())
-            }
-            None => Err(Fault::unsupported(format!(
+        self.prog.effects.as_deref().ok_or_else(|| {
+            Fault::unsupported(format!(
                 "{} {what}, an effect this speculative interpreter check does not perform",
                 op.name()
-            ))),
-        }
+            ))
+        })
+    }
+
+    fn write_with<T>(
+        &self,
+        op: Java,
+        path: &Path,
+        shown: &str,
+        mut apply: impl FnMut(WorldWritePermit<'_>) -> R<T>,
+    ) -> R<T> {
+        let owner = self.world_owner(op, &format!("writes {shown}"))?;
+        let mut result = None;
+        owner
+            .write(path, &mut |permit| {
+                self.changed_world.set(true);
+                result = Some(apply(permit));
+            })
+            .map_err(|why| Fault::unsupported(format!("{} writes {shown}, {why}", op.name())))?;
+        result.ok_or_else(|| Fault::unsupported("missing startup write permit"))?
     }
 
     /// A projection from the environment already interned by IOUtils
@@ -1258,10 +1298,14 @@ impl<'p> Machine<'p> {
             match c {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if !cur.is_dir() {
-                        return Err(missing());
+                    if cur.is_dir() {
+                        cur = cur.canonicalize().map_err(|_| missing())?;
+                    } else {
+                        cur = on_disk(&cur);
+                        if !self.pending_directory(&cur)? {
+                            return Err(missing());
+                        }
                     }
-                    cur = cur.canonicalize().map_err(|_| missing())?;
                     cur.pop();
                 }
                 c => cur.push(c),
@@ -1287,9 +1331,6 @@ impl<'p> Machine<'p> {
             )?;
             self.memory.record_growth(bytes);
             return Ok(());
-        }
-        if self.stage.get() != Stage::Startup {
-            self.changes_world(op, &format!("writes {}", path.as_str()))?;
         }
         self.write_now(op, path.as_str(), &data)
     }
@@ -1325,15 +1366,10 @@ impl<'p> Machine<'p> {
                 match p.symlink_metadata() {
                     Ok(m) if m.is_dir() && kind == Destination::Directory => break,
                     Ok(m) if m.is_file() && kind == Destination::File => {
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(p)
-                            .map_err(|_| invalid(p))?;
+                        effect_io::probe_write(p).map_err(|_| invalid(p))?;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if kind == Destination::Directory
-                            && matches!(w.op, Java::CsvWrite | Java::CsvWriteRecord)
-                        {
+                        if kind == Destination::Directory && w.appends() {
                             return Err(invalid(p));
                         }
                     }
@@ -1358,32 +1394,23 @@ impl<'p> Machine<'p> {
         {
             return Ok(());
         }
-        if self.stage.get() == Stage::Startup {
-            self.changes_world(op, &format!("writes {path}"))?;
-        }
-        if let Some(owner) = &self.prog.effects {
-            owner.before_write(&p);
-        }
-        write_bytes(op, &p, data)
+        self.write_with(op, &p, path, |permit| write_bytes(permit, op, &p, data))
     }
 }
 
-fn write_bytes(op: Java, p: &Path, data: &[u8]) -> R<()> {
+fn write_bytes(permit: WorldWritePermit<'_>, op: Java, p: &Path, data: &[u8]) -> R<()> {
     let append = matches!(op, Java::CsvWrite | Java::CsvWriteRecord);
     let name = op.name();
     let short = name.rsplit('!').next().unwrap_or(&name);
     if let Some(dir) = p.parent()
         && !dir.as_os_str().is_empty()
         && !dir.is_dir()
+        && append
     {
-        if append {
-            return Err(Fault::eval(format!(
-                "{short}: {}: no such directory",
-                p.display()
-            )));
-        }
-        std::fs::create_dir_all(dir)
-            .map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", dir.display())))?;
+        return Err(Fault::eval(format!(
+            "{short}: {}: no such directory",
+            p.display()
+        )));
     }
     if p.is_dir() {
         return Err(Fault::eval(format!(
@@ -1391,16 +1418,12 @@ fn write_bytes(op: Java, p: &Path, data: &[u8]) -> R<()> {
             p.display()
         )));
     }
-    let r = if append {
-        use std::io::Write as _;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .and_then(|mut f| f.write_all(data))
+    let mode = if append {
+        effect_io::WriteMode::Append
     } else {
-        std::fs::write(p, data)
+        effect_io::WriteMode::Replace
     };
+    let r = effect_io::write_with_options(permit, p, data, mode, !append);
     r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
 }
 
@@ -1426,18 +1449,31 @@ impl<'p> Machine<'p> {
     /// one that may read it more or fewer times than TLC, would take input TLC or the
     /// pipeline after it reads, so tier 0 refuses one before it opens it
     fn read_was(&self, p: &Path, op: &str) -> R<FileWas> {
-        if !self.pending_writes.borrow().is_empty() {
-            return Err(Fault::unsupported(format!(
-                "{op} after a pending state write may read stale data"
-            )));
-        }
         if is_special(p) {
             return Err(Fault::unsupported(format!(
                 "{op} reading {}, which is no regular file, so reading it takes what it holds from every later reader",
                 p.display()
             )));
         }
-        Ok(file_was(p))
+        file_was(p).overlay(
+            p,
+            self.pending_writes
+                .borrow()
+                .iter()
+                .map(PendingWrite::pending),
+            file::Identity::lookup,
+        )
+    }
+
+    fn pending_directory(&self, p: &Path) -> R<bool> {
+        for w in self.pending_writes.borrow().iter() {
+            if w.pending()
+                .creates_directory(p, &mut file::Identity::lookup)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The text of a file
@@ -1809,33 +1845,38 @@ impl<'p> Machine<'p> {
                 argv[0]
             )));
         }
-        self.changes_world(op, &format!("runs {}", argv.join(" ")))?;
+        let owner = self.world_owner(op, &format!("runs {}", argv.join(" ")))?;
         let Some(program) = java_program(&argv[0]) else {
             return Err(Fault::eval(format!(
                 "{short}: Cannot run program \"{}\": error=2, No such file or directory",
                 argv[0]
             )));
         };
-        let run = |shell: bool| {
-            let mut cmd = if shell {
-                let mut c = std::process::Command::new("/bin/sh");
-                c.arg(&program);
-                c
-            } else {
-                std::process::Command::new(&program)
-            };
-            cmd.args(&argv[1..])
-                .envs(vars.iter().map(|(k, v)| (k, v)))
-                .stdin(std::process::Stdio::null())
-                .output()
-        };
-        // as Java's launcher, a file the kernel will not run is read by the shell
-        const ENOEXEC: i32 = 8;
-        let out = match run(false) {
-            Err(e) if e.raw_os_error() == Some(ENOEXEC) => run(true),
-            r => r,
-        }
-        .map_err(|e| Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0])))?;
+        let args: Vec<_> = argv[1..].iter().map(Into::into).collect();
+        let env: Vec<_> = vars
+            .into_iter()
+            .map(|(k, v)| (k.into(), Some(v.into())))
+            .collect();
+        let mut result = None;
+        owner
+            .process(&mut |permit| {
+                self.changed_world.set(true);
+                result = Some(effect_io::process(
+                    permit,
+                    effect_io::Process {
+                        program: program.as_os_str(),
+                        args: &args,
+                        env: &env,
+                        cwd: None,
+                    },
+                ));
+            })
+            .map_err(Fault::unsupported)?;
+        let out = result
+            .ok_or_else(|| Fault::unsupported("missing process permit"))?
+            .map_err(|e| {
+                Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0]))
+            })?;
         self.exec_record(
             exit_value(&out.status),
             &String::from_utf8_lossy(&out.stdout),
@@ -1956,17 +1997,28 @@ impl<'p> Machine<'p> {
                 "Serialize with the open options {open:?}, which change how the file is kept on disk"
             )));
         }
-        self.changes_world(op, &format!("writes {path}"))?;
+
         let p = match self.path(path, "Serialize") {
             Ok(p) => p,
             Err(f @ Fault::Unsupported(_)) => return Err(f),
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
-        if let Some(owner) = &self.prog.effects {
-            owner.before_write(&p);
-        }
+        self.write_with(op, &p, path, |permit| {
+            self.serialize_file(permit, &p, path, payload, has, failed)
+        })
+    }
+
+    fn serialize_file(
+        &self,
+        permit: WorldWritePermit<'_>,
+        p: &Path,
+        path: &str,
+        payload: &str,
+        has: impl Fn(&str) -> bool,
+        failed: impl Fn(String) -> R<Value>,
+    ) -> R<Value> {
         // Java writes without reading what was there, where reading a pipe would take it
-        let was = self.read_was(&p, "Serialize")?;
+        let was = self.read_was(p, "Serialize")?;
         let is_dir = was == FileWas::Dir;
         // Java writes bytes without decoding what was there, so any bytes may be replaced;
         // it reads none, so a file it may write but not read takes a write that replaces or
@@ -1974,13 +2026,13 @@ impl<'p> Machine<'p> {
         let whole = has("TRUNCATE_EXISTING") || has("APPEND");
         let prior = match was {
             // CREATE_NEW finds the link itself and makes nothing where it leads
-            FileWas::Missing if has("CREATE_NEW") && is_link(&p) => {
+            FileWas::Missing if has("CREATE_NEW") && is_link(p) => {
                 return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
             }
             FileWas::Missing => None,
             FileWas::Dir => Some(Vec::new()),
             FileWas::Bytes(b) => Some(b),
-            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || write_denied(&p) => {
+            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || write_denied(p) => {
                 Some(Vec::new())
             }
             FileWas::Unreadable(e) => {
@@ -2006,7 +2058,7 @@ impl<'p> Machine<'p> {
                 ));
             }
             // a file this user may not write, which Java opens and fails on
-            Some(_) if write_denied(&p) => {
+            Some(_) if write_denied(p) => {
                 return failed(format!("java.nio.file.AccessDeniedException: {path}"));
             }
             _ => {}
@@ -2021,15 +2073,12 @@ impl<'p> Machine<'p> {
             }
             _ => (bytes.to_vec(), false),
         };
-        let r = if append {
-            use std::io::Write as _;
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&p)
-                .and_then(|mut f| f.write_all(&data))
+        let mode = if append {
+            effect_io::WriteMode::Append
         } else {
-            std::fs::write(&p, &data)
+            effect_io::WriteMode::Replace
         };
+        let r = effect_io::write_with_options(permit, p, &data, mode, false);
         r.map_err(|e| Fault::unsupported(format!("Serialize: {}: {e}", p.display())))?;
         self.exec_record(0, "Finish writing to the file with success!", "")
     }
@@ -3381,20 +3430,16 @@ pub struct PendingWrites(crate::memory::BudgetedVec<PendingWrite>);
 impl PendingWrites {
     /// Destinations in evaluation order, including repeated appends
     pub fn entries(&self) -> impl Iterator<Item = (&Path, &[u8], bool)> {
-        self.0.iter().map(|w| {
-            (
-                w.path.as_path(),
-                w.data.as_slice(),
-                matches!(w.op, Java::CsvWrite | Java::CsvWriteRecord),
-            )
-        })
+        self.0
+            .iter()
+            .map(|w| (w.path.as_path(), w.data.as_slice(), w.appends()))
     }
 
-    /// Consumes the batch once the gate has approved publication
-    pub fn commit(self, _permit: &warpspec_abi::effect_gate::PublishOutput) -> Result<(), String> {
-        for w in self.0.iter() {
-            write_bytes(w.op, &w.path, &w.data).map_err(|f| f.message().to_owned())?;
-        }
-        Ok(())
+    /// Transfer the encoded bytes to the selected search for reservation
+    pub fn into_entries(self) -> impl Iterator<Item = (PathBuf, Vec<u8>, bool)> {
+        self.0.into_iter().map(|w| {
+            let append = w.appends();
+            (w.path, w.data, append)
+        })
     }
 }

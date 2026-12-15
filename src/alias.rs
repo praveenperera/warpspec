@@ -236,8 +236,7 @@ pub fn apply(
         let what = format!("ALIAS {}", run.name);
         let replay =
             replay.ok_or_else(|| crate::effects::refused("no ordered replay for the alias"))?;
-        let mut writes = warpspec_gen::FinalizerWrites::default();
-        let phase = warpspec_gen::Finalizer::Replay(replay, &mut writes);
+        let phase = warpspec_gen::Finalizer::Replay(replay, &mut draft.finalizer_writes);
         let results = evaluate(&run.check, &what, &req, After::Finalizer(phase))
             .map_err(|e| match e {
                 EvalFailure::Generator(stop) => Fallback::Generator(stop),
@@ -275,7 +274,6 @@ pub fn apply(
                             return Err(Stop::new(StopKind::Generation, message.clone()));
                         }
                         (report.warnings, report.error) = findings(&run.name, found, run.unaliased);
-                        draft.finalizer_writes = writes;
                         // a safety trace whose last state prints through the VIEW ends where
                         // the VIEW's text does, as `apply_view` leaves it
                         let trace_len = draft.trace.as_ref().map_or(0, |t| trace_steps(t).len());

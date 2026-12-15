@@ -24,6 +24,12 @@ use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use warpspec_abi::effect_gate::{
+    AfterSearch, EffectGate, FirstOwner, LiveStartup, PendingWrite, PostconditionRun,
+    ProcessPermit, PublishOutput, SpeculativeLedger, SpeculativeRun, StartupHandle,
+    WorldWritePermit,
+};
+warpspec_abi::effect_io!();
 use warpspec_modules::fp64::Fp64;
 use warpspec_sema::jvm::JvmPropertyError;
 use warpspec_sema::overrides::{EnvironmentInit, JavaOverride, OverrideEffect};
@@ -31,6 +37,7 @@ pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
 use warpspec_value::draw::{DrawCall, Input, StartupDraw};
+use warpspec_value::file::{self, FileWas, Update};
 use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
 use warpspec_value::{Budget, Interner};
 
@@ -461,20 +468,6 @@ pub struct Write {
     pub mkdir: bool,
 }
 
-/// What a path held when a run looked at it
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileWas {
-    /// Nothing
-    Missing,
-    /// A directory, which a process may have made where a file was
-    Dir,
-    /// A file with these bytes
-    Bytes(Vec<u8>),
-    /// A file reading gave this error for
-    Unreadable(String),
-}
-
 /// Why Java cannot open a file to write, as `FileOutputStream` says it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unwritable {
@@ -535,6 +528,8 @@ pub enum Probe {
     Link(bool),
     /// Whether opening a file that exists to write is denied
     Denied(bool),
+    /// Identity before any subsequent process can replace or unlink the file
+    Identity(file::Identity),
 }
 
 /// The disk facts a run looked up, by [`Builtins`]'s key for the lookup
@@ -630,6 +625,10 @@ pub struct Io {
 }
 
 impl Io {
+    pub(crate) fn record_line(&mut self, line: String) {
+        GENERATION.with_borrow_mut(|run| run.print(&mut self.printed, line));
+    }
+
     /// Only a process can have flushed queued writes before generation stopped
     pub fn applied_effects(&self) -> Vec<Effect> {
         let mut applied = FLUSHED.with(|f| f.borrow().0);
@@ -653,21 +652,17 @@ impl Io {
         post: &mut warpspec_abi::effect_gate::PostconditionRun,
         pending: &mut FinalizerWrites,
         prior: usize,
-    ) {
+    ) -> Result<(), warpspec_abi::effect_gate::EffectGateError> {
         use warpspec_abi::effect_gate::ExternalEffect;
-        for effect in &self.effects {
-            let external = match effect {
-                Effect::Prints => ExternalEffect::Print,
-                Effect::Writes(_) => ExternalEffect::FILE_WRITE,
-                Effect::Runs(_) => ExternalEffect::PROCESS_RUN,
-                Effect::Reads(_) => continue,
-            };
-            let _ = post.emit(external);
-        }
-        let done = FLUSHED.with(|f| f.borrow().0);
-        pending
-            .0
-            .extend(self.writes.drain(..).skip(prior.max(done)));
+        // processes have already consumed their permits at launch
+        let result = (|| {
+            for write in self.writes.drain(prior..) {
+                pending.push(post.authorize_write()?, write);
+            }
+            post.emit_all(self.printed.iter().map(|_| ExternalEffect::Print))
+        })();
+        result.inspect_err(|_| crate::meta::withheld())?;
+        Ok(())
     }
 
     /// What the evaluation read, for a run that performs none of its writes
@@ -700,36 +695,91 @@ impl Io {
 
 /// Performs `writes`, adding to `before` what each file held before the first of them
 fn apply_writes(writes: &[Write], before: &mut Snapshot) -> R<()> {
-    use std::io::Write as _;
     for w in writes {
-        if !before.contains_key(&w.path) {
-            // a file this run could not have read either, such as one not in UTF-8, is
-            // kept as the error a read gives
-            before.insert(w.path.clone(), on_disk_now(&w.path));
-        }
-    }
-    for w in writes {
-        if let Some(dir) = w.path.parent()
-            && w.mkdir
-            && !dir.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let r = if w.append {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&w.path)
-                .and_then(|mut f| f.write_all(&w.data))
-        } else {
-            std::fs::write(&w.path, &w.data)
-        };
-        r.map_err(|e| format!("{}: {e}", w.path.display()))?;
+        before
+            .entry(w.path.clone())
+            .or_insert_with(|| on_disk_now(&w.path));
+        GENERATION.with_borrow_mut(|run| {
+            let (gate, start) = run.live()?;
+            let permit = gate.authorize_write(start).map_err(|e| e.to_string())?;
+            w.apply(permit)
+        })?;
     }
     Ok(())
 }
 
+impl Write {
+    fn pending(&self) -> file::Write<'_> {
+        file::Write {
+            path: &self.path,
+            data: &self.data,
+            update: if self.append {
+                Update::Append
+            } else if self.mkdir {
+                Update::ReplaceWithParents
+            } else {
+                Update::Replace
+            },
+        }
+    }
+
+    fn apply(&self, permit: WorldWritePermit<'_>) -> R<()> {
+        let mode = if self.append {
+            effect_io::WriteMode::Append
+        } else {
+            effect_io::WriteMode::Replace
+        };
+        effect_io::write_with_options(permit, &self.path, &self.data, mode, self.mkdir)
+            .map_err(|e| format!("{}: {e}", self.path.display()).into())
+    }
+}
+
+// generator rounds share one startup owner and the same replay records
+enum Generation {
+    Live(EffectGate, LiveStartup),
+    Private(SpeculativeLedger),
+}
+
+impl Generation {
+    fn new(private: bool) -> Self {
+        let mut gate = EffectGate::new(AfterSearch::Nothing).expect("generator gate");
+        if private {
+            return Self::Private(gate.speculative_ledger(SpeculativeRun::Generation));
+        }
+        let grant = gate
+            .grant_live(FirstOwner::Compiled)
+            .expect("fresh generator");
+        let StartupHandle::Perform(start) =
+            gate.begin_startup(grant.authority).expect("first startup")
+        else {
+            unreachable!()
+        };
+        Self::Live(gate, start)
+    }
+
+    fn live(&mut self) -> R<(&mut EffectGate, &LiveStartup)> {
+        match self {
+            Self::Live(gate, start) => Ok((gate, start)),
+            Self::Private(_) => {
+                crate::meta::withheld();
+                Err("a speculative generation cannot change the world".into())
+            }
+        }
+    }
+
+    fn print(&mut self, lines: &mut Vec<String>, line: String) {
+        match self {
+            Self::Live(gate, start) => gate
+                .authorize_print(start)
+                .expect("generator owns startup")
+                .buffer(lines, line),
+            Self::Private(ledger) => ledger.buffer_print(lines, line),
+        }
+    }
+}
+
 thread_local! {
+    static GENERATION: RefCell<Generation> = RefCell::new(Generation::new(false));
     /// What the failed round printed and wrote: TLC has done both by then, so they stand
     /// although the generation fails
     static FAILED_IO: RefCell<Option<Io>> = const { RefCell::new(None) };
@@ -751,7 +801,8 @@ thread_local! {
 
 /// Forgets what an earlier generation in this process ran, flushed and read, which the
 /// rounds of one generation share
-pub fn begin_generation() {
+pub fn begin_generation(private: bool) {
+    GENERATION.set(Generation::new(private));
     FAILED_IO.with(|f| f.borrow_mut().take());
     forget_disk();
 }
@@ -820,11 +871,27 @@ impl<'b> PureBuiltins<'b> {
 #[derive(Clone, Default)]
 pub struct EffectBuiltins(Rc<RefCell<Builtins>>);
 
-impl EffectBuiltins {
-    /// A process cannot observe a staged file without publishing the search early
-    pub fn withhold_processes(&self) {
-        self.0.borrow_mut().effects = Effects::Withhold;
+/// Return the postcondition to its gate on every evaluator exit
+pub(crate) struct PostScope<'a> {
+    builtins: EffectBuiltins,
+    slot: &'a mut Option<PostconditionRun>,
+}
+
+impl Drop for PostScope<'_> {
+    fn drop(&mut self) {
+        *self.slot = self.builtins.0.borrow_mut().post.take();
     }
+}
+
+impl EffectBuiltins {
+    pub(crate) fn enter_post<'a>(&self, slot: &'a mut Option<PostconditionRun>) -> PostScope<'a> {
+        self.0.borrow_mut().post = Some(slot.take().expect("postcondition owner"));
+        PostScope {
+            builtins: self.clone(),
+            slot,
+        }
+    }
+
     pub fn new(config: Config, order: TlcOrder) -> Self {
         Self(Rc::new(RefCell::new(Builtins::new(config, order))))
     }
@@ -1095,6 +1162,7 @@ impl DrawStream {
 /// making them statically unreachable through [`PureBuiltins`].
 #[derive(Default)]
 pub struct Builtins {
+    post: Option<PostconditionRun>,
     config: Config,
     /// Replay record overriding `config.replay` during startup replay
     replay: Option<Record>,
@@ -1672,7 +1740,7 @@ impl Builtins {
     /// Records a line printed before Init stopped with an error, so [`failed_io`] keeps it
     pub fn record_print(&mut self, line: String) {
         self.effect(Effect::Prints);
-        self.io.printed.push(line);
+        self.io.record_line(line);
     }
 
     /// Notes that a startup replay met `what`, which the record does not hold, and gives
@@ -1713,7 +1781,21 @@ impl Builtins {
                 return Err(self.miss(format!("JavaTime in {frame}")).into());
             }
             None => {
-                let secs = std::time::SystemTime::now()
+                let now = if let Some(post) = &mut self.post {
+                    effect_io::now(post.authorize_clock())
+                } else {
+                    GENERATION.with_borrow_mut(|run| match run {
+                        Generation::Live(gate, start) => effect_io::now(
+                            start
+                                .authorize_recorded_clock(gate)
+                                .expect("generator owns startup"),
+                        ),
+                        Generation::Private(ledger) => {
+                            effect_io::now(ledger.authorize_recorded_clock())
+                        }
+                    })
+                };
+                let secs = now
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
@@ -2006,7 +2088,7 @@ impl Builtins {
     fn print(&mut self, line: String, op: &str) {
         self.uncached += 1;
         match self.frames.last_mut() {
-            Some(f) => f.prints.push(line),
+            Some(f) => GENERATION.with_borrow_mut(|run| run.print(&mut f.prints, line)),
             None => self.note(format!(
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
             )),
@@ -2053,11 +2135,12 @@ impl Builtins {
             Nothing,
             File,
         }
-        let at = |this: &mut Self, a: &Path| match this.view(a) {
-            FileWas::Dir => At::Dir,
-            FileWas::Missing if this.made_dir(a) => At::Dir,
-            FileWas::Missing => At::Nothing,
-            FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
+        let at = |this: &mut Self, a: &Path| -> R<At> {
+            Ok(match this.view(a)? {
+                FileWas::Dir => At::Dir,
+                FileWas::Missing => At::Nothing,
+                FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
+            })
         };
         let ancestors: Vec<PathBuf> = p
             .ancestors()
@@ -2067,16 +2150,19 @@ impl Builtins {
             .collect();
         let parent = ancestors.first().cloned();
         for a in &ancestors {
-            match at(self, a) {
+            match at(self, a)? {
                 At::Dir => break,
                 At::Nothing => {}
                 At::File => return Ok(Some(Unwritable::FileOnPath)),
             }
         }
-        if !mkdirs && parent.as_ref().is_some_and(|d| at(self, d) == At::Nothing) {
+        if !mkdirs
+            && let Some(d) = parent
+            && at(self, &d)? == At::Nothing
+        {
             return Ok(Some(Unwritable::MissingParent));
         }
-        Ok((self.view(&p) == FileWas::Dir).then_some(Unwritable::DirAtPath))
+        Ok((self.view(&p)? == FileWas::Dir).then_some(Unwritable::DirAtPath))
     }
 
     /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it
@@ -3019,12 +3105,9 @@ impl Builtins {
                 | "IOUtils!IOExecTemplate"
                 | "IOUtils!IOEnvExecTemplate",
                 _,
-            ) if !self.in_assume() => {
+            ) if !self.process_frame() => {
                 let short = op.split_once('!').map_or(op, |(_, s)| s);
-                Err(per_state(
-                    short,
-                    "a process TLC runs each time it evaluates the call, which the generator does only in an ASSUME",
-                ).into())
+                Err(Self::process_refusal(short))
             }
             (
                 "IOUtils!IOEnv"
@@ -3412,7 +3495,7 @@ impl Builtins {
                         cur = self.canonical(&cur).ok_or_else(missing)?;
                     } else {
                         let on_disk = self.on_disk(&cur);
-                        if !self.made_dir(&on_disk) {
+                        if !self.made_dir(&on_disk)? {
                             return Err(missing());
                         }
                     }
@@ -3451,14 +3534,48 @@ impl Builtins {
         }
     }
 
+    fn disk(&mut self) -> (DiskProbes<'_>, impl Iterator<Item = file::Write<'_>>) {
+        let from = self
+            .last_run
+            .map_or(0, |l| l.writes)
+            .max(self.startup_writes);
+        let probes = DiskProbes {
+            live: self.mode.after_startup(),
+            count: self.last_run.map_or(0, |l| l.count),
+            replay: self.replay.as_ref(),
+            recorded: &mut self.io.probed,
+        };
+        (probes, self.io.writes.iter().skip(from).map(Write::pending))
+    }
+
+    fn probe(&mut self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
+        self.disk().0.probe(kind, p, live)
+    }
+}
+
+struct DiskProbes<'a> {
+    live: bool,
+    count: usize,
+    replay: Option<&'a Record>,
+    recorded: &'a mut Probed,
+}
+
+impl DiskProbes<'_> {
+    fn identity(&mut self, p: &Path) -> file::Identity {
+        match self.probe("identity", p, || Probe::Identity(file::Identity::lookup(p))) {
+            Probe::Identity(identity) => identity,
+            _ => file::Identity::Unknown,
+        }
+    }
+
     /// What looking up `kind` of `p` found, as the record replayed holds it, as an earlier
     /// round of this generation found it, or as the disk answers now: after the same process
     /// the answer is the same, though a later process may have changed the disk since
     fn probe(&mut self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
-        if self.mode.after_startup() {
+        if self.live {
             return live();
         }
-        let count = self.last_run.map_or(0, |l| l.count);
+        let count = self.count;
         let key = format!("{count}:{kind}:{}", p.display());
         let found = self
             .replay
@@ -3467,10 +3584,12 @@ impl Builtins {
             .or_else(|| PROBED.with(|s| s.borrow().get(&key).cloned()))
             .unwrap_or_else(live);
         PROBED.with(|s| s.borrow_mut().insert(key.clone(), found.clone()));
-        self.io.probed.insert(key, found.clone());
+        self.recorded.insert(key, found.clone());
         found
     }
+}
 
+impl Builtins {
     /// Where `p` leads, if it exists
     fn canonical(&mut self, p: &Path) -> Option<PathBuf> {
         match self.probe("canonical", p, || Probe::Canonical(p.canonicalize().ok())) {
@@ -3503,9 +3622,7 @@ impl Builtins {
     /// Whether this user may not open file `p` to write, which Java fails on
     fn write_denied(&mut self, p: &Path) -> bool {
         let live = || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(p)
+            effect_io::probe_write(p)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
         };
         match self.probe("denied", p, || Probe::Denied(live())) {
@@ -3514,12 +3631,14 @@ impl Builtins {
         }
     }
 
-    /// Whether a recorded write that makes its directories makes `dir`
-    fn made_dir(&self, dir: &Path) -> bool {
-        self.io
-            .writes
-            .iter()
-            .any(|w| w.mkdir && w.path != dir && w.path.starts_with(dir))
+    fn made_dir(&mut self, dir: &Path) -> R<bool> {
+        let (mut probes, writes) = self.disk();
+        for w in writes {
+            if w.creates_directory(dir, &mut |p| probes.identity(p))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Records a file write, which the generator performs once the model is generated:
@@ -3538,14 +3657,14 @@ impl Builtins {
             && let Some(dir) = p.parent()
             && !dir.as_os_str().is_empty()
             && !self.is_dir(dir)
-            && !self.made_dir(dir)
+            && !self.made_dir(dir)?
         {
             return Err(eval_error(format!(
                 "{op}: {}: no such directory",
                 p.display()
             )));
         }
-        if self.view(&p) == FileWas::Dir {
+        if self.view(&p)? == FileWas::Dir {
             return Err(eval_error(format!("{op}: {}: is a directory", p.display())));
         }
         self.effect(Effect::Writes(p.display().to_string()));
@@ -3588,29 +3707,10 @@ impl Builtins {
     }
 
     /// What file `p` holds as this round's writes and processes leave it
-    fn view(&mut self, p: &Path) -> FileWas {
+    fn view(&mut self, p: &Path) -> R<FileWas> {
         let base = self.base(p);
-        let from = self
-            .last_run
-            .map_or(0, |l| l.writes)
-            .max(self.startup_writes);
-        let writes: Vec<&Write> = self.io.writes[from..]
-            .iter()
-            .filter(|w| w.path == p)
-            .collect();
-        let full = writes.iter().rposition(|w| !w.append);
-        let mut bytes = match (full, base) {
-            (Some(i), _) => writes[i].data.clone(),
-            (None, FileWas::Bytes(b)) => b,
-            (None, was @ (FileWas::Dir | FileWas::Unreadable(_))) => return was,
-            (None, FileWas::Missing) if writes.is_empty() => return FileWas::Missing,
-            // an append creates the file
-            (None, FileWas::Missing) => Vec::new(),
-        };
-        for w in &writes[full.map_or(0, |i| i + 1)..] {
-            bytes.extend_from_slice(&w.data);
-        }
-        FileWas::Bytes(bytes)
+        let (mut probes, writes) = self.disk();
+        base.overlay(p, writes, |path| probes.identity(path))
     }
 
     /// The text of a file, as the writes recorded so far leave it
@@ -3632,7 +3732,7 @@ impl Builtins {
             return Err(special_refusal(&p, op).into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        match self.view(&p) {
+        match self.view(&p)? {
             FileWas::Bytes(b) => Ok(b),
             FileWas::Missing => Err(eval_error(format!(
                 "{op}: {}: No such file or directory (os error 2)",
@@ -3648,8 +3748,8 @@ impl Builtins {
 
     /// Whether file `p` exists as this round's writes and processes leave it, a directory
     /// or a file that cannot be read included
-    fn exists(&mut self, p: &Path) -> bool {
-        self.view(p) != FileWas::Missing
+    fn exists(&mut self, p: &Path) -> R<bool> {
+        Ok(self.view(p)? != FileWas::Missing)
     }
 
     /// FromCBOR: the value a sequence of bytes encodes
@@ -3704,7 +3804,7 @@ impl Builtins {
     fn cbor_deserialize(&mut self, path: &str) -> R<CV> {
         let op = format!("CBORDeserialize could not read {path}");
         let p = self.path(path, "CBORDeserialize")?;
-        if !self.exists(&p) {
+        if !self.exists(&p)? {
             self.effect(Effect::Reads(p.display().to_string()));
             return Err(eval_error(format!("{op}: the file does not exist.")));
         }
@@ -3712,7 +3812,7 @@ impl Builtins {
             return Err(special_refusal(&p, "CBORDeserialize").into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        let bytes = match self.view(&p) {
+        let bytes = match self.view(&p)? {
             FileWas::Bytes(b) => b,
             FileWas::Dir => {
                 return Err(eval_error(format!(
@@ -3839,7 +3939,7 @@ impl Builtins {
     /// does not exist
     fn read_if_exists(&mut self, path: &str, op: &str) -> R<Option<String>> {
         let p = self.path(path, op)?;
-        if !self.exists(&p) {
+        if !self.exists(&p)? {
             self.effect(Effect::Reads(p.display().to_string()));
             return Ok(None);
         }
@@ -3899,16 +3999,24 @@ impl Builtins {
         }))
     }
 
+    fn process_frame(&self) -> bool {
+        self.in_assume() || (self.in_post() && self.post.is_some())
+    }
+
+    fn process_refusal(op: &str) -> crate::cv::Fault {
+        per_state(
+            op,
+            "a process TLC runs each time it evaluates the call, which requires an ASSUME or a live POSTCONDITION",
+        ).into()
+    }
+
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted
     /// with `params` as Java's `String.format` does for the template operators, in the I/O
     /// directory with the environment plus `env`, and gives its exit value and output. TLC
-    /// runs it each time it evaluates the call, which the generator does only in an ASSUME
+    /// runs it each time it evaluates the call
     fn exec(&mut self, op: &'static str, env: Option<&CV>, cmd: &CV, params: Option<&CV>) -> R<CV> {
-        if !self.in_assume() {
-            return Err(per_state(
-                op,
-                "a process TLC runs each time it evaluates the call, which the generator does only in an ASSUME",
-            ).into());
+        if !self.process_frame() {
+            return Err(Self::process_refusal(op));
         }
         let strings = |v: &CV, what: &str| -> R<Vec<String>> {
             let CV::Tup(xs) = v else {
@@ -3986,8 +4094,24 @@ impl Builtins {
                 .into());
             }
             None => {
-                self.flush_writes()?;
-                let r = self.run_process(op, &argv, &vars)?;
+                let r = if let Some(post) = &mut self.post {
+                    if self.io.writes.len() > self.startup_writes {
+                        crate::meta::withheld();
+                        return Err("a process cannot observe unpublished writes".into());
+                    }
+                    let permit = post.authorize_process().map_err(|e| {
+                        crate::meta::withheld();
+                        e.to_string()
+                    })?;
+                    Self::run_process(&self.config, permit, op, &argv, &vars)?
+                } else {
+                    self.flush_writes()?;
+                    GENERATION.with_borrow_mut(|run| {
+                        let (gate, start) = run.live()?;
+                        let permit = gate.authorize_process(start).map_err(|e| e.to_string())?;
+                        Self::run_process(&self.config, permit, op, &argv, &vars)
+                    })?
+                };
                 if !self.mode.after_startup() {
                     RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
                 }
@@ -4045,21 +4169,31 @@ impl Builtins {
         })
     }
 
-    fn run_process(&self, op: &str, argv: &[String], vars: &[(String, String)]) -> R<Ran> {
-        let mut c = std::process::Command::new(&argv[0]);
-        c.args(&argv[1..])
-            .current_dir(&self.config.io_dir)
-            .stdin(std::process::Stdio::null());
-        // the caller's environment, as TLC's process sees it, then the call's own variables
-        for (k, v) in &self.config.env {
-            match v {
-                Some(v) => c.env(k, v),
-                None => c.env_remove(k),
-            };
-        }
-        c.envs(vars.iter().map(|(k, v)| (k, v)));
-        let out = crate::run_external_command(&mut c)
-            .map_err(|e| eval_error(format!("{op}: Cannot run program \"{}\": {e}", argv[0])))?;
+    fn run_process(
+        config: &Config,
+        permit: ProcessPermit<'_>,
+        op: &str,
+        argv: &[String],
+        vars: &[(String, String)],
+    ) -> R<Ran> {
+        let args: Vec<_> = argv[1..].iter().map(Into::into).collect();
+        let env: Vec<_> = config
+            .env
+            .iter()
+            .map(|(k, v)| (k.into(), v.as_ref().map(Into::into)))
+            .chain(vars.iter().map(|(k, v)| (k.into(), Some(v.into()))))
+            .collect();
+        let out = effect_io::process_with(
+            permit,
+            effect_io::Process {
+                program: argv[0].as_ref(),
+                args: &args,
+                cwd: Some(&config.io_dir),
+                env: &env,
+            },
+            crate::run_external_command,
+        )
+        .map_err(|e| eval_error(format!("{op}: Cannot run program \"{}\": {e}", argv[0])))?;
         Ok((
             exit_value(&out.status),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -4156,7 +4290,7 @@ impl Builtins {
             return Err(special_refusal(&p, "Serialize").into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        let was = self.view(&p);
+        let was = self.view(&p)?;
         let is_dir = was == FileWas::Dir;
         // Java writes bytes without decoding what was there, so any bytes may be replaced;
         // it reads none, so a file it may write but not read takes a write that replaces or
@@ -4183,9 +4317,10 @@ impl Builtins {
                 ).into());
             }
         };
-        let missing_dir = p
-            .parent()
-            .is_some_and(|d| !d.as_os_str().is_empty() && !self.is_dir(d) && !self.made_dir(d));
+        let missing_dir = match p.parent() {
+            Some(d) => !d.as_os_str().is_empty() && !self.is_dir(d) && !self.made_dir(d)?,
+            None => false,
+        };
         match &prior {
             None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
                 return failed(self, format!("java.nio.file.NoSuchFileException: {path}"));
@@ -4259,7 +4394,10 @@ impl Builtins {
             return Some(Err(special_refusal(&p, "Deserialize").into()));
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        let viewed = self.view(&p);
+        let viewed = match self.view(&p) {
+            Ok(was) => was,
+            Err(e) => return Some(Err(e)),
+        };
         Some(Ok(match viewed {
             FileWas::Missing => failed(self, format!("java.nio.file.NoSuchFileException: {path}")),
             FileWas::Dir => failed(self, "java.io.IOException: Is a directory".into()),
@@ -6354,6 +6492,54 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_missing_ticket_blocks_the_entire_batch_and_its_output() {
+        use warpspec_abi::effect_gate::{
+            EffectGateError, Finalizers, LiveExecutionPhase, LiveOwner, RunEnding, StartupOutcome,
+        };
+
+        let mut gate = EffectGate::new(AfterSearch::Reevaluates).unwrap();
+        let owner = gate.grant_live(FirstOwner::Compiled).unwrap().authority;
+        gate.commit_startup(&owner, StartupOutcome::Evaluated)
+            .unwrap();
+        gate.finish(owner, RunEnding::Verdict(Finalizers::Follow))
+            .unwrap();
+        let mut post = gate.run_postcondition().unwrap();
+        let mut pending = FinalizerWrites::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/result");
+        let mut io = Io {
+            printed: vec!["done".into()],
+            writes: vec![Write {
+                path,
+                data: vec![1],
+                append: false,
+                mkdir: true,
+            }],
+            ..Io::default()
+        };
+        io.stage_post(&mut post, &mut pending, 0).unwrap();
+        let _missing = post.authorize_write().unwrap();
+        assert_eq!(
+            post.authorize_process().unwrap_err(),
+            EffectGateError::DeferredWritePending
+        );
+        gate.finish_postcondition(post).unwrap();
+        assert_eq!(gate.search().prints().get(), 1);
+        assert_eq!(gate.search().world_effects().get(), 2);
+        let mut files = StartupFiles::default();
+        assert!(pending.publish(&mut gate, &mut files).is_err());
+        assert!(files.record().is_none());
+        assert!(!dir.path().join("new").exists());
+        assert_eq!(
+            gate.live(),
+            LiveExecutionPhase::Stopped {
+                owner: LiveOwner::Compiled
+            }
+        );
+        assert_eq!(gate.publish_output(), Err(EffectGateError::RunStopped));
+    }
+
     /// A relative path resolves against the I/O directory's absolute form, so `..` from the
     /// default `.` names a file beside the working directory
     #[test]
@@ -7156,18 +7342,66 @@ mod tests {
     }
 }
 
-/// Writes produced while evaluating a finished search
+#[derive(Debug)]
+struct ReservedWrite {
+    ticket: PendingWrite,
+    write: Write,
+}
+
+impl AsRef<PendingWrite> for ReservedWrite {
+    fn as_ref(&self) -> &PendingWrite {
+        &self.ticket
+    }
+}
+
+/// Ordered search, trace and postcondition writes for one verdict
 #[derive(Debug, Default)]
-pub struct FinalizerWrites(pub(crate) Vec<Write>);
+pub struct FinalizerWrites(Vec<ReservedWrite>);
 
 impl FinalizerWrites {
     /// Files that publication will change, in evaluation order
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.0.iter().map(|w| w.path.as_path())
+        self.0.iter().map(|w| w.write.path.as_path())
     }
 
-    /// Publishes only the finalizers of the accepted verdict
-    pub fn commit(self, _permit: &warpspec_abi::effect_gate::PublishOutput) -> Result<(), String> {
-        apply_writes(&self.0, &mut Snapshot::new()).map_err(|e| e.to_string())
+    /// Transfer an ordered interpreter write with its search reservation
+    pub fn stage_search(
+        &mut self,
+        ticket: PendingWrite,
+        path: PathBuf,
+        data: Vec<u8>,
+        append: bool,
+    ) {
+        self.push(
+            ticket,
+            Write {
+                path,
+                data,
+                append,
+                mkdir: !append,
+            },
+        );
+    }
+
+    pub(crate) fn push(&mut self, ticket: PendingWrite, write: Write) {
+        self.0.push(ReservedWrite { ticket, write });
+    }
+
+    pub(crate) fn overlay(&self, io: &mut Io) {
+        io.writes.extend(self.0.iter().map(|w| w.write.clone()));
+    }
+
+    /// Verify all tickets before reading snapshots, creating directories or writing bytes
+    pub fn publish(
+        self,
+        gate: &mut EffectGate,
+        files: &mut StartupFiles,
+    ) -> Result<PublishOutput, String> {
+        gate.verify_writes(&self.0)
+            .map_err(|e| e.to_string())?
+            .commit(|permit, entry| {
+                files.before_write(&entry.write.path);
+                entry.write.apply(permit).map_err(|e| e.to_string())
+            })
     }
 }

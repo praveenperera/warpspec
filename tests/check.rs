@@ -14512,7 +14512,7 @@ fn community_io_and_visualization_match_tlc() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(
         stdout(&out).contains(
-            "IOUtils!IOExec is implemented by TLC in Java, and runs a process, which the generator does only in an ASSUME, on constant arguments"
+            "IOUtils!IOExec is implemented by TLC in Java, and runs a process, which requires an ASSUME or a live POSTCONDITION with constant arguments"
         ),
         "{}",
         stdout(&out)

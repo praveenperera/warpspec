@@ -1366,7 +1366,7 @@ fn after_search(
         && !unresolved(verdict)
         && draft.view_error.is_none()
     {
-        let mut post = gate.run_postcondition().map_err(refused)?;
+        let mut post = Some(gate.run_postcondition().map_err(refused)?);
         let result = crate::postcondition::apply_finalizers(
             &mut post,
             &opts.diagnostics,
@@ -1376,7 +1376,7 @@ fn after_search(
             draft,
             verdict,
         );
-        gate.finish_postcondition(post)
+        gate.finish_postcondition(post.ok_or_else(|| refused("missing postcondition owner"))?)
             .map_err(|r| refused(r.error))?;
         result?;
     }
@@ -1838,11 +1838,13 @@ fn run_ready(
             .map_err(|e| Stop::new(StopKind::Runner, format!("write -simulate file: {e:#}")))?;
         }
     }
-    effects.lock().search_prints(&parsed.prints)?;
-    effects.lock().search_prints(&parsed.stack_prints)?;
-    report.prints.extend(parsed.prints);
+    effects
+        .lock()
+        .search_prints(&mut report.prints, parsed.prints)?;
     report.diagnostic_lines = parsed.stack_prints.len();
-    report.prints.extend(parsed.stack_prints);
+    effects
+        .lock()
+        .search_prints(&mut report.prints, parsed.stack_prints)?;
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
     report.verification_trace = parsed.verification_trace;

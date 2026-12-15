@@ -3450,7 +3450,7 @@ pub(crate) fn too_large(bytes: usize, limit: usize, live: bool) -> String {
 pub(crate) fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
     // a process may already have flushed earlier writes when a variant operation fails
     // both representations must replay the same startup reads, writes and process results
-    const_eval::begin_generation();
+    const_eval::begin_generation(args.no_effects);
     ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
     let first = generate_interned(args);
     if first.is_ok() || ty::NULLABLE_RECORDS.get() != ty::Nullable::Used {

@@ -493,7 +493,7 @@ fn refusal_reason(op: &str) -> &'static str {
         | "IOUtils!IOEnvExec"
         | "IOUtils!IOExecTemplate"
         | "IOUtils!IOEnvExecTemplate" => {
-            "and runs a process, which the generator does only in an ASSUME, on constant arguments"
+            "and runs a process, which requires an ASSUME or a live POSTCONDITION with constant arguments"
         }
         "IOUtils!Serialize" | "IOUtils!Deserialize" => {
             "and the generator computes it only in the TXT format with a string payload, a UTF-8 or ASCII charset and a file that encodes in it, on constant arguments"

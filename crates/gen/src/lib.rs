@@ -753,6 +753,12 @@ fn eval_alias(
         &req,
         const_eval::ReplayPurpose::Evaluate,
     )?;
+    let mut io = g.builtins.take_io();
+    if let Some((_, pending)) = &replay {
+        pending.overlay(&mut io);
+    }
+    let prior = io.writes.len();
+    g.builtins.replace_io(io);
     // the states list every set, so the ALIAS reads each variable as the model read it
     alias::hold_stored_sets(&g, &req)?;
     // TLC's -view prints each state through the cfg's VIEW instead
@@ -857,15 +863,12 @@ fn eval_alias(
     }
     let io = g.builtins.take_io();
     if let Some((replay, pending)) = replay {
-        for _ in &io.writes {
-            let _ = replay
-                .emit(warpspec_abi::effect_gate::ExternalEffect::FILE_WRITE)
-                .map_err(|e| {
-                    crate::meta::withheld();
-                    eyre!(e)
-                })?;
+        for write in io.writes.into_iter().skip(prior) {
+            let ticket = replay
+                .authorize_write()
+                .inspect_err(|_| crate::meta::withheld())?;
+            pending.push(ticket, write);
         }
-        pending.0.extend(io.writes);
     }
     std::fs::write(
         &args.out,
@@ -1141,21 +1144,9 @@ pub enum Finalizer<'a> {
     ),
     /// Evaluation after the search and trace
     Post(
-        &'a mut warpspec_abi::effect_gate::PostconditionRun,
+        &'a mut Option<warpspec_abi::effect_gate::PostconditionRun>,
         &'a mut FinalizerWrites,
-        &'a [PriorWrite<'a>],
     ),
-}
-
-/// A state write visible to postconditions before publication
-#[derive(Debug)]
-pub struct PriorWrite<'a> {
-    /// Resolved destination
-    pub path: &'a Path,
-    /// Bytes in evaluation order
-    pub data: &'a [u8],
-    /// CSV appends while JSON and CBOR replace the file
-    pub append: bool,
 }
 
 /// Runs a finalizer under the gate that owns this check
@@ -1325,12 +1316,13 @@ fn dispatch_on_worker(mut args: Args, post: Option<Finalizer<'_>>) -> Result<()>
     // the same check for a generation and each evaluation after the check, so none of them
     // writes over what it reads, its --io-replay record or imported modules included
     refuse_shared_outputs(&args)?;
+    const_eval::begin_generation(args.no_effects || post.is_some());
     if let Some(input) = &args.explain_error {
         return explain::explain_error(&args, input);
     }
     if let Some(input) = &args.eval_postcondition {
         let post = match post {
-            Some(Finalizer::Post(run, writes, prior)) => Some((run, writes, prior)),
+            Some(Finalizer::Post(run, writes)) => Some((run, writes)),
             None => None,
             _ => bail!("expected postcondition authority"),
         };

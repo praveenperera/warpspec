@@ -1,6 +1,6 @@
 //! The standard modules' operators, evaluated natively as TLC's Java does
 
-use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect};
+use warpspec_abi::effect_gate::EffectEvent;
 use warpspec_value::LazySet;
 use warpspec_value::draw::DrawCall;
 use warpspec_value::integer::{Division, power};
@@ -640,10 +640,7 @@ impl<'p> Machine<'p> {
                         Err(f) => Err(f),
                     }
                 };
-                self.observe(EffectEvent::External(ExternalEffect::Print))?;
-                self.prints
-                    .borrow_mut()
-                    .push(vec![fmt_val(&out)?, fmt_val(&v)?]);
+                self.print_line(vec![fmt_val(&out)?, fmt_val(&v)?])?;
                 Ok(v)
             }
             Bi::PrintT => {
@@ -666,8 +663,7 @@ impl<'p> Machine<'p> {
                     ) => return Err(Fault::eval(m)),
                     Err(f) => return Err(f),
                 };
-                self.observe(EffectEvent::External(ExternalEffect::Print))?;
-                self.prints.borrow_mut().push(vec![rendered]);
+                self.print_line(vec![rendered])?;
                 Ok(Value::TRUE)
             }
             Bi::Assert => {

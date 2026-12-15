@@ -1722,7 +1722,7 @@ fn assume_file_operators_write_once_and_read_their_writes() {
     let before = report.io.apply().unwrap();
     assert_eq!(
         before.files.get(&out),
-        Some(&crate::const_eval::FileWas::Missing)
+        Some(&warpspec_value::file::FileWas::Missing)
     );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
     assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
@@ -2057,7 +2057,7 @@ fn draws_registers_and_paths_follow_tlc() {
     let before = report.io.apply().expect("the write goes ahead");
     assert_eq!(
         before.files.get(&bin),
-        Some(&crate::const_eval::FileWas::Bytes(vec![0xff, 0xfe]))
+        Some(&warpspec_value::file::FileWas::Bytes(vec![0xff, 0xfe]))
     );
     assert_eq!(std::fs::read_to_string(&bin).unwrap(), "[1]");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2091,7 +2091,7 @@ fn a_replayed_run_reads_what_the_first_run_read() {
         ];
         argv.extend(extra.iter().map(|s| s.to_string()));
         let args = Args::parse_from(argv);
-        crate::const_eval::begin_generation();
+        crate::const_eval::begin_generation(false);
         compile(
             &args,
             &BTreeMap::new(),

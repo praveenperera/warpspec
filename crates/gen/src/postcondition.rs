@@ -193,10 +193,9 @@ pub(crate) fn replay_startup<'a>(
 pub fn evaluate(
     args: &crate::Args,
     input: &Path,
-    post: Option<(
-        &mut warpspec_abi::effect_gate::PostconditionRun,
+    mut post: Option<(
+        &mut Option<warpspec_abi::effect_gate::PostconditionRun>,
         &mut crate::FinalizerWrites,
-        &[crate::PriorWrite<'_>],
     )>,
 ) -> Result<()> {
     let Front {
@@ -286,19 +285,11 @@ pub fn evaluate(
         const_eval::ReplayPurpose::Evaluate,
     )?;
     let mut io = g.builtins.take_io();
-    if let Some((_, writes, states)) = &post {
-        io.writes.extend(states.iter().map(|w| const_eval::Write {
-            path: w.path.to_owned(),
-            data: w.data.to_vec(),
-            append: w.append,
-            mkdir: !w.append,
-        }));
-        io.writes.extend_from_slice(&writes.0);
-    }
+    let post_scope = post.as_mut().map(|(slot, writes)| {
+        writes.overlay(&mut io);
+        g.builtins.enter_post(slot)
+    });
     let prior = io.writes.len();
-    if prior != 0 {
-        g.builtins.withhold_processes();
-    }
     g.builtins.replace_io(io);
     // the witness log's states list every set, so each variable is read as the model read it
     crate::alias::hold_stored_sets(&g, &req)?;
@@ -494,13 +485,20 @@ pub fn evaluate(
     }
 
     let mut io = g.builtins.take_io();
-    io.printed.extend(printed_counts);
+    drop(post_scope);
+    if let Some(line) = printed_counts {
+        io.record_line(line);
+    }
     if refused || crate::meta::has_withheld() {
         io.printed.clear();
         dumped.clear();
     } else if !args.no_effects {
         match post {
-            Some((post, writes, _)) => io.stage_post(post, writes, prior),
+            Some((post, writes)) => io.stage_post(
+                post.as_mut().expect("returned postcondition"),
+                writes,
+                prior,
+            )?,
             None => {
                 io.apply().map_err(|m| eyre!(m))?;
             }

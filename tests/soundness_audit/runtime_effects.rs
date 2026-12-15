@@ -341,7 +341,7 @@ Inv == x < 5
 }
 
 #[test]
-fn never_read_past_a_pending_write() {
+fn an_invariant_reads_the_pending_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("state.json");
     fs::write(&file, "[9]").unwrap();
@@ -364,9 +364,17 @@ Inv == JsonDeserialize("{0}") = <<x>>
     );
     for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        assert_eq!(code, Some(1), "{v}");
-        assert_eq!(v["result"], "stopped");
-        assert_eq!(fs::read(&file).unwrap(), b"[9]");
+        if matches!(backend, AUTO_COLD | "interp") {
+            assert_eq!(code, Some(0), "{v}");
+            assert_eq!(counts(&v), (1, 2, 1));
+            assert!(v["trace"].is_null());
+            assert_eq!(fs::read(&file).unwrap(), b"[0]");
+            fs::write(&file, "[9]").unwrap();
+        } else {
+            assert_eq!(code, Some(1), "{v}");
+            assert_eq!(v["result"], "stopped");
+            assert_eq!(fs::read(&file).unwrap(), b"[9]");
+        }
     }
 }
 
