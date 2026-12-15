@@ -59,7 +59,7 @@ pub fn refusal(
             )
             .refused()
             .expect("compact refuses liveness");
-            Err(Stop::new(StopKind::Usage, why).with_hint(
+            Err(Stop::new(StopKind::Usage, why).classified(warpspec_abi::wire::StopDisposition::Unsupported).with_hint(
                 "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
             ))
         }

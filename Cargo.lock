@@ -1496,7 +1496,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "warpspec-abi",
  "warpspec-cachefile",
  "warpspec-gen",
  "warpspec-gpu",

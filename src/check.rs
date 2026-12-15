@@ -2995,9 +2995,7 @@ fn zero_unavailable(opts: &CheckOptions, why: String) -> Stop {
         CpuBackendChoice::Jit => StopKind::Build,
         _ => StopKind::Generation,
     };
-    Stop::new(kind, why)
-        .classified(warpspec_abi::wire::StopDisposition::Unsupported)
-        .with_hint(RUSTC_OPT_IN)
+    Stop::new(kind, why).with_hint(RUSTC_OPT_IN)
 }
 
 /// How to check a model the zero-rustc backend cannot run, which only an explicit choice of
@@ -3160,7 +3158,12 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
         } else {
             format!("drop {flag}, or the cfg's _POSSIBLE section")
         };
-        return Err(Stop::new(StopKind::Usage, why).with_hint(hint));
+        let stop = Stop::new(StopKind::Usage, why).with_hint(hint);
+        return Err(if flags {
+            stop
+        } else {
+            stop.classified(warpspec_abi::wire::StopDisposition::Unsupported)
+        });
     }
     let extra = [
         (
@@ -3187,6 +3190,7 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
                 "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, which does not combine with {flag}"
             ),
         )
+        .classified(warpspec_abi::wire::StopDisposition::Unsupported)
         .with_hint(format!("drop {flag}, or the cfg's _POSSIBLE section"))),
         (None, _) => Ok(()),
     }

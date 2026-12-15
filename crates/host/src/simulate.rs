@@ -303,9 +303,9 @@ impl Draw {
                 "Next's actions print or set registers from the state at level {level}, and which of them TLC evaluates depends on its own random draws"
             ),
         };
-        color_eyre::eyre::eyre!(
+        crate::HostStop::unsupported(format!(
             "warpspec does not reproduce the draws of TLC's simulator for -seed: {why}; run without -seed for warpspec's own random walk"
-        )
+        )).into()
     }
 }
 

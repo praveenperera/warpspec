@@ -566,7 +566,7 @@ impl ReportError {
                 Stopped::InitEncoding
             }
             (
-                Some(StopKind::Build | StopKind::Generation | StopKind::Runner | StopKind::Usage),
+                Some(StopKind::Generation | StopKind::Runner | StopKind::Usage),
                 Some(StopDisposition::Unsupported),
             ) => Stopped::Unsupported,
             (Some(StopKind::Generation | StopKind::Runner), Some(StopDisposition::Unsettled)) => {
@@ -1109,13 +1109,7 @@ mod tests {
             r#"{"result":"stopped","exit_code":1,"error":{"kind":"build","reason":"unsupported"}}"#,
             Some(1),
         );
-        assert!(matches!(
-            build,
-            Outcome::Refused {
-                reason: Refusal::Unsupported,
-                ..
-            }
-        ));
+        assert!(matches!(build, Outcome::Fault {kind, ..} if kind == "build"));
         let untyped = Outcome::from_report(
             r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","message":"Invariant Quit reached an unsupported runtime effect. The search stopped without a verdict."}}"#,
             Some(1),

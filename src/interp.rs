@@ -439,6 +439,7 @@ pub(crate) fn before(
                 StopKind::Usage,
                 format!("--cpu-backend interp does not support {flag}"),
             )
+            .classified(warpspec_abi::wire::StopDisposition::Unsupported)
             .with_hint("use --cpu-backend auto or jit")),
             false => Ok(None),
         };
@@ -1719,6 +1720,7 @@ fn run(
                         opts.trace_limit.unwrap_or_default()
                     ),
                 )
+                .classified(warpspec_abi::wire::StopDisposition::Unsettled)
                 .with_hint("raise --trace-limit, or pass --no-trace"));
             }
             Settled::Stopped(at) => {

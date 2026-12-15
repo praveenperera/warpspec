@@ -773,6 +773,7 @@ pub(crate) enum Step {
 /// A run's checkpointing: where it saves, when, and the checkpoint it resumed from
 pub(crate) struct Session {
     dir: PathBuf,
+    report_dir: NonEmpty,
     interval: Duration,
     last: Instant,
     started: Instant,
@@ -790,7 +791,7 @@ pub(crate) struct Session {
     intern: Option<InternHooks>,
     resume: Option<Loaded>,
     /// `--recover`'s directory and depth, for the report
-    resumed: Option<(PathBuf, u64)>,
+    resumed: Option<(NonEmpty, u64)>,
     prior_s: f64,
     /// The data directory `dir/manifest.json` names, which no save may touch
     committed: Option<String>,
@@ -966,7 +967,7 @@ fn try_lock(f: &File) -> std::io::Result<bool> {
     }
 }
 
-use warpspec_abi::wire::{Arena, CheckpointManifest, CheckpointTotals};
+use warpspec_abi::wire::{Arena, CheckpointManifest, CheckpointTotals, NonEmpty};
 
 /// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files.
 /// Returns whether `totals.init` was absent (a checkpoint written before `init` was recorded),
@@ -1087,14 +1088,17 @@ impl Session {
     /// run checks deadlock, which must match the run that saved the checkpoint
     pub(crate) fn open<P: Spec>(args: &CheckpointArgs, mode: Mode, deadlock: bool) -> Result<Option<Self>> {
         args.validate()?;
-        if !args.active() {
+        let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
-        }
+        };
+        // refuse unreportable paths before creating or locking either directory
+        let path = |d: &Path| NonEmpty::try_from(d.display().to_string()).map_err(|_| eyre!("checkpoint directory cannot be blank"));
+        let report_dir = path(&dir)?;
+        let recovered_from = args.recover.as_deref().map(path).transpose()?;
 
         // a signal from here on pauses at the first level boundary rather than ending the run
         install_handlers();
         let id = identity::<P>(deadlock);
-        let dir = args.checkpoint.clone().or_else(|| args.recover.clone()).expect("active");
         let flag = if args.checkpoint.is_some() { "--checkpoint" } else { "--recover" };
         // the locks come first, so no other run saves into a checkpoint while this one reads it
         let mut locks = vec![lock(&dir, flag)?];
@@ -1137,6 +1141,7 @@ impl Session {
         };
         Ok(Some(Self {
             dir,
+            report_dir,
             interval: Duration::from_secs(args.checkpoint_interval.unwrap_or(DEFAULT_INTERVAL)),
             last: now,
             started: now,
@@ -1149,7 +1154,7 @@ impl Session {
             identity: id,
             words: P::words(),
             intern,
-            resumed: resume.as_ref().map(|l| (l.from.clone(), l.tot.depth)),
+            resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
             resume,
             committed,
@@ -1270,11 +1275,10 @@ impl Session {
     /// Adds the checkpointing report to a run's summary, marking it paused when it stopped at
     /// a boundary
     pub(crate) fn report(&self, mut out: Value, paused: bool) -> Value {
-        let path = |d: &Path| d.display().to_string().try_into().expect("checkpoint directory");
         warpspec_abi::wire::CheckpointReport {
-            dir: path(&self.dir), saves: Some(self.saves), save_s: Some(self.save_s),
+            dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
             depth: self.saved_depth, mode: Some(self.mode.name().into()),
-            recovered_from: self.resumed.as_ref().map(|(d, _)| path(d)),
+            recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
         }.attach(&mut out, paused);
@@ -1510,6 +1514,19 @@ pub(crate) fn reported(ck: Option<Session>, out: Value, paused: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(warpspec_repo_models)]
+    #[test]
+    fn blank_checkpoint_paths_fail_before_locking() {
+        type P = crate::generated::trace_diehard::Params;
+        for args in [
+            CheckpointArgs { checkpoint: Some(PathBuf::new()), ..Default::default() },
+            CheckpointArgs { recover: Some(PathBuf::from("   ")), ..Default::default() },
+        ] {
+            let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("blank path");
+            assert_eq!(err.to_string(), "checkpoint directory cannot be blank");
+        }
+    }
 
     #[test]
     fn a_forwarded_invariant_preserves_the_whole_saved_check() {

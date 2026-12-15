@@ -163,22 +163,22 @@ impl ViolationKind {
 
     /// Decodes a trace target without allocating
     pub fn from_wire(name: &str) -> Option<Self> {
-        [
-            Self::Invariant,
-            Self::InvariantEvaluation,
-            Self::InvariantOverflow,
-            Self::Deadlock,
-            Self::Action,
-            Self::Initial,
-            Self::ActionError,
-            Self::AtomError,
-            Self::Assert,
-            Self::Encoding,
-            Self::Evaluation,
-        ]
-        .into_iter()
-        .find(|k| k.as_wire() == name)
+        Self::ALL.into_iter().find(|k| k.as_wire() == name)
     }
+
+    pub(crate) const ALL: [Self; 11] = [
+        Self::Invariant,
+        Self::InvariantEvaluation,
+        Self::InvariantOverflow,
+        Self::Deadlock,
+        Self::Action,
+        Self::Initial,
+        Self::ActionError,
+        Self::AtomError,
+        Self::Assert,
+        Self::Encoding,
+        Self::Evaluation,
+    ];
 }
 
 /// Which check stage raised a fault.

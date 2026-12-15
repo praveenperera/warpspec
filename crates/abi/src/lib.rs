@@ -263,6 +263,14 @@ mod tests {
     }
 
     #[test]
+    fn violation_wire_names_round_trip() {
+        for kind in ViolationKind::ALL {
+            assert_eq!(ViolationKind::from_wire(kind.as_wire()), Some(kind));
+        }
+        assert_eq!(ViolationKind::from_wire(""), None);
+    }
+
+    #[test]
     fn site_sentinels_and_stop_wire_tags_round_trip() {
         assert_eq!(classify_site(0), SiteRef::EvalError);
         assert_eq!(classify_site(1), SiteRef::Table(1));

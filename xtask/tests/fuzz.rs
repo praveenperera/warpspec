@@ -79,6 +79,7 @@ VARIABLE x
 Init == x = 0
 Next == x < 3 /\ x' = x + 1
 View == x
+Seen == x = 1
 Post == TLCGet("config").seed >= 0
 Draw == x < RandomElement(3..5) /\ x' = x + 1
 ====
@@ -90,6 +91,14 @@ Draw == x < RandomElement(3..5) /\ x' = x + 1
         ("Next", "VIEW View", &["--dfid", "2"], CpuBackend::Jit),
         ("Next", "VIEW View", &["--simulate"], CpuBackend::Jit),
         ("Next", "POSTCONDITION Post", &[], CpuBackend::Jit),
+        (
+            "Next",
+            "_POSSIBLE Seen",
+            &["--slots", "16"],
+            CpuBackend::Jit,
+        ),
+        ("Next", "_POSSIBLE Seen", &["--dfid", "2"], CpuBackend::Jit),
+        ("Next", "", &["--compact", "16"], CpuBackend::Interp),
         ("Draw", "", &[], CpuBackend::Interp),
     ] {
         std::fs::write(

@@ -1190,7 +1190,7 @@ where
             return RunOutput {
                 exit_code: if e.use_stderr() { Some(1) } else { None },
                 meta: warpspec_trace::gen_meta::GenMeta {
-                    finished: true,
+                    finished: false,
                     failure: e.use_stderr().then(|| GenFailure::Other(msg.clone())),
                     generator_id: meta::identity(),
                     ..warpspec_trace::gen_meta::GenMeta::started()

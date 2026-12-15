@@ -9,7 +9,6 @@ repository.workspace = true
 # NVRTC and the CUDA driver are loaded at run time, so the crate builds on every platform
 # and links nothing of CUDA
 [dependencies]
-warpspec-abi = { workspace = true, features = ["wire"] }
 eyre = "0.6"
 libloading = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }

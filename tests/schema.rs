@@ -556,6 +556,7 @@ fn assert_closed_stop(report: &Value, startup: usize) {
     for field in [
         "stats",
         "stopped_bfs",
+        "checkpoint",
         "violation",
         "violations",
         "lasso_trace",
