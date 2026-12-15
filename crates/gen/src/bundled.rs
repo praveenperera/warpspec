@@ -16,7 +16,7 @@ use crate::frontend::Uses;
 /// module can define or write it
 pub const JAVA_OVERRIDE: &str = "!java-override";
 
-/// Integer conversion for the selected multiplicity of `BagIn` and `CopiesIn`
+/// Function and count conversions for `BagIn` and `CopiesIn`
 pub const BAG_COUNT: &str = "!bag-count";
 
 /// Validate every input bag before evaluating `BagCardinality` or `(+)`
@@ -547,9 +547,9 @@ fn bag_body(def: &Def) -> Option<Ast> {
             let bag = Ast::Ident(bag.clone());
             let domain = Ast::Prefix("DOMAIN", Box::new(bag.clone()));
             let present = Ast::Bin("\\in", Box::new(key.clone()), Box::new(domain));
-            let value = Ast::App(Box::new(bag), vec![key]);
-            let count = Ast::Apply(BAG_COUNT.into(), vec![value]);
-            let copies = Ast::If(Box::new(present), Box::new(count), Box::new(Ast::Num(0)));
+            let value = Ast::App(Box::new(bag.clone()), vec![key.clone()]);
+            let selected = Ast::If(Box::new(present), Box::new(value), Box::new(Ast::Num(0)));
+            let copies = Ast::Apply(BAG_COUNT.into(), vec![key, bag, selected]);
             Some(if def.name == "BagIn" {
                 Ast::Bin(">", Box::new(copies), Box::new(Ast::Num(0)))
             } else {

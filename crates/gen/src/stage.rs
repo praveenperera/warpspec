@@ -2795,6 +2795,7 @@ pub enum Bind<'a> {
 enum BoundRep {
     Set(SetRep),
     EvaluatedBag,
+    SubstitutedOperator,
 }
 
 pub struct Frame<'a> {
@@ -10503,7 +10504,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Ok(self.ti(cx, Root::combine(&parts, BinOp::Add), Some((0, most))))
             }
-            V::Sparse(..) => Ok(self.sp_card(cx, s)),
+            V::Sparse(..) => {
+                self.check_set_sort(cx, s)?;
+                Ok(self.sp_card(cx, s))
+            }
             V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.card(cx, set),
             V::X(sx)
                 if let SetX::Guarded(ms) = &**sx
@@ -12991,6 +12995,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Checks the comparisons TLC makes when it normalizes an enumerated set
     fn check_set_sort(&self, cx: &mut Cx, x: &V) -> R<()> {
         match x {
+            V::Sparse(..) => self.sp_check_sort(cx, x)?,
             V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.check_set_sort(cx, set)?,
             V::X(sx) if let SetX::Guarded(ms) = &**sx => self.guarded_norm(cx, ms, true)?,
             V::X(_) => {
@@ -19273,13 +19278,38 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut env = callee.clone();
         for (i, (p, a)) in params.iter().zip(args).enumerate() {
             let b = if arity.map(|ar| ar[i] > 0).unwrap_or(false) {
-                self.op_arg(caller, a)?
+                let op = self.op_arg(caller, a)?;
+                if self.substituted_operator(caller, a) {
+                    env = bind_with_meta(
+                        &env,
+                        p,
+                        Carried::pure(op),
+                        OriginTree::default(),
+                        Some(BoundRep::SubstitutedOperator),
+                        None,
+                        InstanceRole::Plain,
+                    );
+                    continue;
+                }
+                op
             } else {
                 Bind::Lazy(a, caller.clone(), from.clone())
             };
             env = bind(&env, p, b);
         }
         Ok(env)
+    }
+
+    /// TLC resolves a substituted operator argument as a call even when its
+    /// target is a literal. Forwarding the argument preserves that lookup
+    fn substituted_operator(&self, env: &Env<'a>, arg: &Ast) -> bool {
+        let (Ast::Ident(n) | Ast::Apply(n, _)) = arg else {
+            return false;
+        };
+        match lookup_frame(env, n) {
+            Some(f) => matches!(f.rep, Some(BoundRep::SubstitutedOperator)),
+            None => matches!(self.replaced(n), Replaced::By(_)),
+        }
     }
 
     /// Whether `e` is at most a state predicate as SANY levels it with the arguments `env`
@@ -20788,18 +20818,189 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(V::C(CV::Bool(true)))
     }
 
+    /// Java evaluates arguments before checking the first one's class. Reuse
+    /// the same values and origins if the method runs part of the TLA+ body
+    fn bag_arguments(&self, cx: &mut Cx, env: &Env<'a>, params: &'a [Ast]) -> R<(Env<'a>, Vec<V>)> {
+        let mut scope = env.clone();
+        let mut values = Vec::new();
+        for param in params {
+            let Ast::Ident(p) = param else { unreachable!() };
+            let value = self.lower_argument(cx, env, param)?;
+            values.push(value.value().clone());
+            scope = bind_with_meta(
+                &scope,
+                p,
+                value.map(Bind::Val),
+                std::mem::take(&mut cx.fn_origins),
+                None,
+                None,
+                InstanceRole::Plain,
+            );
+        }
+        Ok((scope, values))
+    }
+
+    /// Bags.SqSubseteq and BagDiff inspect the same signed Java differences.
+    /// A missing right key contributes zero, even for nonpositive left counts
+    fn bag_difference(&self, cx: &mut Cx, left: &V, right: &V, subset: bool) -> R<V> {
+        let keys = self.map_keys(left, right).ok_or("unknown bag domains")?;
+        if sort_stops(&keys.list, &self.order) {
+            return Err("bag comparison with incomparable keys in unknown insertion order".into());
+        }
+        let (ld, lv) = self.as_map(cx, left, &keys)?.ok_or("unknown left bag")?;
+        let (rd, rv) = self.as_map(cx, right, &keys)?.ok_or("unknown right bag")?;
+        let mut bits = Vec::with_capacity(keys.len());
+        let mut vals = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            let present = self.dom_bit(cx, &ld, i);
+            let other = self.dom_bit(cx, &rd, i);
+            let zero = V::C(CV::Int(0));
+            let mut diff = zero.clone();
+            if !matches!(present, V::C(CV::Bool(false))) {
+                let count = |cx: &mut Cx, v: &V, reached: &V| -> R<V> {
+                    if matches!(reached, V::C(CV::Bool(false))) {
+                        return Ok(zero.clone());
+                    }
+                    match top(v) {
+                        Some(Top::Int) => Ok(v.clone()),
+                        Some(_) if !subset || keys.len() == 1 => {
+                            let ok = self.not(cx, reached.clone())?;
+                            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                            Ok(zero.clone())
+                        }
+                        _ => Err("bag comparison with unknown count cast order".into()),
+                    }
+                };
+                let a = count(cx, &lv[i], &present)?;
+                let both = self.and(cx, present.clone(), other.clone())?;
+                let b = count(cx, &rv[i], &both)?;
+                let b = self.select(cx, &other, b, zero.clone())?;
+                diff = match (&a, &b) {
+                    (V::C(CV::Int(a)), V::C(CV::Int(b))) => {
+                        V::C(CV::Int(i64::from((*a as i32).wrapping_sub(*b as i32))))
+                    }
+                    _ => {
+                        let d = int_arg(&a, IntArg::Cast)?.wrapping_sub(int_arg(&b, IntArg::Cast)?);
+                        self.ti(
+                            cx,
+                            d.cast(Int::I32).cast(Int::I64),
+                            Some((i32::MIN.into(), i32::MAX.into())),
+                        )
+                    }
+                };
+            }
+            let positive = self.arith(cx, ">", diff.clone(), zero)?;
+            bits.push(self.and(cx, present, positive)?);
+            vals.push(diff);
+        }
+        if subset {
+            let any = self.any(cx, bits)?;
+            return self.not(cx, any);
+        }
+        let V::Set(_, dom) = self.bits_to_set(cx, keys.clone(), bits)? else {
+            unreachable!()
+        };
+        Ok(V::Map {
+            keys,
+            dom,
+            vals,
+            repr: Repr::Listed,
+        })
+    }
+
+    /// Resolve failures in the diagnostic before emitting the module's error
+    fn argument_error_kind(&self, v: &V) -> R<Kind> {
+        let forced = self.formats_union(v)?;
+        Ok(Kind::Error(if forced {
+            Raise::Core
+        } else {
+            Raise::Module
+        }))
+    }
+
+    fn formats_union(&self, v: &V) -> R<bool> {
+        if let Some(c) = self.const_cv(v) {
+            return c.holds_unlisted_union();
+        }
+        // a runtime field does not hide a union in a different field
+        if let Some(entries) = graph(v) {
+            for (k, x) in entries {
+                if k.holds_unlisted_union()? || self.formats_union(&x)? {
+                    return Ok(true);
+                }
+            }
+        } else if let V::Elems(xs) = v {
+            for x in xs {
+                if self.formats_union(x)? {
+                    return Ok(true);
+                }
+            }
+        } else if let V::Map { keys, vals, .. } = v {
+            for (k, x) in keys.list.iter().zip(vals) {
+                if k.holds_unlisted_union()? || self.formats_union(x)? {
+                    return Err("formatting a union under a conditional bag key".into());
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Bags.BagCardinality checks each count immediately before adding it.
+    /// Overflow can precede a later invalid count whose diagnostic also fails
+    fn bag_total(&self, cx: &mut Cx, bag: &V, ordered: bool) -> R<Option<V>> {
+        let Some(entries) = graph(bag) else {
+            return Ok(None);
+        };
+        if !ordered {
+            if entries.len() > 2 && self.formats_union(bag)? {
+                return Err("BagCardinality with unknown order of overflow and formatting".into());
+            }
+            return Ok(None);
+        }
+        let zero = V::C(CV::Int(0));
+        let mut total = zero.clone();
+        for (_, count) in entries {
+            match top(&count) {
+                Some(Top::Int) => {
+                    let valid = self.arith(cx, ">", count.clone(), zero.clone())?;
+                    if !matches!(valid, V::C(CV::Bool(true))) {
+                        self.check(cx, bv(&valid)?, self.argument_error_kind(bag)?);
+                        if matches!(valid, V::C(CV::Bool(false))) {
+                            return Ok(Some(zero));
+                        }
+                    }
+                    total = self.arith(cx, "+", total, count)?;
+                }
+                Some(_) => {
+                    self.check(cx, false.into(), self.argument_error_kind(bag)?);
+                    return Ok(Some(zero));
+                }
+                None => return Err("BagCardinality with an unknown count type".into()),
+            }
+        }
+        Ok(Some(total))
+    }
+
     /// BagUnion and BagOfAll cast counts to IntValue only when two keys coincide
     fn combine_bags(&self, cx: &mut Cx, bags: &[V], image: Option<&Bind<'a>>) -> R<V> {
         let mut entries: Vec<(CV, V)> = Vec::new();
         for bag in bags {
             let Some(g) = graph(bag) else {
                 if top(bag).is_some_and(|t| t != Top::Fcn) {
-                    return Err(crate::cv::module_error(
-                        "Expected a function with a finite domain".into(),
-                    ));
+                    self.check(cx, false.into(), self.argument_error_kind(bag)?);
+                    return Ok(V::C(CV::Tup(vec![])));
                 }
                 return Err("combining bags with unknown domains".into());
             };
+            if image.is_none()
+                && g.len() > 1
+                && !entries.is_empty()
+                && g.iter()
+                    .chain(&entries)
+                    .any(|(_, v)| top(v) != Some(Top::Int))
+            {
+                return Err("BagUnion with unknown order of count casts and additions".into());
+            }
             'entry: for (key, count) in self.tlc_sorted(g)? {
                 let key = match image {
                     Some(op) => {
@@ -20826,6 +21027,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                 }
                 entries.push((key, count));
+            }
+        }
+        // TLC can copy a symbolic count and fail only when fingerprinting the
+        // successor. Materializing it here would lose that generated state
+        for (_, count) in &entries {
+            if self.formats_union(count)? {
+                return Err("copying a nonenumerable union as a bag count".into());
             }
         }
         let result = V::Fun(self.tlc_sorted(entries)?);
@@ -20864,75 +21072,76 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return r;
         }
         match n {
+            crate::bundled::BAG_COUNT => {
+                let [params @ .., body] = args else {
+                    unreachable!()
+                };
+                let (scope, values) = self.bag_arguments(cx, env, params)?;
+                // BagIn and CopiesIn reject a non-function without formatting
+                // it. Only the selected count, if present, is cast to an integer
+                match top(&values[1]) {
+                    Some(Top::Fcn) => {}
+                    Some(_) => {
+                        self.check(cx, false.into(), Kind::Error(Raise::Module));
+                        return Ok(V::C(CV::Int(0)));
+                    }
+                    None => return Err("bag lookup of an unknown value class".into()),
+                }
+                let count = self.ev(cx, &scope, body)?;
+                return match self.int_of(cx, count)? {
+                    n @ (V::C(CV::Int(_)) | V::I(_)) => Ok(n),
+                    _ => {
+                        self.check(cx, false.into(), Kind::Error(Raise::Module));
+                        Ok(V::C(CV::Int(0)))
+                    }
+                };
+            }
             warpspec_sema::overrides::BAG_METHOD => {
                 use warpspec_sema::overrides::BagCheck;
                 let [Ast::Str(name), params @ .., body] = args else {
                     unreachable!()
                 };
                 let check = BagCheck::of(name).expect("lowered Bags method");
-                let mut scope = env.clone();
-                let mut values = Vec::new();
-                for param in check.values(params) {
-                    let Ast::Ident(p) = param else { unreachable!() };
-                    let value = self.lower_argument(cx, env, param)?;
-                    values.push(value.value().clone());
-                    scope = bind_with_meta(
-                        &scope,
-                        p,
-                        value.map(Bind::Val),
-                        std::mem::take(&mut cx.fn_origins),
-                        None,
-                        None,
-                        InstanceRole::Plain,
-                    );
-                }
+                let (scope, values) = self.bag_arguments(cx, env, check.values(params))?;
                 match check {
                     BagCheck::Image => {
                         let op = self.op_arg(env, &params[0])?;
                         if let Bind::Op(_, _, body, _) = &op
+                            && !self.substituted_operator(env, &params[0])
                             && warpspec_sema::overrides::StartupLiteral::of(body).is_some()
                         {
                             self.check(cx, false.into(), Kind::Error(Raise::Module));
                             return Ok(V::C(CV::Tup(vec![])));
                         }
+                        // canonical graphs lose the order in which @@ and other
+                        // constructors inserted keys. TLC calls the operator in that order
+                        if graph(&values[0]).is_some_and(|g| g.len() > 1)
+                            && !matches!(self.set_form(env, &params[1]), Some(Ast::Tuple(_)))
+                        {
+                            return Err("BagOfAll with unknown domain insertion order".into());
+                        }
                         return self.combine_bags(cx, &values, Some(&op));
                     }
-                    BagCheck::Function | BagCheck::Pair => {
+                    BagCheck::Function | BagCheck::Difference | BagCheck::Subset => {
                         for value in &values {
                             match top(value) {
                                 Some(Top::Fcn) => {}
                                 Some(_) => {
-                                    return Err(crate::cv::module_error(format!(
-                                        "{name} expects a function with a finite domain"
-                                    )));
+                                    self.check(cx, false.into(), self.argument_error_kind(value)?);
+                                    return Ok(V::C(CV::Bool(false)));
                                 }
                                 None => {
                                     return Err(format!("{name} of an unknown value class").into());
                                 }
                             }
                         }
-                        if check == BagCheck::Pair {
-                            for (i, value) in values.iter().enumerate() {
-                                if let V::Map { vals, .. } = value
-                                    && vals.iter().all(|v| top(v) == Some(Top::Int))
-                                {
-                                    continue;
-                                }
-                                let Some(g) = graph(value) else {
-                                    return Err("bag arithmetic with unknown count types".into());
-                                };
-                                if i == 0
-                                    && !g.is_empty()
-                                    && g.iter().all(|(_, v)| top(v).is_some_and(|t| t != Top::Int))
-                                {
-                                    return Err(eval_error(
-                                        "Cannot cast the first bag count to an integer".into(),
-                                    ));
-                                }
-                                if g.iter().any(|(_, v)| top(v) != Some(Top::Int)) {
-                                    return Err("bag arithmetic with non-integer counts".into());
-                                }
-                            }
+                        if check != BagCheck::Function {
+                            return self.bag_difference(
+                                cx,
+                                &values[0],
+                                &values[1],
+                                check == BagCheck::Subset,
+                            );
                         }
                     }
                     BagCheck::Set | BagCheck::Union => {
@@ -21016,8 +21225,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let Ast::Ident(name) = bag else {
                         return Err("expected a bag parameter".into());
                     };
+                    if bags.len() == 1
+                        && let Some(total) = self.bag_total(
+                            cx,
+                            value.value(),
+                            matches!(self.set_form(env, bag), Some(Ast::Tuple(_))),
+                        )?
+                    {
+                        return Ok(total);
+                    }
                     let valid = self.is_a_bag(cx, value.value())?;
-                    self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
+                    // BagCardinality formats its operand, BagCup does not
+                    let kind = if bags.len() == 1 && !matches!(valid, V::C(CV::Bool(true))) {
+                        self.argument_error_kind(value.value())?
+                    } else {
+                        Kind::Error(Raise::Module)
+                    };
+                    self.check(cx, bv(&valid)?, kind);
                     if matches!(valid, V::C(CV::Bool(false))) {
                         return Ok(V::C(if bags.len() == 1 {
                             CV::Int(0)
@@ -21720,16 +21944,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             ("Reduce", [r]) => self.dyadic_reduce(cx, r),
             ("IsABag", [b]) if self.natives.contains("IsABag") => self.is_a_bag(cx, b),
-            (crate::bundled::BAG_COUNT, [count]) => {
-                let count = self.int_of(cx, count.clone())?;
-                match count {
-                    V::C(CV::Int(_)) | V::I(_) => Ok(count),
-                    _ => {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
-                        Ok(V::C(CV::Int(0)))
-                    }
-                }
-            }
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
             ("Not", [n]) if self.natives.contains("Not") => self.bit_not(cx, n),
             // IsFiniteSet calls Value.isFinite directly, with no Enumerable check
@@ -30086,7 +30300,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if matches!(fr.b.value(), Bind::Val(_)) {
                     return match fr.rep {
                         Some(BoundRep::Set(rep)) => Some(rep),
-                        Some(BoundRep::EvaluatedBag) | None => None,
+                        Some(BoundRep::EvaluatedBag | BoundRep::SubstitutedOperator) | None => None,
                     };
                 }
             } else {

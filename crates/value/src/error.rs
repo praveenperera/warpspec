@@ -375,6 +375,16 @@ impl Refusal {
 pub type R<T> = Result<T, Fault>;
 
 impl Fault {
+    /// An override that formats its rejected argument can fail in UnionValue.toString
+    /// before it constructs the module exception
+    pub fn module_argument(v: &crate::Value, message: impl Into<String>) -> Self {
+        if crate::holds_unlisted_union(v) {
+            Self::eval(format!("Attempted to enumerate {v}"))
+        } else {
+            Self::module(message)
+        }
+    }
+
     /// An error TLC's core evaluator raises, such as a function applied outside its domain.
     pub fn eval(m: impl Into<String>) -> Self {
         Fault::Eval(m.into())

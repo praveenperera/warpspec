@@ -658,9 +658,10 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::Model(m.clone()))
             }
-            (Java::TlcModelValue, [v]) => {
-                Err(Fault::module(format!("TLCModelValue of a non-string {v}")))
-            }
+            (Java::TlcModelValue, [v]) => Err(Fault::module_argument(
+                v,
+                format!("TLCModelValue of a non-string {v}"),
+            )),
             // a key that names no register, a negative index included, gives the default
             (Java::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
                 .and_then(|r| self.regs.borrow().get(&r).cloned())
@@ -707,8 +708,22 @@ impl<'p> Machine<'p> {
             }
             (Java::BagCardinality, [bag]) => {
                 let mut total = 0;
-                for (_, count) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
-                    total = add_counts(total, crate::builtins::mod_int(&count)?)?;
+                let invalid = || Fault::module_argument(bag, "Expected a bag");
+                let entries = bag.graph(budget)?.ok_or_else(invalid)?;
+                // two additions can overflow before the diagnostic for a later count
+                if entries.len() > 2
+                    && !crate::builtins::ordered_domain(bag)
+                    && crate::value::holds_unlisted_union(bag)
+                {
+                    return Err(Fault::unsupported(
+                        "BagCardinality with unknown order of overflow and formatting",
+                    ));
+                }
+                for (_, count) in entries {
+                    let Value::Int(n @ 1..) = count else {
+                        return Err(invalid());
+                    };
+                    total = add_counts(total, n)?;
                 }
                 Ok(Value::Int(total))
             }
@@ -2637,9 +2652,10 @@ impl<'p> Machine<'p> {
                 "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
             ));
         }
-        Err(Fault::module(format!(
-            "ToTrace: {ce} is not a TLC CounterExample"
-        )))
+        Err(Fault::module_argument(
+            &ce,
+            format!("ToTrace: {ce} is not a TLC CounterExample"),
+        ))
     }
 
     /// Ensures Randomization draws only run unseeded (matching `Bi::RandomElement`'s seeded
@@ -2656,13 +2672,10 @@ impl<'p> Machine<'p> {
     /// Randomization requires a finite EnumerableValue before it attempts a draw
     fn random_domain(&self, s: &Value) -> R<()> {
         if !warpspec_value::tlc_enumerable(s) || !crate::value::finite_val(s, self.budget())? {
-            // building the module error formats its argument, which forces a UnionValue
-            if crate::value::holds_unlisted_union(s) {
-                return Err(Fault::eval(format!("Attempted to enumerate {s}")));
-            }
-            return Err(Fault::module(format!(
-                "Expected a finite enumerable set, got {s}"
-            )));
+            return Err(Fault::module_argument(
+                s,
+                format!("Expected a finite enumerable set, got {s}"),
+            ));
         }
         Ok(())
     }
@@ -3268,9 +3281,7 @@ fn add_counts(total: i64, count: i64) -> R<i64> {
     if count > i64::from(i32::MAX) - total {
         // Java's Bags.addCounts uses Math.addExact in both integer modes.
         // its EvalException is a module error even without --tlc-ints
-        return Err(Fault::module(format!(
-            "Overflow when computing {total}+{count}"
-        )));
+        return Err(Fault::integer_overflow(&format!("{total}+{count}")));
     }
     Ok(total + count)
 }

@@ -695,31 +695,28 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
                 .entry(name.clone())
                 .or_insert_with(|| Evidence::tlc(&out[range[0]..range[1]], code));
         }
-        if fatal {
-            // replay can report another violation after the fatal trace. The native
-            // report lists each invariant once in first encounter order
-            let stop = stop.unwrap_or(out.len());
+        // the native report lists each invariant once in first encounter order
+        let before_stop = |limit: usize| {
             let mut names = Vec::new();
             for ((name, _, _), &start) in errors.iter().zip(&starts) {
-                if start >= stop {
+                if start >= limit || name == "deadlock" {
                     break;
                 }
                 if !names.contains(name) {
                     names.push(name.clone());
                 }
             }
-            run.before_stop = Some(names);
+            names
+        };
+        if fatal {
+            // replay can report another violation after the fatal trace
+            let stop = stop.unwrap_or(out.len());
+            run.before_stop = Some(before_stop(stop));
             run.evidence = Evidence::tlc(&out[stop..], code);
             run.trace = Some(run.evidence.trace_len() as u64).filter(|&n| n > 0);
             run.finite_trace = run.trace.is_some();
         } else if run.outcome == Outcome::Deadlock {
-            run.before_stop = Some(
-                errors
-                    .iter()
-                    .take_while(|(name, _, _)| name != "deadlock")
-                    .map(|(name, _, _)| name.clone())
-                    .collect(),
-            );
+            run.before_stop = Some(before_stop(out.len()));
             run.trace = errors
                 .iter()
                 .find(|(name, _, _)| name == "deadlock")

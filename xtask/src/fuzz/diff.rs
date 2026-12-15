@@ -2219,6 +2219,8 @@ mod tests {
         let reference = parse_tlc(
             "Error: Invariant Low is violated.\nError: The behavior up to this point is:\n\
              State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n\
+             Error: Invariant Low is violated.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\nState 3: <Next>\nx = 2\n\n\
              Error: Deadlock reached.\nError: The behavior up to this point is:\n\
              State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\nState 3: <Next>\nx = 2\n\n\
              3 states generated, 3 distinct states found, 0 states left on queue.\n\

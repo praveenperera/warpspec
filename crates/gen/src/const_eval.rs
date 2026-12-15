@@ -2709,7 +2709,7 @@ impl Builtins {
         let valid = matches!(k, CV::Int(i) if *i >= 0)
             || matches!(k, CV::Str(s) if s.starts_with("s:") || s == "exit" || s == "pause");
         if !valid {
-            return Err(eval_error(format!("TLCSet of {k}")));
+            return Err(k.argument_error(format!("TLCSet of {k}")));
         }
         if matches!(k, CV::Int(_)) {
             self.fails_at_startup();
@@ -3124,7 +3124,7 @@ impl Builtins {
                 Ok(CV::Model(m.clone()))
             }
             ("TLCExt!TLCModelValue", [v]) => {
-                Err(eval_error(format!("TLCModelValue of a non-string {v}")))
+                Err(v.argument_error(format!("TLCModelValue of a non-string {v}")))
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
@@ -4374,15 +4374,9 @@ impl Builtins {
         if s.tlc_enumerable_class() != crate::cv::TlcEnumerableClass::Enumerable
             || !s.finite_in(Some(&self.order))?
         {
-            // Randomization formats the rejected value before throwing EvalException.
-            // UnionValue.toString propagates enumeration failures even in diagnostics
-            let value = s.to_value(&Interner::default(), Budget::OUTSIDE_EVAL)?;
-            if warpspec_value::holds_unlisted_union(&value) {
-                return Err(crate::cv::eval_error(format!("Attempted to enumerate {s}")));
-            }
-            return Err(eval_error(format!(
-                "{op} of {s}, which is not a finite enumerable set"
-            )));
+            return Err(
+                s.argument_error(format!("{op} of {s}, which is not a finite enumerable set"))
+            );
         }
         Ok(())
     }
@@ -5104,7 +5098,7 @@ fn to_trace(ce: &CV) -> R<CV> {
         _ => None,
     }
     .ok_or_else(|| {
-        eval_error(format!(
+        ce.argument_error(format!(
             "ToTrace of {ce}, which is no counterexample record"
         ))
     })?;

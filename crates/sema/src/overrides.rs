@@ -575,7 +575,9 @@ pub enum BagCheck {
     /// Map each domain element and combine counts only for equal images
     Image,
     /// Convert both operands before inspecting the counts at matching keys
-    Pair,
+    Difference,
+    /// Compare counts with Java's signed 32-bit subtraction
+    Subset,
     /// Convert the input to a set enumeration
     Set,
     /// Normalize the enumeration and return a sole member unchanged
@@ -587,7 +589,7 @@ impl BagCheck {
     pub fn values<T>(self, params: &[T]) -> &[T] {
         match self {
             Self::Image => &params[1..],
-            Self::Function | Self::Union | Self::Pair | Self::Set => params,
+            Self::Function | Self::Union | Self::Difference | Self::Set | Self::Subset => params,
         }
     }
 
@@ -596,7 +598,8 @@ impl BagCheck {
         Some(match JavaOverride::lookup("Bags", name)? {
             JavaOverride::BagToSet => Self::Function,
             JavaOverride::BagOfAll => Self::Image,
-            JavaOverride::BagDiff | JavaOverride::SubBagEq => Self::Pair,
+            JavaOverride::BagDiff => Self::Difference,
+            JavaOverride::SubBagEq => Self::Subset,
             JavaOverride::SetToBag => Self::Set,
             JavaOverride::BagUnion => Self::Union,
             _ => return None,

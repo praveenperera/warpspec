@@ -64,6 +64,8 @@ struct TlcSuite {
 struct Campaign {
     commit_sha: CommitSha,
     template: Template,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
     specs: u64,
     passed: bool,
     failures: Vec<String>,

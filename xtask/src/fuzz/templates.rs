@@ -810,19 +810,32 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         )),
         op @ 12..=15 if class == KeyClass::Int => {
             let (feature, expr) = match op {
+                12 if v == 1 => (
+                    "bag_subset_missing",
+                    r"IF (1 :> 0) \sqsubseteq EmptyBag THEN 1 ELSE 0",
+                ),
                 12 => ("bag_union_cast", "BagUnion({(1 :> FALSE), (1 :> TRUE)})"),
+                13 if v == 1 => (
+                    "bag_image_order",
+                    "BagOfAll(MapKey, BagOfAll(Neg, <<2147483647, 1, FALSE>>))",
+                ),
                 13 => ("bag_image_cast", "BagOfAll(MapKey, <<FALSE, 1>>)"),
+                14 if v == 1 => (
+                    "nested_cardinality",
+                    "Cardinality(IF n = 0 THEN {{n}, {TRUE}} ELSE {{1}})",
+                ),
                 14 => (
                     "selected_cardinality",
                     "Cardinality(IF n = 0 THEN {0, TRUE} ELSE SUBSET {1})",
                 ),
+                15 if v == 1 => ("bag_diagnostic", "BagCardinality(UNION {Nat})"),
                 _ => (
                     "selected_bag",
                     "IF IsABag(SetToBag(IF n = 0 THEN {n, TRUE} ELSE 1..n)) THEN 1 ELSE 0",
                 ),
             };
             let body = format!(
-                "INSTANCE Bags\nVARIABLE n\nMapKey(k) == k % 1\nInit == n = 0\nNext == n' = {expr}\n"
+                "INSTANCE Bags\nVARIABLE n\nMapKey(k) == k % 1\nNeg(k) == -k\nInit == n = 0\nNext == n' = {expr}\n"
             );
             return TextSpec {
                 module: wrap("", &body),
@@ -2840,6 +2853,10 @@ mod tests {
             "bag_image_copy",
             "bag_union_cast",
             "bag_image_cast",
+            "bag_subset_missing",
+            "bag_image_order",
+            "nested_cardinality",
+            "bag_diagnostic",
             "selected_cardinality",
             "selected_bag",
         ] {

@@ -575,6 +575,15 @@ impl<'a> Compiler<'a> {
                 }
                 match self.global_op(n) {
                     Ok(Some(id)) => {
+                        // TLC looks up a substituted operator as a call, even when its
+                        // target has a literal body that would resolve to a value
+                        if self.g.replace.contains_key(n)
+                            && self.g.op_params[id as usize].iter().all(|&a| a == 0)
+                        {
+                            let ps: Vec<_> = (0..arity).map(|i| format!("$p{i}")).collect();
+                            let args = ps.iter().cloned().map(Ast::Ident).collect();
+                            return self.lambda(&ps, &Ast::Apply(n.clone(), args));
+                        }
                         return match self.op_here(id, n) {
                             Ok(h) => Expr::OpRef(h),
                             Err(refused) => refused,
@@ -740,10 +749,7 @@ impl<'a> Compiler<'a> {
                                     "the operator constant {n}, which the cfg gives a value"
                                 ));
                             }
-                            return match self.op_here(id, n) {
-                                Ok(h) => Expr::OpRef(h),
-                                Err(refused) => refused,
-                            };
+                            return self.arg(a, self.g.op_params[id as usize].len() as u32);
                         }
                         Ok(_) => {}
                         Err(refused) => return refused,

@@ -196,6 +196,7 @@ fn test_result(root: &Path, head: CommitSha, index: Option<u32>) -> Result<Value
 #[derive(Deserialize)]
 struct FuzzReport {
     template: Template,
+    seed: u64,
     specs: u64,
     passed: bool,
     failures: Vec<String>,
@@ -228,6 +229,7 @@ fn campaign(path: &Path, commit_sha: CommitSha) -> Result<Campaign> {
     Ok(Campaign {
         commit_sha,
         template: report.template,
+        seed: Some(report.seed),
         specs: report.specs,
         passed: report.passed,
         failures: report.failures,
@@ -695,12 +697,19 @@ mod tests {
             cache: BTreeMap::from([("built", 100)]),
             shortfall: None,
         };
-        let raw = json!({"template":"random","specs":100,"passed":true,"failures":[],"mismatches":[],
+        let raw = json!({"template":"random","seed":u64::MAX,"specs":100,"passed":true,"failures":[],"mismatches":[],
                      "comparisons":row.outcomes,"per_check":{"jit":row}});
         fs::write(tmp.path().join("summary.json"), raw.to_string()).unwrap();
         let path = tmp.path().join("summary.json");
         let head: CommitSha = "a".repeat(40).parse().unwrap();
         let result = campaign(&path, head.clone()).unwrap();
+        let mut saved = json!(result);
+        assert_eq!(saved["seed"], u64::MAX);
+        saved.as_object_mut().unwrap().remove("seed");
+        assert_eq!(
+            serde_json::from_value::<Campaign>(saved).unwrap().seed,
+            None
+        );
         assert_eq!(result.per_check[&Check::Jit].matched_backend["jit"], 100);
         let mut bad = raw;
         bad["per_check"]["jit"]["shortfall"] = json!("missing");

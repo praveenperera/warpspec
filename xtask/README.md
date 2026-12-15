@@ -472,7 +472,8 @@ cargo xtask verify release-record verify release-record.json --version 0.5.0 \
 To repeat a fuzz campaign, add `--seed` to its capture command, for example
 `cargo xtask release-evidence "$inputs/fuzz" --run temporal --seed 1797294272814469051`.
 Use a fresh output directory. Only fuzz templates accept a seed. Without it,
-`fuzz diff` chooses a seed as usual.
+`fuzz diff` chooses a seed as usual. The saved campaign includes the seed in both cases.
+The collector also accepts older campaigns that have no seed.
 
 The collector checks the exact test list of each audit shard. It builds the previous
 stable release and candidate from Git archives and runs every exhaustive Examples model

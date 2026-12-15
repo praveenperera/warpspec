@@ -276,23 +276,46 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
 }
 
 fn normalized_members((expr, exit): (&str, i32)) {
+    bag_case(expr, "", exit, "next_evaluation");
+}
+
+fn bag_case(expr: &str, replacement: &str, exit: i32, error_kind: &str) {
     let tla = format!(
-        "---- MODULE M ----\nEXTENDS TLC, Integers, FiniteSets, Bags\nVARIABLE x\n\
-         Id(a) == a\nZero(a) == a % 1\nInit == x = 0\nNext == x' = {expr}\n====\n"
+        r"---- MODULE M ----
+EXTENDS TLC, Integers, FiniteSets, Bags
+VARIABLE x
+Id(a) == a
+Zero(a) == a % 1
+Neg(a) == -a
+K(a) == a % 1
+Konst(a) == 0
+F(k) == IF k = 2 THEN (IF x = 0 THEN 1 \div 0 ELSE 0) ELSE (IF x = 0 THEN <<1>>[2] ELSE 1)
+Show(k) == Print(k, k)
+Init == x = 0
+Next == x' = {expr}
+====
+"
     );
-    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{replacement}\n");
+    let cfg = cfg.as_str();
     let verify = |v: &Value, code| {
         assert_eq!(code, Some(exit), "{expr}: {v}");
         if exit == 0 {
-            // the second state is reached only if every copied or added count is correct
+            // the second state is reached only if the operation returns the expected value
             assert_eq!(v["result"], "ok");
             assert_eq!(v["stats"]["generated"], 3);
             assert_eq!(v["stats"]["distinct"], 2);
             assert_eq!(v["stats"]["depth"], 2);
             assert!(v["trace"].is_null());
+        } else if exit == 1 {
+            assert_eq!(v["result"], "stopped");
+            assert_eq!(v["error"]["kind"], "generation");
+            assert!(v["stats"].is_null() && v["compiled_bfs"].is_null());
+            assert!(v["violation"].is_null() && v["trace"].is_null());
+            assert_eq!(v["prints"], json!([]));
         } else {
             assert_eq!(v["result"], "error");
-            assert_eq!(v["error"]["kind"], "next_evaluation");
+            assert_eq!(v["error"]["kind"], error_kind);
             assert_eq!(interrupted(v), [1, 1, 1, 0]);
             assert_eq!(trace(v), json!([{"x":"0"}]));
         }
@@ -308,8 +331,57 @@ fn normalized_members((expr, exit): (&str, i32)) {
     }
 }
 
+#[test]
+fn cfg_replacement_preserves_the_operator_argument() {
+    for cfg in ["CONSTANT K <- Konst", "CONSTANT K <- Zero"] {
+        bag_case("BagOfAll(K, <<FALSE, 1>>)", cfg, 75, "next_evaluation");
+    }
+}
+
+#[test]
+fn bag_tuple_overflow_precedes_the_invalid_count() {
+    for expr in [
+        "BagOfAll(Zero, <<2147483647, 1, FALSE>>)",
+        "BagCardinality(<<2147483647, 1, UNION {Nat}>>)",
+    ] {
+        bag_case(expr, "", 255, "int_overflow");
+    }
+}
+
+crate::support::case_tests! {
+    bag_order, normalized_members;
+    // TLC calls F(2) first (255). Sorting would call F(1) first (75)
+    combined => ("BagOfAll(F, (2 :> 1) @@ (1 :> 1))", 1),
+    sum => ("BagOfAll(F, (2 :> 1) (+) (1 :> 1))", 1),
+    union => ("BagOfAll(F, BagUnion({(2 :> 1) @@ (1 :> 1)}))", 1),
+    prints => ("BagOfAll(Show, (2 :> 1) @@ (1 :> 1))", 1),
+    // Neg reverses the sorted order, but TLC still visits keys -1, -2, -3
+    overflow_before_cast => ("BagOfAll(Zero, BagOfAll(Neg, <<2147483647, 1, FALSE>>))", 1),
+    cast_before_overflow => ("BagOfAll(Zero, BagOfAll(Neg, <<FALSE, 1, 2147483647>>))", 1),
+    tuple_cast => ("BagOfAll(Zero, <<FALSE, 1, 2147483647>>)", 75),
+    missing_zero => (r"IF ((1 :> 0) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
+    missing_negative => (r"IF ((1 :> -1) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
+    missing_runtime => (r"IF ((1 :> (x-1)) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0),
+    runtime_wrap => (r"IF ((1 :> (-2147483647 - 1 + x)) \sqsubseteq (1 :> 1)) THEN x ELSE 1", 0),
+    unmatched_count => (r"IF ((1 :> 0) \sqsubseteq (2 :> FALSE)) THEN 1 ELSE 0", 0),
+    subset_wrap => (r"IF ((1 :> (-2147483647 - 1)) \sqsubseteq (1 :> 1)) THEN 0 ELSE 1", 0),
+    subset_wrap_negative => (r"IF ((1 :> 2147483647) \sqsubseteq (1 :> -1)) THEN 1 ELSE 0", 0),
+    difference_wrap => (r"IF ((1 :> (-2147483647 - 1)) \ominus (1 :> 1)) = (1 :> 2147483647) THEN 1 ELSE 0", 0),
+    difference_wrap_negative => (r"IF ((1 :> 2147483647) \ominus (1 :> -1)) = EmptyBag THEN 1 ELSE 0", 0),
+    invalid_count_diagnostic => ("BagCardinality(<<x, UNION {Nat}>>)", 75),
+    diagnostic_before_overflow => ("BagCardinality(<<UNION {Nat}, 2147483647, 1>>)", 75),
+    unordered_total => ("BagCardinality((3 :> UNION {Nat}) @@ (1 :> 2147483647) @@ (2 :> 1))", 1),
+    symbolic_result => ("BagOfAll(Id, <<UNION {Nat}>>)", 1),
+}
+
 crate::support::case_tests! {
     normalized_sets, normalized_members;
+    nested_same_size => ("Cardinality(IF x = 0 THEN {{x}, {TRUE}} ELSE {{1}})", 75),
+    nested_bad_member => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}} ELSE {{1}})", 75),
+    nested_three => ("Cardinality(IF x = 0 THEN {{x, TRUE}, {0}, {1}} ELSE {{1}})", 75),
+    nested_different_sizes => ("IF Cardinality(IF x = 0 THEN {{x}, {TRUE, FALSE}} ELSE {{1}}) >= 1 THEN 1 ELSE 0", 0),
+    nested_lone_member => ("Cardinality(IF x = 0 THEN {{x, TRUE}} ELSE {{1}})", 0),
+    nested_separate => ("Cardinality(IF x = 0 THEN {{x}} ELSE {{TRUE}})", 0),
     union_empty => ("IF BagUnion({EmptyBag, (1 :> FALSE)}) = <<FALSE>> THEN 1 ELSE 0", 0),
     union_disjoint => ("IF BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>> THEN 1 ELSE 0", 0),
     image_copy => ("IF BagOfAll(Id, (1 :> FALSE)) = <<FALSE>> THEN 1 ELSE 0", 0),
@@ -328,6 +400,20 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     union_module_errors, union_failure;
+    bag_to_set => ("BagToSet(UNION {Nat})", 75),
+    total => ("BagCardinality(UNION {Nat})", 75),
+    total_count => ("BagCardinality(1 :> UNION {Nat})", 75),
+    difference => (r"(UNION {Nat}) \ominus EmptyBag", 75),
+    difference_right => (r"EmptyBag \ominus (UNION {Nat})", 75),
+    subset => (r"((UNION {Nat}) \sqsubseteq EmptyBag)", 75),
+    subset_right => (r"(EmptyBag \sqsubseteq (UNION {Nat}))", 75),
+    image => ("BagOfAll(Identity, UNION {Nat})", 75),
+    register => ("TLCSet(UNION {Nat}, TRUE)", 75),
+    model_value => ("TLCModelValue(UNION {Nat})", 75),
+    to_trace => ("ToTrace(UNION {Nat})", 75),
+    sum_without_formatting => ("(UNION {Nat}) (+) EmptyBag", 255),
+    bag_in_without_formatting => ("BagIn(1, UNION {Nat})", 255),
+    copies_without_formatting => ("CopiesIn(1, UNION {Nat})", 255),
     naturals => ("Cardinality(UNION {Nat})", 75),
     integers => ("Cardinality(UNION {Int})", 75),
     sequences => ("Cardinality(UNION {Seq({1})})", 75),
