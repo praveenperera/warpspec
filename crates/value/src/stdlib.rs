@@ -1,0 +1,649 @@
+//! Pure standard operators with caller-supplied TLA+ operator arguments
+use crate::{Budget, Dom, Fault, Lazy, R, Value, eq, fun_sorted, member};
+
+/// All permutations of a finite set as sequences
+pub fn set_to_seqs(set: &Value, b: Budget<'_>) -> R<Value> {
+    permutations(set, true, b)
+}
+
+pub(crate) fn permutations(set: &Value, sequences: bool, b: Budget<'_>) -> R<Value> {
+    let xs = set.members(b)?;
+    let n = xs.len();
+    let count = (1..=n)
+        .try_fold(1usize, usize::checked_mul)
+        .filter(|c| *c as u64 <= crate::LIST_LIMIT)
+        .ok_or_else(|| Fault::unsupported("too many permutations to list"))?;
+    b.check_set_size(count as u64)?;
+    let mut out = b.vec(count)?;
+    let mut p = b.collect(0..n)?;
+    loop {
+        b.tick()?;
+        let values = p.iter().map(|&j| xs[j].clone());
+        let v = if sequences {
+            Value::tuple(b.items_from(n, values)?)
+        } else {
+            fun_sorted(b.collect(xs.iter().cloned().zip(values))?, Dom::Listed, b)?
+        };
+        out.push(v);
+        let Some(i) = (1..n).rev().find(|&i| p[i - 1] < p[i]) else {
+            break;
+        };
+        let j = (i..n)
+            .rev()
+            .find(|&j| p[i - 1] < p[j])
+            .expect("increasing pair");
+        p.swap(i - 1, j);
+        p[i..].reverse();
+    }
+    Ok(Value::set_sorted(b.items(out)?))
+}
+
+#[cfg(feature = "symbolic")]
+pub(crate) fn is_permutation(x: &Value, base: &Value, b: Budget<'_>) -> R<bool> {
+    let Some(kv) = x.graph(b)? else {
+        return Ok(false);
+    };
+    if kv.len() as u64 != crate::tlc_size(base, b)? {
+        return Ok(false);
+    }
+    let mut seen = b.vec(kv.len())?;
+    for (k, v) in kv {
+        b.tick()?;
+        if !member(&k, base, b)? || !member(&v, base, b)? {
+            return Ok(false);
+        }
+        seen.push(v);
+    }
+    let n = seen.len();
+    Ok(Value::set_unsized(seen, b, true)?.members(b)?.len() == n)
+}
+
+/// TLC's UNION retains a UnionValue unless both levels are enumerations
+pub fn union(s: Value, b: Budget<'_>) -> R<Value> {
+    let Some(outer) = crate::set_enum_items(&s)
+        .filter(|xs| xs.iter().all(|s| crate::set_enum_items(s).is_some()))
+    else {
+        return Ok(Value::Lazy(Lazy::Union(s).into()));
+    };
+    let mut out = Vec::new();
+    for inner in outer.iter() {
+        for x in crate::set_enum_items(inner)
+            .expect("set enumeration")
+            .iter()
+        {
+            b.tick()?;
+            if !contains(&out, x, b)? {
+                b.check_set_size(out.len() as u64 + 1)?;
+                b.push(&mut out, x.clone())?;
+            }
+        }
+    }
+    Value::enumeration(out, b)
+}
+
+fn contains(xs: &[Value], x: &Value, b: Budget<'_>) -> R<bool> {
+    for y in xs {
+        b.tick()?;
+        if eq(y, x, b).map_err(Fault::demote_module)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Binary union dispatches to the first reducible operand
+pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
+    if !crate::is_reducible(&a) && crate::is_reducible(&c) {
+        std::mem::swap(&mut a, &mut c)
+    }
+    if crate::is_empty_reducible(&a) {
+        return Ok(c);
+    }
+    if !crate::is_reducible(&c) {
+        return Ok(Value::Lazy(Lazy::cup(a, c).into()));
+    }
+    let mut xs = b.vec_of(&a.members_for_enum(b)?)?;
+    b.check_set_size(xs.len() as u64)?;
+    for x in c.members_for_enum(b)?.iter() {
+        b.tick()?;
+        if !member(x, &a, b).map_err(Fault::demote_module)? {
+            b.check_set_size(xs.len() as u64 + 1)?;
+            b.push(&mut xs, x.clone())?
+        }
+    }
+    Value::enumeration(xs, b)
+}
+
+/// Left-biased function override, preserving construction order for subsequent folds
+pub fn override_function(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
+    let entries = |v: &Value| {
+        v.snapshot(b)?
+            .ok_or_else(|| crate::module_argument("@@", "a function", v, b))
+    };
+    let mut out = entries(left)?;
+    let len = out.len();
+    'rhs: for (k, v) in entries(right)? {
+        for (existing, _) in &out[..len] {
+            b.tick()?;
+            if eq(&k, existing, b)? {
+                continue 'rhs;
+            }
+        }
+        b.push(&mut out, (k, v))?;
+    }
+    Value::insertion_function(out, b)
+}
+
+/// FiniteSets checks Enumerable before it calls size
+pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
+    if !crate::tlc_enumerable(v) {
+        return Err(crate::module_argument(
+            "Cardinality",
+            "an enumerable set",
+            v,
+            b,
+        ));
+    }
+    let n = i32::try_from(crate::tlc_size(v, b)?)
+        .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
+    Ok(Value::Int(n.into()))
+}
+
+/// IsFiniteSet calls isFinite even on tuples, records and functions
+pub fn is_finite_set(v: &Value, b: Budget<'_>) -> R<bool> {
+    if v.runtime_class() == crate::RuntimeClass::FcnLambda {
+        return Err(Fault::eval("IsFiniteSet of a function lambda"));
+    }
+    match v {
+        Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => Ok(true),
+        _ => crate::finite_val(v, b),
+    }
+}
+
+/// FoldSet supplies the element before the accumulator
+pub fn fold_set(
+    set: &Value,
+    mut acc: Value,
+    b: Budget<'_>,
+    mut op: impl FnMut(&Value, Value) -> R<Value>,
+) -> R<Value> {
+    for x in set.members(b)?.iter() {
+        b.tick()?;
+        acc = op(x, acc)?
+    }
+    Ok(acc)
+}
+
+/// Quantify counts members satisfying the predicate
+pub fn quantify(
+    set: &Value,
+    b: Budget<'_>,
+    mut predicate: impl FnMut(&Value) -> R<bool>,
+) -> R<Value> {
+    let mut n = 0;
+    for x in set.members(b)?.iter() {
+        b.tick()?;
+        n += i64::from(predicate(x)?)
+    }
+    Ok(Value::Int(n))
+}
+
+/// FoldFunction, FoldSeq and FoldFunctionOnSet in domain enumeration order
+pub fn fold_function(
+    f: &Value,
+    keys: Option<&Value>,
+    acc: Value,
+    b: Budget<'_>,
+    mut op: impl FnMut(&Value, Value) -> R<Value>,
+) -> R<Value> {
+    if !f.is_fcn() {
+        return Err(crate::module_argument("FoldFunction", "a function", f, b));
+    }
+    let domain;
+    let set = match keys {
+        Some(s) => s,
+        None => {
+            domain = f.domain(b)?;
+            &domain
+        }
+    };
+    fold_set(set, acc, b, |k, a| {
+        op(
+            &f.apply(k, b)?
+                .ok_or_else(|| Fault::eval("key outside function domain"))?,
+            a,
+        )
+    })
+}
+
+/// SetToSeq lists a set in TLC order
+pub fn set_to_seq(set: &Value, b: Budget<'_>) -> R<Value> {
+    set.members(b).map(Value::tuple)
+}
+
+fn tuple(v: &Value, b: Budget<'_>) -> R<crate::Items<Value>> {
+    match v {
+        Value::Seq(xs, _) => Ok(xs.clone()),
+        Value::LazyFun(id) => tuple(&b.lazy_eval()?.fun_materialize(*id)?, b),
+        _ => Err(crate::module_argument("sequence operator", "a tuple", v, b)),
+    }
+}
+
+/// SortSeq uses TLC's stable insertion sort, including its comparator call order
+pub fn sort_seq(
+    seq: &Value,
+    b: Budget<'_>,
+    mut lt: impl FnMut(&Value, &Value) -> R<bool>,
+) -> R<Value> {
+    let mut xs = b.vec_of(&tuple(seq, b)?)?;
+    for i in 1..xs.len() {
+        let mut j = i;
+        while j > 0 {
+            b.tick()?;
+            if !lt(&xs[j], &xs[j - 1])? {
+                break;
+            }
+            xs.swap(j, j - 1);
+            j -= 1
+        }
+    }
+    Ok(Value::tuple(b.items(xs)?))
+}
+
+/// Direction and argument order of a sequence fold
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    Left,
+    Right,
+    LeftDomain,
+    RightDomain,
+}
+
+/// Fold sequence elements or one-based indices in the selected direction
+pub fn fold_seq(
+    mode: Fold,
+    seq: &Value,
+    mut acc: Value,
+    b: Budget<'_>,
+    mut op: impl FnMut(Value, Value) -> R<Value>,
+) -> R<Value> {
+    let xs = tuple(seq, b)?;
+    let right = matches!(mode, Fold::Right | Fold::RightDomain);
+    for j in 0..xs.len() {
+        b.tick()?;
+        let i = if right { xs.len() - 1 - j } else { j };
+        let x = if matches!(mode, Fold::LeftDomain | Fold::RightDomain) {
+            Value::Int(i as i64 + 1)
+        } else {
+            xs[i].clone()
+        };
+        acc = if right { op(x, acc)? } else { op(acc, x)? };
+    }
+    Ok(acc)
+}
+
+/// Select the first or last matching index in an inclusive one-based range, or zero
+pub fn select_in_seq(
+    seq: &Value,
+    range: Option<(i64, i64)>,
+    last: bool,
+    b: Budget<'_>,
+    mut predicate: impl FnMut(&Value) -> R<bool>,
+) -> R<Value> {
+    let xs = tuple(seq, b)?;
+    let (lo, hi) = range.unwrap_or((1, xs.len() as i64));
+    if lo > hi {
+        return Ok(Value::Int(0));
+    }
+    if lo < 1 || hi > xs.len() as i64 {
+        return Err(crate::module_argument(
+            "SelectInSubSeq",
+            "indices in the domain",
+            seq,
+            b,
+        ));
+    }
+    for offset in 0..=hi - lo {
+        b.tick()?;
+        let i = if last { hi - offset } else { lo + offset };
+        if predicate(&xs[i as usize - 1])? {
+            return Ok(Value::Int(i));
+        }
+    }
+    Ok(Value::Int(0))
+}
+
+/// RemoveFirstMatch stops testing once a match is found
+pub fn remove_first_match(
+    seq: &Value,
+    b: Budget<'_>,
+    mut predicate: impl FnMut(&Value) -> R<bool>,
+) -> R<Value> {
+    let xs = tuple(seq, b)?;
+    for (i, x) in xs.iter().enumerate() {
+        b.tick()?;
+        if predicate(x)? {
+            let mut out = b.vec_of(&xs)?;
+            out.remove(i);
+            return Ok(Value::tuple(b.items(out)?));
+        }
+    }
+    Ok(seq.clone())
+}
+
+/// LongestCommonPrefix of a nonempty set of sequences
+pub fn longest_common_prefix(s: &Value, b: Budget<'_>) -> R<Value> {
+    let xs = s.members(b)?;
+    let (first, rest) = xs
+        .split_first()
+        .ok_or_else(|| Fault::unsupported("LongestCommonPrefix of the empty set"))?;
+    let first = tuple(first, b)?;
+    let mut n = first.len();
+    for v in rest {
+        let ys = tuple(v, b)?;
+        n = n.min(ys.len());
+        for i in 0..n {
+            b.tick()?;
+            if !eq(&first[i], &ys[i], b)? {
+                n = i;
+                break;
+            }
+        }
+    }
+    Ok(Value::tuple(b.items_of(&first[..n])?))
+}
+
+/// Bitwise Java overrides with the operands used by each operation
+#[derive(Clone, Copy, Debug)]
+pub enum Bitwise {
+    And(i32, i32),
+    Or(i32, i32),
+    Xor(i32, i32),
+    Not(i32),
+    ShiftRight(i32, i32),
+}
+impl Bitwise {
+    /// Evaluate with Java int shift masking and logical right shift
+    pub fn eval(self) -> Value {
+        let v = match self {
+            Self::And(a, b) => a & b,
+            Self::Or(a, b) => a | b,
+            Self::Xor(a, b) => a ^ b,
+            Self::Not(x) => !x & (i32::MAX >> (x.leading_zeros().wrapping_sub(1) & 31)),
+            Self::ShiftRight(x, n) => {
+                (x.cast_unsigned().wrapping_shr(n.cast_unsigned())).cast_signed()
+            }
+        };
+        Value::Int(v.into())
+    }
+}
+
+/// Functions!IsInjective compares the images, including fields of record sets
+pub fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
+    if let Value::LazyFun(id) = v {
+        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+        return is_injective(&mat, budget);
+    }
+    let values: Vec<&Value> = match v {
+        Value::Seq(xs, _) => xs.iter().collect(),
+        Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
+        Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
+        Value::Lazy(l) => match &**l {
+            Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),
+            _ => {
+                return Err(Fault::unsupported(format!(
+                    "Functions!IsInjective of the set {v}, which TLC's Java fails on"
+                )));
+            }
+        },
+        _ => {
+            return Err(Fault::unsupported(format!(
+                "Functions!IsInjective of {v}, which is not a function and which TLC's Java fails on"
+            )));
+        }
+    };
+    // every pair is compared, even past a duplicate: TLC's Java visits the values in its own
+    // order, so an incomparable pair anywhere may fail there before any duplicate is found
+    let mut injective = true;
+    for (i, a) in values.iter().enumerate() {
+        for b in &values[i + 1..] {
+            // the pairs grow as the square of the length, so a long tuple must still see the
+            // deadline and cancellation
+            budget.tick()?;
+            match eq(a, b, budget) {
+                Ok(true) => injective = false,
+                Ok(false) => {}
+                Err(Fault::Eval(m)) => {
+                    return Err(Fault::unsupported(format!(
+                        "Functions!IsInjective over values TLC's Java may compare in another order: {m}"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(injective)
+}
+
+/// The three operator arguments to CausalOrder
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockOp {
+    Clock,
+    Node,
+    Domain,
+}
+
+/// VectorClocks!CausalOrder under the given fingerprint polynomial, if known
+pub fn causal_order(
+    log: &Value,
+    fp: Option<usize>,
+    budget: Budget<'_>,
+    mut apply: impl FnMut(ClockOp, &Value) -> R<Value>,
+) -> R<Value> {
+    use warpspec_modules::causal_order::{Line, causal_order};
+    use warpspec_modules::fp64::Key;
+    let decline = |why: String| Fault::unsupported(format!("VectorClocks!CausalOrder {why}"));
+    let Value::Seq(xs, Dom::Tuple) = log else {
+        return Err(decline(format!("of {log}, which is no tuple")));
+    };
+    // the hosts, as the Java's hash map keys them: strings and integers, which Java
+    // tells apart and compares as tier 0 does
+    let mut hosts: Vec<Value> = Vec::new();
+    let host_of = |hosts: &[Value], v: &Value| hosts.iter().position(|h| h == v);
+    let time_of = |vc: &Value, h: &Value| -> R<i64> {
+        match vc.apply(h, budget)? {
+            Some(Value::Int(t)) => Ok(t),
+            _ => Err(decline(format!(
+                "of a clock {vc} that gives host {h} no integer time, where the Java fails"
+            ))),
+        }
+    };
+    let mut lines = budget.vec(xs.len())?;
+    let mut clocks = budget.vec(xs.len())?;
+    for x in xs.iter() {
+        budget.tick()?;
+        let id = apply(ClockOp::Node, x)?;
+        // TLC's ints are 32-bit, so a wider one is no value TLC holds
+        if !matches!(id, Value::Str(_)) && !matches!(id, Value::Int(n) if i32::try_from(n).is_ok())
+        {
+            return Err(decline(format!(
+                "with a host {id} that is neither a string nor an integer"
+            )));
+        }
+        let vc = apply(ClockOp::Clock, x)?;
+        let time = time_of(&vc, &id)?;
+        let dom = apply(ClockOp::Domain, &vc)?;
+        if !dom.is_set() {
+            return Err(decline(format!("with a clock domain {dom} that is no set")));
+        }
+        let host = match host_of(&hosts, &id) {
+            Some(h) => h,
+            None => {
+                hosts.push(id.clone());
+                hosts.len() - 1
+            }
+        };
+        let mut known = Vec::new();
+        for d in dom.members(budget)?.iter() {
+            known.push((d.clone(), time_of(&vc, d)?));
+        }
+        lines.push(Line {
+            host,
+            time,
+            clock: Vec::new(),
+        });
+        clocks.push(known);
+    }
+    // every host is known once the log is read, as the Java's map is
+    for (line, known) in lines.iter_mut().zip(clocks) {
+        for (d, t) in known {
+            let Some(h) = host_of(&hosts, &d) else {
+                return Err(decline(format!(
+                    "with a clock naming {d}, which logged no line, where the Java fails"
+                )));
+            };
+            line.clock.push((h, t));
+        }
+    }
+    let keys: Vec<Key<'_>> = hosts
+        .iter()
+        .map(|h| match h {
+            Value::Str(s) => Ok(Key::Str(s.as_str())),
+            Value::Int(n) => Ok(Key::Int(*n as i32)),
+            h => Err(decline(format!(
+                "with a host {h} that is neither a string nor an integer"
+            ))),
+        })
+        .collect::<R<_>>()?;
+    let order = causal_order(&lines, &keys, fp).map_err(decline)?;
+    Ok(Value::tuple(budget.items_from(
+        order.len(),
+        order.into_iter().map(|i| xs[i].clone()),
+    )?))
+}
+
+/// Contains compares the sequence elements from left to right
+pub fn contains_in_seq(seq: &Value, x: &Value, b: Budget<'_>) -> R<bool> {
+    for v in tuple(seq, b)?.iter() {
+        b.tick()?;
+        if eq(v, x, b)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// RemoveFirst drops only the first equal element
+pub fn remove_first(seq: &Value, x: &Value, b: Budget<'_>) -> R<Value> {
+    remove_first_match(seq, b, |v| eq(v, x, b))
+}
+
+/// IsPrefix compares only the required prefix, after checking the lengths
+pub fn is_prefix(prefix: &Value, seq: &Value, b: Budget<'_>) -> R<bool> {
+    let p = tuple(prefix, b)?;
+    let xs = tuple(seq, b)?;
+    if p.len() > xs.len() {
+        return Ok(false);
+    }
+    for (x, y) in p.iter().zip(xs.iter()) {
+        b.tick()?;
+        if !eq(x, y, b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Suffixes includes the empty tuple
+pub fn suffixes(seq: &Value, b: Budget<'_>) -> R<Value> {
+    let xs = tuple(seq, b)?;
+    let mut out = Vec::new();
+    for i in (0..=xs.len()).rev() {
+        b.tick()?;
+        b.check_set_size(out.len() as u64 + 1)?;
+        b.push(&mut out, Value::tuple(b.items_of(&xs[i..])?))?
+    }
+    Ok(Value::set_sorted(b.items(out)?))
+}
+
+/// AllSubSeqs preserves element order while removing arbitrary positions
+pub fn all_sub_seqs(seq: &Value, b: Budget<'_>) -> R<Value> {
+    let xs = tuple(seq, b)?;
+    if xs.len() > crate::MAX_SUBSET_BASE {
+        return Err(Fault::unsupported("too many subsequences to list"));
+    }
+    let mut out = Vec::new();
+    for mask in 0..1usize << xs.len() {
+        b.tick()?;
+        b.check_set_size(out.len() as u64 + 1)?;
+        let items = xs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, x)| x.clone());
+        b.push(
+            &mut out,
+            Value::tuple(b.items_from(mask.count_ones() as usize, items)?),
+        )?;
+    }
+    Value::enumeration(out, b)
+}
+
+/// String overrides of ReplaceFirstSubSeq and ReplaceAllSubSeqs
+pub use warpspec_sema::overrides::replace_string;
+
+/// Range lists distinct images of a function
+pub fn range(f: &Value, b: Budget<'_>) -> R<Value> {
+    let entries = f
+        .graph(b)?
+        .ok_or_else(|| crate::module_argument("Range", "a function", f, b))?;
+    Value::enumeration(b.collect(entries.into_iter().map(|(_, v)| v))?, b)
+}
+
+/// AntiFunction chooses the first preimage in normalized domain order
+pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
+    let entries = f
+        .graph(b)?
+        .ok_or_else(|| crate::module_argument("AntiFunction", "a function", f, b))?;
+    let mut out = Vec::new();
+    'entry: for (key, image) in entries {
+        for (v, _) in &out {
+            b.tick()?;
+            if eq(&image, v, b)? {
+                continue 'entry;
+            }
+        }
+        b.push(&mut out, (image, key))?;
+    }
+    Value::fun(out, Dom::Listed, b)
+}
+
+/// Enumerate kSubset directly in lexicographic order when a caller requires its listing
+pub fn k_subset_members(k: i32, set: &Value, b: Budget<'_>) -> R<crate::Items<Value>> {
+    let xs = set.members(b)?;
+    let Ok(k) = usize::try_from(k) else {
+        return Ok(crate::Items::empty());
+    };
+    if k > xs.len() {
+        return Ok(crate::Items::empty());
+    }
+    let mut slots = b.collect(0..k)?;
+    let mut out = Vec::new();
+    loop {
+        b.tick()?;
+        b.check_set_size(out.len() as u64 + 1)?;
+        if out.len() as u64 >= crate::LIST_LIMIT {
+            return Err(Fault::unsupported("too many subsets to list"));
+        }
+        let subset = b.items_from(k, slots.iter().map(|&i| xs[i].clone()))?;
+        b.push(&mut out, Value::set_sorted(subset))?;
+        let Some(j) = (0..k).rev().find(|&j| slots[j] < xs.len() - k + j) else {
+            break;
+        };
+        slots[j] += 1;
+        for i in j + 1..k {
+            slots[i] = slots[i - 1] + 1
+        }
+    }
+    b.items(out)
+}

@@ -1,5 +1,9 @@
 //! Canonical TLC TLA+ value core shared across `warpspec-interp` and `warpspec-gen`.
 //!
+//! - [`bags`] and [`stdlib`] evaluate pure operators with callbacks for TLA+ arguments
+//! - [`formats`] converts JSON, CSV and SVG values and evaluates ChiSquare
+//! - [`tlc_ext`] computes TLC fingerprints and transforms numbered states
+//! - [`Value::runtime_class`] and [`Value::snapshot`] expose TLC class and iteration order
 //! - [`cbor`]: CommunityModules CBOR encoding, decoding and comparison order
 //! - [`val`]: canonical `Value` representation (compact 2-word enum with thin-pointer shared
 //!   [`list::List`] backing, TLC `UniqueString` [`Atom`]s, lazy sets, intervals, records,
@@ -19,14 +23,19 @@
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
 //!   (`BudgetedVec`, `BudgetedString`).
 
+pub mod bags;
 pub mod cbor;
 pub mod draw;
 pub mod error;
+pub mod formats;
 pub mod integer;
 pub mod kind;
 pub mod list;
 pub mod memory;
 pub mod obligation;
+mod runtime;
+pub mod stdlib;
+pub mod tlc_ext;
 pub mod val;
 
 pub use error::{
@@ -42,6 +51,7 @@ pub use memory::{
     ADMIT_FROM, BudgetedDeque, BudgetedString, BudgetedVec, Gate, Held, MemoryLimit, held,
 };
 pub use obligation::{Carried, Evidence, Facts, Obligation, ObligationSet, Site, Unmet};
+pub use runtime::{Normalization, RuntimeClass, SetSource, flat_comparable, module_argument};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, LazySet,
     Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp,

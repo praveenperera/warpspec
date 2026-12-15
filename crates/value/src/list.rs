@@ -7,7 +7,7 @@
 //! kind of value holding them, as one list may be held as a set and as a sequence.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::fmt;
 use std::hash::Hasher;
 use std::marker::PhantomData;
@@ -47,6 +47,8 @@ pub enum ExactErr<T, E> {
 /// What a list's allocation starts with; the parts follow at [`List::layout`]'s offset.
 #[repr(C)]
 struct Header {
+    // only unnormalized functions need a permutation of their canonical slots
+    order: OnceCell<Box<EntryOrder>>,
     /// How many lists point here.
     strong: Cell<usize>,
     /// The parts' hash, [`UNKNOWN`] until computed.
@@ -110,6 +112,7 @@ impl<T> List<T> {
         // SAFETY: `raw` is a fresh allocation of `layout`, which holds a header at 0.
         unsafe {
             ptr.as_ptr().write(Header {
+                order: OnceCell::new(),
                 strong: Cell::new(1),
                 hash: Cell::new(UNKNOWN),
                 len,
@@ -178,6 +181,7 @@ impl<T> List<T> {
                         self.written,
                     ));
                     let (layout, _) = List::<T>::layout(self.ptr.as_ref().len);
+                    std::ptr::drop_in_place(self.ptr.as_ptr());
                     dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
                 }
             }
@@ -256,6 +260,7 @@ impl<T> List<T> {
                         self.written,
                     ));
                     let (layout, _) = List::<T>::layout(self.ptr.as_ref().len);
+                    std::ptr::drop_in_place(self.ptr.as_ptr());
                     dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
                 }
             }
@@ -326,6 +331,7 @@ impl<T> Drop for List<T> {
         // dropped and freed once, with the layout they were made with.
         unsafe {
             std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(parts, len));
+            std::ptr::drop_in_place(self.ptr.as_ptr());
             dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
         }
     }
@@ -509,6 +515,79 @@ impl Hasher for Prehashed {
     }
 }
 
+enum EntryOrder {
+    Unbuilt,
+    Unsortable(crate::DeferredFault),
+    Insertion {
+        slots: Vec<usize>,
+        normalized: Cell<bool>,
+    },
+}
+
+impl<T> List<T> {
+    pub(crate) fn defer_sort(&self, fault: crate::DeferredFault) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Unsortable(fault)))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn sort_fault(&self) -> Option<&crate::DeferredFault> {
+        match self.header().order.get()?.as_ref() {
+            EntryOrder::Unsortable(fault) => Some(fault),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn retain_unbuilt(&self) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Unbuilt))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn unbuilt(&self) -> bool {
+        matches!(
+            self.header().order.get().map(Box::as_ref),
+            Some(EntryOrder::Unbuilt)
+        )
+    }
+
+    pub(crate) fn retain_order(&self, slots: Vec<usize>) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert_eq!(self.len(), slots.len());
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Insertion {
+                    slots,
+                    normalized: Cell::new(false)
+                }))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn insertion_order(&self) -> Option<&[usize]> {
+        match self.header().order.get()?.as_ref() {
+            EntryOrder::Insertion { slots, normalized } if !normalized.get() => Some(slots),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mark_normalized(&self) {
+        if let Some(EntryOrder::Insertion { normalized, .. }) =
+            self.header().order.get().map(Box::as_ref)
+        {
+            normalized.set(true)
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

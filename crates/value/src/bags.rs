@@ -1,0 +1,254 @@
+//! TLC Bags and BagsExt operations on function snapshots
+use crate::{
+    Budget, Dom, Fault, Normalization, R, Value, eq, fun_sorted, module_argument, tlc_enumerable,
+};
+
+type Graph = Vec<(Value, Value)>;
+
+fn graph(op: &str, v: &Value, b: Budget<'_>) -> R<Graph> {
+    v.snapshot(b)?
+        .ok_or_else(|| module_argument(op, "a function with a finite domain", v, b))
+}
+
+// both conversions precede the first argument check in the Java methods
+fn operands(op: &str, left: &Value, right: &Value, b: Budget<'_>) -> R<(Graph, Graph)> {
+    let lhs = left.snapshot(b)?;
+    let rhs = right.snapshot(b)?;
+    let invalid = |v: &Value| module_argument(op, "a function with a finite domain", v, b);
+    Ok((
+        lhs.ok_or_else(|| invalid(left))?,
+        rhs.ok_or_else(|| invalid(right))?,
+    ))
+}
+
+fn integer(v: &Value) -> R<i32> {
+    i32::try_from(v.as_int()?)
+        .map_err(|_| Fault::unsupported("bag multiplicity outside TLC's integers"))
+}
+
+fn add(x: i32, y: i32) -> R<Value> {
+    x.checked_add(y)
+        .map(|n| Value::Int(n.into()))
+        .ok_or_else(|| Fault::module(format!("Overflow when computing {x}+{y}")))
+}
+
+fn valid(kv: &Graph) -> bool {
+    kv.iter()
+        .all(|(_, v)| matches!(v, Value::Int(1..=2147483647)))
+}
+
+/// EmptyBag retains a listed function domain
+pub fn empty_bag() -> Value {
+    Value::Seq(crate::Items::empty(), Dom::Listed)
+}
+
+/// IsABag tests the range without sorting the keys
+pub fn is_a_bag(v: &Value, b: Budget<'_>) -> R<bool> {
+    Ok(v.snapshot(b)?.as_ref().is_some_and(valid))
+}
+
+/// BagCardinality validates each count immediately before adding it
+pub fn bag_cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
+    let mut total = 0i32;
+    for (_, count) in graph("BagCardinality", v, b)? {
+        b.tick()?;
+        if !matches!(count, Value::Int(n) if n > 0) {
+            return Err(module_argument("BagCardinality", "a bag", v, b));
+        }
+        let n = integer(&count)?;
+        total = total
+            .checked_add(n)
+            .ok_or_else(|| Fault::module(format!("Overflow when computing {total}+{n}")))?;
+    }
+    Ok(Value::Int(total.into()))
+}
+
+fn lookup(op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i32> {
+    let entries = v
+        .snapshot(b)?
+        .ok_or_else(|| Fault::eval(format!("{op} requires a function")))?;
+    for (k, count) in entries {
+        b.tick()?;
+        if eq(key, &k, b)? {
+            if !matches!(count, Value::Int(_)) {
+                return Err(module_argument(op, "a bag", v, b));
+            }
+            return integer(&count);
+        }
+    }
+    Ok(0)
+}
+
+/// CopiesIn reads only the first matching count, even if it is negative
+pub fn copies_in(key: &Value, v: &Value, b: Budget<'_>) -> R<Value> {
+    lookup("CopiesIn", key, v, b).map(|n| Value::Int(n.into()))
+}
+
+/// BagIn tests for a strictly positive count
+pub fn bag_in(key: &Value, v: &Value, b: Budget<'_>) -> R<bool> {
+    Ok(lookup("BagIn", key, v, b)? > 0)
+}
+
+/// Insert a mapped key, adding counts only when two keys coincide
+fn accumulate(out: &mut Graph, key: Value, count: Value, b: Budget<'_>) -> R<()> {
+    for (k, n) in out.iter_mut() {
+        b.tick()?;
+        if eq(&key, k, b)? {
+            *n = add(integer(n)?, integer(&count)?)?;
+            return Ok(());
+        }
+    }
+    b.check_set_size(out.len() as u64 + 1)?;
+    b.push(out, (key, count))
+}
+
+/// BagCup compares each right key with the original left keys
+pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
+    let a = left.snapshot(b)?;
+    let c = right.snapshot(b)?;
+    // passing a failed conversion into IsABag throws before the module error
+    let checked = |entries: Option<Graph>, v: &Value| {
+        let entries = entries.ok_or_else(|| Fault::eval("BagCup requires a function"))?;
+        if !valid(&entries) {
+            return Err(module_argument("(+)", "a bag", v, b));
+        }
+        Ok(entries)
+    };
+    let mut out = checked(a, left)?;
+    let rhs = checked(c, right)?;
+    let len = out.len();
+    'right: for (k, v) in rhs {
+        for (key, count) in &mut out[..len] {
+            b.tick()?;
+            if eq(&k, key, b)? {
+                *count = add(integer(count)?, integer(&v)?)?;
+                continue 'right;
+            }
+        }
+        b.push(&mut out, (k, v))?;
+    }
+    Value::insertion_function(out, b)
+}
+
+fn difference(key: &Value, count: &Value, rhs: &Graph, b: Budget<'_>) -> R<i32> {
+    let n = integer(count)?;
+    for (k, v) in rhs {
+        b.tick()?;
+        if eq(key, k, b)? {
+            return Ok(n.wrapping_sub(integer(v)?));
+        }
+    }
+    Ok(n)
+}
+
+/// BagDiff retains positive differences in the left operand's order
+pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
+    let (lhs, rhs) = operands("(-)", left, right, b)?;
+    let mut out = b.vec(lhs.len())?;
+    for (k, v) in lhs {
+        b.tick()?;
+        let n = difference(&k, &v, &rhs, b)?;
+        if n > 0 {
+            out.push((k, Value::Int(n.into())))
+        }
+    }
+    if left.normalization() == Normalization::Normalized {
+        fun_sorted(out, Dom::Listed, b)
+    } else {
+        Value::insertion_function(out, b)
+    }
+}
+
+/// SqSubseteq stops at the first positive Java int difference, including absent keys
+pub fn sq_subseteq(left: &Value, right: &Value, b: Budget<'_>) -> R<bool> {
+    let (lhs, rhs) = operands("SqSubseteq", left, right, b)?;
+    for (k, v) in lhs {
+        b.tick()?;
+        if difference(&k, &v, &rhs, b)? > 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn listed(op: &str, s: &Value, b: Budget<'_>) -> R<crate::Items<Value>> {
+    if !tlc_enumerable(s) {
+        return Err(module_argument(op, "a finite enumerable set", s, b));
+    }
+    s.normalized_members(b)
+}
+
+/// BagUnion normalizes the outer set and returns a singleton's member verbatim
+pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
+    let xs = listed("BagUnion", set, b)?;
+    let Some((first, rest)) = xs.split_first() else {
+        return Ok(empty_bag());
+    };
+    if rest.is_empty() {
+        return Ok(first.clone());
+    }
+    let snapshot = |x: &Value| {
+        x.snapshot(b)?
+            .ok_or_else(|| module_argument("BagUnion", "a set of bags", set, b))
+    };
+    let mut out = snapshot(first)?;
+    b.check_set_size(out.len() as u64)?;
+    for bag in rest {
+        b.tick()?;
+        for (k, v) in snapshot(bag)? {
+            accumulate(&mut out, k, v, b)?
+        }
+    }
+    Value::insertion_function(out, b)
+}
+
+/// BagOfAll applies the operator once per key, coalescing equal results
+pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Value>) -> R<Value> {
+    let mut out = Vec::new();
+    for (k, v) in graph("BagOfAll", bag, b)? {
+        b.tick()?;
+        accumulate(&mut out, op(&k)?, v, b)?;
+    }
+    Value::insertion_function(out, b)
+}
+
+/// BagToSet returns the domain without inspecting multiplicities
+pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
+    if !bag.is_fcn() {
+        return Err(module_argument("BagToSet", "a function", bag, b));
+    }
+    if bag.normalization() == Normalization::Insertion {
+        let entries = graph("BagToSet", bag, b)?;
+        return Value::set_unsized(b.collect(entries.into_iter().map(|(k, _)| k))?, b, true);
+    }
+    bag.domain(b)
+}
+
+/// SetToBag converts a normalized set enumeration to unit counts
+pub fn set_to_bag(set: &Value, b: Budget<'_>) -> R<Value> {
+    let xs = listed("SetToBag", set, b)?;
+    fun_sorted(
+        b.collect(xs.iter().cloned().map(|k| (k, Value::Int(1))))?,
+        Dom::Listed,
+        b,
+    )
+}
+
+/// FoldBag calls the operator with the accumulator first, in snapshot order
+pub fn fold_bag(
+    bag: &Value,
+    mut acc: Value,
+    b: Budget<'_>,
+    mut op: impl FnMut(Value, &Value) -> R<Value>,
+) -> R<Value> {
+    for (k, n) in graph("FoldBag", bag, b)? {
+        if !matches!(n, Value::Int(i) if i > 0) {
+            return Err(module_argument("FoldBag", "a positive multiplicity", &n, b));
+        }
+        for _ in 0..integer(&n)? {
+            b.tick()?;
+            acc = op(acc, &k)?
+        }
+    }
+    Ok(acc)
+}
