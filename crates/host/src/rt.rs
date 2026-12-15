@@ -22,10 +22,10 @@
 //! the print or register write the number the generator gave it, so one evaluated in a
 //! prefix that several of Next's branches share is done once per state, as TLC does it
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
-use std::io::Write as _;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::thread::{self, ThreadId};
+use warpspec_abi::effect_gate::{AfterSearch, EffectGate, FirstOwner, LiveAuthority, StartupOutcome};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
 /// Runtime operations visible when TLC recovers a behavior
@@ -121,30 +121,68 @@ pub enum Mute {
     All,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum ActionReplay {
+    #[default]
     Search,
     Through(u32),
     Unplaced,
 }
 
-thread_local! {
-    /// The level this thread expands at, when it differs from the others'
-    static THREAD_LEVEL: Cell<Option<i64>> = const { Cell::new(None) };
-    /// Only Next's effects through the action that supplies the trace step are visible
-    static RECOVERY_CUT: Cell<ActionReplay> = const { Cell::new(ActionReplay::Search) };
-    static RECOVERY_LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-    /// The effects already done while expanding the current state
-    static DONE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    /// The register reads already made while expanding the current state, by number
-    static READS: RefCell<Vec<(u64, Option<i64>)>> = const { RefCell::new(Vec::new()) };
-    /// The print being built
-    static PRINT: RefCell<Print> = const { RefCell::new(Print { on: false, fx: 0, parts: Vec::new(), cur: Vec::new() }) };
-    /// Init's effects as [`record_start`] runs the model's start, which it keeps rather than
-    /// does
-    static RECORDING: RefCell<Option<Vec<(u64, Effect)>>> = const { RefCell::new(None) };
+/// The generated hooks have no context argument. The run owns their worker state,
+/// indexed by the calling thread and discarded together at the next search
+#[derive(Default)]
+struct Worker {
+    level: Option<i64>,
+    cut: ActionReplay,
+    recovery_lines: Option<Vec<String>>,
+    done: Vec<u64>,
+    reads: Vec<(u64, Option<i64>)>,
+    print: Print,
+    recording: Option<Vec<(u64, Effect)>>,
 }
 
+#[derive(Default)]
+struct Run {
+    workers: HashMap<ThreadId, Worker>,
+    output: Option<LiveOutput>,
+}
+
+static RUN: LazyLock<Mutex<Run>> = LazyLock::new(Mutex::default);
+
+fn run_state() -> MutexGuard<'static, Run> {
+    RUN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn worker<T>(f: impl FnOnce(&mut Worker) -> T) -> T {
+    f(run_state().workers.entry(thread::current().id()).or_default())
+}
+
+warpspec_abi::effect_io!();
+
+/// The compiled runner sends output to its parent, which owns verdict publication
+struct LiveOutput {
+    gate: EffectGate,
+    authority: LiveAuthority,
+}
+
+impl LiveOutput {
+    fn new() -> Self {
+        let mut gate = EffectGate::new(AfterSearch::Nothing).expect("runtime effect gate");
+        let authority = gate.grant_live(FirstOwner::Compiled).expect("fresh runner").authority;
+        // the generator has already evaluated startup before launching this model
+        gate.commit_startup(&authority, StartupOutcome::Evaluated).expect("fresh startup");
+        Self { gate, authority }
+    }
+
+    fn print(&mut self, text: &[u8]) {
+        let permit = self.gate.authorize_print(&self.authority).expect("live runner output");
+        // a closed stdout loses the line, as it would lose TLC's
+        let _ = effect_io::print(permit, text);
+    }
+}
+
+#[derive(Default)]
 struct Print {
     /// Whether the print happens
     on: bool,
@@ -164,7 +202,7 @@ pub fn set_level(level: u64) {
 
 /// Sets the level this thread expands at, or `None` to follow [`set_level`]
 pub fn set_thread_level(level: Option<u64>) {
-    THREAD_LEVEL.with(|l| l.set(level.map(|l| l as i64)));
+    worker(|w| w.level = level.map(|l| l as i64));
 }
 
 /// Run a diagnostic expansion at its original depth without changing the search level
@@ -172,10 +210,10 @@ pub(crate) fn at_level<T>(level: u64, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<i64>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            THREAD_LEVEL.set(self.0);
+            worker(|w| w.level = self.0);
         }
     }
-    let _restore = Restore(THREAD_LEVEL.replace(Some(level as i64)));
+    let _restore = Restore(worker(|w| w.level.replace(level as i64)));
     f()
 }
 
@@ -231,6 +269,7 @@ fn regs() -> std::sync::MutexGuard<'static, BTreeMap<i64, i64>> {
 /// start replays what Init set, and effects unmuted; `started` then records them for
 /// [`replay_from_start`]
 pub fn begin() {
+    *run_state() = Run::default();
     regs().clear();
     START.lock().unwrap_or_else(|e| e.into_inner()).clear();
     INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -277,15 +316,13 @@ pub fn replay_from_init() {
 pub fn rehearse<T>(f: impl FnOnce() -> T) -> T {
     let regs_were = snapshot();
     let pending_was = PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let done_was = DONE.with(|d| d.borrow().clone());
-    let reads_were = READS.with(|r| r.borrow().clone());
+    let saved = worker(|w| (w.done.clone(), w.reads.clone()));
     let was = mute(Mute::Prints);
     let out = f();
     mute(was);
     restore(&regs_were);
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = pending_was;
-    DONE.with(|d| *d.borrow_mut() = done_was);
-    READS.with(|r| *r.borrow_mut() = reads_were);
+    worker(|w| (w.done, w.reads) = saved);
     out
 }
 
@@ -313,42 +350,41 @@ pub fn fx_at(fx: u64, i: u64) -> u64 {
 /// Whether effect `fx` happens now: 0 always does, another only the first time while
 /// expanding one state
 fn fresh(fx: u64) -> bool {
-    match RECOVERY_CUT.get() {
-        // the loop identity no longer names the action, but a boundary
-        // including all or no numbered effects needs no action comparison
-        ActionReplay::Through(0) => return false,
-        ActionReplay::Through(warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS) if fx != 0 => {}
-        ActionReplay::Through(_) if fx & (1 << 63) != 0 => {
-            RECOVERY_CUT.set(ActionReplay::Unplaced);
-            return false;
-        }
-        ActionReplay::Through(cut) if fx == 0 || fx > u64::from(cut) => return false,
-        ActionReplay::Unplaced => return false,
-        ActionReplay::Search | ActionReplay::Through(_) => {}
-    }
-    fx == 0
-        || DONE.with(|d| {
-            let mut d = d.borrow_mut();
-            if d.contains(&fx) {
-                false
-            } else {
-                d.push(fx);
-                true
+    worker(|w| w.fresh(fx))
+}
+
+impl Worker {
+    fn fresh(&mut self, fx: u64) -> bool {
+        match self.cut {
+            ActionReplay::Through(0) | ActionReplay::Unplaced => return false,
+            ActionReplay::Through(warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS) if fx != 0 => {}
+            // a loop identity no longer names the action that supplied it
+            ActionReplay::Through(_) if fx & (1 << 63) != 0 => {
+                self.cut = ActionReplay::Unplaced;
+                return false;
             }
-        })
+            ActionReplay::Through(cut) if fx == 0 || fx > u64::from(cut) => return false,
+            ActionReplay::Search | ActionReplay::Through(_) => {}
+        }
+        if fx == 0 { return true; }
+        if self.done.contains(&fx) { return false; }
+        self.done.push(fx);
+        true
+    }
 }
 
 /// `TLCGet("level")` where the model expands a state: that state's level
 pub fn level() -> i64 {
-    THREAD_LEVEL
-        .with(Cell::get)
+    worker(|w| w.level)
         .unwrap_or_else(|| LEVEL.load(Ordering::Relaxed))
 }
 
 /// Starts the expansion of a state
 pub fn expand_begin() -> u64 {
-    DONE.with(|d| d.borrow_mut().clear());
-    READS.with(|r| r.borrow_mut().clear());
+    worker(|w| {
+        w.done.clear();
+        w.reads.clear();
+    });
     0
 }
 
@@ -358,26 +394,19 @@ pub struct ExpansionReads(Vec<(u64, Option<i64>)>);
 
 impl ExpansionReads {
     pub(crate) fn current() -> Self {
-        Self(READS.with_borrow(Clone::clone))
+        Self(worker(|w| w.reads.clone()))
     }
 }
 
 /// Register `i` as read `fx`: read once per state expanded for a read numbered `fx`, which
 /// the slots that share it see alike, and afresh for 0
 fn read(fx: u64, i: i64) -> Option<i64> {
-    if fx == 0 {
-        return current(i);
-    }
-    READS.with(|r| {
-        let mut r = r.borrow_mut();
-        match r.iter().find(|(f, _)| *f == fx) {
-            Some(&(_, v)) => v,
-            None => {
-                let v = current(i);
-                r.push((fx, v));
-                v
-            }
-        }
+    worker(|w| {
+        if fx == 0 { return current(w, i); }
+        if let Some(&(_, v)) = w.reads.iter().find(|(f, _)| *f == fx) { return v; }
+        let v = current(w, i);
+        w.reads.push((fx, v));
+        v
     })
 }
 
@@ -385,13 +414,11 @@ fn read(fx: u64, i: i64) -> Option<i64> {
 /// to do later, the start reads the last value it wrote to `i` itself: TLC evaluates the
 /// ASSUMEs and Init in order, so a read after a write sees it, and a value the start computes
 /// from it is the one recorded, which a replay of the recorded writes cannot fix afterwards
-fn current(i: i64) -> Option<i64> {
-    let written = RECORDING.with(|r| {
-        r.borrow().as_ref().and_then(|kept| {
-            kept.iter().rev().find_map(|(_, e)| match *e {
-                Effect::Set(j, v) if j == i => Some(v),
-                _ => None,
-            })
+fn current(w: &Worker, i: i64) -> Option<i64> {
+    let written = w.recording.as_ref().and_then(|kept| {
+        kept.iter().rev().find_map(|(_, e)| match *e {
+            Effect::Set(j, v) if j == i => Some(v),
+            _ => None,
         })
     });
     written.or_else(|| regs().get(&i).copied())
@@ -411,7 +438,7 @@ pub fn reg_get(fx: u64, i: i64) -> i64 {
 /// Keeps `e`, numbered `fx`, when [`record_start`] runs the model's start; else gives it back
 /// to do now
 fn record(fx: u64, e: Effect) -> Option<Effect> {
-    RECORDING.with(|r| match r.borrow_mut().as_mut() {
+    worker(|w| match w.recording.as_mut() {
         Some(r) => {
             r.push((fx, e));
             None
@@ -422,15 +449,15 @@ fn record(fx: u64, e: Effect) -> Option<Effect> {
 
 /// Whether [`record_start`] is running the model's start on this thread
 fn recording() -> bool {
-    RECORDING.with(|r| r.borrow().is_some())
+    worker(|w| w.recording.is_some())
 }
 
 /// Runs the model's start, `start`, keeping Init's effects rather than doing them, for the
 /// search to do in Init's order with [`start_through`] and [`start_rest`]
 pub fn record_start(start: fn()) {
-    RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    worker(|w| w.recording = Some(Vec::new()));
     start();
-    let done = RECORDING.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    let done = worker(|w| w.recording.take()).unwrap_or_default();
     *INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()) = done.clone();
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = done.into();
 }
@@ -514,8 +541,8 @@ pub fn pr_begin(on: bool, fx: u64) -> u64 {
     if on && !recording() {
         EFFECTS.fetch_add(1, Ordering::Relaxed);
     }
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    worker(|w| {
+        let p = &mut w.print;
         p.on = on;
         p.fx = fx;
         p.parts.clear();
@@ -530,8 +557,8 @@ const TOK: u64 = 0;
 
 /// The first `n` bytes of `word`, little-endian, where `on`
 pub fn pr_text(_tok: u64, on: bool, word: u64, n: u32) -> u64 {
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    worker(|w| {
+        let p = &mut w.print;
         if p.on && on {
             let n = (n as usize).min(8);
             p.cur.extend_from_slice(&word.to_le_bytes()[..n]);
@@ -542,8 +569,8 @@ pub fn pr_text(_tok: u64, on: bool, word: u64, n: u32) -> u64 {
 
 /// Integer `v`, where `on`
 pub fn pr_int(_tok: u64, on: bool, v: i64) -> u64 {
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    worker(|w| {
+        let p = &mut w.print;
         if p.on && on {
             p.cur.extend_from_slice(v.to_string().as_bytes());
         }
@@ -553,8 +580,8 @@ pub fn pr_int(_tok: u64, on: bool, v: i64) -> u64 {
 
 /// Ends `Print`'s first value
 pub fn pr_next(_tok: u64, _on: bool) -> u64 {
-    PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    worker(|w| {
+        let p = &mut w.print;
         let cur = std::mem::take(&mut p.cur);
         p.parts.push(String::from_utf8_lossy(&cur).into_owned());
     });
@@ -563,8 +590,8 @@ pub fn pr_next(_tok: u64, _on: bool) -> u64 {
 
 /// Ends the print, writing its line
 pub fn pr_end(_tok: u64, _on: bool) -> u64 {
-    let line = PRINT.with(|p| {
-        let mut p = p.borrow_mut();
+    let line = worker(|w| {
+        let p = &mut w.print;
         let cur = std::mem::take(&mut p.cur);
         p.parts.push(String::from_utf8_lossy(&cur).into_owned());
         let on = std::mem::replace(&mut p.on, false);
@@ -640,7 +667,7 @@ impl PrintLog {
 
 /// Writes one print's text to stdout, each of its lines as `print: <line>`, in one write
 fn print_line(text: &str) {
-    if RECOVERY_LINES.with_borrow_mut(|lines| lines.as_mut().is_some_and(|lines| { lines.push(text.to_owned()); true })) {
+    if worker(|w| w.recovery_lines.as_mut().is_some_and(|lines| { lines.push(text.to_owned()); true })) {
         return;
     }
     if COLLECTING.load(Ordering::Acquire) && let Some(log) = PRINT_LOG.lock().unwrap().as_mut() {
@@ -653,10 +680,7 @@ fn print_line(text: &str) {
         out.push_str(l);
         out.push('\n');
     }
-    let mut stdout = std::io::stdout().lock();
-    // a closed stdout loses the line, as it would lose TLC's
-    let _ = stdout.write_all(out.as_bytes());
-    let _ = stdout.flush();
+    run_state().output.get_or_insert_with(LiveOutput::new).print(out.as_bytes());
 }
 
 impl RecoveryEffects {
@@ -705,14 +729,15 @@ impl RecoveryEffects {
         struct Restore(ActionReplay, Mute);
         impl Drop for Restore {
             fn drop(&mut self) {
-                RECOVERY_CUT.set(self.0);
+                worker(|w| w.cut = self.0);
                 mute(self.1);
             }
         }
-        let _restore = Restore(RECOVERY_CUT.replace(ActionReplay::Through(cut)), mute(Mute::Off));
+        let previous = worker(|w| std::mem::replace(&mut w.cut, ActionReplay::Through(cut)));
+        let _restore = Restore(previous, mute(Mute::Off));
         expand_begin();
         at_level(level, run);
-        !matches!(RECOVERY_CUT.get(), ActionReplay::Unplaced)
+        !matches!(worker(|w| w.cut), ActionReplay::Unplaced)
     }
 }
 
@@ -731,15 +756,15 @@ pub(crate) fn capture_recovery<T>(run: impl FnOnce() -> Option<T>) -> Option<(T,
     }
     impl Drop for Recovery {
         fn drop(&mut self) {
-            RECOVERY_LINES.take();
+            worker(|w| w.recovery_lines.take());
             mute(self.was);
             if let Some(before) = &self.before { restore(before); }
         }
     }
     let mut recovery = Recovery { before: Some(snapshot()), was: mute(Mute::Off) };
-    RECOVERY_LINES.replace(Some(Vec::new()));
+    worker(|w| w.recovery_lines = Some(Vec::new()));
     let verified = run()?;
-    let lines = RECOVERY_LINES.take().expect("recovery captures prints");
+    let lines = worker(|w| w.recovery_lines.take()).expect("recovery captures prints");
     recovery.before = None;
     drop(recovery);
     Some((verified, lines))
@@ -1126,6 +1151,36 @@ mod pprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_io_only_uses_the_permit_boundary() {
+        let source = include_str!("rt.rs").split_once("#[cfg(test)]").unwrap().0;
+        let compact: String = source.split_whitespace().collect();
+        for direct in ["fs::write", "OpenOptions", "process::Command", "Command::new",
+                       "SystemTime::now", "Instant::now", "stdout(", "println!", "print!", "thread_local!"] {
+            assert!(!compact.contains(direct), "direct runtime operation: {direct}");
+        }
+        assert!(compact.contains("effect_io::print("));
+    }
+
+    #[test]
+    fn worker_expansions_keep_separate_levels_reads_and_effects() {
+        let mut run = Run::default();
+        let first = thread::current().id();
+        let second = thread::spawn(|| thread::current().id()).join().unwrap();
+        let a = run.workers.entry(first).or_default();
+        a.level = Some(5);
+        a.reads.push((7, Some(11)));
+        assert!(a.fresh(7));
+        let b = run.workers.entry(second).or_default();
+        assert!(b.fresh(7));
+        assert_eq!(b.level, None);
+        assert!(b.reads.is_empty());
+        let a = run.workers.get_mut(&first).unwrap();
+        assert!(!a.fresh(7));
+        assert_eq!(a.level, Some(5));
+        assert_eq!(a.reads, [(7, Some(11))]);
+    }
 
     #[test]
     fn pretty_print_only_formats_complete_sequences() {
