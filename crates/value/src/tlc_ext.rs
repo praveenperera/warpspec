@@ -33,7 +33,7 @@ impl ValueFp64 {
     fn extend(&self, fp: i64, v: &Value, budget: Budget<'_>) -> R<i64> {
         budget.tick()?;
         let f = &self.0;
-        v.normalize_order()?;
+        v.normalize_order_in(budget.order_log)?;
         match v {
             Value::Bool(b) => Ok(f.bool_value(fp, *b)),
             Value::Int(i) => Ok(f.int_value(fp, int(*i)?)),

@@ -2421,8 +2421,8 @@ Next == x' = x
         ]
     );
 
-    // TLC's Java fails on a string and on values it cannot compare, in words and an order
-    // the interpreter does not reproduce
+    // tuples have a fixed comparison order, while arbitrary functions can compare
+    // a different pair first
     // TLC compares TRUE with 1 here before it meets the duplicate 1s (exit 10)
     for (name, arg) in [
         ("IsInjStr", "\"ab\""),
@@ -2438,7 +2438,14 @@ Next == x' = x
             &Options::default(),
             Limits::default(),
         );
-        assert!(matches!(r, Err(Stop::Unsupported(_))), "{name}: {r:?}");
+        if name == "IsInjMixed" {
+            assert!(
+                matches!(r, Ok(ref report) if matches!(report.verdict, Verdict::Assumption { .. })),
+                "{name}: {r:?}"
+            );
+        } else {
+            assert!(matches!(r, Err(Stop::Unsupported(_))), "{name}: {r:?}");
+        }
     }
 }
 
@@ -5145,3 +5152,32 @@ Prop == [][Head(<<>>) = x']_x
 
 #[path = "support/effects.rs"]
 mod effects;
+
+#[test]
+fn a_time_limit_keeps_the_normalized_register_order() {
+    let spec = r#"---- MODULE Registers ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, (<<2>> :> 1) @@ (<<1>> :> 2))
+Init == x = 0 /\ DOMAIN TLCGet(1) = {<<1>>, <<2>>}
+Next == x' = x
+===="#;
+    for max_elapsed in [None, Some(Duration::from_secs(30))] {
+        let report = check_temp(
+            "Registers",
+            spec,
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+            Limits {
+                max_elapsed,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.verdict, Verdict::Passed);
+        assert_eq!(
+            report.regs.get(&1).map(String::as_str),
+            Some("(<<1>> :> 2 @@ <<2>> :> 1)")
+        );
+    }
+}

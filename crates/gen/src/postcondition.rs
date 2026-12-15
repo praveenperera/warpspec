@@ -41,12 +41,13 @@ use warpspec_value::draw::{DrawRecord, StartupDraw};
 
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value as JsonValue, json};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 
 use crate::const_eval::{self, Finished, FrameKind};
-use crate::cv::CV;
+use crate::univ::Staged;
+use crate::univ::Value;
 use crate::stage::{self, Cx, V};
 use crate::{
     CfgValues, Front, OptionScope, alias, builtins_config, front, new_gen, new_option_gen,
@@ -85,7 +86,7 @@ impl Outcome {
     }
 }
 
-/// Whether TLC replaced cfg `POSTCONDITION name` by a constant Value at startup, which
+/// Whether TLC replaced cfg `POSTCONDITION name` by a constant JsonValue at startup, which
 /// `SpecProcessor.getPostConditionSpec()` rejects before evaluating any postcondition or
 /// `-dumpTrace` file (numeral and string literals stay definitions in TLC, as do operators
 /// reaching `TLCGet`, `TLCSet`, `CounterExample`, or failing checks)
@@ -129,7 +130,7 @@ pub(crate) fn replay_startup<'a>(
     modules: &'a [Module],
     option_scopes: &'a [OptionScope],
     opt_gens: &mut [stage::Gen<'a>],
-    req: &Value,
+    req: &JsonValue,
     purpose: const_eval::ReplayPurpose,
 ) -> Result<()> {
     g.startup = crate::startup_defs(modules, g)
@@ -137,7 +138,7 @@ pub(crate) fn replay_startup<'a>(
         .map(String::from)
         .collect();
     let seen = match &req["assumed_io"] {
-        Value::Null => None,
+        JsonValue::Null => None,
         v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
     };
     // a replayed record and its equal function must use the same name ranks
@@ -145,7 +146,7 @@ pub(crate) fn replay_startup<'a>(
     if let Some(names) = req.get("replay_names") {
         for name in Vec::<&str>::deserialize(names)? {
             g.order
-                .intern(name, crate::cv::MadeAt::Startup)
+                .intern(name, crate::univ::MadeAt::Startup)
                 .map_err(|m| eyre!(m))?;
         }
     }
@@ -222,7 +223,7 @@ pub fn evaluate(
         skipped_defs,
         ..
     } = front(session, args)?;
-    let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    let req: JsonValue = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     // every evaluation reads the run's settings, the ASSUMEs and _POSSIBLE predicates
     // replayed here included, as TLC evaluated them under the run's
     let config = builtins_config(args, &cfg, &scoped_values)?;
@@ -265,7 +266,7 @@ pub fn evaluate(
         .collect();
     // TLC interns `_POSSIBLE`'s register as it builds its `_Possible` module, after the spec
     if !cfg.possible.is_empty() {
-        let at = crate::cv::MadeAt::Startup;
+        let at = crate::univ::MadeAt::Startup;
         g.order
             .intern(const_eval::POSSIBLE_REGISTER, at)
             .map_err(|m| eyre!(m))?;
@@ -299,7 +300,7 @@ pub fn evaluate(
     // the witness log's states list every set, so each variable is read as the model read it
     crate::alias::hold_stored_sets(&g, &req)?;
     // TLC's `SpecProcessor.getPostConditionSpec()` rejects any cfg POSTCONDITION whose entry
-    // in the symbol table was replaced by a constant Value at startup, before running any
+    // in the symbol table was replaced by a constant JsonValue at startup, before running any
     // `-postCondition`, `-dumpTrace`, `_POSSIBLE` check, or cfg `POSTCONDITION`; check this
     // before `set_finished` so `CounterExample` is not yet in scope
     let constant_post = cfg
@@ -344,7 +345,7 @@ pub fn evaluate(
         g.builtins.stage_dump(&path, stage).map_err(|m| eyre!(m))?;
     }
     // without a search write, the replayed ASSUMEs give the exact final registers
-    let regs = parse_regs(&req["regs"], &models, g.builtins.value_vec_bound())?.or_else(|| {
+    let regs = parse_regs(&g.order, &req["regs"], &models, g.builtins.value_vec_bound())?.or_else(|| {
         (!crate::startup::search_writes_registers(&g, &cfg)).then(|| {
             g.builtins
                 .int_registers()
@@ -513,7 +514,7 @@ pub fn evaluate(
                 post.as_mut().expect("returned postcondition"),
                 writes,
                 prior,
-            )?,
+            ).inspect_err(|_| session.meta.withheld())?,
             None => {
                 io.apply().map_err(|m| eyre!(m))?;
             }
@@ -531,7 +532,7 @@ pub fn evaluate(
 /// The result of the `_POSSIBLE` predicates when whether TLC's evaluation of them succeeded
 /// up to where the run stopped is not known (`why`), given as the first's: `unknown`, which
 /// the CLI never lets stand for a TLC verdict TLC may not give
-fn possible_unknown(preds: &[possible::Pred], why: &str) -> Value {
+fn possible_unknown(preds: &[possible::Pred], why: &str) -> JsonValue {
     let (name, at) = preds
         .first()
         .map_or_else(Default::default, |p| (p.name.clone(), p.location.clone()));
@@ -541,7 +542,7 @@ fn possible_unknown(preds: &[possible::Pred], why: &str) -> Value {
 /// The result of a `_POSSIBLE` predicate that stops TLC where it evaluates it: `init_error`
 /// for TLC's error computing the initial states, which the CLI reports as TLC does, and
 /// `error` for one warpspec does not reproduce
-fn possible_stop(preds: &[possible::Pred], s: &possible::Stop) -> Value {
+fn possible_stop(preds: &[possible::Pred], s: &possible::Stop) -> JsonValue {
     let outcome = match s.cause {
         possible::Cause::InitFails(_) => "init_error",
         possible::Cause::Fails(_) | possible::Cause::Effects => "error",
@@ -561,7 +562,7 @@ enum DumpFormat {
 }
 
 impl DumpFormat {
-    fn parse(v: &Value) -> Result<Self> {
+    fn parse(v: &JsonValue) -> Result<Self> {
         match v.as_str() {
             Some("json") => Ok(Self::Json),
             Some("tla") => Ok(Self::Tla),
@@ -594,7 +595,7 @@ impl DumpFormat {
     fn unwritten(self, shown: &str, why: const_eval::Unwritable) -> Outcome {
         match self {
             Self::Json => Outcome::Error(format!(
-                "Attempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException,\nbut it produced the following error:\n{shown} ({})",
+                "Attempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.JsonValue) throws java.io.IOException,\nbut it produced the following error:\n{shown} ({})",
                 why.reason()
             )),
             Self::Tla => Outcome::False,
@@ -618,8 +619,8 @@ struct Dump {
 impl Dump {
     /// The request's `dumps`: `[{format, after, path, shown, text}]`, with `error` in place of a
     /// `text` the CLI could not render
-    fn parse(v: &Value) -> Result<Vec<Self>> {
-        let field = |d: &Value, k: &str| {
+    fn parse(v: &JsonValue) -> Result<Vec<Self>> {
+        let field = |d: &JsonValue, k: &str| {
             d[k].as_str()
                 .map(str::to_string)
                 .ok_or_else(|| eyre!("a dump has no {k}: {d}"))
@@ -653,8 +654,8 @@ fn dump_upto(
     g: &stage::Gen,
     dumps: &[Dump],
     upto: usize,
-    dumped: &mut Vec<Value>,
-) -> Option<Value> {
+    dumped: &mut Vec<JsonValue>,
+) -> Option<JsonValue> {
     for (i, d) in dumps
         .iter()
         .enumerate()
@@ -676,7 +677,7 @@ fn dump_upto(
                     );
                 }
                 Err(m) => {
-                    Some(crate::cv::eval_message(&m).map_or_else(|| m.to_string(), str::to_string))
+                    Some(crate::univ::eval_message(&m).map_or_else(|| m.to_string(), str::to_string))
                 }
             },
             Err(m) => Some(m.clone()),
@@ -732,8 +733,8 @@ fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
     }
     match v {
         Ok(_) if !cx.checks.is_empty() => Outcome::Refused("it raises runtime checks".into()),
-        Ok(V::C(CV::Bool(true))) => Outcome::True,
-        Ok(V::C(CV::Bool(false))) => Outcome::False,
+        Ok(V::C(Value::Bool(true))) => Outcome::True,
+        Ok(V::C(Value::Bool(false))) => Outcome::False,
         Ok(V::C(c)) => Outcome::Error(format!(
             "TLC expected a boolean value, but did not find one. {c}"
         )),
@@ -741,7 +742,7 @@ fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
         Ok(_) => Outcome::Error(
             "it reads a variable, which has no value once the run has finished".into(),
         ),
-        Err(m) => match crate::cv::eval_message(&m) {
+        Err(m) => match crate::univ::eval_message(&m) {
             Some(m) => Outcome::Error(m.to_string()),
             None if g.builtins.take_failed() => Outcome::Error(m.message().to_owned()),
             None => Outcome::Refused(m.message().to_owned()),
@@ -843,11 +844,11 @@ enum Phase {
 }
 
 impl Phase {
-    fn parse(v: &Value) -> Result<Self> {
+    fn parse(v: &JsonValue) -> Result<Self> {
         match v {
-            Value::Null => Ok(Self::Full),
-            Value::String(s) if s == "search" => Ok(Self::WitnessOnly(WitnessScope::Search)),
-            Value::String(s) if s == "initial_states" => {
+            JsonValue::Null => Ok(Self::Full),
+            JsonValue::String(s) if s == "search" => Ok(Self::WitnessOnly(WitnessScope::Search)),
+            JsonValue::String(s) if s == "initial_states" => {
                 Ok(Self::WitnessOnly(WitnessScope::InitialStates))
             }
             v => bail!("the request's witness_only is {v}, not \"search\" or \"initial_states\""),
@@ -870,7 +871,7 @@ fn replay_witnesses(
     g: &stage::Gen,
     cfg: &crate::cfg::Base,
     preds: &[possible::Pred],
-    req: &Value,
+    req: &JsonValue,
     models: &HashSet<String>,
     workers: u64,
     scope: WitnessScope,
@@ -918,10 +919,10 @@ fn replay_witnesses(
         (WitnessScope::Search, regs, _, _, None) if !regs.is_null() => {
             possible_from_registers(preds, workers, regs)
         }
-        (WitnessScope::Search, _, _, Value::String(why), None) => {
+        (WitnessScope::Search, _, _, JsonValue::String(why), None) => {
             Err(possible::Uncounted::Inexact(why.clone()))
         }
-        (WitnessScope::Search, _, Value::String(log), _, None) => {
+        (WitnessScope::Search, _, JsonValue::String(log), _, None) => {
             possible::count(g, cfg, preds, Path::new(log), models, workers)
         }
         (WitnessScope::Search, _, _, _, None) => Err("the run kept no witness log".into()),
@@ -933,7 +934,7 @@ fn replay_witnesses(
 fn possible_from_registers(
     preds: &[possible::Pred],
     workers: u64,
-    v: &Value,
+    v: &JsonValue,
 ) -> Result<possible::Counts, possible::Uncounted> {
     if v.as_str() == Some("foreign") {
         return Err(possible::Uncounted::Inexact(format!(
@@ -970,11 +971,11 @@ fn possible_from_registers(
 /// The integer fields of JSON object `v`, as (name, value)
 /// `TLCGet("stats")` from the run's request: the fields it counted (`stats`), and those of
 /// TLC's record it cannot give, each with why (`stats_unknown`); None when it counted none
-fn stats_record(known: &Value, unknown: &Value) -> Result<Option<const_eval::StatsRecord>> {
+fn stats_record(known: &JsonValue, unknown: &JsonValue) -> Result<Option<const_eval::StatsRecord>> {
     if known.is_null() {
         return Ok(None);
     }
-    let mut fields: Vec<(String, crate::cv::R<CV>)> =
+    let mut fields: Vec<(String, crate::univ::R<Value>)> =
         ints(known)?.into_iter().map(|(k, v)| (k, Ok(v))).collect();
     if let Some(o) = unknown.as_object() {
         for (k, why) in o {
@@ -987,7 +988,7 @@ fn stats_record(known: &Value, unknown: &Value) -> Result<Option<const_eval::Sta
     Ok(Some(const_eval::StatsRecord::new(fields)))
 }
 
-fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
+fn ints(v: &JsonValue) -> Result<Vec<(String, Value)>> {
     let Some(o) = v.as_object() else {
         return Ok(Vec::new());
     };
@@ -996,7 +997,7 @@ fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
             let i = x
                 .as_i64()
                 .ok_or_else(|| eyre!("the run's count {k} is not an integer: {x}"))?;
-            Ok((k.clone(), CV::Int(i)))
+            Ok((k.clone(), Value::Int(i)))
         })
         .collect()
 }
@@ -1005,10 +1006,10 @@ fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
 /// None when the run kept no registers
 fn parse_regs(
     order: &stage::TlcOrder,
-    v: &Value,
+    v: &JsonValue,
     models: &HashSet<String>,
     value_vec_bound: u64,
-) -> Result<Option<BTreeMap<i64, crate::cv::R<CV>>>> {
+) -> Result<Option<BTreeMap<i64, crate::univ::R<Value>>>> {
     if v.is_null() {
         return Ok(None);
     }
@@ -1033,7 +1034,7 @@ fn parse_regs(
 
 /// TLC's record for action `name`: the name and where its right-hand side is, or Next's when
 /// the spec defines no operator of that name, as for a disjunct of Next
-fn action(order: &stage::TlcOrder, modules: &[Module], name: &str, next: &str) -> CV {
+fn action(order: &stage::TlcOrder, modules: &[Module], name: &str, next: &str) -> Value {
     match location(modules, name).or_else(|| location(modules, next)) {
         Some((m, r)) => action_at(order, name, m, Some(r)),
         None => action_at(order, name, "", None),
@@ -1041,7 +1042,7 @@ fn action(order: &stage::TlcOrder, modules: &[Module], name: &str, next: &str) -
 }
 
 /// TLC's record for a stuttering step closing a lasso, which no action of the spec takes
-fn stuttering(order: &stage::TlcOrder) -> CV {
+fn stuttering(order: &stage::TlcOrder) -> Value {
     action_at(order, "UnnamedAction", "--TLA+ BUILTINS--", None)
 }
 
@@ -1051,9 +1052,9 @@ fn action_at(
     name: &str,
     module: &str,
     r: Option<warpspec_syntax::Range>,
-) -> CV {
+) -> Value {
     let n =
-        |f: fn(&warpspec_syntax::Range) -> u32| CV::Int(r.as_ref().map_or(0, |r| i64::from(f(r))));
+        |f: fn(&warpspec_syntax::Range) -> u32| Value::Int(r.as_ref().map_or(0, |r| i64::from(f(r))));
     order.record(vec![
         ("name".into(), order.string(name.to_string())),
         (
@@ -1076,13 +1077,13 @@ fn counter_example(
     order: &stage::TlcOrder,
     modules: &[Module],
     next: &str,
-    ce: &Value,
+    ce: &JsonValue,
     models: &HashSet<String>,
-) -> Result<CV> {
+) -> Result<Value> {
     let empty = || {
         order.record(vec![
-            ("state".into(), CV::listed(Vec::new())),
-            ("action".into(), CV::listed(Vec::new())),
+            ("state".into(), Value::stage_listed(Vec::new())),
+            ("action".into(), Value::stage_listed(Vec::new())),
         ])
     };
     if ce.is_null() {
@@ -1095,14 +1096,14 @@ fn counter_example(
     {
         states.push(state(order, s, models)?);
     }
-    let numbered = |i: usize| -> Result<CV> {
+    let numbered = |i: usize| -> Result<Value> {
         let s = states
             .get(
                 i.checked_sub(1)
                     .ok_or(eyre!("states are numbered from 1"))?,
             )
             .ok_or(eyre!("the counterexample has no state {i}"))?;
-        Ok(CV::Tup(vec![CV::Int(i as i64), s.clone()]))
+        Ok(Value::tuple_entries(vec![Value::Int(i as i64), s.clone()]))
     };
     let mut actions = Vec::new();
     for a in ce["actions"].as_array().into_iter().flatten() {
@@ -1115,7 +1116,7 @@ fn counter_example(
             Some(true) => stuttering(order),
             _ => action(order, modules, a["name"].as_str().unwrap_or(next), next),
         };
-        actions.push(CV::Tup(vec![
+        actions.push(Value::tuple_entries(vec![
             numbered(ix("from")?)?,
             taken,
             numbered(ix("to")?)?,
@@ -1125,20 +1126,20 @@ fn counter_example(
         .map(numbered)
         .collect::<Result<Vec<_>>>()?;
     let mut fields = vec![
-        ("state".into(), CV::listed(state_set)),
-        ("action".into(), CV::listed(actions)),
+        ("state".into(), Value::stage_listed(state_set)),
+        ("action".into(), Value::stage_listed(actions)),
     ];
     // TLC's `CounterExample` names `console` only when the search had already stopped, so
     // printed no counterexample for this one
-    if ce["console"] == Value::Bool(false) {
-        fields.insert(1, ("console".into(), CV::Bool(false)));
+    if ce["console"] == JsonValue::Bool(false) {
+        fields.insert(1, ("console".into(), Value::Bool(false)));
     }
     Ok(order.record(fields))
 }
 
 /// One state as the trace printed it, `{field: TLA+ text}`, as the record TLC makes of it:
 /// the variables, or the ALIAS's fields when the trace went through one
-fn state(order: &stage::TlcOrder, s: &Value, models: &HashSet<String>) -> Result<CV> {
+fn state(order: &stage::TlcOrder, s: &JsonValue, models: &HashSet<String>) -> Result<Value> {
     let s = s.as_object().ok_or(eyre!("a state is not an object"))?;
     let mut fields = BTreeMap::new();
     for (k, text) in s {

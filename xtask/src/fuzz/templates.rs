@@ -538,6 +538,66 @@ Next == W /\ UNCHANGED x"#
 }
 
 fn mixed_failures(rng: &mut Rng) -> TextSpec {
+    if rng.below(8) == 0 {
+        let (modules, body) = match rng.below(4) {
+            0 => (
+                ", FiniteSets",
+                r"Init == x = {[a : {1}, b : {2}]}
+Next == x' = x \cup {{[a |-> 1, b |-> 2]}}
+Inv == Cardinality(x) = 1",
+            ),
+            1 => (
+                ", Bags",
+                r#"Init == x = ToString(("0" :> 1) (+) ("0" :> 2))
+Next == x' = x
+Inv == x = "(\"0\" :> 3)""#,
+            ),
+            2 => (
+                ", Sequences, SequencesExt",
+                r"Init == x = Len(ToString(10 + 10)) - 2
+Next == x' = Len(SetToSeq([a : {ToString(50 + 50), ToString(10 + 10)}])[1].a)
+Inv == x \in {0, 2}",
+            ),
+            _ => (
+                "",
+                r#"C == << (<<2>> :> 1) @@ (<<1>> :> 2), {1, "a"} >>
+Init == x = ToString(C[1])
+Next == x' = x
+Inv == x = "(<<2>> :> 1 @@ <<1>> :> 2)""#,
+            ),
+        };
+        return small_case(
+            modules,
+            body.into(),
+            "INVARIANT Inv\n",
+            false,
+            "value_order",
+        );
+    }
+    if rng.below(6) == 0 {
+        let (constants, test, assignments) = match rng.below(5) {
+            0 => ("", r#"LET S == {1, "a"} IN Cardinality(S) = 2"#, ""),
+            1 => ("", r#"Cardinality({2, 1, "a"}) = 3"#, ""),
+            2 => ("", "Cardinality({Nat, STRING}) = 2", ""),
+            3 => (
+                "CONSTANTS m1, m2",
+                r"m2 \in {UNION {Nat}, m1, m2}",
+                "CONSTANTS m1 = m1 m2 = m2\n",
+            ),
+            _ => (
+                "CONSTANTS m1, m2",
+                r"m2 \in {SUBSET Nat, m1, m2}",
+                "CONSTANTS m1 = m1 m2 = m2\n",
+            ),
+        };
+        return small_case(
+            ", FiniteSets",
+            format!("{constants}\nInit == x = 0\nNext == x' = x\nInv == {test}"),
+            &format!("{assignments}INVARIANT Inv\n"),
+            false,
+            "mixed_set_comparisons",
+        );
+    }
     if rng.below(5) == 0 {
         let bad = rng.range(1, 4);
         return small_case(

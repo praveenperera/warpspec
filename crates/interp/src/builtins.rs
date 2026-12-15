@@ -781,31 +781,10 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(budget.items(out)?))
             }
-            Bi::IsFiniteSet => match ev(0)? {
-                Value::Lazy(l) => Ok(Value::Bool(value::finite(&l, self.budget())?)),
-                Value::Set(_) => Ok(Value::TRUE),
-                v => Err(Fault::eval(format!(
-                    "Attempted to apply IsFiniteSet to {} {v}, which is not a set",
-                    v.describe()
-                ))),
-            },
-            // FiniteSets checks only the outer Enumerable interface. A failure inside
-            // size(), such as counting SUBSET Nat, keeps its own class
-            Bi::Cardinality => match ev(0)? {
-                v if tlc_enumerable(&v) => {
-                    // MethodValue.eval rethrows EvalException but turns a FingerprintException
-                    // from size() into a core error. Evaluating the argument is outside that call
-                    let size = value::tlc_size(&v, self.budget()).map_err(|f| match f {
-                        Fault::Sourced(m) => Fault::eval(m),
-                        other => other,
-                    })?;
-                    count(size, "Cardinality")
-                }
-                v => Err(Fault::module_argument(
-                    &v,
-                    format!("Attempted to compute the cardinality of the value {v}"),
-                )),
-            },
+            Bi::IsFiniteSet => {
+                warpspec_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
+            }
+            Bi::Cardinality => warpspec_value::stdlib::cardinality(&ev(0)?, self.budget()),
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
                 if out.has_opaque_lazy() || v.has_opaque_lazy() {
@@ -1006,28 +985,7 @@ impl<'p> Machine<'p> {
             }
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
-                let budget = self.budget();
-                // CombineFcn converts both arguments before reporting the first bad one
-                let (left, right) = (f.graph(budget)?, g.graph(budget)?);
-                let mut kv = left.ok_or_else(|| arg_error("first", "@@", "function", &f))?;
-                let gv = right.ok_or_else(|| arg_error("second", "@@", "function", &g))?;
-                // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
-                // which compares sets as built rather than by their listings
-                let n = kv.len();
-                for (k, v) in gv {
-                    let mut found = false;
-                    for (fk, _) in &kv[..n] {
-                        budget.tick()?;
-                        if value::eq(&k, fk, budget)? {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        budget.push(&mut kv, (k, v))?;
-                    }
-                }
-                Value::fun(kv, Dom::Listed, budget)
+                warpspec_value::stdlib::override_function(&f, &g, self.budget())
             }
             Bi::Permutations => {
                 let set = ev(0)?;
@@ -1073,7 +1031,7 @@ impl<'p> Machine<'p> {
             }
             Bi::ToString => {
                 let v = ev(0)?;
-                if crate::value::holds_multi_field_record(&v) {
+                if warpspec_value::val::has_unknown_record_order(&v) {
                     return Err(Fault::unsupported(
                         "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
                     ));
@@ -1194,7 +1152,7 @@ impl<'p> Machine<'p> {
         if self.prog.fp.is_none() {
             self.record_choice(crate::eval::Draws::Other);
         }
-        let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
+        let fp64 = warpspec_value::tlc_ext::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)))?;
         let nodes = nodes_val.members(budget)?;
         let edges = edges_val.members(budget)?;
         let mut out = String::from("digraph MyGraph {");
@@ -1565,61 +1523,7 @@ impl<'p> Machine<'p> {
 
     /// `UNION s` on evaluated operand `s`
     pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
-        let budget = self.budget();
-        // TLC's `UnionValue.union` combines a `SetEnumValue` of `SetEnumValue`s eagerly and
-        // returns a lazy `UnionValue` for every other operand without inspecting or listing it
-        let Some(outer) = value::set_enum_items(&s) else {
-            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
-        };
-        if !outer.iter().all(value::is_set_enum) {
-            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
-        }
-        let mut xs = Vec::new();
-        let mut has_lazy = !matches!(&s, Value::Set(_));
-        for m in outer.iter() {
-            budget.tick()?;
-            if !matches!(m, Value::Set(_)) {
-                has_lazy = true;
-            }
-            let inner = match value::set_enum_items(m) {
-                Some(xs) => xs.clone(),
-                None => m.members(budget)?,
-            };
-            for x in inner.iter() {
-                budget.tick()?;
-                if matches!(x, Value::Lazy(_)) || x.has_model() || x.needs_fingerprint_norm() {
-                    has_lazy = true;
-                }
-                budget.push(&mut xs, x.clone())?;
-            }
-        }
-        if !has_lazy {
-            let union = Value::set_unsized(xs, budget, true)?;
-            if let Value::Set(u) = &union {
-                budget.check_set_size(u.len() as u64)?;
-            }
-            return Ok(union);
-        }
-        // `UnionValue.union` inserts each element into an unnormalized `SetEnumValue`, testing
-        // `!result.member(elem)` via `equals` rather than `compareTo`, so elements that compare
-        // unequal lazily (such as `SUBSET Nat` vs `SUBSET Int`) succeed without being listed
-        let mut res: Vec<Value> = Vec::new();
-        for elem in xs {
-            budget.tick()?;
-            let mut present = false;
-            for existing in &res {
-                budget.tick()?;
-                if value::eq(existing, &elem, budget).map_err(Fault::demote_module)? {
-                    present = true;
-                    break;
-                }
-            }
-            if !present {
-                budget.push(&mut res, elem)?;
-                budget.check_set_size(res.len() as u64)?;
-            }
-        }
-        Value::enumeration(res, budget)
+        warpspec_value::stdlib::union(s, self.budget())
     }
 
     /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
@@ -1878,22 +1782,6 @@ fn java_enumerable(set: &Value, name: &str, budget: value::Budget<'_>) -> R<Memb
     }
 }
 
-pub(crate) fn permute(
-    idx: &mut Vec<usize>,
-    k: usize,
-    f: &mut dyn FnMut(&[usize]) -> R<()>,
-) -> R<()> {
-    if k == idx.len() {
-        return f(idx);
-    }
-    for i in k..idx.len() {
-        idx.swap(k, i);
-        let r = permute(idx, k + 1, f);
-        idx.swap(k, i);
-        r?;
-    }
-    Ok(())
-}
 
 /// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,
 /// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
@@ -1951,8 +1839,8 @@ mod tests {
         let union = |n| {
             let base = Value::Lazy(Lazy::Interval(1, n).into());
             let p = Value::Lazy(Lazy::Perms(base).into());
-            assert!(value::is_set_enum(&p));
-            assert!(value::set_enum_items(&p).is_none());
+            assert!(warpspec_value::is_set_enum(&p));
+            assert!(warpspec_value::set_enum_items(&p).is_none());
             m.builtin_big_union_val(Value::set_sorted(Items::small(vec![p])))
         };
         assert_eq!(union(2).unwrap().to_string(), "{<<1, 2>>, <<2, 1>>}");

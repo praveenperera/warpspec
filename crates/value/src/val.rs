@@ -117,6 +117,7 @@ pub trait LazyEval {
 /// Time and set-size limits checked while building, listing and sorting large sets
 #[derive(Clone, Copy)]
 pub struct Budget<'a> {
+    pub(crate) order_log: Option<&'a crate::list::OrderLog>,
     cutoff: Option<&'a Cutoff>,
     ticks: Option<&'a Cell<u32>>,
     expired: Option<&'a Cell<bool>>,
@@ -142,6 +143,8 @@ enum SizeCheck {
 }
 
 impl<'a> Budget<'a> {
+    /// Track insertion order changes in the current evaluation
+    pub fn with_order_log(mut self, log: &'a crate::list::OrderLog) -> Self { self.order_log = Some(log); self }
     /// No deadline and the default set bound, for work outside evaluating the spec: printing
     /// a value in a message or trace, ordering values, and building the cfg's constants. The
     /// spec's evaluation always runs under its machine's budget, which carries the run's
@@ -154,6 +157,7 @@ impl<'a> Budget<'a> {
         expired: None,
         max_set_size: DEFAULT_MAX_SET_SIZE,
         memory: None,
+        order_log: None,
         eval: None,
     };
 
@@ -172,6 +176,7 @@ impl<'a> Budget<'a> {
             size_check: SizeCheck::Evaluation,
             comparison: Comparison::Tlc,
             memory: Some(memory),
+            order_log: None,
             eval: None,
         }
     }
@@ -185,7 +190,7 @@ impl<'a> Budget<'a> {
 
     fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
-            Comparison::Tlc => v.normalize_order(),
+            Comparison::Tlc => v.normalize_order_in(self.order_log),
             Comparison::Storage => v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault())),
         }
     }
@@ -460,6 +465,13 @@ impl<'a> Budget<'a> {
 pub struct Items<T>(pub(crate) List<T>);
 
 impl<T> Items<T> {
+    /// Copy entries with an unchanged domain, keeping the domain and independent normalization state
+    pub fn updated<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
+        assert_eq!(self.len(), entries.len());
+        let updated = b.items(entries)?;
+        self.0.copy_order_to(&updated.0, b)?;
+        Ok(updated)
+    }
     /// Iterate in TLC snapshot order without normalizing the shared entries
     pub fn snapshot_iter(&self) -> impl ExactSizeIterator<Item = &T> {
         let order = self.0.insertion_order();
@@ -528,6 +540,21 @@ impl<T: PartialEq> PartialEq for Items<T> {
 }
 
 impl<T: Eq> Eq for Items<T> {}
+impl<'a, T> IntoIterator for &'a Items<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Clone> IntoIterator for Items<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        Vec::from(&self[..]).into_iter()
+    }
+}
 
 impl<T: Ord> PartialOrd for Items<T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -649,7 +676,14 @@ impl crate::kind::HasSetRep for Value {
 #[derive(Clone)]
 pub struct LazySet(Rc<LazyObject>);
 
+/// Generation-specific comparison of described sets used as layout keys
+pub trait SetOrder {
+    /// Compare the sets, or defer to the structural tie break
+    fn compare(&self, a: &Value, b: &Value) -> Option<Ordering>;
+}
+
 struct LazyObject {
+    order: Option<Rc<dyn SetOrder>>,
     set: Lazy,
     source: Cell<SetSource>,
     listing: ListingState,
@@ -689,6 +723,21 @@ impl LazySet {
         Self::with_source(set, source, listing)
     }
 
+    /// Attach the comparison owner before publishing a staged set
+    pub fn staged(set: Lazy, order: Rc<dyn SetOrder>) -> Self {
+        let mut value = Self::new(set);
+        Rc::get_mut(&mut value.0).expect("new description").order = Some(order);
+        value
+    }
+
+    /// Rebuild a description in the same comparison domain
+    pub fn described_like(&self, set: Lazy) -> Self {
+        match &self.0.order {
+            Some(order) => Self::staged(set, order.clone()),
+            None => Self::new(set),
+        }
+    }
+
     /// Source status used when TLC catches a fault on this object
     pub fn source(&self) -> SetSource {
         self.0.source.get()
@@ -696,6 +745,7 @@ impl LazySet {
 
     fn with_source(set: Lazy, source: SetSource, listing: ListingState) -> Self {
         Self(Rc::new(LazyObject {
+            order: None,
             set,
             source: Cell::new(source),
             listing,
@@ -2085,6 +2135,16 @@ fn function_order(a: &Value, b: &Value) -> Ordering {
 }
 
 fn set_order(a: &Value, b: &Value) -> Ordering {
+    for x in [a, b] {
+        if let Value::Lazy(set) = x && let Some(owner) = &set.0.order {
+            return owner.compare(a, b).unwrap_or_else(|| structural_set_order(a, b));
+        }
+    }
+    structural_set_order(a, b)
+}
+
+// distinguish descriptions when semantic comparison cannot decide
+fn structural_set_order(a: &Value, b: &Value) -> Ordering {
     // intervals and held sets compare exactly as their listings, without expanding a range
     let length = |v: &Value| {
         v.listed().map(|xs| xs.len() as u128).or_else(|| {
@@ -2105,7 +2165,7 @@ fn set_order(a: &Value, b: &Value) -> Ordering {
             (Some((lo, hi)), None) => (lo..=hi)
                 .map(Value::Int)
                 .cmp(b.listed().unwrap().iter().cloned()),
-            (None, Some(_)) => set_order(b, a).reverse(),
+            (None, Some(_)) => structural_set_order(b, a).reverse(),
             (None, None) => a.listed().unwrap().cmp(b.listed().unwrap()),
         }),
     }
@@ -3984,7 +4044,7 @@ fn definitely_non_enumerable_union(s: &Value, budget: Budget<'_>) -> R<bool> {
 /// and materializes lazy functions, raising TLC's exact `Fault::Eval` errors when TLC's
 /// `fingerPrint()` fails (infinite/non-enumerable values, 32-bit powerset overflow, etc.)
 fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
-    v.normalize_order()?;
+    v.normalize_order_in(budget.order_log)?;
     if !v.needs_fingerprint_norm() {
         return Ok(());
     }
@@ -4149,8 +4209,8 @@ pub fn holds_multi_field_record(v: &Value) -> bool {
     any_record(v, |fs| fs.len() > 1)
 }
 
-// a materialized graph can include records from engines that retained only sorted fields
-fn has_unknown_record_order(v: &Value) -> bool {
+/// Whether a multi-field record lost its construction order
+pub fn has_unknown_record_order(v: &Value) -> bool {
     any_record(v, |fs| fs.len() > 1 && !fs.0.tracks_order())
 }
 
@@ -4361,7 +4421,7 @@ fn mark_union_listed(v: &Value) {
 /// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
 /// set it lists, but not one a held set was built from, which TLC walks without listing
 pub fn fingerprinted(v: &Value) {
-    v.mark_normalized();
+    v.mark_normalized(None);
     mark_union_listed(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}

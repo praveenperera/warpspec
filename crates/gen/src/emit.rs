@@ -5,7 +5,6 @@
 //! needs), `successors_inline` (emit code at every slot, the ablation, with `--inline`; else
 //! `successors` again), `invariants_hold` and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table
 
-use crate::cv::{CV, Univ};
 use crate::plan::{
     Block, Body, ENABLED_LETS, FaultStage, PlannedStop, Shape, SlotEnd, SlotStep, Step, check_site,
     cv_tla, fault_cause, is_field, keys_of, listed, needed, needed_ix, push_node, slot_checks,
@@ -15,6 +14,8 @@ use crate::stage::temp::{self, Temp};
 use crate::stage::{Cond, Kind, Root, SparseHelpers, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
+use crate::univ::Staged;
+use crate::univ::{Univ, Value};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -2061,20 +2062,18 @@ impl Univs {
 }
 
 /// How deep `Visit::open` calls nest for constant `c`
-fn cv_depth(c: &CV) -> usize {
+fn cv_depth(c: &Value) -> usize {
     match c {
-        CV::Tup(xs) | CV::Set(xs) => 1 + xs.iter().map(cv_depth).max().unwrap_or(0),
-        CV::Rec(fs) | CV::ReplayRecord(fs) => {
-            1 + fs.iter().map(|(_, x)| cv_depth(x)).max().unwrap_or(0)
-        }
-        CV::Fun(kv) => {
+        Value::Seq(xs, _) | Value::Set(xs) => 1 + xs.iter().map(cv_depth).max().unwrap_or(0),
+        Value::Rec(fs, _) => 1 + fs.iter().map(|(_, x)| cv_depth(x)).max().unwrap_or(0),
+        Value::Fun(kv, _) => {
             1 + kv
                 .iter()
                 .map(|(k, x)| cv_depth(k).max(cv_depth(x)))
                 .max()
                 .unwrap_or(0)
         }
-        CV::Sym(_) => listed(c).map_or(0, |xs| cv_depth(&CV::Set(xs))),
+        Value::Lazy(_) => listed(c).map_or(0, |xs| cv_depth(&Value::set_entries(xs))),
         _ => 0,
     }
 }
@@ -2082,7 +2081,7 @@ fn cv_depth(c: &CV) -> usize {
 /// The `Visit` calls that rebuild constant `c`
 /// The branches of a variant record's shapes that are plain values rather than field sets,
 /// each visiting its value when the shape index `k{l}` names it, ahead of the record branch
-fn var_atoms(shapes: &[CV], l: usize, o: &mut String) {
+fn var_atoms(shapes: &[Value], l: usize, o: &mut String) {
     for (i, sh) in shapes.iter().enumerate() {
         if crate::ty::is_atom_shape(sh) {
             write!(o, "if k{l} == {i} {{ ").unwrap();
@@ -2092,14 +2091,15 @@ fn var_atoms(shapes: &[CV], l: usize, o: &mut String) {
     }
 }
 
-fn cv_calls(c: &CV, o: &mut String) {
+fn cv_calls(c: &Value, o: &mut String) {
     match c {
-        CV::Bool(b) => write!(o, "v.boolean({b}); ").unwrap(),
-        CV::Int(i) => write!(o, "v.int({i}); ").unwrap(),
-        CV::Str(s) => write!(o, "v.string({}); ", text::str_lit(s)).unwrap(),
-        CV::Model(s) => write!(o, "v.model_value({}); ", text::str_lit(s)).unwrap(),
-        CV::Tup(xs) | CV::Set(xs) => {
-            let k = if matches!(c, CV::Tup(_)) {
+        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        Value::Bool(b) => write!(o, "v.boolean({b}); ").unwrap(),
+        Value::Int(i) => write!(o, "v.int({i}); ").unwrap(),
+        Value::Str(s) => write!(o, "v.string({}); ", text::str_lit(s)).unwrap(),
+        Value::Model(s) => write!(o, "v.model_value({}); ", text::str_lit(s)).unwrap(),
+        Value::Seq(xs, _) | Value::Set(xs) => {
+            let k = if matches!(c, Value::Seq(_, _)) {
                 "Seq"
             } else {
                 "Set"
@@ -2108,10 +2108,10 @@ fn cv_calls(c: &CV, o: &mut String) {
             xs.iter().for_each(|x| cv_calls(x, o));
             o.push_str("v.close(); ");
         }
-        CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => {
-            let kv = c.graph().unwrap();
-            let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-            let shape = if matches!(c, CV::Rec(_) | CV::ReplayRecord(_)) {
+        Value::Rec(_, _) | Value::Fun(_, _) => {
+            let kv = c.stage_graph().unwrap();
+            let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
+            let shape = if matches!(c, Value::Rec(_, warpspec_value::RecordForm::Record)) {
                 Shape::Rec
             } else {
                 Shape::of(&keys)
@@ -2124,8 +2124,8 @@ fn cv_calls(c: &CV, o: &mut String) {
             o.push_str("v.close(); ");
         }
         // a state can hold a described set, such as SUBSET {a}; TLC lists its members
-        CV::Sym(_) => match listed(c) {
-            Some(xs) => cv_calls(&CV::Set(xs), o),
+        Value::Lazy(_) => match listed(c) {
+            Some(xs) => cv_calls(&Value::set_entries(xs), o),
             None => write!(o, "v.model_value({}); ", text::str_lit(&cv_tla(c))).unwrap(),
         },
     }
@@ -2141,10 +2141,10 @@ impl Shape {
     }
 
     /// The calls that name key `k` before its value; returns how deep they nest
-    fn key(self, k: &CV, o: &mut String) -> usize {
+    fn key(self, k: &Value, o: &mut String) -> usize {
         match (self, k) {
             (Shape::Seq, _) => 0,
-            (Shape::Rec, CV::Str(n)) => {
+            (Shape::Rec, Value::Str(n)) => {
                 write!(o, "v.field({}); ", text::str_lit(n)).unwrap();
                 0
             }
@@ -2316,7 +2316,7 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
 /// as a sequence when the domain is 1..n, as TLC prints such a function, else as a record or
 /// `k :> v` pairs by its keys. Returns how deep its `open` calls nest
 fn map_calls(
-    keys: &crate::cv::Univ,
+    keys: &crate::univ::Univ,
     val: &Ty,
     vals: &[String],
     words: usize,
@@ -2326,7 +2326,7 @@ fn map_calls(
 ) -> usize {
     // the universe positions of keys 1, 2, ..., as far as it holds them
     let mut pre = Vec::new();
-    while let Some(&i) = keys.idx.get(&CV::Int(pre.len() as i64 + 1)) {
+    while let Some(&i) = keys.idx.get(&Value::Int(pre.len() as i64 + 1)) {
         pre.push(i);
     }
     let bit = |i: usize| format!("(d{l}[{}] >> {}) & 1 != 0", i / 64, i % 64);
@@ -2468,7 +2468,7 @@ fn lay_calls(lay: &Lay, l: usize, us: &mut Univs, o: &mut String) -> usize {
             1 + d
         }
         Lay::Rec(_) | Lay::Fun(_) => {
-            let kids: Vec<(CV, &Lay)> = match lay {
+            let kids: Vec<(Value, &Lay)> = match lay {
                 Lay::Rec(fs) => fs
                     .iter()
                     .map(|(n, x)| (us.2.string(n.clone()), x))
@@ -2543,7 +2543,7 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
             1 + d
         }
         V::Fun(kv) => {
-            let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
+            let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
             let shape = Shape::of(&keys);
             write!(o, "v.open(Kind::{}); ", shape.kind()).unwrap();
             let mut d = 0;

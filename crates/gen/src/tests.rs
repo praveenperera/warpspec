@@ -4,6 +4,7 @@ use super::{
 };
 use crate::compile::{HARD_MAX_BYTES, SOFT_MAX_BYTES, compile, generate};
 use crate::ty::{Edge, Past, Reach, Ty};
+use crate::univ::Staged;
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -1936,10 +1937,6 @@ fn startup_registers_and_failed_assumptions_follow_tlc() {
         (
             "csvwidth",
             "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%99999999999999999999s\", <<1>>, \"c.csv\")",
-        ),
-        (
-            "csvpad",
-            "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%2000000000s\", <<1>>, \"c.csv\")",
         ),
         (
             "csvdot",
@@ -4500,8 +4497,8 @@ TypeOK == x \\in 0..1
 
 #[test]
 fn interval_difference_at_i64_endpoints_is_exact() {
-    use crate::cv::{CV, Sym};
     use crate::frontend::Uses;
+    use crate::univ::{Lazy, Value};
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     let modules = Vec::new();
@@ -4543,46 +4540,46 @@ fn interval_difference_at_i64_endpoints_is_exact() {
         builtins,
         stage::StageLimits::default(),
     );
-    let iv = |lo, hi| crate::cv::OrderTracker::default().describe(Sym::Interval(lo, hi));
+    let iv = |lo, hi| crate::univ::OrderTracker::default().describe(Lazy::Interval(lo, hi));
 
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MIN + 10), &iv(i64::MIN, i64::MIN + 10))
             .unwrap(),
-        CV::Set(vec![])
+        Value::set_entries(vec![])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MAX - 10, i64::MAX), &iv(i64::MAX - 10, i64::MAX))
             .unwrap(),
-        CV::Set(vec![])
+        Value::set_entries(vec![])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN, i64::MAX))
             .unwrap(),
-        CV::Set(vec![])
+        Value::set_entries(vec![])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MAX), &iv(i64::MIN + 1, i64::MAX - 1))
             .unwrap(),
-        CV::Set(vec![CV::Int(i64::MIN), CV::Int(i64::MAX)])
+        Value::set_entries(vec![Value::Int(i64::MIN), Value::Int(i64::MAX)])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MIN, i64::MIN + 2), &iv(i64::MIN + 1, i64::MAX))
             .unwrap(),
-        CV::Set(vec![CV::Int(i64::MIN)])
+        Value::set_entries(vec![Value::Int(i64::MIN)])
     );
     assert_eq!(
         g.interval_diff(&iv(i64::MAX - 2, i64::MAX), &iv(i64::MIN, i64::MAX - 1))
             .unwrap(),
-        CV::Set(vec![CV::Int(i64::MAX)])
+        Value::set_entries(vec![Value::Int(i64::MAX)])
     );
 }
 
 #[test]
 fn record_union_comparability_and_never_equal_handle_edge_cases() {
-    use crate::cv::{CV, Sym, Univ};
     use crate::frontend::Uses;
     use crate::stage::V;
     use crate::ty::Ty;
+    use crate::univ::{Lazy, Univ, Value};
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -4629,39 +4626,39 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     let rec_sym = V::Rec(vec![
         (
             "s".into(),
-            V::C(crate::cv::OrderTracker::default().describe(Sym::Interval(1, 2))),
+            V::C(crate::univ::OrderTracker::default().describe(Lazy::Interval(1, 2))),
         ),
         ("x".into(), V::I(stage::temp::Temp(8).into())),
     ]);
-    let rec_set = CV::rec(vec![
+    let rec_set = crate::stage::TlcOrder::default().record(vec![
         (
             "s".into(),
-            CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)]),
+            Value::stage_listed(vec![Value::Int(1), Value::Int(2)]),
         ),
-        ("x".into(), CV::Int(1)),
+        ("x".into(), Value::Int(1)),
     ]);
     assert!(!g.never_equal(&rec_sym, &rec_set));
 
     // never_equal: different field counts and missing fields are always unequal
-    let rec_bye = CV::rec(vec![("kind".into(), CV::Str("Bye".into()))]);
+    let rec_bye = crate::stage::TlcOrder::default().record(vec![("kind".into(), crate::stage::TlcOrder::default().string("Bye".into()))]);
     assert!(g.never_equal(&rec_sym, &rec_bye));
 
     // vals_compare: constant records with same size and one incomparable shared field must be false
     // even when another earlier-sorted field differs
-    let r1 = V::C(CV::rec(vec![
-        ("a".into(), CV::Int(1)),
-        ("b".into(), CV::Int(2)),
+    let r1 = V::C(crate::stage::TlcOrder::default().record(vec![
+        ("a".into(), Value::Int(1)),
+        ("b".into(), Value::Int(2)),
     ]));
-    let r2 = V::C(CV::rec(vec![
-        ("a".into(), CV::Int(3)),
-        ("b".into(), CV::Str("bad".into())),
+    let r2 = V::C(crate::stage::TlcOrder::default().record(vec![
+        ("a".into(), Value::Int(3)),
+        ("b".into(), crate::stage::TlcOrder::default().string("bad".into())),
     ]));
     assert!(!g.vals_compare(&r1, &r2));
 
     // vals_compare: runtime enum with mixed int/string values is NOT self-comparable
-    let mixed = Rc::new(Univ::new(vec![CV::Int(1), CV::Str("a".into())]));
-    let e_int = Rc::new(Univ::new(vec![CV::Int(1)]));
-    let e_str = Rc::new(Univ::new(vec![CV::Str("a".into())]));
+    let mixed = Rc::new(Univ::new(vec![Value::Int(1), crate::stage::TlcOrder::default().string("a".into())]));
+    let e_int = Rc::new(Univ::new(vec![Value::Int(1)]));
+    let e_str = Rc::new(Univ::new(vec![crate::stage::TlcOrder::default().string("a".into())]));
     let rm1 = V::Rec(vec![(
         "k".into(),
         V::E(mixed.clone(), stage::temp::Temp(1).into()),
@@ -4680,7 +4677,7 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         cap_c: false,
     });
     let r_seq = V::Rec(vec![
-        ("kind".into(), V::C(CV::Str("Log".into()))),
+        ("kind".into(), V::C(crate::stage::TlcOrder::default().string("Log".into()))),
         (
             "h".into(),
             V::Seq(
@@ -4690,36 +4687,36 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
             ),
         ),
     ]);
-    let r_const = V::C(CV::rec(vec![
-        ("kind".into(), CV::Str("Log".into())),
-        ("h".into(), CV::Tup(vec![CV::Int(1)])),
+    let r_const = V::C(crate::stage::TlcOrder::default().record(vec![
+        ("kind".into(), crate::stage::TlcOrder::default().string("Log".into())),
+        ("h".into(), Value::tuple_entries(vec![Value::Int(1)])),
     ]));
     assert!(g.vals_compare(&r_seq, &r_const));
 
     // vals_compare: set-valued fields `{<<0>>}` vs `{[i \in {M} |-> 0]}` (untyped model value M)
     // must NOT be treated as comparable, because TLC rejects comparing a tuple's integer domain
     // with an explicit function's non-integer domain
-    let r_tup_set = V::C(CV::rec(vec![(
+    let r_tup_set = V::C(crate::stage::TlcOrder::default().record(vec![(
         "s".into(),
-        CV::set(&Default::default(), vec![CV::Tup(vec![CV::Int(0)])]),
+        Value::stage_listed(vec![Value::tuple_entries(vec![Value::Int(0)])]),
     )]));
-    let r_fun_set = V::C(CV::rec(vec![(
+    let r_fun_set = V::C(crate::stage::TlcOrder::default().record(vec![(
         "s".into(),
-        CV::set(
-            &Default::default(),
-            vec![CV::fun(vec![(CV::Model("M".into()), CV::Int(0))])],
-        ),
+        Value::stage_listed(vec![Value::stage_fun(vec![(
+            crate::stage::TlcOrder::default().model("M".into()),
+            Value::Int(0),
+        )])]),
     )]));
     assert!(!g.vals_compare(&r_tup_set, &r_fun_set));
 
     // vals_compare: same-size records with DIFFERENT field-name sets compare their domains first
     // in TLC and never compare shared field values (such as `tag: 0` vs `tag: "X"`)
-    let r_shape_a = V::C(CV::rec(vec![
-        ("tag".into(), CV::Int(0)),
-        ("other".into(), CV::Int(0)),
+    let r_shape_a = V::C(crate::stage::TlcOrder::default().record(vec![
+        ("tag".into(), Value::Int(0)),
+        ("other".into(), Value::Int(0)),
     ]));
     let r_shape_b = V::Rec(vec![
-        ("tag".into(), V::C(CV::Str("X".into()))),
+        ("tag".into(), V::C(crate::stage::TlcOrder::default().string("X".into()))),
         (
             "hist".into(),
             V::Seq(seq_ty, stage::temp::Temp(3).into(), stage::Repr::Tuple),
@@ -4729,58 +4726,55 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
 
     // vals_compare: comparable function-valued fields `{[i \in {2} |-> 0]}` compare with
     // themselves, while same-size integer-domain vs untyped-model-domain functions stay false
-    let f_int = CV::fun(vec![(CV::Int(2), CV::Int(0))]);
-    let r_fun_self = V::C(CV::rec(vec![(
+    let f_int = Value::stage_fun(vec![(Value::Int(2), Value::Int(0))]);
+    let r_fun_self = V::C(crate::stage::TlcOrder::default().record(vec![(
         "items".into(),
-        CV::set(&Default::default(), vec![f_int]),
+        Value::stage_listed(vec![f_int]),
     )]));
     assert!(g.vals_compare(&r_fun_self, &r_fun_self));
-    let f_int2 = CV::fun(vec![(CV::Int(2), CV::Int(0)), (CV::Int(3), CV::Int(0))]);
-    let f_mod2 = CV::fun(vec![
-        (CV::Model("M".into()), CV::Int(0)),
-        (CV::Model("N".into()), CV::Int(0)),
+    let f_int2 = Value::stage_fun(vec![
+        (Value::Int(2), Value::Int(0)),
+        (Value::Int(3), Value::Int(0)),
+    ]);
+    let f_mod2 = Value::stage_fun(vec![
+        (crate::stage::TlcOrder::default().model("M".into()), Value::Int(0)),
+        (crate::stage::TlcOrder::default().model("N".into()), Value::Int(0)),
     ]);
     assert!(!g.vals_compare(
-        &V::C(CV::rec(vec![("f".into(), f_int2)])),
-        &V::C(CV::rec(vec![("f".into(), f_mod2)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_int2)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_mod2)])),
     ));
 
     // vals_compare: deeply nested singleton sets wrapping a heterogeneous tuple stay linear
-    let mut nested = CV::Tup(vec![CV::Int(0), CV::Bool(true)]);
+    let mut nested = Value::tuple_entries(vec![Value::Int(0), Value::Bool(true)]);
     for _ in 0..25 {
-        nested = CV::set(&Default::default(), vec![nested]);
+        nested = Value::stage_listed(vec![nested]);
     }
-    let r_nested = V::C(CV::rec(vec![("s".into(), nested)]));
+    let r_nested = V::C(crate::stage::TlcOrder::default().record(vec![("s".into(), nested)]));
     assert!(g.vals_compare(&r_nested, &r_nested));
 
     // vals_compare: functions keyed by large symbolic intervals must not set the undecided order flag
     // (both across two singleton functions and within one multi-key function)
-    assert!(!g.order.tracker.undecided());
-    let f_iv1 = CV::Fun(vec![(
-        g.order.tracker.describe(Sym::Interval(0, 1_000_000)),
-        CV::Int(0),
+    g.order.tracker.take();
+    let f_iv1 = Value::function_entries(vec![(
+        g.order.tracker.describe(Lazy::Interval(0, 1_000_000)),
+        Value::Int(0),
     )]);
-    let f_iv2 = CV::Fun(vec![(
-        g.order.tracker.describe(Sym::Interval(1, 1_000_001)),
-        CV::Int(0),
+    let f_iv2 = Value::function_entries(vec![(
+        g.order.tracker.describe(Lazy::Interval(1, 1_000_001)),
+        Value::Int(0),
     )]);
-    let f_multi = CV::Fun(vec![
-        (
-            g.order.tracker.describe(Sym::Interval(0, 1_000_000)),
-            CV::Int(0),
-        ),
-        (
-            g.order.tracker.describe(Sym::Interval(1, 1_000_001)),
-            CV::Int(1),
-        ),
+    let f_multi = Value::function_entries(vec![
+        (g.order.tracker.describe(Lazy::Interval(0, 1_000_000)), Value::Int(0)),
+        (g.order.tracker.describe(Lazy::Interval(1, 1_000_001)), Value::Int(1)),
     ]);
     assert!(!g.vals_compare(
-        &V::C(CV::rec(vec![("f".into(), f_iv1)])),
-        &V::C(CV::rec(vec![("f".into(), f_iv2)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_iv1)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_iv2)])),
     ));
     assert!(!g.vals_compare(
-        &V::C(CV::rec(vec![("f".into(), f_multi.clone())])),
-        &V::C(CV::rec(vec![("f".into(), f_multi)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_multi.clone())])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("f".into(), f_multi)])),
     ));
     assert!(
         !g.order.tracker.undecided(),
@@ -4788,13 +4782,11 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     );
 
     // vals_compare: tuples of different lengths compare without inspecting symbolic elements
-    let t_sym = CV::Tup(vec![
-        crate::cv::OrderTracker::default().describe(Sym::Interval(0, 1_000_000)),
-    ]);
-    let t_pair = CV::Tup(vec![CV::Int(0), CV::Int(0)]);
+    let t_sym = Value::tuple_entries(vec![g.order.tracker.describe(Lazy::Interval(0, 1_000_000))]);
+    let t_pair = Value::tuple_entries(vec![Value::Int(0), Value::Int(0)]);
     assert!(g.vals_compare(
-        &V::C(CV::rec(vec![("t".into(), t_sym)])),
-        &V::C(CV::rec(vec![("t".into(), t_pair)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("t".into(), t_sym)])),
+        &V::C(crate::stage::TlcOrder::default().record(vec![("t".into(), t_pair)])),
     ));
 }
 
@@ -4802,12 +4794,12 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
 /// packs exactly, while a genuinely empty set still supplies no element type
 #[test]
 fn an_empty_tuple_needs_no_element_type() {
-    use crate::cv::CV;
-    assert!(Ty::of_set(&Default::default(), &CV::set(&Default::default(), vec![])).is_err());
-    let empty = CV::Tup(vec![]);
+    use crate::univ::Value;
+    assert!(Ty::of_set(&Default::default(), &Value::stage_listed(vec![])).is_err());
+    let empty = Value::tuple_entries(vec![]);
     let Ty::Enum(u) = Ty::of_set(
         &Default::default(),
-        &CV::set(&Default::default(), vec![empty.clone()]),
+        &Value::stage_listed(vec![empty.clone()]),
     )
     .unwrap() else {
         panic!("an exact singleton");
@@ -4827,7 +4819,7 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
     )
     .unwrap();
     use warpspec_lir::{
-        interp::{Interp, Value},
+        interp::{Interp, Value as LirValue},
         ir::Int,
     };
     let states = reachable_states(&model, &report, 3);
@@ -4838,10 +4830,10 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
         for state in &states {
             let words = state
                 .iter()
-                .map(|&w| Value::int(Int::U64, i128::from(w)))
+                .map(|&w| LirValue::int(Int::U64, i128::from(w)))
                 .collect();
             let result = interp
-                .call("invariants_hold", &mut [Value::Array(words)], None)
+                .call("invariants_hold", &mut [LirValue::Array(words)], None)
                 .unwrap();
             assert_eq!(result.bits(), Some(0));
         }
@@ -4856,9 +4848,9 @@ Empty == /\ SubSeq(logs[1], 1, x - x) = <<>>
 
 #[test]
 fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
-    use crate::cv::{CV, Univ};
     use crate::frontend::Uses;
     use crate::stage::{Cx, Kind, Raise, V};
+    use crate::univ::{Univ, Value};
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -4903,7 +4895,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     // an enum larger than the native stack can traverse stays in bounded expressions
     let large = Rc::new(Univ::new(
-        (0..2048).map(|i| CV::Tup(vec![CV::Int(i)])).collect(),
+        (0..2048)
+            .map(|i| Value::tuple_entries(vec![Value::Int(i)]))
+            .collect(),
     ));
     let mut deep = Cx::default();
     let input = stage::Root::from(stage::temp::Temp(3000));
@@ -4912,8 +4906,8 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut deep,
             &large,
             &input,
-            &V::C(CV::Int(1)),
-            &V::C(CV::Int(1)),
+            &V::C(Value::Int(1)),
+            &V::C(Value::Int(1)),
         )
         .unwrap()
     else {
@@ -4936,9 +4930,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     let u_empty = Rc::new(Univ::new(vec![]));
     let u = Rc::new(Univ::new(vec![
-        CV::Tup(vec![]),
-        CV::Tup(vec![CV::Int(1)]),
-        CV::Tup(vec![CV::Int(1), CV::Int(2)]),
+        Value::tuple_entries(vec![]),
+        Value::tuple_entries(vec![Value::Int(1)]),
+        Value::tuple_entries(vec![Value::Int(1), Value::Int(2)]),
     ]));
 
     // Empty universe returns None cleanly for both SubSeq and Append
@@ -4948,8 +4942,8 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u_empty,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(1)),
-            &V::C(CV::Int(1))
+            &V::C(Value::Int(1)),
+            &V::C(Value::Int(1))
         )
         .unwrap()
         .is_none()
@@ -4959,7 +4953,7 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u_empty,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(1))
+            &V::C(Value::Int(1))
         )
         .unwrap()
         .is_none()
@@ -4992,12 +4986,12 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(1)),
-            &V::C(CV::Int(5)),
+            &V::C(Value::Int(1)),
+            &V::C(Value::Int(5)),
         )
         .unwrap();
     assert!(
-        matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
+        matches!(res, Some(V::C(Value::Seq(ref xs,_))) if xs.is_empty()),
         "expected <<>> for all-out-of-range SubSeq, got {res:?}"
     );
     assert!(
@@ -5014,12 +5008,12 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
             &mut cx,
             &u,
             &stage::temp::Temp(10).into(),
-            &V::C(CV::Int(5)),
-            &V::C(CV::Int(3)),
+            &V::C(Value::Int(5)),
+            &V::C(Value::Int(3)),
         )
         .unwrap();
     assert!(
-        matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
+        matches!(res, Some(V::C(Value::Seq(ref xs,_))) if xs.is_empty()),
         "expected <<>> for m > k SubSeq, got {res:?}"
     );
     assert!(cx.checks.is_empty());
@@ -5039,9 +5033,10 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
     // Append of a constant symbolic interval copies it without comparing or sizing it
     let mut cx = Cx::default();
-    let huge_iv = V::C(
-        crate::cv::OrderTracker::default().describe(crate::cv::Sym::Interval(0, i32::MAX as i64)),
-    );
+    let huge_iv = V::C(crate::univ::OrderTracker::default().describe(crate::univ::Lazy::Interval(
+        0,
+        i32::MAX as i64,
+    )));
     let res = g
         .listed_append(&mut cx, &u, &stage::temp::Temp(10).into(), &huge_iv)
         .unwrap();
@@ -5066,9 +5061,9 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
 
 #[test]
 fn with_enabled_sub_restores_slot_on_unwind() {
-    use crate::cv::CV;
     use crate::frontend::Uses;
     use crate::stage::{Cx, V};
+    use crate::univ::Value;
     use crate::{CfgValues, cfg, const_eval, new_gen, stage};
     use std::collections::HashMap;
     use warpspec_syntax::lower::Ast;
@@ -5135,7 +5130,7 @@ fn with_enabled_sub_restores_slot_on_unwind() {
         let changed = g
             .enabled_changed(&mut Cx::default())
             .expect("outer subscript remains active");
-        assert!(matches!(changed, Some(V::C(CV::Bool(true)))));
+        assert!(matches!(changed, Some(V::C(Value::Bool(true)))));
     });
     assert!(g.enabled_sub.borrow().is_none());
 }
@@ -5242,7 +5237,7 @@ fn choose_lazy_func_set_is_effect_free_on_probe_and_bounded() {
 
 #[test]
 fn sparse_var_widens_existing_rec_field_from_rec_source() {
-    use crate::CV;
+    use crate::Value;
     use crate::ty::Edge;
     // Destination sparse set holds Ty::Var with shapes {a} and {b} (narrow `a`), while the
     // source sparse set holds Ty::Rec with shape {a} and a wider integer range for `a`.
@@ -5254,9 +5249,9 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
         hi_e: Edge::Encoding,
     };
     let have = Ty::Var {
-        shapes: crate::cv::Univ::new(vec![
-            CV::set(&Default::default(), vec![CV::Str("a".into())]),
-            CV::set(&Default::default(), vec![CV::Str("b".into())]),
+        shapes: crate::univ::Univ::new(vec![
+            Value::stage_listed(vec![crate::stage::TlcOrder::default().string("a".into())]),
+            Value::stage_listed(vec![crate::stage::TlcOrder::default().string("b".into())]),
         ])
         .into(),
         fields: vec![("a".into(), int_range(0, 1)), ("b".into(), int_range(0, 0))],
@@ -5270,7 +5265,7 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
     let mut missing = Vec::new();
     crate::stage::collect_missing_sparse_vals(&Default::default(), &have, &got, &mut missing);
     assert!(
-        missing.contains(&CV::rec(vec![("a".into(), CV::Int(50))])),
+        missing.contains(&crate::stage::TlcOrder::default().record(vec![("a".into(), Value::Int(50))])),
         "missing samples must include wider existing field `a = 50`, got {missing:?}"
     );
 
@@ -5396,7 +5391,7 @@ fn only_a_direct_init_overflow_is_an_integer_diagnostic() {
     use warpspec_trace::gen_meta::{GenFailure, IntError};
     use warpspec_value::Fault;
     let error = Fault::integer_overflow("2147483647+1");
-    let wrapped = crate::cv::demote_all_err(error.clone());
+    let wrapped = crate::univ::demote_all_err(error.clone());
     assert_eq!(
         crate::to_failure(&crate::init_failed("", error)).0,
         GenFailure::InitInteger(IntError::Overflow {
@@ -5570,7 +5565,7 @@ Next == x' = {expr}"
             "INIT Init\nNEXT Next\n",
             &[],
             |args| {
-                let mut front = crate::front(args).unwrap();
+                let mut front = crate::front(&Default::default(),args).unwrap();
                 let g = crate::new_gen(
                     &front.modules,
                     &mut front.uses,
@@ -5592,9 +5587,39 @@ Next == x' = {expr}"
     }
 }
 
-// fixtures with no model use the lexical order of unranked names
-impl From<&str> for crate::cv::Name {
-    fn from(s: &str) -> Self {
-        crate::stage::TlcOrder::default().name(s.to_owned())
-    }
+
+#[test]
+fn csvpad_refuses_excessive_output_before_writing() {
+    use crate::const_eval::{Builtins, Config};
+    use crate::univ::{Fault, Staged, Value};
+    let mut builtins = Builtins::new(Config::default(), crate::stage::TlcOrder::default());
+    let args = [
+        crate::stage::TlcOrder::default().string("%2000000000s".into()),
+        Value::tuple_entries(vec![Value::Int(1)]),
+        crate::stage::TlcOrder::default().string("c.csv".into()),
+    ];
+    assert!(matches!(
+        builtins.java("CSV!CSVWrite", &args, &[crate::const_eval::HeldClass::Plain; 3], &[]),
+        Some(Err(Fault::Unsupported(_)))
+    ));
+}
+
+#[test]
+fn csv_refuses_nested_sets_without_tlc_string_ranks() {
+    use crate::const_eval::{Builtins, Config};
+    use crate::univ::{Fault, Staged, Value};
+    let mut builtins = Builtins::new(Config::default(), crate::stage::TlcOrder::default());
+    let set = Value::stage_listed(vec![
+        crate::stage::TlcOrder::default().string("100".into()),
+        crate::stage::TlcOrder::default().string("20".into()),
+    ]);
+    let args = [
+        crate::stage::TlcOrder::default().string("%s".into()),
+        Value::tuple_entries(vec![set]),
+        crate::stage::TlcOrder::default().string("c.csv".into()),
+    ];
+    assert!(matches!(
+        builtins.java("CSV!CSVWrite", &args, &[crate::const_eval::HeldClass::Plain; 3], &[]),
+        Some(Err(Fault::Unsupported(_)))
+    ));
 }

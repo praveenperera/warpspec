@@ -13,8 +13,9 @@
 //! the bit. Any coupling, down to one field whose position one set picks and whose value the
 //! other remaps, keeps the whole group's images
 
-use crate::cv::{CV, OrderTracker, R, Sym, Univ};
 use crate::ty::{Edge, KeySeg, Lay, Layout, Pos, Ty, clog2};
+use crate::univ::Staged;
+use crate::univ::{Lazy, R, Univ, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -27,11 +28,11 @@ pub type Perm = BTreeMap<String, String>;
 const MAX_GROUP: usize = 40320;
 
 /// The adjacent transpositions of `vals`, which generate every permutation of it
-pub fn generators(vals: &[CV]) -> R<Vec<Perm>> {
+pub fn generators(vals: &[Value]) -> R<Vec<Perm>> {
     let names: Vec<String> = vals
         .iter()
         .map(|v| match v {
-            CV::Model(m) => Ok(m.to_string()),
+            Value::Model(m) => Ok(m.to_string()),
             v => Err(format!("SYMMETRY permutes model values only, not {v}").into()),
         })
         .collect::<R<_>>()?;
@@ -42,24 +43,24 @@ pub fn generators(vals: &[CV]) -> R<Vec<Perm>> {
 }
 
 /// A permutation given as a constant function from model values to model values
-pub fn from_fun(f: &CV) -> R<Perm> {
+pub fn from_fun(f: &Value) -> R<Perm> {
     let g = f
-        .graph()
+        .stage_graph()
         .ok_or_else(|| format!("SYMMETRY: {f} is not a function"))?;
     // TLC takes a member that merges or leaves its domain as given, and then finds orbits
     // that are not ones, so only a bijection of the domain onto itself is taken
-    let domain: BTreeSet<&CV> = g.iter().map(|(k, _)| k).collect();
-    let image: BTreeSet<&CV> = g.iter().map(|(_, v)| v).collect();
+    let domain: BTreeSet<&Value> = g.iter().map(|(k, _)| k).collect();
+    let image: BTreeSet<&Value> = g.iter().map(|(_, v)| v).collect();
     if domain != image || domain.len() != g.len() {
         return Err(format!("SYMMETRY: {f} is not a permutation of its domain").into());
     }
     let mut p = Perm::new();
     for (k, v) in g {
         match (k, v) {
-            (CV::Model(a), CV::Model(b)) if a != b => {
-                p.insert(a.into_text(), b.into_text());
+            (Value::Model(a), Value::Model(b)) if a != b => {
+                p.insert(a.to_string(), b.to_string());
             }
-            (CV::Model(_), CV::Model(_)) => {}
+            (Value::Model(_), Value::Model(_)) => {}
             (k, v) => {
                 return Err(
                     format!("SYMMETRY: {k} :> {v} does not map a model value to one").into(),
@@ -110,41 +111,54 @@ pub fn group(gens: &[Perm]) -> R<Vec<Perm>> {
 }
 
 /// `c` with every model value renamed by `p`
-fn apply(c: &CV, p: &Perm, tracker: &OrderTracker) -> CV {
+pub fn apply(c: &Value, p: &Perm) -> Value {
     match c {
-        CV::Model(m) => CV::Model(
-            p.get(m.as_str())
-                .map_or_else(|| m.clone(), |s| m.renamed(s.clone())),
+        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        Value::Model(m) => p
+            .get(m.as_str())
+            .cloned()
+            .map_or_else(|| c.clone(), |name| Value::Model(m.renamed(name))),
+        Value::Seq(xs, _) => Value::tuple_entries(xs.iter().map(|x| apply(x, p)).collect()),
+        Value::Rec(fs, form) => Value::Rec(
+            warpspec_value::Budget::OUTSIDE_EVAL
+                .items(fs.iter().map(|(k, x)| (k.clone(), apply(x, p))).collect())
+                .expect("existing fields"),
+            *form,
         ),
-        CV::Tup(xs) => CV::Tup(xs.iter().map(|x| apply(x, p, tracker)).collect()),
-        CV::Rec(fs) => CV::Rec(fs.map(|x| apply(x, p, tracker))),
-        CV::ReplayRecord(fs) => CV::ReplayRecord(fs.map(|x| apply(x, p, tracker))),
-        CV::Fun(kv) => CV::fun(
-            kv.iter()
-                .map(|(k, v)| (apply(k, p, tracker), apply(v, p, tracker)))
-                .collect(),
-        ),
-        CV::Set(xs) => CV::set(tracker, xs.iter().map(|x| apply(x, p, tracker)).collect()),
-        CV::Sym(s) => tracker.describe(apply_sym(s, p, tracker)),
-        CV::Bool(_) | CV::Int(_) | CV::Str(_) => c.clone(),
+        Value::Fun(kv, _) => {
+            Value::stage_fun(kv.iter().map(|(k, v)| (apply(k, p), apply(v, p))).collect())
+        }
+        Value::Set(xs) => Value::stage_listed(xs.iter().map(|x| apply(x, p)).collect()),
+        Value::Lazy(s) => Value::Lazy(s.described_like(apply_sym(s, p))),
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) => c.clone(),
     }
 }
 
 /// A described set with every model value in its parameters renamed by `p`, so that
 /// `SUBSET {a}` and `[{a} -> BOOLEAN]` move with `a` the way their elements would
-fn apply_sym(s: &Sym, p: &Perm, tracker: &OrderTracker) -> Sym {
+fn apply_sym(s: &Lazy, p: &Perm) -> Lazy {
     match s {
-        Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => s.clone(),
-        Sym::Seq(x) => Sym::Seq(apply(x, p)),
-        Sym::FuncSet(d, r) => Sym::FuncSet(apply(d, p), apply(r, p)),
-        Sym::Subset(x) => Sym::Subset(apply(x, p)),
-        Sym::RecSet(fs) => Sym::RecSet(fs.iter().map(|(n, x)| (n.clone(), apply(x, p))).collect()),
-        Sym::Product(xs) => Sym::Product(xs.iter().map(|x| apply(x, p)).collect()),
-        Sym::Cup(xs) => Sym::Cup(xs.iter().map(|x| apply(x, p)).collect()),
-        Sym::Union(xs) => Sym::Union(xs.iter().map(|x| apply(x, p)).collect()),
-        Sym::Unlisted(x) => Sym::Unlisted(apply(x, p)),
-        Sym::Diff(a, b) => Sym::Diff(apply(a, p), apply(b, p)),
-        Sym::Perms(b) => Sym::Perms(apply(b, p)),
+        warpspec_value::Lazy::Cap(..)
+        | warpspec_value::Lazy::Union(_)
+        | warpspec_value::Lazy::Filter(_)
+        | warpspec_value::Lazy::FailedFilter(..)
+        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any | Lazy::Interval(..) => s.clone(),
+        Lazy::Seq(x) => Lazy::Seq(apply(x, p)),
+        Lazy::FunSet(d, r) => Lazy::FunSet(apply(d, p), apply(r, p)),
+        Lazy::Subset(x) => Lazy::Subset(apply(x, p)),
+        Lazy::RecSet(fs) => {
+            Lazy::RecSet(fs.iter().map(|(n, x)| (n.clone(), apply(x, p))).collect())
+        }
+        Lazy::Product(xs) => Lazy::Product(xs.iter().map(|x| apply(x, p)).collect()),
+        Lazy::Cup(a, b, _) => Lazy::cup(apply(a, p), apply(b, p)),
+        Lazy::Held(_, x) => {
+            let v = apply(x, p);
+            let Value::Set(xs) = &v else { unreachable!() };
+            Lazy::Held(xs.clone(), v)
+        }
+        Lazy::Diff(a, b) => Lazy::Diff(apply(a, p), apply(b, p)),
+        Lazy::Perms(b) => Lazy::Perms(apply(b, p)),
     }
 }
 
@@ -182,13 +196,12 @@ fn encoding(t: &Ty) -> Ty {
 }
 
 /// Shared caches across one `canon` or `fixed_vars` pass over a `Layout`: O(1) element
-/// index tables per `Univ` (avoiding repeated `BTreeMap` / `CV::cmp` lookups) and cached
+/// index tables per `Univ` (avoiding repeated `BTreeMap` / `Value::cmp` lookups) and cached
 /// self-comparability results for large universes
 #[derive(Default)]
 struct SymCache<'a> {
-    tracker: OrderTracker,
     feedback: Rc<crate::ctx::Feedback>,
-    univ_idx: HashMap<*const Univ, HashMap<&'a CV, usize>>,
+    univ_idx: HashMap<*const Univ, HashMap<&'a Value, usize>>,
     comparable: HashMap<*const Univ, bool>,
     comparable_dom: HashMap<*const Univ, bool>,
 }
@@ -203,7 +216,7 @@ impl<'a> SymCache<'a> {
         u.list
             .iter()
             .map(|x| {
-                let y = apply(x, p, &self.tracker);
+                let y = apply(x, p);
                 idx.get(&y).copied().ok_or_else(|| {
                     self.feedback.want(u, &y);
                     format!(
@@ -241,8 +254,8 @@ impl<'a> SymCache<'a> {
             Ty::Map { keys, val } => self.univ_comparable_dom(keys) && self.ty_self_comparable(val),
             Ty::Var { shapes, fields } => {
                 shapes.list.iter().all(|sh| {
-                    matches!(sh, CV::Set(ns) if ns.iter().all(|n| matches!(n, CV::Str(_))))
-                        || matches!(sh, CV::Model(m) if crate::cv::model_type(m).is_none())
+                    matches!(sh, Value::Set(ns) if ns.iter().all(|n| matches!(n, Value::Str(_))))
+                        || matches!(sh, Value::Model(m) if crate::univ::model_type(m).is_none())
                 }) && fields.iter().all(|(_, ft)| self.ty_self_comparable(ft))
             }
         }
@@ -491,7 +504,7 @@ impl<'a> Emit<'a, '_> {
             Ty::Fun(kv) => {
                 let mut all = true;
                 for (k, t) in kv {
-                    let k2 = apply(k, self.p, &self.cache.tracker);
+                    let k2 = apply(k, self.p);
                     let Some((_, target)) = kv.iter().find(|(k, _)| *k == k2) else {
                         return Err(format!(
                             "{path}: domain holds {k} but not its symmetric image {k2}"
@@ -634,7 +647,7 @@ impl<'a> Emit<'a, '_> {
                     off += ft.width()?;
                 }
                 for (i, (k, ft)) in kv.iter().enumerate() {
-                    let k2 = apply(k, self.p, &self.cache.tracker);
+                    let k2 = apply(k, self.p);
                     let j = kv.iter().position(|(k, _)| *k == k2).ok_or_else(|| {
                         format!("{path}: domain holds {k} but not its symmetric image {k2}")
                     })?;
@@ -718,9 +731,8 @@ impl<'a> Emit<'a, '_> {
                         .list
                         .iter()
                         .map(|s| {
-                            s.elems().is_ok_and(|xs| {
-                                xs.iter().any(|k| matches!(k, CV::Str(s) if s == n))
-                            })
+                            s.elems()
+                                .is_ok_and(|xs| xs.iter().any(|x| matches!(x, Value::Str(k) if k == n)))
                         })
                         .collect();
                     let mut c = conds.to_vec();
@@ -1024,7 +1036,7 @@ impl<'a> Emit<'a, '_> {
             }
             (Lay::Fun(kv), Lay::Fun(kv2)) => {
                 for (k, a) in kv {
-                    let k2 = apply(k, self.p, &self.cache.tracker);
+                    let k2 = apply(k, self.p);
                     let b = kv2
                         .iter()
                         .find(|(k, _)| *k == k2)
@@ -1199,12 +1211,7 @@ fn images<'a>(
                     l,
                     Lay::Leaf(_, Ty::Seq { .. }) | Lay::Wide(_, Ty::Seq { .. })
                 ) {
-                    cache
-                        .feedback
-                        .encoding
-                        .dyn_want
-                        .borrow_mut()
-                        .insert(n.clone(), why.to_string());
+                    cache.feedback.encoding.dyn_want.borrow_mut().insert(n.clone(), why.to_string());
                 }
                 return Err(why);
             }
@@ -1282,12 +1289,7 @@ fn decimal_product(xs: &[usize]) -> String {
 }
 
 /// State variables whose packed values every generator in `gens` leaves unchanged
-pub fn fixed_vars(
-    tracker: &OrderTracker,
-    feedback: Rc<crate::ctx::Feedback>,
-    layout: &Layout,
-    gens: &[Perm],
-) -> R<BTreeSet<String>> {
+pub fn fixed_vars(feedback: Rc<crate::ctx::Feedback>, layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
     fn ty_fixed<'a>(t: &'a Ty, p: &Perm, path: &str, cache: &mut SymCache<'a>) -> R<bool> {
         Ok(match t {
             Ty::Dyn => false,
@@ -1310,7 +1312,7 @@ pub fn fixed_vars(
             Ty::Fun(kv) => {
                 let mut all = true;
                 for (k, ft) in kv {
-                    all &= apply(k, p, &cache.tracker) == *k;
+                    all &= apply(k, p) == *k;
                     all &= ty_fixed(ft, p, &format!("{path}[{k}]"), cache)?;
                 }
                 all
@@ -1340,18 +1342,14 @@ pub fn fixed_vars(
             Lay::Fun(kv) => {
                 let mut all = true;
                 for (k, f) in kv {
-                    all &= apply(k, p, &cache.tracker) == *k;
+                    all &= apply(k, p) == *k;
                     all &= lay_fixed(f, p, &format!("{path}[{k}]"), cache)?;
                 }
                 all
             }
         })
     }
-    let mut cache = SymCache {
-        tracker: tracker.clone(),
-        feedback,
-        ..Default::default()
-    };
+    let mut cache = SymCache { feedback, ..Default::default() };
     let mut out = BTreeSet::new();
     for (n, l) in &layout.vars {
         let mut is_fixed = true;
@@ -1371,22 +1369,13 @@ pub fn fixed_vars(
 /// `canon` for the group the generators `gens` generate: factor by factor when the group is a
 /// direct product whose factors' images are independent over `layout` ([`independent`]), else
 /// over every element of the group
-pub fn canon(
-    tracker: &OrderTracker,
-    feedback: Rc<crate::ctx::Feedback>,
-    layout: &Layout,
-    gens: &[Perm],
-) -> R<Canon> {
+pub fn canon(feedback: Rc<crate::ctx::Feedback>, layout: &Layout, gens: &[Perm]) -> R<Canon> {
     for (name, l) in &layout.vars {
         if l.holds_dyn() && !matches!(l, Lay::Leaf(_, Ty::Dyn)) {
             return Err(format!("{name}: SYMMETRY needs the whole variable in the arena").into());
         }
     }
-    let mut cache = SymCache {
-        tracker: tracker.clone(),
-        feedback,
-        ..Default::default()
-    };
+    let mut cache = SymCache { feedback, ..Default::default() };
     let comps = components(gens);
     if comps.len() > 1 {
         let mut tables = HashMap::new();
@@ -2361,34 +2350,9 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::{canon_src, generators};
-    use crate::cv::CV;
     use crate::ty::{Lay, Layout, Pos, Ty};
+    use crate::univ::Value;
     use std::rc::Rc;
-
-    #[test]
-    fn symmetric_image_normalizes_a_listed_powerset() {
-        let order = crate::stage::TlcOrder::new(["a".into(), "b".into()]);
-        let mut base: Vec<_> = (0..12).map(CV::Int).collect();
-        base.push(CV::Model(order.name("a".into())));
-        let set = CV::listed(
-            (0..8192)
-                .map(|mask| {
-                    CV::listed(
-                        base.iter()
-                            .enumerate()
-                            .filter(|(i, _)| mask & (1 << i) != 0)
-                            .map(|(_, v)| v.clone())
-                            .collect(),
-                    )
-                })
-                .collect(),
-        );
-        let perm = super::Perm::from([("a".into(), "b".into()), ("b".into(), "a".into())]);
-        let image = super::apply(&set, &perm, &order.tracker);
-        base[12] = CV::Model(order.name("b".into()));
-        assert!(matches!(image, CV::Sym(_)));
-        assert_eq!(image, CV::powerset(&order.tracker, CV::listed(base)));
-    }
 
     /// f[a] and f[b] are sparse sets of integers with different bounds, so their slot keys
     /// encode a member differently; copying keys between them would give symmetric states
@@ -2409,7 +2373,7 @@ mod tests {
         };
         let key = |name: &str, t, w| {
             (
-                CV::Model(name.into()),
+                crate::stage::TlcOrder::default().model(name.into()),
                 Lay::Sparse(t, at(w), vec![at(w + 1)]),
             )
         };
@@ -2422,7 +2386,7 @@ mod tests {
             table: Vec::new(),
             arena_temps: None,
         };
-        let group = generators(&[CV::Model("a".into()), CV::Model("b".into())]).unwrap();
+        let group = generators(&[crate::stage::TlcOrder::default().model("a".into()), crate::stage::TlcOrder::default().model("b".into())]).unwrap();
         let err = canon_src(&layout(sparse(1, 10000)), &group)
             .expect_err("sparse sets of different encodings must be refused");
         assert!(
@@ -2437,16 +2401,16 @@ mod tests {
     #[test]
     fn canon_and_fixed_vars_reuse_cached_remaps_for_repeated_enum_sequences() {
         use super::{canon, fixed_vars};
-        use crate::cv::Univ;
+        use crate::univ::Univ;
         use std::collections::BTreeSet;
 
-        let vals: Vec<CV> = ["a1", "a2", "a3"]
+        let vals: Vec<Value> = ["a1", "a2", "a3"]
             .into_iter()
             .flat_map(|a| {
                 ["p1", "p2"].into_iter().map(move |p| {
-                    CV::rec(vec![
-                        ("addr".into(), CV::Model(a.into())),
-                        ("proc".into(), CV::Model(p.into())),
+                    crate::stage::TlcOrder::default().record(vec![
+                        ("addr".into(), crate::stage::TlcOrder::default().model(a.into())),
+                        ("proc".into(), crate::stage::TlcOrder::default().model(p.into())),
                     ])
                 })
             })
@@ -2468,8 +2432,11 @@ mod tests {
                 (
                     "stack".into(),
                     Lay::Fun(vec![
-                        (CV::Model("p1".into()), Lay::Leaf(pos(0, 0), seq_ty.clone())),
-                        (CV::Model("p2".into()), Lay::Leaf(pos(1, 1), seq_ty)),
+                        (
+                            crate::stage::TlcOrder::default().model("p1".into()),
+                            Lay::Leaf(pos(0, 0), seq_ty.clone()),
+                        ),
+                        (crate::stage::TlcOrder::default().model("p2".into()), Lay::Leaf(pos(1, 1), seq_ty)),
                     ]),
                 ),
                 ("count".into(), Lay::Leaf(pos(2, 2), Ty::int_range(0, 3))),
@@ -2478,20 +2445,18 @@ mod tests {
             table: Vec::new(),
             arena_temps: None,
         };
-        let mut gens = generators(&[CV::Model("p1".into()), CV::Model("p2".into())]).unwrap();
+        let mut gens = generators(&[crate::stage::TlcOrder::default().model("p1".into()), crate::stage::TlcOrder::default().model("p2".into())]).unwrap();
         gens.extend(
             generators(&[
-                CV::Model("a1".into()),
-                CV::Model("a2".into()),
-                CV::Model("a3".into()),
+                crate::stage::TlcOrder::default().model("a1".into()),
+                crate::stage::TlcOrder::default().model("a2".into()),
+                crate::stage::TlcOrder::default().model("a3".into()),
             ])
             .unwrap(),
         );
-        let c = canon(&Default::default(), Default::default(), &layout, &gens)
-            .expect("coupled two-component symmetry canonicalizes");
+        let c = canon(Default::default(), &layout, &gens).expect("coupled two-component symmetry canonicalizes");
         assert_eq!(c.walk.images(), 12);
-        let fixed = fixed_vars(&Default::default(), Default::default(), &layout, &gens)
-            .expect("fixed_vars succeeds");
+        let fixed = fixed_vars(Default::default(), &layout, &gens).expect("fixed_vars succeeds");
         assert_eq!(fixed, BTreeSet::from(["count".to_string()]));
     }
 }

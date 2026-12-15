@@ -227,7 +227,7 @@ pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
             "Attempted to compute cardinality of the value\n{value}"
         )));
     }
-    let n = i32::try_from(crate::tlc_size(v, b)?)
+    let n = i32::try_from(crate::tlc_size(v, b).map_err(|f| match f { Fault::Sourced(m) => Fault::eval(m), other => other })?)
         .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
     Ok(Value::Int(n.into()))
 }
@@ -833,7 +833,7 @@ pub fn range(f: &Value, b: Budget<'_>) -> R<Value> {
 
 /// AntiFunction chooses the first preimage in normalized domain order
 pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
-    f.normalize_order()?;
+    f.normalize_order_in(b.order_log)?;
     let entries = f
         .graph(b)?
         .ok_or_else(|| argument(Position::Only, "AntiFunction", "functions", f, b))?;

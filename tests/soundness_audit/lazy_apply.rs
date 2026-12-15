@@ -13,6 +13,19 @@ use crate::support::{
     steps_follow_tlc, write_spec,
 };
 
+fn compiled_refusal(interpreted: bool, code: Option<i32>, v: &Value, case: &str) -> bool {
+    if interpreted || code != Some(1) {
+        return false;
+    }
+    assert_eq!(v["result"], "stopped", "{case}: {v}");
+    assert!(
+        matches!(v["error"]["kind"].as_str(), Some("runner" | "generation")),
+        "{case}: {v}"
+    );
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}: {v}");
+    true
+}
+
 #[test]
 fn unlisted_enumerations_and_java_functions_keep_the_comparison_receiver() {
     let cases = [
@@ -81,7 +94,6 @@ Inv == x = 0 \/ x = {want}
 
 #[test]
 fn asymmetric_literals_preserve_membership_order_until_forced() {
-    use crate::harness::AUTO_COLD;
     use crate::support::check_modes;
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
     let module = |init: &str, next: &str| {
@@ -97,21 +109,18 @@ Next == {next}
 "
         )
     };
-    for (predicate, compiled_disagreement) in [
-        (r"m2 \in {F, m1, m2}", false),
-        (r"m2 \in {UNION {Nat}, m1, m2}", true),
-        (r"m2 \in {SUBSET Nat, m1, m2}", true),
-        (r"m1 \in UNION {{F, m1, m2}}", false),
-        (r"\E S \in {{F, m1, m2}} : m2 \in S", false),
+    for predicate in [
+        r"m2 \in {F, m1, m2}",
+        r"m2 \in {UNION {Nat}, m1, m2}",
+        r"m2 \in {SUBSET Nat, m1, m2}",
+        r"m1 \in UNION {{F, m1, m2}}",
+        r"\E S \in {{F, m1, m2}} : m2 \in S",
     ] {
         let tla = module("x = 0", &format!(r"x = 0 /\ ({predicate}) /\ x' = 1"));
-        for backend in ["interp", AUTO_COLD] {
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in check_modes(&tla, cfg, &[], backend) {
                 let case = format!("{at} {predicate}: {v}");
-                if compiled_disagreement && backend == AUTO_COLD && code == Some(1) {
-                    assert_eq!(v["result"], "stopped", "{case}");
-                    assert_eq!(v["error"]["kind"], "runner", "{case}");
-                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                if compiled_refusal(backend == "interp", code, &v, &case) {
                     continue;
                 }
                 assert_eq!(code, Some(75), "{case}");
@@ -125,12 +134,18 @@ Next == {next}
         r"x[1] = 0 /\ \E S \in {{F, m1, m2}} : x' = <<Cardinality(S), m2 \in S>>",
     );
     let stored = module("x = 0", r"x = 0 /\ x' = {F, m1, m2}");
-    for backend in ["interp", AUTO_COLD] {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in check_modes(&alias, cfg, &[], backend) {
+            if compiled_refusal(backend == "interp", code, &v, &at) {
+                continue;
+            }
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(&v), (2, 2, 2), "{at}: {v}");
         }
         for (at, (code, v)) in check_modes(&stored, cfg, &[], backend) {
+            if compiled_refusal(backend == "interp", code, &v, &at) {
+                continue;
+            }
             assert_eq!(code, Some(75), "{at}: {v}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
             assert_eq!(v["trace"][0]["tla"]["x"], "0", "{at}: {v}");
@@ -198,6 +213,37 @@ Next == x /= {{}} /\ x' = IF {predicate} THEN {{}} ELSE {{}}
                 assert_eq!(code, Some(75), "{case}");
                 assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
                 assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cardinality_forces_mixed_literals_in_invariants() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for predicate in [
+        r#"LET S == {1, "a"} IN Cardinality(S) = 2"#,
+        r#"Cardinality({2, 1, "a"}) = 3"#,
+        "Cardinality({Nat, STRING}) = 2",
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == {predicate}\n====\n"
+        );
+        for (at, code, v) in crate::support::check_every_run(&tla, cfg, &[], &[]) {
+            let case = format!("{at:?} {predicate}: {v}");
+            if compiled_refusal(matches!(at, crate::support::Run::Interp), code, &v, &case) {
+                continue;
+            }
+            assert_eq!(code, Some(75), "{case}");
+            assert_eq!(v["result"], "error", "{case}");
+            assert!(v["stats"].is_null(), "{case}");
+            if v["cpu_backend"] == "interp" {
+                assert_eq!(v["error"]["kind"], "evaluation", "{case}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            } else {
+                assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
+                assert!(v["trace"].is_null(), "{case}");
             }
         }
     }

@@ -189,7 +189,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .ev(&mut sub, &inner, body)
                 .and_then(|v| self.expect_bool(&mut sub, v))
             {
-                Ok(V::C(CV::Bool(b))) => {
+                Ok(V::C(Value::Bool(b))) => {
                     constant = Some(b);
                     Root::from(b)
                 }
@@ -228,9 +228,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && sub.checks.is_empty()
         {
             if b == forall {
-                return Ok(Some(V::C(CV::Bool(b))));
+                return Ok(Some(V::C(Value::Bool(b))));
             }
-            let mut any = V::C(CV::Bool(true));
+            let mut any = V::C(Value::Bool(true));
             for (bound, set) in bounds.iter().zip(&sets) {
                 if !bound.shares_set {
                     let present = self.set_non_empty(cx, set.value())?;
@@ -290,15 +290,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Decode a universe position once per iteration, preserving tuple and record structure
-    fn quant_member(&self, outer: &mut Cx, cx: &mut Cx, index: &Root, values: &[CV]) -> R<V> {
+    fn quant_member(&self, outer: &mut Cx, cx: &mut Cx, index: &Root, values: &[Value]) -> R<V> {
         if values.len() == 1 {
             return Ok(V::C(values[0].clone()));
         }
-        if let CV::Int(lo) = values[0]
-            && values
-                .iter()
-                .enumerate()
-                .all(|(i, v)| lo.checked_add(i as i64).is_some_and(|x| *v == CV::Int(x)))
+        if let Value::Int(lo) = values[0]
+            && values.iter().enumerate().all(|(i, v)| {
+                lo.checked_add(i as i64)
+                    .is_some_and(|x| *v == Value::Int(x))
+            })
         {
             let hi = lo + (values.len() - 1) as i64;
             return Ok(self.ti(

@@ -301,9 +301,9 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
     body.parse::<f64>().ok().map(|x| Ok(sign(x)))
 }
 
-fn record_fields(v: &Value) -> R<Option<Items<(Atom, Value)>>> {
+fn record_fields(v: &Value, b: Budget<'_>) -> R<Option<Items<(Atom, Value)>>> {
     if !matches!(v, Value::Rec(_, RecordForm::Record)) {
-        v.normalize_order()?;
+        v.normalize_order_in(b.order_log)?;
     }
     Ok(match v {
         Value::Rec(fs, _) => Some(fs.clone()),
@@ -370,7 +370,7 @@ pub fn to_json_object(v: &Value, budget: Budget<'_>) -> R<String> {
 pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
     // JsonSerialize checks conversions but writes the original value
     let v = v.tuple_candidate(budget)?;
-    if v.tuple_items(budget)?.is_none() && record_fields(&v)?.is_none() {
+    if v.tuple_items(budget)?.is_none() && record_fields(&v,budget)?.is_none() {
         return Err(argument(
             Position::Second,
             "JsonSerialize",
@@ -627,7 +627,7 @@ pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<
                 .map_err(|fault| Method::ChiSquare.wrap(fault.wrapped()))?;
         }
         let f = materialized(f, budget)?;
-        f.normalize_order()?;
+        f.normalize_order_in(budget.order_log)?;
         f.to_fcn_rcd(budget)?.ok_or_else(|| {
             Method::ChiSquare.null(&format!(
                 r#"Cannot invoke "tlc2.value.impl.Value.toString()" because "<local{slot}>" is null"#,
@@ -810,6 +810,11 @@ fn ln_gamma(x: f64) -> f64 {
 /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
 /// names, its inner text with `<<` and `>>` escaped, then its children.
 pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
+    svg_elem_checked(e, b, &|_| Ok(()))
+}
+
+/// Render an SVG element after checking the order of each attribute record
+pub fn svg_elem_checked(e: &Value, b: Budget<'_>, check_order: &impl Fn(&Value) -> R<()>) -> R<String> {
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
     let Value::Rec(fs, RecordForm::Record) = e else {
         return Err(bad(format!("an SVG element must be a record, not {e}")));
@@ -821,7 +826,8 @@ pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
     };
     let name = string("name")?;
     let attrs = materialized(get("attrs")?, b)?;
-    let fields = record_fields(&attrs)?
+    check_order(&attrs)?;
+    let fields = record_fields(&attrs,b)?
         .ok_or_else(|| bad(format!("the attributes {attrs} are not a record")))?;
     let mut out = format!("<{name}");
     for (n, v) in fields.snapshot_iter() {
@@ -843,7 +849,7 @@ pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
     })?;
     for (_, c) in entries {
         b.tick()?;
-        out.push_str(&svg_elem(&c, b)?);
+        out.push_str(&svg_elem_checked(&c, b, check_order)?);
     }
     out.insert_str(
         text_at,
@@ -1274,7 +1280,7 @@ pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
 /// CSVWriteRecord produces an optional header and a line of TLC values
 pub fn csv_write_record(v: &Value, delim: &str, headers: bool, b: Budget<'_>) -> R<String> {
     let v = materialized(v, b)?;
-    let fields = record_fields(&v)?
+    let fields = record_fields(&v,b)?
         .ok_or_else(|| argument(Position::Only, "CSVWriteRecord", "record", &v, b))?;
     v.deep_normalize(b)?;
     let mut out = String::new();
@@ -1333,8 +1339,188 @@ pub fn csv_read(
     }
     Ok(Value::tuple(b.items(out)?))
 }
+/// The length Java's UTF-8 decoder (`String.decodeUTF8_UTF16`) reports in the
+/// MalformedInputException for the first malformed sequence of `b`, which is not valid
+/// UTF-8: the whole sequence where all its bytes are there, else 1, or 2 for a three-byte
+/// sequence cut short whose second byte is already wrong
+pub fn java_malformed_len(b: &[u8]) -> usize {
+    let cont = |x: u8| x & 0xc0 == 0x80;
+    let mut i = 0;
+    while i < b.len() {
+        let b1 = b[i];
+        let rest = &b[i + 1..];
+        match b1 {
+            0x00..=0x7f => i += 1,
+            0xc2..=0xdf => match rest.first() {
+                Some(&b2) if cont(b2) => i += 2,
+                _ => return 1,
+            },
+            0xe0..=0xef => {
+                // overlong forms start E0 80..9F
+                let bad2 = |b2: u8| (b1 == 0xe0 && b2 & 0xe0 == 0x80) || !cont(b2);
+                match rest {
+                    [b2, b3, ..] => {
+                        // a surrogate, ED A0..BF, is malformed too
+                        let surrogate = b1 == 0xed && *b2 >= 0xa0;
+                        if bad2(*b2) || !cont(*b3) || surrogate {
+                            return 3;
+                        }
+                        i += 3;
+                    }
+                    [b2] if bad2(*b2) => return 2,
+                    _ => return 1,
+                }
+            }
+            0xf0..=0xf7 => match rest {
+                [b2, b3, b4, ..] => {
+                    let cp = (u32::from(b1 & 0x07) << 18)
+                        | (u32::from(b2 & 0x3f) << 12)
+                        | (u32::from(b3 & 0x3f) << 6)
+                        | u32::from(b4 & 0x3f);
+                    if !cont(*b2) || !cont(*b3) || !cont(*b4) || !(0x10000..=0x10ffff).contains(&cp)
+                    {
+                        return 4;
+                    }
+                    i += 4;
+                }
+                _ => return 1,
+            },
+            _ => return 1,
+        }
+    }
+    1
+}
+
+/// The names Java's `StandardOpenOption` has
+pub const OPEN_OPTIONS: &[&str] = &[
+    "READ",
+    "WRITE",
+    "APPEND",
+    "TRUNCATE_EXISTING",
+    "CREATE",
+    "CREATE_NEW",
+    "DELETE_ON_CLOSE",
+    "SPARSE",
+    "SYNC",
+    "DSYNC",
+];
+
+/// The options of IOUtils' TXT format
+#[derive(Debug)]
+pub struct TxtOptions {
+    /// Whether the charset is an ASCII one rather than UTF-8
+    pub ascii: bool,
+    /// The open options Serialize names, `None` when they are not all strings
+    pub open: Option<Vec<String>>,
+}
+
+impl TxtOptions {
+    /// Whether `text` encodes in the charset as it is, so Java writes or reads it unchanged
+    pub fn charset_holds(&self, text: &str) -> bool {
+        !self.ascii || text.is_ascii()
+    }
+}
+
+/// The TXT options of `opts`; `Ok(None)` where TLC reports a Java exception's text or uses a
+/// charset warpspec does not reproduce, and an error for another format, whose definition
+/// TLC then evaluates and fails on
+pub fn txt_options(opts: &Value, op: &str) -> R<Option<TxtOptions>> {
+    let Some(fields) = record_fields(opts, Budget::OUTSIDE_EVAL)? else {
+        return Ok(None);
+    };
+    let get = |n: &str| fields.iter().find(|(k, _)| k.as_str() == n).map(|(_, v)| v);
+    match get("format") {
+        Some(Value::Str(f)) if f.as_str() == "TXT" => {}
+        Some(Value::Str(f)) => {
+            return Err(Fault::eval(format!(
+                "{op} in the {} format, which TLC evaluates as its definition's CHOOSE over an infinite set",
+                f.as_str()
+            )));
+        }
+        _ => return Ok(None),
+    }
+    let ascii = match get("charset") {
+        Some(Value::Str(c)) => match c.as_str().to_ascii_uppercase().as_str() {
+            "UTF-8" | "UTF8" => false,
+            "US-ASCII" | "ASCII" => true,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let open = match get("openOptions") {
+        Some(Value::Seq(xs, _)) => xs
+            .iter()
+            .map(|x| match x {
+                Value::Str(s) => Some(s.as_str().to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    Ok(Some(TxtOptions { ascii, open }))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_utf8_lengths_match_java() {
+        assert_eq!(java_malformed_len(b"ok\xff"), 1);
+        assert_eq!(java_malformed_len(b"\xe2\x28\xa1"), 3);
+        assert_eq!(java_malformed_len(b"\xe0\x80"), 2);
+        assert_eq!(java_malformed_len(b"\xe2\x82"), 1);
+        assert_eq!(java_malformed_len(b"\xf4\x90\x80\x80"), 4);
+        assert_eq!(java_malformed_len(b"\xed\xa0\x80"), 3);
+    }
+
+    #[test]
+    fn txt_options_read_the_charset_and_open_options() {
+        let i = Interner::default();
+        let opts = rec(
+            &i,
+            vec![
+                ("format", s(&i, "TXT")),
+                ("charset", s(&i, "us-ascii")),
+                ("openOptions", seq(vec![s(&i, "APPEND"), s(&i, "CREATE")])),
+            ],
+        );
+        let t = txt_options(&opts, "Serialize").unwrap().unwrap();
+        assert!(t.ascii);
+        assert_eq!(
+            t.open,
+            Some(vec!["APPEND".to_string(), "CREATE".to_string()])
+        );
+        assert!(t.charset_holds("abc"));
+        assert!(!t.charset_holds("é"));
+        assert!(OPEN_OPTIONS.contains(&"APPEND"));
+
+        let mixed = rec(
+            &i,
+            vec![
+                ("format", s(&i, "TXT")),
+                ("charset", s(&i, "UTF-8")),
+                ("openOptions", seq(vec![Value::Int(1)])),
+            ],
+        );
+        let t = txt_options(&mixed, "Serialize").unwrap().unwrap();
+        assert!(!t.ascii && t.open.is_none() && t.charset_holds("é"));
+
+        let latin = rec(
+            &i,
+            vec![("format", s(&i, "TXT")), ("charset", s(&i, "ISO-8859-1"))],
+        );
+        assert!(txt_options(&latin, "Serialize").unwrap().is_none());
+        assert!(
+            txt_options(&Value::empty_seq(), "Serialize")
+                .unwrap()
+                .is_none()
+        );
+        let bin = rec(&i, vec![("format", s(&i, "BIN"))]);
+        assert_eq!(
+            eval_msg(txt_options(&bin, "Deserialize")),
+            "Deserialize in the BIN format, which TLC evaluates as its definition's CHOOSE over an infinite set"
+        );
+    }
+
     use super::*;
     use crate::Dom;
 

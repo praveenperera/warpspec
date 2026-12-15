@@ -20,6 +20,7 @@
 use super::*;
 use crate::stage::BindTy;
 use crate::stage::Root;
+use crate::univ::Staged;
 use warpspec_lir::ir::BinOp;
 
 /// The most applications of FoldBag's operator one call stages on constants
@@ -48,7 +49,7 @@ enum Commuting {
 
 /// One key a bag may hold: the key, where the bag holds it, and its multiplicity there
 struct Copies {
-    key: CV,
+    key: Value,
     held: V,
     count: V,
 }
@@ -73,7 +74,7 @@ fn commuting(op: &Bind<'_>) -> Option<Commuting> {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a> + Clone>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// SequencesExt checks both endpoints before testing any element. The
@@ -87,16 +88,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         op: &Bind<'a>,
         last: bool,
     ) -> R<V> {
-        let none = V::C(CV::Int(0));
+        let none = V::C(Value::Int(0));
         if self.rejects_tuple(cx, seq)? {
             return Ok(none);
         }
-        let xs = seq_graph(seq).ok_or("subsequence selection on a variable domain")?;
+        let xs = seq_graph(&self.order, seq).ok_or("subsequence selection on a variable domain")?;
         let mut bound = |v: &V| -> R<Option<i64>> {
             match v {
-                V::C(CV::Int(index)) => Ok(Some(*index)),
+                V::C(Value::Int(index)) => Ok(Some(*index)),
                 V::C(_) => {
-                    self.check_argument(cx, V::C(CV::Bool(false)), v)?;
+                    self.check_argument(cx, V::C(Value::Bool(false)), v)?;
                     Ok(None)
                 }
                 _ => Err("subsequence selection with runtime bounds".into()),
@@ -110,15 +111,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Ok(none);
         }
         if f < 1 || t > xs.len() as i64 {
-            self.check_argument(cx, V::C(CV::Bool(false)), seq)?;
+            self.check_argument(cx, V::C(Value::Bool(false)), seq)?;
             return Ok(none);
         }
         for step in 0..=t - f {
             let index = if last { t - step } else { f + step };
             let x = xs[index as usize - 1].1.clone();
             match self.call_vals(cx, op, vec![x])? {
-                V::C(CV::Bool(true)) => return Ok(V::C(CV::Int(index))),
-                V::C(CV::Bool(false)) => {}
+                V::C(Value::Bool(true)) => return Ok(V::C(Value::Int(index))),
+                V::C(Value::Bool(false)) => {}
                 _ => return Err("subsequence selection without a fixed Boolean test result".into()),
             }
         }
@@ -138,12 +139,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
             }
             // a value of a kind that is never a function, which TLC's method fails on
-            self.check_argument(cx, V::C(CV::Bool(false)), bag)?;
+            self.check_argument(cx, V::C(Value::Bool(false)), bag)?;
             return Ok(base);
         };
         let copies: Vec<Copies> = copies
             .into_iter()
-            .filter(|c| !matches!(c.held, V::C(CV::Bool(false))))
+            .filter(|c| !matches!(c.held, V::C(Value::Bool(false))))
             .collect();
         if copies.len() > 1 && !self.order_free(op, &base, &copies) {
             return Err(
@@ -157,18 +158,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let (mut const_steps, mut runtime_steps) = (0u64, 0u64);
         for Copies { key, held, count } in copies {
             let (count, lo, hi) = match count {
-                V::C(CV::Int(n)) if n > 0 => (V::C(CV::Int(n)), n, n),
+                V::C(Value::Int(n)) if n > 0 => (V::C(Value::Int(n)), n, n),
                 V::C(c) => {
                     // TLC raises its error where it reaches the key, once it holds it
-                    if !self.raising() && matches!(held, V::C(CV::Bool(true))) {
+                    if !self.raising() && matches!(held, V::C(Value::Bool(true))) {
                         let text = format!(
                             "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n{c} (in: {key}:>{c})"
                         );
-                        let msg = CV::Tup(vec![c, key]).argument_error(text);
+                        let msg = Value::tuple_entries(vec![c, key]).argument_error(text);
                         return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
                     }
                     let out = self.not(cx, held)?;
-                    self.check_argument(cx, out, &V::C(CV::Tup(vec![c, key])))?;
+                    self.check_argument(cx, out, &V::C(Value::tuple_entries(vec![c, key])))?;
                     continue;
                 }
                 v @ (V::I(_) | V::E(..) | V::H(_)) => {
@@ -195,9 +196,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             };
             for j in 1..=hi {
                 let more = if j <= lo {
-                    V::C(CV::Bool(true))
+                    V::C(Value::Bool(true))
                 } else {
-                    self.arith(cx, ">=", count.clone(), V::C(CV::Int(j)))?
+                    self.arith(cx, ">=", count.clone(), V::C(Value::Int(j)))?
                 };
                 let cond = self.and(cx, held.clone(), more)?;
                 let (taken, limit) = if matches!(cond, V::C(_)) && is_const(&acc) {
@@ -218,13 +219,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let step =
                     |cx: &mut Cx| self.call_vals(cx, op, vec![acc.clone(), V::C(key.clone())]);
                 let next = match &cond {
-                    V::C(CV::Bool(false)) => break,
-                    V::C(CV::Bool(true)) => step(cx)?,
+                    V::C(Value::Bool(false)) => break,
+                    V::C(Value::Bool(true)) => step(cx)?,
                     c => match Self::under(cx, &bv(c)?, true, step) {
                         // an error on constants is TLC's only where the step is taken
                         Err(m) if m.is_tlc_error() => {
                             let out = self.not(cx, c.clone())?;
-                            self.check(cx, bv(&out)?, Kind::Error(crate::cv::raise_of(&m)));
+                            self.check(cx, bv(&out)?, Kind::Error(crate::univ::raise_of(&m)));
                             break;
                         }
                         r => r?,
@@ -262,7 +263,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     self.check(
                         cx,
                         Root::from(&c).binary(BinOp::Ne, Root::from(&i)),
-                        Kind::Error(crate::cv::raise_of(&m)),
+                        Kind::Error(crate::univ::raise_of(&m)),
                     );
                     continue;
                 }
@@ -279,9 +280,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// The keys `bag` may hold, with where it holds each and its multiplicity there, in the
     /// generator's order of the keys; None for a value that is never a function
     fn bag_copies(&self, cx: &mut Cx, bag: &V) -> R<Option<Vec<Copies>>> {
-        let yes = || V::C(CV::Bool(true));
+        let yes = || V::C(Value::Bool(true));
         Ok(Some(match bag {
-            V::C(c) => match c.graph() {
+            V::C(c) => match c.stage_graph() {
                 Some(g) => g
                     .into_iter()
                     .map(|(key, n)| Copies {
@@ -312,10 +313,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let len = self.seq_len(cx, t, c);
                 let mut out = Vec::new();
                 for k in 1..=*cap as i64 {
-                    let held = self.arith(cx, "<=", V::C(CV::Int(k)), len.clone())?;
-                    let n = self.seq_at(cx, t, c, &V::C(CV::Int(k)))?;
+                    let held = self.arith(cx, "<=", V::C(Value::Int(k)), len.clone())?;
+                    let n = self.seq_at(cx, t, c, &V::C(Value::Int(k)))?;
                     out.push(Copies {
-                        key: CV::Int(k),
+                        key: Value::Int(k),
                         held,
                         count: n,
                     });
@@ -384,7 +385,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut counts = Vec::with_capacity(copies.len());
         for c in copies {
             match &c.count {
-                V::C(CV::Int(n)) if *n > 0 => counts.push(*n),
+                V::C(Value::Int(n)) if *n > 0 => counts.push(*n),
                 V::C(_) => return false,
                 v => match self.irange(v) {
                     Some((_, hi)) => counts.push(hi.max(0)),
@@ -396,8 +397,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let (lo32, hi32) = (i128::from(i32::MIN), i128::from(i32::MAX));
         match how {
             Commuting::And | Commuting::Or => {
-                matches!(base, V::C(CV::Bool(_)) | V::B(_))
-                    && keys().all(|k| matches!(k, CV::Bool(_)))
+                matches!(base, V::C(Value::Bool(_)) | V::B(_))
+                    && keys().all(|k| matches!(k, Value::Bool(_)))
             }
             Commuting::Plus => {
                 let Some((blo, bhi)) = self.irange(base) else {
@@ -405,7 +406,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 };
                 let (mut pos, mut neg) = (0i128, 0i128);
                 for (k, n) in keys().zip(&counts) {
-                    let CV::Int(k) = k else { return false };
+                    let Value::Int(k) = k else { return false };
                     let term = i128::from(*k).saturating_mul(i128::from(*n));
                     if term >= 0 {
                         pos = pos.saturating_add(term);
@@ -420,7 +421,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let Some((blo, bhi)) = self.irange(base) else {
                     return false;
                 };
-                if !keys().all(|k| matches!(k, CV::Int(_))) {
+                if !keys().all(|k| matches!(k, Value::Int(_))) {
                     return false;
                 }
                 if (blo, bhi) == (0, 0) {
@@ -429,7 +430,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 // a permutation may multiply every other key before a zero one
                 let mut mag = i128::from(blo).abs().max(i128::from(bhi).abs());
                 for (k, n) in keys().zip(&counts) {
-                    let CV::Int(k) = k else { return false };
+                    let Value::Int(k) = k else { return false };
                     let ak = i128::from(*k).abs();
                     if ak <= 1 {
                         continue;
@@ -451,19 +452,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub(super) fn quantify(&self, cx: &mut Cx, s: V, op: &Bind<'a>) -> R<V> {
         if let V::C(c) = &s {
             let too_many = || {
-                crate::cv::eval_error(format!(
+                crate::univ::eval_error(format!(
                     "Attempted to apply the operator overridden by the Java method\n{QUANTIFY_METHOD},\nbut it produced the following error:\nAttempted to construct a set with too many elements (>{}).",
                     self.read_builtins(|b| b.max_set_size())
                 ))
             };
-            let fail = |m: crate::cv::Fault| self.with_effects(|b| b.fail(m.clone())).unwrap_or(m);
+            let fail =
+                |m: crate::univ::Fault| self.with_effects(|b| b.fail(m.clone())).unwrap_or(m);
             match c {
-                CV::Set(_) => {}
-                CV::Sym(sym) => match &**sym {
+                Value::Set(_) => {}
+                Value::Lazy(sym) => match &**sym {
                     // listed into an array of their exact size, which -maxSetSize does not bound
-                    Sym::Interval(..) | Sym::Subset(_) | Sym::Perms(_) => {}
-                    Sym::Unlisted(_) => return Err(fail(too_many())),
-                    Sym::Product(_) | Sym::FuncSet(..) | Sym::RecSet(_) => match c.count() {
+                    Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_) => {}
+                    Lazy::Held(_, _) => return Err(fail(too_many())),
+                    Lazy::Product(_) | Lazy::FunSet(..) | Lazy::RecSet(_) => match c.count() {
                         Some(n) if n <= u128::from(self.value_vec_bound()) => {}
                         Some(_) => return Err(fail(too_many())),
                         None => return Err(format!("FiniteSetsExt!Quantify of the set {c}").into()),
@@ -476,7 +478,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     }
                 },
                 _ => {
-                    return Err(fail(crate::cv::module_error(format!(
+                    return Err(fail(crate::univ::module_error(format!(
                         "The first argument of Quantify should be a set, but instead it is:\n{c}"
                     ))));
                 }
@@ -496,22 +498,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         for (x, held) in members {
             let test = |cx: &mut Cx| self.call_vals(cx, op, vec![x.clone()]);
             let r = match &held {
-                V::C(CV::Bool(false)) => continue,
-                V::C(CV::Bool(true)) => test(cx)?,
+                V::C(Value::Bool(false)) => continue,
+                V::C(Value::Bool(true)) => test(cx)?,
                 h => match Self::under(cx, &bv(h)?, true, test) {
                     // an error on constants is TLC's only where the set holds the member
                     Err(m) if m.is_tlc_error() => {
                         let out = self.not(cx, h.clone())?;
-                        self.check(cx, bv(&out)?, Kind::Error(crate::cv::raise_of(&m)));
+                        self.check(cx, bv(&out)?, Kind::Error(crate::univ::raise_of(&m)));
                         continue;
                     }
                     r => r?,
                 },
             };
             match r {
-                V::C(CV::Bool(true)) if matches!(held, V::C(_)) => n += 1,
-                V::C(CV::Bool(false)) => {}
-                r @ (V::C(CV::Bool(true)) | V::B(_)) => {
+                V::C(Value::Bool(true)) if matches!(held, V::C(_)) => n += 1,
+                V::C(Value::Bool(false)) => {}
+                r @ (V::C(Value::Bool(true)) | V::B(_)) => {
                     if runtime.len() as u64 >= MAX_RUNTIME_STEPS {
                         return Err(format!(
                             "FiniteSetsExt!Quantify testing more than {MAX_RUNTIME_STEPS} members at run time"
@@ -530,9 +532,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
         }
         let most = n + runtime.len() as i64;
-        let mut count = V::C(CV::Int(n));
+        let mut count = V::C(Value::Int(n));
         for hit in runtime {
-            let one = self.select(cx, &hit, V::C(CV::Int(1)), V::C(CV::Int(0)))?;
+            let one = self.select(cx, &hit, V::C(Value::Int(1)), V::C(Value::Int(0)))?;
             count = self.arith(cx, "+", count, one)?;
         }
         Ok(match count {

@@ -562,9 +562,6 @@ pub fn replace_string(id: JavaOverride, r: &str, s: &str, t: &str) -> Option<Str
     }
 }
 
-/// Internal application of a string callback with the original body as its last argument
-pub const STRING_CALLBACK: &str = "!java-string-callback";
-
 /// The value SpecProcessor attaches directly to an expression node at startup
 pub enum StartupLiteral<'a> {
     /// A numeral in TLC's integer range
@@ -625,10 +622,7 @@ impl BagCheck {
     }
 }
 
-/// Internal call with the operation name, parameters and source body
-pub const BAG_METHOD: &str = "!java-bag-method";
-
-/// Preserves source bodies that compute part or all of a Java override's result
+/// Preserves source bodies used by Java overrides
 pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
     use std::rc::Rc;
     use warpspec_syntax::lower::Ast;
@@ -642,9 +636,9 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
             continue;
         };
         let marker = if id.has_fallback() {
-            STRING_CALLBACK
+            warpspec_syntax::lower::Intrinsic::StringCallback
         } else if module.name == "Bags" && BagCheck::of(&def.name).is_some() {
-            BAG_METHOD
+            warpspec_syntax::lower::Intrinsic::BagMethod
         } else {
             continue;
         };
@@ -656,7 +650,7 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
-            body: Ast::Apply(marker.into(), args),
+            body: Ast::Intrinsic(marker, args),
             in_recursive: d.in_recursive,
             instance: d.instance,
             origin: d.origin.clone(),

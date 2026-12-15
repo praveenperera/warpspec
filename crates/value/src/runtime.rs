@@ -254,6 +254,13 @@ impl Value {
         }
     }
 
+    /// Keep the original order at each use site if startup discards this definition
+    pub fn normalize_constant(&self, b: Budget<'_>) -> R<()> {
+        let local = crate::list::OrderLog::default();
+        let log = b.order_log.unwrap_or(&local);
+        log.try_order(|| self.deep_normalize(b.with_order_log(log)))
+    }
+
     /// Normalize nested values in snapshot order before normalizing their container
     pub fn deep_normalize(&self, b: Budget<'_>) -> R<()> {
         b.tick()?;
@@ -297,18 +304,21 @@ impl Value {
             Self::LazyFun(id) => visit(&b.lazy_eval()?.fun_domain(*id)?)?,
             Self::Bool(_) | Self::Int(_) | Self::Model(_) | Self::Str(_) => {}
         }
-        self.normalize_order()
+        self.normalize_order_in(b.order_log)
     }
 
     /// Normalize the shared function domain or raise its deferred comparison fault
     pub fn normalize_order(&self) -> R<()> {
-        self.normalize_keys()?;
-        self.mark_normalized();
+        self.normalize_order_in(None)
+    }
+    pub(crate) fn normalize_order_in(&self, log: Option<&crate::list::OrderLog>) -> R<()> {
+        self.normalize_keys(log)?;
+        self.mark_normalized(log);
         Ok(())
     }
 
     // comparing keys while sorting a domain also normalizes the keys themselves
-    pub(crate) fn normalize_keys(&self) -> R<()> {
+    pub(crate) fn normalize_keys(&self, log: Option<&crate::list::OrderLog>) -> R<()> {
         if let Some(f) = self.sort_fault() {
             return Err(f.to_fault());
         }
@@ -317,17 +327,17 @@ impl Value {
             && kv.0.insertion_order().is_some()
         {
             for (key, _) in kv.snapshot_iter() {
-                key.normalize_order()?;
+                key.normalize_order_in(log)?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn mark_normalized(&self) {
+    pub(crate) fn mark_normalized(&self, log: Option<&crate::list::OrderLog>) {
         match self {
-            Self::Seq(xs, _) => xs.0.mark_normalized(),
-            Self::Rec(xs, _) => xs.0.mark_normalized(),
-            Self::Fun(xs, _) => xs.0.mark_normalized(),
+            Self::Seq(xs, _) => xs.0.mark_normalized(log),
+            Self::Rec(xs, _) => xs.0.mark_normalized(log),
+            Self::Fun(xs, _) => xs.0.mark_normalized(log),
             _ => {}
         }
     }
@@ -337,7 +347,7 @@ impl Value {
         Ok(Some(match self {
             Self::LazyFun(id) => return b.lazy_eval()?.fun_materialize(*id)?.to_fcn_rcd(b),
             Self::Rec(fields, RecordForm::Record) => {
-                self.normalize_order()?;
+                self.normalize_order_in(b.order_log)?;
                 if fields.is_empty() {
                     Self::Seq(crate::Items::empty(), Dom::Listed)
                 } else {
@@ -383,7 +393,7 @@ impl Value {
             Self::Lazy(_) => self.members(b).map(Self::Set),
             Self::LazyFun(id) => b.lazy_eval()?.fun_materialize(*id),
             _ => {
-                self.normalize_order()?;
+                self.normalize_order_in(b.order_log)?;
                 Ok(self.clone())
             }
         }

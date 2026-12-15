@@ -4,16 +4,17 @@
 //! choice below mirrors one of that module's decoders. A value held as a handle into the
 //! interned arena is a `Ty::Handle`, which the backend decodes from its own arena
 
+use crate::univ::Staged;
 use std::rc::Rc;
 
 use warpspec_trace::Val;
 use warpspec_trace::layout::{self as desc, Field, Map, VarField};
 
 use crate::Model;
-use crate::cv::{CV, Univ};
 use crate::plan::{Shape, cv_tla, is_field, keys_of, listed};
 use crate::stage::TlcOrder;
 use crate::ty::{KeySeg, Lay, Pos, Ty, clog2};
+use crate::univ::{Univ, Value};
 
 /// The universes enums and sets index into, each listed once
 #[derive(Default)]
@@ -56,21 +57,20 @@ pub fn describe(m: &Model) -> Result<desc::Layout, String> {
 }
 
 /// Constant `c` as the generated decoder rebuilds it (`emit.rs`, `cv_calls`)
-pub(crate) fn value(c: &CV) -> Val {
+pub(crate) fn value(c: &Value) -> Val {
     match c {
-        CV::Bool(b) => Val::Bool(*b),
-        CV::Int(i) => Val::Int(*i),
-        CV::Str(s) => Val::Str(s.to_string()),
-        CV::Model(s) => Val::Model(s.to_string()),
-        CV::Tup(xs) => Val::Seq(xs.iter().map(value).collect()),
-        CV::Set(xs) => Val::Set(xs.iter().map(value).collect()),
-        CV::Rec(fs) | CV::ReplayRecord(fs) => Val::Rec(
-            fs.printed()
-                .map(|(n, x)| (n.to_string(), value(x)))
-                .collect(),
-        ),
-        CV::Fun(_) => {
-            let kv = c.graph().unwrap_or_default();
+        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        Value::Bool(b) => Val::Bool(*b),
+        Value::Int(i) => Val::Int(*i),
+        Value::Str(s) => Val::Str(s.to_string()),
+        Value::Model(s) => Val::Model(s.to_string()),
+        Value::Seq(xs, _) => Val::Seq(xs.iter().map(value).collect()),
+        Value::Set(xs) => Val::Set(xs.iter().map(value).collect()),
+        Value::Rec(fs, warpspec_value::RecordForm::Record) => {
+            Val::Rec(fs.iter().map(|(n, x)| (n.to_string(), value(x))).collect())
+        }
+        Value::Fun(_, _) | Value::Rec(_, warpspec_value::RecordForm::Function) => {
+            let kv = c.stage_graph().unwrap_or_default();
             match keyed(kv.into_iter().map(|(k, x)| (k, value(&x))).collect()) {
                 Map::Seq(xs) => Val::Seq(xs),
                 Map::Rec(fs) => Val::Rec(fs),
@@ -78,22 +78,22 @@ pub(crate) fn value(c: &CV) -> Val {
             }
         }
         // a state can hold a described set, such as SUBSET {a}; TLC lists its members
-        CV::Sym(_) => match listed(c) {
-            Some(xs) => value(&CV::Set(xs)),
+        Value::Lazy(_) => match listed(c) {
+            Some(xs) => value(&Value::set_entries(xs)),
             None => Val::Model(cv_tla(c)),
         },
     }
 }
 
 /// Members keyed as TLC prints a function with these keys
-fn keyed<T>(kids: Vec<(CV, T)>) -> Map<T> {
-    let keys: Vec<&CV> = kids.iter().map(|(k, _)| k).collect();
+fn keyed<T>(kids: Vec<(Value, T)>) -> Map<T> {
+    let keys: Vec<&Value> = kids.iter().map(|(k, _)| k).collect();
     match Shape::of(&keys) {
         Shape::Seq => Map::Seq(kids.into_iter().map(|(_, x)| x).collect()),
         Shape::Rec => Map::Rec(
             kids.into_iter()
                 .map(|(k, x)| match k {
-                    CV::Str(n) => (n.into_text(), x),
+                    Value::Str(n) => (n.to_string(), x),
                     // Shape::of names a record only when every key is a string
                     other => (other.to_string(), x),
                 })

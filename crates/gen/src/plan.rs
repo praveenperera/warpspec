@@ -1,10 +1,11 @@
 //! Shared model planning for the Rust and direct LIR backends
 
-use crate::cv::{CV, Sym};
 use crate::stage::BindTy;
 use crate::stage::temp::{self, Temp};
 use crate::stage::{CheckStage, Cond, Kind, Raise, Root, StageExpr, Stmt};
 use crate::ty::Ty;
+use crate::univ::Staged;
+use crate::univ::{Lazy, Value};
 use crate::{Model, Slot};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -772,27 +773,27 @@ pub(crate) fn step_order(l: &crate::liveness::LiveCode) -> (Vec<usize>, usize) {
 const LISTED_MAX: usize = 1 << 12;
 
 /// The members of described set `c`, when it is finite and small enough to list
-pub(crate) fn listed(c: &CV) -> Option<Vec<CV>> {
+pub(crate) fn listed(c: &Value) -> Option<Vec<Value>> {
     c.elems().ok().filter(|xs| xs.len() <= LISTED_MAX)
 }
 
 /// Constant `c` as TLA+ text, with described sets written as TLA+ expressions
-pub(crate) fn cv_tla(c: &CV) -> String {
-    let join = |xs: &[CV], sep: &str| xs.iter().map(cv_tla).collect::<Vec<_>>().join(sep);
-    let CV::Sym(sym) = c else {
+pub(crate) fn cv_tla(c: &Value) -> String {
+    let join = |xs: &[Value], sep: &str| xs.iter().map(cv_tla).collect::<Vec<_>>().join(sep);
+    let Value::Lazy(sym) = c else {
         return match c {
-            CV::Tup(xs) => format!("<<{}>>", join(xs, ", ")),
-            CV::Set(xs) => format!("{{{}}}", join(xs, ", ")),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => {
+            Value::Seq(xs, _) => format!("<<{}>>", join(xs, ", ")),
+            Value::Set(xs) => format!("{{{}}}", join(xs, ", ")),
+            Value::Rec(fs, _) => {
                 let fs: Vec<String> = fs
                     .iter()
                     .map(|(n, x)| format!("{n} |-> {}", cv_tla(x)))
                     .collect();
                 format!("[{}]", fs.join(", "))
             }
-            CV::Fun(_) => {
+            Value::Fun(_, _) => {
                 let kv: Vec<String> = c
-                    .graph()
+                    .stage_graph()
                     .unwrap()
                     .iter()
                     .map(|(k, x)| format!("{} :> {}", cv_tla(k), cv_tla(x)))
@@ -803,27 +804,31 @@ pub(crate) fn cv_tla(c: &CV) -> String {
         };
     };
     match &**sym {
-        Sym::Nat => "Nat".into(),
-        Sym::Int => "Int".into(),
-        Sym::Str => "STRING".into(),
-        Sym::Seq(e) => format!("Seq({})", cv_tla(e)),
-        Sym::FuncSet(d, r) => format!("[{} -> {}]", cv_tla(d), cv_tla(r)),
-        Sym::Subset(b) => format!("SUBSET {}", cv_tla(b)),
-        Sym::RecSet(fs) => {
+        warpspec_value::Lazy::Cap(..)
+        | warpspec_value::Lazy::Union(_)
+        | warpspec_value::Lazy::Filter(_)
+        | warpspec_value::Lazy::FailedFilter(..)
+        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        Lazy::Nat => "Nat".into(),
+        Lazy::Int => "Int".into(),
+        Lazy::Strings => "STRING".into(),
+        Lazy::Seq(e) => format!("Seq({})", cv_tla(e)),
+        Lazy::FunSet(d, r) => format!("[{} -> {}]", cv_tla(d), cv_tla(r)),
+        Lazy::Subset(b) => format!("SUBSET {}", cv_tla(b)),
+        Lazy::RecSet(fs) => {
             let fs: Vec<String> = fs
                 .iter()
                 .map(|(n, x)| format!("{n} : {}", cv_tla(x)))
                 .collect();
             format!("[{}]", fs.join(", "))
         }
-        Sym::Product(xs) => format!("({})", join(xs, " \\X ")),
-        Sym::Cup(xs) => format!("({})", join(xs, " \\cup ")),
-        Sym::Union(xs) => format!("(UNION {{{}}})", join(xs, ", ")),
-        Sym::Unlisted(x) => cv_tla(x),
-        Sym::Diff(a, b) => format!("({} \\ {})", cv_tla(a), cv_tla(b)),
-        Sym::Perms(b) => format!("Permutations({})", cv_tla(b)),
-        Sym::Any => "Any".into(),
-        Sym::Interval(lo, hi) => format!("{lo}..{hi}"),
+        Lazy::Product(xs) => format!("({})", join(xs, " \\X ")),
+        Lazy::Cup(a, b, _) => format!("({} \\cup {})", cv_tla(a), cv_tla(b)),
+        Lazy::Held(_, x) => cv_tla(x),
+        Lazy::Diff(a, b) => format!("({} \\ {})", cv_tla(a), cv_tla(b)),
+        Lazy::Perms(b) => format!("Permutations({})", cv_tla(b)),
+        Lazy::Any => "Any".into(),
+        Lazy::Interval(lo, hi) => format!("{lo}..{hi}"),
     }
 }
 
@@ -837,11 +842,11 @@ pub(crate) enum Shape {
 }
 
 impl Shape {
-    pub(crate) fn of(keys: &[&CV]) -> Shape {
+    pub(crate) fn of(keys: &[&Value]) -> Shape {
         if keys
             .iter()
             .enumerate()
-            .all(|(i, k)| **k == CV::Int(i as i64 + 1))
+            .all(|(i, k)| **k == Value::Int(i as i64 + 1))
         {
             Shape::Seq
         } else if keys.iter().all(|k| is_field(k)) {
@@ -853,12 +858,12 @@ impl Shape {
 }
 
 /// Whether TLC prints a function whose domain holds `k` as a record, when every key is one
-pub(crate) fn is_field(k: &CV) -> bool {
-    matches!(k, CV::Str(n) if crate::cv::Record::accepts(n))
+pub(crate) fn is_field(k: &Value) -> bool {
+    matches!(k, Value::Str(n) if crate::univ::Record::accepts(n))
 }
 
 /// A record's fields or a function's domain, as keys
-pub(crate) fn keys_of<'a>(t: &'a Ty, order: &crate::stage::TlcOrder) -> Vec<(CV, &'a Ty)> {
+pub(crate) fn keys_of<'a>(t: &'a Ty, order: &crate::stage::TlcOrder) -> Vec<(Value, &'a Ty)> {
     match t {
         Ty::Rec(fs) => fs
             .iter()

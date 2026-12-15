@@ -2140,11 +2140,6 @@ impl<'p> Machine<'p> {
             }
             Expr::Builtin(Bi::BigUnion, args) if args.len() == 1 => {
                 let s = self.eval(&args[0], env, cx)?;
-                let combine =
-                    value::set_enum_items(&s).is_some_and(|xs| xs.iter().all(value::is_set_enum));
-                if !combine {
-                    return value::member(x, &Value::Lazy(Lazy::Union(s).into()), budget);
-                }
                 let u = self.builtin_big_union_val(s)?;
                 return value::member(x, &u, budget);
             }
@@ -3073,7 +3068,10 @@ impl<'p> Machine<'p> {
         }
         // SpecProcessor discards a constant that fails deepNormalize. Its
         // body runs again at the use site with the current action's source
-        if value::holds_unsorted(&v) {
+        if let Err(fault) = v.normalize_constant(self.budget()) {
+            if fault.is_refusal() {
+                return Err(fault);
+            }
             return Ok(v);
         }
         self.clear_sources(&v)?;
@@ -3773,7 +3771,7 @@ impl<'p> Machine<'p> {
         };
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
-            let body = self.lazy_funs.borrow()[id.0 as usize].body;
+            let body = self.lazy_funs.borrow()[id.0 as usize].entry().body;
             if crate::load::diagnostic_has_effects(body, &self.prog.ops) {
                 Err(Fault::unsupported(
                     "effects in a function TLC prints in a sequence error",
@@ -3784,7 +3782,7 @@ impl<'p> Machine<'p> {
         };
         let domain = {
             let arena = self.lazy_funs.borrow();
-            let [set] = arena[id.0 as usize].sets.as_slice() else {
+            let [set] = arena[id.0 as usize].entry().sets.as_slice() else {
                 return rejected();
             };
             set.clone()
@@ -4825,7 +4823,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             let i = k.as_int()? as usize - 1;
             let mut v = budget.vec_of(xs)?;
             v[i] = new;
-            Value::Seq(budget.items(v)?, *dom)
+            Value::Seq(xs.updated(v, budget)?, *dom)
         }
         Value::Rec(fs, form) => {
             let Value::Str(a) = k else {
@@ -4835,7 +4833,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
-            Value::Rec(budget.items(v)?, *form)
+            Value::Rec(fs.updated(v, budget)?, *form)
         }
         Value::Fun(kv, dom) => {
             let mut v = budget.vec_of(kv)?;
@@ -4845,7 +4843,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
                     break;
                 }
             }
-            Value::Fun(budget.items(v)?, *dom)
+            Value::Fun(kv.updated(v, budget)?, *dom)
         }
         _ => unreachable!("only a function has a key in its domain"),
     })
@@ -4854,6 +4852,30 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn except_preserves_insertion_order_without_sharing_normalization() {
+        let b = value::Budget::OUTSIDE_EVAL;
+        let f = Value::insertion_function(
+            vec![
+                (Value::Int(4), Value::Int(1)),
+                (Value::Int(2), Value::Int(3)),
+            ],
+            b,
+        )
+        .unwrap();
+        let updated = replace_at(&f, &Value::Int(2), Value::Int(9), b).unwrap();
+        assert_eq!(
+            updated.snapshot(b).unwrap().unwrap(),
+            vec![
+                (Value::Int(4), Value::Int(1)),
+                (Value::Int(2), Value::Int(9))
+            ]
+        );
+        updated.normalize_order().unwrap();
+        assert_eq!(updated.insertion_order(), None);
+        assert_eq!(f.insertion_order(), Some([1, 0].as_slice()));
+    }
 
     #[test]
     fn except_keeps_non_name_keys_quoted() {

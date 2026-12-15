@@ -1,6 +1,6 @@
 //! State shared by the attempts to generate one model
 
-use crate::{cv::CV, ty::Reach};
+use crate::{univ::Value, ty::Reach};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -10,6 +10,7 @@ use crate::const_eval::{DiskReplay, Io};
 /// One generation, including retries that must observe the same external effects
 #[derive(Default)]
 pub(crate) struct GenSession {
+    pub(crate) generation: Rc<RefCell<crate::const_eval::Generation>>,
     pub(crate) name_domain: Rc<()>,
     pub(crate) undecided: Rc<RefCell<Option<String>>>,
     pub(crate) meta: Rc<crate::meta::MetaSink>,
@@ -33,8 +34,8 @@ pub(crate) struct Feedback {
     pub(crate) encoding: Rc<EncodingRequests>,
     /// Values a successor stored into an inferred universe that does not hold them, as
     /// (tag, value); the driver widens those universes and generates again
-    pub(crate) widen: RefCell<Vec<(String, CV)>>,
-    /// Values past an inferred universe's integer room (see `cv::IntRoom`) that widened it,
+    pub(crate) widen: RefCell<Vec<(String, Value)>>,
+    /// Values past an inferred universe's integer room (see `univ::IntRoom`) that widened it,
     /// by tag, with the encoding's slack. A finite set Next builds from other values widens
     /// past the room a step at a time, such as `{x + 100}` and then `{x + 200}`, while one
     /// built by arithmetic on its own members, such as a bag of tokens each passing on
@@ -45,7 +46,7 @@ pub(crate) struct Feedback {
     /// rounds, to the room, dropping these values, and generates again. A value another
     /// universe had widened to hold before the round is a copy of what a variable may hold,
     /// as `dst' = src` stores a round after `src` widens, so it neither creeps nor is dropped
-    pub(crate) past_room: RefCell<Vec<(String, CV, i64)>>,
+    pub(crate) past_room: RefCell<Vec<(String, Value, i64)>>,
     /// How far successors were staged to reach past invariant integer bounds, by leaf; the
     /// driver widens those bounds and generates again (see `Ty::widen`)
     pub(crate) reach: RefCell<BTreeMap<Rc<str>, Reach>>,

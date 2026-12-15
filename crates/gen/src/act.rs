@@ -8,7 +8,6 @@
 //! with literal bindings: guards over the current state (which become one bit of the
 //! enabled mask), guards that read primed variables, and the primed assignments
 
-use crate::cv::{CV, R};
 use crate::level::{Level, Levels};
 use crate::stage::BindTy;
 use crate::stage::Raise;
@@ -18,6 +17,8 @@ use crate::stage::{
     Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS,
     bound_before_enabled, instance_role, is_fresh, lookup,
 };
+use crate::univ::Staged;
+use crate::univ::{R, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use warpspec_lir::ir::ArenaFn;
@@ -184,7 +185,7 @@ fn same_staged(a: &V, b: &V) -> bool {
 /// The code of an integer value
 fn int_code(v: &V) -> Root {
     match v {
-        V::C(CV::Int(n)) => crate::stage::int_lit(*n),
+        V::C(Value::Int(n)) => crate::stage::int_lit(*n),
         V::I(c) => c.clone(),
         _ => unreachable!("an integer"),
     }
@@ -193,10 +194,10 @@ fn int_code(v: &V) -> Root {
 /// The value TLC's startup (`SpecProcessor.processConstants`) gives `a` itself, which its
 /// lookup of a definition whose body is `a` returns: a numeral's or a string's. A numeral past
 /// TLC's integers stops TLC at startup wherever it is
-fn startup_literal(order: &crate::stage::TlcOrder, a: &Ast) -> Option<CV> {
+fn startup_literal(order: &crate::stage::TlcOrder, a: &Ast) -> Option<Value> {
     use warpspec_sema::overrides::StartupLiteral;
     Some(match StartupLiteral::of(a)? {
-        StartupLiteral::Number(n) => CV::Int(i64::from(n)),
+        StartupLiteral::Number(n) => Value::Int(i64::from(n)),
         StartupLiteral::Text(s) => order.string(s.into()),
     })
 }
@@ -259,10 +260,10 @@ impl<
     fn guard(&self, br: Cx, v: V) -> R<Option<Cx>> {
         let mut br = br;
         Ok(match v {
-            V::C(CV::Bool(true)) => Some(br),
+            V::C(Value::Bool(true)) => Some(br),
             // errors, early encoding overflows and effects run before a guard that never
             // holds are still reached along the prefix before it
-            V::C(CV::Bool(false))
+            V::C(Value::Bool(false))
                 if br.err_at.is_empty()
                     && !br.checks.iter().any(|(_, k)| k.early_overflow())
                     && br.effects.run().is_empty()
@@ -270,7 +271,7 @@ impl<
             {
                 None
             }
-            V::C(CV::Bool(false)) => {
+            V::C(Value::Bool(false)) => {
                 // promote any early overflow checks not yet in err_at so the dead branch
                 // still stops the run wherever the prefix guards before this false guard hold
                 let pos = (
@@ -316,14 +317,14 @@ impl<
         // a fork of at most one branch, such as an action's `\A` whose instances do not fork,
         // runs every write before its one successor in TLC too
         let one_branch =
-            matches!(m, V::C(CV::Int(0 | 1))) || self.irange(&m).is_some_and(|(_, hi)| hi <= 1);
+            matches!(m, V::C(Value::Int(0 | 1))) || self.irange(&m).is_some_and(|(_, hi)| hi <= 1);
         if self.rt.sets() > sets && !one_branch {
             self.forked_sets.set(true);
         }
         match m {
-            V::C(CV::Int(0)) => self.guard(br, V::C(CV::Bool(false))),
-            V::C(CV::Int(1)) => Ok(Some(br)),
-            V::C(CV::Int(_)) => {
+            V::C(Value::Int(0)) => self.guard(br, V::C(Value::Bool(false))),
+            V::C(Value::Int(1)) => Ok(Some(br)),
+            V::C(Value::Int(_)) => {
                 br.mult.push(m);
                 Ok(Some(br))
             }
@@ -351,11 +352,11 @@ impl<
             // `Len(Append(s, x)) > N` folds to false whatever TLC finds, and dropping the
             // branch would drop the check that catches the cut; where no successor is built the
             // check is kept where the guards before it hold, so the branch stays to raise it
-            Some(V::C(CV::Bool(false))) if br.truncs > truncs && !br.builds_nothing() => Err(
+            Some(V::C(Value::Bool(false))) if br.truncs > truncs && !br.builds_nothing() => Err(
                 "a guard that appends past the sequence capacity a CONSTRAINT bounds, and is false by that bound alone, is not supported"
                     .into(),
             ),
-            Some(v @ V::C(CV::Bool(_))) => {
+            Some(v @ V::C(Value::Bool(_))) => {
                 self.raise_folded_cuts_from(&mut br, &seen, cut_from);
                 self.guard(br, v)
             }
@@ -408,7 +409,7 @@ impl<
         &self,
         br: &mut Cx,
         mark: (usize, usize),
-        m: crate::cv::Fault,
+        m: crate::univ::Fault,
     ) -> R<()> {
         // under --tlc-ints an error of TLC's integer arithmetic in an action (an overflow,
         // 0^0, a negative exponent) is TLC's error, never a gap in the staging
@@ -600,8 +601,8 @@ impl<
             for (lo, hi) in &ranges {
                 let lo = self.ev(&mut b0, env, lo)?;
                 let hi = self.ev(&mut b0, env, hi)?;
-                if !matches!(lo, V::C(CV::Int(_)) | V::I(_))
-                    || !matches!(hi, V::C(CV::Int(_)) | V::I(_))
+                if !matches!(lo, V::C(Value::Int(_)) | V::I(_))
+                    || !matches!(hi, V::C(Value::Int(_)) | V::I(_))
                 {
                     return Ok(None);
                 }
@@ -905,8 +906,8 @@ impl<
         };
         let (env, g) = &items[*at];
         match g {
-            V::C(CV::Bool(true)) => self.enumerate_instance(body, env, br, &rest),
-            V::C(CV::Bool(false)) => self.run_cont(br, &rest),
+            V::C(Value::Bool(true)) => self.enumerate_instance(body, env, br, &rest),
+            V::C(Value::Bool(false)) => self.run_cont(br, &rest),
             _ => {
                 // an element outside a runtime domain has no instance
                 let mut out = Vec::new();
@@ -978,7 +979,7 @@ impl<
         &self,
         br: &Cx,
         mut b0: Cx,
-        u: &Rc<crate::cv::Univ>,
+        u: &Rc<crate::univ::Univ>,
         ws: &[(Root, u64)],
         it: &Root,
         site: usize,
@@ -986,7 +987,7 @@ impl<
         let may: u32 = ws.iter().map(|(_, m)| m.count_ones()).sum();
         let unroll = if br.cursor.is_some() {
             WITNESS_ELEMS
-        } else if crate::stage::map_path(u).is_some() && u.list.iter().any(CV::numeric_record) {
+        } else if crate::stage::map_path(u).is_some() && u.list.iter().any(Value::numeric_record) {
             // a bag update tests the selected key against every possible key. Unrolling
             // that update for every record in the domain makes the branch quadratic
             8
@@ -1194,7 +1195,7 @@ impl<
             out.push(b);
         }
         if out.is_empty() {
-            out.extend(self.guard(b0.clone(), V::C(CV::Bool(false)))?);
+            out.extend(self.guard(b0.clone(), V::C(Value::Bool(false)))?);
         }
         Ok(Some(out))
     }
@@ -1424,7 +1425,10 @@ impl<
     /// `FALSE`, which leaves no branch, or the one a failure before it left
     #[inline(never)]
     fn enumerate_false(&self, br: Cx, cont: &Rc<Cont<'a>>) -> R<Walk<'a>> {
-        let out: Vec<Cx> = self.guard(br, V::C(CV::Bool(false)))?.into_iter().collect();
+        let out: Vec<Cx> = self
+            .guard(br, V::C(Value::Bool(false)))?
+            .into_iter()
+            .collect();
         self.run_cont_all(out, cont)
     }
 
@@ -1997,7 +2001,7 @@ impl<
                         self.fail_branch(
                             &mut b0,
                             mark,
-                            crate::cv::eval_error(format!(
+                            crate::univ::eval_error(format!(
                                 "cannot range over {v:?}, which is not a set"
                             )),
                         )?;
@@ -2110,7 +2114,10 @@ impl<
         };
         // an empty domain makes the \E false, after any error computing it was raised
         if combos.is_empty() {
-            let out: Vec<Cx> = self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
+            let out: Vec<Cx> = self
+                .guard(b0, V::C(Value::Bool(false)))?
+                .into_iter()
+                .collect();
             return self.run_cont_all(out, cont);
         }
         let mut out = Vec::new();
@@ -2430,7 +2437,7 @@ impl<
             }
         };
         // an element never in the domain has no instance
-        combos.retain(|(_, g, _)| !matches!(g, V::C(CV::Bool(false))));
+        combos.retain(|(_, g, _)| !matches!(g, V::C(Value::Bool(false))));
         // the instances are conjoined, each one carrying the others after it in `cont`
         self.enumerate_forall(env, body, combos, b0, cont)
     }
@@ -2460,7 +2467,7 @@ impl<
                 out.push(b0);
                 return Ok(out.into());
             };
-            if let V::C(CV::Bool(_)) = cv {
+            if let V::C(Value::Bool(_)) = cv {
                 self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
             }
             let used = b0.used_prime;
@@ -2470,7 +2477,7 @@ impl<
                 && !b.dead
             {
                 // an arm that surely holds leaves the later arms unread, so it ends the walk
-                if matches!(cv, V::C(CV::Bool(true))) {
+                if matches!(cv, V::C(Value::Bool(true))) {
                     return Ok(Walk::after(out, self.enumerate_cont(x, env, b, cont)?));
                 }
                 out.extend(self.force(self.enumerate_cont(x, env, b, cont)?)?);
@@ -2511,6 +2518,7 @@ impl<
                     // a label is not a use of a lazy argument. In particular it must not
                     // give an unused TLCSet a place in the model's register history
                     match self.pure_probe(|g| g.ev(&mut probe, env, a)) {
+                        (Ok(V::C(Value::Str(s))), false) => argl.push(format!("\"{s}\"")),
                         (Ok(V::C(c)), false) => argl.push(c.to_string()),
                         _ => argl.push("_".into()),
                     }
@@ -2623,7 +2631,7 @@ impl<
                     self.fail_branch(
                         &mut b,
                         mark,
-                        crate::cv::eval_error(format!(
+                        crate::univ::eval_error(format!(
                             "Attempted to apply function {f:?} to argument {kc}, which is not in the domain of the function."
                         )),
                     )?;
@@ -2763,12 +2771,12 @@ impl<
         env: &Env<'a>,
         rhs: &'a Ast,
         s_orig: &OriginTree,
-        members: &[CV],
+        members: &[Value],
     ) -> R<()> {
         if s_orig.is_empty() {
             return Ok(());
         }
-        let ms: Vec<Option<CV>> = members.iter().cloned().map(Some).collect();
+        let ms: Vec<Option<Value>> = members.iter().cloned().map(Some).collect();
         let held = self.member_fn_origins(b0, env, rhs, s_orig, &ms);
         self.record_fn_norm(b0, &held.sorted)?;
         self.record_fn_norm(b0, &held.maybe)?;
@@ -2800,7 +2808,7 @@ impl<
         v: String,
         env: &Env<'a>,
         rhs: &'a Ast,
-        members: Vec<CV>,
+        members: Vec<Value>,
     ) -> Cx {
         b0.label.push(format!("{v}'=<{} members>", members.len()));
         let rep = self.members_set_rep(&v, env, rhs, &members);
@@ -2922,7 +2930,7 @@ impl<
         let Some(cv) = self.branch_bool(&mut b0, cv)? else {
             return Ok(vec![b0].into());
         };
-        if let V::C(CV::Bool(_)) = cv {
+        if let V::C(Value::Bool(_)) = cv {
             self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
         }
         let other = |b1: Cx| match b {
@@ -2930,8 +2938,8 @@ impl<
             None => self.run_cont(b1, cont),
         };
         match cv {
-            V::C(CV::Bool(true)) => self.enumerate_cont(a, env, b0, cont),
-            V::C(CV::Bool(false)) => other(b0),
+            V::C(Value::Bool(true)) => self.enumerate_cont(a, env, b0, cont),
+            V::C(Value::Bool(false)) => other(b0),
             _ => {
                 let mut out = Vec::new();
                 self.charge_clone(&b0)?;
@@ -3060,7 +3068,7 @@ impl<
         }
         let mut out = Vec::new();
         let mut b0 = b0;
-        let mut none_before = V::C(CV::Bool(true));
+        let mut none_before = V::C(Value::Bool(true));
         for f in 0..combos.len() {
             let g = combos[f].1.clone();
             let first = self.and(&mut b0, none_before.clone(), g.clone())?;
@@ -3076,7 +3084,7 @@ impl<
             }
             let mut order = vec![(
                 combos[f].0.clone(),
-                V::C(CV::Bool(true)),
+                V::C(Value::Bool(true)),
                 combos[f].2.clone(),
             )];
             order.extend(combos[f + 1..].iter().rev().cloned());
@@ -3144,7 +3152,7 @@ impl<
         let mut b = b0;
         b.used_prime = false;
         let mark = (b.checks.len(), b.err_at.len());
-        let tru = || V::C(CV::Bool(true));
+        let tru = || V::C(Value::Bool(true));
         let mut none_before = tru();
         let mut firsts = Vec::new();
         let mut first_held = tru();
@@ -3155,7 +3163,7 @@ impl<
                 let ng = self.not(&mut b, g.clone())?;
                 none_before = self.and(&mut b, none_before.clone(), ng)?;
                 firsts.push(first.clone());
-                if matches!(first, V::C(CV::Bool(false))) {
+                if matches!(first, V::C(Value::Bool(false))) {
                     continue;
                 }
                 // an instance whose error is raised has no value that matters
@@ -3170,7 +3178,7 @@ impl<
                 let rest = self.and(&mut b, g.clone(), nf)?;
                 let held = self.and(&mut b, first_held.clone(), rest_held.clone())?;
                 let reach = self.and(&mut b, rest.clone(), held)?;
-                if matches!(reach, V::C(CV::Bool(false))) {
+                if matches!(reach, V::C(Value::Bool(false))) {
                     continue;
                 }
                 if let Some(v) = self.member_ev(&mut b, e2, &reach, body)? {
@@ -3461,8 +3469,8 @@ impl<'a> Gen<'a> {
                     let (b, e2) = (*b, e2.clone());
                     walk(b, &e2, parts)
                 }
-                Some(Bind::Val(V::C(CV::Bool(true)))) => Ok(()),
-                Some(Bind::Val(V::C(CV::Bool(false)))) => Err(Config(format!(
+                Some(Bind::Val(V::C(Value::Bool(true)))) => Ok(()),
+                Some(Bind::Val(V::C(Value::Bool(false)))) => Err(Config(format!(
                     "The spec is trivially false because {n} is false."
                 ))),
                 Some(_) => init(a, env, parts),
@@ -3573,7 +3581,7 @@ impl<'a> Gen<'a> {
                     Ok(combos)
                         if combos
                             .iter()
-                            .all(|(_, g, _)| matches!(g, V::C(CV::Bool(true)))) =>
+                            .all(|(_, g, _)| matches!(g, V::C(Value::Bool(true)))) =>
                     {
                         for (e2, _, _) in combos {
                             self.conjuncts(body, &e2, out)?;

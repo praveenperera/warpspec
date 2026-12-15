@@ -153,6 +153,7 @@ impl Rewrite {
                 }
                 Ast::Ident(self.name(n, bound).unwrap_or_else(|| n.clone()))
             }
+            Ast::Intrinsic(op, args) => Ast::Intrinsic(*op, self.all(args, bound)),
             Ast::Apply(n, args) => {
                 // `I!__sub_F` takes no arguments unless it is callable, so an applied F
                 // cannot become it otherwise

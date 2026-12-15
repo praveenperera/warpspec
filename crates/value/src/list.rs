@@ -535,6 +535,46 @@ impl Hasher for Prehashed {
         self.write_u64(n as u64);
     }
 }
+/// The insertion orders modified by nested probes in one evaluation
+#[derive(Debug, Default)]
+pub struct OrderLog(std::cell::RefCell<Vec<Vec<std::rc::Weak<Cell<bool>>>>>);
+impl OrderLog {
+/// Isolate normalization of shared insertion orders in a speculative evaluation
+pub fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
+    let Err(value) = self.try_order(|| Err::<std::convert::Infallible, T>(evaluate()));
+    value
+}
+
+/// Commit normalization only if the operation succeeds, including in an enclosing probe
+pub(crate) fn try_order<T, E>(&self, evaluate: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    struct Restore<'a> { owner: &'a OrderLog,
+        committed: bool,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            { let mut scopes = self.owner.0.borrow_mut();
+                let log = scopes.pop().expect("active normalization");
+                if self.committed {
+                    if let Some(parent) = scopes.last_mut() {
+                        parent.extend(log);
+                    }
+                } else {
+                    for flag in log {
+                        if let Some(flag) = flag.upgrade() {
+                            flag.set(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    self.0.borrow_mut().push(Vec::new());
+    let mut restore = Restore {owner:self,  committed: false };
+    let result = evaluate();
+    restore.committed = result.is_ok();
+    result
+}
+}
 
 enum EntryOrder {
     Unbuilt,
@@ -542,11 +582,27 @@ enum EntryOrder {
     Unsortable(crate::DeferredFault),
     Insertion {
         slots: Vec<usize>,
-        normalized: Cell<bool>,
+        normalized: std::rc::Rc<Cell<bool>>,
     },
 }
 
 impl<T> List<T> {
+    pub(crate) fn copy_order_to<U>(&self, target: &List<U>, b: crate::Budget<'_>) -> crate::R<()> {
+        match self.header().order.get().map(Box::as_ref) {
+            Some(EntryOrder::Insertion { slots, normalized }) => {
+                target.retain_order(InsertionOrder(b.vec_of(slots)?));
+                if normalized.get() {
+                    target.mark_normalized(None);
+                }
+            }
+            Some(EntryOrder::Unsortable(f)) => target.defer_sort(f.clone()),
+            Some(EntryOrder::Normalized) => target.retain_normalized_order(),
+            Some(EntryOrder::Unbuilt) => target.retain_unbuilt(),
+            None => {}
+        }
+        Ok(())
+    }
+
     pub(crate) fn defer_sort(&self, fault: crate::DeferredFault) {
         assert_eq!(self.header().strong.get(), 1);
         assert!(
@@ -589,7 +645,7 @@ impl<T> List<T> {
                 .order
                 .set(Box::new(EntryOrder::Insertion {
                     slots,
-                    normalized: Cell::new(false)
+                    normalized: std::rc::Rc::new(Cell::new(false))
                 }))
                 .is_ok()
         );
@@ -620,17 +676,44 @@ impl<T> List<T> {
         }
     }
 
-    pub(crate) fn mark_normalized(&self) {
+    pub(crate) fn mark_normalized(&self, log: Option<&OrderLog>) {
         if let Some(EntryOrder::Insertion { normalized, .. }) =
             self.header().order.get().map(Box::as_ref)
+            && !normalized.replace(true)
         {
-            normalized.set(true)
+            if let Some(log) = log && let Some(scope) = log.0.borrow_mut().last_mut() { scope.push(std::rc::Rc::downgrade(normalized)); }
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_normalization_preserves_observable_order() {
+        let journal = OrderLog::default();
+        let b = crate::Budget::OUTSIDE_EVAL.with_order_log(&journal);
+        let names = crate::Interner::default();
+        let a = names.atom("a");
+        let z = names.atom("z");
+        let value = crate::Value::insertion_record(
+            vec![(z, crate::Value::Int(1)), (a, crate::Value::Int(2))],
+            b,
+        )
+        .unwrap();
+        let alias = value.clone();
+        journal.isolated(|| {
+            alias.deep_normalize(b).unwrap();
+            assert_eq!(
+                crate::formats::to_json(&value, b).unwrap(),
+                r#"{"a":2,"z":1}"#
+            );
+        });
+        assert_eq!(
+            crate::formats::to_json(&value, b).unwrap(),
+            r#"{"z":1,"a":2}"#
+        );
+    }
 
     #[test]
     fn insertion_slots_must_be_a_permutation() {

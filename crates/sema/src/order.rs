@@ -314,11 +314,44 @@ impl TlcNameOrder {
     }
 }
 
-/// A string or model value's name, ranked by when TLC first interned it.
+impl std::ops::Deref for Atom {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Atom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Atom {
+    /// A name ranked by its generation, including names interned after construction
+    pub fn staged(s: &str, domain: Option<Rc<()>>, ranks: TlcNameOrder) -> Self {
+        Self(Rc::new(AtomData {
+            interner_id: 0, rank: 0, staged: Some((domain, ranks)), uncertain: None,
+            text: s.into(), model_type: model_type(s),
+        }))
+    }
+
+    /// A different name in the same generation
+    pub fn renamed(&self, s: String) -> Self {
+        let (domain, ranks) = self.0.staged.as_ref().expect("staged atom");
+        Self::staged(&s, domain.clone(), ranks.clone())
+    }
+
+    fn domain(&self) -> Option<*const ()> {
+        self.0.staged.as_ref()?.0.as_ref().map(Rc::as_ptr)
+    }
+}
+/// A string or model value ranked by TLC intern order
 #[derive(Clone)]
 pub struct Atom(Rc<AtomData>);
 
 struct AtomData {
+    staged: Option<(Option<Rc<()>>, TlcNameOrder)>,
     interner_id: u64,
     rank: u32,
     /// Only the interner that can still publish an answer owns the comparison flag
@@ -358,10 +391,9 @@ impl Atom {
 impl PartialEq for Atom {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        // Every distinct string in a given Interner has a single canonical Rc<AtomData>, so
-        // pointer equality is exact within an Interner and prevents cross-Interner rank
-        // collisions.
         Rc::ptr_eq(&self.0, &other.0)
+            || (self.0.staged.is_some() && other.0.staged.is_some()
+            && self.domain() == other.domain() && self.as_str() == other.as_str())
     }
 }
 
@@ -371,7 +403,11 @@ impl Hash for Atom {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.interner_id.hash(state);
-        self.0.rank.hash(state);
+        if self.0.staged.is_some() {
+            self.as_str().hash(state);
+        } else {
+            self.0.rank.hash(state);
+        }
     }
 }
 
@@ -387,6 +423,10 @@ impl Ord for Atom {
     fn cmp(&self, other: &Self) -> Ordering {
         if Rc::ptr_eq(&self.0, &other.0) {
             Ordering::Equal
+        } else if self.0.interner_id == 0 && other.0.interner_id == 0 {
+            self.domain().cmp(&other.domain()).then_with(|| {
+                self.0.staged.as_ref().expect("staged ranks").1.cmp_names(self.as_str(), other.as_str())
+            })
         } else if self.0.interner_id == other.0.interner_id {
             // Ord must remain total for internal collections. A result that used
             // this tie-break cannot be published as TLC's answer
@@ -496,6 +536,7 @@ impl Interner {
         let rank = u32::try_from(map.len())
             .expect("UniqueString interner exceeded u32::MAX distinct atoms");
         let a = Atom(Rc::new(AtomData {
+            staged: None,
             interner_id: self.id,
             rank,
             uncertain: self.unknown.get().map(|u| Rc::downgrade(&u.compared)),
@@ -527,6 +568,26 @@ impl Interner {
     }
 }
 
+impl PartialEq<str> for Atom {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<String> for Atom {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<Atom> for String {
+    fn eq(&self, other: &Atom) -> bool {
+        self == other.as_str()
+    }
+}
+impl AsRef<str> for Atom {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
