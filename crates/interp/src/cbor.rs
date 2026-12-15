@@ -520,19 +520,24 @@ mod tests {
         assert_eq!(v.to_string(), "{\"z\", \"b\", \"a\"}");
     }
 
-    // TLC orders a tuple before a longer record, or a function before one, but the
-    // interpreter's canonical order does not compare the two forms, so it gives no answer
+    // the incoming tuple or function compares sizes before inspecting record keys
     #[test]
-    fn refuses_sets_mixing_function_forms() {
-        let cases: [&[u8]; 2] = [
-            &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 129, 1],
-            &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 161, 5, 7],
+    fn sorts_shorter_functions_before_records() {
+        let cases: [(&[u8], Value); 2] = [
+            (
+                &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 129, 1],
+                seq(&[i(1)]),
+            ),
+            (
+                &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 161, 5, 7],
+                fun(&[(i(5), i(7))]),
+            ),
         ];
-        for bytes in cases {
-            assert!(
-                matches!(T::new().dec(bytes), Err(Fault::Unsupported(_))),
-                "{bytes:?}"
-            );
+        for (bytes, first) in cases {
+            let t = T::new();
+            let decoded = t.dec(bytes).unwrap();
+            let record = t.rec(&[("a", i(1)), ("b", i(2))]);
+            assert_eq!(&**decoded.listed().unwrap(), &[first, record], "{bytes:?}");
         }
     }
 
