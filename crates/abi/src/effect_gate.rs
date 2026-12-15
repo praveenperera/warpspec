@@ -315,8 +315,8 @@ impl StartupReplay {
 impl SearchAuthority {
     /// Reserve one search write for publication under this check's final verdict
     pub fn reserve_write(&self, gate: &mut EffectGate) -> Result<PendingWrite, EffectGateError> {
-        gate.emit(&self.0, ExternalEffect::FILE_WRITE)?;
-        Ok(PendingWrite { gate: self.0.gate })
+        let reads = gate.replay_reads(&self.0)?;
+        gate.search.reserve(self.0.gate, self.0.epoch, reads)
     }
 
     /// Return the running owner for handoff or completion
@@ -645,17 +645,38 @@ macro_rules! effect_io {
             };
 
             /// Replace the contents of a file
-            pub fn write(_: WorldWritePermit<'_>, path: &Path, data: &[u8]) -> io::Result<()> {
-                ::std::fs::write(path, data)
+            pub fn write(permit: WorldWritePermit<'_>, path: &Path, data: &[u8]) -> io::Result<()> {
+                write_with_options(permit, path, data, WriteMode::Replace, false)
             }
 
             /// Append to a file, creating it if needed
-            pub fn append(_: WorldWritePermit<'_>, path: &Path, data: &[u8]) -> io::Result<()> {
-                ::std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)?
-                    .write_all(data)
+            pub fn append(
+                permit: WorldWritePermit<'_>,
+                path: &Path,
+                data: &[u8],
+            ) -> io::Result<()> {
+                write_with_options(permit, path, data, WriteMode::Append, false)
+            }
+
+            /// Create missing directories only as part of an authorized file operation
+            pub fn write_with_options(
+                _: WorldWritePermit<'_>,
+                path: &Path,
+                data: &[u8],
+                mode: WriteMode,
+                create_parents: bool,
+            ) -> io::Result<()> {
+                if create_parents && let Some(parent) = path.parent() {
+                    ::std::fs::create_dir_all(parent)?;
+                }
+                match mode {
+                    WriteMode::Replace => ::std::fs::write(path, data),
+                    WriteMode::Append => ::std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)?
+                        .write_all(data),
+                }
             }
 
             /// A pending file operation whose bytes and path travel with its single-use token
@@ -665,6 +686,7 @@ macro_rules! effect_io {
                 path: ::std::path::PathBuf,
                 bytes: ::std::vec::Vec<u8>,
                 mode: WriteMode,
+                create_parents: bool,
             }
 
             /// How publication updates the file
@@ -689,7 +711,14 @@ macro_rules! effect_io {
                         path,
                         bytes,
                         mode,
+                        create_parents: false,
                     }
+                }
+
+                /// Request parent creation at publication, leaving the filesystem untouched until then
+                pub fn create_parents(mut self, enabled: bool) -> Self {
+                    self.create_parents = enabled;
+                    self
                 }
 
                 /// Apply exactly this write under its own check's publication
@@ -700,10 +729,13 @@ macro_rules! effect_io {
                     let permit = output
                         .authorize_write(self.ticket)
                         .map_err(|refused| io::Error::other(refused.error))?;
-                    match self.mode {
-                        WriteMode::Replace => write(permit, &self.path, &self.bytes),
-                        WriteMode::Append => append(permit, &self.path, &self.bytes),
-                    }
+                    write_with_options(
+                        permit,
+                        &self.path,
+                        &self.bytes,
+                        self.mode,
+                        self.create_parents,
+                    )
                 }
             }
 
@@ -1388,12 +1420,43 @@ pub enum LiveExecutionPhase {
 /// What the authoritative run's search, and the evaluations after it, did after startup
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SearchEffects {
+    reserved: u32,
     clock_reads: EffectCount,
     prints: EffectCount,
     world_effects: EffectCount,
 }
 
 impl SearchEffects {
+    fn reserve(
+        &mut self,
+        gate: GateId,
+        epoch: u32,
+        reads: EffectCount,
+    ) -> Result<PendingWrite, EffectGateError> {
+        let sequence = self
+            .reserved
+            .checked_add(1)
+            .ok_or(EffectGateError::WriteSequenceExhausted)?;
+        self.before_replay(ExternalEffect::FILE_WRITE, reads)?;
+        self.reserved = sequence;
+        Ok(PendingWrite {
+            gate,
+            epoch,
+            sequence,
+        })
+    }
+
+    fn immediate(
+        &mut self,
+        effect: ExternalEffect,
+        reads: EffectCount,
+    ) -> Result<Emission, EffectGateError> {
+        if self.reserved != 0 && matches!(effect, ExternalEffect::World(_)) {
+            return Err(EffectGateError::DeferredWritePending);
+        }
+        self.before_replay(effect, reads)
+    }
+
     fn account(&mut self, effect: ExternalEffect) -> Emission {
         match effect {
             ExternalEffect::Print => {
@@ -1855,6 +1918,7 @@ impl SpeculativeReuseProof {
     /// from; it skipped every world effect, so it caused none
     const fn searched(&self) -> SearchEffects {
         SearchEffects {
+            reserved: 0,
             clock_reads: self.search_clock_reads,
             prints: self.search_prints,
             world_effects: EffectCount::ZERO,
@@ -1972,6 +2036,7 @@ impl StartupCommitted {
 #[derive(Debug, PartialEq, Eq)]
 pub struct OrderedReplay {
     gate: GateId,
+    epoch: u32,
     startup: StartupRecord,
     effects: SearchEffects,
 }
@@ -1982,12 +2047,8 @@ impl OrderedReplay {
         self.startup
     }
 
-    /// Accounts for a print or world effect of the replay's own, numbered after the
-    /// search's. A world effect is refused when startup made an unrecorded world read, which
-    /// the postcondition would read past
-    pub fn emit(&mut self, effect: ExternalEffect) -> Result<Emission, EffectGateError> {
-        self.effects
-            .before_replay(effect, self.startup.summary.world_reads)
+    fn replay_reads(&self) -> EffectCount {
+        self.startup.summary.world_reads
     }
 }
 
@@ -2000,6 +2061,7 @@ impl OrderedReplay {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PostconditionRun {
     gate: GateId,
+    epoch: u32,
     startup: StartupRecord,
     effects: SearchEffects,
 }
@@ -2010,14 +2072,72 @@ impl PostconditionRun {
         self.startup
     }
 
-    /// Accounts for a print or world effect of the postcondition's own, numbered after the
-    /// search's and the replay's; nothing evaluates the spec after it, so none is refused
-    pub fn emit(&mut self, effect: ExternalEffect) -> Emission {
-        self.effects.account(effect)
+    fn replay_reads(&self) -> EffectCount {
+        // nothing evaluates startup after the postcondition
+        EffectCount::ZERO
     }
 }
 
-/// One deferred file operation, redeemable only when the same check publishes its output
+/// One deferred file operation, redeemable in order under the same gate and owner epoch
+///
+/// ```
+/// use warpspec_abi::effect_gate::*;
+/// use EffectGateError::{DeferredWritePending, WriteOutOfOrder};
+/// let mut gate = EffectGate::new(AfterSearch::Reevaluates).unwrap();
+/// let grant = gate.grant_live(FirstOwner::Compiled).unwrap();
+/// let StartupHandle::Perform(start) = gate.begin_startup(grant.authority).unwrap() else { unreachable!() };
+/// let search = start.commit_startup(&mut gate).unwrap();
+/// let first = search.reserve_write(&mut gate).unwrap();
+/// assert!(matches!(gate.authorize_write(&search), Err(DeferredWritePending)));
+/// assert!(matches!(gate.authorize_process(&search), Err(DeferredWritePending)));
+/// gate.finish(search.into_authority(), RunEnding::Verdict(Finalizers::Follow)).unwrap();
+/// let mut replay = gate.ordered_replay().unwrap();
+/// let second = replay.authorize_write().unwrap();
+/// assert!(matches!(replay.authorize_process(), Err(DeferredWritePending)));
+/// assert_eq!(replay.emit(ExternalEffect::FILE_WRITE), Err(DeferredWritePending));
+/// gate.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+/// let mut post = gate.run_postcondition().unwrap();
+/// let third = post.authorize_write().unwrap();
+/// assert!(matches!(post.authorize_process(), Err(DeferredWritePending)));
+/// assert_eq!(post.emit(ExternalEffect::FILE_WRITE), Err(DeferredWritePending));
+/// gate.finish_postcondition(post).unwrap();
+/// let mut output = gate.publish_output().unwrap();
+/// let Err(refused) = output.authorize_write(second) else { panic!("write overtook search") };
+/// assert_eq!(refused.error, WriteOutOfOrder);
+/// let _first = output.authorize_write(first).unwrap();
+/// let _second = output.authorize_write(refused.kept).unwrap();
+/// let _third = output.authorize_write(third).unwrap();
+/// ```
+///
+/// ```
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// use effect_io::{DeferredWrite, WriteMode};
+/// fn stage() -> (EffectGate, PendingWrite) {
+///     let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+///     let grant = gate.grant_live(FirstOwner::Compiled).unwrap();
+///     let StartupHandle::Perform(start) = gate.begin_startup(grant.authority).unwrap() else { unreachable!() };
+///     let search = start.commit_startup(&mut gate).unwrap();
+///     let ticket = search.reserve_write(&mut gate).unwrap();
+///     gate.finish(search.into_authority(), RunEnding::Verdict(Finalizers::Skip)).unwrap();
+///     (gate, ticket)
+/// }
+/// let (mut revoked, old) = stage();
+/// revoked.revoke_verdict().unwrap();
+/// assert_eq!(revoked.publish_output(), Err(EffectGateError::RunStopped));
+/// let (mut gate, current) = stage();
+/// let mut output = gate.publish_output().unwrap();
+/// let dir = std::env::temp_dir().join(format!("warpspec-parents-{}", std::process::id()));
+/// let path = dir.join("trace");
+/// let write = |ticket| DeferredWrite::new(ticket, path.clone(), b"trace".to_vec(), WriteMode::Replace)
+///     .create_parents(true);
+/// assert!(write(old).commit(&mut output).is_err());
+/// assert!(!dir.exists());
+/// write(current).commit(&mut output).unwrap();
+/// assert_eq!(std::fs::read(&path).unwrap(), b"trace");
+/// std::fs::remove_file(path).unwrap();
+/// std::fs::remove_dir(dir).unwrap();
+/// ```
 ///
 /// ```compile_fail,E0308
 /// warpspec_abi::effect_io!();
@@ -2044,6 +2164,8 @@ impl PostconditionRun {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PendingWrite {
     gate: GateId,
+    epoch: u32,
+    sequence: u32,
 }
 
 /// Permission to publish the output of the run whose verdict stands, once, which ends the
@@ -2064,6 +2186,8 @@ pub struct PendingWrite {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PublishOutput {
     gate: GateId,
+    epoch: u32,
+    released: u32,
     owner: LiveOwner,
 }
 
@@ -2073,18 +2197,25 @@ impl PublishOutput {
         PrintPermit(PhantomData)
     }
 
-    /// Commit a pending write from the final result
+    /// Release only the next reserved write, returning the ticket unchanged on refusal
     pub fn authorize_write(
         &mut self,
         pending: PendingWrite,
     ) -> Result<WorldWritePermit<'_>, Refused<PendingWrite>> {
-        if self.gate != pending.gate {
-            return Err(Refused {
-                kept: pending,
-                error: EffectGateError::ForeignGate,
-            });
-        }
-        Ok(WorldWritePermit(PhantomData))
+        let error = if self.gate != pending.gate {
+            EffectGateError::ForeignGate
+        } else if self.epoch != pending.epoch {
+            EffectGateError::StaleAuthority
+        } else if self.released.checked_add(1) != Some(pending.sequence) {
+            EffectGateError::WriteOutOfOrder
+        } else {
+            self.released = pending.sequence;
+            return Ok(WorldWritePermit(PhantomData));
+        };
+        Err(Refused {
+            kept: pending,
+            error,
+        })
     }
 
     /// The engine whose output to publish
@@ -2095,25 +2226,23 @@ impl PublishOutput {
 
 // the stage owns its counters until it is consumed, and the permit borrows that stage
 macro_rules! post_search_permits {
-    ($owner:ty, $account:expr) => {
+    ($owner:ty) => {
         impl $owner {
-            fn authorize_external(
-                &mut self,
-                effect: ExternalEffect,
-            ) -> Result<(), EffectGateError> {
-                let _: Emission = ($account)(self, effect)?;
-                Ok(())
+            /// Account for an immediate effect only if it cannot overtake a deferred write
+            /// or change an unrecorded read during a subsequent startup replay
+            pub fn emit(&mut self, effect: ExternalEffect) -> Result<Emission, EffectGateError> {
+                self.effects.immediate(effect, self.replay_reads())
             }
 
             /// Reserve one write for publication without touching the file
             pub fn authorize_write(&mut self) -> Result<PendingWrite, EffectGateError> {
-                self.authorize_external(ExternalEffect::FILE_WRITE)?;
-                Ok(PendingWrite { gate: self.gate })
+                self.effects
+                    .reserve(self.gate, self.epoch, self.replay_reads())
             }
 
             /// Authorize a process belonging to this stage
             pub fn authorize_process(&mut self) -> Result<ProcessPermit<'_>, EffectGateError> {
-                self.authorize_external(ExternalEffect::PROCESS_RUN)?;
+                self.emit(ExternalEffect::PROCESS_RUN)?;
                 Ok(ProcessPermit(PhantomData))
             }
 
@@ -2132,10 +2261,8 @@ macro_rules! post_search_permits {
     };
 }
 
-post_search_permits!(OrderedReplay, OrderedReplay::emit);
-post_search_permits!(PostconditionRun, |post: &mut PostconditionRun, effect| Ok(
-    post.emit(effect)
-));
+post_search_permits!(OrderedReplay);
+post_search_permits!(PostconditionRun);
 
 /// A transition the gate refused, leaving its state as it was
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2160,6 +2287,12 @@ pub enum EffectGateError {
     NoLiveOwner,
     /// The authority is not the one the gate issued to the current owner
     StaleAuthority,
+    /// An immediate world effect would run before an earlier deferred write
+    DeferredWritePending,
+    /// The ticket does not identify the next write to publish
+    WriteOutOfOrder,
+    /// No further write can be numbered without reusing a ticket
+    WriteSequenceExhausted,
     /// Startup's world effects were committed already, and never happen twice
     StartupAlreadyCommitted,
     /// Startup caused world effects that are not committed, which a handoff or adoption now
@@ -2239,6 +2372,13 @@ impl fmt::Display for EffectGateError {
             Self::RunAlreadyEnded => f.write_str("the authoritative run already ended"),
             Self::NoLiveOwner => f.write_str("no authoritative run owns the check"),
             Self::StaleAuthority => f.write_str("the authority is not the current owner's"),
+            Self::DeferredWritePending => {
+                f.write_str("a deferred write must be published before this effect")
+            }
+            Self::WriteOutOfOrder => {
+                f.write_str("deferred writes must be published in reservation order")
+            }
+            Self::WriteSequenceExhausted => f.write_str("the deferred write sequence is exhausted"),
             Self::StartupAlreadyCommitted => f.write_str("startup's effects were committed"),
             Self::StartupInProgress => f.write_str("startup evaluation is under way"),
             Self::StartupNotCommitted => f.write_str("startup has not been committed"),
@@ -2332,11 +2472,7 @@ impl EffectGate {
             after,
             startup: StartupPhase::Pending,
             live: LiveExecutionPhase::Unowned,
-            search: SearchEffects {
-                clock_reads: EffectCount::ZERO,
-                prints: EffectCount::ZERO,
-                world_effects: EffectCount::ZERO,
-            },
+            search: SearchEffects::default(),
             last_epoch: 0,
             entry: EpochEntry::Ready,
         })
@@ -2674,22 +2810,22 @@ impl EffectGate {
         Ok(record)
     }
 
-    /// Accounts for a print or world effect of the authoritative run's search, once startup
-    /// evaluated. Prints go into the owner's output. A world effect may happen now
-    /// unless something evaluates the spec after the search and
-    /// startup made an unrecorded world read, which the re-evaluation would read past
+    fn replay_reads(&self, authority: &LiveAuthority) -> Result<EffectCount, EffectGateError> {
+        let record = self.search_startup(authority)?;
+        Ok(match self.after {
+            AfterSearch::Reevaluates => record.summary.world_reads,
+            AfterSearch::Nothing | AfterSearch::ExplainOnError => EffectCount::ZERO,
+        })
+    }
+
+    /// Account for a search effect without overtaking pending writes or changing a replay read
     pub fn emit(
         &mut self,
         authority: &LiveAuthority,
         effect: ExternalEffect,
     ) -> Result<Emission, EffectGateError> {
-        let record = self.search_startup(authority)?;
-        let emission = match self.after {
-            AfterSearch::Reevaluates => self
-                .search
-                .before_replay(effect, record.summary.world_reads),
-            AfterSearch::Nothing | AfterSearch::ExplainOnError => Ok(self.search.account(effect)),
-        }?;
+        let reads = self.replay_reads(authority)?;
+        let emission = self.search.immediate(effect, reads)?;
         self.entry = EpochEntry::Complete;
         Ok(emission)
     }
@@ -2948,6 +3084,7 @@ impl EffectGate {
                 self.live = LiveExecutionPhase::Replaying { owner, finalizers };
                 Ok(OrderedReplay {
                     gate: self.id,
+                    epoch: self.last_epoch,
                     startup,
                     effects: self.search,
                 })
@@ -3022,6 +3159,7 @@ impl EffectGate {
                 self.live = LiveExecutionPhase::Finalizing { owner };
                 Ok(PostconditionRun {
                     gate: self.id,
+                    epoch: self.last_epoch,
                     startup,
                     effects: self.search,
                 })
@@ -3087,6 +3225,8 @@ impl EffectGate {
         self.live = LiveExecutionPhase::Published { owner };
         Ok(PublishOutput {
             gate: self.id,
+            epoch: self.last_epoch,
+            released: 0,
             owner,
         })
     }
@@ -3374,6 +3514,113 @@ mod tests {
     }
 
     #[test]
+    fn pending_writes_follow_the_owner_and_stage_order() {
+        let mut live = gate(AfterSearch::Reevaluates);
+        let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+        let first = search.reserve_write(&mut live).unwrap();
+        let before = live.search();
+        assert!(matches!(
+            live.authorize_process(&search),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        assert!(matches!(
+            live.authorize_write(&search),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        assert_eq!(live.search(), before);
+        live.finish(
+            search.into_authority(),
+            RunEnding::Verdict(Finalizers::Follow),
+        )
+        .unwrap();
+        let mut replay = live.ordered_replay().unwrap();
+        assert!(matches!(
+            replay.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        let second = replay.authorize_write().unwrap();
+        live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+        let mut post = live.run_postcondition().unwrap();
+        let third = post.authorize_write().unwrap();
+        assert!(matches!(
+            post.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        live.finish_postcondition(post).unwrap();
+        assert_eq!(live.search().world_effects().get(), 3);
+        let mut output = live.publish_output().unwrap();
+        let stale = PendingWrite { epoch: 0, ..first };
+        let Err(stale) = output.authorize_write(stale) else {
+            panic!("accepted a stale epoch")
+        };
+        assert_eq!(stale.error, EffectGateError::StaleAuthority);
+        let Err(early) = output.authorize_write(third) else {
+            panic!("accepted a later write")
+        };
+        assert_eq!(early.error, EffectGateError::WriteOutOfOrder);
+        let _first = output.authorize_write(first).unwrap();
+        let _second = output.authorize_write(second).unwrap();
+        let _third = output.authorize_write(early.kept).unwrap();
+    }
+
+    #[test]
+    fn a_postcondition_reservation_blocks_later_effects_before_directory_creation() {
+        use self::effect_io::{DeferredWrite, WriteMode};
+        use std::{env, fs, process};
+
+        let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Reevaluates);
+        live.finish(owner, RunEnding::Verdict(Finalizers::Follow))
+            .unwrap();
+        let mut post = live.run_postcondition().unwrap();
+        let first = post.authorize_write().unwrap();
+        assert!(matches!(
+            post.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
+        assert_eq!(
+            post.emit(ExternalEffect::FILE_WRITE),
+            Err(EffectGateError::DeferredWritePending)
+        );
+        let dir = env::temp_dir().join(std::format!("warpspec-order-{}", process::id()));
+        let path = dir.join("output");
+        let later = DeferredWrite::new(
+            post.authorize_write().unwrap(),
+            path.clone(),
+            b"later".to_vec(),
+            WriteMode::Replace,
+        )
+        .create_parents(true);
+        live.finish_postcondition(post).unwrap();
+        let mut output = live.publish_output().unwrap();
+        assert!(later.commit(&mut output).is_err());
+        assert!(!dir.exists());
+        effect_io::write_with_options(
+            output.authorize_write(first).unwrap(),
+            &path,
+            b"first",
+            WriteMode::Replace,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn exhausting_write_numbers_does_not_record_an_unpublishable_write() {
+        let mut live = gate(AfterSearch::Nothing);
+        let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+        live.search.reserved = u32::MAX;
+        let before = live.search();
+        assert_eq!(
+            search.reserve_write(&mut live),
+            Err(EffectGateError::WriteSequenceExhausted)
+        );
+        assert_eq!(live.search(), before);
+    }
+
+    #[test]
     fn only_the_published_check_can_commit_its_deferred_files() {
         use self::effect_io::{DeferredWrite, WriteMode};
         use std::{env, fs, process};
@@ -3424,11 +3671,19 @@ mod tests {
         live.finish(owner, RunEnding::Verdict(Finalizers::Follow))
             .unwrap();
         let mut replay = live.ordered_replay().unwrap();
+        let _process = replay.authorize_process().unwrap();
         let pending = replay.authorize_write().unwrap();
+        assert!(matches!(
+            replay.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
         let _clock = replay.authorize_clock();
         live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
         let mut post = live.run_postcondition().unwrap();
-        let _process = post.authorize_process().unwrap();
+        assert!(matches!(
+            post.authorize_process(),
+            Err(EffectGateError::DeferredWritePending)
+        ));
         let _print = post.authorize_print();
         live.finish_postcondition(post).unwrap();
         assert_eq!(live.search().world_effects().get(), 2);
@@ -4193,8 +4448,8 @@ mod tests {
         let mut post = gate.run_postcondition().unwrap();
         let startup = post.startup();
         assert_eq!(startup, committed_record(&gate));
-        assert_eq!(post.emit(ExternalEffect::Print), Emission::Buffered);
-        let Emission::Emit(write) = post.emit(ExternalEffect::FILE_WRITE) else {
+        assert_eq!(post.emit(ExternalEffect::Print), Ok(Emission::Buffered));
+        let Ok(Emission::Emit(write)) = post.emit(ExternalEffect::FILE_WRITE) else {
             panic!("a postcondition write happens now");
         };
         // numbered after the replay's write
@@ -4299,6 +4554,7 @@ mod tests {
         // the gate holds no replay now
         let stray = OrderedReplay {
             gate: gate.id,
+            epoch: gate.last_epoch,
             startup: committed_record(&gate),
             effects: SearchEffects::default(),
         };
@@ -4520,6 +4776,7 @@ mod tests {
         other.finish_postcondition(refused.kept).unwrap();
         let stray = PostconditionRun {
             gate: gate.id,
+            epoch: gate.last_epoch,
             startup: committed_record(&gate),
             effects: SearchEffects::default(),
         };
