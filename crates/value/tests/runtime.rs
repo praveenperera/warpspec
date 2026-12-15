@@ -1754,6 +1754,11 @@ fn interval_comparison_diagnostics_depend_on_operation_and_side() {
         B,
     )
     .unwrap();
+    let fault = stdlib::cup(set(vec![t.clone()]), set(vec![f.clone()]), B).unwrap_err();
+    assert_eq!(
+        fault.message(),
+        "Attempted to compare an integer with non-integer:\n\"a\"."
+    );
     for (a, b, detail) in [
         (&t, &f, "integer with non-integer:"),
         (&f, &t, "integer with non-integer"),
@@ -2054,5 +2059,46 @@ fn injectivity_stops_at_the_first_duplicate_before_an_arithmetic_fault() {
             stdlib::is_injective(&v, b),
             Err(Fault::Arithmetic(..))
         ));
+    }
+}
+
+#[test]
+fn reverse_integer_sets_sort_and_deduplicate_at_scale() {
+    let n = 100_000;
+    let descending = || {
+        (0..n)
+            .rev()
+            .flat_map(|x| [Int(x), Int(x)])
+            .collect::<Vec<_>>()
+    };
+    let mut forced = descending();
+    warpspec_value::sort_dedup_with(&mut forced, B).unwrap();
+    assert!(forced.iter().cloned().eq((0..n).map(Int)));
+    let literal = Value::enumeration(descending(), B).unwrap();
+    assert_eq!(literal.members(B).unwrap().as_ref(), forced.as_slice());
+}
+
+#[test]
+fn scalar_sort_respects_atom_order_and_model_types() {
+    let i = Interner::with_order(["z", "a", "X_z", "X_a", "Y_a"].map(String::from));
+    for (a, b) in [
+        (Value::FALSE, Value::TRUE),
+        (Value::Str(i.atom("z")), Value::Str(i.atom("a"))),
+        (Value::Model(i.atom("z")), Value::Model(i.atom("a"))),
+        (Value::Model(i.atom("X_z")), Value::Model(i.atom("X_a"))),
+    ] {
+        let s = set(vec![b.clone(), a.clone(), b.clone()]);
+        assert_eq!(s.members(B).unwrap().as_ref(), &[a, b]);
+    }
+    for other in [Value::Model(i.atom("Y_a")), lazy(Lazy::Any)] {
+        let x = Value::Model(i.atom("X_z"));
+        let mut xs = vec![x.clone(), other.clone()];
+        let result = warpspec_value::sort_dedup_with(&mut xs, B);
+        if matches!(other, Value::Model(_)) {
+            assert!(matches!(result, Err(Fault::Eval(_))));
+        } else {
+            result.unwrap();
+            assert_eq!(xs, [x, other]);
+        }
     }
 }

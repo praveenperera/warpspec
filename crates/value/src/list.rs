@@ -69,7 +69,8 @@ struct Header {
     /// The parts' hash, [`UNKNOWN`] until computed.
     hash: Cell<u64>,
     len: usize,
-    // a checked u32 keeps the flags in the same word, aborting on clone overflow
+    // at most u32::MAX live handles fit beside the flags. A further clone aborts
+    // before the count can wrap and free a list still in use
     strong: Cell<u32>,
     /// Whether a model value is among the parts, once computed.
     model: Cell<Flag>,

@@ -82,7 +82,9 @@ the right operand. A symbolic permutation set has TLC's enumeration
 class before its items are stored. Use `Value::members` to obtain those
 items when `set_enum_items` returns `None`.
 
-Set normalization follows TLC's binary insertion order. Each incoming
+Sets of integers, booleans, strings or model values of one type use
+the standard sort because comparison order cannot affect the result.
+Other sets follow TLC's binary insertion order. Each incoming
 member compares itself with the midpoint of the sorted prefix. The first
 equal comparison discards the duplicate. This order matters when only
 one side of a comparison forces a lazy function. Cardinality forces any

@@ -803,6 +803,8 @@ impl<'a> WireReader<'a> {
                     LAZY_UNION => {
                         let known = self.u8() != 0;
                         let s = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        // unions have object identity: pooling a fresh handle would retain
+                        // every decoded copy without ever finding an identical entry
                         return Ok(Value::Lazy(LazySet::union(s, Listed::of(known))));
                     }
                     LAZY_CUP => {

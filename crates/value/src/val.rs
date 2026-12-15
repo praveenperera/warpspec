@@ -1080,6 +1080,11 @@ impl Value {
             budget.tick()?;
             normalize_in_place(x, storage)?;
         }
+        // even a singleton function literal uses equals before listing, which
+        // checks interval keys differently from binary search via compareTo
+        if matches!(xs.as_slice(), [x] if x.is_fcn()) {
+            return Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum));
+        }
         if xs.len() < 2 {
             return Ok(Self::Set(budget.items(xs)?));
         }
@@ -3516,7 +3521,7 @@ pub fn strictly_sorted(xs: &[Value], budget: Budget<'_>) -> R<bool> {
     Ok(true)
 }
 
-/// Insert each member into the sorted prefix as TLC's `ValueVec.sort(true)` does
+/// Sort and deduplicate in TLC order, preserving comparison order where observable
 pub fn sort_dedup_with(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<()> {
     sort_dedup_by(xs, budget, |a, b| cmp(a, b, budget))
 }
@@ -3526,6 +3531,12 @@ fn sort_dedup_by(
     budget: Budget<'_>,
     compare: impl Fn(&Value, &Value) -> R<Ordering>,
 ) -> R<()> {
+    if homogeneous_scalars(xs, budget)? {
+        // structural order agrees with TLC here and equal scalars carry no shared state
+        try_sort_by(xs, budget, |a, b| Ok(a.cmp(b)))?;
+        xs.dedup();
+        return Ok(());
+    }
     // compareTo may force only its receiver. Both the midpoint and the first
     // equal comparison are observable, so a general sort followed by equals is unsafe
     let mut placed = 0;
@@ -3547,6 +3558,24 @@ fn sort_dedup_by(
     }
     xs.truncate(placed);
     Ok(())
+}
+
+// different model types can clash, and ANY is a lazy value, not a model atom
+fn homogeneous_scalars(xs: &[Value], budget: Budget<'_>) -> R<bool> {
+    let Some((first, rest)) = xs.split_first() else {
+        return Ok(true);
+    };
+    for x in rest {
+        budget.tick()?;
+        match (first, x) {
+            (Value::Int(_), Value::Int(_))
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Str(_), Value::Str(_)) => {}
+            (Value::Model(a), Value::Model(b)) if model_type(a) == model_type(b) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// A stable sort by a fallible comparison, stopping at the first that fails, checking
@@ -4045,8 +4074,7 @@ pub fn holds_unlisted_union(v: &Value) -> bool {
     }
 }
 
-/// Whether `v` holds a set enumeration whose members do not compare ([`Origin::Enum`]),
-/// which TLC sorts, and so fails, to fingerprint or compare `v`
+/// Whether `v` holds a literal that TLC has yet to sort ([`Origin::Enum`])
 pub fn holds_unsorted(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {

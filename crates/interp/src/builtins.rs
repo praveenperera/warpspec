@@ -408,9 +408,7 @@ impl<'p> Machine<'p> {
                 // sorts an unsorted enumeration and fails where its members do not compare, and
                 // otherwise keeps the enumeration's members in the order written
                 if value::unsorted_enum(&a).is_some() || value::unsorted_enum(&b).is_some() {
-                    return Err(Fault::unsupported(
-                        "a union with a set enumeration whose members do not compare",
-                    ));
+                    return warpspec_value::stdlib::cup(a, b, self.budget());
                 }
                 // TLC dispatches \cup on the first Reducible operand (SetEnumValue or
                 // IntervalValue): an empty Reducible returns the other operand untouched; two
