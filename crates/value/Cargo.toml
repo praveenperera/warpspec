@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
 warpspec-sema = { workspace = true }
+warpspec-modules = { workspace = true }
 warpspec-intern = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 

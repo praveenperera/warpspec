@@ -7,12 +7,29 @@
 //! kind of value holding them, as one list may be held as a set and as a sequence.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::fmt;
 use std::hash::Hasher;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
+
+/// Canonical slots indexed by insertion position
+pub(crate) struct InsertionOrder(Vec<usize>);
+
+impl InsertionOrder {
+    pub(crate) fn invert(indices: &[usize], b: crate::Budget<'_>) -> crate::R<Self> {
+        let mut slots = b.vec(indices.len())?;
+        slots.resize(indices.len(), usize::MAX);
+        for (slot, &index) in indices.iter().enumerate() {
+            let Some(target) = slots.get_mut(index).filter(|p| **p == usize::MAX) else {
+                return Err(crate::Fault::unsupported("invalid insertion order"));
+            };
+            *target = slot;
+        }
+        Ok(Self(slots))
+    }
+}
 
 /// What a part of a list contributes to the list's hash, model flag, and fingerprint flag.
 pub trait Part {
@@ -47,16 +64,22 @@ pub enum ExactErr<T, E> {
 /// What a list's allocation starts with; the parts follow at [`List::layout`]'s offset.
 #[repr(C)]
 struct Header {
-    /// How many lists point here.
-    strong: Cell<usize>,
+    // only unnormalized functions need a permutation of their canonical slots
+    order: OnceCell<Box<EntryOrder>>,
     /// The parts' hash, [`UNKNOWN`] until computed.
     hash: Cell<u64>,
     len: usize,
+    // at most u32::MAX live handles fit beside the flags. A further clone aborts
+    // before the count can wrap and free a list still in use
+    strong: Cell<u32>,
     /// Whether a model value is among the parts, once computed.
     model: Cell<Flag>,
     /// Whether any part holds an unlisted lazy value or lazy function, once computed.
     needs_fp: Cell<Flag>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Header>() == 32);
 
 /// A hash no list keeps, standing for one not yet computed.
 const UNKNOWN: u64 = 0;
@@ -110,6 +133,7 @@ impl<T> List<T> {
         // SAFETY: `raw` is a fresh allocation of `layout`, which holds a header at 0.
         unsafe {
             ptr.as_ptr().write(Header {
+                order: OnceCell::new(),
                 strong: Cell::new(1),
                 hash: Cell::new(UNKNOWN),
                 len,
@@ -178,6 +202,7 @@ impl<T> List<T> {
                         self.written,
                     ));
                     let (layout, _) = List::<T>::layout(self.ptr.as_ref().len);
+                    std::ptr::drop_in_place(self.ptr.as_ptr());
                     dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
                 }
             }
@@ -256,6 +281,7 @@ impl<T> List<T> {
                         self.written,
                     ));
                     let (layout, _) = List::<T>::layout(self.ptr.as_ref().len);
+                    std::ptr::drop_in_place(self.ptr.as_ptr());
                     dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
                 }
             }
@@ -326,6 +352,7 @@ impl<T> Drop for List<T> {
         // dropped and freed once, with the layout they were made with.
         unsafe {
             std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(parts, len));
+            std::ptr::drop_in_place(self.ptr.as_ptr());
             dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
         }
     }
@@ -509,9 +536,109 @@ impl Hasher for Prehashed {
     }
 }
 
+enum EntryOrder {
+    Unbuilt,
+    Normalized,
+    Unsortable(crate::DeferredFault),
+    Insertion {
+        slots: Vec<usize>,
+        normalized: Cell<bool>,
+    },
+}
+
+impl<T> List<T> {
+    pub(crate) fn defer_sort(&self, fault: crate::DeferredFault) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Unsortable(fault)))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn sort_fault(&self) -> Option<&crate::DeferredFault> {
+        match self.header().order.get()?.as_ref() {
+            EntryOrder::Unsortable(fault) => Some(fault),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn retain_unbuilt(&self) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Unbuilt))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn unbuilt(&self) -> bool {
+        matches!(
+            self.header().order.get().map(Box::as_ref),
+            Some(EntryOrder::Unbuilt)
+        )
+    }
+
+    pub(crate) fn retain_order(&self, InsertionOrder(slots): InsertionOrder) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert_eq!(self.len(), slots.len());
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Insertion {
+                    slots,
+                    normalized: Cell::new(false)
+                }))
+                .is_ok()
+        );
+    }
+
+    // normalization hides the original slots but preserves the evidence of field order
+    pub(crate) fn tracks_order(&self) -> bool {
+        matches!(
+            self.header().order.get().map(Box::as_ref),
+            Some(EntryOrder::Insertion { .. } | EntryOrder::Normalized)
+        )
+    }
+
+    pub(crate) fn retain_normalized_order(&self) {
+        assert_eq!(self.header().strong.get(), 1);
+        assert!(
+            self.header()
+                .order
+                .set(Box::new(EntryOrder::Normalized))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn insertion_order(&self) -> Option<&[usize]> {
+        match self.header().order.get()?.as_ref() {
+            EntryOrder::Insertion { slots, normalized } if !normalized.get() => Some(slots),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mark_normalized(&self) {
+        if let Some(EntryOrder::Insertion { normalized, .. }) =
+            self.header().order.get().map(Box::as_ref)
+        {
+            normalized.set(true)
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insertion_slots_must_be_a_permutation() {
+        let b = crate::Budget::OUTSIDE_EVAL;
+        assert_eq!(InsertionOrder::invert(&[2, 0, 1], b).unwrap().0, [1, 2, 0]);
+        assert!(InsertionOrder::invert(&[1, 1], b).is_err());
+        assert!(InsertionOrder::invert(&[0, 2], b).is_err());
+    }
 
     struct P(u64, bool);
 

@@ -85,14 +85,14 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
         }
         Value::LazyFun(_) => {}
         Value::Lazy(l) => match &**l {
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => {}
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => {}
             Lazy::Held(xs, held) => {
                 for x in xs.iter() {
                     visit_values(x, f);
                 }
                 visit_values(held, f);
             }
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => visit_values(s, f),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => visit_values(s, f),
             Lazy::FailedFilter(s, passed, _) => {
                 visit_values(s, f);
                 for x in passed.iter() {

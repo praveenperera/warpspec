@@ -13,6 +13,239 @@ use crate::support::{
     steps_follow_tlc, write_spec,
 };
 
+#[test]
+fn unlisted_enumerations_and_java_functions_keep_the_comparison_receiver() {
+    let cases = [
+        (r"\E S \in {{SUBSET Nat}} : m1 \in S", None),
+        (r"\E S \in {{UNION {Nat}}} : m1 \in S", None),
+        (r"\E S \in {{{SUBSET Nat}}} : {m1} \in S", None),
+        (r"m1 \in {SUBSET Nat : i \in {1}}", None),
+        (r"m1 \in ({SUBSET Nat} \cup {})", None),
+        (r"m1 \in UNION {{SUBSET Nat}}", None),
+        (r"\E S \in {{m1, m2}} : F \in S", Some(false)),
+        (r"\E S \in {{m1}} : F \in S", Some(false)),
+        (
+            r"\E S \in {{<<1, m1>>, <<1, m2>>}} : <<1, F>> \in S",
+            Some(false),
+        ),
+        (r"m1 \in ({m1, m2} \cup {F})", Some(true)),
+        (r"F \in ({m1} \cup {m2})", Some(false)),
+        (r"F \in UNION {{m1}, {m2}}", Some(false)),
+        (r"F \in Range(<<m1, m2>>)", Some(false)),
+        (r"<<F>> \in AllSubSeqs(<<m1>>)", Some(false)),
+        (r"LET S == {m1,m2} IN (F \in S) \/ (F \in S)", Some(false)),
+        (r"AntiFunction(<<m1, F>>)[m1] = 1", None),
+        (r"~((F :> m1) \in Permutations({m1}))", Some(true)),
+        (
+            r"~(((m1 :> F) @@ (m2 :> m1)) \in Permutations({m1, m2}))",
+            Some(true),
+        ),
+        (r"IsInjective((1 :> m1) @@ (2 :> F))", None),
+        (
+            r"\E P \in {Permutations({m1})} : Cardinality(P) = 1 /\ (F :> m1) \in P",
+            None,
+        ),
+        (
+            r"\E P \in {Permutations({m1,m2})} : Cardinality(P) = 2 /\ ((m1 :> F) @@ (m2 :> m1)) \in P",
+            None,
+        ),
+    ];
+    for (predicate, expected) in cases {
+        let want = if expected == Some(true) { 1 } else { 2 };
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets, TLC, Functions, SequencesExt
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = IF ({predicate}) THEN 1 ELSE 2
+Inv == x = 0 \/ x = {want}
+====
+"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+        for (at, (code, v)) in crate::support::check_modes(&spec, cfg, &[], "interp") {
+            let case = format!("{at} {predicate}: {v}");
+            if expected.is_some() {
+                assert_eq!(code, Some(0), "{case}");
+                assert_eq!(counts(&v), (2, 2, 2), "{case}");
+            } else {
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn asymmetric_literals_preserve_membership_order_until_forced() {
+    use crate::harness::AUTO_COLD;
+    use crate::support::check_modes;
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+    let module = |init: &str, next: &str| {
+        format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == {init}
+Next == {next}
+====
+"
+        )
+    };
+    for (predicate, compiled_disagreement) in [
+        (r"m2 \in {F, m1, m2}", false),
+        (r"m2 \in {UNION {Nat}, m1, m2}", true),
+        (r"m2 \in {SUBSET Nat, m1, m2}", true),
+        (r"m1 \in UNION {{F, m1, m2}}", false),
+        (r"\E S \in {{F, m1, m2}} : m2 \in S", false),
+    ] {
+        let tla = module("x = 0", &format!(r"x = 0 /\ ({predicate}) /\ x' = 1"));
+        for backend in ["interp", AUTO_COLD] {
+            for (at, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+                let case = format!("{at} {predicate}: {v}");
+                if compiled_disagreement && backend == AUTO_COLD && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "runner", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+    let alias = module(
+        "x = <<0, FALSE>>",
+        r"x[1] = 0 /\ \E S \in {{F, m1, m2}} : x' = <<Cardinality(S), m2 \in S>>",
+    );
+    let stored = module("x = 0", r"x = 0 /\ x' = {F, m1, m2}");
+    for backend in ["interp", AUTO_COLD] {
+        for (at, (code, v)) in check_modes(&alias, cfg, &[], backend) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (2, 2, 2), "{at}: {v}");
+        }
+        for (at, (code, v)) in check_modes(&stored, cfg, &[], backend) {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["x"], "0", "{at}: {v}");
+        }
+    }
+}
+
+#[test]
+fn singleton_model_union_defers_search_but_difference_preserves_it() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2 m3 = m3\n";
+    for (expr, code) in [
+        (r"x \cup {m1}", 0),
+        (r"x \cup {m3}", 0),
+        (r"x \ {m1}", 75),
+        (r"x \ {m3}", 75),
+    ] {
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals
+CONSTANTS m1, m2, m3
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = {{m1, m2}}
+Next == x /= {{}} /\ F \notin ({expr}) /\ x' = {{}}
+====
+"
+        );
+        for (at, (actual, v)) in crate::support::check_modes(&spec, cfg, &[], "interp") {
+            let case = format!("{at}, {expr}: {v}");
+            assert_eq!(actual, Some(code), "{case}");
+            if code == 0 {
+                assert_eq!(counts(&v), (2, 2, 2), "{case}");
+            } else {
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sorted_membership_compares_the_incoming_lambda_with_the_stored_model() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
+    for predicate in [r"F \in x", r"m1 \in (x \cup {F})"] {
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals
+CONSTANTS m1, m2
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = {{m1, m2}}
+Next == x /= {{}} /\ x' = IF {predicate} THEN {{}} ELSE {{}}
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&spec, cfg, &[], backend) {
+                let case = format!("{at}, {predicate}: {v}");
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "generation", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
+            }
+        }
+    }
+}
+
+/// A model value can compare with a lambda without listing its domain. The incoming
+/// lambda is the receiver here, so TLC must count Nat even after sorting a long prefix
+#[test]
+fn cardinality_forces_an_incoming_lambda_after_model_values() {
+    for n in [1, 2, 22] {
+        let mut names: Vec<_> = (1..=n).map(|i| format!("m{i}")).collect();
+        let mut cfg = String::from("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+        for name in &names {
+            cfg.push_str(&format!("CONSTANT {name} = {name}\n"));
+        }
+        let constants = names.join(", ");
+        names.reverse();
+        let prefix = names.join(", ");
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS {constants}
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = 0
+Next == x = 0 /\ x' = Cardinality({{{prefix}, F}})
+====
+"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], backend) {
+                let case = format!("{at}, {n} models: {v}");
+                // compiled engines can refuse an infinite domain during generation
+                if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{case}");
+                    assert_eq!(v["error"]["kind"], "generation", "{case}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{case}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{case}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
+            }
+        }
+    }
+}
+
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
 /// `backend`
 fn check(
@@ -1607,5 +1840,42 @@ fn listing_a_picked_lambda_requires_a_sortable_domain() {
                 assert_eq!(v["prints"], json!([]), "{at}: {v}");
             }
         }
+    }
+}
+
+#[test]
+fn workers_keep_normalized_literals_inside_deferred_differences() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS m1, m2
+VARIABLES id, step, x
+Init == id \in 1..64 /\ step = 0 /\ x = {}
+Next ==
+  \/ step = 0 /\ \E S \in {{SUBSET Nat, m1, m2}} :
+        Cardinality(S) = 3 /\ x' = ((UNION (SUBSET {m2})) \ S) /\ step' = 1 /\ id' = id
+  \/ step = 1 /\ ~(m2 \in x) /\ x' = {} /\ step' = 2 /\ id' = id
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n",
+    );
+    for threads in ["1", "4"] {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            threads,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{threads}: {v}");
+        assert_eq!(counts(&v), (192, 192, 3));
     }
 }

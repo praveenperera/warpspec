@@ -28,7 +28,7 @@ use crate::eval::{
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Dom, Lazy, Value, cmp, eq, fun_sorted};
+use crate::value::{Atom, Budget, Dom, Value, cmp, eq, fun_sorted};
 use crate::{cbor, formats};
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
@@ -146,6 +146,8 @@ implemented! {
     BagCardinality,
     BagCup,
     IsInjective,
+    AntiFunction,
+    AllSubSeqs,
     AssertError,
     TlcDefer,
     TlcCache,
@@ -741,9 +743,10 @@ impl<'p> Machine<'p> {
                 Value::merged_function(entries, budget)
             }
             (Java::IsInjective, [v]) => {
-                let tuple = self.to_tuple(v)?.map(Value::tuple);
-                is_injective(tuple.as_ref().unwrap_or(v), budget).map(Value::Bool)
+                warpspec_value::stdlib::is_injective(v, budget).map(Value::Bool)
             }
+            (Java::AntiFunction, [v]) => warpspec_value::stdlib::anti_function(v, budget),
+            (Java::AllSubSeqs, [v]) => warpspec_value::stdlib::all_sub_seqs(v, budget),
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);
@@ -3211,54 +3214,6 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
         Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
         _ => Ok(false),
     }
-}
-
-/// `Functions!IsInjective(v)` as TLC's Java computes it: whether no two of the values of the
-/// function, tuple or record `v`, or of the sets a set of records `[a : S, ...]` gives its
-/// fields, are equal. TLC fails on any other value, and on two values it cannot compare,
-/// which it meets in an order that depends on how it holds `v`; the interpreter refuses both
-/// rather than word TLC's error
-fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
-    let f = concrete_function(v, budget)?;
-    let values: Vec<&Value> = match f.as_ref() {
-        Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
-        Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
-        Value::Lazy(l) => match &**l {
-            Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),
-            _ => {
-                return Err(Fault::unsupported(format!(
-                    "Functions!IsInjective of the set {v}, which TLC's Java fails on"
-                )));
-            }
-        },
-        _ => {
-            return Err(Fault::unsupported(format!(
-                "Functions!IsInjective of {v}, which is not a function and which TLC's Java fails on"
-            )));
-        }
-    };
-    // every pair is compared, even past a duplicate: TLC's Java visits the values in its own
-    // order, so an incomparable pair anywhere may fail there before any duplicate is found
-    let mut injective = true;
-    for (i, a) in values.iter().enumerate() {
-        for b in &values[i + 1..] {
-            // the pairs grow as the square of the length, so a long tuple must still see the
-            // deadline and cancellation
-            budget.tick()?;
-            match crate::value::eq(a, b, budget) {
-                Ok(true) => injective = false,
-                Ok(false) => {}
-                Err(Fault::Eval(m)) => {
-                    return Err(Fault::unsupported(format!(
-                        "Functions!IsInjective over values TLC's Java may compare in another order: {m}"
-                    )));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(injective)
 }
 
 /// Exact finite cardinality of a lazy set for `RandomSubset` unranking.

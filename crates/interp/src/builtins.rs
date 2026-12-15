@@ -4,6 +4,7 @@ use warpspec_abi::effect_gate::EffectEvent;
 use warpspec_value::LazySet;
 use warpspec_value::draw::DrawCall;
 use warpspec_value::integer::{Division, power};
+use warpspec_value::stdlib::ModelUpdate;
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
@@ -566,15 +567,35 @@ impl<'p> Machine<'p> {
                 Value::FALSE,
                 Value::TRUE,
             ]))),
-            Bi::Union => {
-                let (a, b) = (ev(0)?, ev(1)?);
+            Bi::Union | Bi::SetMinus => {
+                let a = ev(0)?;
+                let b = if let Expr::SetEnum(xs) = &args[1]
+                    && let [elem] = xs.as_slice()
+                    && matches!(&a, Value::Set(items) if items.has_model() || items.is_empty())
+                {
+                    let budget = self.budget();
+                    budget.tick()?;
+                    let x = self.eval(elem, env, cx)?;
+                    let update = if bi == Bi::Union {
+                        ModelUpdate::Add
+                    } else {
+                        ModelUpdate::Remove
+                    };
+                    if let Some(result) = update.apply(&a, &x, budget)? {
+                        return Ok(result);
+                    }
+                    Value::enumeration(vec![x], budget)?
+                } else {
+                    ev(1)?
+                };
+                if bi == Bi::SetMinus {
+                    return self.builtin_set_minus_vals(a, b);
+                }
                 // TLC's SetEnumValue.cup lists the other side's members with elements(), which
                 // sorts an unsorted enumeration and fails where its members do not compare, and
                 // otherwise keeps the enumeration's members in the order written
                 if value::unsorted_enum(&a).is_some() || value::unsorted_enum(&b).is_some() {
-                    return Err(Fault::unsupported(
-                        "a union with a set enumeration whose members do not compare",
-                    ));
+                    return warpspec_value::stdlib::cup(a, b, self.budget());
                 }
                 // TLC dispatches \cup on the first Reducible operand (SetEnumValue or
                 // IntervalValue): an empty Reducible returns the other operand untouched; two
@@ -610,7 +631,7 @@ impl<'p> Machine<'p> {
                             budget.check_set_size(xs.len() as u64)?;
                         }
                     }
-                    return Value::set_unsized(xs, budget, false);
+                    return Value::enumeration(xs, budget);
                 }
                 // TLC's `SetEnumValue.cup` returns `b` directly when `this` is empty, and
                 // `OPCODE_cup` dispatches to `val2.cup(val1)` when only `val2` is Reducible, so
@@ -629,10 +650,6 @@ impl<'p> Machine<'p> {
             Bi::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 self.builtin_intersect_vals(a, b)
-            }
-            Bi::SetMinus => {
-                let (a, b) = (ev(0)?, ev(1)?);
-                self.builtin_set_minus_vals(a, b)
             }
             Bi::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -1027,19 +1044,9 @@ impl<'p> Machine<'p> {
                         "Permutations of a set of {n} members"
                     )));
                 }
-                let mut out = Vec::new();
-                let mut idx: Vec<usize> = (0..n).collect();
-                // up to 9! functions, so the deadline is checked as each is built
-                let budget = self.budget();
-                permute(&mut idx, 0, &mut |p| {
-                    budget.tick()?;
-                    let kv =
-                        budget.collect(s.iter().zip(p).map(|(k, &j)| (k.clone(), s[j].clone())))?;
-                    budget.push(&mut out, value::fun_sorted(kv, Dom::Listed, budget)?)
-                })?;
-                // TLC's Permutations pre-sizes `new ValueVec(n!)`, which -maxSetSize never
-                // bounds
-                Value::set_unsized(out, budget, false)
+                // Permutations is a SetEnumValue whose first membership scans the
+                // generated functions. Cardinality switches it to binary search
+                Ok(Value::Lazy(Lazy::Perms(Value::Set(s)).into()))
             }
             Bi::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
@@ -1574,10 +1581,13 @@ impl<'p> Machine<'p> {
             if !matches!(m, Value::Set(_)) {
                 has_lazy = true;
             }
-            let inner = value::set_enum_items(m).expect("checked is_set_enum");
+            let inner = match value::set_enum_items(m) {
+                Some(xs) => xs.clone(),
+                None => m.members(budget)?,
+            };
             for x in inner.iter() {
                 budget.tick()?;
-                if matches!(x, Value::Lazy(_)) || x.needs_fingerprint_norm() {
+                if matches!(x, Value::Lazy(_)) || x.has_model() || x.needs_fingerprint_norm() {
                     has_lazy = true;
                 }
                 budget.push(&mut xs, x.clone())?;
@@ -1909,4 +1919,45 @@ fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
 /// enumeration, etc.), so `{} \in SUBSET 1` and `(SUBSET 1) = (SUBSET 1)` both succeed
 pub(crate) fn subset_of(s: Value) -> R<Value> {
     Ok(Value::Lazy(LazySet::new(Lazy::Subset(s))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::stack_for;
+    use crate::load::{LoadMode, Options, load};
+    use std::path::Path;
+
+    #[test]
+    fn big_union_lists_symbolic_permutations_under_the_machine_limit() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let options = Options {
+            max_set_size: 5,
+            ..Options::default()
+        };
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &options,
+            LoadMode::Simulate,
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        let union = |n| {
+            let base = Value::Lazy(Lazy::Interval(1, n).into());
+            let p = Value::Lazy(Lazy::Perms(base).into());
+            assert!(value::is_set_enum(&p));
+            assert!(value::set_enum_items(&p).is_none());
+            m.builtin_big_union_val(Value::set_sorted(Items::small(vec![p])))
+        };
+        assert_eq!(union(2).unwrap().to_string(), "{<<1, 2>>, <<2, 1>>}");
+        assert!(
+            matches!(union(4), Err(Fault::Eval(msg)) if msg == "Attempted to construct a set with too many elements (>5).")
+        );
+    }
 }

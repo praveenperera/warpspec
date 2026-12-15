@@ -176,9 +176,14 @@ const TAG_LAZY_OTHER: u8 = 14; // subtag + payload
 const TAG_SAME_AS_PARENT: u8 = 15; // top-level variable slot identical to parent
 const TAG_VAR_REF: u8 = 16; // u8 var index referencing the successor state's own variable (e.g. VIEW)
 const TAG_STRING_FUNCTION: u8 = 17;
+const TAG_UNBUILT_STRING_FUNCTION: u8 = 18;
+const TAG_ORDERED_RECORD: u8 = 19;
+const TAG_ORDERED_FUNCTION: u8 = 20;
 
-fn record_tag(form: RecordForm) -> u8 {
+fn record_tag(v: &Value, form: RecordForm) -> u8 {
     match form {
+        RecordForm::Record if v.insertion_order().is_some() => TAG_ORDERED_RECORD,
+        RecordForm::Function if v.unbuilt() => TAG_UNBUILT_STRING_FUNCTION,
         RecordForm::Record => TAG_REC,
         RecordForm::Function => TAG_STRING_FUNCTION,
     }
@@ -198,6 +203,8 @@ const LAZY_UNREDUCED: u8 = 10;
 const LAZY_CAP: u8 = 11;
 const LAZY_FAILED_FILTER: u8 = 12;
 const LAZY_UNION: u8 = 13;
+const LAZY_ANY: u8 = 14;
+const LAZY_PERMS: u8 = 15;
 
 const DEFERRED_EVAL: u8 = 0;
 const DEFERRED_SOURCED: u8 = 1;
@@ -213,6 +220,7 @@ const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
 const ORIG_DIFF: u8 = 2;
 const ORIG_ENUM: u8 = 3;
+const ORIG_LISTED_ENUM: u8 = 4;
 
 #[inline]
 fn dom_to_u8(d: Dom) -> u8 {
@@ -305,6 +313,14 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
+        Value::Seq(xs, _) if let Some(slots) = v.insertion_order() => {
+            buf.push(TAG_ORDERED_FUNCTION);
+            write_u32(buf, u32::try_from(xs.len()).expect("bounded function"));
+            for &i in slots {
+                encode_value(buf, &Value::Int(i as i64 + 1), base_ranked, fresh);
+                encode_value(buf, &xs[i], base_ranked, fresh);
+            }
+        }
         Value::Seq(xs, dom) => {
             buf.push(TAG_SEQ);
             buf.push(dom_to_u8(*dom));
@@ -313,11 +329,27 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
+        Value::Rec(fs, RecordForm::Function) if let Some(slots) = v.insertion_order() => {
+            buf.push(TAG_ORDERED_FUNCTION);
+            write_u32(buf, u32::try_from(fs.len()).expect("bounded function"));
+            for &i in slots {
+                encode_value(buf, &Value::Str(fs[i].0.clone()), base_ranked, fresh);
+                encode_value(buf, &fs[i].1, base_ranked, fresh);
+            }
+        }
         Value::Rec(fs, form) => {
-            buf.push(record_tag(*form));
+            buf.push(record_tag(v, *form));
             write_u32(buf, fs.len() as u32);
-            for (k, x) in fs.iter() {
+            for (k, x) in fs.snapshot_iter() {
                 write_atom(buf, k, base_ranked, fresh);
+                encode_value(buf, x, base_ranked, fresh);
+            }
+        }
+        Value::Fun(kv, _) if v.normalization() == warpspec_value::Normalization::Insertion => {
+            buf.push(TAG_ORDERED_FUNCTION);
+            write_u32(buf, u32::try_from(kv.len()).expect("bounded function"));
+            for (k, x) in kv.snapshot_iter() {
+                encode_value(buf, k, base_ranked, fresh);
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
@@ -353,6 +385,12 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
             other => {
                 buf.push(TAG_LAZY_OTHER);
                 match other {
+                    Lazy::Any => buf.push(LAZY_ANY),
+                    Lazy::Perms(s) => {
+                        buf.push(LAZY_PERMS);
+                        buf.push(u8::from(l.permutation_listing().is_some_and(Listed::known)));
+                        encode_value(buf, s, base_ranked, fresh);
+                    }
                     Lazy::Nat => buf.push(LAZY_NAT),
                     Lazy::Int => buf.push(LAZY_INT),
                     Lazy::Strings => buf.push(LAZY_STRINGS),
@@ -386,6 +424,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                     }
                     Lazy::Union(s) => {
                         buf.push(LAZY_UNION);
+                        buf.push(u8::from(l.union_listing().is_some_and(Listed::known)));
                         encode_value(buf, s, base_ranked, fresh);
                     }
                     Lazy::Cup(a, b, listed) => {
@@ -430,7 +469,18 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                                 encode_value(buf, a, base_ranked, fresh);
                                 encode_value(buf, b, base_ranked, fresh);
                             }
-                            Origin::Enum => buf.push(ORIG_ENUM),
+                            Origin::Enum => match l.sorted_literal() {
+                                None => buf.push(ORIG_ENUM),
+                                Some(sorted) => {
+                                    buf.push(ORIG_LISTED_ENUM);
+                                    encode_value(
+                                        buf,
+                                        &Value::Set(sorted.clone()),
+                                        base_ranked,
+                                        fresh,
+                                    );
+                                }
+                            },
                         }
                     }
                     Lazy::FailedFilter(base, passed, err) => {
@@ -495,6 +545,10 @@ fn encode_key_with_refs(
         buf.push(idx);
         return start..buf.len();
     }
+    if k.insertion_order().is_some() {
+        encode_value(buf, k, base_ranked, fresh);
+        return start..buf.len();
+    }
     if let Value::Seq(xs, dom) = k
         && xs.iter().any(|x| find_var_ref(x, succ).is_some())
     {
@@ -514,7 +568,7 @@ fn encode_key_with_refs(
     if let Value::Rec(fs, form) = k
         && fs.iter().any(|(_, x)| find_var_ref(x, succ).is_some())
     {
-        buf.push(record_tag(*form));
+        buf.push(record_tag(k, *form));
         write_u32(buf, fs.len() as u32);
         for (a, x) in fs.iter() {
             write_atom(buf, a, base_ranked, fresh);
@@ -653,12 +707,10 @@ impl<'a> WireReader<'a> {
                 }
                 intern(Value::Seq(budget.items(out)?, dom))?
             }
-            tag @ (TAG_REC | TAG_STRING_FUNCTION) => {
-                let form = if tag == TAG_REC {
-                    RecordForm::Record
-                } else {
-                    RecordForm::Function
-                };
+            tag @ (TAG_REC
+            | TAG_STRING_FUNCTION
+            | TAG_UNBUILT_STRING_FUNCTION
+            | TAG_ORDERED_RECORD) => {
                 let len = self.u32() as usize;
                 let mut out = budget.vec(len)?;
                 for _ in 0..len {
@@ -666,10 +718,19 @@ impl<'a> WireReader<'a> {
                     let v = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                     out.push((k, v));
                 }
-                intern(Value::Rec(budget.items(out)?, form))?
+                match tag {
+                    TAG_ORDERED_RECORD => Value::insertion_record(out, budget)?,
+                    TAG_UNBUILT_STRING_FUNCTION => intern(value::fun_sorted(
+                        budget.collect(out.into_iter().map(|(k, v)| (Value::Str(k), v)))?,
+                        Dom::Unbuilt,
+                        budget,
+                    )?)?,
+                    TAG_REC => intern(Value::Rec(budget.items(out)?, RecordForm::Record))?,
+                    _ => intern(Value::Rec(budget.items(out)?, RecordForm::Function))?,
+                }
             }
-            TAG_FUN => {
-                let dom = u8_to_dom(self.u8());
+            tag @ (TAG_FUN | TAG_ORDERED_FUNCTION) => {
+                let dom = (tag == TAG_FUN).then(|| u8_to_dom(self.u8()));
                 let len = self.u32() as usize;
                 let mut out = budget.vec(len)?;
                 for _ in 0..len {
@@ -677,7 +738,10 @@ impl<'a> WireReader<'a> {
                     let v = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                     out.push((k, v));
                 }
-                intern(value::fun_sorted(out, dom, budget)?)?
+                match dom {
+                    Some(dom) => intern(value::fun_sorted(out, dom, budget)?)?,
+                    None => Value::insertion_function(out, budget)?,
+                }
             }
             TAG_INTERVAL => {
                 let lo = self.i64();
@@ -698,6 +762,17 @@ impl<'a> WireReader<'a> {
             }
             TAG_LAZY_OTHER => {
                 let lazy = match self.u8() {
+                    LAZY_ANY => Lazy::Any,
+                    LAZY_PERMS => {
+                        let known = self.u8() != 0;
+                        let base =
+                            self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        let p = LazySet::new(Lazy::Perms(base));
+                        if known {
+                            p.permutation_listing().expect("permutation listing").set();
+                        }
+                        return Ok(Value::Lazy(p));
+                    }
                     LAZY_NAT => Lazy::Nat,
                     LAZY_INT => Lazy::Int,
                     LAZY_STRINGS => Lazy::Strings,
@@ -733,9 +808,13 @@ impl<'a> WireReader<'a> {
                     LAZY_SEQ => {
                         Lazy::Seq(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?)
                     }
-                    LAZY_UNION => Lazy::Union(
-                        self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
-                    ),
+                    LAZY_UNION => {
+                        let known = self.u8() != 0;
+                        let s = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        // unions have object identity: pooling a fresh handle would retain
+                        // every decoded copy without ever finding an identical entry
+                        return Ok(Value::Lazy(LazySet::union(s, Listed::of(known))));
+                    }
                     LAZY_CUP => {
                         let listed = Listed::of(self.u8() != 0);
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
@@ -784,7 +863,19 @@ impl<'a> WireReader<'a> {
                                     .value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                                 Origin::Diff(a, b)
                             }
-                            _ => Origin::Enum,
+                            ORIG_ENUM => Origin::Enum,
+                            ORIG_LISTED_ENUM => {
+                                let Value::Set(sorted) = self
+                                    .value_with_refs(atoms, interner, budget, succ_vars, intern)?
+                                else {
+                                    unreachable!("literal listing must be a set")
+                                };
+                                return Ok(Value::Lazy(LazySet::listed_literal(
+                                    budget.items(xs)?,
+                                    sorted,
+                                )));
+                            }
+                            other => unreachable!("invalid origin tag {other}"),
                         };
                         Lazy::Unreduced(budget.items(xs)?, walk, origin)
                     }
@@ -842,6 +933,11 @@ impl<'a> WireReader<'a> {
         exact_dom: bool,
     ) -> Option<bool> {
         let tag = self.u8();
+        if matches!(tag, TAG_ORDERED_FUNCTION | TAG_ORDERED_RECORD)
+            || (exact_dom && v.normalization() == warpspec_value::Normalization::Insertion)
+        {
+            return None;
+        }
         match (tag, v) {
             (TAG_FALSE, Value::Bool(b)) => Some(!*b),
             (TAG_TRUE, Value::Bool(b)) => Some(*b),
@@ -880,6 +976,16 @@ impl<'a> WireReader<'a> {
                 }
                 Some(true)
             }
+            // empty records and sequences share a state key, but have distinct runtime classes
+            (TAG_SEQ, Value::Rec(fs, _)) if !exact_dom && fs.is_empty() => {
+                self.u8();
+                Some(self.u32() == 0)
+            }
+            (TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION, Value::Seq(xs, _))
+                if !exact_dom && xs.is_empty() =>
+            {
+                Some(self.u32() == 0)
+            }
             (TAG_SEQ, Value::Seq(xs, dom)) => {
                 let wdom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
@@ -893,8 +999,8 @@ impl<'a> WireReader<'a> {
                 }
                 Some(true)
             }
-            (TAG_REC | TAG_STRING_FUNCTION, Value::Rec(fs, form)) => {
-                if exact_dom && tag != record_tag(*form) {
+            (TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION, Value::Rec(fs, form)) => {
+                if exact_dom && tag != record_tag(v, *form) {
                     return Some(false);
                 }
                 let len = self.u32() as usize;
@@ -941,6 +1047,7 @@ impl<'a> WireReader<'a> {
                 }
                 _ => None,
             },
+            // lazy literals need the decoder to restore both written and listed order
             (TAG_HELD, _)
             | (TAG_LAZY_OTHER, _)
             | (TAG_INTERVAL, Value::Set(_))
@@ -1161,15 +1268,15 @@ fn skip_value(r: &mut WireReader<'_>) {
                 skip_value(r);
             }
         }
-        TAG_REC | TAG_STRING_FUNCTION => {
+        TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION | TAG_ORDERED_RECORD => {
             let len = r.u32() as usize;
             for _ in 0..len {
                 skip_atom(r);
                 skip_value(r);
             }
         }
-        TAG_FUN => {
-            r.pos += 1;
+        tag @ (TAG_FUN | TAG_ORDERED_FUNCTION) => {
+            r.pos += usize::from(tag == TAG_FUN);
             let len = r.u32() as usize;
             for _ in 0..len {
                 skip_value(r);
@@ -1185,8 +1292,12 @@ fn skip_value(r: &mut WireReader<'_>) {
             skip_value(r);
         }
         TAG_LAZY_OTHER => match r.u8() {
-            LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
-            LAZY_SUBSET | LAZY_SEQ | LAZY_UNION => skip_value(r),
+            LAZY_ANY | LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
+            LAZY_SUBSET | LAZY_SEQ => skip_value(r),
+            LAZY_UNION | LAZY_PERMS => {
+                r.u8();
+                skip_value(r);
+            }
             LAZY_CUP => {
                 let _ = r.u8();
                 skip_value(r);
@@ -1216,7 +1327,7 @@ fn skip_value(r: &mut WireReader<'_>) {
                     skip_value(r);
                 }
                 match r.u8() {
-                    ORIG_FILTER => skip_value(r),
+                    ORIG_FILTER | ORIG_LISTED_ENUM => skip_value(r),
                     ORIG_CAP | ORIG_DIFF => {
                         skip_value(r);
                         skip_value(r);
@@ -2175,7 +2286,9 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
                     }
             }
             Lazy::Held(xs, held) => value_holds_opaque(held) || xs.iter().any(value_holds_opaque),
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => value_holds_opaque(s),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
+                value_holds_opaque(s)
+            }
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 value_holds_opaque(a) || value_holds_opaque(b)
             }
@@ -2184,7 +2297,7 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
             Lazy::FailedFilter(s, passed, _) => {
                 value_holds_opaque(s) || passed.iter().any(value_holds_opaque)
             }
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         },
     }
 }
@@ -2212,7 +2325,9 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
                 Origin::Enum => xs.iter().any(value_holds_filter),
             },
             Lazy::Held(xs, held) => value_holds_filter(held) || xs.iter().any(value_holds_filter),
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => value_holds_filter(s),
+            Lazy::Perms(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => {
+                value_holds_filter(s)
+            }
             Lazy::FailedFilter(s, passed, _) => {
                 value_holds_filter(s) || passed.iter().any(value_holds_filter)
             }
@@ -2221,7 +2336,12 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_filter(s)),
             Lazy::Product(ss) => ss.iter().any(value_holds_filter),
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
+            Lazy::Any
+            | Lazy::Interval(..)
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Filter(_) => false,
         },
     }
 }
@@ -3518,6 +3638,149 @@ mod tests {
                 panic!("expected a lazy filter")
             };
             assert!(matches!(lazy.as_ref(), Lazy::FailedFilter(_, _, decoded) if decoded == &err));
+        }
+    }
+
+    #[test]
+    fn wire_equates_empty_records_and_sequences_without_losing_identity() {
+        let b = Budget::OUTSIDE_EVAL;
+        let i = Interner::default();
+        let record = Value::insertion_record(vec![], b).unwrap();
+        record.normalize_order().unwrap();
+        for dom in [Dom::Tuple, Dom::Interval, Dom::Listed, Dom::Unbuilt] {
+            let seq = Value::Seq(value::Items::empty(), dom);
+            for (a, c) in [(&record, &seq), (&seq, &record)] {
+                let mut buf = Vec::new();
+                encode_value(&mut buf, a, 0, &mut false);
+                buf.push(TAG_TRUE);
+                let cand = [c.clone(), Value::Bool(true)];
+                assert_eq!(a.hash64(), c.hash64());
+                assert!(wire_eq_state(&buf, &[], &cand, &[], &i, b).unwrap());
+                assert!(!wire_identical_state(&buf, &[], &cand, &[], &i, b).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn wire_round_trips_domain_and_iteration_order() {
+        let b = Budget::OUTSIDE_EVAL;
+        let i = Interner::default();
+        let atoms = [i.atom("a"), i.atom("b")];
+        let keys = |j: usize| Value::Str(atoms[j].clone());
+        let pairs = vec![(keys(0), Value::Int(1)), (keys(1), Value::Int(2))];
+        let listed = value::fun_sorted(pairs.clone(), Dom::Listed, b).unwrap();
+        let unbuilt = value::fun_sorted(pairs, Dom::Unbuilt, b).unwrap();
+        let record = Value::insertion_record(
+            vec![
+                (atoms[1].clone(), Value::Int(2)),
+                (atoms[0].clone(), Value::Int(1)),
+            ],
+            b,
+        )
+        .unwrap();
+        let strings =
+            Value::insertion_function(vec![(keys(1), Value::Int(2)), (keys(0), Value::Int(1))], b)
+                .unwrap();
+        let ints = |n| {
+            Value::insertion_function(
+                vec![
+                    (Value::Int(n), Value::Int(2)),
+                    (Value::Int(1), Value::Int(1)),
+                ],
+                b,
+            )
+            .unwrap()
+        };
+        for f in [unbuilt, strings, record, ints(2), ints(4), listed.clone()] {
+            let mut buf = Vec::new();
+            let mut fresh = false;
+            encode_value(&mut buf, &f, atoms.len(), &mut fresh);
+            assert!(!fresh);
+            let d = decode_value(&buf, &atoms, &i, b).unwrap();
+            assert_eq!(d.domain_form(), f.domain_form());
+            assert_eq!(d.snapshot(b).unwrap(), f.snapshot(b).unwrap());
+            assert!(d.identical(&f));
+            let cand = std::slice::from_ref(&listed);
+            assert_eq!(
+                wire_eq_state(&buf, &[], cand, &atoms, &i, b).unwrap(),
+                f == listed
+            );
+            assert_eq!(
+                wire_identical_state(&buf, &[], cand, &atoms, &i, b).unwrap(),
+                f.identical(&listed)
+            );
+            buf.push(TAG_TRUE);
+            let mut r = WireReader::new(&buf);
+            skip_value(&mut r);
+            assert_eq!(r.u8(), TAG_TRUE);
+        }
+    }
+
+    #[test]
+    fn wire_preserves_the_literal_listing_and_structural_key() {
+        let b = Budget::OUTSIDE_EVAL;
+        let i = Interner::with_order(["m1", "m2"].map(String::from));
+        let atoms = [i.atom("m1"), i.atom("m2")];
+        let m = Value::Model(atoms[1].clone());
+        let s = Value::enumeration(
+            vec![
+                Value::Lazy(Lazy::Subset(Value::Lazy(Lazy::Nat.into())).into()),
+                Value::Model(atoms[0].clone()),
+                m.clone(),
+                m.clone(),
+            ],
+            b,
+        )
+        .unwrap();
+        for listed in [false, true] {
+            if listed {
+                assert_eq!(s.members(b).unwrap().len(), 3);
+            }
+            let mut buf = Vec::new();
+            let mut fresh = false;
+            encode_value(&mut buf, &s, atoms.len(), &mut fresh);
+            assert!(!fresh);
+            let copy = decode_value(&buf, &atoms, &i, b).unwrap();
+            assert_eq!(copy.normalization(), s.normalization());
+            assert_eq!(copy.hash64(), s.hash64());
+            assert!(wire_eq_state(&buf, &[], std::slice::from_ref(&s), &atoms, &i, b).unwrap());
+            if listed {
+                assert!(value::member(&m, &copy, b).unwrap());
+            } else {
+                assert!(value::member(&m, &copy, b).is_err());
+            }
+            buf.push(TAG_TRUE);
+            let mut reader = WireReader::new(&buf);
+            skip_value(&mut reader);
+            assert_eq!(reader.u8(), TAG_TRUE);
+        }
+    }
+
+    #[test]
+    fn wire_preserves_symbolic_sets_and_union_listing() {
+        for known in [false, true] {
+            let permutations = LazySet::new(Lazy::Perms(Value::Lazy(Lazy::Any.into())));
+            if known {
+                permutations.permutation_listing().unwrap().set();
+            }
+            let v = Value::Lazy(LazySet::union(Value::Lazy(permutations), Listed::of(known)));
+            let mut buf = Vec::new();
+            let mut fresh = false;
+            encode_value(&mut buf, &v, 0, &mut fresh);
+            assert!(!fresh);
+            let decoded =
+                decode_value(&buf, &[], &Interner::default(), Budget::OUTSIDE_EVAL).unwrap();
+            assert_eq!(decoded, v);
+            let Value::Lazy(l) = decoded else { panic!() };
+            assert_eq!(l.union_listing().unwrap().known(), known);
+            let Lazy::Union(Value::Lazy(p)) = &*l else {
+                panic!()
+            };
+            assert_eq!(p.permutation_listing().unwrap().known(), known);
+            buf.push(TAG_TRUE);
+            let mut reader = WireReader::new(&buf);
+            skip_value(&mut reader);
+            assert_eq!(reader.u8(), TAG_TRUE);
         }
     }
 

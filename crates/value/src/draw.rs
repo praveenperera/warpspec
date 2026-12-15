@@ -146,6 +146,8 @@ enum Key {
     Product(Vec<Key>),
     Subset(Box<Key>),
     Functions(Box<(Key, Key)>),
+    Any,
+    Permutations(Box<Key>),
     Records(Vec<(String, Key)>),
 }
 
@@ -187,6 +189,8 @@ impl Key {
                 return Err(Fault::unsupported("opaque function in a startup draw"));
             }
             Value::Lazy(l) => match &**l {
+                Lazy::Any => Self::Any,
+                Lazy::Perms(s) => Self::Permutations(Box::new(key(s)?)),
                 Lazy::Interval(a, b) if a > b => Self::Set(Vec::new()),
                 Lazy::Interval(a, b) => Self::Interval(*a, *b),
                 Lazy::Nat => Self::Nat,

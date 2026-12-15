@@ -1675,6 +1675,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "warpspec-intern",
+ "warpspec-modules",
  "warpspec-sema",
 ]
 
