@@ -295,10 +295,24 @@ impl Value {
 
     /// Normalize the shared function domain or raise its deferred comparison fault
     pub fn normalize_order(&self) -> R<()> {
+        self.normalize_keys()?;
+        self.mark_normalized();
+        Ok(())
+    }
+
+    // comparing keys while sorting a domain also normalizes the keys themselves
+    pub(crate) fn normalize_keys(&self) -> R<()> {
         if let Some(f) = self.sort_fault() {
             return Err(f.to_fault());
         }
-        self.mark_normalized();
+        if let Self::Fun(kv, _) = self
+            && kv.len() > 1
+            && kv.0.insertion_order().is_some()
+        {
+            for (key, _) in kv.snapshot_iter() {
+                key.normalize_order()?;
+            }
+        }
         Ok(())
     }
 

@@ -254,6 +254,7 @@ pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
         .to_fcn_rcd(b)?
         .ok_or_else(|| module_argument("BagToSet", "a function with a finite domain", bag, b))?;
     if bag.normalization() == Normalization::Insertion {
+        bag.normalize_keys()?;
         let entries = bag.graph(b)?.expect("converted function has a graph");
         return Ok(Value::set_sorted(
             b.items_from(entries.len(), entries.into_iter().map(|(k, _)| k))?,

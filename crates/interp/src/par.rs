@@ -220,6 +220,7 @@ const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
 const ORIG_DIFF: u8 = 2;
 const ORIG_ENUM: u8 = 3;
+const ORIG_LISTED_ENUM: u8 = 4;
 
 #[inline]
 fn dom_to_u8(d: Dom) -> u8 {
@@ -467,7 +468,18 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                                 encode_value(buf, a, base_ranked, fresh);
                                 encode_value(buf, b, base_ranked, fresh);
                             }
-                            Origin::Enum => buf.push(ORIG_ENUM),
+                            Origin::Enum => match l.sorted_literal() {
+                                None => buf.push(ORIG_ENUM),
+                                Some(sorted) => {
+                                    buf.push(ORIG_LISTED_ENUM);
+                                    encode_value(
+                                        buf,
+                                        &Value::Set(sorted.clone()),
+                                        base_ranked,
+                                        fresh,
+                                    );
+                                }
+                            },
                         }
                     }
                     Lazy::FailedFilter(base, passed, err) => {
@@ -841,7 +853,19 @@ impl<'a> WireReader<'a> {
                                     .value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                                 Origin::Diff(a, b)
                             }
-                            _ => Origin::Enum,
+                            ORIG_ENUM => Origin::Enum,
+                            ORIG_LISTED_ENUM => {
+                                let Value::Set(sorted) = self
+                                    .value_with_refs(atoms, interner, budget, succ_vars, intern)?
+                                else {
+                                    unreachable!("literal listing must be a set")
+                                };
+                                return Ok(Value::Lazy(LazySet::listed_literal(
+                                    budget.items(xs)?,
+                                    sorted,
+                                )));
+                            }
+                            other => unreachable!("invalid origin tag {other}"),
                         };
                         Lazy::Unreduced(budget.items(xs)?, walk, origin)
                     }
@@ -1013,6 +1037,7 @@ impl<'a> WireReader<'a> {
                 }
                 _ => None,
             },
+            // lazy literals need the decoder to restore both written and listed order
             (TAG_HELD, _)
             | (TAG_LAZY_OTHER, _)
             | (TAG_INTERVAL, Value::Set(_))
@@ -1292,7 +1317,7 @@ fn skip_value(r: &mut WireReader<'_>) {
                     skip_value(r);
                 }
                 match r.u8() {
-                    ORIG_FILTER => skip_value(r),
+                    ORIG_FILTER | ORIG_LISTED_ENUM => skip_value(r),
                     ORIG_CAP | ORIG_DIFF => {
                         skip_value(r);
                         skip_value(r);
@@ -3678,6 +3703,46 @@ mod tests {
             let mut r = WireReader::new(&buf);
             skip_value(&mut r);
             assert_eq!(r.u8(), TAG_TRUE);
+        }
+    }
+
+    #[test]
+    fn wire_preserves_the_literal_listing_and_structural_key() {
+        let b = Budget::OUTSIDE_EVAL;
+        let i = Interner::with_order(["m1", "m2"].map(String::from));
+        let atoms = [i.atom("m1"), i.atom("m2")];
+        let m = Value::Model(atoms[1].clone());
+        let s = Value::enumeration(
+            vec![
+                Value::Lazy(Lazy::Subset(Value::Lazy(Lazy::Nat.into())).into()),
+                Value::Model(atoms[0].clone()),
+                m.clone(),
+                m.clone(),
+            ],
+            b,
+        )
+        .unwrap();
+        for listed in [false, true] {
+            if listed {
+                assert_eq!(s.members(b).unwrap().len(), 3);
+            }
+            let mut buf = Vec::new();
+            let mut fresh = false;
+            encode_value(&mut buf, &s, atoms.len(), &mut fresh);
+            assert!(!fresh);
+            let copy = decode_value(&buf, &atoms, &i, b).unwrap();
+            assert_eq!(copy.normalization(), s.normalization());
+            assert_eq!(copy.hash64(), s.hash64());
+            assert!(wire_eq_state(&buf, &[], std::slice::from_ref(&s), &atoms, &i, b).unwrap());
+            if listed {
+                assert!(value::member(&m, &copy, b).unwrap());
+            } else {
+                assert!(value::member(&m, &copy, b).is_err());
+            }
+            buf.push(TAG_TRUE);
+            let mut reader = WireReader::new(&buf);
+            skip_value(&mut reader);
+            assert_eq!(reader.u8(), TAG_TRUE);
         }
     }
 

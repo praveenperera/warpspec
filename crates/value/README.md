@@ -89,7 +89,8 @@ one side of a comparison forces a lazy function. Cardinality forces any
 comparison that a set literal deferred.
 
 A literal stays in written order when a comparison can fail in one
-direction. Membership scans that order until a successful listing
+direction or change a member's iteration order. Membership scans that order until a successful listing
 shares the sorted members with all references to the same literal.
-Fingerprinting also forces the members themselves. BagToSet checks
-deferred key errors without changing the bag's iteration order.
+Worker messages preserve both orders. Fingerprinting also forces the
+members themselves. BagToSet checks deferred key errors and normalizes
+keys it compares without changing the bag's iteration order.

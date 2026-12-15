@@ -187,6 +187,11 @@ impl<'a> Budget<'a> {
     fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
             Comparison::Tlc => v.normalize_order(),
+            Comparison::LiteralProbe if v.normalization() == crate::Normalization::Insertion => {
+                Err(Fault::maybe_eval(
+                    "comparing a function would normalize its domain",
+                ))
+            }
             Comparison::Storage | Comparison::LiteralProbe => {
                 v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault()))
             }
@@ -735,11 +740,21 @@ impl LazySet {
         }
     }
 
-    pub(crate) fn sorted_literal(&self) -> Option<&Items<Value>> {
+    /// The cached listing of a literal, distinct from its written order
+    pub fn sorted_literal(&self) -> Option<&Items<Value>> {
         match &self.0.listing {
             ListingState::Literal(items) => items.get(),
             _ => None,
         }
+    }
+
+    /// Restore a worker's literal without repeating comparisons or changing its structural key
+    pub fn listed_literal(written: Items<Value>, sorted: Items<Value>) -> Self {
+        Self::with_source(
+            Lazy::Unreduced(written, Walk::Elements, Origin::Enum),
+            SetSource::Expression,
+            ListingState::Literal(Rc::new(OnceCell::from(sorted))),
+        )
     }
 
     fn normalize_literal(&self, xs: &Items<Value>, budget: Budget<'_>) -> R<Items<Value>> {
@@ -1058,7 +1073,7 @@ impl Value {
         Value::Lazy(LazySet::new(Lazy::Unreduced(xs, walk, origin)))
     }
 
-    /// Keep literal order until forced if either comparison direction can fail
+    /// Keep literal order when comparing members can fail or normalize a shared value
     pub fn enumeration(mut xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
         let storage = budget.for_storage();
         for x in &mut xs {
@@ -1067,6 +1082,12 @@ impl Value {
         }
         if xs.len() < 2 {
             return Ok(Self::Set(budget.items(xs)?));
+        }
+        if xs
+            .iter()
+            .any(|x| x.normalization() == crate::Normalization::Insertion)
+        {
+            return Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum));
         }
         let mut sorted = budget.vec_of(&xs)?;
         let probe_budget = Budget {
@@ -1849,7 +1870,8 @@ impl Value {
     /// `DOMAIN` prints, which keys a function raises on, and which set a member is tested
     /// against
     pub fn identical(&self, other: &Value) -> bool {
-        if self.insertion_order() != other.insertion_order()
+        if self.normalization() != other.normalization()
+            || self.insertion_order() != other.insertion_order()
             || self.domain_form() != other.domain_form()
         {
             return false;
@@ -4070,10 +4092,13 @@ fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fa
             .iter()
             .find_map(|(k, x)| sort_failure(k, budget).or_else(|| sort_failure(x, budget))),
         Value::Lazy(l) => match &**l {
-            Lazy::Unreduced(xs, _, Origin::Enum) => xs
-                .iter()
-                .find_map(|x| sort_failure(x, budget))
-                .or_else(|| l.normalize_literal(xs, budget).err().map(|f| (l, f))),
+            Lazy::Unreduced(xs, _, Origin::Enum) => {
+                xs.iter().find_map(|x| sort_failure(x, budget)).or_else(|| {
+                    l.normalize_literal(xs, budget.for_storage())
+                        .err()
+                        .map(|f| (l, f))
+                })
+            }
             Lazy::Union(s) => sort_failure(s, budget),
             Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
                 xs.iter().find_map(|x| sort_failure(x, budget))

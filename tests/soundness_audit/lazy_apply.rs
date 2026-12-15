@@ -1352,3 +1352,40 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
         },
     );
 }
+
+#[test]
+fn workers_keep_normalized_literals_inside_deferred_differences() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS m1, m2
+VARIABLES id, step, x
+Init == id \in 1..64 /\ step = 0 /\ x = {}
+Next ==
+  \/ step = 0 /\ \E S \in {{SUBSET Nat, m1, m2}} :
+        Cardinality(S) = 3 /\ x' = ((UNION (SUBSET {m2})) \ S) /\ step' = 1 /\ id' = id
+  \/ step = 1 /\ ~(m2 \in x) /\ x' = {} /\ step' = 2 /\ id' = id
+====
+",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n",
+    );
+    for threads in ["1", "4"] {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            threads,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{threads}: {v}");
+        assert_eq!(counts(&v), (192, 192, 3));
+    }
+}

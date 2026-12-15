@@ -496,6 +496,7 @@ impl Bitwise {
 
 /// Functions!IsInjective compares the images, including fields of record sets
 pub fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
+    let index_order = matches!(v, Value::Seq(_, Dom::Tuple | Dom::Interval));
     let function = v.to_fcn_rcd(budget)?;
     let values: Vec<&Value> = match function.as_ref().unwrap_or(v) {
         Value::Seq(xs, _) => xs.iter().collect(),
@@ -515,8 +516,8 @@ pub fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
             )));
         }
     };
-    // every pair is compared, even past a duplicate: TLC's Java visits the values in its own
-    // order, so an incomparable pair anywhere may fail there before any duplicate is found
+    // Functions uses index order for tuples and one-based intervals. Other conversions
+    // can sort a copy first, so a comparison fault may be unreachable in Java
     let mut injective = true;
     for (i, a) in values.iter().enumerate() {
         for b in &values[i + 1..] {
@@ -524,11 +525,13 @@ pub fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
             // deadline and cancellation
             budget.tick()?;
             match eq(a, b, budget) {
+                Ok(true) if index_order => return Ok(false),
                 Ok(true) => injective = false,
                 Ok(false) => {}
-                Err(Fault::Eval(m)) => {
+                Err(e) if !index_order && e.is_tlc_error() => {
                     return Err(Fault::unsupported(format!(
-                        "Functions!IsInjective over values TLC's Java may compare in another order: {m}"
+                        "Functions!IsInjective over values TLC's Java may compare in another order: {}",
+                        e.message()
                     )));
                 }
                 Err(e) => return Err(e),

@@ -378,6 +378,8 @@ fn any_and_permutations_do_not_require_enumeration() {
     assert_eq!(
         small.force(B).unwrap(),
         set(vec![graph(&[(1, 1), (2, 2)]), graph(&[(1, 2), (2, 1)])])
+            .force(B)
+            .unwrap()
     );
 }
 
@@ -704,6 +706,12 @@ use warpspec_value::{LazyEval, LazyFilterId, LazyFunId, R};
 struct Functions(Vec<Value>);
 impl LazyEval for Functions {
     fn fun_materialize(&self, id: LazyFunId) -> R<Value> {
+        if id.0 == 5 {
+            return Err(Fault::Arithmetic(
+                warpspec_value::ArithmeticFault::DivisionByZero,
+                "division by zero".into(),
+            ));
+        }
         if id.0 == 4 {
             warpspec_value::tlc_size(&self.fun_domain(id)?, B)?;
         }
@@ -1960,5 +1968,91 @@ fn file_operators_check_tuple_domains_before_materialization() {
             fault.message(),
             r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable."
         );
+    }
+}
+
+#[test]
+fn membership_stops_before_normalizing_a_later_record() {
+    let i = Interner::with_order(["a", "b"].map(String::from));
+    let r1 = formats::json_file_value(r#"{"b":1,"a":2}"#, "r1", &i, B).unwrap();
+    let r2 = formats::json_file_value(r#"{"b":9,"a":8}"#, "r2", &i, B).unwrap();
+    let s = set(vec![r1.clone(), r2.clone()]);
+    assert!(warpspec_value::unsorted_error(&s, B).is_none());
+    assert_eq!(s.normalization(), Normalization::Insertion);
+    assert_eq!(r1.normalization(), Normalization::Insertion);
+    for _ in 0..2 {
+        assert!(member(&r1, &s, B).unwrap());
+        assert_eq!(r1.to_tla_string(B).unwrap(), "[a |-> 2, b |-> 1]");
+        assert_eq!(r2.to_tla_string(B).unwrap(), "[b |-> 9, a |-> 8]");
+    }
+    assert_eq!(stdlib::cardinality(&s, B).unwrap(), Int(2));
+    assert_eq!(r2.normalization(), Normalization::Normalized);
+}
+
+#[test]
+fn domain_comparison_normalizes_record_keys_only_when_they_are_compared() {
+    let i = Interner::with_order(["a", "b"].map(String::from));
+    for many in [false, true] {
+        for op in ["CSVWrite", "DOMAIN", "BagToSet"] {
+            let r = formats::json_file_value(r#"{"b":1,"a":2}"#, "r1", &i, B).unwrap();
+            let mut entries = vec![(r.clone(), Int(0))];
+            if many {
+                entries.push((
+                    formats::json_file_value(r#"{"a":9,"b":9}"#, "r2", &i, B).unwrap(),
+                    Int(1),
+                ));
+            }
+            let f = Value::insertion_function(entries, B).unwrap();
+            assert_eq!(r.normalization(), Normalization::Insertion);
+            match op {
+                "CSVWrite" => {
+                    let csv = formats::csv_write("%s", &tuple(vec![f.clone()]), B).unwrap();
+                    let expected = if many {
+                        "([a |-> 2, b |-> 1] :> 0 @@ [a |-> 9, b |-> 9] :> 1)"
+                    } else {
+                        "([b |-> 1, a |-> 2] :> 0)"
+                    };
+                    assert_eq!(csv, format!("{expected}{NEWLINE}"));
+                }
+                "DOMAIN" => {
+                    f.domain(B).unwrap();
+                }
+                _ => {
+                    bags::bag_to_set(&f, B).unwrap();
+                    if many {
+                        assert_eq!(f.normalization(), Normalization::Insertion);
+                    }
+                }
+            }
+            let expected = if many {
+                "[a |-> 2, b |-> 1]"
+            } else {
+                "[b |-> 1, a |-> 2]"
+            };
+            assert_eq!(r.to_tla_string(B).unwrap(), expected, "{op}");
+        }
+    }
+}
+
+#[test]
+fn injectivity_stops_at_the_first_duplicate_before_an_arithmetic_fault() {
+    let functions = Functions(vec![tuple(vec![Int(0)])]);
+    let b = B.with_eval(&functions);
+    let good = Value::LazyFun(LazyFunId(0));
+    let bad = Value::LazyFun(LazyFunId(5));
+    for dom in [Dom::Tuple, Dom::Interval] {
+        let v = Value::Seq(
+            Items::small(vec![good.clone(), good.clone(), bad.clone()]),
+            dom,
+        );
+        assert!(!stdlib::is_injective(&v, b).unwrap());
+        let v = Value::Seq(
+            Items::small(vec![good.clone(), bad.clone(), good.clone()]),
+            dom,
+        );
+        assert!(matches!(
+            stdlib::is_injective(&v, b),
+            Err(Fault::Arithmetic(..))
+        ));
     }
 }
