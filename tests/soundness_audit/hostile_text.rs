@@ -1301,12 +1301,21 @@ Next == UNCHANGED x
 #[test]
 #[cfg(unix)]
 fn compiled_arenas_cannot_drop_environment_ranks() {
+    for call in [
+        "ASSUME atoi(\"1\") = 1\nInit == ",
+        "Init == atoi(\"1\") = 1 /\\ ",
+    ] {
+        check_arena_order(call);
+    }
+}
+
+#[cfg(unix)]
+fn check_arena_order(call: &str) {
     let dir = tempdir().unwrap();
     let tla = r#"---- MODULE M ----
 EXTENDS Naturals, TLC, Sequences, IOUtils
 VARIABLE x, n
-ASSUME atoi("1") = 1
-Init == x = {"AKEY" \o "_30"} /\ n = 0
+CALL x = {"AKEY" \o "_30"} /\ n = 0
 Next == n < 2 /\ n' = n + 1 /\ x' = IF n = 0 THEN x \cup {"ZKEY" \o "_131"} ELSE {x}
 Inv == (n # 1) \/ ((CHOOSE s \in x : TRUE) = ("ZKEY" \o "_131"))
 ====
@@ -1314,7 +1323,7 @@ Inv == (n # 1) \/ ((CHOOSE s \in x : TRUE) = ("ZKEY" \o "_131"))
     let (spec, cfg) = write_spec(
         dir.path(),
         "M",
-        tla,
+        &tla.replace("CALL", call),
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
     for b in BACKENDS.into_iter().chain(["interp"]) {
@@ -1347,5 +1356,203 @@ Inv == (n # 1) \/ ((CHOOSE s \in x : TRUE) = ("ZKEY" \o "_131"))
                 "{b}: {v}"
             );
         }
+    }
+}
+
+/// TLC displays the alias on an initial error but saves the original state.
+/// Later violations dump the alias with each record's observed field order
+#[test]
+fn alias_dumps_keep_the_record_order_seen_by_tlc() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("r.json"), r#"{"0":1,"a b":2,"":3}"#).unwrap();
+    let cases = [
+        (
+            "Initial",
+            r#"EXTENDS Naturals
+VARIABLE x
+Init == x = [zeta |-> 1, alpha |-> 2]
+Next == UNCHANGED x
+Inv == x.zeta = 99
+Show == [rec |-> x, other |-> [zeta |-> 1, alpha |-> 2]]"#,
+            r#"[[1,{"x":{"zeta":1,"alpha":2}}]]"#,
+        ),
+        (
+            "Later",
+            r#"EXTENDS Naturals
+VARIABLE x
+Init == x = [zeta |-> 1, alpha |-> 2]
+Next == x' = [x EXCEPT !.zeta = 2]
+Inv == x.zeta = 1
+Show == [rec |-> x, other |-> [zeta |-> 1, alpha |-> 2]]"#,
+            concat!(
+                r#"[[1,{"rec":{"zeta":1,"alpha":2},"other":{"zeta":1,"alpha":2}}],"#,
+                r#"[2,{"rec":{"zeta":2,"alpha":2},"other":{"zeta":1,"alpha":2}}]]"#
+            ),
+        ),
+        (
+            "External",
+            r#"EXTENDS Naturals, Json
+VARIABLES x, y
+Init == x = JsonDeserialize("r.json") /\ y = 0
+Next == y = 0 /\ y' = 1 /\ x' = [x EXCEPT !["0"] = 9]
+Inv == y = 0
+Show == [rec |-> x, step |-> y]"#,
+            r#"[[1,{"rec":{"0":1,"a b":2,"":3},"step":0}],[2,{"rec":{"0":9,"a b":2,"":3},"step":1}]]"#,
+        ),
+    ];
+
+    for (name, body, expected) in cases {
+        let tla = format!("---- MODULE M ----\n{body}\n====\n");
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Show\n",
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let dest = dir.path().join(format!("{name}-{b}.json"));
+            let out = crate::harness::warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--no-cache",
+                "--json",
+                "--dump-trace-json",
+                arg(&dest),
+            ])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+            let v = json(&out);
+            if name == "External" && matches!(b, "jit" | "rustc") {
+                assert_record_refusal(b, out.status.code(), &v);
+                assert!(!dest.exists());
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv");
+            assert_eq!(
+                v["trace"].as_array().unwrap().len(),
+                if name == "Initial" { 1 } else { 2 }
+            );
+            if name != "External" {
+                for field in ["rec", "other"] {
+                    assert_eq!(
+                        v["trace"][0]["vars"][field].to_string(),
+                        r#"{"zeta":1,"alpha":2}"#
+                    );
+                }
+            }
+            let dump: Value = serde_json::from_slice(&std::fs::read(dest).unwrap()).unwrap();
+            assert_eq!(
+                dump["counterexample"]["state"].to_string(),
+                expected,
+                "{b}: {dump}"
+            );
+        }
+    }
+}
+
+/// A string made during Init can already have a rank from the first IOUtils call.
+/// Even without IOUtils, TLC orders fresh function keys by creation time
+#[test]
+#[cfg(unix)]
+fn search_time_string_order_is_not_lexical() {
+    let dir = tempdir().unwrap();
+    for (i, (init, value)) in [
+        (
+            r#"atoi("1") = 1 /\ x = {"A" \o "1", "Z" \o "1"}"#,
+            r#"{"Z1", "A1"}"#,
+        ),
+        (r#"x = {IOEnv.Z_KEY, "A" \o "1"}"#, r#"{"Z_VAL", "A1"}"#),
+        (
+            r#"atoi("1") = 1 /\ x = ("A" \o "1" :> 1 @@ "Z" \o "1" :> 2)"#,
+            r#"[Z1 |-> 2, A1 |-> 1]"#,
+        ),
+        (
+            r#"x = ("Z" \o "1" :> 1 @@ "A" \o "1" :> 2)"#,
+            r#"[Z1 |-> 1, A1 |-> 2]"#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Sequences, IOUtils\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nInv == x # x\n====\n"
+        );
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let out = crate::harness::warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--no-cache",
+                "--json",
+            ])
+            .env_clear()
+            .env("Z1", "val")
+            .env("Z_KEY", "Z_VAL")
+            .output()
+            .unwrap();
+            let v = json(&out);
+            if matches!(b, "jit" | "rustc") && out.status.code() == Some(1) {
+                assert_record_refusal(b, out.status.code(), &v);
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(12), "{i} {b}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1);
+            assert_eq!(v["trace"][0]["tla"]["x"], value, "{i} {b}: {v}");
+        }
+    }
+}
+
+/// TLC counts the empty record and the empty tuple once. Neither tier may
+/// return a violation by counting their different representations separately
+#[test]
+fn empty_json_records_stop_before_an_unequal_comparison() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("empty.json"), "{}").unwrap();
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, FiniteSets, Json
+VARIABLE x
+R == JsonDeserialize("empty.json")
+Init == x = 0
+Next == UNCHANGED x
+Inv == (x = 0) => Cardinality({R, <<>>}) = 1
+====
+"#;
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let out = crate::harness::warpspec(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--no-cache",
+            "--json",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+        assert_record_refusal(b, out.status.code(), &json(&out));
     }
 }

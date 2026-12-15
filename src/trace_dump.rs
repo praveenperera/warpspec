@@ -284,7 +284,22 @@ fn counterexample(draft: &Draft, verdict: &Verdict) -> Option<Trace> {
         Verdict::Violated { .. } | Verdict::Deadlock | Verdict::PropertyViolated { .. } => {
             match &draft.lasso_trace {
                 Some(l) => Trace::lasso(l),
-                None => draft.trace.as_ref().and_then(Trace::safety),
+                None => {
+                    let trace = draft.trace.as_ref()?;
+                    // DoInitFunctor prints evalAlias(state) but saves the
+                    // original errState for the counterexample
+                    if draft.simulation.is_none()
+                        && !matches!(verdict, Verdict::Deadlock)
+                        && let [step] = trace.as_array()?.as_slice()
+                        && let Some(raw) = step.get("unaliased")
+                    {
+                        return Some(Trace {
+                            states: vec![state_fields(step, raw)?],
+                            steps: Vec::new(),
+                        });
+                    }
+                    Trace::safety(trace)
+                }
             }
         }
         _ => None,
@@ -469,20 +484,23 @@ impl Trace {
 
 /// A trace state's number, variables and the action that reached it
 fn state(v: &Value) -> Option<(State, StepAction)> {
-    let vars = v
+    let action = v.get("action").and_then(Value::as_str).unwrap_or_default();
+    let call = v.get("call").and_then(Value::as_str);
+    Some((state_fields(v, v)?, StepAction::named(action, call)))
+}
+
+fn state_fields(step: &Value, fields: &Value) -> Option<State> {
+    let vars = fields
         .get("tla")?
         .as_object()?
         .iter()
         .map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
         .collect::<Option<_>>()?;
-    let s = State {
-        n: v.get("state")?.as_u64()?,
+    Some(State {
+        n: step.get("state")?.as_u64()?,
         vars,
-        values: v.get("vars").and_then(Value::as_object).cloned(),
-    };
-    let action = v.get("action").and_then(Value::as_str).unwrap_or_default();
-    let call = v.get("call").and_then(Value::as_str);
-    Some((s, StepAction::named(action, call)))
+        values: fields.get("vars").and_then(Value::as_object).cloned(),
+    })
 }
 
 /// Where the spec defines an action: its body, as TLC locates a step's action
@@ -803,6 +821,12 @@ fn state_value(text: &str, value: Option<&Value>) -> Result<Value, String> {
         }
     }
     if unquoted_key(value) {
+        // a quoted string can contain :> inside an ordinary sequence of
+        // pairs. Only use the original object if the entire shape agrees
+        let parsed = parse_with_fields(text, Some(value))?;
+        if tlc_json(&parsed) == *value {
+            return Ok(value.clone());
+        }
         return Err("a trace value that needs parsing and contains non-identifier keys".into());
     }
     parse_value(text).map(|v| tlc_json(&v))
@@ -1122,7 +1146,15 @@ impl ValueParser<'_> {
                 let k = self.value(None)?;
                 let text = one_line(&self.text[start..self.i]);
                 self.expect(":>")?;
-                pairs.push((text, k, self.value(None)?));
+                let range = known.and_then(|v| match v {
+                    Value::Object(fs) => fs.get(match &k {
+                        Tv::Str(s) => s,
+                        _ => &text,
+                    }),
+                    Value::Array(xs) => xs.get(pairs.len())?.get(1),
+                    _ => None,
+                });
+                pairs.push((text, k, self.value(range)?));
                 if self.eat(")") {
                     return Ok(Tv::Fun(pairs));
                 }
@@ -1290,6 +1322,20 @@ mod tests {
             assert!(state_value(&format!("<<{s}>>"), Some(&value)).is_err());
             assert_eq!(state_value(&format!("<<{s:?}>>"), Some(&value)), Ok(value));
         }
+    }
+
+    #[test]
+    fn function_ranges_and_quoted_arrows_keep_structured_fields() {
+        let function = json!({"0":{"a b":"hello world"}});
+        assert_eq!(
+            state_value(r#"("0" :> [a b |-> "hello world"])"#, Some(&function)),
+            Ok(function)
+        );
+        let record = json!({"a b":[["x :> y",1]]});
+        assert_eq!(
+            state_value(r#"[a b |-> <<<<"x :> y", 1>>>>]"#, Some(&record)),
+            Ok(record)
+        );
     }
 
     #[test]

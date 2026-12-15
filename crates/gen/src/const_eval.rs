@@ -887,7 +887,7 @@ impl EffectBuiltins {
     pub(crate) fn load_environment(&self) -> R<()> {
         let mut b = self.0.borrow_mut();
         b.java_effect(JavaOverride::IoEnv)?;
-        b.startup_environment()?;
+        b.load_environment(crate::cv::MadeAt::Startup)?;
         Ok(())
     }
 
@@ -3298,15 +3298,21 @@ impl Builtins {
         Ok(CV::Str(v))
     }
 
-    /// A call made once during startup reserves the environment's string ranks
+    /// IOUtils interns its environment on first use. A search-time call can
+    /// interleave those names with strings made earlier on the same path
     pub(crate) fn enter_io_utils(&mut self) -> R<()> {
-        if self.made_at() == Some(crate::cv::MadeAt::Startup) {
-            self.startup_environment()?;
+        if self.env.is_none() {
+            use crate::cv::MadeAt;
+            if let Some(at @ (MadeAt::Startup | MadeAt::Trace)) = self.made_at() {
+                self.load_environment(at)?;
+            } else {
+                self.order.unknown_environment();
+            }
         }
         Ok(())
     }
 
-    fn startup_environment(&mut self) -> R<&BTreeMap<String, String>> {
+    fn load_environment(&mut self, at: crate::cv::MadeAt) -> R<&BTreeMap<String, String>> {
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
         if let Some(ref vars) = self.env {
             return Ok(vars);
@@ -3317,17 +3323,14 @@ impl Builtins {
             return Ok(self.environment_map());
         };
         for (key, value) in &entries {
-            self.order.intern_environment(key)?;
-            self.order.intern_environment(value)?;
+            self.order.intern_environment(key, at)?;
+            self.order.intern_environment(value, at)?;
         }
         Ok(self.env.insert(entries.into_iter().collect()))
     }
 
     fn env(&mut self) -> R<&BTreeMap<String, String>> {
-        // a projection can run before the startup walk reaches IOEnv itself
-        if self.made_at() == Some(crate::cv::MadeAt::Startup) {
-            return self.startup_environment();
-        }
+        self.enter_io_utils()?;
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
         Ok(self.environment_map())
     }
@@ -6089,6 +6092,9 @@ fn from_json(j: &serde_json::Value, mode: RecordMode<'_>) -> R<CV> {
     };
     Ok(match j {
         J::Array(xs) => CV::Tup(xs.iter().map(|x| from_json(x, mode)).collect::<R<_>>()?),
+        J::Object(m) if m.is_empty() => {
+            return Err("an empty JSON object that TLC prints unlike <<>>".into());
+        }
         J::Object(m) => {
             return CV::input_record(
                 m.iter()

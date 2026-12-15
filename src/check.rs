@@ -1356,7 +1356,7 @@ fn after_search(
             .map_err(|r| refused(r.error))?;
     }
     let Some(plan) = result? else { return Ok(()) };
-    // the dumps hold the states as they print, through the ALIAS; a trace the check hides is
+    // an initial violation keeps its original state, later steps use ALIAS. A hidden trace is
     // dumped nowhere, the POSTCONDITIONs' place for the dumps included
     let dumps = pending.insert(match ctx.hide_trace {
         true => Vec::new(),

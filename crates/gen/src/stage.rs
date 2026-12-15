@@ -5777,12 +5777,19 @@ impl TlcOrder {
         self.inner.intern(s, at).map_err(Into::into)
     }
 
-    pub(crate) fn intern_environment(&self, s: &str) -> R<()> {
-        self.inner.intern_environment(s).map_err(Into::into)
+    pub(crate) fn intern_environment(&self, s: &str, at: crate::cv::MadeAt) -> R<()> {
+        self.inner.intern_environment(s, at).map_err(Into::into)
     }
 
     pub(crate) fn unknown_environment(&self) {
         self.inner.unknown_environment();
+    }
+
+    pub(crate) fn check_search_order(&self) -> R<()> {
+        if self.inner.compared_unranked() {
+            return Err("the order of strings first interned during search".into());
+        }
+        Ok(())
     }
 
     /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
@@ -26947,7 +26954,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ok(())
         })?;
-        kv.sort_by(|a, b| a.0.cmp(&b.0));
+        warpspec_sema::order::sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
         // TLC keeps an interval domain, which decides how the function compares, so
         // a function on a set that happens to be 1..n is no tuple
         let like = if kv
@@ -31809,7 +31816,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // listed once, so those are the universe
             _ => {
                 let mut l: Vec<CV> = picked.iter().map(|(x, _)| x.clone()).collect();
-                l.sort();
+                warpspec_sema::order::sort_value_by(&mut l, Ord::cmp);
                 l.dedup();
                 l
             }
@@ -32320,7 +32327,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let g = names(&h_kv).unwrap_or_default();
                     self.with_effects(|b| b.note_combined(&f, &g, &both));
                 }
-                kv.sort_by(|a, b| a.0.cmp(&b.0));
+                warpspec_sema::order::sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
                 cx.fn_origins = OriginTree {
                     entries,
                     other,

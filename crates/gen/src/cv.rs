@@ -1092,7 +1092,7 @@ impl CV {
 
     /// The set of `xs`, listed whatever it is
     pub fn listed(mut xs: Vec<CV>) -> CV {
-        xs.sort();
+        warpspec_sema::order::sort_value_by(&mut xs, Ord::cmp);
         xs.dedup();
         CV::Set(xs)
     }
@@ -1223,7 +1223,7 @@ impl CV {
     /// A function from its graph; domain 1..n (or empty) becomes a tuple, and a nonempty
     /// domain of field names a record, which has the same printed form
     pub fn fun(mut kv: Vec<(CV, CV)>) -> CV {
-        kv.sort_by(|a, b| a.0.cmp(&b.0));
+        warpspec_sema::order::sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
         kv.dedup_by(|a, b| a.0 == b.0);
         let is_seq = kv
             .iter()
