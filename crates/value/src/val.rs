@@ -28,7 +28,7 @@ use std::time::Instant;
 use serde_json::{Value as Json, json};
 use warpspec_sema::Atom;
 
-use crate::error::{DeferredFault, EvalErrorKind, Fault, R};
+use crate::error::{DeferredFault, Fault, R};
 use crate::kind::{DEFAULT_MAX_SET_SIZE, LIST_LIMIT};
 use crate::list::{List, Part, mix};
 use crate::memory::{ADMIT_FROM, Gate};
@@ -3571,22 +3571,7 @@ pub fn holds_multi_field_record(v: &Value) -> bool {
 /// `swallow` in TLC and throws an uncaught `RuntimeException` when TLC formats an initial
 /// state error (exit 255)
 pub fn holds_unlisted_union(v: &Value) -> bool {
-    contains_lazy(v, |l| matches!(l, Lazy::Union(_)) && is_unlisted(l))
-}
-
-/// Whether printing a rejected argument raises a core error before Java can
-/// construct the module exception. A failed predicate keeps its own error class
-pub fn formatting_raises_core(v: &Value) -> bool {
-    contains_lazy(v, |l| match l {
-        Lazy::Union(_) => is_unlisted(l),
-        Lazy::Unreduced(_, _, Origin::Enum) => true,
-        Lazy::FailedFilter(_, _, err) => err.eval_error_kind() == EvalErrorKind::Core,
-        _ => false,
-    })
-}
-
-fn contains_lazy(v: &Value, test: fn(&Lazy) -> bool) -> bool {
-    let contains = |x: &Value| contains_lazy(x, test);
+    let contains = holds_unlisted_union;
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
@@ -3594,7 +3579,7 @@ fn contains_lazy(v: &Value, test: fn(&Lazy) -> bool) -> bool {
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains),
         Value::Rec(fs) => fs.iter().any(|(_, x)| contains(x)),
         Value::Fun(kv, _) => kv.iter().any(|(k, x)| contains(k) || contains(x)),
-        Value::Lazy(l) if test(l) => true,
+        Value::Lazy(l) if matches!(&**l, Lazy::Union(_)) && is_unlisted(l) => true,
         Value::Lazy(l) => match &**l {
             Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) => contains(s),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
@@ -3606,6 +3591,55 @@ fn contains_lazy(v: &Value, test: fn(&Lazy) -> bool) -> bool {
             Lazy::Held(xs, held) => xs.iter().any(contains) || contains(held),
             Lazy::FailedFilter(base, passed, _) => contains(base) || passed.iter().any(contains),
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
+        },
+    }
+}
+
+/// Checks the value a Java override prints before throwing a module exception.
+/// Binary set operations can fall back to printing their operands. UnionValue
+/// always lists and normalizes the result. Opaque closures need the evaluator,
+/// so their diagnostic cannot establish an exception class here
+pub fn check_diagnostic(v: &Value) -> R<()> {
+    let opaque = || Fault::unsupported("printing a deferred function or filter in a module error");
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+        Value::LazyFun(_) => Err(opaque()),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().try_for_each(check_diagnostic),
+        Value::Rec(fs) => fs.iter().try_for_each(|(_, x)| check_diagnostic(x)),
+        Value::Fun(kv, _) => kv.iter().try_for_each(|(k, x)| {
+            check_diagnostic(k)?;
+            check_diagnostic(x)
+        }),
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
+            Lazy::Filter(_) => Err(opaque()),
+            Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
+            Lazy::Unreduced(_, _, Origin::Enum) => Err(Fault::eval(format!(
+                "Failed to compare members when printing {v}"
+            ))),
+            Lazy::Union(_) | Lazy::Unreduced(_, _, Origin::Filter(..)) => {
+                if v.has_opaque_lazy() {
+                    return Err(opaque());
+                }
+                if let Lazy::Unreduced(_, _, Origin::Filter(base, _)) = &**l {
+                    check_diagnostic(base)?;
+                }
+                v.members(Budget::OUTSIDE_EVAL)?
+                    .iter()
+                    .try_for_each(check_diagnostic)
+            }
+            Lazy::Held(xs, _) => xs.iter().try_for_each(check_diagnostic),
+            Lazy::Subset(s) | Lazy::Seq(s) => check_diagnostic(s),
+            Lazy::FunSet(a, b)
+            | Lazy::Cup(a, b, _)
+            | Lazy::Cap(a, b)
+            | Lazy::Diff(a, b)
+            | Lazy::Unreduced(_, _, Origin::Cap(a, b) | Origin::Diff(a, b)) => {
+                check_diagnostic(a)?;
+                check_diagnostic(b)
+            }
+            Lazy::RecSet(fs) => fs.iter().try_for_each(|(_, s)| check_diagnostic(s)),
+            Lazy::Product(ss) => ss.iter().try_for_each(check_diagnostic),
         },
     }
 }
@@ -5099,6 +5133,39 @@ mod tests {
     use warpspec_sema::Interner;
 
     const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+
+    #[test]
+    fn diagnostics_distinguish_set_operators_and_opaque_values() {
+        let lazy = |l| Value::Lazy(LazySet::new(l));
+        let singleton = |x| Value::enumeration(vec![x], B).unwrap();
+        let a = singleton(Value::Int(1));
+        let b = singleton(Value::Bool(true));
+        let cup = lazy(Lazy::cup(lazy(Lazy::Subset(a.clone())), b.clone()));
+        assert!(check_diagnostic(&cup).is_ok());
+        let outer = lazy(Lazy::cup(lazy(Lazy::Subset(a.clone())), singleton(b)));
+        let union = lazy(Lazy::Union(outer));
+        assert!(matches!(
+            Fault::module_argument(&union, "set"),
+            Fault::Eval(_) | Fault::Sourced(_)
+        ));
+        let bad = Value::enumeration(vec![Value::Int(1), Value::Bool(true)], B).unwrap();
+        let filtered = Value::unreduced_walk(
+            B.items(vec![]).unwrap(),
+            true,
+            Origin::Filter(bad, Listed::default()),
+        );
+        assert!(matches!(
+            Fault::module_argument(&filtered, "filter"),
+            Fault::Eval(_)
+        ));
+        for value in [
+            Value::LazyFun(LazyFunId(0)),
+            lazy(Lazy::Filter(LazyFilterId(0))),
+        ] {
+            let tuple = Value::tuple(B.items(vec![value]).unwrap());
+            assert!(Fault::module_argument(&tuple, "sequence").is_refusal());
+        }
+    }
 
     #[test]
     fn module_diagnostics_force_the_nested_set_they_print() {

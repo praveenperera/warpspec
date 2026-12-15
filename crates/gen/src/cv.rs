@@ -2688,9 +2688,13 @@ fn tlc_product_size<'a>(
 impl CV {
     /// Whether printing this argument raises a core error
     pub(crate) fn formatting_raises_core(&self) -> R<bool> {
-        Ok(warpspec_value::formatting_raises_core(
-            &self.diagnostic_value()?,
-        ))
+        match warpspec_value::check_diagnostic(&self.diagnostic_value()?) {
+            Ok(()) => Ok(false),
+            Err(f) if f.class().eval_error_kind() == Some(warpspec_value::EvalErrorKind::Core) => {
+                Ok(true)
+            }
+            Err(f) => Err(f),
+        }
     }
 
     fn diagnostic_value(&self) -> R<warpspec_value::Value> {

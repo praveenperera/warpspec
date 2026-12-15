@@ -429,7 +429,7 @@ impl<'p> Machine<'p> {
         // TLC has counted the successor
         if entries
             .iter()
-            .any(|(_, count)| value::formatting_raises_core(count))
+            .any(|(_, count)| value::check_diagnostic(count).is_err())
         {
             return Err(Fault::unsupported(
                 "copying a bag count that fails during fingerprinting",
@@ -993,11 +993,10 @@ impl<'p> Machine<'p> {
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
                 let budget = self.budget();
-                let (Some(mut kv), Some(gv)) = (f.graph(budget)?, g.graph(budget)?) else {
-                    return Err(Fault::module(format!(
-                        "Attempted to apply @@ to {f} and {g}, which are not both functions"
-                    )));
-                };
+                // CombineFcn converts both arguments before reporting the first bad one
+                let (left, right) = (f.graph(budget)?, g.graph(budget)?);
+                let mut kv = left.ok_or_else(|| arg_error("first", "@@", "function", &f))?;
+                let gv = right.ok_or_else(|| arg_error("second", "@@", "function", &g))?;
                 // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
                 // which compares sets as built rather than by their listings
                 let n = kv.len();
@@ -1387,9 +1386,12 @@ impl<'p> Machine<'p> {
                 let len = xs.len() as i64;
                 for (which, k) in [("second", f), ("third", t)] {
                     if k < 1 || k > len {
-                        return Err(Fault::module(format!(
-                            "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
-                        )));
+                        return Err(Fault::module_argument(
+                            seq,
+                            format!(
+                                "The {which} argument of {name} must be in the domain of its first argument:\n{seq}\n, but instead it is\n{k}"
+                            ),
+                        ));
                     }
                 }
                 let mut at = budget.collect(f as usize - 1..t as usize)?;
@@ -1426,16 +1428,16 @@ impl<'p> Machine<'p> {
                 // effects on earlier keys run before a later invalid multiplicity is rejected.
                 let mut acc = base.clone();
                 for (k, mult) in entries {
-                    let Value::Int(count) = mult else {
-                        return Err(Fault::module(format!(
-                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
-                        )));
+                    let Value::Int(count @ 1..) = mult else {
+                        // FoldBag prints the count, then the key and count together
+                        value::check_diagnostic(&mult)?;
+                        return Err(Fault::module_argument(
+                            &k,
+                            format!(
+                                "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
+                            ),
+                        ));
                     };
-                    if count <= 0 {
-                        return Err(Fault::module(format!(
-                            "Applying {name} to the following value,\nwhich is not an element of Nat:\n{mult} (in: {k}:>{mult})"
-                        )));
-                    }
                     for _ in 0..count {
                         budget.tick()?;
                         acc = self.apply_closure(op, vec![acc, k.clone()], cx)?;

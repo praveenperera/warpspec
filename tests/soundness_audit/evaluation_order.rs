@@ -422,6 +422,10 @@ fn bag_tuple_overflow_precedes_the_invalid_count() {
 // A backend that cannot keep a lazy set until the diagnostic must stop
 // before it reports a different exit or a partial successor count
 fn deferred_argument((expr, unsupported): (&str, &[&str])) {
+    checked_argument((expr, 75, unsupported));
+}
+
+fn checked_argument((expr, exit, unsupported): (&str, i32, &[&str])) {
     let tla = format!(
         "---- MODULE M ----
 EXTENDS TLC, Integers, Sequences, FiniteSets, Bags, TLCExt, Randomization
@@ -441,13 +445,87 @@ Next == x' = {expr}
                 assert!(v["stats"].is_null() && v["compiled_bfs"].is_null());
                 assert!(v["violation"].is_null() && v["trace"].is_null());
             } else {
-                assert_eq!(code, Some(75), "{mode}: {v}");
+                assert_eq!(code, Some(exit), "{mode}: {v}");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
                 assert_eq!(interrupted(&v), [1, 1, 1, 0]);
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
     }
+}
+
+crate::support::case_tests! {
+    lazy_diagnostics, union_failure;
+    power_set => (r"Len((SUBSET {1}) \cup {TRUE})", 255),
+    product => (r"Len(({1} \X {1}) \cup {TRUE})", 255),
+    records => (r"Len(([a : {1}]) \cup {TRUE})", 255),
+    functions => (r"Len(([1..1 -> {1}]) \cup {TRUE})", 255),
+    bag => (r"BagToSet((SUBSET {1}) \cup {TRUE})", 255),
+    union => (r"Len(UNION ((SUBSET {1}) \cup {{TRUE}}))", 75),
+    selected_union => (r"Len(UNION {y \in (SUBSET {1}) \cup {{TRUE, FALSE}} : y = {1} \/ x = 0})", 75),
+    clean_union => (r"Len(UNION ((SUBSET {1}) \cup {{2}}))", 255),
+    bad_operand => (r"Len((SUBSET {1, TRUE}) \cup {TRUE})", 75),
+    merge_left => ("(UNION {Nat}) @@ (1 :> 1)", 75),
+    merge_unsorted => ("({1, TRUE}) @@ (1 :> 1)", 75),
+    merge_right => ("(1 :> 1) @@ (UNION {Nat})", 75),
+    merge_first_only => ("2 @@ (UNION {Nat})", 255),
+}
+
+crate::support::case_tests! {
+    nested_operations, checked_argument;
+    slice => (r"SubSeq(<<(SUBSET {1}) \cup {TRUE}>>, 2, 2)", 255, &["interp"]),
+    count => (r"BagCardinality(1 :> ((SUBSET {1}) \cup {TRUE}))", 255, &["interp"]),
+    cardinality => (r"Cardinality(<<((SUBSET {1}) \cup {TRUE})>>)", 255, &["interp"]),
+    intersection => (r"Len((SUBSET {1}) \cap (SUBSET {TRUE}))", 255, &["interp"]),
+    difference => (r"Len((SUBSET {1}) \ (SUBSET {TRUE}))", 255, &["interp"]),
+}
+
+crate::support::case_tests! {
+    opaque_diagnostics, normalized_members;
+    function => (r"Len([y \in UNION {Nat} |-> y])", 1),
+    nested_function => (r"SubSeq(<<[y \in {1, TRUE} |-> y]>>, 2, 2)", 1),
+    filter => (r"Len({y \in UNION {Nat} : y = 1})", 1),
+    nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 1),
+}
+
+fn community_argument((module, expr, exit): (&str, &str, i32)) {
+    let tla = format!(
+        "---- MODULE M ----
+EXTENDS Integers, TLC, {module}
+VARIABLE x
+Init == x = 0
+Next == x' = {expr}
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
+            assert_eq!(code, Some(exit), "{mode}: {v}");
+            if exit == 0 {
+                assert_eq!(v["result"], "ok");
+                assert_eq!(v["stats"]["generated"], 3);
+                assert_eq!(v["stats"]["distinct"], 2);
+                assert!(v["trace"].is_null());
+            } else {
+                assert_eq!(v["error"]["kind"], "next_evaluation");
+                assert_eq!(interrupted(&v), [1, 1, 1, 0]);
+                assert_eq!(trace(&v), json!([{"x":"0"}]));
+            }
+        }
+    }
+}
+
+crate::support::case_tests! {
+    community_diagnostics, community_argument;
+    select => ("SequencesExt", "SelectInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75),
+    select_last => ("SequencesExt", "SelectLastInSubSeq(<<UNION {Nat}>>, 2, 2, LAMBDA a: TRUE)", 75),
+    range => ("SequencesExt", "SelectInSubSeq(<<1>>, 2, 2, LAMBDA a: TRUE)", 255),
+    first => ("SequencesExt", "IF SelectInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 1 THEN 1 ELSE 0", 0),
+    last => ("SequencesExt", "IF SelectLastInSubSeq(<<2,1,2>>,1,3,LAMBDA k: k=2) = 3 THEN 1 ELSE 0", 0),
+    empty => ("SequencesExt", "IF SelectInSubSeq(<<>>,2,1,LAMBDA k: k=2) = 0 THEN 1 ELSE 0", 0),
+    count => ("BagsExt", "FoldBag(+, 0, 1 :> UNION {Nat})", 75),
+    key => ("BagsExt", "FoldBag(+, 0, (UNION {Nat}) :> FALSE)", 75),
 }
 
 crate::support::case_tests! {
@@ -533,6 +611,34 @@ Next == x' = BagCardinality(IF x = 0 THEN
                 assert_eq!(trace(&v), json!([{"x":"0"}]));
             }
         }
+    }
+}
+
+#[test]
+fn empty_sample_still_constructs_the_set_enumerator() {
+    for set in [
+        "SUBSET {1, TRUE}",
+        "SUBSET (1..50)",
+        r"{1, TRUE} \X {1}",
+        "[a : {1, TRUE}]",
+        "[{1, TRUE} -> {1}]",
+    ] {
+        let tla = format!(
+            "---- MODULE M ----
+EXTENDS Integers, Randomization
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+ASSUME RandomSubset(0, {set}) = {{}}
+====
+"
+        );
+        breadth_first(&tla, "INIT Init\nNEXT Next\n", &[], |v, code| {
+            assert_eq!(code, Some(10), "{set}: {v}");
+            assert_eq!(v["result"], "error");
+            assert_eq!(v["error"]["kind"], "assumption");
+            assert!(v["stats"].is_null() && v["trace"].is_null());
+        });
     }
 }
 

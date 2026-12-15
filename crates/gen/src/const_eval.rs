@@ -4258,12 +4258,26 @@ impl Builtins {
         ) {
             return Ok(None);
         }
-        if s.is_empty_set() {
+        if s.tlc_is_empty_in(Some(&self.order))? {
             self.drawing("RandomSubset")?;
             return Ok(Some(CV::set(Vec::new())));
         }
         if s.is_finite_shape() != Some(true) {
             return Ok(None);
+        }
+        // TLC constructs the enumerator even for a zero draw. A power
+        // set needs its full size, while product samplers can use a big
+        // integer for the product but must list each factor separately
+        let size = |v: &CV| v.tlc_size_in(Some(&self.order)).map(|_| ());
+        match &**sym {
+            Sym::Subset(_) | Sym::Interval(..) => size(s)?,
+            Sym::FuncSet(d, r) => {
+                size(d)?;
+                size(r)?;
+            }
+            Sym::RecSet(fields) => fields.iter().try_for_each(|(_, v)| size(v))?,
+            Sym::Product(sets) => sets.iter().try_for_each(size)?,
+            _ => return Ok(None),
         }
         self.drawing("RandomSubset")?;
         if k == 0 {

@@ -720,7 +720,7 @@ impl<'p> Machine<'p> {
                 // two additions can overflow before the diagnostic for a later count
                 if entries.len() > 2
                     && !crate::builtins::ordered_domain(bag)
-                    && crate::value::formatting_raises_core(bag)
+                    && crate::value::check_diagnostic(bag).is_err()
                 {
                     return Err(Fault::unsupported(
                         "BagCardinality with unknown order of overflow and formatting",
@@ -2739,6 +2739,22 @@ impl<'p> Machine<'p> {
                 | crate::value::Lazy::Subset(_)
         ) {
             return Ok(None);
+        }
+        // even a zero draw constructs the enumerator. Product samplers
+        // can use a big integer for the product, but list its factors
+        if crate::value::tlc_is_empty(s, budget)? {
+            return Ok(Some(Value::empty_set()));
+        }
+        let size = |v: &Value| crate::value::tlc_size(v, budget).map(|_| ());
+        match &**l {
+            crate::value::Lazy::Subset(_) | crate::value::Lazy::Interval(..) => size(s)?,
+            crate::value::Lazy::FunSet(d, r) => {
+                size(d)?;
+                size(r)?;
+            }
+            crate::value::Lazy::RecSet(fields) => fields.iter().try_for_each(|(_, v)| size(v))?,
+            crate::value::Lazy::Product(sets) => sets.iter().try_for_each(size)?,
+            _ => return Ok(None),
         }
         let Some(card) = lazy_card_u128(s, budget)? else {
             return Ok(None);

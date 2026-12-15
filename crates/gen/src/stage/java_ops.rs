@@ -1,5 +1,5 @@
 //! CommunityModules operators taking an operator that TLC computes with a Java method whose
-//! meaning their TLA+ definitions do not have: BagsExt's FoldBag and FiniteSetsExt's Quantify
+//! meaning their TLA+ definitions do not have
 //!
 //! TLC's `BagsExt.foldBag` walks the bag's domain in the order TLC holds it, applying
 //! `acc := op(acc, key)` once per copy of each key from `base`, and stops on a multiplicity
@@ -73,16 +73,58 @@ fn commuting(op: &Bind<'_>) -> Option<Commuting> {
     }
 }
 
-/// TLC's error for a multiplicity of FoldBag's bag that is no positive integer
-fn not_a_count(key: &CV, count: &CV) -> crate::cv::Fault {
-    crate::cv::module_error(format!(
-        "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n{count} (in: {key}:>{count})"
-    ))
-}
-
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
     Gen<'a, B, C>
 {
+    /// SequencesExt checks both endpoints before testing any element. The
+    /// TLA+ definition can skip the index operation if the test ignores it
+    pub(super) fn select_in_subseq(
+        &self,
+        cx: &mut Cx,
+        seq: &V,
+        from: &V,
+        to: &V,
+        op: &Bind<'a>,
+        last: bool,
+    ) -> R<V> {
+        let none = V::C(CV::Int(0));
+        if self.rejects_tuple(cx, seq)? {
+            return Ok(none);
+        }
+        let xs = seq_graph(seq).ok_or("subsequence selection on a variable domain")?;
+        let mut bound = |v: &V| -> R<Option<i64>> {
+            match v {
+                V::C(CV::Int(index)) => Ok(Some(*index)),
+                V::C(_) => {
+                    self.check_argument(cx, V::C(CV::Bool(false)), v)?;
+                    Ok(None)
+                }
+                _ => Err("subsequence selection with runtime bounds".into()),
+            }
+        };
+        let Some(f) = bound(from)? else {
+            return Ok(none);
+        };
+        let Some(t) = bound(to)? else { return Ok(none) };
+        if f > t {
+            return Ok(none);
+        }
+        if f < 1 || t > xs.len() as i64 {
+            self.check_argument(cx, V::C(CV::Bool(false)), seq)?;
+            return Ok(none);
+        }
+        for step in 0..=t - f {
+            let index = if last { t - step } else { f + step };
+            let x = xs[index as usize - 1].1.clone();
+            match self.call_vals(cx, op, vec![x])? {
+                V::C(CV::Bool(true)) => return Ok(V::C(CV::Int(index))),
+                V::C(CV::Bool(false)) => {}
+                _ => return Err("subsequence selection without a fixed Boolean test result".into()),
+            }
+        }
+        Ok(none)
+    }
+
     /// `FoldBag(op, base, bag)` as TLC's Java computes it, its arguments evaluated
     pub(super) fn fold_bag(&self, cx: &mut Cx, op: &Bind<'a>, base: V, bag: &V) -> R<V> {
         if let V::E(u, c) = bag {
@@ -90,13 +132,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let Some(copies) = self.bag_copies(cx, bag)? else {
             if let V::C(c) = bag {
-                let msg = crate::cv::module_error(format!(
+                let msg = c.argument_error(format!(
                     "The third argument of FoldBag should be a bag, but instead it is:\n{c}"
                 ));
                 return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
             }
             // a value of a kind that is never a function, which TLC's method fails on
-            self.check(cx, false.into(), Kind::Error(Raise::Module));
+            self.check_argument(cx, V::C(CV::Bool(false)), bag)?;
             return Ok(base);
         };
         let copies: Vec<Copies> = copies
@@ -118,12 +160,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 V::C(CV::Int(n)) if n > 0 => (V::C(CV::Int(n)), n, n),
                 V::C(c) => {
                     // TLC raises its error where it reaches the key, once it holds it
-                    let msg = not_a_count(&key, &c);
-                    if matches!(held, V::C(CV::Bool(true))) {
+                    if !self.raising() && matches!(held, V::C(CV::Bool(true))) {
+                        let text = format!(
+                            "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n{c} (in: {key}:>{c})"
+                        );
+                        let msg = CV::Tup(vec![c, key]).argument_error(text);
                         return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
                     }
                     let out = self.not(cx, held)?;
-                    self.check(cx, bv(&out)?, Kind::Error(Raise::Module));
+                    self.check_argument(cx, out, &V::C(CV::Tup(vec![c, key])))?;
                     continue;
                 }
                 v @ (V::I(_) | V::E(..) | V::H(_)) => {
@@ -137,7 +182,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         let positive = self.positive(cx, v.clone())?;
                         let out = self.not(cx, held.clone())?;
                         let ok = self.or(cx, out, positive)?;
-                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
+                        self.check_argument(cx, ok, &V::C(key.clone()))?;
                     }
                     (v, lo, hi)
                 }

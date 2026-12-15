@@ -328,6 +328,10 @@ Sequence operators print an invalid argument when they report an error. For exam
 
 Printing a rejected argument can require TLC to sort a set inside it. For example, `Len({1, TRUE})` exits 75 because the comparison fails. With `Len({1, 2})`, printing succeeds and TLC reports the sequence error with exit 255. Only members of the selected set affect the result.
 
+TLC can print a binary union by printing each operand. For example, `Len((SUBSET {1}) \cup {TRUE})` exits 255. But `Len(UNION ((SUBSET {1}) \cup {{TRUE}}))` exits 75 because `UNION` must list the result and compare `1` with `TRUE`. If printing a function or filter requires an evaluation the backend cannot perform, the check stops with exit 1 and gives no verdict.
+
+`SelectInSubSeq` and `SelectLastInSubSeq` check the bounds before testing any element. A reversed range returns 0. `RandomSubset` checks the source set even for a sample of size zero. For example, `ASSUME RandomSubset(0, SUBSET {1, TRUE}) = {}` exits 10 when TLC tries to size the power set.
+
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.
 
 Set operators give their result a source even when they return an operand. For example, if `C == Nat \X {1}`, testing `<<TRUE,1>> \in C` in the action gives exit 255. Testing the same tuple in `C \cup {}` or `{} \cup C` gives exit 75. Reading `C` through a parameter, tuple or record preserves its original source.

@@ -377,10 +377,9 @@ pub type R<T> = Result<T, Fault>;
 impl Fault {
     /// Account for errors while printing the argument before Java throws
     pub fn module_argument(v: &crate::Value, message: impl Into<String>) -> Self {
-        if crate::formatting_raises_core(v) {
-            Self::eval(format!("Failed to format the argument {v}"))
-        } else {
-            Self::module(message)
+        match crate::check_diagnostic(v) {
+            Ok(()) => Self::module(message),
+            Err(fault) => fault,
         }
     }
 

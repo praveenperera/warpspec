@@ -309,6 +309,8 @@ const NATIVE: &[Id] = &[
     Id::DyadicReduce,
     Id::IsABag,
     Id::FoldBag,
+    Id::SelectInSubSeq,
+    Id::SelectLastInSubSeq,
     Id::Quantify,
 ];
 

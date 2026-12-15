@@ -21036,11 +21036,31 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         parts.push(self.and(cx, present.clone(), held)?);
                     }
                 }
-                _ => {
-                    let c = self
-                        .const_cv(v)
-                        .ok_or("formatting a deferred runtime set")?;
-                    return Ok(boolean(c.formatting_raises_core()?));
+                // SetCupValue and its siblings can print their operands if
+                // expansion fails. Flattening them would compare members
+                // that the diagnostic never needs to compare
+                SetX::Cup(a, b) | SetX::Cap(a, b) | SetX::Diff(a, b) => {
+                    parts.push(self.formatting_raises_core(cx, a)?);
+                    parts.push(self.formatting_raises_core(cx, b)?);
+                }
+                SetX::FuncSet(domain, range, _) => {
+                    parts.push(self.formatting_raises_core(cx, domain)?);
+                    parts.push(self.formatting_raises_core(cx, range)?);
+                }
+                SetX::Subset(s) => return self.formatting_raises_core(cx, s),
+                SetX::Product(sets) => {
+                    for s in sets {
+                        parts.push(self.formatting_raises_core(cx, s)?);
+                    }
+                }
+                SetX::RecSet(fields) => {
+                    for (_, s) in fields {
+                        parts.push(self.formatting_raises_core(cx, s)?);
+                    }
+                }
+                SetX::Filter(base, filtered) => {
+                    parts.push(self.formatting_raises_core(cx, base)?);
+                    parts.push(self.formatting_raises_core(cx, filtered)?);
                 }
             },
             V::Sparse(..) => {
@@ -21812,6 +21832,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(V::C(CV::Tup(vec![])));
                 }
                 return self.select_seq(cx, &s, &op);
+            }
+            "SelectInSubSeq" | "SelectLastInSubSeq"
+                if args.len() == 4 && self.natives.contains(n) =>
+            {
+                let seq = self.ev(cx, env, &args[0])?;
+                let from = self.ev(cx, env, &args[1])?;
+                let to = self.ev(cx, env, &args[2])?;
+                let op = self.op_arg(env, &args[3])?;
+                return self.select_in_subseq(cx, &seq, &from, &to, &op, n == "SelectLastInSubSeq");
             }
             // TLC's Java folds each copy of each key onto the accumulator, in its order of
             // the bag's keys, where the definition folds each key's images once
@@ -32652,6 +32681,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // their stored values
                 self.record_fn_norm(cx, &x_orig.direct)?;
                 self.record_fn_norm(cx, &y_orig.direct)?;
+                // CombineFcn prints the first argument that did not convert
+                for arg in [&x, &y] {
+                    match top(arg) {
+                        Some(Top::Fcn) => {}
+                        Some(_) => {
+                            self.check_argument(cx, V::C(CV::Bool(false)), arg)?;
+                            return Ok(V::C(CV::Tup(Vec::new())));
+                        }
+                        None => break,
+                    }
+                }
                 let (Some(g), Some(h)) = (graph(&x), graph(&y)) else {
                     let out = self
                         .map_merge(cx, &x, &y)?
