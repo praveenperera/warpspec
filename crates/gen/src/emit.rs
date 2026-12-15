@@ -2065,7 +2065,9 @@ impl Univs {
 fn cv_depth(c: &CV) -> usize {
     match c {
         CV::Tup(xs) | CV::Set(xs) => 1 + xs.iter().map(cv_depth).max().unwrap_or(0),
-        CV::Rec(fs) => 1 + fs.iter().map(|(_, x)| cv_depth(x)).max().unwrap_or(0),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
+            1 + fs.iter().map(|(_, x)| cv_depth(x)).max().unwrap_or(0)
+        }
         CV::Fun(kv) => {
             1 + kv
                 .iter()
@@ -2107,10 +2109,10 @@ fn cv_calls(c: &CV, o: &mut String) {
             xs.iter().for_each(|x| cv_calls(x, o));
             o.push_str("v.close(); ");
         }
-        CV::Rec(_) | CV::Fun(_) => {
+        CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => {
             let kv = c.graph().unwrap();
             let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-            let shape = if matches!(c, CV::Rec(_)) {
+            let shape = if matches!(c, CV::Rec(_) | CV::ReplayRecord(_)) {
                 Shape::Rec
             } else {
                 Shape::of(&keys)

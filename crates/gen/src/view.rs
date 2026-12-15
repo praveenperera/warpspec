@@ -262,7 +262,9 @@ fn before<'s>(scope: &'s [Rc<Def>], n: &str) -> Option<(&'s Def, &'s [Rc<Def>])>
 fn normalized(v: &CV) -> Option<String> {
     fn ordered(v: &CV) -> bool {
         match v {
-            CV::Rec(fs) => fs.len() > 1 || fs.iter().any(|(_, x)| ordered(x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
+                fs.len() > 1 || fs.iter().any(|(_, x)| ordered(x))
+            }
             CV::Tup(xs) | CV::Set(xs) => xs.iter().any(ordered),
             CV::Fun(kv) => kv.iter().any(|(k, x)| ordered(k) || ordered(x)),
             CV::Sym(_) | CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,

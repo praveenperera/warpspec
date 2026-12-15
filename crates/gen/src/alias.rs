@@ -223,7 +223,7 @@ impl Shaped {
                 ..
             } if xs.is_empty() => Some(Vec::new()),
             v @ Shaped::Val {
-                value: CV::Rec(_) | CV::Fun(_),
+                value: CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
                 ..
             } => match v.val() {
                 Val::Rec(fs) => Some(fs),
@@ -549,6 +549,7 @@ fn shaped<'a>(
         Ast::Record(fs) => {
             let mut out = Vec::new();
             for (n, x) in fs {
+                crate::cv::Record::check_name(n)?;
                 out.push((n.clone(), shaped(g, cx, env, x, d, in_startup)?));
             }
             Ok(Shaped::Rec(out))
@@ -845,11 +846,12 @@ fn global_body<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
 pub fn fold(v: V) -> Option<CV> {
     Some(match v {
         V::C(c) => c,
-        V::Rec(fs) => CV::rec(
+        V::Rec(fs) => CV::try_rec(
             fs.into_iter()
                 .map(|(k, v)| Some((k, fold(v)?)))
                 .collect::<Option<_>>()?,
-        ),
+        )
+        .ok()?,
         V::Fun(kv) => CV::fun(
             kv.into_iter()
                 .map(|(k, v)| Some((k, fold(v)?)))
@@ -1080,7 +1082,7 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
                 out.insert(m.clone());
             }
             CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| walk(x, out)),
-            CV::Rec(fs) => fs.iter().for_each(|(_, x)| walk(x, out)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().for_each(|(_, x)| walk(x, out)),
             CV::Fun(kv) => kv.iter().for_each(|(k, x)| {
                 walk(k, out);
                 walk(x, out);
@@ -1220,7 +1222,7 @@ impl Parser<'_> {
                     fs.push((n, p.value()?));
                     Ok(())
                 })?;
-                Ok(CV::rec(fs))
+                CV::try_rec(fs)
             }
             b'(' => {
                 self.at += 1;
@@ -1349,7 +1351,7 @@ pub fn ambiguous_powerset(step: &Value) -> bool {
                     || xs.iter().any(ambiguous)
             }
             CV::Tup(xs) => xs.iter().any(ambiguous),
-            CV::Rec(fs) => fs.iter().any(|(_, x)| ambiguous(x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| ambiguous(x)),
             CV::Fun(fs) => fs.iter().any(|(k, x)| ambiguous(k) || ambiguous(x)),
             CV::Bool(_) | CV::Int(_) | CV::Model(_) | CV::Str(_) | CV::Sym(_) => false,
         }

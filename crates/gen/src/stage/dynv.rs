@@ -341,6 +341,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             CV::Str(x) => SeedOp::Str(x.clone()),
             CV::Model(m) => SeedOp::Model(m.clone()),
             CV::Tup(xs) => SeedOp::Seq(list(xs)?),
+            CV::ReplayRecord(_) => {
+                return Err("cannot intern a record from a finished search".into());
+            }
             CV::Rec(fs) => SeedOp::Rec(
                 fs.iter()
                     .map(|(n, x)| Ok((self.h_str(n)?, self.h_seed(x)?)))
@@ -372,13 +375,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// The seeded string id of a record field name
     pub fn h_str(&self, n: &str) -> R<u32> {
-        // an arena handle identifies a graph, so it cannot also encode a distinct record spelling
-        if !warpspec_intern::is_name(n) {
-            return Err(format!(
-                "an interned record field {n:?} whose function prints differently"
-            )
-            .into());
-        }
+        crate::cv::Record::check_name(n)?;
         let mut s = self.seeds.borrow_mut();
         if let Some(raw) = s.strs.get(n) {
             return Ok(*raw);

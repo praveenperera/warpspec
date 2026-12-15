@@ -114,7 +114,8 @@ pub fn apply(c: &CV, p: &Perm) -> CV {
     match c {
         CV::Model(m) => CV::Model(p.get(m).unwrap_or(m).clone()),
         CV::Tup(xs) => CV::Tup(xs.iter().map(|x| apply(x, p)).collect()),
-        CV::Rec(fs) => CV::rec(fs.iter().map(|(n, x)| (n.clone(), apply(x, p))).collect()),
+        CV::Rec(fs) => CV::Rec(fs.map(|x| apply(x, p))),
+        CV::ReplayRecord(fs) => CV::ReplayRecord(fs.map(|x| apply(x, p))),
         CV::Fun(kv) => CV::fun(kv.iter().map(|(k, v)| (apply(k, p), apply(v, p))).collect()),
         CV::Set(xs) => CV::set(xs.iter().map(|x| apply(x, p)).collect()),
         CV::Sym(s) => CV::Sym(Box::new(apply_sym(s, p))),
@@ -2383,7 +2384,7 @@ mod tests {
             .into_iter()
             .flat_map(|a| {
                 ["p1", "p2"].into_iter().map(move |p| {
-                    CV::Rec(vec![
+                    CV::rec(vec![
                         ("addr".into(), CV::Model(a.into())),
                         ("proc".into(), CV::Model(p.into())),
                     ])

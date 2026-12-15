@@ -64,7 +64,9 @@ pub(crate) fn value(c: &CV) -> Val {
         CV::Model(s) => Val::Model(s.clone()),
         CV::Tup(xs) => Val::Seq(xs.iter().map(value).collect()),
         CV::Set(xs) => Val::Set(xs.iter().map(value).collect()),
-        CV::Rec(fs) => Val::Rec(fs.iter().map(|(n, x)| (n.clone(), value(x))).collect()),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
+            Val::Rec(fs.iter().map(|(n, x)| (n.clone(), value(x))).collect())
+        }
         CV::Fun(_) => {
             let kv = c.graph().unwrap_or_default();
             match keyed(kv.into_iter().map(|(k, x)| (k, value(&x))).collect()) {

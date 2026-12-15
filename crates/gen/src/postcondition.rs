@@ -1120,5 +1120,5 @@ fn state(s: &Value, models: &HashSet<String>) -> Result<CV> {
             alias::parse_value(text, models).map_err(|m| eyre!("{k}: {m}"))?,
         );
     }
-    Ok(CV::rec(fields.into_iter().collect()))
+    CV::try_rec(fields.into_iter().collect()).map_err(|m| eyre!(m))
 }

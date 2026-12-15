@@ -971,7 +971,7 @@ pub(crate) fn run_startup<'a>(
         };
         g.builtins.set_substituting(false);
         g.builtins.set_startup(false);
-        check_startup_writes(g, n, evaluated)
+        check_startup_inputs(g, n, evaluated)
     };
     ext.into_iter().try_for_each(evaluate)?;
     if !option_scopes.is_empty() {
@@ -986,7 +986,8 @@ pub(crate) fn run_startup<'a>(
 /// A pure definition that fails can wait for its first use. If evaluation
 /// might have missed a file write, even an unused definition can change
 /// the outcome of a later assumption. Never retry a partially executed body
-fn check_startup_writes(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+fn check_startup_inputs(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+    g.builtins.check_startup_records().map_err(|m| eyre!(m))?;
     if !evaluated && reaches_act(name, g, &mut HashMap::new(), may_write) {
         bail!("cannot establish the file writes of startup definition {name}");
     }
@@ -1166,7 +1167,10 @@ fn startup_plan<'g>(
                     ));
                 }
             }
-            let compute = !state && (effects || makes_strings(name, g, &mut strings));
+            // IOEnv keeps the environment as a map until a use needs its whole record
+            let compute = !state
+                && !g.io_env_body(&d.body)
+                && (effects || makes_strings(name, g, &mut strings));
             steps.push(StartupStep::Define {
                 name,
                 compute,
@@ -1635,6 +1639,7 @@ pub(crate) fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
         .iter()
         .flat_map(|m| &m.defs)
         .filter(|d| d.params.is_empty() && !d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX))
+        .filter(|d| !g.io_env_body(&d.body))
         // a definition a later module overrides is not the one TLC computes under its name
         .filter(|d| g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &***d)))
         .filter(|d| reach_effects(&d.name, g, &mut seen) && !each_use.is(&d.name))
@@ -2038,7 +2043,6 @@ pub(crate) fn new_gen<'a>(
             sp_parts: Default::default(),
             intervals: Default::default(),
             seen: Default::default(),
-            record_fields: Default::default(),
             untracked: stage::Repr::Tuple,
             read_seen: Default::default(),
             enum_repr: Default::default(),
@@ -2303,7 +2307,6 @@ pub(crate) fn new_option_gen<'a>(
             java_defs: Default::default(),
             cfg_hidden: HashSet::new(),
             seen: Default::default(),
-            record_fields: Default::default(),
             untracked: stage::Repr::Tuple,
             read_seen: Default::default(),
             enum_repr: Default::default(),
@@ -2371,7 +2374,7 @@ pub(crate) fn run_option_startup<'a>(
         for n in &g.startup {
             let mut cx = Cx::default();
             let value = g.ev(&mut cx, &None, &Ast::Ident(n.clone()));
-            check_startup_writes(g, n, value.is_ok() && cx.checks.is_empty())?;
+            check_startup_inputs(g, n, value.is_ok() && cx.checks.is_empty())?;
         }
         g.builtins.set_startup(false);
     }

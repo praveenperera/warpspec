@@ -809,7 +809,10 @@ fn eval_alias(
             .collect())
     };
     // each state as Trace holds it, made once for every step that reads it
-    let records: std::rc::Rc<[CV]> = states.iter().map(|s| CV::rec(s.clone())).collect();
+    let records: std::rc::Rc<[CV]> = states
+        .iter()
+        .map(|s| CV::try_rec(s.clone()).map_err(|m| eyre!(m)))
+        .collect::<Result<_>>()?;
     let purpose = match through {
         Through::View(_) => const_eval::TracePurpose::View,
         Through::Alias(_) => const_eval::TracePurpose::Alias {

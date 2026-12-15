@@ -194,7 +194,9 @@ enum Form {
 fn form(c: &CV) -> Form {
     match c {
         CV::Tup(xs) => Form::Tup(xs.iter().map(form).collect()),
-        CV::Rec(fs) => Form::Rec(fs.iter().map(|(n, x)| (n.clone(), form(x))).collect()),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
+            Form::Rec(fs.iter().map(|(n, x)| (n.clone(), form(x))).collect())
+        }
         CV::Fun(kv) => Form::Fun(kv.iter().map(|(k, x)| (form(k), form(x))).collect()),
         CV::Set(xs) => {
             let mut fs = xs.iter().map(form);
@@ -1923,10 +1925,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if by_key.is_empty() {
                 return Ok(empty_fcn(repr));
             }
-            return Ok(super::regraph(
+            return super::regraph(
                 &V::Fun(vec![]),
                 by_key.into_iter().map(|(k, (_, v))| (k, v)).collect(),
-            ));
+            );
         }
         let keys = Rc::new(Univ::new(by_key.keys().cloned().collect()));
         let (bits, vals): (Vec<V>, Vec<V>) = by_key.into_values().unzip();

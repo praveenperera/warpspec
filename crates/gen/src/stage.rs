@@ -98,7 +98,7 @@ fn cv_holds_empty_fcn(c: &CV) -> bool {
         CV::Tup(xs) if xs.is_empty() => true,
         CV::Tup(xs) | CV::Set(xs) => xs.iter().any(cv_holds_empty_fcn),
         CV::Fun(kv) => kv.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
-        CV::Rec(fs) => fs.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
         CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) | CV::Sym(_) => false,
     }
 }
@@ -2654,7 +2654,7 @@ fn cv_holds_no_fn(c: &CV) -> bool {
     match c {
         CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => true,
         CV::Set(xs) => xs.iter().all(cv_holds_no_fn),
-        CV::Rec(fs) => fs.iter().all(|(_, v)| cv_holds_no_fn(v)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().all(|(_, v)| cv_holds_no_fn(v)),
         CV::Tup(_) | CV::Fun(_) | CV::Sym(_) => false,
     }
 }
@@ -3492,8 +3492,6 @@ pub struct GenCore<'a> {
     /// and this one (see `repr`), shared with the caller, which reads it even where this
     /// generation fails
     pub seen: Rc<RefCell<Seen>>,
-    /// Field names that require a distinct record form in a trace
-    pub(crate) record_fields: Rc<RefCell<repr::RecordFields>>,
     /// The form of a value that carries none, from the forms earlier generations saw
     /// (`Seen::untracked`), fixed for this one
     pub untracked: Repr,
@@ -5447,8 +5445,20 @@ fn seq_graph(v: &V) -> Option<Vec<(CV, V)>> {
 
 /// A function-like value of the same kind as `like`, from a graph. A tuple stays one, as
 /// TLC keeps the interval a tuple's domain is, while a constant on 1..n becomes a function
-fn regraph(like: &V, g: Vec<(CV, V)>) -> V {
+fn regraph(like: &V, g: Vec<(CV, V)>) -> R<V> {
     let out = match like {
+        V::C(CV::ReplayRecord(_)) => {
+            let fields = g
+                .into_iter()
+                .map(|(k, v)| {
+                    let (CV::Str(n), Some(x)) = (k, crate::alias::fold(v)) else {
+                        return Err("a replayed record needs constant fields".into());
+                    };
+                    Ok((n, x))
+                })
+                .collect::<R<_>>()?;
+            V::C(CV::input_record(fields, crate::cv::RecordMode::Replay)?)
+        }
         V::Rec(_) | V::C(CV::Rec(_)) => V::Rec(
             g.into_iter()
                 .map(|(k, v)| {
@@ -5467,7 +5477,7 @@ fn regraph(like: &V, g: Vec<(CV, V)>) -> V {
         V::Tup(_) => V::Tup(g.into_iter().map(|(_, v)| v).collect()),
         _ => V::Fun(g),
     };
-    norm(out)
+    Ok(norm(out))
 }
 
 /// The field set of a record-like value and its fields: a constant set of names for a record
@@ -5545,7 +5555,7 @@ fn cv_kind(c: &CV) -> Option<u8> {
         CV::Bool(_) => Some(0),
         CV::Int(_) => Some(1),
         CV::Str(_) => Some(2),
-        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Some(3),
+        CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Some(3),
         CV::Set(_) | CV::Sym(_) => Some(4),
         CV::Model(m) => model_type(m).map(|t| 5u8.saturating_add(t as u8)),
     }
@@ -5824,7 +5834,10 @@ impl TlcOrder {
             // domains, so they compare by their values in the fields' order
             (CV::Rec(a), CV::Rec(b)) if let Some(o) = self.cmp_same_fields(a, b) => o?,
             // by domain size, then the domains in order, then the values
-            (CV::Tup(_) | CV::Rec(_) | CV::Fun(_), CV::Tup(_) | CV::Rec(_) | CV::Fun(_)) => {
+            (
+                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+            ) => {
                 let (g, h) = (Graph::of(x), Graph::of(y));
                 match g.len().cmp(&h.len()) {
                     Ordering::Equal => {
@@ -5949,7 +5962,7 @@ impl<'x> Graph<'x> {
     fn of(v: &'x CV) -> Self {
         match v {
             CV::Tup(xs) => Graph::Tup(xs),
-            CV::Rec(fs) => Graph::Rec(fs),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => Graph::Rec(fs),
             CV::Fun(kv) => Graph::Fun(kv),
             _ => unreachable!("only a tuple, record or function has a graph"),
         }
@@ -6285,7 +6298,7 @@ fn has_contiguous_int_set(c: &CV) -> bool {
             contiguous || xs.iter().any(has_contiguous_int_set)
         }
         CV::Tup(xs) => xs.iter().any(has_contiguous_int_set),
-        CV::Rec(fs) => fs.iter().any(|(_, v)| has_contiguous_int_set(v)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, v)| has_contiguous_int_set(v)),
         CV::Fun(kv) => kv
             .iter()
             .any(|(k, v)| has_contiguous_int_set(k) || has_contiguous_int_set(v)),
@@ -8797,7 +8810,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             let k = &k;
             let rep = match sh {
-                CV::Set(names) => CV::Rec(
+                CV::Set(names) => CV::try_rec(
                     names
                         .iter()
                         .map(|n| match n {
@@ -8805,7 +8818,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             _ => None,
                         })
                         .collect::<Option<_>>()?,
-                ),
+                )
+                .ok()?,
                 atom => atom.clone(),
             };
             let r = if var_left {
@@ -8965,7 +8979,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             {
                 Some((v.clone(), vec![]))
             }
-            _ => rec_parts(v),
+            // a function with other string keys must keep its function shape
+            _ => {
+                rec_parts(v).filter(|(_, fs)| fs.iter().all(|(n, _)| crate::cv::Record::accepts(n)))
+            }
         };
         let (Some((sa, fa)), Some((sb, fb))) = (parts(a), parts(b)) else {
             // a value of another kind, such as a tuple, joins the variant record as one of
@@ -9036,14 +9053,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             C(CV::Bool(false)) => return Ok(b),
             _ => bv(c)?,
         };
-        if [&a, &b]
-            .into_iter()
-            .any(|v| self.record_fields.borrow().may_change_form(v))
-        {
-            return Err(
-                "a runtime choice may change the TLC text of a record or an equal function".into(),
-            );
-        }
         if Self::any_h(&a, &b) {
             // each arm interned where it is taken, so its errors hold only there
             let x = Self::under(cx, &cs, true, |cx| self.lift(cx, &a))?;
@@ -9350,7 +9359,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     (V::Tup(_), _) | (_, V::Tup(_)) => V::Fun(vec![]),
                     _ => a,
                 };
-                regraph(&like, out)
+                regraph(&like, out)?
             }
         })
     }
@@ -10632,11 +10641,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.seen.borrow_mut().lose(Forms::of(repr));
                 Some(CV::Tup(vec![]))
             }
-            V::Rec(fs) => Some(CV::rec(
+            V::Rec(fs) => CV::try_rec(
                 fs.iter()
                     .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
                     .collect::<Option<_>>()?,
-            )),
+            )
+            .ok(),
             V::Fun(kv) => Some(CV::fun(
                 kv.iter()
                     .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
@@ -11123,7 +11133,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         m.insert(xs.len(), xs.iter().map(Self::of).collect());
                         Self::Tup(m)
                     }
-                    CV::Rec(fs) => {
+                    CV::Rec(fs) | CV::ReplayRecord(fs) => {
                         let mut names: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
                         names.sort();
                         names.dedup();
@@ -12273,7 +12283,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 && matches!(sc, CV::Set(_))
                                 && matches!(
                                     xc,
-                                    CV::Tup(_) | CV::Rec(_) | CV::Fun(_) | CV::Set(_)
+                                    CV::Tup(_)
+                                        | CV::Rec(_)
+                                        | CV::ReplayRecord(_)
+                                        | CV::Fun(_)
+                                        | CV::Set(_)
                                 ) =>
                         {
                             self.check(cx, false.into(), Kind::Error(Raise::Core));
@@ -12528,7 +12542,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             } else {
                 let mut any = C(CV::Bool(false));
                 for r in rows {
-                    let y = CV::Rec(names.iter().cloned().zip(r).collect());
+                    let y = CV::try_rec(names.iter().cloned().zip(r).collect())?;
                     let e = self.eq(cx, x, &C(y))?;
                     any = self.or(cx, any, e)?;
                 }
@@ -14454,7 +14468,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub(crate) fn unnormalizable(c: &CV) -> bool {
         match c {
             CV::Tup(xs) => xs.iter().any(Self::unnormalizable),
-            CV::Rec(fs) => fs.iter().any(|(_, x)| Self::unnormalizable(x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| Self::unnormalizable(x)),
             CV::Fun(kv) => kv
                 .iter()
                 .any(|(k, x)| Self::unnormalizable(k) || Self::unnormalizable(x)),
@@ -14515,7 +14529,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub(crate) fn printable(c: &CV) -> bool {
         match c {
             CV::Tup(xs) => xs.iter().all(Self::printable),
-            CV::Rec(fs) => fs.iter().all(|(_, x)| Self::printable(x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().all(|(_, x)| Self::printable(x)),
             CV::Fun(kv) => kv
                 .iter()
                 .all(|(k, x)| Self::printable(k) && Self::printable(x)),
@@ -15894,7 +15908,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.record_cv(&p.member(), x, rest, rest);
                 }
             }
-            CV::Rec(fs) => {
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
                 for (k, x) in fs {
                     self.record_cv(&p.field(k), x, rest, rest);
                     self.record_cv(&p.member(), x, rest, rest);
@@ -20495,7 +20509,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let select = |vc: &CV, h: &CV| -> Option<i64> {
             let t = match (vc, h) {
-                (CV::Rec(fs), CV::Str(k)) => fs.iter().find(|(f, _)| f == k).map(|(_, t)| t),
+                (CV::Rec(fs) | CV::ReplayRecord(fs), CV::Str(k)) => {
+                    fs.iter().find(|(f, _)| f == k).map(|(_, t)| t)
+                }
                 (CV::Tup(ts), CV::Int(i)) => usize::try_from(*i - 1).ok().and_then(|i| ts.get(i)),
                 (CV::Fun(kv), _) => kv.iter().find(|(k, _)| k == h).map(|(_, t)| t),
                 _ => None,
@@ -20984,10 +21000,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .with_effects(|b| b.java(op, &vals, &fcns, &held))
                     .unwrap_or_else(|| self.read_builtins(|b| b.java_pure(op, &vals, &fcns, &held)))
                 {
-                    Some(r) => r.map(|v| {
-                        self.record_fields.borrow_mut().observe(&v);
-                        V::C(v)
-                    }),
+                    Some(r) => r.map(V::C),
                     None => Err(crate::bundled::override_error(op).into()),
                 };
             }
@@ -23826,7 +23839,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             V::Fun(kv) => kv
                 .iter()
                 .map(|(k, v)| match k {
-                    CV::Str(f) => Ok((f.clone(), v.clone())),
+                    CV::Str(f) => {
+                        crate::cv::Record::check_name(f)?;
+                        Ok((f.clone(), v.clone()))
+                    }
                     _ => Err(refused().into()),
                 })
                 .collect::<R<_>>()
@@ -25117,7 +25133,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             IntDomain::Interval => self.key_stops(cx, key, |t| t != Top::Int)?,
             IntDomain::Record => self.key_stops(cx, key, |t| t != Top::Str)?,
             IntDomain::Unknown => match &v {
-                V::Rec(_) | V::C(CV::Rec(_)) => {
+                V::Rec(_) | V::C(CV::Rec(_) | CV::ReplayRecord(_)) => {
                     self.key_stops(cx, key, |t| t != Top::Str && t != Top::Model(None))?;
                     self.key_check(
                         cx,
@@ -25162,7 +25178,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let new = self.except_where(cx, env, &hit, old, rest, e, rest_doms)?;
             out.push((d, new));
         }
-        Ok(regraph(&v, out))
+        regraph(&v, out)
     }
 
     /// The EXCEPT of `old` at the rest `keys` of a path where `hit`, its key being present,
@@ -26805,7 +26821,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if kv.is_empty() {
             return Ok(empty_fcn(repr));
         }
-        Ok(regraph(&like, kv))
+        regraph(&like, kv)
     }
 
     /// A function set `[S -> T]`
@@ -26857,6 +26873,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut nested = Vec::new();
         let mut entries = Vec::new();
         for (n, x) in fs {
+            crate::cv::Record::check_name(n)?;
             let v = self.ev(cx, env, x)?;
             if let Some(ld) = cx.lazy_dom.take() {
                 nested.push((CV::Str(n.clone()), ld));
@@ -26888,6 +26905,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let mut out = Vec::new();
         for (n, x) in fs {
+            crate::cv::Record::check_name(n)?;
             out.push((n.clone(), self.ev(cx, env, x)?));
         }
         // sorted like record values, so [x : S, y : T] and [y : T, x : S] are one set
@@ -26960,11 +26978,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.ev_apply(cx, env, f, args)
     }
 
+    /// A field or domain lookup can read the environment without building its record
+    pub(crate) fn io_env_body(&self, e: &Ast) -> bool {
+        matches!(e, Ast::Apply(op, args) if op == crate::bundled::JAVA_OVERRIDE
+            && matches!(args.as_slice(), [Ast::Str(id)] if id == "IOUtils!IOEnv"))
+    }
+
     fn is_io_env(&self, env: &Env<'a>, e: &Ast) -> bool {
         matches!(e, Ast::Ident(n)
-            if matches!(self.global_def(env, n), Some(Ast::Apply(op, args))
-                if op == crate::bundled::JAVA_OVERRIDE
-                    && matches!(args.as_slice(), [Ast::Str(id)] if id == "IOUtils!IOEnv")))
+            if self.global_def(env, n).is_some_and(|body| self.io_env_body(body)))
     }
 
     /// A record field `r.f`

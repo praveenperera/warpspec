@@ -156,6 +156,16 @@ Inv == x[""] = 1
     }
 }
 
+fn assert_record_refusal(at: &str, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+    for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+        assert_eq!(v[field], json!(null), "{at} {field}: {v}");
+    }
+    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+}
+
 #[test]
 fn external_records_keep_their_field_names() {
     for (module, read, data, text) in [
@@ -190,6 +200,19 @@ fn external_records_keep_their_field_names() {
         let path = dir.path().join("data");
         std::fs::write(&path, data).unwrap();
         let read = read.replace("\"data\"", &format!("\"{}\"", path.display()));
+        // startup evaluates these definitions even when no action reads them
+        if module != "IOUtils" {
+            let unused = format!(
+                "---- MODULE M ----\nEXTENDS {module}\nVARIABLE x\nInput == {read}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            );
+            for backend in ["jit", "rustc"] {
+                for (at, (code, v)) in
+                    crate::support::check_modes(&unused, "INIT Init\nNEXT Next\n", &[], backend)
+                {
+                    assert_record_refusal(&format!("unused {read} {at}"), code, &v);
+                }
+            }
+        }
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, {module}\nVARIABLE x\nASSUME PrintT({read})\nInit == x = 0\nNext == UNCHANGED x\n====\n"
         );
@@ -197,12 +220,8 @@ fn external_records_keep_their_field_names() {
             for (at, (code, v)) in
                 crate::support::check_modes(&tla, "INIT Init\nNEXT Next\n", &[], backend)
             {
-                if module == "IOUtils" && matches!(backend, "jit" | "rustc") {
-                    assert_eq!(code, Some(1), "{read} {at}: {v}");
-                    assert_eq!(v["result"], "stopped", "{read} {at}: {v}");
-                    assert_eq!(v["prints"], json!([]), "{read} {at}: {v}");
-                    assert_eq!(v["stats"], json!(null), "{read} {at}: {v}");
-                    assert_eq!(v["trace"], json!(null), "{read} {at}: {v}");
+                if matches!(backend, "jit" | "rustc") {
+                    assert_record_refusal(&format!("{read} {at}"), code, &v);
                 } else {
                     assert_eq!(code, Some(0), "{read} {at}: {v}");
                     assert_eq!(v["prints"], json!([text]), "{read} {at}: {v}");
@@ -316,6 +335,10 @@ Inv == x # fn
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for backend in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], backend) {
+            if matches!(backend, "jit" | "rustc") {
+                assert_record_refusal(&at, code, &v);
+                continue;
+            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(
                 v["prints"],
@@ -330,19 +353,14 @@ Inv == x # fn
     }
 }
 
-/// Both examples reach the invariant failure at depth three. Compilation may stop
-/// before the search if a single encoding would lose the selected form
+/// TLC reaches the invariant failure at depth three. Only the interpreter can
+/// keep the two forms apart, including when the cold default check uses it
 fn check_record_forms(tla: &str, verify: impl Fn(&str, &Value)) {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for backend in BACKENDS.into_iter().chain(["interp", "auto"]) {
         for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], backend) {
-            if code == Some(1) && matches!(backend, "jit" | "rustc" | "auto") {
-                assert_eq!(v["result"], "stopped", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
-                for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
-                    assert_eq!(v[field], json!(null), "{at} {field}: {v}");
-                }
-                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            if matches!(backend, "jit" | "rustc") || (backend == "auto" && code == Some(1)) {
+                assert_record_refusal(&at, code, &v);
                 continue;
             }
             assert_eq!(code, Some(12), "{at}: {v}");
@@ -418,33 +436,51 @@ fn a_runtime_choice_of_equal_values_keeps_their_tlc_text() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("r.json");
     std::fs::write(&path, r#"{"0":1}"#).unwrap();
-    let tla = format!(
-        r#"---- MODULE M ----
+    let rec = "[0 |-> 1]";
+    let fun = r#"("0" :> 1)"#;
+    let records = "{[0 |-> 1]}";
+    let functions = r#"{("0" :> 1)}"#;
+    for (expr, first, second) in [
+        ("IF x = 0 THEN rec ELSE fn", rec, fun),
+        (
+            r"{v \in {rec} : x = 0} \cup {v \in {fn} : x # 0}",
+            records,
+            functions,
+        ),
+        (r"{rec} \cup {v \in {fn} : x = 1}", records, records),
+        (
+            r"CHOOSE v \in ({v \in {rec} : x = 0} \cup {v \in {fn} : x # 0}) : TRUE",
+            rec,
+            fun,
+        ),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
 EXTENDS Naturals, Json, TLC
 VARIABLE x
 rec == JsonDeserialize("{}")
 fn == "0" :> 1
 Init == x = 0
-Next == x < 2 /\ x' = x + 1 /\ PrintT(IF x = 0 THEN rec ELSE fn)
+Next == x < 2 /\ x' = x + 1 /\ PrintT({expr})
 Inv == x < 2
 ====
 "#,
-        path.display()
-    );
-    check_record_forms(&tla, |at, v| {
-        let rec = "[0 |-> 1]";
-        let fun = r#"("0" :> 1)"#;
-        assert_eq!(
-            v["prints"],
-            json!([rec, fun, rec, fun, rec, fun]),
-            "{at}: {v}"
+            path.display()
         );
-        for i in 0..3 {
+        check_record_forms(&tla, |at, v| {
+            // TLC runs each step again when it constructs and prints the trace
             assert_eq!(
-                v["trace"][i]["tla"],
-                json!({"x":i.to_string()}),
-                "{at}: {v}"
+                v["prints"],
+                json!([first, second, first, second, first, second]),
+                "{expr} on {at}: {v}"
             );
-        }
-    });
+            for i in 0..3 {
+                assert_eq!(
+                    v["trace"][i]["tla"],
+                    json!({"x":i.to_string()}),
+                    "{at}: {v}"
+                );
+            }
+        });
+    }
 }

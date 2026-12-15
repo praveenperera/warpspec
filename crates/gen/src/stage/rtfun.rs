@@ -219,7 +219,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             };
             g.push((k.clone(), v));
         }
-        Ok(regraph(like, g))
+        regraph(like, g)
     }
 
     /// `f \in S` for a function over a runtime domain: a function set by its domain and

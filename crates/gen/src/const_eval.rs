@@ -16,7 +16,7 @@
 
 use crate::cbor;
 use crate::cv::module_error as eval_error;
-use crate::cv::{CV, R, Sym};
+use crate::cv::{CV, R, RecordMode, Sym};
 use crate::stage::TlcOrder;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -375,7 +375,7 @@ impl StatsRecord {
                 }
             }
         }
-        Ok(CV::rec(known))
+        CV::try_rec(known)
     }
 
     /// Field `name`, or None when TLC's record has no such field
@@ -883,6 +883,16 @@ impl EffectBuiltins {
         self.0.borrow_mut().set_startup(on);
     }
 
+    /// A failed input conversion is final even for an unused definition
+    pub(crate) fn check_startup_records(&self) -> R<()> {
+        self.0
+            .borrow()
+            .record_stop
+            .get()
+            .cloned()
+            .map_or(Ok(()), Err)
+    }
+
     pub fn set_substituting(&self, on: bool) {
         self.0.borrow_mut().set_substituting(on);
     }
@@ -1096,6 +1106,8 @@ pub struct Builtins {
     /// Whether the definitions TLC computes before the ASSUMEs are being evaluated, where a
     /// file write happens as in an ASSUME
     startup: bool,
+    /// A record that cannot be represented in any compiled model
+    record_stop: std::cell::OnceCell<crate::cv::Fault>,
     /// Whether a definition the cfg substitutes for a constant is being evaluated as TLC
     /// computes it while it reads the spec, before its checker exists
     substituting: bool,
@@ -1281,14 +1293,14 @@ impl Builtins {
             CV::Tup(xs) if nested => xs
                 .iter()
                 .try_for_each(|x| self.within_listing_bound(x, op, nested)),
-            CV::Rec(fs) if nested => fs
+            CV::Rec(fs) | CV::ReplayRecord(fs) if nested => fs
                 .iter()
                 .try_for_each(|(_, x)| self.within_listing_bound(x, op, nested)),
             CV::Fun(kv) if nested => kv.iter().try_for_each(|(k, x)| {
                 self.within_listing_bound(k, op, nested)?;
                 self.within_listing_bound(x, op, nested)
             }),
-            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Ok(()),
+            CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Ok(()),
             CV::Sym(sym) => match &**sym {
                 // TLC never lists these, and lists an interval or `SUBSET S` with no
                 // `ValueVec` (`IntervalValue` and `SubsetValue` size their lists exactly)
@@ -1412,7 +1424,7 @@ impl Builtins {
     /// the generator does not keep
     fn note_unsorted_in(&mut self, v: &CV) {
         match v {
-            CV::Rec(fs) => {
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
                 self.note_unsorted_record(fs.iter().map(|(n, _)| n.as_str()));
                 fs.iter().for_each(|(_, x)| self.note_unsorted_in(x));
             }
@@ -1723,6 +1735,14 @@ impl Builtins {
     /// Marks evaluation of definitions before the ASSUMEs
     pub fn set_startup(&mut self, on: bool) {
         self.startup = on;
+    }
+
+    fn record_mode(&self) -> RecordMode<'_> {
+        match self.mode {
+            Replay::Live if self.startup => RecordMode::Startup(&self.record_stop),
+            Replay::Live => RecordMode::Compile,
+            Replay::Startup | Replay::AfterCheck(_) => RecordMode::Replay,
+        }
     }
 
     /// Marks the evaluation of a definition the cfg substitutes for a constant, which TLC
@@ -2319,7 +2339,7 @@ impl Builtins {
                     for (n, x) in fs {
                         out.push((n.clone(), self.draw(x)?));
                     }
-                    Ok(CV::rec(out))
+                    CV::try_rec(out)
                 }
                 Sym::Product(ss) => {
                     let mut out = Vec::new();
@@ -2763,7 +2783,7 @@ impl Builtins {
         for (k, v) in self.config_fields() {
             fields.push((k.to_string(), v.map_err(Unknown::why)?));
         }
-        Ok(CV::rec(fields))
+        CV::try_rec(fields)
     }
 
     /// Field `name` of `TLCGet("stats")` in a POSTCONDITION, which reads when the record's
@@ -3059,23 +3079,13 @@ impl Builtins {
                         .into()
                 })
             }),
-            ("IOUtils!IOEnv", []) => self
-                .env()
-                .iter()
-                .map(|(k, v)| {
-                    Ok((
-                        if warpspec_intern::is_name(k) {
-                            k.clone()
-                        } else {
-                            return Err(warpspec_value::Fault::unsupported(format!(
-                                "IOEnv field {k:?} with unknown order"
-                            )));
-                        },
-                        CV::Str(v.clone()),
-                    ))
-                })
-                .collect::<R<_>>()
-                .map(CV::rec),
+            ("IOUtils!IOEnv", []) => CV::input_record(
+                self.env()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), CV::Str(v.clone())))
+                    .collect(),
+                self.record_mode(),
+            ),
             ("IOUtils!atoi", [CV::Str(s)]) => s
                 .parse::<i32>()
                 .map(|i| CV::Int(i as i64))
@@ -3203,7 +3213,7 @@ impl Builtins {
                 }
                 fp
             }
-            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => {
+            CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => {
                 let g = v.graph().unwrap_or_default();
                 let keys: Vec<CV> = g.iter().map(|(k, _)| k.clone()).collect();
                 if crate::stage::sort_stops(&keys, &self.order) {
@@ -3616,6 +3626,7 @@ impl Builtins {
             &|m| self.has_model(m),
             &self.order,
             self.made_at(),
+            self.record_mode(),
         )
     }
 
@@ -3660,6 +3671,7 @@ impl Builtins {
             &|m| self.has_model(m),
             &self.order,
             self.made_at(),
+            self.record_mode(),
         )
     }
 
@@ -3693,7 +3705,7 @@ impl Builtins {
         let text = self.read_file(path, "JsonDeserialize")?;
         let j: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
-        let v = from_json(&j)?;
+        let v = from_json(&j, self.record_mode())?;
         // the Java builds each record with its fields in the file's order
         self.note_unsorted_in(&v);
         Ok(v)
@@ -3711,7 +3723,7 @@ impl Builtins {
             let j: serde_json::Value = serde_json::from_str(line).map_err(|e| {
                 eval_error(format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1))
             })?;
-            out.push(from_json(&j)?);
+            out.push(from_json(&j, self.record_mode())?);
         }
         let v = CV::Tup(out);
         self.note_unsorted_in(&v);
@@ -3803,13 +3815,14 @@ impl Builtins {
                     names.len()
                 ).into());
             }
-            out.push(CV::rec(
+            out.push(CV::input_record(
                 names
                     .iter()
                     .cloned()
                     .zip(vals.into_iter().map(CV::Str))
                     .collect(),
-            ));
+                self.record_mode(),
+            )?);
         }
         Ok(CV::Tup(out))
     }
@@ -4440,7 +4453,7 @@ impl Builtins {
     /// attributes and a record of children in the order TLC holds them (`held_order`)
     fn svg_elem(&self, e: &CV, held: &HeldFields, pure: bool) -> R<String> {
         let bad = |m: String| eval_error(format!("SVGElemToString: {m}"));
-        let CV::Rec(_) = e else {
+        let (CV::Rec(_) | CV::ReplayRecord(_)) = e else {
             return Err(bad(format!("an SVG element must be a record, not {e}")));
         };
         let string = |f: &str| match e.field(f) {
@@ -4479,7 +4492,7 @@ impl Builtins {
                 .enumerate()
                 .map(|(i, x)| (x.clone(), kids.elem(i)))
                 .collect(),
-            CV::Rec(fs) => self
+            CV::Rec(fs) | CV::ReplayRecord(fs) => self
                 .held_order(&children, fs, kids, SvgRead::Children)?
                 .into_iter()
                 .map(|(n, v)| (v, kids.field(&n)))
@@ -4620,7 +4633,7 @@ fn chi_square(expected: &CV, actual: &CV, alpha: &str, ord: &TlcOrder) -> R<CV> 
     // the Java pairs the counts by position, each function's in TLC's order of its domain
     let counts = |f: &CV| -> R<Vec<i64>> {
         let graph = match f {
-            CV::Rec(fs) => in_tlc_order(fs, ord, "ChiSquare")?,
+            CV::Rec(fs) | CV::ReplayRecord(fs) => in_tlc_order(fs, ord, "ChiSquare")?,
             _ => {
                 let g = f
                     .graph()
@@ -5084,7 +5097,7 @@ const COUNTERS: &[&str] = &["distinct", "generated", "diameter", "queue", "durat
 /// of `<<i, s>>`, as the sequence of each `s` in order of `i`
 fn to_trace(ce: &CV) -> R<CV> {
     let states = match ce {
-        CV::Rec(fs) => fs.iter().find(|(n, _)| n == "state").map(|(_, v)| v),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().find(|(n, _)| n == "state").map(|(_, v)| v),
         _ => None,
     }
     .ok_or_else(|| {
@@ -5414,7 +5427,9 @@ fn check_strict_string(v: &CV) -> R<()> {
             return as_written();
         }
         CV::Tup(xs) | CV::Set(xs) => return xs.iter().try_for_each(check_strict_string),
-        CV::Rec(fs) => return fs.iter().try_for_each(|(_, x)| check_strict_string(x)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
+            return fs.iter().try_for_each(|(_, x)| check_strict_string(x));
+        }
         CV::Fun(kv) => {
             return kv.iter().try_for_each(|(k, x)| {
                 check_strict_string(k)?;
@@ -5673,7 +5688,7 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
             }
             o.push('}');
         }
-        CV::Rec(fs) => {
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
             let fs = record_in_order(v, fs, ord, held);
             o.push('[');
             for (i, (n, x)) in fs.iter().enumerate() {
@@ -5851,7 +5866,7 @@ fn write_json(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) 
         CV::Str(s) | CV::Model(s) => json_string(o, s),
         CV::Tup(xs) => write_json_array(o, xs, ord, held, true)?,
         CV::Set(_) | CV::Sym(_) => write_json_array(o, &json_members(v, ord)?, ord, held, false)?,
-        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v, ord, held)?,
+        CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => write_json_object(o, v, ord, held)?,
     }
     Ok(())
 }
@@ -5883,7 +5898,7 @@ fn write_json_array(
 /// (`record_in_order`)
 fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<()> {
     let pairs: Vec<(String, CV, &HeldFields)> = match v {
-        CV::Rec(fs) => record_in_order(v, fs, ord, held)
+        CV::Rec(fs) | CV::ReplayRecord(fs) => record_in_order(v, fs, ord, held)
             .into_iter()
             .map(|(n, x)| {
                 let h = held.field(&n);
@@ -5945,15 +5960,18 @@ fn json_object(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
 
 /// A JSON value as the Json module reads it: arrays as sequences, objects as records,
 /// numbers as 32-bit integers (see [`gson_int`])
-fn from_json(j: &serde_json::Value) -> R<CV> {
+fn from_json(j: &serde_json::Value, mode: RecordMode<'_>) -> R<CV> {
     use serde_json::Value as J;
     Ok(match j {
-        J::Array(xs) => CV::Tup(xs.iter().map(from_json).collect::<R<_>>()?),
-        J::Object(m) => CV::rec(
-            m.iter()
-                .map(|(k, v)| Ok((k.clone(), from_json(v)?)))
-                .collect::<R<_>>()?,
-        ),
+        J::Array(xs) => CV::Tup(xs.iter().map(|x| from_json(x, mode)).collect::<R<_>>()?),
+        J::Object(m) => {
+            return CV::input_record(
+                m.iter()
+                    .map(|(k, v)| Ok((k.clone(), from_json(v, mode)?)))
+                    .collect::<R<_>>()?,
+                mode,
+            );
+        }
         J::Bool(b) => CV::Bool(*b),
         J::String(s) => CV::Str(s.clone()),
         J::Number(n) => CV::Int(gson_int(n)),
@@ -6184,7 +6202,7 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
                     rem /= c;
                     out.push((name.clone(), unrank_cv(set, sub)?));
                 }
-                Ok(CV::rec(out))
+                CV::try_rec(out)
             }
             Sym::Subset(inner) => {
                 let elems = inner.elems()?;
@@ -6524,8 +6542,14 @@ mod tests {
         ]);
         let j = json_node(&v, None, HeldFields::NORMALIZED).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
-        let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
-        // sets come back as sequences and functions as records, as in TLC
+        // JSON reads the numeric function key back as a record field
+        let mut data: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert!(matches!(
+            from_json(&data, RecordMode::Compile),
+            Err(crate::cv::Fault::Unsupported(_))
+        ));
+        data["f"] = serde_json::json!({"key":0});
+        let back = from_json(&data, RecordMode::Compile).unwrap();
         assert_eq!(back.field("n").unwrap(), CV::Int(3));
         assert_eq!(
             back.field("s").unwrap(),
@@ -6533,7 +6557,7 @@ mod tests {
         );
         assert_eq!(
             back.field("f").unwrap(),
-            CV::rec(vec![("2".into(), CV::Int(0))])
+            CV::rec(vec![("key".into(), CV::Int(0))])
         );
     }
 
@@ -6928,19 +6952,20 @@ mod tests {
         };
         let st = |x: &str| CV::Str(x.into());
         let sym = |s: Sym| CV::Sym(Box::new(s));
+        let record = |fs| crate::cv::Record::in_order(fs, RecordMode::Compile).unwrap();
         let names = || CV::set(vec![st("zeta"), st("alpha")]);
         let empty_fcn = Ok(CV::Int(-1747993664));
         for (v, want) in [
             (names(), -1513802782),
             (
-                CV::Rec(vec![
+                record(vec![
                     ("zeta".into(), CV::Int(1)),
                     ("alpha".into(), CV::Int(2)),
                 ]),
                 237457325,
             ),
             (
-                CV::Rec(vec![
+                record(vec![
                     ("alpha".into(), CV::Int(2)),
                     ("zeta".into(), CV::Int(1)),
                 ]),
@@ -6977,7 +7002,7 @@ mod tests {
         }
         assert_eq!(fp(CV::Tup(vec![])), empty_fcn);
         assert_eq!(fp(CV::Fun(vec![])), empty_fcn);
-        assert_eq!(fp(CV::Rec(vec![])), empty_fcn);
+        assert_eq!(fp(record(vec![])), empty_fcn);
         // a function over 1..2 is the tuple it equals
         assert_eq!(
             fp(CV::Fun(vec![

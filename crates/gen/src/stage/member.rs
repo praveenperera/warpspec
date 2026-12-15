@@ -135,7 +135,7 @@ impl Shape {
             CV::Str(_) => Shape::Str,
             CV::Set(xs) => Shape::Set(Shape::common(xs)?.map(Box::new)),
             CV::Tup(xs) => Shape::Tup(xs.iter().map(Shape::of).collect::<Option<_>>()?),
-            CV::Rec(fs) => Shape::Rec(
+            CV::Rec(fs) | CV::ReplayRecord(fs) => Shape::Rec(
                 fs.iter()
                     .map(|(f, v)| Some((f.clone(), Shape::of(v)?)))
                     .collect::<Option<_>>()?,

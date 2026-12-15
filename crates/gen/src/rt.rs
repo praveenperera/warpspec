@@ -1283,10 +1283,10 @@ fn write_tlc(c: &CV, o: &mut String) {
             }
             o.push('}');
         }
-        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => {
+        CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => {
             let kv = c.graph().unwrap_or_default();
             let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-            let sh = if matches!(c, CV::Rec(_)) {
+            let sh = if matches!(c, CV::Rec(_) | CV::ReplayRecord(_)) {
                 Shape::Rec
             } else {
                 Shape::of(&keys)
@@ -1397,7 +1397,7 @@ mod tests {
             CV::Str("a\"b".into()),
             CV::Int(-3),
             CV::set(vec![CV::Int(2), CV::Int(1)]),
-            CV::Rec(vec![("x".into(), CV::Bool(true))]),
+            CV::rec(vec![("x".into(), CV::Bool(true))]),
             CV::Fun(vec![(CV::Model("p".into()), CV::Int(1))]),
         ]);
         assert_eq!(
