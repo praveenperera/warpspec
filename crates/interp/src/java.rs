@@ -488,6 +488,9 @@ impl<'p> Machine<'p> {
                 self.eval(a, env, cx)
             })
             .collect::<R<Vec<Value>>>()?;
+        if op.id().initializes_environment() {
+            self.initialize_io_utils()?;
+        }
         match (op, vals.as_slice()) {
             (
                 Java::ToJson
@@ -848,10 +851,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// One environment variable, `IOEnv.name`. TLC interns every variable's value when it
-    /// loads IOUtils, before it evaluates anything, so a value is new to tier 0 only while
-    /// no evaluation has interned a string, else it would rank after strings TLC ranks it
-    /// before
+    /// A projection from the environment already interned by IOUtils
     fn env_var(&self, name: &Atom) -> R<Value> {
         let Some(v) = std::env::var_os(name.as_str()) else {
             return Err(Fault::eval(format!(
@@ -859,22 +859,7 @@ impl<'p> Machine<'p> {
                 name.as_str()
             )));
         };
-        let v = v.to_string_lossy();
-        let i = &self.prog.interner;
-        // TLC interned it as it loaded IOUtils, after the spec's own strings and before any
-        // it evaluates, which tier 0 matches only for a string interned by then or the first
-        // one after
-        let fresh = match i.get(&v) {
-            Some(a) => a.rank() > self.prog.interned_at_load,
-            None => i.ranked() > self.prog.interned_at_load,
-        };
-        if fresh && !self.environment_loaded.get() {
-            return Err(Fault::unsupported(format!(
-                "IOEnv.{}, a string TLC interned when it loaded IOUtils, before the strings this check has made since",
-                name.as_str()
-            )));
-        }
-        Ok(Value::Str(i.atom(&v)))
+        Ok(Value::Str(self.prog.interner.atom(&v.to_string_lossy())))
     }
 
     /// DyadicRationals!Reduce as its Java computes it: `p` itself when `gcd(p.num, p.den)` is

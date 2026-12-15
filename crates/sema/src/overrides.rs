@@ -336,6 +336,11 @@ catalog! {
 }
 
 impl JavaOverride {
+    /// Whether invoking this method initializes IOUtils and interns the environment
+    pub fn initializes_environment(self) -> bool {
+        self.operator().module == "IOUtils"
+    }
+
     /// Whether the Java callback can request evaluation of the TLA+ body
     pub const fn has_fallback(self) -> bool {
         matches!(self, Self::ReplaceFirstSubSeq | Self::ReplaceAllSubSeqs)

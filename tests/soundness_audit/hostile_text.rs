@@ -859,23 +859,51 @@ Inv == y = 0
 #[cfg(unix)]
 fn environment_names_precede_computed_strings() {
     let dir = tempdir().unwrap();
-    for (defs, init, inv) in [
+    let names = r#"A1 == "z" \o "_key" A2 == "a" \o "_key""#;
+    let order = "ASSUME PrintT(SetToSeq({A1, A2}))";
+    let early = json!([r#"<<"a_key", "z_key">>"#]);
+    let late = json!([r#"<<"z_key", "a_key">>"#]);
+    for (defs, init, inv, prints) in [
         (
-            r#"A1 == "z" \o "_key"
-A2 == "a" \o "_key"
-ASSUME SetToSeq({A1, A2})[1] = A2"#,
+            format!("Env == IOEnv\n{names}\nASSUME SetToSeq({{A1, A2}})[1] = A2"),
             "0",
             "x = 0",
+            json!([]),
         ),
         (
-            "",
+            "Env == IOEnv".to_owned(),
             r#"SetToSeq({"z" \o "_key", "a" \o "_key"})"#,
             r#"x[1] = "a" \o "_key""#,
+            json!([]),
         ),
-        ("", "0", r#"IOEnv.HOME # """#),
+        (
+            "Env == IOEnv".to_owned(),
+            "0",
+            r#"IOEnv.HOME # """#,
+            json!([]),
+        ),
+        (format!("{names}\n{order}"), "0", "x = 0", late.clone()),
+        (
+            format!("{names}\nEnv == IOEnv\n{order}"),
+            "0",
+            "x = 0",
+            late,
+        ),
+        (
+            format!("N == atoi(\"1\")\n{names}\n{order}"),
+            "0",
+            "x = 0",
+            early.clone(),
+        ),
+        (
+            format!("H == IOEnv.HOME\n{names}\n{order}"),
+            "0",
+            "x = 0",
+            early,
+        ),
     ] {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, TLC, IOUtils, Sequences, SequencesExt\nVARIABLE x\nEnv == IOEnv\n{defs}\nInit == x = {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, IOUtils, Sequences, SequencesExt\nVARIABLE x\n{defs}\nInit == x = {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
         );
         let (spec, cfg) = write_spec(
             dir.path(),
@@ -906,6 +934,7 @@ ASSUME SetToSeq({A1, A2})[1] = A2"#,
                 .output()
                 .unwrap();
             let v = json(&out);
+            assert_eq!(v["prints"], prints, "{defs} {b}: {v}");
             assert_eq!(out.status.code(), Some(0), "{init} {b}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{init} {b}: {v}");
             assert!(v["trace"].is_null(), "{v}");
@@ -919,21 +948,45 @@ ASSUME SetToSeq({A1, A2})[1] = A2"#,
 fn search_records_keep_field_order_in_finalizers() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("r.json");
-    std::fs::write(&path, r#"{"z_dyn":1,"0_dyn":2}"#).unwrap();
     let rec = "[z_dyn |-> 1, 0_dyn |-> 2]";
-    for (option, def, register) in [
-        ("ALIAS A", "A == [q |-> x]", false),
+    let input = r#"{"z_dyn":1,"0_dyn":2}"#;
+    for (option, def, data, expected) in [
+        ("ALIAS A", "A == [q |-> x]", input, Some(rec.to_owned())),
         (
             "POSTCONDITION Post",
             "Post == PrintT(CounterExample)",
-            false,
+            input,
+            Some(format!(
+                "[state |-> {{<<1, [x |-> {rec}]>>}}, action |-> {{}}]"
+            )),
         ),
         (
             "POSTCONDITION Post",
             r#"Post == ToJson(TLCGet(1)) = "{" \o "\"z" \o "_dyn\":1,\"0" \o "_dyn\":2}""#,
-            true,
+            input,
+            None,
+        ),
+        (
+            "POSTCONDITION Post",
+            r#"Post == ToJson([TLCGet(1) EXCEPT !["0" \o "_dyn"] = 9]) = "{" \o "\"z" \o "_dyn\":1,\"0" \o "_dyn\":9}""#,
+            input,
+            None,
+        ),
+        (
+            "ALIAS A",
+            r#"A == [q |-> [x EXCEPT !["a" \o "_dyn"] = 9]]"#,
+            r#"{"z_dyn":1,"a_dyn":2}"#,
+            Some("[z_dyn |-> 1, a_dyn |-> 9]".to_owned()),
+        ),
+        (
+            "POSTCONDITION Post",
+            r#"Post == PrintT([ToTrace(CounterExample)[1].x EXCEPT !["0" \o "_dyn"] = 9])"#,
+            input,
+            Some("[z_dyn |-> 1, 0_dyn |-> 9]".to_owned()),
         ),
     ] {
+        std::fs::write(&path, data).unwrap();
+        let register = expected.is_none();
         let read = format!(r#"JsonDeserialize("{}")"#, path.display());
         let (init, inv) = if register {
             (format!(r#"TLCSet(1, {read}) /\ x = 0"#), "x = 0")
@@ -957,10 +1010,13 @@ fn search_records_keep_field_order_in_finalizers() {
                     assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
                     assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
                     if option == "ALIAS A" {
-                        assert_eq!(v["trace"][0]["tla"], json!({"q":rec}), "{at}: {v}");
+                        assert_eq!(v["trace"][0]["tla"], json!({"q":expected}), "{at}: {v}");
                     } else {
-                        let ce = format!("[state |-> {{<<1, [x |-> {rec}]>>}}, action |-> {{}}]");
-                        assert_eq!(v["postcondition"]["printed"], json!([ce]), "{at}: {v}");
+                        assert_eq!(
+                            v["postcondition"]["printed"],
+                            json!([expected]),
+                            "{at}: {v}"
+                        );
                     }
                 }
             }

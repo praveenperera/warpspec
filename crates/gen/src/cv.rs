@@ -120,6 +120,14 @@ impl Record {
         self.1.is_some()
     }
 
+    /// RecordValue.takeExcept replaces values in place in a copy of the field array
+    pub(crate) fn with_values(&self, fields: Vec<(String, CV)>) -> R<Self> {
+        if !self.iter().map(|p| &p.0).eq(fields.iter().map(|p| &p.0)) {
+            return Err("an update that changes a record's field names".into());
+        }
+        Ok(Self(fields, self.1.clone()))
+    }
+
     /// Transform the values without changing any field names
     pub(crate) fn map(&self, f: impl Fn(&CV) -> CV) -> Self {
         Self(

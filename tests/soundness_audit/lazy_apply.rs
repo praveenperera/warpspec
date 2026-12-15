@@ -1286,7 +1286,7 @@ fn mixed_domains_stay_lazy_until_a_function_is_listed() {
 #[test]
 fn application_targets_inherit_lazy_evaluation() {
     let tla = r#"---- MODULE M ----
-EXTENDS Naturals, Sequences, TLC
+EXTENDS Naturals, Sequences, TLC, FiniteSets
 VARIABLE x
 f == [y \in {1, "a"} |-> 0]
 R == [a |-> [k \in {1, "a"} |-> 0]]
@@ -1316,6 +1316,10 @@ Inv ==
     /\ SubSeq(<<f, 1>>, 2, 2)[1] = 1
     /\ (IF x = 0 THEN <<f, 1>> ELSE <<1, 1>>)[2] = 1
     /\ (CASE x = 0 -> <<f, 1>> [] OTHER -> <<1, 1>>)[2] = 1
+    /\ Len(<<([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]>>) = 1
+    /\ Len(<< <<[y \in {1, "a"} |-> 0]>>[1] >>) = 1
+    /\ Cardinality({([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]}) = 1
+    /\ ([a |-> [b |-> [y \in {1, "a"} |-> 0], c |-> 1]])["a"].c = 1
 ====
 "#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
@@ -1323,6 +1327,36 @@ Inv ==
         for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// Picking a function leaves its body unforced even without a second application
+#[test]
+fn picking_a_function_does_not_execute_its_body() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Len(<<([a |-> [y \in {1, "a"} |-> 1 \div 0], b |-> 1])["a"]>>) = 1
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            if matches!(b, "jit" | "rustc") && code == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            } else {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            }
             assert!(v["trace"].is_null(), "{at}: {v}");
         }
     }

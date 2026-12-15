@@ -566,6 +566,7 @@ fn shaped<'a>(
             hint: Hint::Elems(Box::new(hint(g, env, body, d))),
             fun: matches!(&bounds[..], [b] if !is_interval(g, env, b, d)),
         }),
+        Ast::Field(r, _) if g.is_io_env(env, r) => leaf(cx).map(Shaped::plain),
         Ast::Field(r, f) => {
             let rec = shaped(g, cx, env, r, d, in_startup)?;
             match rec.field(f) {

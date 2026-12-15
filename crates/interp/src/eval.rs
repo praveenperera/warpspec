@@ -789,7 +789,7 @@ pub(crate) struct Machine<'p> {
     /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
-    pub(crate) environment_loaded: Cell<bool>,
+    environment_loaded: Cell<bool>,
     /// Tool.getActions uses TLCState.Empty before any checker owns registers
     pub(crate) splitting_actions: Cell<bool>,
     early_domains: RefCell<Vec<(OpId, Vec<Value>)>>,
@@ -2707,6 +2707,20 @@ impl<'p> Machine<'p> {
         Ok(sets)
     }
 
+    /// IOUtils constructs ENV in its static initializer on the first method call
+    pub(crate) fn initialize_io_utils(&self) -> R<()> {
+        if !self.environment_loaded.get() {
+            for (key, value) in
+                warpspec_sema::order::io_environment(&[]).map_err(Fault::unsupported)?
+            {
+                self.prog.interner.atom(&key);
+                self.prog.interner.atom(&value);
+            }
+            self.environment_loaded.set(true);
+        }
+        Ok(())
+    }
+
     /// A replaced name resolves to the definition even when its target already holds a value
     pub(crate) fn compute_startup(&self, id: OpId, slot: DefinitionSlot) -> R<()> {
         let op = &self.prog.ops[id as usize];
@@ -2714,16 +2728,7 @@ impl<'p> Machine<'p> {
             op.body,
             Expr::Builtin(Bi::Java(crate::java::Java::IoEnv), _)
         ) {
-            if !self.environment_loaded.get() {
-                for (key, value) in
-                    warpspec_sema::order::io_environment(&[]).map_err(Fault::unsupported)?
-                {
-                    self.prog.interner.atom(&key);
-                    self.prog.interner.atom(&value);
-                }
-                self.environment_loaded.set(true);
-            }
-            return Ok(());
+            return self.initialize_io_utils();
         }
         if !op.rec_fn {
             return match slot {

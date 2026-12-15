@@ -1170,9 +1170,11 @@ fn startup_plan<'g>(
                     ));
                 }
             }
-            // IOEnv keeps the environment as a map until a use needs its whole record
-            let compute = !state
-                && (g.io_env_body(&d.body) || effects || makes_strings(name, g, &mut strings));
+            // installing the override does not invoke it. A user definition that
+            // reads IOEnv, including a bare alias, does initialize the Java class
+            let installing_env = g.java_defs.contains(name) && g.io_env_body(&d.body);
+            let compute =
+                !state && !installing_env && (effects || makes_strings(name, g, &mut strings));
             steps.push(StartupStep::Define {
                 name,
                 compute,
@@ -1392,7 +1394,9 @@ fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_onl
             Ast::Ident(x) | Ast::Apply(x, _) if x == "ToString" => !unknown_only,
             Ast::Apply(x, args) if x == bundled::JAVA_OVERRIDE => {
                 matches!(args.first(), Some(Ast::Str(op)) if const_eval::JavaStrings::of(op)
-                    .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder))
+                    .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder)
+                    || (!unknown_only && warpspec_sema::overrides::JavaOverride::qualified(op)
+                        .is_some_and(|id| id.initializes_environment())))
             }
             _ => false,
         };

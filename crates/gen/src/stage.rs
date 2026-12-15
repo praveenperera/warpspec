@@ -5446,19 +5446,21 @@ fn seq_graph(v: &V) -> Option<Vec<(CV, V)>> {
 /// A function-like value of the same kind as `like`, from a graph. A tuple stays one, as
 /// TLC keeps the interval a tuple's domain is, while a constant on 1..n becomes a function
 fn regraph(like: &V, g: Vec<(CV, V)>) -> R<V> {
+    fn update(rec: &crate::cv::Record, g: Vec<(CV, V)>) -> R<crate::cv::Record> {
+        let fields = g
+            .into_iter()
+            .map(|(k, v)| {
+                let (CV::Str(n), Some(x)) = (k, crate::alias::fold(v)) else {
+                    return Err("a replayed record needs constant fields".into());
+                };
+                Ok((n, x))
+            })
+            .collect::<R<_>>()?;
+        rec.with_values(fields)
+    }
     let out = match like {
-        V::C(CV::ReplayRecord(_)) => {
-            let fields = g
-                .into_iter()
-                .map(|(k, v)| {
-                    let (CV::Str(n), Some(x)) = (k, crate::alias::fold(v)) else {
-                        return Err("a replayed record needs constant fields".into());
-                    };
-                    Ok((n, x))
-                })
-                .collect::<R<_>>()?;
-            V::C(CV::input_record(fields, crate::cv::RecordMode::Replay)?)
-        }
+        V::C(CV::ReplayRecord(rec)) => V::C(CV::ReplayRecord(update(rec, g)?)),
+        V::C(CV::Rec(rec)) if rec.observed() => V::C(CV::Rec(update(rec, g)?)),
         V::Rec(_) | V::C(CV::Rec(_)) => V::Rec(
             g.into_iter()
                 .map(|(k, v)| {
@@ -10520,6 +10522,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(self.ti(cx, Root::combine(&parts, BinOp::Add), Some((0, most))))
             }
             V::Sparse(..) => Ok(self.sp_card(cx, s)),
+            // a singleton never compares or materializes its only member
+            V::Elems(xs) if xs.len() == 1 => Ok(V::C(CV::Int(1))),
             V::Elems(_) | V::X(_) => {
                 if let Some(c) = self.const_cv(s) {
                     return Ok(V::C(CV::Int(c.elems()?.len() as i64)));
@@ -27135,7 +27139,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         false
     }
 
-    fn is_io_env(&self, env: &Env<'a>, e: &Ast) -> bool {
+    pub(crate) fn is_io_env(&self, env: &Env<'a>, e: &Ast) -> bool {
         matches!(e, Ast::Ident(n)
             if self.global_def(env, n).is_some_and(|body| self.io_env_body(body)))
     }
@@ -27367,7 +27371,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut got = None;
         for (i, x) in elems.iter().enumerate() {
             if i == at {
-                got = Some(self.eval_picked(cx, env, x, keep_lazy, keep_lazy_rhs)?);
+                // the member is evaluated as part of the target even if its
+                // result is never applied again
+                got = Some(cx.in_target(true, |cx| {
+                    self.eval_picked(cx, env, x, keep_lazy, keep_lazy_rhs)
+                })?);
             } else {
                 self.ev_unforced(cx, env, x)?;
             }

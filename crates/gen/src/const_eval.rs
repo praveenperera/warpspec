@@ -2916,6 +2916,12 @@ impl Builtins {
         classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
+        if self.made_at() == Some(crate::cv::MadeAt::Startup)
+            && JavaOverride::qualified(op).is_some_and(JavaOverride::initializes_environment)
+            && let Err(err) = self.startup_environment()
+        {
+            return Some(Err(self.fail(err)));
+        }
         let result = self.java_op(op, args, classes, held)?;
         Some(
             result
