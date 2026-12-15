@@ -212,6 +212,8 @@ pub enum StopReason {
     Unsettled,
     /// The model cannot establish how TLC recovers the trace
     TraceRecovery,
+    /// Requested search mode cannot implement the model's semantics
+    Unsupported,
     /// Any other runner error.
     RunnerError,
 }
@@ -236,6 +238,7 @@ impl StopReason {
             Self::NeedSkipLiveness => "need_skip_liveness",
             Self::Unsettled => "unsettled",
             Self::TraceRecovery => "trace_recovery",
+            Self::Unsupported => "unsupported",
             Self::RunnerError => "runner_error",
         }
     }
@@ -258,6 +261,7 @@ impl StopReason {
             "need_skip_liveness" => Some(Self::NeedSkipLiveness),
             "unsettled" => Some(Self::Unsettled),
             "trace_recovery" => Some(Self::TraceRecovery),
+            "unsupported" => Some(Self::Unsupported),
             "runner_error" => Some(Self::RunnerError),
             _ => None,
         }

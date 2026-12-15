@@ -13,3 +13,8 @@ links = "warpspec_abi"
 build = "build.rs"
 
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+wire = ["dep:serde", "dep:serde_json"]

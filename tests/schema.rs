@@ -740,6 +740,7 @@ Late == x # 4
 
     let continued = "INIT Init\nNEXT Next\nINVARIANT Early Quit Late\n";
     let ordered = stopped(continued, &["--continue"]);
+    assert_eq!(ordered["error"]["reason"], "unsettled");
     assert_eq!(
         ordered["invariants_before_stop"],
         serde_json::json!(["Early"])

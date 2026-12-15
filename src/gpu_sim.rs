@@ -238,14 +238,15 @@ pub fn ran(
     let summary = json!({
         "spec": meta.name, "mode": "simulate", "generated_model": true,
         "state_bytes": meta.words * 8, "init": meta.init_states(), "seconds": seconds,
-        "simulation": {
-            "init_generated": meta.init_generated, "temporal_checks": 0,
-            "seed": plan.seed, "traces": plan.traces, "depth": plan.depth,
-            "traces_completed": walked.completed, "states_generated": generated,
-            "max_depth_reached": walked.max_depth,
-            "mean_depth": if walked.completed == 0 { 0.0 } else { walked.steps as f64 / walked.completed as f64 },
-            "states_per_s": generated as f64 / seconds.max(1e-9),
-            "failing_trace": failing,
+        "simulation": warpspec_abi::wire::Simulation {
+            init_generated: meta.init_generated, temporal_checks: 0,
+            seed: Some(match plan.seed {
+                crate::runner::SimSeed::Own(n)=>warpspec_abi::wire::Seed::Native(n),
+                crate::runner::SimSeed::Tlc(n)=>warpspec_abi::wire::Seed::Tlc(n),
+            }), traces:Some(plan.traces),depth:Some(plan.depth),
+            traces_completed:walked.completed,states_generated:generated,max_depth_reached:walked.max_depth,
+            mean_depth:if walked.completed==0{0.0}else{walked.steps as f64/walked.completed as f64},
+            states_per_s:Some(generated as f64/seconds.max(1e-9)),failing_trace:failing,
         },
         "extra": extra,
     });
@@ -287,9 +288,9 @@ pub fn ran(
         } else if let Some(err) = bad_err {
             o.insert(
                 "runner_stop".into(),
-                json!({
-                    "kind": warpspec_abi::StopReason::RunnerError.as_wire(),
-                    "message": format!("unrecognized GPU simulation error bits {err:#x}"),
+                json!(warpspec_abi::wire::RunnerStop {
+                    message: Some(format!("unrecognized GPU simulation error bits {err:#x}")),
+                    ..warpspec_abi::wire::RunnerStop::new(warpspec_abi::StopReason::RunnerError)
                 }),
             );
         }

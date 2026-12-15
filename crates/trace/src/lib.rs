@@ -83,7 +83,8 @@ pub use value::Val;
 /// - 15: action IDs per slot and the startup failure `GenFailure::ActionSplit`
 /// - 16: stable native import IDs and import table identity
 /// - 17: runtime hooks, worker count and per-invariant entry point in the model record
-pub const GENERATOR_CONTRACT: u32 = 17;
+/// - 18: distinguish initial state encoding failures from unsupported models
+pub const GENERATOR_CONTRACT: u32 = 18;
 
 /// Derived compile-time hash combining [`GENERATOR_CONTRACT`] with `warpspec-abi`'s
 /// [`warpspec_abi::ABI_SCHEMA_HASH`], so any ABI wire change automatically invalidates cached

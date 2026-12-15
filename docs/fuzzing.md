@@ -46,6 +46,8 @@ FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv
 xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 --archive <dir> FuzzInput.cfg FuzzInput.tla
 ```
 
+For JSON checks, the adapter uses `result`, `error.kind` and the optional `error.reason`. An unsupported backend or an unsettled search gives no answer. An initial encoding failure is an encoding stop. An unclassified runner failure is a fault. Diagnostic text does not select the result.
+
 The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --tlc-ints --threads 1 --json --no-trace --no-cache --slots 2^24` using the pinned `--warpspec` binary (a bare name is looked up on `PATH` first, as a shell would, skipping files this user may not execute) and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
 
 | warpspec result | Adapter exit status | FuzzTLA verdict |

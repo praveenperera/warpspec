@@ -902,7 +902,8 @@ fn confirmed_refusal(
     exit: Option<i32>,
     cancel: Option<&crate::proc::Cancel>,
 ) -> Option<String> {
-    let GenFailure::Other(message) = meta.failure.as_ref()? else {
+    let (GenFailure::Other(message) | GenFailure::InitEncoding(message)) = meta.failure.as_ref()?
+    else {
         return None;
     };
     (matches!(verdict, Verdict::Stopped(stop) if stop.kind == StopKind::Generation)

@@ -104,6 +104,7 @@ const fn hash_widths(mut h: ConstHasher, widths: &[usize]) -> ConstHasher {
 pub const ABI_SCHEMA_HASH: u64 = hash_widths(
     ConstHasher::new()
         .write_bytes(b"warpspec-abi")
+        .write_bytes(b"runner-wire-2")
         .write_u32(ABI_VERSION)
         .write_u32(MIN_ABI_VERSION)
         .write_bytes(ENTRY_SYMBOL.as_bytes())
@@ -203,6 +204,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_bytes(StopReason::NeedSkipLiveness.as_wire().as_bytes())
 .write_bytes(StopReason::Unsettled.as_wire().as_bytes())
 .write_bytes(StopReason::TraceRecovery.as_wire().as_bytes())
+.write_bytes(StopReason::Unsupported.as_wire().as_bytes())
 .write_bytes(StopReason::RunnerError.as_wire().as_bytes())
 .write_bytes(CheckerCauseKind::Deadlock.as_wire().as_bytes())
 .write_bytes(CheckerCauseKind::EncodingOverflow.as_wire().as_bytes())

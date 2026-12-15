@@ -14,9 +14,7 @@ use color_eyre::eyre::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::adapter::{
-    WarpspecBin, generator_crashed, init_outside_encoding, one_line, sound_runner_refusal,
-};
+use super::adapter::{ReportError, Stopped, WarpspecBin, one_line, sound_runner_refusal};
 use crate::util::{self, Waited};
 use crate::verify::conformance::Evidence;
 use crate::verify::trace_validate::{
@@ -932,13 +930,6 @@ struct ReportViolation {
     property: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-struct ReportError {
-    #[serde(default)]
-    kind: String,
-    message: Option<String>,
-}
-
 #[derive(Deserialize)]
 struct Found {
     kind: String,
@@ -1006,23 +997,13 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             "assumption" => Outcome::Assumption,
             _ => Outcome::EvalError(u8::try_from(report.exit_code).ok()),
         },
-        "stopped" if error.kind == "encoding_overflow" => Outcome::Unanswered(Unanswered::Encoding),
-        // the zero-rustc backend names itself in a refusal of a model it cannot lower
-        "stopped" if error.kind == "usage" && unsupported(&message) => {
-            Outcome::Unanswered(Unanswered::Backend)
-        }
-        "stopped" => match error.kind.as_str() {
-            "spec" | "config" if matches!(report.exit_code, 150 | 151) => {
-                Outcome::Rejected(report.exit_code as u8)
-            }
-            "generation" if generator_crashed(&message) => Outcome::Fault,
-            "generation" if init_outside_encoding(&message) => {
-                Outcome::Unanswered(Unanswered::InitEncoding)
-            }
-            "generation" if unsupported(&message) => Outcome::Unanswered(Unanswered::Backend),
-            "generation" | "capacity" => Outcome::Unanswered(Unanswered::Refused),
-            "runner" if sound_runner_refusal(&message) => Outcome::Unanswered(Unanswered::Refused),
-            _ => Outcome::Fault,
+        "stopped" => match error.stopped(report.exit_code) {
+            Stopped::Encoding => Outcome::Unanswered(Unanswered::Encoding),
+            Stopped::InitEncoding => Outcome::Unanswered(Unanswered::InitEncoding),
+            Stopped::Rejected => Outcome::Rejected(report.exit_code as u8),
+            Stopped::Unsupported => Outcome::Unanswered(Unanswered::Backend),
+            Stopped::Capacity | Stopped::Unsettled => Outcome::Unanswered(Unanswered::Refused),
+            Stopped::Fault => Outcome::Fault,
         },
         _ => Outcome::Fault,
     };
@@ -1595,7 +1576,7 @@ mod tests {
             Outcome::Unanswered(Unanswered::Encoding)
         );
 
-        let refused = r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"unsupported: RandomElement"}}"#;
+        let refused = r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","reason":"unsupported","message":"unsupported: RandomElement"}}"#;
         assert_eq!(
             parse_warpspec(refused, Some(1), rustc).outcome,
             Outcome::Unanswered(Unanswered::Backend)
@@ -1607,7 +1588,7 @@ mod tests {
         );
         // a runner stop where warpspec cannot tell what TLC answers is a sound refusal, and
         // any other runner stop (the engines disagreeing, a runner that died) a fault
-        let unknown = r#"{"result":"stopped","exit_code":1,"cpu_backend":null,"error":{"kind":"runner","message":"Invariant Inv is violated: whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints initial states or successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"}}"#;
+        let unknown = r#"{"result":"stopped","exit_code":1,"cpu_backend":null,"error":{"kind":"runner","reason":"unsettled","message":"Invariant Inv is violated: whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints initial states or successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"}}"#;
         let run = parse_warpspec(unknown, Some(1), rustc);
         assert_eq!(run.outcome, Outcome::Unanswered(Unanswered::Refused));
         assert!(run.detail.contains("is not known"), "{}", run.detail);
@@ -1619,7 +1600,7 @@ mod tests {
             parse_warpspec(&totals, Some(1), rustc).outcome,
             Outcome::Unanswered(Unanswered::Refused)
         );
-        let rebuild = r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","message":"Invariant Inv is violated: whether TLC fails rebuilding the counterexample's last step is not known"}}"#;
+        let rebuild = r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"unsettled","message":"Invariant Inv is violated: whether TLC fails rebuilding the counterexample's last step is not known"}}"#;
         assert_eq!(
             parse_warpspec(rebuild, Some(1), rustc).outcome,
             Outcome::Unanswered(Unanswered::Refused)
@@ -1638,7 +1619,7 @@ mod tests {
             let report = serde_json::json!({
                 "result": "stopped",
                 "exit_code": 1,
-                "error": {"kind": "runner", "message": message},
+                "error": {"kind": "runner", "reason":"unsettled", "message": message},
             });
             assert_eq!(
                 parse_warpspec(&report.to_string(), Some(1), rustc).outcome,
@@ -1659,7 +1640,7 @@ mod tests {
                 "{fault}"
             );
         }
-        let lowering = r#"{"result":"stopped","exit_code":2,"error":{"kind":"usage","message":"--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: SUBSET"}}"#;
+        let lowering = r#"{"result":"stopped","exit_code":2,"error":{"kind":"usage","reason":"unsupported","message":"--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: SUBSET"}}"#;
         assert_eq!(
             parse_warpspec(lowering, Some(2), CpuBackend::Jit).outcome,
             Outcome::Unanswered(Unanswered::Backend)

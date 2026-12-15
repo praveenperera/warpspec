@@ -596,10 +596,13 @@ impl Report {
                 }
                 (Value::Null, error)
             }
-            Verdict::Stopped(s) => (
-                Value::Null,
-                json!({ "kind": s.kind, "message": s.message, "hint": s.hint }),
-            ),
+            Verdict::Stopped(s) => {
+                let mut error = json!({ "kind": s.kind, "message": s.message, "hint": s.hint });
+                if let Some(reason) = s.disposition {
+                    error["reason"] = json!(reason);
+                }
+                (Value::Null, error)
+            }
             Verdict::Violations { .. } => unreachable!("replaced by its primary failure"),
         }
     }
@@ -652,7 +655,7 @@ impl Report {
                 "search_s": self.draft.timings.search_s,
                 "total_s": self.draft.timings.total_s,
             },
-            "checkpoint": self.draft.runner.as_ref().and_then(|r| r.get("checkpoint")).cloned(),
+            "checkpoint": self.draft.diagnostics.checkpoint,
             "runner_log": self.draft.runner_log,
             "runner": self.draft.runner,
             "auto_widen": self.widened().map_or(Value::Null, |(log, room)| log.to_json(*room)),

@@ -9,7 +9,7 @@
 
 #![no_std]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "wire"))]
 extern crate std;
 
 pub mod check_order;
@@ -20,6 +20,8 @@ pub mod hash;
 pub mod packed;
 pub mod stop;
 pub mod trace_recovery;
+#[cfg(feature = "wire")]
+pub mod wire;
 
 pub use check_order::{InitPropCheck, check_init_props};
 pub use effect_gate::{
@@ -302,6 +304,7 @@ mod tests {
             StopReason::NeedSkipLiveness,
             StopReason::Unsettled,
             StopReason::TraceRecovery,
+            StopReason::Unsupported,
             StopReason::RunnerError,
         ] {
             assert_eq!(StopReason::from_wire(reason.as_wire()), Some(reason));

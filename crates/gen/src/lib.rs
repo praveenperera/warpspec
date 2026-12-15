@@ -1103,8 +1103,22 @@ pub struct RunOutput {
     pub stderr: String,
 }
 
+#[derive(Debug)]
+struct InitEncoding(String);
+
+impl std::fmt::Display for InitEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InitEncoding {}
+
 /// Converts a generator error into the typed failure and optional hint written into `GenMeta`
 fn to_failure(e: &color_eyre::Report) -> (GenFailure, Option<GenHint>) {
+    if let Some(init) = e.downcast_ref::<InitEncoding>() {
+        return (GenFailure::InitEncoding(init.0.clone()), None);
+    }
     if e.downcast_ref::<postcondition::DrawReplayError>().is_some() {
         return (GenFailure::DrawReplay(format!("{e:#}")), None);
     }
@@ -1239,7 +1253,7 @@ where
                 RunOutput {
                     exit_code: Some(1),
                     meta: warpspec_trace::gen_meta::GenMeta {
-                        finished: true,
+                        finished: false,
                         failure: Some(GenFailure::Other(msg.clone())),
                         generator_id: meta::identity(),
                         ..warpspec_trace::gen_meta::GenMeta::started()
