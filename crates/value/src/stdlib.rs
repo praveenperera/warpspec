@@ -53,7 +53,7 @@ pub(crate) fn is_permutation(
     let domain = base.members(b)?;
     for ((key, _), expected) in kv.iter().zip(domain.iter()) {
         b.tick()?;
-        candidate.check_interval_key(expected, b)?;
+        candidate.check_interval_key(expected, crate::val::IntervalCheck::Equality, b)?;
         if !eq(key, expected, b)? {
             return Ok(false);
         }
@@ -541,6 +541,19 @@ pub enum ClockOp {
     Domain,
 }
 
+fn clock_key(host: &Value) -> R<warpspec_modules::fp64::Key<'_>> {
+    use warpspec_modules::fp64::Key;
+    match host {
+        Value::Str(s) => Ok(Key::Str(s.as_str())),
+        Value::Int(n) => i32::try_from(*n)
+            .map(Key::Int)
+            .map_err(|_| Fault::module(format!("TLC can't handle a number this big.\n{n}"))),
+        _ => Err(Fault::unsupported(format!(
+            "VectorClocks!CausalOrder with a host {host} that is neither a string nor an integer"
+        ))),
+    }
+}
+
 /// VectorClocks!CausalOrder under the given fingerprint polynomial, if known
 pub fn causal_order(
     log: &Value,
@@ -549,7 +562,6 @@ pub fn causal_order(
     mut apply: impl FnMut(ClockOp, &Value) -> R<Value>,
 ) -> R<Value> {
     use warpspec_modules::causal_order::{Line, causal_order};
-    use warpspec_modules::fp64::Key;
     let decline = |why: String| Fault::unsupported(format!("VectorClocks!CausalOrder {why}"));
     let Value::Seq(xs, Dom::Tuple) = log else {
         return Err(decline(format!("of {log}, which is no tuple")));
@@ -571,13 +583,7 @@ pub fn causal_order(
     for x in xs.iter() {
         budget.tick()?;
         let id = apply(ClockOp::Node, x)?;
-        // TLC's ints are 32-bit, so a wider one is no value TLC holds
-        if !matches!(id, Value::Str(_)) && !matches!(id, Value::Int(n) if i32::try_from(n).is_ok())
-        {
-            return Err(decline(format!(
-                "with a host {id} that is neither a string nor an integer"
-            )));
-        }
+        clock_key(&id)?;
         let vc = apply(ClockOp::Clock, x)?;
         let time = time_of(&vc, &id)?;
         let dom = apply(ClockOp::Domain, &vc)?;
@@ -613,16 +619,7 @@ pub fn causal_order(
             line.clock.push((h, t));
         }
     }
-    let keys: Vec<Key<'_>> = hosts
-        .iter()
-        .map(|h| match h {
-            Value::Str(s) => Ok(Key::Str(s.as_str())),
-            Value::Int(n) => Ok(Key::Int(*n as i32)),
-            h => Err(decline(format!(
-                "with a host {h} that is neither a string nor an integer"
-            ))),
-        })
-        .collect::<R<_>>()?;
+    let keys = budget.try_collect(hosts.iter().map(clock_key))?;
     let order = causal_order(&lines, &keys, fp).map_err(decline)?;
     Ok(Value::tuple(budget.items_from(
         order.len(),

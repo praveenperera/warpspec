@@ -71,3 +71,8 @@ Permutation membership checks domain size before requiring integer keys
 for interval functions and tuples. ChiSquare converts both arguments
 before reading the counts. TLCFP uses the same interval size check as
 other value operations.
+
+PointOnLine checks argument types before reading coordinates. A missing
+coordinate is a module error. A coordinate of the wrong type is an
+evaluation error. ChiSquare accepts Java hexadecimal significances down
+to the smallest positive double and rejects repeated signs.

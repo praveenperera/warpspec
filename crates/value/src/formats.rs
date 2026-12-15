@@ -238,6 +238,9 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
         Some(b'+') => (false, &t[1..]),
         _ => (false, t),
     };
+    if body.starts_with(['+', '-']) {
+        return None;
+    }
     let sign = |x: f64| if neg { -x } else { x };
     match body {
         "NaN" => return Some(Ok(f64::NAN)),
@@ -253,14 +256,8 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let exp = exp.strip_prefix('+').unwrap_or(exp);
-        if exp.trim_start_matches('-').is_empty()
-            || !exp
-                .trim_start_matches('-')
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-            || exp.matches('-').count() > 1
-        {
+        let magnitude = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if magnitude.is_empty() || !magnitude.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         let digits = digits.trim_start_matches('0');
@@ -272,9 +269,20 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
             ))));
         }
         let m = u64::from_str_radix(if digits.is_empty() { "0" } else { digits }, 16).ok()?;
-        let e: i32 = exp.parse().ok()?;
-        let e = e.checked_sub(4 * frac.len() as i32)?;
-        return Some(Ok(sign(m as f64 * 2f64.powi(e))));
+        let e = exp
+            .parse::<i32>()
+            .ok()?
+            .saturating_sub(i32::try_from(frac.len()).ok()?.saturating_mul(4));
+        // the 52-bit mantissa cannot reach half the least subnormal below exponent -1126
+        // keep both factors normal until the last multiply rounds to a subnormal
+        let x = match e {
+            _ if m == 0 => 0.0,
+            ..=-1127 => 0.0,
+            -1126..=-1023 => (m as f64 * 2f64.powi(e + 1022)) * f64::MIN_POSITIVE,
+            1024.. => f64::INFINITY,
+            _ => m as f64 * 2f64.powi(e),
+        };
+        return Some(Ok(sign(x)));
     }
     // Rust also reads "inf" and "nan", which Java does not
     if !body
@@ -636,7 +644,7 @@ pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<
     };
     let (e, o) = (counts(&expected)?, counts(&actual)?);
     let alpha = java_parse_double(alpha)
-        .ok_or_else(|| bad(format!("the significance \"{alpha}\" is not a number")))??;
+        .ok_or_else(|| Method::ChiSquare.core(&format!("For input string: \"{alpha}\"")))??;
     // a NaN passes the Java's range check, and its test then never rejects
     if alpha <= 0.0 || alpha > 0.5 {
         return Err(bad(format!("the significance {alpha} is outside (0, 0.5]")));
@@ -860,24 +868,30 @@ pub fn point_on_line(
     interner: &Interner,
     budget: Budget<'_>,
 ) -> R<Value> {
-    let at = |p: &Value, f: &str| match p {
-        Value::Rec(fs, RecordForm::Record) => match field(fs, f) {
-            Some(Value::Int(i)) => int32("PointOnLine", i),
-            _ => Err(no_integer(p, f)),
-        },
-        _ => Err(no_integer(p, f)),
+    // the method handle casts parameters from right to left before entering Java
+    let method = Method::PointOnLine;
+    let Value::Int(k) = k else {
+        return Err(method.parameter_cast(k, "IntValue"));
     };
-    let [k] = ints("PointOnLine", [k])?;
+    let Value::Rec(to, RecordForm::Record) = to else {
+        return Err(method.parameter_cast(to, "RecordValue"));
+    };
+    let Value::Rec(from, RecordForm::Record) = from else {
+        return Err(method.parameter_cast(from, "RecordValue"));
+    };
+    let k = int32("PointOnLine", k)?;
+    let at = |p: &[(Atom, Value)], f: &str| {
+        match field(p, f) {
+        Some(Value::Int(i)) => int32("PointOnLine", i),
+        Some(v) => Err(method.cast(v)),
+        None => Err(method.null(r#"Cannot read field "val" because the return value of "tlc2.value.impl.RecordValue.select(tlc2.value.impl.Value)" is null"#)),
+    }
+    };
     let (fx, fy, tx, ty) = (at(from, "x")?, at(from, "y")?, at(to, "x")?, at(to, "y")?);
     // the difference wraps as Java's int subtraction does before it is divided
     let x = (fx as f64 + tx.wrapping_sub(fx) as f64 / k as f64) as i32;
     let y = (fy as f64 + ty.wrapping_sub(fy) as f64 / k as f64) as i32;
     point(x, y, interner, budget)
-}
-
-/// PointOnLine's error for point `p`, which has no integer field `f`
-fn no_integer(p: &Value, f: &str) -> Fault {
-    Fault::eval(format!("PointOnLine of {p}, which has no integer {f}"))
 }
 
 /// `[x |-> x, y |-> y]`, interning `x` before `y` as the Java builds it
@@ -1594,7 +1608,7 @@ mod tests {
         );
         assert_eq!(
             eval_msg(chi_square(&even, &even, "x", Budget::OUTSIDE_EVAL)),
-            "ChiSquare: the significance \"x\" is not a number"
+            "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.overrides.Statistics.chiSquare(tlc2.value.impl.Value,tlc2.value.impl.Value,tlc2.value.impl.Value),\nbut it produced the following error:\nFor input string: \"x\""
         );
         assert_eq!(
             eval_msg(chi_square(
@@ -1689,7 +1703,7 @@ mod tests {
         );
         assert_eq!(
             eval_msg(point_on_line(&n(1), &to, &n(2), &i, Budget::OUTSIDE_EVAL)),
-            "PointOnLine of 1, which has no integer x"
+            "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.overrides.SVG.pointOnLine(tlc2.value.impl.RecordValue,tlc2.value.impl.RecordValue,tlc2.value.impl.IntValue) throws java.lang.Exception,\nbut it produced the following error:\nCannot cast tlc2.value.impl.IntValue to tlc2.value.impl.RecordValue"
         );
         assert_eq!(
             eval_msg(ring_node(

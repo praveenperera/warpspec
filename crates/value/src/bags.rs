@@ -13,8 +13,13 @@ fn graph(op: &str, v: &Value, b: Budget<'_>) -> R<Graph> {
 }
 
 // both conversions precede the first argument check in the Java methods
-fn operands(op: Method, left: &Value, right: &Value, b: Budget<'_>) -> R<(Graph, Graph)> {
-    let lhs = left.fcn_entries(b)?;
+fn operands(
+    op: Method,
+    left: &Value,
+    right: &Value,
+    b: Budget<'_>,
+) -> R<(Graph, Graph, Normalization)> {
+    let lhs = left.to_fcn_rcd(b)?;
     let rhs = right.fcn_entries(b)?;
     let invalid = |pos, v: &Value| {
         if matches!(op, Method::BagDiff) {
@@ -23,9 +28,11 @@ fn operands(op: Method, left: &Value, right: &Value, b: Budget<'_>) -> R<(Graph,
             module_argument("\\sqsubseteq", "a function with a finite domain", v, b)
         }
     };
+    let lhs = lhs.ok_or_else(|| invalid(Position::First, left))?;
     Ok((
-        lhs.ok_or_else(|| invalid(Position::First, left))?,
+        lhs.snapshot(b)?.expect("converted function has a graph"),
         rhs.ok_or_else(|| invalid(Position::Second, right))?,
+        lhs.normalization(),
     ))
 }
 
@@ -161,7 +168,7 @@ fn difference(method: Method, key: &Value, count: &Value, rhs: &Graph, b: Budget
 
 /// BagDiff retains positive differences in the left operand's order
 pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
-    let (lhs, rhs) = operands(Method::BagDiff, left, right, b)?;
+    let (lhs, rhs, order) = operands(Method::BagDiff, left, right, b)?;
     let mut out = b.vec(lhs.len())?;
     for (k, v) in lhs {
         b.tick()?;
@@ -170,7 +177,7 @@ pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
             out.push((k, Value::Int(n.into())))
         }
     }
-    if left.normalization() == Normalization::Normalized {
+    if order == Normalization::Normalized {
         fun_sorted(out, Dom::Listed, b)
     } else {
         Value::insertion_function(out, b)
@@ -179,7 +186,7 @@ pub fn bag_diff(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
 
 /// SqSubseteq stops at the first positive Java int difference, including absent keys
 pub fn sq_subseteq(left: &Value, right: &Value, b: Budget<'_>) -> R<bool> {
-    let (lhs, rhs) = operands(Method::SqSubseteq, left, right, b)?;
+    let (lhs, rhs, _) = operands(Method::SqSubseteq, left, right, b)?;
     for (k, v) in lhs {
         b.tick()?;
         if difference(Method::SqSubseteq, &k, &v, &rhs, b)? > 0 {

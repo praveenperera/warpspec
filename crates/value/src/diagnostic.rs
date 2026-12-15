@@ -50,6 +50,7 @@ pub(crate) enum Method {
     SetToSeq,
     IsPrefix,
     ChiSquare,
+    PointOnLine,
 }
 
 impl Method {
@@ -74,6 +75,12 @@ impl Method {
             Self::SetToSeq => (V, "overrides.SequencesExt.SetToSeq", 1),
             Self::IsPrefix => (V, "overrides.SequencesExt.isPrefix", 2),
             Self::ChiSquare => (V, "overrides.Statistics.chiSquare", 3),
+            Self::PointOnLine => {
+                const R: &str = "tlc2.value.impl.RecordValue";
+                return format!(
+                    "{V} tlc2.overrides.SVG.pointOnLine({R},{R},tlc2.value.impl.IntValue) throws java.lang.Exception"
+                );
+            }
             Self::FoldSet => {
                 return format!(
                     "{V} tlc2.overrides.FiniteSetsExt.foldSet(tlc2.value.impl.OpValue,{V},tlc2.value.impl.Enumerable)"
@@ -112,7 +119,7 @@ impl Method {
         }
     }
 
-    pub(crate) fn cast(self, v: &Value) -> Fault {
+    fn class(v: &Value) -> String {
         use RuntimeClass as C;
         let from = match v.runtime_class() {
             C::Bool => "BoolValue",
@@ -136,10 +143,19 @@ impl Method {
             C::Union => "UnionValue",
             C::SetPred => "SetPredValue",
         };
-        let from = format!("tlc2.value.impl.{from}");
+        format!("tlc2.value.impl.{from}")
+    }
+
+    pub(crate) fn parameter_cast(self, v: &Value, to: &str) -> Fault {
+        let from = Self::class(v);
+        self.core(&format!("Cannot cast {from} to tlc2.value.impl.{to}"))
+    }
+
+    pub(crate) fn cast(self, v: &Value) -> Fault {
         if matches!(self, Self::FoldSet) {
-            return self.core(&format!("Cannot cast {from} to tlc2.value.impl.Enumerable"));
+            return self.parameter_cast(v, "Enumerable");
         }
+        let from = Self::class(v);
         let to = if matches!(self, Self::CsvRead) {
             "tlc2.value.impl.StringValue"
         } else {

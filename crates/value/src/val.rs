@@ -922,6 +922,12 @@ pub enum Kind {
     Fcn,
 }
 
+pub(crate) enum IntervalCheck {
+    Equality,
+    Left,
+    Right,
+}
+
 impl Value {
     pub const TRUE: Value = Value::Bool(true);
     pub const FALSE: Value = Value::Bool(false);
@@ -1226,14 +1232,24 @@ impl Value {
     }
 
     // compareToInterval checks the key class even for untyped model values
-    pub(crate) fn check_interval_key(&self, key: &Value, b: Budget<'_>) -> R<()> {
+    pub(crate) fn check_interval_key(
+        &self,
+        key: &Value,
+        check: IntervalCheck,
+        b: Budget<'_>,
+    ) -> R<()> {
         if matches!(
             self,
             Self::Fun(_, Dom::Interval) | Self::Seq(_, Dom::Interval | Dom::Tuple)
         ) && !matches!(key, Self::Int(_))
         {
+            let detail = match check {
+                IntervalCheck::Equality => "an integer with non-integer:",
+                IntervalCheck::Left => "integer with non-integer:",
+                IntervalCheck::Right => "integer with non-integer",
+            };
             return Err(Fault::eval(format!(
-                "Attempted to compare an integer with non-integer:\n{}.",
+                "Attempted to compare {detail}\n{}.",
                 crate::formats::ppr(&key.to_tla_string(b)?)
             )));
         }
@@ -2203,8 +2219,8 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             }
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 budget.tick()?;
-                a.check_interval_key(q, budget)?;
-                b.check_interval_key(p, budget)?;
+                a.check_interval_key(q, IntervalCheck::Left, budget)?;
+                b.check_interval_key(p, IntervalCheck::Right, budget)?;
                 match cmp(p, q, budget)? {
                     Ordering::Equal => {}
                     o => return Ok(o),
@@ -2383,21 +2399,10 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             if g.len() != h.len() {
                 return Ok(false);
             }
-            let a_intv = matches!(
-                a,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
-            );
-            let b_intv = matches!(
-                b,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
-            );
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 budget.tick()?;
-                if (a_intv && !matches!(q, Value::Int(_)))
-                    || (b_intv && !matches!(p, Value::Int(_)))
-                {
-                    return Err(clash("check equality of", p, q));
-                }
+                a.check_interval_key(q, IntervalCheck::Equality, budget)?;
+                b.check_interval_key(p, IntervalCheck::Equality, budget)?;
                 if !eq(p, q, budget)? {
                     return Ok(false);
                 }
@@ -3420,7 +3425,8 @@ pub fn strictly_sorted(xs: &[Value], budget: Budget<'_>) -> R<bool> {
 
 /// Sorts and deduplicates `xs` in TLC's order, checking `budget` as it compares and deduplicates
 pub fn sort_dedup_with(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<()> {
-    try_sort_by(xs, budget, |a, b| cmp(a, b, budget))?;
+    // ValueVec compares the incoming element against the sorted prefix
+    try_sort_by(xs, budget, |a, b| cmp(b, a, budget).map(Ordering::reverse))?;
     let mut err = None;
     xs.dedup_by(|b, a| {
         if err.is_some() {

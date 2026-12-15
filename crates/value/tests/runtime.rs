@@ -1620,3 +1620,142 @@ fn symbolic_permutation_finiteness_follows_the_base() {
     assert!(!finite(lazy(Lazy::Nat)).unwrap());
     assert!(matches!(finite(Int(1)), Err(Fault::Eval(_))));
 }
+
+#[test]
+fn point_on_line_casts_parameters_before_selecting_fields() {
+    let i = Interner::default();
+    let point = |x| Value::rec(vec![(i.atom("x"), x), (i.atom("y"), Int(1))], B).unwrap();
+    let missing = Value::rec(vec![(i.atom("y"), Int(1))], B).unwrap();
+    let valid = point(Int(2));
+    let line = |a, b, k| formats::point_on_line(a, b, k, &i, B).unwrap_err();
+    let two = Int(2);
+    let bad = point(Value::TRUE);
+    let text = Value::Str(i.atom("x"));
+    let function = Value::fun(vec![(text.clone(), Int(1))], Dom::Listed, B).unwrap();
+    for (fault, detail) in [
+        (
+            line(&missing, &two, &two),
+            "Cannot cast tlc2.value.impl.IntValue to tlc2.value.impl.RecordValue",
+        ),
+        (
+            line(&function, &valid, &two),
+            "Cannot cast tlc2.value.impl.FcnRcdValue to tlc2.value.impl.RecordValue",
+        ),
+        (
+            line(&missing, &valid, &Value::FALSE),
+            "Cannot cast tlc2.value.impl.BoolValue to tlc2.value.impl.IntValue",
+        ),
+        (
+            line(&two, &Value::TRUE, &text),
+            "Cannot cast tlc2.value.impl.StringValue to tlc2.value.impl.IntValue",
+        ),
+        (
+            line(&bad, &missing, &two),
+            "class tlc2.value.impl.BoolValue cannot be cast to class tlc2.value.impl.IntValue (tlc2.value.impl.BoolValue and tlc2.value.impl.IntValue are in unnamed module of loader 'app')",
+        ),
+    ] {
+        assert!(matches!(fault, Fault::Eval(_)));
+        assert!(fault.message().ends_with(detail), "{fault:?}");
+    }
+    for (a, b) in [(&missing, &bad), (&valid, &missing)] {
+        let fault = line(a, b, &two);
+        assert!(matches!(fault, Fault::Module(_)));
+        assert!(fault.message().ends_with(r#"Cannot read field "val" because the return value of "tlc2.value.impl.RecordValue.select(tlc2.value.impl.Value)" is null"#));
+    }
+}
+
+#[test]
+fn java_signs_and_subnormal_significance() {
+    let chi = |s| {
+        formats::chi_square(
+            &tuple(vec![Int(10), Int(10)]),
+            &tuple(vec![Int(1), Int(19)]),
+            s,
+            B,
+        )
+    };
+    for s in ["--0.05", "++0.05", "+-0.05", "-+0.05", "0x1p+-2"] {
+        assert!(formats::java_parse_double(s).is_none());
+        assert!(
+            matches!(chi(s), Err(Fault::Eval(msg)) if msg.ends_with(&format!("For input string: \"{s}\"")))
+        );
+    }
+    for (s, bits) in [
+        ("0x1.0p-1074", 1),
+        ("0x1p-1075", 0),
+        ("0x3p-1075", 2),
+        ("0x0p1024", 0),
+    ] {
+        assert_eq!(
+            formats::java_parse_double(s).unwrap().unwrap().to_bits(),
+            bits
+        );
+    }
+    assert_eq!(chi("0x1.0p-1074").unwrap(), Value::TRUE);
+}
+
+#[test]
+fn interval_comparison_diagnostics_depend_on_operation_and_side() {
+    let i = Interner::with_order(["a", "b"].map(String::from));
+    let t = tuple(vec![Int(1), Int(2)]);
+    let f = Value::insertion_function(
+        vec![
+            (Value::Str(i.atom("a")), Int(1)),
+            (Value::Str(i.atom("b")), Int(2)),
+        ],
+        B,
+    )
+    .unwrap();
+    for (a, b, detail) in [
+        (&t, &f, "integer with non-integer:"),
+        (&f, &t, "integer with non-integer"),
+    ] {
+        assert_eq!(
+            eq(a, b, B).unwrap_err().message(),
+            "Attempted to compare an integer with non-integer:\n\"a\"."
+        );
+        let expected = format!("Attempted to compare {detail}\n\"a\".");
+        assert_eq!(cmp(a, b, B).unwrap_err().message(), expected);
+        let values = set(vec![b.clone(), a.clone()]);
+        assert!(
+            stdlib::cardinality(&values, B)
+                .unwrap_err()
+                .message()
+                .ends_with(&expected)
+        );
+    }
+}
+
+#[test]
+fn bag_difference_preserves_materialized_function_order() {
+    let functions = Functions(vec![tuple(vec![Int(1), Int(2)]), graph(&[(2, 2), (1, 1)])]);
+    for (id, order) in [
+        (0, Normalization::Normalized),
+        (1, Normalization::Insertion),
+    ] {
+        let diff = bags::bag_diff(
+            &Value::LazyFun(LazyFunId(id)),
+            &bags::empty_bag(),
+            B.with_eval(&functions),
+        )
+        .unwrap();
+        assert_eq!(diff.normalization(), order);
+        assert_eq!(keys(&diff), keys(&functions.0[id as usize]));
+    }
+}
+
+#[test]
+fn clock_host_keys_fit_tlc_integers() {
+    let order = |n| {
+        stdlib::causal_order(&tuple(vec![Int(n)]), Some(0), B, |op, v| match op {
+            stdlib::ClockOp::Node => Ok(v.clone()),
+            stdlib::ClockOp::Clock => Value::fun(vec![(v.clone(), Int(1))], Dom::Listed, B),
+            stdlib::ClockOp::Domain => v.domain(B),
+        })
+    };
+    let max = i64::from(i32::MAX);
+    assert_eq!(order(max).unwrap(), tuple(vec![Int(max)]));
+    assert!(
+        matches!(order(max+1), Err(Fault::Module(msg)) if msg == "TLC can't handle a number this big.\n2147483648")
+    );
+}
