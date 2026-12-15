@@ -458,7 +458,11 @@ pub(crate) fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: 
         // the simulator checks them after each behavior's liveness, and the breadth-first
         // search once its liveness check fails; TLC's depth-first one is not known to
         Verdict::LivenessViolated { .. } => matches!(mode, Mode::Simulate | Mode::Exhaustive),
-        _ => false,
+        Verdict::PostconditionFailed { .. }
+        | Verdict::EncodingLimit(_)
+        | Verdict::Stopped(_)
+        | Verdict::Built
+        | Verdict::Paused { .. } => false,
     }
 }
 
@@ -758,7 +762,7 @@ pub fn apply_finalizers(
 /// later stop that TLC never reached (or may not have reached) because a `_POSSIBLE`
 /// predicate stopped earlier
 fn clear_later_result(dumps: &mut Vec<Rendered>, draft: &mut Draft) {
-    draft.finalizer_writes = Default::default();
+    // retain the tickets until publication can cancel the complete batch
     draft.pending_writes = Default::default();
     draft.trace = None;
     draft.lasso_trace = None;

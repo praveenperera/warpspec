@@ -1843,6 +1843,7 @@ impl<'p> Machine<'p> {
                 Err(
                     Fault::Unsupported(_)
                     | Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_),
                 ) if !reducible
@@ -1861,6 +1862,7 @@ impl<'p> Machine<'p> {
                 Err(
                     Fault::MaybeEval(why)
                     | Fault::Eval(why)
+                    | Fault::Method(why)
                     | Fault::Sourced(why)
                     | Fault::Undefined(why)
                     | Fault::Module(why)
@@ -1972,6 +1974,7 @@ impl<'p> Machine<'p> {
                     Ok(_)
                     | Err(
                         Fault::Eval(_)
+                        | Fault::Method(_)
                         | Fault::Sourced(_)
                         | Fault::Undefined(_)
                         | Fault::Module(_)
@@ -2486,6 +2489,7 @@ impl<'p> Machine<'p> {
             Ok(true) => {}
             Err(
                 Fault::Eval(why)
+                | Fault::Method(why)
                 | Fault::Sourced(why)
                 | Fault::Undefined(why)
                 | Fault::Module(why)
@@ -3599,9 +3603,8 @@ impl<'p> Machine<'p> {
         let Some(old) = found? else {
             return match (v, k) {
                 (v, k) if v.unbuilt() => Err(unbuilt_at(v, k, Fault::eval(""))),
-                // TLC fails a tuple, a function over 1..n or a record at a key of the wrong
-                // type, but leaves a function over another set unchanged, and the
-                // interpreter holds them alike
+                // a listed empty function has no key to compare, unlike a tuple
+                (Value::Seq(xs, Dom::Listed), _) if xs.is_empty() => Ok(v.clone()),
                 (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
                 )),
@@ -3673,6 +3676,7 @@ impl<'p> Machine<'p> {
         }
         match (v, k) {
             (v, k) if v.unbuilt() => Err(unbuilt_at(v, k, Fault::eval(""))),
+            (Value::Seq(xs, Dom::Listed), _) if xs.is_empty() => Ok(None),
             (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, which is not an integer, of {v}"
             ))),
@@ -4075,6 +4079,7 @@ impl<'p> value::LazyEval for Machine<'p> {
 fn lazily<T>(r: R<T>, what: &str) -> R<T> {
     r.map_err(|f| match f {
         Fault::Eval(why)
+        | Fault::Method(why)
         | Fault::Sourced(why)
         | Fault::Undefined(why)
         | Fault::Module(why)
@@ -4799,6 +4804,7 @@ pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value>
 fn unbuilt_at(f: &Value, k: &Value, e: Fault) -> Fault {
     match e {
         Fault::Eval(_)
+        | Fault::Method(_)
         | Fault::Sourced(_)
         | Fault::Undefined(_)
         | Fault::Module(_)

@@ -942,6 +942,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         || matches!(self.s, St::Partial(p) if p.iter().any(Option::is_none)));
                 let map_partial = |f: Fault| match f {
                     Fault::Eval(why)
+                    | Fault::Method(why)
                     | Fault::Sourced(why)
                     | Fault::Undefined(why)
                     | Fault::Module(why)

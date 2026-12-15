@@ -358,8 +358,12 @@ impl Execution {
     }
 
     pub(crate) fn finish(&mut self, verdict: &Verdict, follow: bool) -> Result<(), Stop> {
-        // a replay can still identify an encoding limit as TLC's integer error
-        let ending = if unresolved(verdict) && !matches!(verdict, Verdict::EncodingLimit(_)) {
+        // only a completed search can replay an encoding limit as TLC's integer
+        // error. A rejected wider layout may have no owner or only a startup
+        // replay, neither of which can submit the earlier run as its verdict
+        let replayable = matches!(verdict, Verdict::EncodingLimit(_))
+            && matches!(self.live, Some(RunHandle::Search(_)));
+        let ending = if unresolved(verdict) && !replayable {
             RunEnding::Unresolved
         } else {
             RunEnding::Verdict(if follow {
@@ -393,6 +397,8 @@ impl Execution {
             ) {
                 self.gate.revoke_verdict().map_err(refused)?;
             }
+        } else if draft.possible_stop == Some(crate::postcondition::PossibleStop::Init) {
+            let _ = finalizers.discard(&mut self.gate).map_err(refused)?;
         } else if finalizers.paths().next().is_none() {
             let _ = self.gate.publish_output().map_err(refused)?;
         } else {
@@ -447,6 +453,27 @@ impl Execution {
 mod tests {
     use super::*;
     use warpspec_interp::{Cancel, Limits, Options, check};
+
+    #[test]
+    fn an_unfinished_wider_retry_keeps_the_narrow_encoding_limit() {
+        for report in [Effects::Reported(vec![]), Effects::Unknown] {
+            let owner = CheckEffects::new(AfterSearch::Nothing).unwrap();
+            let mut run = owner.lock();
+            run.compiled().unwrap();
+            run.generation(&Effects::Reported(vec![]), StartupStatus::Evaluated)
+                .unwrap();
+            run.compiled().unwrap();
+            let result = run.generation(&report, StartupStatus::Unresolved);
+            assert_eq!(result.is_err(), matches!(report, Effects::Unknown));
+            let limit =
+                Verdict::EncodingLimit(crate::outcome::OverflowSite::Invariant("Inv".into()));
+            run.finish(&limit, false).unwrap();
+            assert!(matches!(
+                run.gate.live(),
+                LiveExecutionPhase::Stopped { .. }
+            ));
+        }
+    }
 
     #[test]
     fn operator_effects_use_the_permit_boundary() {

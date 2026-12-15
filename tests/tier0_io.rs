@@ -64,6 +64,35 @@ fn read(d: &Path, f: &str) -> String {
 const TIER0: &str = "tests/specs/tier0";
 
 #[test]
+fn json_and_line_reads_keep_gson_field_names_and_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(
+        d.join("Lenient.tla"),
+        r#"---- MODULE Lenient ----
+EXTENDS Json
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == /\ JsonDeserialize("single") = [a |-> "x", b |-> 1]
+       /\ ndJsonDeserialize("many") = <<[a |-> "x", b |-> 1], "a'\"b">>
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("Lenient.cfg"), "INIT Init NEXT Next INVARIANT Inv").unwrap();
+    std::fs::write(d.join("single"), "{a: 'x', b: 1}").unwrap();
+    std::fs::write(d.join("many"), "{a: 'x', b: 1}\r\n\r\n'a\\'\"b'\n").unwrap();
+    for backend in ["auto", "interp", "jit", "rustc"] {
+        let out = check(d, "Lenient", &[], &["--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{backend}: {v}");
+    }
+}
+
+#[test]
 fn formatting_must_succeed_before_writing_or_starting_a_process() {
     // TLC raises an evaluation error from Init and an assumption error at startup
     let cases = [

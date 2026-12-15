@@ -2402,6 +2402,12 @@ pub struct VerifiedWrites<'a, T> {
 }
 
 impl<T> VerifiedWrites<'_, T> {
+    /// Settle an earlier verdict that precedes every write in this verified batch
+    pub fn discard(self) -> PublishOutput {
+        *self.phase = LiveExecutionPhase::Published { owner: self.owner };
+        PublishOutput { owner: self.owner }
+    }
+
     /// Issue one short-lived permit per write and release prints only after all succeed
     pub fn commit<E>(
         self,
@@ -2410,8 +2416,7 @@ impl<T> VerifiedWrites<'_, T> {
         for write in self.writes {
             apply(WorldWritePermit(PhantomData), write)?;
         }
-        *self.phase = LiveExecutionPhase::Published { owner: self.owner };
-        Ok(PublishOutput { owner: self.owner })
+        Ok(self.discard())
     }
 }
 
@@ -3959,6 +3964,27 @@ mod tests {
             .commit(|_, _| Ok::<_, ()>(()))
             .unwrap();
         assert_eq!(output.owner(), LiveOwner::Compiled);
+    }
+
+    #[test]
+    fn an_earlier_failure_retires_all_later_writes_together() {
+        let mut live = gate(AfterSearch::Reevaluates);
+        let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+        let first = search.reserve_write(&mut live).unwrap();
+        live.finish(
+            search.into_authority(),
+            RunEnding::Verdict(Finalizers::Follow),
+        )
+        .unwrap();
+        let mut replay = live.ordered_replay().unwrap();
+        let second = replay.authorize_write().unwrap();
+        live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+        let post = live.run_postcondition().unwrap();
+        live.finish_postcondition(post).unwrap();
+        let output = live.verify_writes(&[first, second]).unwrap().discard();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
+        assert!(matches!(live.live(), LiveExecutionPhase::Published { .. }));
+        assert!(live.publish_output().is_err());
     }
 
     #[test]

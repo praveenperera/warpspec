@@ -232,6 +232,8 @@ pub enum Fault {
     /// TLC stops on this too, with this message (TLC's `TLCRuntimeException` / `Assert.fail` /
     /// `FingerprintException`, exit 75 in Next).
     Eval(String),
+    /// A runtime error that MethodValue raises outside its operand source chain
+    Method(String),
     /// [`Fault::Eval`] raised inside an operation of a composite value that the expression
     /// being evaluated built, such as comparing a member of a set enumeration written in
     /// place: TLC's replay of Init, which reports an error checking an initial state, builds
@@ -268,6 +270,8 @@ pub enum Fault {
 pub enum DeferredFault {
     /// A held [`Fault::Eval`].
     Eval(String),
+    /// A runtime error that MethodValue raises outside its operand source chain
+    Method(String),
     /// A held [`Fault::Sourced`].
     Sourced(String),
     /// A held [`Fault::Undefined`].
@@ -297,6 +301,7 @@ impl DeferredFault {
     pub fn into_fault(self) -> Fault {
         match self {
             Self::Eval(m) => Fault::Eval(m),
+            Self::Method(m) => Fault::Method(m),
             Self::Sourced(m) => Fault::Sourced(m),
             Self::Undefined(m) => Fault::Undefined(m),
             Self::Module(m) => Fault::Module(m),
@@ -309,7 +314,9 @@ impl DeferredFault {
     /// The check kind retained by a deferred evaluation error
     pub fn eval_error_kind(&self) -> EvalErrorKind {
         match self {
-            Self::Eval(_) | Self::Undefined(_) | Self::Sourced(_) => EvalErrorKind::Core,
+            Self::Eval(_) | Self::Method(_) | Self::Undefined(_) | Self::Sourced(_) => {
+                EvalErrorKind::Core
+            }
             Self::Module(_) | Self::Arithmetic(..) | Self::Overflow(_) => EvalErrorKind::Module,
             Self::Assert(_) => EvalErrorKind::Assert,
         }
@@ -318,7 +325,7 @@ impl DeferredFault {
     /// The class of the fault held, which is always a TLC error.
     pub fn class(&self) -> FaultClass {
         match self {
-            Self::Eval(_) => FaultClass::Core,
+            Self::Eval(_) | Self::Method(_) => FaultClass::Core,
             Self::Sourced(_) => FaultClass::Sourced,
             Self::Undefined(_) => FaultClass::Undefined,
             Self::Module(_) | Self::Arithmetic(..) => FaultClass::Module,
@@ -331,6 +338,7 @@ impl DeferredFault {
     pub fn message(&self) -> &str {
         match self {
             Self::Eval(m)
+            | Self::Method(m)
             | Self::Sourced(m)
             | Self::Undefined(m)
             | Self::Module(m)
@@ -415,7 +423,7 @@ impl Fault {
     /// built: an error TLC raises becomes [`Fault::Sourced`].
     pub fn sourced(self) -> Self {
         match self {
-            Fault::Eval(m) => Fault::Sourced(m),
+            Fault::Eval(m) | Fault::Method(m) => Fault::Sourced(m),
             other => other,
         }
     }
@@ -466,7 +474,7 @@ impl Fault {
     /// A runtime exception wrapped by TLC while forcing a value
     pub fn wrapped(self) -> Self {
         match self.demote_module() {
-            Fault::Assert(m) | Fault::Sourced(m) => Fault::Eval(m),
+            Fault::Assert(m) | Fault::Method(m) | Fault::Sourced(m) => Fault::Eval(m),
             other => other,
         }
     }
@@ -474,7 +482,7 @@ impl Fault {
     /// The fault's class, which picks TLC's exception and exit code.
     pub fn class(&self) -> FaultClass {
         match self {
-            Fault::Eval(_) => FaultClass::Core,
+            Fault::Eval(_) | Fault::Method(_) => FaultClass::Core,
             Fault::Sourced(_) => FaultClass::Sourced,
             Fault::Undefined(_) => FaultClass::Undefined,
             Fault::Module(_) | Fault::Arithmetic(..) => FaultClass::Module,
@@ -516,6 +524,7 @@ impl Fault {
     pub fn into_deferred(self) -> Result<DeferredFault, Refusal> {
         match self {
             Fault::Eval(m) => Ok(DeferredFault::Eval(m)),
+            Fault::Method(m) => Ok(DeferredFault::Method(m)),
             Fault::Sourced(m) => Ok(DeferredFault::Sourced(m)),
             Fault::Undefined(m) => Ok(DeferredFault::Undefined(m)),
             Fault::Module(m) => Ok(DeferredFault::Module(m)),
@@ -559,7 +568,7 @@ impl Fault {
     /// `Ok(s)` holds exactly when [`Fault::from_marked`] gives `self` back from `s`.
     pub fn into_marked(self) -> Result<String, Self> {
         let s = match &self {
-            Fault::Eval(m) | Fault::Undefined(m) => eval_error(m.clone()),
+            Fault::Eval(m) | Fault::Method(m) | Fault::Undefined(m) => eval_error(m.clone()),
             Fault::Module(m) | Fault::Overflow(m) => module_error(m.clone()),
             Fault::EffectRequired => return Err(self),
             Fault::Unsupported(m) => m.clone(),
@@ -578,6 +587,7 @@ impl Fault {
     pub fn message(&self) -> &str {
         match self {
             Fault::Eval(m)
+            | Fault::Method(m)
             | Fault::Sourced(m)
             | Fault::Undefined(m)
             | Fault::Module(m)
@@ -595,6 +605,7 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Fault::Eval(m)
+            | Fault::Method(m)
             | Fault::Sourced(m)
             | Fault::Undefined(m)
             | Fault::Module(m)

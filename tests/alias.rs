@@ -548,17 +548,21 @@ Frame == LET cells == {SVGElem("g", ("z" :> ToString(i) @@ "a" :> ToString(x)), 
     for backend in [harness::AUTO_COLD, "jit", "rustc", "interp"] {
         let run = dir.path().join(backend);
         std::fs::create_dir(&run).unwrap();
-        let out = warpspec(&[
+        let mut cmd = warpspec(&[
             "check",
             "../Frames.tla",
             "--cpu",
             "--cpu-backend",
             backend,
             "--json",
-        ])
-        .current_dir(&run)
-        .output()
-        .unwrap();
+        ]);
+        // force an unknown environment order on Unix, as on Windows
+        #[cfg(unix)]
+        if backend == "interp" {
+            use std::os::unix::ffi::OsStrExt;
+            cmd.env("UNRANKED", std::ffi::OsStr::from_bytes(b"\xff"));
+        }
+        let out = cmd.current_dir(&run).output().unwrap();
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
         let counts = [&v["compiled_bfs"], &v["stopped_bfs"], &v["stats"]]

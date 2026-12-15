@@ -2180,6 +2180,7 @@ impl<'p> Machine<'p> {
             Ok(_) => Ok(Value::FALSE),
             Err(
                 Fault::Eval(m)
+                | Fault::Method(m)
                 | Fault::Sourced(m)
                 | Fault::Undefined(m)
                 | Fault::Module(m)

@@ -94,6 +94,7 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
             Err(Fault::EffectRequired | Fault::Unsupported(_) | Fault::MaybeEval(_)) => return,
             Err(
                 f @ (Fault::Eval(_)
+                | Fault::Method(_)
                 | Fault::Sourced(_)
                 | Fault::Undefined(_)
                 | Fault::Module(_)

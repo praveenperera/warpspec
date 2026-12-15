@@ -281,6 +281,26 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/gpu/", ENGINE_TESTS),
     ("crates/host/", &["stop_counts", "symmetry_storage"]),
     (
+        "crates/host/src/dfid",
+        &["tlcget_modes", "check_order", "stop_totals"],
+    ),
+    (
+        "crates/host/src/rt",
+        &["runtime_effects", "print_order", "tlcget_keys"],
+    ),
+    (
+        "crates/host/src/generated",
+        &["emitted_stop", "trace_rebuild", "replay_raise"],
+    ),
+    (
+        "crates/host/src/fair",
+        &["liveness_atoms", "view_liveness", "symmetry_liveness"],
+    ),
+    (
+        "crates/host/src/lib",
+        &["first_stop", "invariant_replay", "stop_totals"],
+    ),
+    (
         "crates/host/src/check_order",
         &["init_check_order", "check_order", "check_order_table"],
     ),
@@ -525,6 +545,15 @@ const RULES: &[(&str, &[&str])] = &[
     ("specs/regress/Sym", &["view_symmetry_cmp", "bag_dispatch"]),
     ("specs/regress/Unlift", &["intern_unlift"]),
     ("src/", &["startup_checks", "exit_codes"]),
+    (
+        "src/alias",
+        &[
+            "hostile_text",
+            "record_order",
+            "trace_validation",
+            "runtime_effects",
+        ],
+    ),
     (
         "src/check",
         &["skipped_liveness", "continue_invariants", "property_setup"],
@@ -816,6 +845,12 @@ mod tests {
             ("crates/interp/src/par.rs", "lazy_filter_errors"),
             ("crates/value/src/error.rs", "lazy_filter_errors"),
             ("src/effects.rs", "let_effects"),
+            ("crates/host/src/dfid.rs", "tlcget_modes"),
+            ("crates/host/src/rt.rs", "runtime_effects"),
+            ("crates/host/src/generated.rs", "emitted_stop"),
+            ("crates/host/src/fair.rs", "liveness_atoms"),
+            ("crates/host/src/lib.rs", "first_stop"),
+            ("src/alias.rs", "hostile_text"),
             ("src/effects.rs", "runtime_effects"),
             ("src/outcome.rs", "stop_totals"),
             ("src/zero_rustc/jit.rs", "trace_rebuild"),

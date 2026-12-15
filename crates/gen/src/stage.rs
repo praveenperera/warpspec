@@ -469,9 +469,8 @@ pub enum SetX {
     /// `A \ B` kept lazy as TLC's `SetDiffValue(A, B)` until membership, finiteness,
     /// enumeration, or state fingerprinting forces it: membership tests `A` then `!(B)`
     Diff(Box<V>, Box<V>),
-    /// `UNION S` kept lazy as TLC's `UnionValue(S)` when `S` is a constant set whose members
-    /// TLC fails to normalize once walked (such as `UNION {{}, Nat}`), so unused values stay
-    /// valid while finiteness, membership, sizing or enumeration raises TLC's error
+    /// `UNION S` kept lazy as TLC's `UnionValue(S)` when listing the outer set
+    /// would compare members that membership can visit separately
     Union(V),
     /// TLC's `SetPredValue(base, pred)` over a lazy `base` whose filtered elements are `filtered`
     Filter(Box<V>, Box<V>),
@@ -5872,7 +5871,6 @@ impl TlcOrder {
     /// ordering values TLC cannot compare by their kinds; None where it reaches a string or
     /// model value whose interning is not known
     pub(crate) fn cmp(&self, x: &Value, y: &Value) -> Option<Ordering> {
-        let rank = |s: &str| self.rank(s);
         Some(match (x, y) {
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
@@ -5880,7 +5878,12 @@ impl TlcOrder {
                 Ordering::Equal
             }
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => {
-                rank(a)?.cmp(&rank(b)?)
+                // every unranked string follows the known prefix. Only two
+                // distinct unranked strings depend on the order of creation
+                if self.rank(a).is_none() && self.rank(b).is_none() {
+                    return None;
+                }
+                self.cmp_names(a, b)
             }
             // by size, then the elements in order
             (Value::Set(a), Value::Set(b)) => match a.len().cmp(&b.len()) {
@@ -9121,10 +9124,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 _ => unreachable!(),
             }
         }
-        let Value::Set(list) = self.order.tracker.stage_set(list) else {
-            unreachable!()
-        };
-        let u = Rc::new(Univ::new(list.to_vec()));
+        let u = Rc::new(Univ::new(list));
         let x = self.enum_code(cx, &sa, &u)?;
         let y = self.enum_code(cx, &sb, &u)?;
         let code = self.t(
@@ -9154,10 +9154,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let fail = || format!("cannot select between {a:?} and {b:?}");
         let mut list = possible(self, a).ok_or_else(fail)?;
         list.extend(possible(self, b).ok_or_else(fail)?);
-        let Value::Set(list) = self.order.tracker.stage_set(list) else {
-            unreachable!()
-        };
-        let u = Rc::new(Univ::new(list.to_vec()));
+        let u = Rc::new(Univ::new(list));
         let x = Self::under(cx, cs, true, |cx| self.enum_code(cx, a, &u))?;
         let y = Self::under(cx, cs, false, |cx| self.enum_code(cx, b, &u))?;
         let code = self.t(
@@ -9241,10 +9238,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 })?),
                             }
                         }
-                        let Value::Set(list) = self.order.tracker.stage_set(list) else {
-                            unreachable!()
-                        };
-                        Rc::new(Univ::new(list.to_vec()))
+                        // these are alternative codes for one value. TLC never
+                        // sorts the different strings a branch could return
+                        Rc::new(Univ::new(list))
                     }
                 };
                 let x = self.enum_code(cx, &a, &u)?;
@@ -9258,22 +9254,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     ),
                 )
             }
-            (C(Value::Str(_) | Value::Model(_)), C(Value::Str(_) | Value::Model(_))) => {
-                let Value::Set(list) = self.order.tracker.stage_set(vec![
-                    if let C(x) = &a {
-                        x.clone()
-                    } else {
-                        unreachable!()
-                    },
-                    if let C(y) = &b {
-                        y.clone()
-                    } else {
-                        unreachable!()
-                    },
-                ]) else {
-                    unreachable!()
-                };
-                let u = Rc::new(Univ::new(list.to_vec()));
+            (
+                C(x @ (Value::Str(_) | Value::Model(_))),
+                C(y @ (Value::Str(_) | Value::Model(_))),
+            ) => {
+                let u = Rc::new(Univ::new(vec![x.clone(), y.clone()]));
                 let x = self.enum_code(cx, &a, &u)?;
                 let y = self.enum_code(cx, &b, &u)?;
                 E(
@@ -10865,7 +10850,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Repr::Tuple => warpspec_value::Dom::Tuple,
                     Repr::Interval => warpspec_value::Dom::Interval,
                     Repr::Listed => warpspec_value::Dom::Listed,
-                    Repr::Mixed(_) => return None,
+                    Repr::Mixed(_) => {
+                        // all empty graphs occupy one slot. Keep the full range
+                        // of forms for subsequent DOMAIN and record conversions
+                        self.lose_forms(v);
+                        warpspec_value::Dom::Tuple
+                    }
                 };
                 Some(Value::Seq(warpspec_value::Items::small(vec![]), dom))
             }
@@ -12894,6 +12884,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return self.and(cx, in_a, not_b);
         }
         if let SetX::Union(s) = sx {
+            // SetCupValue.elements walks each side in turn. UnionValue.member
+            // can finish on the left without ever inspecting the right
+            if let X(outer) = s
+                && let SetX::Cup(a, b) = &**outer
+            {
+                let left = self.union_of(cx, (**a).clone(), SetBuild::Lazy)?;
+                let hit = self.mem(cx, x, &left)?;
+                if matches!(hit, C(Value::Bool(true))) {
+                    return Ok(hit);
+                }
+                let miss = self.not(cx, hit.clone())?;
+                let rest = self.test_reached(cx, &miss, |cx| {
+                    let right = self.union_of(cx, (**b).clone(), SetBuild::Lazy)?;
+                    self.mem(cx, x, &right)
+                })?;
+                return self.or(cx, hit, rest);
+            }
             return Err(self.union_outer_fault(s));
         }
         if let Map { .. } = x {
@@ -13777,6 +13784,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Error raised when a lazy `SetX::Union(s)` is inspected (finiteness, membership, sizing
     /// or enumeration): TLC's `UnionValue` normalizes its outer set `s` before walking it
     fn union_outer_fault(&self, s: &V) -> crate::univ::Fault {
+        if let V::C(c) = s
+            && (!c.is_set() || matches!(c, Value::Set(xs) if xs.len() == 1 && !xs[0].is_set()))
+        {
+            return eval_error("Attempted to enumerate a non-set in UNION".into());
+        }
         if let V::C(Value::Set(members)) = s
             && union_outer_stops(members, &self.order) == Stops::Always
         {
@@ -13792,6 +13804,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // UnionValue.union lists a set of SetEnumValues eagerly. Folding an unlisted
             // member into {} with binary cup would discard the UnionValue wrapper
             V::C(c) => {
+                // UnionValue.union holds non-sets without inspecting them.
+                // A surrounding tuple comparison may never visit this value
+                if !c.is_set() || matches!(&c, Value::Set(xs) if xs.iter().any(|m| !m.is_set())) {
+                    return Ok(V::X(Box::new(SetX::Union(V::C(c)))));
+                }
                 let members = c.elems()?;
                 if sort_stops(&members, &self.order)
                     && union_outer_stops(&members, &self.order) != Stops::Never
@@ -13924,6 +13941,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             V::X(sx) => match *sx {
                 SetX::Subset(s) => Ok(s),
+                // distributing UNION over a binary cup would lose the
+                // normalization of the combined result in UnionValue.toString
+                cup @ SetX::Cup(..) if build == SetBuild::Lazy => {
+                    let outer = V::X(Box::new(cup));
+                    if let Some(Value::Set(sets)) = self.const_cv(&outer)
+                        && !sort_stops(&sets, &self.order)
+                    {
+                        return self.union_of(cx, V::C(Value::Set(sets)), build);
+                    }
+                    Ok(V::X(Box::new(SetX::Union(outer))))
+                }
                 SetX::Tagged { set, .. } => self.union_of(cx, *set, build),
                 sx => {
                     let m = self.materialize(cx, &V::X(Box::new(sx)))?;
@@ -18320,6 +18348,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         scope: PredRaise,
     ) -> R<Option<V>> {
         cx.in_pred_scope(scope, |cx| match self.member_bool(cx, env, g, pred) {
+            Err(m) if m.is_tlc_error() && scope == PredRaise::Own && !cx.init => {
+                self.check(cx, false.into(), Self::eval_error_check_kind(&m));
+                Ok(None)
+            }
             Err(m) if m.is_tlc_error() => match cx.pred_raise().message(m) {
                 Some(m) => Err(m),
                 None => {
@@ -21472,7 +21504,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// A missing right key contributes zero, even for nonpositive left counts
     fn bag_difference(&self, cx: &mut Cx, left: &V, right: &V, subset: bool) -> R<V> {
         let keys = self.map_keys(left, right).ok_or("unknown bag domains")?;
-        if sort_stops(&keys.list, &self.order) {
+        let incomparable = sort_stops(&keys.list, &self.order);
+        if !subset
+            && let (Some(a), Some(b)) = (self.const_cv_ref(left), self.const_cv_ref(right))
+            // an earlier match can skip a later incomparable right key when
+            // the staged graph has lost the original insertion order
+            && (!incomparable || b.stage_graph().is_some_and(|g| g.len() <= 1))
+        {
+            let diff = warpspec_value::bags::bag_diff(&a, &b, self.order.budget())?;
+            return Ok(V::C(crate::univ::Record::for_layout(&diff, &self.order)?));
+        }
+        if incomparable {
             return Err("bag comparison with incomparable keys in unknown insertion order".into());
         }
         let (ld, lv) = self.as_map(cx, left, &keys)?.ok_or("unknown left bag")?;
@@ -21656,7 +21698,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         };
                     }
                     let (listed, fails) = self.errors_apart(cx, |cx| {
-                        self.check_set_sort(cx, outer)?;
+                        if !matches!(outer, V::X(s) if matches!(**s, SetX::Cup(..))) {
+                            self.check_set_sort(cx, outer)?;
+                        }
                         self.union_of(cx, outer.clone(), SetBuild::Listed)
                     })?;
                     let nested = self.formatting_raises_core(cx, &listed)?;
@@ -21907,7 +21951,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         // canonical graphs lose the order in which @@ and other
                         // constructors inserted keys. TLC calls the operator in that order
                         if graph(&self.order, &values[0]).is_some_and(|g| g.len() > 1)
-                            && !matches!(self.set_form(env, &params[1]), Some(Ast::Tuple(_)))
+                            && !matches!(
+                                self.set_form(env, &params[1]),
+                                Some(Ast::Tuple(_) | Ast::Record(_))
+                            )
                         {
                             return Err("BagOfAll with unknown domain insertion order".into());
                         }
@@ -22394,24 +22441,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if cx.always_raises().is_some() {
                     return Ok(V::C(Value::Bool(true)));
                 }
-                if !self.read_builtins(|b| b.prints_here()) {
-                    if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
-                        return Err(crate::univ::Fault::EffectRequired);
-                    }
-                    return Ok(V::C(Value::Bool(true)));
+                if self.read_builtins(|b| b.prints_here())
+                    && let Some(v) = self.const_cv(&v)
+                {
+                    return self
+                        .with_effects(|b| b.print_t(&v))
+                        .map(V::C)
+                        .ok_or(crate::univ::Fault::EffectRequired);
                 }
-                return match self.const_cv(&v) {
-                    Some(v) => match self.with_effects(|b| b.print_t(&v)) {
-                        Some(res) => Ok(V::C(res)),
-                        None => Err(crate::univ::Fault::EffectRequired),
-                    },
-                    None => {
-                        if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
-                            return Err(crate::univ::Fault::EffectRequired);
-                        }
-                        Ok(V::C(Value::Bool(true)))
-                    }
-                };
+                self.with_effects(|b| b.print_skipped("PrintT"))
+                    .ok_or(crate::univ::Fault::EffectRequired)??;
+                return Ok(V::C(Value::Bool(true)));
             }
             "Print" if args.len() == 2 => {
                 let out = self.ev(cx, env, &args[0])?;
@@ -22425,26 +22465,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     cx.lazy_dom = v_lazy;
                     return Ok(v);
                 }
-                let res = if !self.read_builtins(|b| b.prints_here()) {
-                    if self.with_effects(|b| b.print_skipped("Print")).is_none() {
-                        return Err(crate::univ::Fault::EffectRequired);
-                    }
-                    v
+                let res = if self.read_builtins(|b| b.prints_here())
+                    && let (Some(out), Some(vc)) = (self.const_cv(&out), self.const_cv(&v))
+                {
+                    V::C(
+                        self.with_effects(|b| b.print2(&out, &vc))
+                            .ok_or(crate::univ::Fault::EffectRequired)?,
+                    )
                 } else {
-                    match (self.const_cv(&out), self.const_cv(&v)) {
-                        (Some(out), Some(vc)) => match self.with_effects(|b| b.print2(&out, &vc)) {
-                            Some(res) => V::C(res),
-                            None => {
-                                return Err(crate::univ::Fault::EffectRequired);
-                            }
-                        },
-                        _ => {
-                            if self.with_effects(|b| b.print_skipped("Print")).is_none() {
-                                return Err(crate::univ::Fault::EffectRequired);
-                            }
-                            v
-                        }
-                    }
+                    self.with_effects(|b| b.print_skipped("Print"))
+                        .ok_or(crate::univ::Fault::EffectRequired)??;
+                    v
                 };
                 cx.fn_origins = v_orig;
                 cx.lazy_dom = v_lazy;
@@ -27809,12 +27840,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let Some(Bind::Val(x)) = lookup(&e2, n) else {
                         unreachable!()
                     };
-                    // an empty function the set holds in some form is kept as `<<>>`, which
-                    // notes that form as dropped (`const_cv`)
-                    let Some(x) = self.const_cv(x) else {
-                        unreachable!()
-                    };
-                    parts.push(x);
+                    parts.push(
+                        self.const_cv(x)
+                            .ok_or("filter member has no constant graph")?,
+                    );
                 }
                 let x = if b.tuple {
                     Value::tuple_entries(parts)
@@ -27888,12 +27917,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             let Some(Bind::Val(x)) = lookup(&e2, n) else {
                                 unreachable!()
                             };
-                            // an empty function the set holds in some form is kept as `<<>>`,
-                            // which notes that form as dropped (`const_cv`)
-                            let Some(x) = self.const_cv(x) else {
-                                unreachable!()
-                            };
-                            parts.push(x);
+                            parts.push(
+                                self.const_cv(x)
+                                    .ok_or("filter member has no constant graph")?,
+                            );
                         }
                         if b.tuple {
                             Value::tuple_entries(parts)
@@ -30544,6 +30571,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             | Ast::Prefix("SUBSET" | "UNION", _)
             | Ast::Bin("\\cap" | "\\" | "\\X", ..) => true,
             Ast::Bin("\\cup", _, b) => self.built_listed(env, b, depth + 1),
+            // a set literal in the configuration is a SetEnumValue, even when empty
+            Ast::Ident(n)
+                if lookup(env, n).is_none()
+                    && matches!(self.consts.get(n), Some(Value::Set(_))) =>
+            {
+                true
+            }
             Ast::If(_, a, b) => {
                 self.built_listed(env, a, depth + 1) && self.built_listed(env, b, depth + 1)
             }

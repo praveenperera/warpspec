@@ -80,6 +80,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     }
     r.map_err(|f| match f {
         Fault::Eval(why)
+        | Fault::Method(why)
         | Fault::Sourced(why)
         | Fault::Undefined(why)
         | Fault::Module(why)
@@ -822,6 +823,7 @@ impl<'p> Machine<'p> {
                         // which TLC exits 75 for (matching Fault::Eval)
                         Err(
                             Fault::Eval(m)
+                            | Fault::Method(m)
                             | Fault::Sourced(m)
                             | Fault::Module(m)
                             | Fault::Arithmetic(_, m)
@@ -846,6 +848,7 @@ impl<'p> Machine<'p> {
                     Err(Fault::Unsupported(_)) => out.to_string(),
                     Err(
                         Fault::Eval(m)
+                        | Fault::Method(m)
                         | Fault::Sourced(m)
                         | Fault::Module(m)
                         | Fault::Arithmetic(_, m)
@@ -1228,7 +1231,7 @@ impl<'p> Machine<'p> {
         }
         let op = op.expect("every Java override with an operator takes one");
         self.java_run(bi, &op, vals, cx).map_err(|f| match f {
-            Fault::Eval(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::eval(format!(
+            Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::eval(format!(
                 "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{m}",
                 java_signature(bi)
             )),
@@ -1687,6 +1690,8 @@ pub(crate) fn ordered_domain(bag: &Value) -> bool {
     matches!(
         bag,
         Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
+        // RecordValue.toFcnRcd normalizes the fields before making the graph
+        | Value::Rec(_, warpspec_value::RecordForm::Record)
     )
 }
 

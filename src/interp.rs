@@ -563,7 +563,7 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
         Verdict::Stopped(s) if s.kind == StopKind::Generation => {
             Some((refusal(&s.message), FallbackTrigger::GeneratorRefused))
         }
-        Verdict::Stopped(s) if s.kind == StopKind::Unsettled => Some((
+        Verdict::Stopped(s) if s.needs_interpreter() => Some((
             format!(
                 "the compiled pipeline could not settle TLC's answer ({})",
                 first_line(&s.message)

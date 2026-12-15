@@ -10081,6 +10081,100 @@ fn a_changed_environment_variable_reaches_ioenv_on_the_next_check() {
 }
 
 #[test]
+fn startup_prints_preserve_bag_differences() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("BagPrints.tla");
+    std::fs::write(dir.path().join("BagPrints.cfg"), "INIT Init NEXT Next").unwrap();
+    let prints = r#"ASSUME PrintT((1 :> 2) (-) (2 :> 3))
+ASSUME PrintT(<<1, 2>> (-) <<1, 1>>)
+ASSUME PrintT([k \in {"b", "a"} |-> 2] (-) [k \in {"a"} |-> 1])
+ASSUME PrintT(DOMAIN ((1 :> 2) (-) (2 :> 3)))
+ASSUME PrintT(<<(1 :> 2) (-) (2 :> 3)>>)
+ASSUME PrintT(BagCardinality((1 :> 2) (-) (1 :> 1)))
+ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
+    let clash = r#"ASSUME PrintT((1 :> 2) (-) ("a" :> 1))"#;
+    for (assumptions, exit, lines) in [
+        (
+            prints,
+            0,
+            serde_json::json!([
+                "<<2>>",
+                "(2 :> 1)",
+                "[a |-> 1, b |-> 2]",
+                "{1}",
+                "<<<<2>>>>",
+                "1",
+                "{2}"
+            ]),
+        ),
+        (clash, 10, serde_json::json!([])),
+    ] {
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE BagPrints ----\nEXTENDS Integers, TLC, Bags, Functions\nVARIABLE x\n\
+             {assumptions}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+        )
+        .unwrap();
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                spec.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{backend}: {v}");
+            assert_eq!(v["prints"], lines, "{backend}: {v}");
+            if exit == 0 {
+                assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unprintable_assumption_cannot_pass_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Output.tla");
+    std::fs::write(dir.path().join("Output.cfg"), "INIT Init NEXT Next").unwrap();
+    for call in ["PrintT(UNION 1)", "Print(UNION 1, TRUE)"] {
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE Output ----\nEXTENDS TLC\nVARIABLE x\nASSUME {call}\n\
+                 Init == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+        )
+        .unwrap();
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                spec.to_str().unwrap(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            // TLC raises an assumption error while formatting the union
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["reason"], "unsupported");
+            } else {
+                assert_eq!(out.status.code(), Some(10), "{backend}: {v}");
+                assert_eq!(v["error"]["kind"], "assumption");
+            }
+            assert_eq!(v["prints"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
 fn prints_before_a_false_assumption_are_kept() {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(

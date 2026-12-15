@@ -2199,9 +2199,12 @@ impl Builtins {
         v.clone()
     }
 
-    /// Notes that a print outside every frame, whose value is known only for each state, is
-    /// not shown
-    pub fn print_skipped(&mut self, op: &str) {
+    /// Refuse a missing ordered print. A definition can also be a per-state
+    /// expression such as a VIEW, whose symbolic argument is evaluated at runtime
+    pub fn print_skipped(&mut self, op: &str) -> R<()> {
+        if self.startup || self.frames.iter().any(|f| f.kind != FrameKind::Def) {
+            return Err(format!("{op} requires concrete values to print").into());
+        }
         self.skipped_effect();
         self.uncached += 1;
         self.skipped_prints += 1;
@@ -2210,6 +2213,7 @@ impl Builtins {
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
             ));
         }
+        Ok(())
     }
 
     /// How many prints have been evaluated where nothing is printed
@@ -3881,8 +3885,7 @@ impl Builtins {
 
     fn json_deserialize(&mut self, path: &str) -> R<Value> {
         let text = self.read_file(path, "JsonDeserialize")?;
-        let j: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
+        let j = formats::parse_json(&text, path, self.order.budget())?;
         let v = self.json_input(&j)?;
         // the Java builds each record with its fields in the file's order
         self.note_unsorted_in(&v);
@@ -3891,19 +3894,7 @@ impl Builtins {
 
     fn nd_json_deserialize(&mut self, path: &str) -> R<Value> {
         let text = self.read_file(path, "ndJsonDeserialize")?;
-        let mut out = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            // empty lines are skipped, as the ndjson spec says
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let j: serde_json::Value = serde_json::from_str(line).map_err(|e| {
-                eval_error(format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1))
-            })?;
-            out.push(self.json_input(&j)?);
-        }
-        let v = Value::tuple_entries(out);
+        let v = formats::parse_nd_json(&text, path, self.order.budget(), |j| self.json_input(j))?;
         self.note_unsorted_in(&v);
         Ok(v)
     }
@@ -5885,7 +5876,7 @@ fn json_object(v: &Value, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     formats::to_json_object(&json_snapshot(v, ord, held)?, Budget::OUTSIDE_EVAL).map(Json)
 }
 /// A JSON value as the Json module reads it: arrays as sequences, objects as records,
-/// numbers as 32-bit integers (see [`gson_int`])
+/// numbers as 32-bit integers (see [`formats::gson_int`])
 fn from_json(order: &TlcOrder, j: &serde_json::Value, mode: RecordMode<'_>) -> R<Value> {
     use serde_json::Value as J;
     // Json.getValue interns each key before reading its value, in file order
@@ -5911,23 +5902,9 @@ fn from_json(order: &TlcOrder, j: &serde_json::Value, mode: RecordMode<'_>) -> R
         }
         J::Bool(b) => Value::Bool(*b),
         J::String(s) => Value::Str(string(s)?),
-        J::Number(n) => Value::Int(gson_int(n)),
+        J::Number(n) => Value::Int(formats::gson_int(n)?),
         J::Null => return Err(eval_error("JSON null has no TLA+ value".into())),
     })
-}
-
-/// A JSON number as Gson's `getAsInt` reads it: an integer narrowed to its low 32 bits, and
-/// any other number's integer part narrowed the same way, so 1.9 is 1
-fn gson_int(n: &serde_json::Number) -> i64 {
-    if let Some(i) = n.as_i64() {
-        return i64::from(i as i32);
-    }
-    if let Some(u) = n.as_u64() {
-        return i64::from(u as u32 as i32);
-    }
-    // the remainder keeps the low 32 bits of the integer part exactly
-    let f = n.as_f64().unwrap_or(0.0).trunc() % 4_294_967_296.0;
-    i64::from(f as i64 as i32)
 }
 
 /// A byte string as the sequence of its bytes, each 0..255, as ToCBOR gives it
@@ -7008,6 +6985,14 @@ impl FinalizerWrites {
             files.before_write(&entry.write.path);
             entry.write.apply(permit).map_err(|e| e.to_string())
         })
+    }
+
+    /// Release output for an earlier verdict without executing the later writes
+    pub fn discard(
+        self,
+        gate: &mut EffectGate,
+    ) -> Result<PublishOutput, warpspec_abi::effect_gate::EffectGateError> {
+        Ok(gate.verify_writes(&self.0)?.discard())
     }
 }
 

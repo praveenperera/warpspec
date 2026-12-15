@@ -482,9 +482,9 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     opaque_diagnostics, normalized_members;
-    nested_function => (r"SubSeq(<<[y \in {1, TRUE} |-> y]>>, 2, 2)", 1),
+    nested_function => (r"SubSeq(<<[y \in {1, TRUE} |-> y]>>, 2, 2)", 75),
     filter => (r"Len({y \in UNION {Nat} : y = 1})", 1),
-    nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 1),
+    nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 75),
 }
 
 fn community_argument((module, expr, exit): (&str, &str, i32)) {
@@ -536,7 +536,7 @@ crate::support::case_tests! {
     functions => ("SubSeq(<<[{1, TRUE} -> {1}]>>, 2, 2)", &["interp"]),
     records => ("SubSeq(<<[a : {1, TRUE}]>>, 2, 2)", &["interp"]),
     permutations => ("IF x = 0 THEN IsFiniteSet(Permutations(SUBSET {1, TRUE})) ELSE FALSE", &["interp"]),
-    failed_filter => (r"SubSeq(<<{y \in {1} : <<1>>[2] = 1}>>, 2, 2)", &["jit", "rustc"]),
+    failed_filter => (r"SubSeq(<<{y \in {1} : <<1>>[2] = 1}>>, 2, 2)", &[]),
     register => ("TLCSet({1, TRUE}, 1)", &["jit", "rustc"]),
     model_value => ("TLCModelValue({1, TRUE})", &["jit", "rustc"]),
     random_size => ("RandomSubset({1, TRUE}, {1})", &["jit", "rustc"]),

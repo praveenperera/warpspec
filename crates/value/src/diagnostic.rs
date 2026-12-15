@@ -113,7 +113,7 @@ impl Method {
 
     pub(crate) fn wrap(self, fault: Fault) -> Fault {
         match fault {
-            Fault::Eval(m) => self.core(&m),
+            Fault::Eval(m) | Fault::Method(m) => self.core(&m),
             Fault::Sourced(m) => self.core(&m).sourced(),
             other => other,
         }

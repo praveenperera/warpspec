@@ -1156,6 +1156,7 @@ fn check_init_state<'p>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1177,6 +1178,7 @@ fn check_init_state<'p>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1229,6 +1231,7 @@ fn check_step_and_state<'a>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1250,6 +1253,7 @@ fn check_step_and_state<'a>(
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)

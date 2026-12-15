@@ -1172,13 +1172,11 @@ fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
     };
     let why = replay.unsettled(mode)?;
     Some(
-        Stop::new(
-            StopKind::Unsettled,
-            format!(
+        Stop::unsettled(format!(
                 "evaluating invariant {name} failed on a successor, and {UNSETTLED_REPLAY}, which gives TLC's exit: {why}"
             ),
         )
-        .classified(warpspec_abi::wire::StopDisposition::Unsettled).with_hint(hint),
+        .with_hint(hint),
     )
 }
 
@@ -1217,15 +1215,11 @@ fn unsettled_error_class(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
         _ => return None,
     };
     Some(
-        Stop::new(
-            StopKind::Unsettled,
-            format!(
-                "{what} encountered an evaluation error. TLC's evaluation order may affect \
+        Stop::unsettled(format!(
+            "{what} encountered an evaluation error. TLC's evaluation order may affect \
                  whether it raises the error or which exit code it returns (core exit 75 vs \
                  standard-module exit 255), so the check stops rather than guess TLC's exit code"
-            ),
-        )
-        .classified(warpspec_abi::wire::StopDisposition::Unsettled)
+        ))
         .with_hint("check this spec with --cpu-backend interp, or with TLC"),
     )
 }

@@ -409,18 +409,71 @@ pub fn json_file_value(
     interner: &Interner,
     budget: Budget<'_>,
 ) -> R<Value> {
+    from_json(&parse_json(text, path, budget)?, interner, budget)
+}
+
+/// Parse a Json module input before interning its names in the caller's evaluation order
+pub fn parse_json(text: &str, path: &str, budget: Budget<'_>) -> R<serde_json::Value> {
     if text.starts_with('\u{feff}') {
         return Err(Fault::unsupported(format!(
             "JsonDeserialize of {path}, which starts with a byte order mark Gson reads past in a way the interpreter does not reproduce"
         )));
     }
     budget.admit(text.len() as u64)?;
-    let j: serde_json::Value = serde_json::from_str(text).map_err(|e| unparsed(path, e))?;
-    from_json(&j, interner, budget)
+    serde_json::from_str(text).or_else(|e| {
+        let Some(quoted) = quote_json(text) else {
+            return Err(unparsed(path, e));
+        };
+        budget.admit(quoted.len() as u64)?;
+        serde_json::from_str(&quoted).map_err(|_| unparsed(path, e))
+    })
 }
 
-/// Gson parses leniently, so it reads much that strict JSON rejects (unquoted keys, single
-/// quotes, comments); which of those it reads is past what tier 0 reproduces
+// translate Gson's single-quoted strings and bare field names, leaving the
+// structure and all other literals to the JSON parser
+fn quote_json(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                out.push('"');
+                loop {
+                    match chars.next()? {
+                        end if end == c => break,
+                        '\\' => match chars.next()? {
+                            '\'' => out.push('\''),
+                            escaped => {
+                                out.push('\\');
+                                out.push(escaped);
+                            }
+                        },
+                        '"' => out.push_str("\\\""),
+                        ch => out.push(ch),
+                    }
+                }
+                out.push('"');
+            }
+            ch if (ch.is_ascii_alphabetic() || ch == '_')
+                && out.trim_end().ends_with(['{', ',']) =>
+            {
+                let start = out.len();
+                out.push(ch);
+                while let Some(ch) = chars.next_if(|x| x.is_ascii_alphanumeric() || *x == '_') {
+                    out.push(ch);
+                }
+                if chars.clone().find(|ch| !ch.is_ascii_whitespace()) == Some(':') {
+                    out.insert(start, '"');
+                    out.push('"');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Gson accepts additional syntax, so a parse failure is not a TLC verdict
 fn unparsed(path: &str, e: serde_json::Error) -> Fault {
     Fault::unsupported(format!(
         "reading {path}, which is not strict JSON ({e}), and which Gson's lenient parser may read"
@@ -435,6 +488,16 @@ pub fn nd_json_file_value(
     interner: &Interner,
     budget: Budget<'_>,
 ) -> R<Value> {
+    parse_nd_json(text, path, budget, |j| from_json(j, interner, budget))
+}
+
+/// Decode one value per nonblank Java line, preserving the file's interning order
+pub fn parse_nd_json(
+    text: &str,
+    path: &str,
+    budget: Budget<'_>,
+    mut decode: impl FnMut(&serde_json::Value) -> R<Value>,
+) -> R<Value> {
     let mut out = Vec::new();
     // Java's readLine ends a line at \n, \r or \r\n, and its trim drops every control
     // character and space at either end, and nothing else
@@ -444,10 +507,8 @@ pub fn nd_json_file_value(
         if line.is_empty() {
             continue;
         }
-        budget.admit(line.len() as u64)?;
-        let j: serde_json::Value = serde_json::from_str(line)
-            .map_err(|e| unparsed(&format!("{path} at line {}", i + 1), e))?;
-        budget.push(&mut out, from_json(&j, interner, budget)?)?;
+        let j = parse_json(line, &format!("{path} at line {}", i + 1), budget)?;
+        budget.push(&mut out, decode(&j)?)?;
     }
     Value::seq(out, budget)
 }
@@ -617,7 +678,7 @@ fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> 
 /// A JSON integer as Gson's `getAsInt` reads it, narrowed to its low 32 bits. Gson reads
 /// any other number exactly as a decimal, whose integer part this cannot recover from the
 /// double it was parsed into, so those are refused
-fn gson_int(n: &serde_json::Number) -> R<i64> {
+pub fn gson_int(n: &serde_json::Number) -> R<i64> {
     if let Some(i) = n.as_i64() {
         return Ok(i64::from(i as i32));
     }

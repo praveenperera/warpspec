@@ -407,7 +407,7 @@ impl Draft {
         }
         // only the typed fields below can describe a partial search
         self.runner = None;
-        self.diagnostics.checkpoint = None;
+        self.diagnostics.clear_outputs();
         self.diagnostic_lines = 0;
         self.rebuild = None;
         self.trace_dumps.clear();
@@ -437,7 +437,7 @@ impl Draft {
     /// Drops the public verdict-derived outputs (traces, the rebuild and VIEW errors, stop
     /// totals, alias and postcondition reports, trace dumps) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
     pub fn clear_verdict_outputs(&mut self) {
-        self.diagnostics.checkpoint = None;
+        self.diagnostics.clear_outputs();
         self.discard_formatted_trace();
         self.rebuild = None;
         self.then_deadlocked = false;
@@ -1641,10 +1641,10 @@ mod tests {
     fn a_late_stop_discards_the_runner_even_when_capacity_keeps_prints() {
         use crate::outcome::{Stop, StopKind};
 
-        for kind in [
-            StopKind::Generation,
-            StopKind::Unsettled,
-            StopKind::Capacity,
+        for stop in [
+            Stop::new(StopKind::Generation, "stopped"),
+            Stop::unsettled("stopped"),
+            Stop::new(StopKind::Capacity, "stopped"),
         ] {
             let mut draft = Draft::new(None);
             draft.runner = Some(serde_json::json!({
@@ -1656,9 +1656,23 @@ mod tests {
                 ..Default::default()
             });
             draft.trace_bare_end = true;
+            draft.diagnostics.coverage = Some(crate::outcome::Coverage {
+                actions: Vec::new(),
+                constraint_pruned: 3,
+            });
+            draft.diagnostics.dump_dot = Some(crate::outcome::DumpDot {
+                path: "graph".into(),
+                nodes: 2,
+                edges: 1,
+            });
+            draft.diagnostics.dump_states = Some(crate::outcome::DumpStates {
+                path: "states".into(),
+                states: 2,
+            });
             draft.set_startup_prints(vec!["startup".into()]);
             draft.prints.push("search".into());
-            let mut verdict = Verdict::Stopped(Stop::new(kind, "stopped"));
+            let kind = stop.kind;
+            let mut verdict = Verdict::Stopped(stop);
             draft.close_stop(&mut verdict);
             assert_eq!(draft.runner, None);
             assert!(draft.alias.is_none() && !draft.trace_bare_end);
@@ -1668,9 +1682,17 @@ mod tests {
                 assert_eq!(draft.prints, ["startup"]);
             }
             let report = Report { draft, verdict }.to_json();
+            for field in [
+                "coverage",
+                "coverage_constraint_pruned",
+                "dump_states",
+                "dump_dot",
+            ] {
+                assert!(report.get(field).is_none(), "{field}");
+            }
             assert_eq!(
                 report["error"]["reason"].as_str(),
-                (kind == StopKind::Unsettled).then_some("unsettled")
+                (kind == StopKind::Runner).then_some("unsettled")
             );
         }
     }

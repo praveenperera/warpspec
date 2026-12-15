@@ -1487,10 +1487,6 @@ pub enum StopKind {
     /// A level failed past the CPU search's replay limit under `--compact`, `--spill` or
     /// several threads, so warpspec cannot recount TLC's totals at the failure and reports none
     RecountLimit,
-    /// The compiled pipeline cannot tell TLC's answer, which hangs on what only the
-    /// interpreter models, such as how TLC splits `Next` into actions or which traces its
-    /// `-continue` prints; the default check hands it to tier 0
-    Unsettled,
     /// The runner failed in a way the CLI does not recognise
     Runner,
 }
@@ -1512,8 +1508,7 @@ impl StopKind {
             Self::GpuUnavailable => warpspec_abi::StopKind::GpuUnavailable,
             Self::Capacity => warpspec_abi::StopKind::Capacity,
             Self::RecountLimit => warpspec_abi::StopKind::RecountLimit,
-            // the wire and exit keep a runner stop's, which only the hand-off tells apart
-            Self::Unsettled | Self::Runner => warpspec_abi::StopKind::Runner,
+            Self::Runner => warpspec_abi::StopKind::Runner,
         }
     }
 
@@ -1527,11 +1522,21 @@ impl StopKind {
 impl Stop {
     pub fn new(kind: StopKind, message: impl Into<String>) -> Self {
         Self {
-            disposition: (kind == StopKind::Unsettled).then_some(wire::StopDisposition::Unsettled),
+            disposition: None,
             kind,
             message: message.into(),
             hint: None,
         }
+    }
+
+    /// A runner result that only the interpreter can settle
+    pub fn unsettled(message: impl Into<String>) -> Self {
+        Self::new(StopKind::Runner, message).classified(wire::StopDisposition::Unsettled)
+    }
+
+    /// Whether the compiled runner needs an interpreter answer
+    pub fn needs_interpreter(&self) -> bool {
+        self.kind == StopKind::Runner && self.disposition == Some(wire::StopDisposition::Unsettled)
     }
 
     /// A model feature this check cannot support
@@ -2551,7 +2556,7 @@ impl RunnerEnding {
                 .classified(wire::StopDisposition::Unsupported)
                 .with_hint("rerun with --skip-liveness to check safety only")
                 .into(),
-            S::Unsettled => Stop::new(StopKind::Unsettled, msg()).into(),
+            S::Unsettled => Stop::unsettled(msg()).into(),
             S::TraceRecovery => Stop::new(StopKind::Generation, msg())
                 .classified(wire::StopDisposition::Unsettled)
                 .into(),
@@ -2996,10 +3001,9 @@ fn interrupted<'a>(
     }
 
     let refuse = |why: &str| {
-        Verdict::Stopped(Stop::new(
-            StopKind::Unsettled,
-            format!("{why} The search stopped without a verdict."),
-        ))
+        Verdict::Stopped(Stop::unsettled(format!(
+            "{why} The search stopped without a verdict."
+        )))
     };
     let (stop, totals, source) = if let Some(pair) = ordered {
         pair
@@ -3418,6 +3422,14 @@ pub struct Passes {
 }
 
 impl Diagnostics {
+    /// Remove artifacts that describe a search result while retaining the runner passes
+    pub fn clear_outputs(&mut self) {
+        self.checkpoint = None;
+        self.coverage = None;
+        self.dump_dot = None;
+        self.dump_states = None;
+    }
+
     pub fn parse(raw: Option<&Value>) -> Self {
         raw.and_then(|v| Self::deserialize(v).ok())
             .unwrap_or_default()
@@ -4326,7 +4338,8 @@ mod tests {
         assert!(matches!(
             out.verdict,
             Verdict::Stopped(Stop {
-                kind: StopKind::Unsettled,
+                kind: StopKind::Runner,
+                disposition: Some(wire::StopDisposition::Unsettled),
                 ..
             })
         ));
@@ -4394,7 +4407,7 @@ mod tests {
             panic!("unverified deadlock trace: {:?}", out.verdict)
         };
         // the default check hands it to tier 0, which rebuilds the trace through TLC's actions
-        assert_eq!(stop.kind, StopKind::Unsettled);
+        assert!(stop.needs_interpreter());
         assert_eq!(stop.kind.exit_code(), 1);
         assert!(
             stop.message

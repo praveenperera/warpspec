@@ -950,9 +950,8 @@ fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
         other => panic!("expected TLC's overflow, got {other:?}"),
     }
 
-    // MethodValue stops TLC at x = 2 in both cases. The interpreter cannot distinguish
-    // this core error from one replay might count past, so omit the total if it could differ
-    for (last, expected) in [(2, InitTotals::SoFar), (3, InitTotals::Unknown)] {
+    // MethodValue stops TLC at x = 2 even when another initial state exists
+    for last in [2, 3] {
         let tla = include_str!("specs/CardWrap.tla")
             .replace("Init == x = 0", &format!(r"Init == x \in 1..{last}"))
             .replace(r"Inv == x = 0 /\", r"Inv == x = 1 \/");
@@ -970,7 +969,7 @@ fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
                     at: InvariantErrorAt::Initial(totals),
                     invariant,
                     ..
-                } if *totals == expected && invariant == "Inv"
+                } if *totals == InitTotals::SoFar && invariant == "Inv"
             ),
             "{:?}",
             r.verdict

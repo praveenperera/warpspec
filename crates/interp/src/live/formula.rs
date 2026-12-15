@@ -1148,6 +1148,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             Ok(_)
             | Err(
                 Fault::Eval(_)
+                | Fault::Method(_)
                 | Fault::Sourced(_)
                 | Fault::Undefined(_)
                 | Fault::Module(_)

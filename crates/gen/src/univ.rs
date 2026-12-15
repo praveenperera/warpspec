@@ -627,6 +627,7 @@ impl Staged for Value {
             // the generator keeps a union described when a side is infinite, which TLC
             // cannot list, or too large for it to list
             union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                self.check_union_enumeration()?;
                 let xs = union_parts(union);
                 for x in xs {
                     if !x.finite_in(ord)? {

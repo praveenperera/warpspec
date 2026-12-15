@@ -328,6 +328,8 @@ pub(crate) enum Raised {
     /// `FingerprintException` where a composite value's operation raises it, which the
     /// interpreter does not tell apart
     Tlc,
+    /// A Java method boundary prevents the error from counting later initial states
+    Method,
     /// TLC's own error raised inside an operation of a composite value the expression built
     /// ([`Fault::Sourced`]), which TLC's second pass raises as a `FingerprintException`
     Sourced,
@@ -353,6 +355,9 @@ impl Raised {
     pub(crate) fn of(f: &Fault) -> Option<Raised> {
         use warpspec_value::{FaultClass, TlcException};
         let class = f.class();
+        if matches!(f, Fault::Method(_)) {
+            return Some(Self::Method);
+        }
         Some(match class.tlc_exception()? {
             TlcException::Fingerprint => Self::Sourced,
             TlcException::Runtime if class == FaultClass::Undefined => Self::Undefined,
@@ -367,7 +372,9 @@ impl Raised {
     /// for a value that is no Boolean, which TLC finds past the evaluation
     fn kind(self) -> Option<RaisedKind> {
         match self {
-            Raised::Tlc | Raised::Sourced | Raised::Undefined => Some(RaisedKind::Core),
+            Raised::Method | Raised::Tlc | Raised::Sourced | Raised::Undefined => {
+                Some(RaisedKind::Core)
+            }
             Raised::Module | Raised::Overflow => Some(RaisedKind::Module),
             Raised::Assert => Some(RaisedKind::Assert),
             Raised::NotBoolean => None,
@@ -379,7 +386,8 @@ impl Raised {
     fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
         match (self, all) {
             (
-                Raised::Undefined
+                Raised::Method
+                | Raised::Undefined
                 | Raised::Module
                 | Raised::Overflow
                 | Raised::Assert
@@ -397,7 +405,11 @@ impl Raised {
     fn counts_past(self) -> bool {
         !matches!(
             self,
-            Raised::Module | Raised::Overflow | Raised::Assert | Raised::NotBoolean
+            Raised::Method
+                | Raised::Module
+                | Raised::Overflow
+                | Raised::Assert
+                | Raised::NotBoolean
         )
     }
 }
@@ -1159,6 +1171,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 Ok(None)
                 | Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -1221,6 +1234,7 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<String>, Stop>
             }
             Err(
                 Fault::Eval(why)
+                | Fault::Method(why)
                 | Fault::Sourced(why)
                 | Fault::Undefined(why)
                 | Fault::Module(why)
@@ -1244,6 +1258,7 @@ pub(crate) fn stop(f: Fault) -> Stop {
         Fault::EffectRequired => Stop::Unsupported(f.to_string()),
         Fault::Unsupported(w) => Stop::Unsupported(w),
         Fault::Eval(w)
+        | Fault::Method(w)
         | Fault::Sourced(w)
         | Fault::Undefined(w)
         | Fault::Module(w)
@@ -1288,6 +1303,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                 }
                 Err(
                     Fault::Eval(_)
+                    | Fault::Method(_)
                     | Fault::Sourced(_)
                     | Fault::Undefined(_)
                     | Fault::Module(_)
@@ -2895,7 +2911,10 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(_) => {}
             Err(f) => match f.fault {
                 // Init's own error stops TLC's first pass, before a second one could place it
-                Fault::Eval(message) | Fault::Sourced(message) | Fault::Undefined(message)
+                Fault::Eval(message)
+                | Fault::Method(message)
+                | Fault::Sourced(message)
+                | Fault::Undefined(message)
                     if f.partial.is_some() =>
                 {
                     let partial = f.partial.unwrap();
@@ -3226,12 +3245,20 @@ impl<'m, 'p> Search<'m, 'p> {
             let (message, cause) = match (f.fault, &f.partial) {
                 (f @ (Fault::EffectRequired | Fault::Unsupported(_)), _) => return Err(f),
                 (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
-                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), Some(_)) => {
-                    (why, NextCause::Incomplete)
-                }
-                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), None) => {
-                    (why, NextCause::Eval)
-                }
+                (
+                    Fault::Eval(why)
+                    | Fault::Method(why)
+                    | Fault::Sourced(why)
+                    | Fault::Undefined(why),
+                    Some(_),
+                ) => (why, NextCause::Incomplete),
+                (
+                    Fault::Eval(why)
+                    | Fault::Method(why)
+                    | Fault::Sourced(why)
+                    | Fault::Undefined(why),
+                    None,
+                ) => (why, NextCause::Eval),
                 (Fault::Module(why) | Fault::Arithmetic(_, why), _) if f.in_compose => {
                     (why, NextCause::Composed)
                 }
@@ -5097,7 +5124,10 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Err(f) = res {
             return match f.fault {
-                Fault::Eval(message) | Fault::Sourced(message) | Fault::Undefined(message)
+                Fault::Eval(message)
+                | Fault::Method(message)
+                | Fault::Sourced(message)
+                | Fault::Undefined(message)
                     if f.partial.is_some() =>
                 {
                     let partial = f.partial.unwrap();
@@ -5114,6 +5144,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     ))
                 }
                 Fault::Eval(msg)
+                | Fault::Method(msg)
                 | Fault::Sourced(msg)
                 | Fault::Undefined(msg)
                 | Fault::Module(msg)
@@ -5231,7 +5262,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 return broken(why, NextCause::ConstraintNotBoolean(by));
             }
             Err((by, Fault::Assert(why))) => return broken(why, NextCause::ConstraintAssert(by)),
-            Err((by, Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why))) => {
+            Err((
+                by,
+                Fault::Eval(why) | Fault::Method(why) | Fault::Sourced(why) | Fault::Undefined(why),
+            )) => {
                 return broken(why, NextCause::ConstraintEval(by));
             }
             Err((by, Fault::Module(why) | Fault::Arithmetic(_, why))) => {
@@ -5788,9 +5822,11 @@ impl<'m, 'p> Search<'m, 'p> {
                     Raised::Assert => NextCause::Assert,
                     Raised::Module => NextCause::Module,
                     Raised::Overflow => NextCause::Overflow,
-                    Raised::Tlc | Raised::Sourced | Raised::Undefined | Raised::NotBoolean => {
-                        NextCause::Eval
-                    }
+                    Raised::Method
+                    | Raised::Tlc
+                    | Raised::Sourced
+                    | Raised::Undefined
+                    | Raised::NotBoolean => NextCause::Eval,
                 };
                 (
                     Verdict::ActionPropertyError {

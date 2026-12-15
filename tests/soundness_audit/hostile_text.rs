@@ -557,8 +557,12 @@ Inv == x = 0
             path.display()
         );
         let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{option}\n");
-        for b in ["interp", crate::harness::AUTO_COLD] {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], b) {
+                if matches!(b, "jit" | "rustc") {
+                    assert_record_refusal(&at, code, &v);
+                    continue;
+                }
                 assert_eq!(code, Some(12), "{option} on {at}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
                 for field in ["distinct", "generated", "depth"] {
@@ -623,8 +627,12 @@ Inv == TRUE
 "#,
             path.display()
         );
-        for b in ["interp", crate::harness::AUTO_COLD] {
+        for b in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                if matches!(b, "jit" | "rustc") {
+                    assert_record_refusal(&at, code, &v);
+                    continue;
+                }
                 assert_eq!(code, Some(0), "{startup} on {at}: {v}");
                 assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
                 assert_eq!(v["postcondition"]["printed"], json!([printed]), "{at}: {v}");

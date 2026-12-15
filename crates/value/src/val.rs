@@ -1816,6 +1816,11 @@ impl PartialEq for Value {
             // a function's domain form is how TLC holds it, not part of the value
             (Value::Set(a), Value::Set(b)) | (Value::Seq(a, _), Value::Seq(b, _)) => a == b,
             (Value::Rec(a, _), Value::Rec(b, _)) => a == b,
+            // replay can hold a JSON record alongside an explicit string
+            // function when its keys cannot be compiled as field names
+            (Value::Rec(..), Value::Fun(..)) | (Value::Fun(..), Value::Rec(..)) => {
+                function_order(self, other).is_eq()
+            }
             (Value::Fun(a, _), Value::Fun(b, _)) => a == b,
             (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
             (Value::Lazy(a), Value::Lazy(b)) => **a == **b,
@@ -1840,7 +1845,6 @@ const H_STR: u64 = 0xbb67_ae85_84ca_a73b;
 const H_MODEL: u64 = 0x3c6e_f372_fe94_f82b;
 const H_SET: u64 = 0xa54f_f53a_5f1d_36f1;
 const H_SEQ: u64 = 0x510e_527f_ade6_82d1;
-const H_REC: u64 = 0x9b05_688c_2b3e_6c1f;
 const H_FUN: u64 = 0x1f83_d9ab_fb41_bd6b;
 const H_LAZY_FUN: u64 = 0x369d_ea0f_31a5_3f85;
 const H_LAZY: u64 = 0x5be0_cd19_137e_2179;
@@ -1858,7 +1862,8 @@ impl Value {
             Value::Set(xs) => mix(H_SET ^ xs.content_hash()),
             Value::Seq(xs, _) => mix(H_SEQ ^ xs.content_hash()),
             Value::Rec(fs, _) if fs.is_empty() => mix(H_SEQ ^ no_values().content_hash()),
-            Value::Rec(fs, _) => mix(H_REC ^ fs.content_hash()),
+            // (Atom, Value) hashes exactly like (Value::Str, Value)
+            Value::Rec(fs, _) => mix(H_FUN ^ fs.content_hash()),
             Value::Fun(kv, _) => mix(H_FUN ^ kv.content_hash()),
             Value::LazyFun(id) => mix(H_LAZY_FUN ^ u64::from(id.0)),
             Value::Lazy(l) => match &**l {
@@ -2129,6 +2134,12 @@ fn function_order(a: &Value, b: &Value) -> Ordering {
             .map(|p| &p.0)
             .cmp(y.iter().map(|p| &p.0))
             .then_with(|| x.cmp(y)),
+        (Value::Rec(x, _), Value::Fun(y, _)) if n != 0 => x
+            .iter()
+            .map(|p| Value::Str(p.0.clone()))
+            .cmp(y.iter().map(|p| p.0.clone()))
+            .then_with(|| x.iter().map(|p| &p.1).cmp(y.iter().map(|p| &p.1))),
+        (Value::Fun(..), Value::Rec(..)) if n != 0 => function_order(b, a).reverse(),
         // canonical representations normally have different domains, except at size zero
         _ => (0..n)
             .map(|i| key(a, i))
@@ -2622,10 +2633,6 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
     {
         return r;
     }
-    let unlisted = |v: &Value| match v {
-        Value::Lazy(l) => is_unlisted(l),
-        _ => false,
-    };
     if let Value::Lazy(x) = a
         && let Lazy::Filter(id) = **x
     {
@@ -2638,8 +2645,21 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         let mb = budget.lazy_eval()?.filter_materialize(id)?;
         return eq(a, &mb, budget);
     }
+    // a computed empty domain also gives the singleton empty function, even
+    // when the static test cannot rule out a non-enumerable range
+    let unlisted = |v: &Value| -> R<bool> {
+        let Value::Lazy(l) = v else { return Ok(false) };
+        if !is_unlisted(l) {
+            return Ok(false);
+        }
+        if let Lazy::FunSet(d, _) = &**l {
+            return Ok(!tlc_is_empty(d, budget)?);
+        }
+        Ok(true)
+    };
+    let cannot_list = unlisted(a)? || unlisted(b)?;
     match (a, b) {
-        (Value::Lazy(x), Value::Lazy(y)) if unlisted(a) || unlisted(b) => match (&**x, &**y) {
+        (Value::Lazy(x), Value::Lazy(y)) if cannot_list => match (&**x, &**y) {
             (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) | (Lazy::Strings, Lazy::Strings) => {
                 Ok(true)
             }
@@ -2647,7 +2667,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
             _ => Err(unlisted_eq(a, b)),
         },
-        _ if unlisted(a) || unlisted(b) => Err(unlisted_eq(a, b)),
+        _ if cannot_list => Err(unlisted_eq(a, b)),
         _ => {
             let (x, y) = (a.members(budget)?, b.members(budget)?);
             // TLC dispatches `a.equals(b)` on `a`, calling `convertAndCache()` only on `a`
@@ -2991,7 +3011,7 @@ fn is_empty(v: &Value) -> bool {
             Lazy::FunSet(d, r) => nonempty(d) && is_empty(r),
             Lazy::Cup(a, b, _) => is_empty(a) && is_empty(b),
             Lazy::Union(s) => match s {
-                Value::Set(xs) => xs.iter().all(is_empty),
+                s if let Some(xs) = set_enum_items(s) => xs.iter().all(is_empty),
                 Value::Lazy(sl) => match &**sl {
                     Lazy::Interval(a, b) => b < a,
                     _ => is_empty(s),
@@ -3903,6 +3923,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         Err(Fault::Unsupported(_)) if matches!(&**l, Lazy::Union(_)) => return Ok(()),
         Err(
             Fault::Eval(why)
+            | Fault::Method(why)
             | Fault::Sourced(why)
             | Fault::Undefined(why)
             | Fault::Module(why)
@@ -4264,7 +4285,15 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
         Value::LazyFun(_) => Err(opaque()),
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().try_for_each(check_diagnostic),
+        Value::Set(xs) => {
+            // staged sets may have been ordered structurally, without TLC's
+            // type checks. Printing them forces comparisons, even inside Seq
+            for pair in xs.windows(2) {
+                cmp(&pair[0], &pair[1], Budget::OUTSIDE_EVAL)?;
+            }
+            xs.iter().try_for_each(check_diagnostic)
+        }
+        Value::Seq(xs, _) => xs.iter().try_for_each(check_diagnostic),
         Value::Rec(fs, _) => fs.iter().try_for_each(|(_, x)| check_diagnostic(x)),
         Value::Fun(kv, _) => kv.iter().try_for_each(|(k, x)| {
             check_diagnostic(k)?;
@@ -4557,6 +4586,7 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
 fn unsorted(r: R<()>, what: &str) -> R<()> {
     r.map_err(|f| match f {
         Fault::Eval(why)
+        | Fault::Method(why)
         | Fault::Sourced(why)
         | Fault::Undefined(why)
         | Fault::Module(why)
@@ -4780,6 +4810,20 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         }
         return Value::set_unsized(xs, budget, check_bound);
     }
+    // SetOfFcnsValue.elements tests the domain before asking for any range
+    // information, including the estimate used for the allocation bound
+    if let Lazy::FunSet(d, r) = l {
+        if tlc_is_empty(d, budget)? {
+            return Value::set_unsized(
+                vec![fun_sorted(Vec::new(), Dom::of(d), budget)?],
+                budget,
+                check_bound,
+            );
+        }
+        if tlc_is_empty(r, budget)? {
+            return Ok(Value::empty_set());
+        }
+    }
     match lazy_len(l, budget)? {
         Some(n) => {
             // TLC's IntervalValue.toSetEnum and SubsetValue.toSetEnum pre-allocate their
@@ -4840,18 +4884,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
             }
             Ok(Value::Set(budget.items(out)?))
         }
-        // TLC's SetOfFcnsValue.elements() checks isEmpty() on domain then range first
         Lazy::FunSet(d, r) => {
-            if is_empty(d) && tlc_is_empty(d, budget)? {
-                return Value::set_unsized(
-                    vec![fun_sorted(Vec::new(), Dom::of(d), budget)?],
-                    budget,
-                    false,
-                );
-            }
-            if is_empty(r) && !tlc_is_empty(d, budget)? && tlc_is_empty(r, budget)? {
-                return Ok(Value::empty_set());
-            }
             let (dom, rng) = (d.members_for_enum(budget)?, r.members_for_enum(budget)?);
             let mut out = Vec::new();
             let mut idx = budget.collect(std::iter::repeat_n(0usize, dom.len()))?;
@@ -5845,7 +5878,7 @@ mod tests {
         let union = lazy(Lazy::Union(outer));
         assert!(matches!(
             Fault::module_argument(&union, "set"),
-            Fault::Eval(_) | Fault::Sourced(_)
+            Fault::Eval(_) | Fault::Method(_) | Fault::Sourced(_)
         ));
         let bad = Value::enumeration(vec![Value::Int(1), Value::Bool(true)], B).unwrap();
         let filtered = Value::unreduced_walk(
@@ -6237,6 +6270,23 @@ mod tests {
                 .is_err(),
             "overflowing layout must return Fault, not panic"
         );
+    }
+
+    #[test]
+    fn a_replayed_record_and_its_string_graph_have_the_same_identity() {
+        let i = Interner::default();
+        let name = i.atom("a b");
+        let record = Value::rec(vec![(name.clone(), Value::Int(7))], B).unwrap();
+        let graph = |n| {
+            Value::Fun(
+                Items::small(vec![(Value::Str(name.clone()), Value::Int(n))]),
+                Dom::Listed,
+            )
+        };
+        assert_eq!(record, graph(7));
+        assert_eq!(record.hash64(), graph(7).hash64());
+        assert_eq!(record.cmp(&graph(7)), Ordering::Equal);
+        assert_eq!(graph(6).cmp(&record), Ordering::Less);
     }
 
     #[test]

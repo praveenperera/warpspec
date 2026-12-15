@@ -570,7 +570,7 @@ Next == W /\ UNCHANGED x"#
 
 fn mixed_failures(rng: &mut Rng) -> TextSpec {
     if rng.below(8) == 0 {
-        let (modules, body) = match rng.below(4) {
+        let (modules, body) = match rng.below(10) {
             0 => (
                 ", FiniteSets",
                 r"Init == x = {[a : {1}, b : {2}]}
@@ -588,6 +588,43 @@ Inv == x = "(\"0\" :> 3)""#,
                 r"Init == x = Len(ToString(10 + 10)) - 2
 Next == x' = Len(SetToSeq([a : {ToString(50 + 50), ToString(10 + 10)}])[1].a)
 Inv == x \in {0, 2}",
+            ),
+            3 => (
+                "",
+                r"Init == x = 0
+Next == UNCHANGED x
+Inv == [UNION {1..0} -> Int] = {<<>>} /\ 1 \in UNION ({Int} \cup SUBSET {1})",
+            ),
+            4 => (
+                ", Sequences",
+                r"Init == x = 0
+Next == x' = SubSeq(<<Seq({1, TRUE})>>, 2, 2)
+Inv == TRUE",
+            ),
+            5 => (
+                ", Sequences, FiniteSets",
+                r"Init == x = 0
+Next == x' = 1 \/ x' = Cardinality(UNION {Seq({})})
+Inv == TRUE",
+            ),
+            6 => (
+                ", FiniteSets",
+                r"Init == x \in 1..3
+Next == UNCHANGED x
+Inv == x = 1 \/ Cardinality((1..65536) \X (1..65536)) = -1",
+            ),
+            7 => (
+                ", Bags",
+                r"ASSUME PrintT((1 :> 2) (-) (2 :> 3))
+Init == x = BagCardinality((1 :> 2) (-) (1 :> 1))
+Next == UNCHANGED x
+Inv == x = 1",
+            ),
+            8 => (
+                "",
+                r#"Init == x \in [f : 0..64]
+Next == UNCHANGED x
+Inv == ToString(x) # """#,
             ),
             _ => (
                 "",

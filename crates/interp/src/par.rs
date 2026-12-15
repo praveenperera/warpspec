@@ -215,6 +215,7 @@ const DEFERRED_UNDEFINED: u8 = 5;
 const DEFERRED_DIVISION_BY_ZERO: u8 = 6;
 const DEFERRED_POWER: u8 = 7;
 const DEFERRED_MODULO: u8 = 8;
+const DEFERRED_METHOD: u8 = 9;
 
 const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
@@ -492,6 +493,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                         }
                         let (tag, msg) = match err {
                             DeferredFault::Eval(m) => (DEFERRED_EVAL, m.as_str()),
+                            DeferredFault::Method(m) => (DEFERRED_METHOD, m.as_str()),
                             DeferredFault::Sourced(m) => (DEFERRED_SOURCED, m.as_str()),
                             DeferredFault::Undefined(m) => (DEFERRED_UNDEFINED, m.as_str()),
                             DeferredFault::Module(m) => (DEFERRED_MODULE, m.as_str()),
@@ -893,6 +895,7 @@ impl<'a> WireReader<'a> {
                         let msg = self.str_bytes().to_string();
                         let err = match tag {
                             DEFERRED_EVAL => DeferredFault::Eval(msg),
+                            DEFERRED_METHOD => DeferredFault::Method(msg),
                             DEFERRED_SOURCED => DeferredFault::Sourced(msg),
                             DEFERRED_UNDEFINED => DeferredFault::Undefined(msg),
                             DEFERRED_MODULE => DeferredFault::Module(msg),
@@ -2755,9 +2758,10 @@ fn expand_one_parent<'p>(
                 Err((by, f)) => {
                     let cause = match &f {
                         Fault::Assert(_) => Some(NextCause::ConstraintAssert(by)),
-                        Fault::Eval(_) | Fault::Sourced(_) | Fault::Undefined(_) => {
-                            Some(NextCause::ConstraintEval(by))
-                        }
+                        Fault::Eval(_)
+                        | Fault::Method(_)
+                        | Fault::Sourced(_)
+                        | Fault::Undefined(_) => Some(NextCause::ConstraintEval(by)),
                         Fault::Module(_) | Fault::Arithmetic(_, _) => {
                             Some(NextCause::ConstraintModule(by))
                         }
@@ -2944,12 +2948,20 @@ fn expand_one_parent<'p>(
                 };
             }
             let (message, cause) = match (f.fault, &f.partial) {
-                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), Some(_)) => {
-                    (why, NextCause::Incomplete)
-                }
-                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), None) => {
-                    (why, NextCause::Eval)
-                }
+                (
+                    Fault::Eval(why)
+                    | Fault::Method(why)
+                    | Fault::Sourced(why)
+                    | Fault::Undefined(why),
+                    Some(_),
+                ) => (why, NextCause::Incomplete),
+                (
+                    Fault::Eval(why)
+                    | Fault::Method(why)
+                    | Fault::Sourced(why)
+                    | Fault::Undefined(why),
+                    None,
+                ) => (why, NextCause::Eval),
                 (Fault::Module(why) | Fault::Arithmetic(_, why), _) if f.in_compose => {
                     (why, NextCause::Composed)
                 }

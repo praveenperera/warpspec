@@ -82,7 +82,7 @@ fn singleton_union_remains_enumerable_and_fails_when_printed() {
         ));
         assert!(matches!(
             stdlib::cardinality(&union, B),
-            Err(Fault::Eval(_) | Fault::Sourced(_))
+            Err(Fault::Eval(_) | Fault::Method(_))
         ));
         let result = stdlib::cup(Value::empty_set(), union.clone(), B).unwrap();
         assert!(result.identical(&union));
@@ -758,7 +758,7 @@ fn cardinality_sorts_with_the_incoming_member_as_receiver() {
             .collect();
         xs.push(Value::LazyFun(LazyFunId(4)));
         let fault = count(xs).unwrap_err();
-        assert!(matches!(fault, Fault::Sourced(_)));
+        assert!(matches!(fault, Fault::Method(_)));
         assert_eq!(
             fault.message(),
             "Attempted to compute the number of elements in the overridden value Nat."
@@ -1913,7 +1913,7 @@ fn literal_membership_keeps_written_order_until_an_alias_forces_it() {
         let reverse = literal(vec![m1.clone(), m2.clone(), first]);
         assert!(matches!(
             stdlib::cardinality(&reverse, b),
-            Err(Fault::Sourced(_))
+            Err(Fault::Method(_))
         ));
     }
 }
