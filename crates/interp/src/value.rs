@@ -46,12 +46,21 @@ pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
 pub(crate) fn can_reuse_filter(base: &Value, xs: &Items<Value>) -> bool {
     let mut reusable = true;
     visit_values(base, &mut |v| {
-        if matches!(v, Value::LazyFun(_))
-            || matches!(v, Value::Lazy(l) if matches!(&**l,
-                Lazy::Cup(..) | Lazy::Filter(_) | Lazy::FailedFilter(..) | Lazy::Unreduced(..)))
-        {
-            reusable = false;
-        }
+        reusable &= match v {
+            Value::LazyFun(_) => false,
+            Value::Lazy(l) => match &**l {
+                // listing a singleton cannot change its walk. Larger literals
+                // must have completed their comparisons before we reuse a walk
+                Lazy::Unreduced(items, _, Origin::Enum) => {
+                    items.len() <= 1 || l.sorted_literal().is_some()
+                }
+                Lazy::Cup(..) | Lazy::Filter(_) | Lazy::FailedFilter(..) | Lazy::Unreduced(..) => {
+                    false
+                }
+                _ => true,
+            },
+            _ => true,
+        };
     });
     for x in xs.iter() {
         visit_values(x, &mut |v| {
@@ -229,6 +238,20 @@ impl FilterPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_reuses_only_a_stable_literal_walk_and_concrete_output() {
+        let items = Items::small(vec![Value::Int(2), Value::Int(1)]);
+        let base = Value::unreduced_walk(items, false, Origin::Enum);
+        let passed = Items::small(vec![Value::Int(1)]);
+        assert!(!can_reuse_filter(&base, &passed));
+        let sorted = base.members(Budget::OUTSIDE_EVAL).unwrap();
+        assert_eq!(&*sorted, &[Value::Int(1), Value::Int(2)]);
+        assert!(can_reuse_filter(&base, &passed));
+        let singleton = Value::unreduced_walk(passed.clone(), false, Origin::Enum);
+        assert!(can_reuse_filter(&singleton, &passed));
+        assert!(!can_reuse_filter(&base, &Items::small(vec![singleton])));
+    }
 
     #[test]
     fn forcing_a_copy_preserves_the_original_site_and_fault() {
