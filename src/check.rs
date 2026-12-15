@@ -2182,19 +2182,16 @@ fn prepare_with_generate(
     // this generation saw them give; a record that cannot be read would run them again
     if let (Some(a), Some(record)) = (after.as_mut(), &generated.io_record) {
         let text = std::fs::read_to_string(record).map_err(|e| {
-            Stop::new(
-                StopKind::Generation,
-                format!("read the generation's I/O record {}: {e}", record.display()),
-            )
+            Stop::generation_fault(format!(
+                "read the generation's I/O record {}: {e}",
+                record.display()
+            ))
         })?;
         a.assumed_io = Some(serde_json::from_str(&text).map_err(|e| {
-            Stop::new(
-                StopKind::Generation,
-                format!(
-                    "parse the generation's I/O record {}: {e}",
-                    record.display()
-                ),
-            )
+            Stop::generation_fault(format!(
+                "parse the generation's I/O record {}: {e}",
+                record.display()
+            ))
         })?);
     }
     if check_generator.startup.is_none()

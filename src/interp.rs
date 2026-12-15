@@ -413,7 +413,7 @@ fn after_check(
             .as_ref()
             .map(|(io, _)| io.clone())
             .or_else(|| generator.effects.lock().files.record()),
-        startup_draws: Some(draws.map_err(|m| Stop::new(StopKind::Generation, m))?),
+        startup_draws: Some(draws.map_err(Stop::unsupported)?),
         stored_sets: None,
         regs,
     }))
@@ -1361,9 +1361,7 @@ fn run(
                 ));
             }
             (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
-                return Err(Stop::new(
-                    StopKind::Generation,
-                    format!("unsupported by the interpreter: {why}"),
+                return Err(Stop::unsupported(format!("unsupported by the interpreter: {why}"),
                 )
                 .with_hint(
                     "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
@@ -1577,13 +1575,11 @@ fn run(
             return Err(Stop::new(StopKind::Config, m));
         }
         (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Only) => {
-            return Err(Stop::new(
-                StopKind::Generation,
-                format!("unsupported by the interpreter: {why}"),
-            )
-            .with_hint(
-                "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
-            ));
+            return Err(
+                Stop::unsupported(format!("unsupported by the interpreter: {why}")).with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ),
+            );
         }
         (
             Err(warpspec_interp::Stop::MaybeEval(why)),
@@ -1599,13 +1595,11 @@ fn run(
             return Ok(None);
         }
         (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
-            return Err(Stop::new(
-                StopKind::Generation,
-                format!("unsupported by the interpreter: {why}"),
-            )
-            .with_hint(
-                "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
-            ));
+            return Err(
+                Stop::unsupported(format!("unsupported by the interpreter: {why}")).with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ),
+            );
         }
         (Err(e), _) => return declined(report, Outcome::Declined, e.message().to_string()),
     };

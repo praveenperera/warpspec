@@ -841,9 +841,10 @@ pub fn run_compact(
             "device": out.device, "level_slots": 1u64 << opts.level_slots_log2, "chunk": opts.chunk,
             "candidates": cands, "compile_s": out.compile_s, "setup_s": out.setup_s,
             "gpu_s": out.gpu_s, "levels": out.per_level,
-            "compact": {
-                "buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(),
-                "bytes_per_state": g.bytes() as f64 / t.distinct.max(1) as f64,
+            "compact": warpspec_abi::wire::CompactStats {
+                buckets: g.nb, entry_bits: g.wbits.into(), per_bucket: g.per.into(), bytes: g.bytes(),
+                bytes_per_state: Some(g.bytes() as f64 / t.distinct.max(1) as f64),
+                load: None,
             },
             "spill": out.spill,
         }),

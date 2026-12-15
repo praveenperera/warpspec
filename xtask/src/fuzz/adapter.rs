@@ -566,7 +566,7 @@ impl ReportError {
                 Stopped::InitEncoding
             }
             (
-                Some(StopKind::Generation | StopKind::Runner | StopKind::Usage),
+                Some(StopKind::Build | StopKind::Generation | StopKind::Runner | StopKind::Usage),
                 Some(StopDisposition::Unsupported),
             ) => Stopped::Unsupported,
             (Some(StopKind::Generation | StopKind::Runner), Some(StopDisposition::Unsettled)) => {
@@ -1100,6 +1100,17 @@ mod tests {
         );
         assert!(matches!(
             typed,
+            Outcome::Refused {
+                reason: Refusal::Unsupported,
+                ..
+            }
+        ));
+        let build = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"build","reason":"unsupported"}}"#,
+            Some(1),
+        );
+        assert!(matches!(
+            build,
             Outcome::Refused {
                 reason: Refusal::Unsupported,
                 ..

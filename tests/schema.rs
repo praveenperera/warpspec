@@ -572,6 +572,48 @@ fn assert_closed_stop(report: &Value, startup: usize) {
     }
 }
 
+#[test]
+fn a_postcondition_refusal_drops_the_completed_search_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Saved.tla");
+    let cfg = spec.with_extension("cfg");
+    let checkpoint = dir.path().join("ck");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Saved ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Post == TLCGet("config").seed >= 0
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let report = check(
+        &validator(),
+        &[
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--checkpoint",
+            checkpoint.to_str().unwrap(),
+            "--checkpoint-interval",
+            "0",
+        ],
+        1,
+        "stopped",
+    );
+    assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
+    assert!(report["runner"].is_null(), "{report:#}");
+    assert!(report["checkpoint"].is_null(), "{report:#}");
+    assert!(checkpoint.read_dir().unwrap().next().is_some());
+}
+
 /// A draw during the search makes the interpreter decline the run before it returns any output
 #[test]
 fn a_refused_interpreter_check_leaves_a_closed_stop() {
@@ -611,6 +653,7 @@ Post == PrintT(<<"POST", Pick>>)
         let report = check_tier0(&v, &args, &[], 1, "stopped");
         assert_closed_stop(&report, 0);
         assert_eq!(report["error"]["kind"], "generation", "{report:#}");
+        assert_eq!(report["error"]["reason"], "unsupported", "{report:#}");
         assert!(report["compiled_bfs"].is_null(), "{report:#}");
     }
 }

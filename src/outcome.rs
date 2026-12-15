@@ -1538,6 +1538,21 @@ impl Stop {
         }
     }
 
+    /// A model feature this check cannot support
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(StopKind::Generation, message).classified(wire::StopDisposition::Unsupported)
+    }
+
+    /// The generator cannot establish TLC's exit code
+    pub fn unsettled_generation(message: impl Into<String>) -> Self {
+        Self::new(StopKind::Generation, message).classified(wire::StopDisposition::Unsettled)
+    }
+
+    /// Generation failed outside the model, for example while reading metadata
+    pub fn generation_fault(message: impl Into<String>) -> Self {
+        Self::new(StopKind::Generation, message).classified(wire::StopDisposition::Fault)
+    }
+
     pub fn classified(mut self, reason: wire::StopDisposition) -> Self {
         self.disposition = Some(reason);
         self
@@ -1632,6 +1647,7 @@ impl Verdict {
                     StopKind::Runner,
                     format!("cannot give the code TLC's -continue exits with: {why}"),
                 )
+                .classified(wire::StopDisposition::Unsettled)
                 .with_hint("check this spec with WARPSPEC_CPU_BACKEND=interp, or with TLC")
                 .into();
             }
@@ -2315,8 +2331,14 @@ pub fn gpu_capacity_stop_record(kind: warpspec_abi::CapacityKind, message: &str)
 
 /// Builds a standalone liveness atom error
 pub fn liveness_atom_error_record(e: &warpspec_lir::meta::AtomError) -> Value {
+    let Ok(atom) = wire::NonEmpty::try_from(e.atom.clone()) else {
+        return serde_json::json!({"runner_stop": wire::RunnerStop {
+            message: Some("missing GPU liveness atom name".into()),
+            ..wire::RunnerStop::new(warpspec_abi::StopReason::RunnerError)
+        }});
+    };
     let stop = wire::RunnerStop {
-        atom: Some(e.atom.clone().try_into().expect("model atom name")),
+        atom: Some(atom),
         initial: Some(matches!(e.phase, warpspec_lir::meta::AtomPhase::Init(_))),
         ..wire::RunnerStop::new(warpspec_abi::StopReason::LivenessAtomError)
     };
@@ -2694,8 +2716,7 @@ fn decode_record(
         .flatten()
         .any(warpspec_gen::ambiguous_powerset)
     {
-        return Err(Stop::new(
-            StopKind::Generation,
+        return Err(Stop::unsupported(
             "a packed trace cannot recover the original SUBSET expression",
         ));
     }
@@ -3373,13 +3394,24 @@ pub struct DumpStates {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Diagnostics {
     /// Passes the runner actually executed
-    #[serde(default)]
+    #[serde(default, deserialize_with = "diagnostic")]
     pub extra: Passes,
+    #[serde(default, deserialize_with = "diagnostic")]
     pub coverage: Option<Coverage>,
+    #[serde(default, deserialize_with = "diagnostic")]
     pub dump_dot: Option<DumpDot>,
+    #[serde(default, deserialize_with = "diagnostic")]
     pub dump_states: Option<DumpStates>,
     /// Checkpoint information retained for the public report
+    #[serde(default, deserialize_with = "diagnostic")]
     pub checkpoint: Option<wire::CheckpointReport>,
+}
+
+// an optional diagnostic must not suppress evidence that another pass ran
+fn diagnostic<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// Backend diagnostics that identify executed checks
@@ -3441,6 +3473,26 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn malformed_coverage_preserves_the_liveness_pass() {
+        let record = serde_json::json!({"coverage":false,"extra":{"liveness":{"states":3}}});
+        let d = Diagnostics::parse(Some(&record));
+        assert!(d.coverage.is_none());
+        assert_eq!(d.extra.liveness.unwrap()["states"], 3);
+    }
+
+    #[test]
+    fn unnamed_gpu_atom_is_a_runner_fault() {
+        let record = liveness_atom_error_record(&warpspec_lir::meta::AtomError {
+            atom: String::new(),
+            phase: warpspec_lir::meta::AtomPhase::Search,
+        });
+        assert!(matches!(
+            wire::RunnerSummary::try_from(record).unwrap().status,
+            wire::RunnerStatus::RunnerError
+        ));
+    }
 
     #[test]
     fn only_consistent_terminal_records_can_give_a_verdict() {

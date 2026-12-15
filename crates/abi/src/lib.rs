@@ -32,7 +32,7 @@ pub use effect_gate::{
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
     FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK,
-    FaultCause, FaultKind, FaultStage, RaisedKind,
+    FaultCause, FaultKind, FaultStage, RaisedKind, ViolationKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{

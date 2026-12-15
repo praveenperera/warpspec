@@ -391,7 +391,7 @@ fn late_pairs_reach_their_views(p: &Product, mem: &Mem) -> Result<()> {
             }
         }
         if late {
-            bail!("liveness under the cfg's VIEW is not supported here: a step reaches a view the search has explored at a state other than the one the view stands for")
+            return Err(crate::HostStop::unsupported("liveness under the cfg's VIEW is not supported here: a step reaches a view the search has explored at a state other than the one the view stands for").into());
         }
     }
     Ok(())
@@ -414,7 +414,7 @@ fn check_view_edges(p: &Product, fair: &[(bool, u32, u32)]) -> Result<()> {
             for &q2 in p.nodes[q].2 {
                 if !policy.agrees(edges.clone(), |&e| p.arrives(q2 as usize, e, t), |e| p.step_ok(q, e),
                     |e, f| fair.iter().all(|&(_, _, step)| g.step_bit(e, step) == g.step_bit(f, step))) {
-                    bail!("liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps");
+                    return Err(crate::HostStop::unsupported("liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps").into());
                 }
             }
         }

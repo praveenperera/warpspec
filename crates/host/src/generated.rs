@@ -5031,7 +5031,7 @@ fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live:
                             }
                             Some(Err(why)) => why.into_string(),
                             _ if action == PropertyStatus::action(&out) => "the search placing TLC's stop gave no totals at it".to_string(),
-                            _ if serde_json::from_value::<PropertyStatus>(placed).is_ok() => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
+                            _ if PropertyStatus::placed_failure(&placed) => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
                             _ => "the search placing TLC's stop ran to its end".to_string(),
                         }
                     }
@@ -5069,7 +5069,7 @@ fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live:
                     Err(Ok(_)) => "the search placing TLC's stop gave no totals at it".to_string(),
                     Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
                     Ok(placed)
-                        if serde_json::from_value::<PropertyStatus>(placed.clone()).is_ok() =>
+                        if PropertyStatus::placed_failure(&placed) =>
                     {
                         "TLC meets another failure first, which warpspec ranks below this one".to_string()
                     }
@@ -5190,7 +5190,7 @@ impl WithModel for CpuContinue<'_> {
         // the search neither stops at `INIT_ERROR` nor tells a view's evaluation error, which TLC
         // stops at even with -continue, from an encoding overflow it notes and passes
         if P::meta().view {
-            bail!("--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops");
+            return Err(crate::HostStop::unsupported("--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops").into());
         }
         let threads = rt_begin::<P>(threads, InitEffects::InOrder)?;
 
@@ -5219,7 +5219,7 @@ impl WithModel for CpuDfid<'_> {
         // picks which state stands for each view, so its counts and verdict follow no fixed order;
         // the search also never stops at `INIT_ERROR`
         if P::meta().view {
-            bail!("--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes");
+            return Err(crate::HostStop::unsupported("--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes").into());
         }
         if writes_registers::<P>() {
             return Err(crate::HostStop::unsupported(format!("{WRITES_REGISTERS}, which --dfid checks once a state's successors are all found; run without --dfid")).into());
@@ -5243,7 +5243,7 @@ impl WithModel for Simulate<'_> {
     fn run<P: Spec>(self) -> Result<Value> {
         // the generated Init keeps one state per view, so a walk could not start from the others
         if P::meta().view {
-            bail!("--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one");
+            return Err(crate::HostStop::unsupported("--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one").into());
         }
 
         // TLC's simulator does Init's own effects before it checks a state, and the
@@ -6282,7 +6282,7 @@ pub mod gpu {
     #[allow(clippy::too_many_arguments)]
     fn compact_of<P: Spec>(ptx: Ptx, inline: bool, slots: u64, frontier: u64, cands: u64, levels: bool, nb: u64, deadlock: bool) -> Result<Value> {
         if P::meta().symmetry {
-            bail!("--compact under SYMMETRY is not supported by cuda-oxide; use the default direct PTX or NVRTC CUDA backend");
+            return Err(crate::HostStop::unsupported("--compact under SYMMETRY is not supported by cuda-oxide; use the default direct PTX or NVRTC CUDA backend").into());
         }
         let w = P::W;
         // main's validate has checked nb against cset::MIN_NB..=2^32
@@ -6515,6 +6515,14 @@ mod tests {
         #![deny(warnings)]
         pub fn drop(_: ()) {}
         crate::models! {}
+    }
+
+    #[test]
+    fn a_completed_recount_has_no_competing_property_failure() {
+        use warpspec_abi::wire::{Property, PropertyStatus};
+        assert!(!PropertyStatus::placed_failure(&PropertyStatus::Ok.record()));
+        let failure = PropertyStatus::PropertyViolated { kind: Property::Action, property: "Step".into() };
+        assert!(PropertyStatus::placed_failure(&failure.record()));
     }
 
     #[test]

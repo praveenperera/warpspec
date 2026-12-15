@@ -107,12 +107,77 @@ impl FaultCause {
     #[inline]
     pub const fn violation_kind(self) -> &'static str {
         match self {
-            Self::EncodingLimit => "encoding overflow",
+            Self::EncodingLimit => ViolationKind::Encoding.as_wire(),
             Self::EvalError | Self::ModuleError | Self::UndefinedIdent | Self::UnknownError => {
-                "evaluation error"
+                ViolationKind::Evaluation.as_wire()
             }
-            Self::AssertFalse => "assert",
+            Self::AssertFalse => ViolationKind::Assert.as_wire(),
         }
+    }
+}
+
+/// Failure class of the trace target
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViolationKind {
+    /// Invariant
+    Invariant,
+    /// Invariant evaluation error
+    InvariantEvaluation,
+    /// Invariant encoding overflow
+    InvariantOverflow,
+    /// Deadlock
+    Deadlock,
+    /// Action property
+    Action,
+    /// Initial property
+    Initial,
+    /// Action property error
+    ActionError,
+    /// Liveness atom error
+    AtomError,
+    /// Assert
+    Assert,
+    /// Encoding overflow
+    Encoding,
+    /// Evaluation error
+    Evaluation,
+}
+
+impl ViolationKind {
+    /// Stable name in runner records and GPU traces
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Invariant => "invariant",
+            Self::InvariantEvaluation => "invariant evaluation error",
+            Self::InvariantOverflow => "invariant encoding overflow",
+            Self::Deadlock => "deadlock",
+            Self::Action => "action property",
+            Self::Initial => "initial property",
+            Self::ActionError => "action property error",
+            Self::AtomError => "liveness atom error",
+            Self::Assert => "assert",
+            Self::Encoding => "encoding overflow",
+            Self::Evaluation => "evaluation error",
+        }
+    }
+
+    /// Decodes a trace target without allocating
+    pub fn from_wire(name: &str) -> Option<Self> {
+        [
+            Self::Invariant,
+            Self::InvariantEvaluation,
+            Self::InvariantOverflow,
+            Self::Deadlock,
+            Self::Action,
+            Self::Initial,
+            Self::ActionError,
+            Self::AtomError,
+            Self::Assert,
+            Self::Encoding,
+            Self::Evaluation,
+        ]
+        .into_iter()
+        .find(|k| k.as_wire() == name)
     }
 }
 

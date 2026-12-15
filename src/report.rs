@@ -407,6 +407,7 @@ impl Draft {
         }
         // only the typed fields below can describe a partial search
         self.runner = None;
+        self.diagnostics.checkpoint = None;
         self.diagnostic_lines = 0;
         self.rebuild = None;
         self.trace_dumps.clear();
@@ -435,6 +436,7 @@ impl Draft {
     /// Drops the public verdict-derived outputs (traces, the rebuild and VIEW errors, stop
     /// totals, alias and postcondition reports, trace dumps) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
     pub fn clear_verdict_outputs(&mut self) {
+        self.diagnostics.checkpoint = None;
         self.discard_formatted_trace();
         self.rebuild = None;
         self.then_deadlocked = false;

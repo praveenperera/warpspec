@@ -1119,7 +1119,11 @@ fn recovery_json(reason: warpspec_abi::UnresolvedRecoveryReason) -> Value {
 
 fn runner_stop(e: &color_eyre::Report) -> warpspec_abi::wire::RunnerStop {
     use warpspec_abi::{RaisedOn, StopReason, wire::{Cause, Invariant, NonEmpty, RunnerStop}};
-    let name = |s: &str| NonEmpty::try_from(s.to_owned()).expect("nonempty model name");
+    let name = |s: &str| NonEmpty::try_from(s.to_owned());
+    let invalid_name = || RunnerStop {
+        message: Some("missing model predicate name".into()),
+        ..RunnerStop::new(StopReason::RunnerError)
+    };
     if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
         return runner_stop(d.inner());
     }
@@ -1133,16 +1137,21 @@ fn runner_stop(e: &color_eyre::Report) -> warpspec_abi::wire::RunnerStop {
         let cause = match stop.cause {
             generated::Cause::Deadlock => Cause::Deadlock,
             generated::Cause::Overflow => Cause::EncodingOverflow,
-            generated::Cause::Invariant { failure, .. } => Cause::Invariant(match failure {
-                generated::InvFailure::Violated(n) => Invariant::Violated { name: name(n) },
-                generated::InvFailure::EvalError(n) => Invariant::EvalError { name: name(n), raised_on },
-                generated::InvFailure::Overflow(n) => Invariant::Overflow { name: name(n) },
-            }),
+            generated::Cause::Invariant { failure, .. } => {
+                let inv = match failure {
+                    generated::InvFailure::Violated(n) => name(n).map(|name| Invariant::Violated { name }),
+                    generated::InvFailure::EvalError(n) => name(n).map(|name| Invariant::EvalError { name, raised_on }),
+                    generated::InvFailure::Overflow(n) => name(n).map(|name| Invariant::Overflow { name }),
+                };
+                let Ok(inv) = inv else { return invalid_name() };
+                Cause::Invariant(inv)
+            }
         };
         return RunnerStop::checker(cause, stop.other);
     }
     if let Some(p) = e.downcast_ref::<init_order::PropertyError>() {
-        return RunnerStop { atom: Some(name(p.atom)), initial: Some(true), ..RunnerStop::new(StopReason::LivenessAtomError) };
+        let Ok(atom) = name(p.atom) else { return invalid_name() };
+        return RunnerStop { atom: Some(atom), initial: Some(true), ..RunnerStop::new(StopReason::LivenessAtomError) };
     }
     if let Some(err) = e.downcast_ref::<generated::InitError>() {
         return match err.stop {
@@ -1163,7 +1172,8 @@ fn runner_stop(e: &color_eyre::Report) -> warpspec_abi::wire::RunnerStop {
             }
             StopReason::InitEvalError => out.message = Some(h.atom.as_ref().unwrap_or(&h.message).clone()),
             StopReason::LivenessAtomError | StopReason::LivenessAtomOverflow => {
-                out.atom = h.atom.as_deref().map(name);
+                let Some(Ok(atom)) = h.atom.as_deref().map(name) else { return invalid_name() };
+                out.atom = Some(atom);
                 out.initial = (h.reason == StopReason::LivenessAtomError).then_some(h.initial);
             }
             StopReason::Capacity(_) => out.message = Some(h.message.strip_prefix("checker error: ").unwrap_or(&h.message).into()),

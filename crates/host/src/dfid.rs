@@ -897,7 +897,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
             Err(e) => return e,
         },
         Failure::InitStop(e) => return e,
-        Failure::Unsettled(why) => return color_eyre::eyre::eyre!("{}: {why}", warpspec_abi::UNSETTLED_DFID_ORDER),
+        Failure::Unsettled(why) => return crate::HostStop::unsettled(format!("{}: {why}", warpspec_abi::UNSETTLED_DFID_ORDER)).into(),
     };
     let inv = match cause {
         Cause::Invariant { failure, .. } => Some(failure),

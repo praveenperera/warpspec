@@ -22,6 +22,7 @@ macro_rules! tags {
     )*}
 }
 tags!(
+    ViolationKind,
     RaisedKind,
     RaisedOn,
     FaultStage,
@@ -146,43 +147,7 @@ pub struct BuildFailure {
     pub violation: ViolationDetail,
 }
 
-/// Failure class of the trace target
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ViolationKind {
-    /// Invariant
-    #[serde(rename = "invariant")]
-    Invariant,
-    /// Invariant evaluation error
-    #[serde(rename = "invariant evaluation error")]
-    InvariantEvaluation,
-    /// Invariant encoding overflow
-    #[serde(rename = "invariant encoding overflow")]
-    InvariantOverflow,
-    /// Deadlock
-    #[serde(rename = "deadlock")]
-    Deadlock,
-    /// Action property
-    #[serde(rename = "action property")]
-    Action,
-    /// Initial property
-    #[serde(rename = "initial property")]
-    Initial,
-    /// Action property error
-    #[serde(rename = "action property error")]
-    ActionError,
-    /// Liveness atom error
-    #[serde(rename = "liveness atom error")]
-    AtomError,
-    /// Assert
-    #[serde(rename = "assert")]
-    Assert,
-    /// Encoding overflow
-    #[serde(rename = "encoding overflow")]
-    Encoding,
-    /// Evaluation error
-    #[serde(rename = "evaluation error")]
-    Evaluation,
-}
+pub use crate::ViolationKind;
 
 /// Fault named by a trace or the original search
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -328,6 +293,11 @@ pub struct StoppedBfs {
     /// Initial states before deduplication
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_generated: Option<u64>,
+}
+impl StoppedBfs {
+    fn consistent(&self) -> bool {
+        self.init.is_some() || self.init_generated.is_none()
+    }
 }
 /// Checkpoint information attached to a runner result
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1084,8 +1054,11 @@ impl TryFrom<Value> for RunnerSummary {
                         let stop = v.tlc_cutoff == Some(CutoffPlacement::Stop);
                         if placed != v.tlc_cutoff.is_some()
                             || stop != v.stopped_bfs.is_some()
+                            || v.stopped_bfs.as_ref().is_some_and(|b| !b.consistent())
                             || !stop
                                 && (v.stop_build.is_some()
+                                    || v.stop_state.is_some()
+                                    || v.replay.is_some()
                                     || v.stop_pruned.is_some()
                                     || v.stop_trace.is_some()
                                     || v.stop_deadlock.is_some())
@@ -1102,9 +1075,11 @@ impl TryFrom<Value> for RunnerSummary {
                             if let Some(d) = &v.violation {
                                 d.fault()?;
                             }
-                            if stop {
-                                v.stop_build.as_ref().ok_or(bad)?.violation.fault()?;
+                            if let Some(build) = &v.stop_build {
+                                build.violation.fault()?;
                             }
+                        } else if v.stop_build.is_some() {
+                            return Err(bad);
                         }
                     }
                     S::Continued
@@ -1140,6 +1115,16 @@ impl TryFrom<Value> for RunnerSummary {
                 _ => return Err(bad),
             }
         };
+        let then_deadlocked = field(&raw, "then_deadlocked")?.unwrap_or(false);
+        if then_deadlocked
+            && !matches!(
+                status,
+                S::EvalError(Fault::Composed | Fault::Raised(_, FaultStage::Next))
+                    | S::EncodingOverflow(_)
+            )
+        {
+            return Err(bad);
+        }
         Ok(Self {
             decoded: Decoded {
                 status,
@@ -1157,7 +1142,7 @@ impl TryFrom<Value> for RunnerSummary {
                 successor_sites: field(&raw, "successor_sites")?.unwrap_or_default(),
                 stack_prints: field(&raw, "stack_prints")?.unwrap_or_default(),
                 recovery_regs: field(&raw, "recovery_regs")?,
-                then_deadlocked: field(&raw, "then_deadlocked")?.unwrap_or(false),
+                then_deadlocked,
             },
             raw,
         })
@@ -1204,6 +1189,14 @@ impl PropertyStatus {
         self.attach(&mut v);
         v
     }
+    /// Whether a recount stopped at a property before the original failure
+    pub fn placed_failure(record: &Value) -> bool {
+        matches!(
+            Self::deserialize(record),
+            Ok(Self::PropertyViolated { .. } | Self::PropertyError { .. })
+        )
+    }
+
     /// Property whose failure must agree on a recount
     pub fn action(record: &Value) -> Option<(bool, String)> {
         match Self::deserialize(record).ok()? {
@@ -1264,7 +1257,7 @@ pub fn cutoff(raw: &Value) -> Result<Option<Result<StoppedBfs, NonEmpty>>, &'sta
         field(raw, "stopped_bfs_unknown")?,
     ) {
         (None, None) => Ok(None),
-        (Some(t), None) if t.init.is_some() || t.init_generated.is_none() => Ok(Some(Ok(t))),
+        (Some(t), None) if t.consistent() => Ok(Some(Ok(t))),
         (None, Some(why)) => Ok(Some(Err(why))),
         _ => Err("invalid cutoff"),
     }
@@ -1400,9 +1393,50 @@ mod tests {
     }
 
     #[test]
+    fn continued_stops_allow_an_unnamed_action_but_require_consistent_evidence() {
+        let mut record = json!({"init":1,"init_generated":1,"generated_all":2,"distinct":2,"depth":2,"seconds":0.1,
+            "status":"violations","violations":[{"kind":"encoding_overflow","states":1,"depth":2,
+            "tlc_cutoff":"stop","stopped_bfs":{"depth":2,"generated":2,"distinct":2,"queue":1}}]});
+        assert!(matches!(
+            RunnerSummary::try_from(record.clone()).unwrap().status,
+            RunnerStatus::Continued
+        ));
+        for extra in [
+            json!({"kind":"deadlock","stop_build":{"violation":{"kind":"encoding overflow"}}}),
+            json!({"stop_build":{"violation":{"kind":"evaluation error"}}}),
+            json!({"stopped_bfs":{"depth":2,"generated":2,"distinct":2,"queue":1,"init_generated":1}}),
+        ] {
+            let mut bad = record.clone();
+            bad["violations"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(RunnerSummary::try_from(bad).is_err(), "{extra}");
+        }
+        record["violations"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::Null);
+        for extra in [
+            json!({"stop_state":{}}),
+            json!({"replay":{"outcome":"quiet"}}),
+        ] {
+            let mut other = json!({"kind":"deadlock","depth":2,"states":1,"tlc_cutoff":"before"});
+            other
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            record["violations"][1] = other;
+            assert!(RunnerSummary::try_from(record.clone()).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
     fn inconsistent_records_never_reach_a_verdict() {
         let counts = json!({"init":1,"init_generated":1,"generated_all":2,"distinct":2,"depth":2,"seconds":0.1});
         for extra in [
+            json!({"status":"ok","then_deadlocked":true}),
+            json!({"runner_stop":RunnerStop::bits(ERR_DEADLOCK),"then_deadlocked":true}),
             json!({"status":"paused","checkpoint":{"dir":" "}}),
             json!({"status":"ok","runner_stop":RunnerStop::bits(ERR_DEADLOCK)}),
             json!({"runner_stop":{"kind":"init_view_error","atom":"X"}}),
