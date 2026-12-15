@@ -331,7 +331,7 @@ pub(crate) fn fmt_vars(vars: &[(&str, Val)]) -> String {
     lines.join("\n")
 }
 
-/// One decoded state as JSON, `number` counting from 1 as TLC does, with its keys sorted
+/// One decoded state as JSON, `number` counting from 1 as TLC does, with stable metadata keys
 pub(crate) fn step_json(
     vars: &[(&str, Val)],
     number: usize,
@@ -353,6 +353,7 @@ pub(crate) fn step_json(
     if let Some(k) = slot {
         step.push(("slot".to_string(), json!(k)));
     }
+    step.sort_by(|a, b| a.0.cmp(&b.0));
     object(step)
 }
 

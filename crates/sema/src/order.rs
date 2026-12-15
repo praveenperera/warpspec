@@ -116,6 +116,10 @@ pub struct NameRanks {
     /// The unranked names compared with one another, whose order a later rank could
     /// contradict.
     placed: RefCell<HashSet<String>>,
+    // comparing the keys of a storage table is harmless. The order of the
+    // members of one TLA+ value is observable in iteration and traces
+    ordering_value: Cell<bool>,
+    compared_unranked: Cell<bool>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +225,8 @@ impl NameRanks {
                             placed.insert(n.to_string());
                         }
                     }
+                } else if self.ordering_value.get() {
+                    self.compared_unranked.set(true);
                 }
                 a.cmp(b)
             }
@@ -235,6 +241,12 @@ pub struct TlcNameOrder {
 }
 
 impl TlcNameOrder {
+    /// Sort a TLA+ collection and record unranked comparisons in its members
+    pub fn sort_value_by<T>(&self, xs: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
+        let previous = self.ranks.ordering_value.replace(true);
+        xs.sort_by(cmp);
+        self.ranks.ordering_value.set(previous);
+    }
     /// Creates an order from `names`, each ranked by its first occurrence.
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         TlcNameOrder {
@@ -254,9 +266,9 @@ impl TlcNameOrder {
     }
 
     /// Reserve the rank of an environment string without exporting it in a model
-    pub fn intern_environment(&self, s: &str) -> Result<(), String> {
+    pub fn intern_environment(&self, s: &str, at: MadeAt) -> Result<(), String> {
         if self.rank(s).is_none() {
-            self.ranks.make(s, MadeAt::Startup)?;
+            self.ranks.make(s, at)?;
             self.ranks.environment.borrow_mut().insert(s.to_owned());
         }
         Ok(())
@@ -272,6 +284,11 @@ impl TlcNameOrder {
     pub fn exportable_order(&self) -> bool {
         self.ranks.ranking.get() != Ranking::UnknownEnvironment
             && self.ranks.environment.borrow().is_empty()
+    }
+
+    /// Whether ordering a value compared two names with no known TLC rank
+    pub fn compared_unranked(&self) -> bool {
+        self.ranks.compared_unranked.get()
     }
 
     /// Ends TLC's startup: every name ranked so far keeps its rank, and no other is ranked.
@@ -661,6 +678,20 @@ mod tests {
     }
 
     #[test]
+    fn only_observable_order_needs_ranks_for_two_new_names() {
+        let order = TlcNameOrder::new(["prefix".into()]);
+        order.close();
+        // separate states can share an index without forming a TLA+ collection
+        assert_eq!(order.cmp_names("a1", "z1"), Ordering::Less);
+        let mut fields = ["a1", "prefix"];
+        order.sort_value_by(&mut fields, |a, b| order.cmp_names(a, b));
+        assert_eq!(fields, ["prefix", "a1"]);
+        assert!(!order.compared_unranked());
+        order.sort_value_by(&mut ["z1", "a1"], |a, b| order.cmp_names(a, b));
+        assert!(order.compared_unranked());
+    }
+
+    #[test]
     fn unknown_environment_keeps_the_prefix_and_refuses_only_uncertain_order() {
         let names = Interner::with_order(["prefix".into()]);
         names.unknown_environment("unknown order".into());
@@ -686,8 +717,10 @@ mod tests {
     #[test]
     fn environment_only_names_stay_out_of_generated_text() {
         let order = TlcNameOrder::new(["read".into()]);
-        order.intern_environment("unused").unwrap();
-        order.intern_environment("computed").unwrap();
+        order.intern_environment("unused", MadeAt::Startup).unwrap();
+        order
+            .intern_environment("computed", MadeAt::Startup)
+            .unwrap();
         order.intern("other", MadeAt::Startup).unwrap();
         order.intern("computed", MadeAt::Startup).unwrap();
         assert_eq!(order.rank("unused"), Some(1));

@@ -1938,7 +1938,7 @@ Inv == SubSeq({seq}, 1, {bound}) = <<>>
     let alias = if rng.chance(1, 4) {
         features.insert("trace_string_order");
         body.push_str(
-            r#"Show == [x |-> x, q |-> q, names |-> {"z" \o ToString(x), ToString(q)}]
+            r#"Show == [x |-> x, q |-> q, names |-> {"z" \o ToString(x), ToString(q)}, rec |-> [zeta |-> x, alpha |-> q]]
 "#,
         );
         "ALIAS Show\n"

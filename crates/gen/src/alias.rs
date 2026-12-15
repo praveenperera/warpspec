@@ -86,11 +86,8 @@ pub struct Alias<'a> {
 /// What one state aliases to
 #[derive(Debug, PartialEq)]
 pub enum Aliased {
-    /// A record's fields, in the order TLC prints them, and the `_format` it gave
-    Fields {
-        fields: Vec<(String, Val)>,
-        format: Option<Val>,
-    },
+    /// All fields in TLC order, including the optional display format
+    Fields { fields: Vec<(String, Val)> },
     /// TLC's evaluation error, which prints the state's variables and the message
     EvalError(String),
     /// A value that is no record, which prints the state's variables
@@ -405,18 +402,7 @@ impl<'a> Alias<'a> {
         let Some(fields) = v.clone().fields() else {
             return Ok(Aliased::NotRecord(v.cv(&g.order)));
         };
-        let mut format = None;
-        let mut rest = Vec::new();
-        for (n, v) in fields {
-            match n == FORMAT {
-                true => format = Some(v),
-                false => rest.push((n, v)),
-            }
-        }
-        Ok(Aliased::Fields {
-            fields: rest,
-            format,
-        })
+        Ok(Aliased::Fields { fields })
     }
 
     /// The ALIAS on one step as `--eval-alias` reports it: what it aliased to (`kind`), the
@@ -857,7 +843,7 @@ pub fn fold(order: &crate::stage::TlcOrder, v: V) -> Option<Value> {
                     .collect::<Option<_>>()?,
             )
             .ok()?,
-        V::Fun(kv) => Value::stage_fun(
+        V::Fun(kv) => order.tracker.stage_fun(
             kv.into_iter()
                 .map(|(k, v)| Some((k, fold(order, v)?)))
                 .collect::<Option<_>>()?,
@@ -896,7 +882,10 @@ pub fn print(a: &Aliased, state: &[(String, Value)]) -> R<Printed> {
     let raw =
         || -> Vec<(String, Val)> { state.iter().map(|(n, v)| (n.clone(), value(v))).collect() };
     let (fields, format) = match a {
-        Aliased::Fields { fields, format } => (fields.clone(), format.as_ref()),
+        Aliased::Fields { fields } => {
+            let format = fields.iter().find(|(n, _)| n == FORMAT).map(|(_, v)| v);
+            (fields.clone(), format)
+        }
         Aliased::EvalError(m) => {
             let mut fs = raw();
             fs.push((EVAL_ERROR_FIELD.to_string(), Val::Str(m.clone())));
@@ -917,6 +906,7 @@ pub fn print(a: &Aliased, state: &[(String, Value)]) -> R<Printed> {
     };
     let shown: Vec<(&str, String)> = fields
         .iter()
+        .filter(|(n, _)| format.is_none() || n != FORMAT)
         .map(|(n, v)| (n.as_str(), v.to_tla()))
         .collect();
     let mut text = String::new();
@@ -927,21 +917,11 @@ pub fn print(a: &Aliased, state: &[(String, Value)]) -> R<Printed> {
             None => text.push_str(&format!("/\\ {n} = {v}\n")),
         }
     }
-    // the record keeps its `_format` field, as TLC's `-dumpTrace` writes it
-    let kept: Vec<(String, Val)> = match format {
-        Some(f) => fields
-            .iter()
-            .cloned()
-            .chain([(FORMAT.to_string(), Val::Str(f.to_string()))])
-            .collect(),
-        None => fields.clone(),
-    };
     let object = |f: &dyn Fn(&Val) -> JsonValue| {
         JsonValue::Object(
-            kept.iter()
+            fields
+                .iter()
                 .map(|(n, v)| (n.clone(), f(v)))
-                .collect::<BTreeMap<_, _>>()
-                .into_iter()
                 .collect::<Map<_, _>>(),
         )
     };
@@ -1198,23 +1178,22 @@ impl Parser<'_> {
         self.at += 1;
         let mut fs = Vec::new();
         if self.s.get(self.at) == Some(&b']') {
-            self.at += 1;
-        } else {
-            loop {
-                let (raw, _) = self.text[self.at..]
-                    .split_once("|->")
-                    .ok_or_else(|| self.err("a record field followed by |->"))?;
-                self.at += raw.len() + "|->".len();
-                // remove only the two separator spaces the printer supplies
-                let field = raw.strip_suffix(' ').unwrap_or(raw);
-                fs.push((self.order.name(field.to_owned()), self.value()?));
-                if self.eat("]") {
-                    break;
-                }
-                self.expect(",")?;
-                if self.s.get(self.at) == Some(&b' ') {
-                    self.at += 1;
-                }
+            return Err("an empty trace record that TLC prints unlike <<>>".into());
+        }
+        loop {
+            let (raw, _) = self.text[self.at..]
+                .split_once("|->")
+                .ok_or_else(|| self.err("a record field followed by |->"))?;
+            self.at += raw.len() + "|->".len();
+            // remove only the two separator spaces the printer supplies
+            let field = raw.strip_suffix(' ').unwrap_or(raw);
+            fs.push((self.order.name(field.to_owned()), self.value()?));
+            if self.eat("]") {
+                break;
+            }
+            self.expect(",")?;
+            if self.s.get(self.at) == Some(&b' ') {
+                self.at += 1;
             }
         }
         Value::insertion_record(fs, warpspec_value::Budget::OUTSIDE_EVAL)
@@ -1270,7 +1249,7 @@ impl Parser<'_> {
                     kv.push((k, p.value()?));
                     Ok(())
                 })?;
-                Ok(Value::stage_fun(kv))
+                Ok(self.order.tracker.stage_fun(kv))
             }
             b'"' => self.string(),
             b'-' | b'0'..=b'9' => {
@@ -1496,6 +1475,7 @@ mod tests {
             "{1,",
             "\"open",
             "[a |-> ]",
+            "[]",
             "1 2",
             "1..",
             "1..2..3",
@@ -1512,22 +1492,17 @@ mod tests {
     fn records_print_as_tlc_prints_an_aliased_state() {
         let two = Aliased::Fields {
             fields: vec![("sum".into(), Val::Int(2)), ("nx".into(), Val::Int(0))],
-            format: None,
         };
         let p = print(&two, &[]).unwrap();
         assert_eq!(p.text, "/\\ sum = 2\n/\\ nx = 0\n");
-        assert_eq!(p.tla.to_string(), r#"{"nx":"0","sum":"2"}"#);
-        assert_eq!(p.vars.to_string(), r#"{"nx":0,"sum":2}"#);
+        assert_eq!(p.tla.to_string(), r#"{"sum":"2","nx":"0"}"#);
+        assert_eq!(p.vars.to_string(), r#"{"sum":2,"nx":0}"#);
 
         let one = Aliased::Fields {
             fields: vec![("a".into(), Val::Str("q\"z".into()))],
-            format: None,
         };
         assert_eq!(print(&one, &[]).unwrap().text, "a = \"q\\\"z\"\n");
-        let empty = Aliased::Fields {
-            fields: Vec::new(),
-            format: None,
-        };
+        let empty = Aliased::Fields { fields: Vec::new() };
         assert_eq!(print(&empty, &[]).unwrap().text, "");
 
         let state = [("x".to_string(), Value::Int(1))];
@@ -1553,7 +1528,6 @@ mod tests {
                 "r".into(),
                 Val::Rec(vec![("z".into(), Val::Int(0)), ("a".into(), Val::Int(1))]),
             )],
-            format: None,
         };
         assert_eq!(
             print(&nested, &[]).unwrap().text,
@@ -1561,18 +1535,23 @@ mod tests {
         );
 
         let fmt = Aliased::Fields {
-            fields: vec![("a".into(), Val::Int(0)), ("b".into(), Val::Int(2))],
-            format: Some(Val::Str("%2$s<-%1$s%n".into())),
+            fields: vec![
+                (FORMAT.into(), Val::Str("%2$s<-%1$s%n".into())),
+                ("a".into(), Val::Int(0)),
+                ("b".into(), Val::Int(2)),
+            ],
         };
         assert_eq!(print(&fmt, &[]).unwrap().text, "0<-a\n2<-b\n");
         let line = Aliased::Fields {
-            fields: vec![("a".into(), Val::Int(0)), ("b".into(), Val::Int(2))],
-            format: Some(Val::Str("%s=%s".into())),
+            fields: vec![
+                ("a".into(), Val::Int(0)),
+                (FORMAT.into(), Val::Str("%s=%s".into())),
+                ("b".into(), Val::Int(2)),
+            ],
         };
         assert_eq!(print(&line, &[]).unwrap().text, "a=0b=2");
         let not_text = Aliased::Fields {
-            fields: Vec::new(),
-            format: Some(Val::Int(1)),
+            fields: vec![(FORMAT.into(), Val::Int(1))],
         };
         assert!(print(&not_text, &[]).is_err());
     }

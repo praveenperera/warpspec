@@ -125,6 +125,7 @@ pub(crate) trait Staged {
     fn input_record(fs: Vec<(Atom, Value)>, mode: RecordMode<'_>) -> R<Value>;
     fn stage_rec(fs: Vec<(Atom, Value)>) -> Value;
     fn stage_fun(kv: Vec<(Value, Value)>) -> Value;
+    fn sorted_graph(kv: Vec<(Value,Value)>) -> Value;
     fn numeric_record(&self) -> bool;
     fn int_extent(&self) -> Option<(i64, i64)>;
     fn stage_graph(&self) -> Option<Vec<(Value, Value)>>;
@@ -793,6 +794,9 @@ impl Staged for Value {
     /// domain of field names a record, which has the same printed form
     fn stage_fun(mut kv: Vec<(Value, Value)>) -> Value {
         kv.sort_by(|a, b| a.0.cmp(&b.0));
+        Self::sorted_graph(kv)
+    }
+    fn sorted_graph(mut kv: Vec<(Value,Value)>) -> Value {
         kv.dedup_by(|a, b| a.0 == b.0);
         let is_seq = kv
             .iter()
@@ -2221,10 +2225,11 @@ pub(crate) struct OrderTracker {
 }
 
 impl OrderTracker {
+    pub(crate) fn stage_fun(&self, mut kv: Vec<(Value,Value)>) -> Value { self.ranks.sort_value_by(&mut kv, |a,b| a.0.cmp(&b.0)); Value::sorted_graph(kv) }
     /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
     /// `SUBSET b` form, the one `self.powerset` gives it
     pub(crate) fn stage_set(&self, xs: Vec<Value>) -> Value {
-        let s = Value::stage_listed(xs);
+        let mut xs = xs; self.ranks.sort_value_by(&mut xs, Ord::cmp); xs.dedup(); let s = Value::set_entries(xs);
         match s.powerset_base() {
             Some(b) if b.len() > LISTED_SUBSET_BASE => {
                 self.describe(Lazy::Subset(Value::set_entries(b)))

@@ -23,14 +23,14 @@ impl Val {
     /// The value as JSON: sets and sequences as arrays, records as objects, a function as an
     /// object when its keys are all numbers, all strings, all model values or all Booleans
     /// and as an array of `[key, value]` pairs otherwise, so no two keys share an object key.
-    /// Object keys are sorted, as the CPU runner's JSON sorts them
+    /// Records and functions retain the key order of the decoded value
     pub fn to_json(&self) -> Value {
         match self {
             Val::Int(i) => Value::from(*i),
             Val::Bool(b) => Value::Bool(*b),
             Val::Str(s) | Val::Model(s) => Value::String(s.clone()),
             Val::Set(xs) | Val::Seq(xs) => Value::Array(xs.iter().map(Val::to_json).collect()),
-            Val::Rec(fs) => sorted(fs.iter().map(|(n, v)| (n.clone(), v.to_json()))),
+            Val::Rec(fs) => object(fs.iter().map(|(n, v)| (n.clone(), v.to_json()))),
             Val::Fun(kv) => {
                 let key = |k: &Val| match k {
                     Val::Int(i) => Some((0, i.to_string())),
@@ -41,7 +41,7 @@ impl Val {
                 };
                 let keyed: Option<Vec<(u8, String)>> = kv.iter().map(|(k, _)| key(k)).collect();
                 match keyed.filter(|ks| ks.iter().all(|(c, _)| *c == ks[0].0)) {
-                    Some(keys) => sorted(
+                    Some(keys) => object(
                         keys.into_iter()
                             .zip(kv)
                             .map(|((_, k), (_, v))| (k, v.to_json())),
@@ -118,13 +118,6 @@ fn list(w: &mut dyn fmt::Write, xs: &[Val], open: &str, close: &str) -> fmt::Res
     w.write_str(close)
 }
 
-/// A JSON object with its keys in sorted order, whether or not serde_json keeps insertion order
-fn sorted(pairs: impl Iterator<Item = (String, Value)>) -> Value {
-    let mut pairs: Vec<(String, Value)> = pairs.collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    Value::Object(pairs.into_iter().collect::<Map<String, Value>>())
-}
-
 /// A string literal as TLC prints it: quotes, backslashes and control characters escaped
 fn write_string(w: &mut dyn fmt::Write, s: &str) -> fmt::Result {
     w.write_char('"')?;
@@ -142,9 +135,9 @@ fn write_string(w: &mut dyn fmt::Write, s: &str) -> fmt::Result {
     w.write_char('"')
 }
 
-/// Builds a JSON object from `(key, value)` pairs with its keys sorted
+/// Builds a JSON object from `(key, value)` pairs in the supplied order
 pub(crate) fn object(pairs: impl IntoIterator<Item = (String, Value)>) -> Value {
-    sorted(pairs.into_iter())
+    Value::Object(pairs.into_iter().collect::<Map<String, Value>>())
 }
 
 #[cfg(test)]
@@ -184,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn json_keys_stay_apart_and_sorted() {
+    fn json_keys_keep_their_order_and_identity() {
         let f = Val::Fun(vec![
             (Val::Model("p".into()), Val::Int(1)),
             (Val::Str("p".into()), Val::Int(2)),
@@ -194,8 +187,8 @@ mod tests {
             (Val::Model("q".into()), Val::Int(2)),
             (Val::Model("p".into()), Val::Int(1)),
         ]);
-        assert_eq!(g.to_json().to_string(), r#"{"p":1,"q":2}"#);
+        assert_eq!(g.to_json().to_string(), r#"{"q":2,"p":1}"#);
         let r = Val::Rec(vec![("who".into(), Val::Int(1)), ("n".into(), Val::Int(0))]);
-        assert_eq!(r.to_json().to_string(), r#"{"n":0,"who":1}"#);
+        assert_eq!(r.to_json().to_string(), r#"{"who":1,"n":0}"#);
     }
 }

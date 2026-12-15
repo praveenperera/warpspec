@@ -154,7 +154,7 @@ impl Build<Value> for Ranks<'_> {
         )
     }
     fn function(&self, kv: Vec<(Value, Value)>) -> R<Value> {
-        Ok(Value::stage_fun(kv))
+        Ok(self.order.tracker.stage_fun(kv))
     }
     fn listed(&self, v: &Value) -> R<Value> {
         Ok(Value::set_entries(v.elems()?))

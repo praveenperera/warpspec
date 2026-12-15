@@ -2721,6 +2721,7 @@ fn compile_staged(
             }
         }
     }
+    g.order.check_search_order().map_err(e)?;
     // the ALIAS changes no code, but one the stager cannot fold is refused now rather than
     // when a trace is printed, tried on an initial state stepping to itself. What it gives
     // there, a `_format` included, is left to the trace's own steps, whose successors differ

@@ -949,7 +949,7 @@ impl EffectBuiltins {
     pub(crate) fn load_environment(&self) -> R<()> {
         let mut b = self.0.borrow_mut();
         b.java_effect(JavaOverride::IoEnv)?;
-        b.startup_environment()?;
+        b.load_environment(crate::univ::MadeAt::Startup)?;
         Ok(())
     }
 
@@ -2443,7 +2443,7 @@ impl Builtins {
                     for k in d.elems()? {
                         kv.push((k, self.draw(c)?));
                     }
-                    Ok(Value::stage_fun(kv))
+                    Ok(self.order.tracker.stage_fun(kv))
                 }
                 Lazy::RecSet(fs) => {
                     let mut out = Vec::new();
@@ -2477,7 +2477,7 @@ impl Builtins {
                         let j = self.below(i as u64 + 1) as usize;
                         xs.swap(i, j);
                     }
-                    Ok(Value::stage_fun(domain.into_iter().zip(xs).collect()))
+                    Ok(self.order.tracker.stage_fun(domain.into_iter().zip(xs).collect()))
                 }
                 Lazy::Interval(lo, hi) if hi >= lo => {
                     let span: u128 = (*hi as i128 - *lo as i128 + 1) as u128;
@@ -2755,7 +2755,7 @@ impl Builtins {
                 }
                 Ok(match named.is_empty() {
                     true => Value::tuple_entries(Vec::new()),
-                    false => Value::stage_fun(named),
+                    false => self.order.tracker.stage_fun(named),
                 })
             }
             "stats" => match (&run.stats, &run.missing) {
@@ -3372,15 +3372,21 @@ impl Builtins {
         Ok(self.order.string(v))
     }
 
-    /// A call made once during startup reserves the environment's string ranks
+    /// IOUtils interns its environment on first use. A search-time call can
+    /// interleave those names with strings made earlier on the same path
     pub(crate) fn enter_io_utils(&mut self) -> R<()> {
-        if self.made_at() == Some(crate::univ::MadeAt::Startup) {
-            self.startup_environment()?;
+        if self.env.is_none() {
+            use crate::univ::MadeAt;
+            if let Some(at @ (MadeAt::Startup | MadeAt::Trace)) = self.made_at() {
+                self.load_environment(at)?;
+            } else {
+                self.order.unknown_environment();
+            }
         }
         Ok(())
     }
 
-    fn startup_environment(&mut self) -> R<&BTreeMap<String, String>> {
+    fn load_environment(&mut self, at: crate::univ::MadeAt) -> R<&BTreeMap<String, String>> {
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
         if let Some(ref vars) = self.env {
             return Ok(vars);
@@ -3391,17 +3397,14 @@ impl Builtins {
             return Ok(self.environment_map());
         };
         for (key, value) in &entries {
-            self.order.intern_environment(key)?;
-            self.order.intern_environment(value)?;
+            self.order.intern_environment(key, at)?;
+            self.order.intern_environment(value, at)?;
         }
         Ok(self.env.insert(entries.into_iter().collect()))
     }
 
     fn env(&mut self) -> R<&BTreeMap<String, String>> {
-        // a projection can run before the startup walk reaches IOEnv itself
-        if self.made_at() == Some(crate::univ::MadeAt::Startup) {
-            return self.startup_environment();
-        }
+        self.enter_io_utils()?;
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
         Ok(self.environment_map())
     }
@@ -5223,7 +5226,7 @@ pub fn permutations(s: &Value, order: &TlcOrder) -> R<Value> {
     Ok(order.tracker.stage_set(perms
             .into_iter()
             .map(|p| {
-                Value::stage_fun(
+                order.tracker.stage_fun(
                     xs.iter()
                         .cloned()
                         .zip(p.into_iter().map(|i| xs[i].clone()))
@@ -5830,6 +5833,9 @@ fn from_json(order: &TlcOrder, j: &serde_json::Value, mode: RecordMode<'_>) -> R
                 .map(|x| from_json(order, x, mode))
                 .collect::<R<_>>()?,
         ),
+        J::Object(m) if m.is_empty() => {
+            return Err("an empty JSON object that TLC prints unlike <<>>".into());
+        }
         J::Object(m) => {
             return Value::input_record(
                 m.iter()
@@ -5898,7 +5904,7 @@ fn unrank_cv(order: &TlcOrder, s: &Value, idx: u128) -> R<Value> {
                     rem /= c_rng;
                     kv.push((k, unrank_cv(order, rng, sub)?));
                 }
-                Ok(Value::stage_fun(kv))
+                Ok(order.tracker.stage_fun(kv))
             }
             Lazy::RecSet(fs) => {
                 let mut rem = idx;

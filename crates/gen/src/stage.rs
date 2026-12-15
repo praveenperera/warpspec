@@ -4225,7 +4225,7 @@ pub(crate) fn norm(order: &TlcOrder, v: V) -> V {
         // `@@`, `:>` or a non-interval `[x \in S |-> e]` compares as `DomainFcn`, never as
         // a record (`toRcd()`) or interval-domain tuple
         V::Fun(kv) if kv.iter().all(|(_, v)| is_const(v)) => {
-            let c = Value::stage_fun(
+            let c = order.tracker.stage_fun(
                 kv.iter()
                     .map(|(k, v)| {
                         if let V::C(c) = v {
@@ -4961,7 +4961,7 @@ fn list_ty_vals(order: &TlcOrder, ty: &Ty, cap: usize) -> Option<Vec<Value>> {
                 .zip(&cols)
                 .map(|((k, _), vs)| (k.clone(), vs[0].clone()))
                 .collect();
-            let mut out = vec![Value::stage_fun(base.clone())];
+            let mut out = vec![order.tracker.stage_fun(base.clone())];
             for (i, vs) in cols.iter().enumerate() {
                 for v in vs.iter().skip(1) {
                     if out.len() >= cap {
@@ -4969,7 +4969,7 @@ fn list_ty_vals(order: &TlcOrder, ty: &Ty, cap: usize) -> Option<Vec<Value>> {
                     }
                     let mut row = base.clone();
                     row[i].1 = v.clone();
-                    out.push(Value::stage_fun(row));
+                    out.push(order.tracker.stage_fun(row));
                 }
             }
             Some(out)
@@ -5153,7 +5153,7 @@ fn shape<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCor
                 .collect::<Option<_>>()?,
         ),
         V::Tup(xs) => Value::tuple_entries(xs.iter().map(|x| shape(g, x)).collect::<Option<_>>()?),
-        V::Fun(kv) => Value::stage_fun(
+        V::Fun(kv) => g.order.tracker.stage_fun(
             kv.iter()
                 .map(|(k, x)| Some((k.clone(), shape(g, x)?)))
                 .collect::<Option<_>>()?,
@@ -5810,12 +5810,19 @@ impl TlcOrder {
         self.tracker.ranks.intern(s, at).map_err(Into::into)
     }
 
-    pub(crate) fn intern_environment(&self, s: &str) -> R<()> {
-        self.tracker.ranks.intern_environment(s).map_err(Into::into)
+    pub(crate) fn intern_environment(&self, s: &str, at: crate::univ::MadeAt) -> R<()> {
+        self.tracker.ranks.intern_environment(s, at).map_err(Into::into)
     }
 
     pub(crate) fn unknown_environment(&self) {
         self.tracker.ranks.unknown_environment();
+    }
+
+    pub(crate) fn check_search_order(&self) -> R<()> {
+        if self.tracker.ranks.compared_unranked() {
+            return Err("the order of strings first interned during search".into());
+        }
+        Ok(())
     }
 
     /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
@@ -10841,7 +10848,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         .collect::<Option<_>>()?,
                 )
                 .ok(),
-            V::Fun(kv) => Some(Value::stage_fun(
+            V::Fun(kv) => Some(self.order.tracker.stage_fun(
                 kv.iter()
                     .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
                     .collect::<Option<_>>()?,
@@ -22256,7 +22263,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             })?;
                             graph.push((v, self.order.string(s)));
                         }
-                        let table = Value::stage_fun(graph);
+                        let table = self.order.tracker.stage_fun(graph);
                         self.apply(cx, &V::C(table), &x)
                     }
                     _ => Err(crate::const_eval::Builtins::runtime_refusal("ToString")
@@ -22580,7 +22587,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // TLC's Len counts a string's UTF-16 units, as Java's length does
                 V::C(Value::Str(st)) => Ok(V::C(Value::Int(st.encode_utf16().count() as i64))),
                 V::E(u, _) if u.list.iter().all(|x| matches!(x, Value::Str(_))) => {
-                    let table = Value::stage_fun(
+                    let table = self.order.tracker.stage_fun(
                         u.list
                             .iter()
                             .map(|x| match x {
@@ -23380,7 +23387,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     for (xs, g) in product(self, cx, parts)? {
                         let g = self.and(cx, hit.clone(), g)?;
                         if !matches!(g, V::C(Value::Bool(false))) {
-                            out.push((Value::stage_fun(keys.iter().cloned().zip(xs).collect()), g));
+                            out.push((self.order.tracker.stage_fun(keys.iter().cloned().zip(xs).collect()), g));
                             if out.len() > MAX_RANGE {
                                 return Err(format!(
                                     "ranging over a runtime set of over {MAX_RANGE} candidates"
@@ -24296,7 +24303,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .enumerate()
                     .map(|(i, k)| (k.clone(), c_sorted[digits[i]].clone()))
                     .collect();
-                let f = Value::stage_fun(kv);
+                let f = self.order.tracker.stage_fun(kv);
                 let mut body_probe = Cx {
                     when: cx_when,
                     level: cx_level,
@@ -28088,7 +28095,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ok(())
         })?;
-        kv.sort_by(|a, b| a.0.cmp(&b.0));
+        self.order.tracker.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
         // TLC keeps an interval domain, which decides how the function compares, so
         // a function on a set that happens to be 1..n is no tuple
         let like = if kv
@@ -32979,7 +32986,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // listed once, so those are the universe
             _ => {
                 let mut l: Vec<Value> = picked.iter().map(|(x, _)| x.clone()).collect();
-                l.sort();
+                self.order.tracker.ranks.sort_value_by(&mut l, Ord::cmp);
                 l.dedup();
                 l
             }
@@ -33516,7 +33523,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     } else {
                         None
                     };
-                kv.sort_by(|a, b| a.0.cmp(&b.0));
+                self.order.tracker.ranks.sort_value_by(&mut kv, |a, b| a.0.cmp(&b.0));
                 cx.fn_origins = OriginTree {
                     entries,
                     other,
