@@ -253,7 +253,7 @@ fn an_invalid_environment_field_only_blocks_the_whole_record() {
         ("IOEnv", 1, json!([])),
     ] {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS IOUtils, TLC\nVARIABLE x\nASSUME PrintT({expr})\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            "---- MODULE M ----\nEXTENDS IOUtils, TLC\nVARIABLE x\nEnv == IOEnv\nASSUME PrintT({expr})\nInit == x = 0\nNext == UNCHANGED x\n====\n"
         );
         let (spec, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
         for backend in BACKENDS.into_iter().chain(["interp"]) {
@@ -734,6 +734,116 @@ Inv == x = 0
                     assert_record_refusal(&format!("{field:?} {check} on {at}"), code, &v);
                 }
             }
+        }
+    }
+}
+
+/// SVG takes Java records, while ToJsonArray accepts functions as JSON objects
+#[test]
+fn java_overrides_keep_the_class_of_nested_and_default_values() {
+    for (expr, exit) in [
+        ("PointOnLine(TLCGetOrDefault(1, P), Q, 2)", 10),
+        ("SVGElemToString(TLCGetOrDefault(1, G))", 10),
+        (
+            r#"SVGElemToString([name |-> "svg", attrs |-> <<>>, children |-> (0 :> G), innerText |-> ""])"#,
+            10,
+        ),
+        (r#"ToJsonArray(TLCGetOrDefault(1, ("a" :> 1)))"#, 0),
+        (r#"ToJsonArray(("a" :> 1))"#, 0),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC, TLCExt, SVG, Json
+VARIABLE x
+P == ("x" :> 0 @@ "y" :> 0)
+Q == [x |-> 4, y |-> 4]
+G == ("name" :> "g" @@ "attrs" :> <<>> @@ "children" :> <<>> @@ "innerText" :> "")
+ASSUME PrintT({expr})
+Init == x = 0
+Next == UNCHANGED x
+====
+"#
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\n", &[], b)
+            {
+                assert_eq!(code, Some(exit), "{expr} on {at}: {v}");
+                if exit == 0 {
+                    assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                    assert_eq!(v["prints"], json!([r#""{\"a\":1}""#]), "{at}: {v}");
+                } else {
+                    assert_eq!(v["error"]["kind"], "assumption", "{at}: {v}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+                    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC keeps the original keys even if two different records print the same way
+#[test]
+fn json_trace_dumps_preserve_unquoted_record_keys() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    let tla = format!(
+        r#"---- MODULE M ----
+EXTENDS TLC, Naturals, Json
+VARIABLES x, y
+Init == x = JsonDeserialize("{}") /\ y = 0
+Next == y' = 1 /\ UNCHANGED x
+Inv == y = 0
+====
+"#,
+        path.display()
+    );
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        &tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for (i, rec) in [
+        json!({"a |-> 1, b":2}),
+        json!({"a b":3,"":4}),
+        json!({"], [a":1}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&path, rec.to_string()).unwrap();
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let dest = dir.path().join(format!("trace-{i}-{b}.json"));
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--dump-trace-json",
+                arg(&dest),
+                "--json",
+            ]);
+            let v = json(&out);
+            if matches!(b, "jit" | "rustc") {
+                assert_record_refusal(b, out.status.code(), &v);
+                assert!(!dest.exists());
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+            for k in ["distinct", "generated", "depth"] {
+                assert_eq!(v["stopped_bfs"][k], 2, "{b}: {v}");
+            }
+            assert!(v["trace_dumps"][0]["error"].is_null(), "{b}: {v}");
+            let data: Value = serde_json::from_slice(&std::fs::read(dest).unwrap()).unwrap();
+            let ce = &data["counterexample"];
+            let expected = json!([[1, {"x":rec, "y":0}], [2, {"x":rec, "y":1}]]);
+            assert_eq!(ce["state"], expected, "{b}: {data}");
+            assert_eq!(ce["action"][0][0], expected[0], "{b}: {data}");
+            assert_eq!(ce["action"][0][2], expected[1], "{b}: {data}");
         }
     }
 }

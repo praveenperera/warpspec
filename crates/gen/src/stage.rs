@@ -19811,6 +19811,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.class_for(scope, e, depth, ClassRead::Argument)
     }
 
+    fn literal_register(scope: HeldScope<'_, 'a>, e: &'a Ast, depth: usize) -> Option<CV> {
+        match e {
+            Ast::Num(i) => Some(CV::Int(*i)),
+            Ast::Str(s) => Some(CV::Str(s.clone())),
+            Ast::Ident(n)
+                if depth <= 64
+                    && let HeldName::Local(f) = scope.name(n) =>
+            {
+                let (x, env) = Self::frame_body(f)?;
+                Self::literal_register(HeldScope::Env(&env), x, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
     /// SVG casts each child recursively. The container itself may be a function,
     /// but every child must be known to be a record before serialization
     fn class_for(
@@ -19876,7 +19891,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ => Unknown,
                 }
             }
-            Ast::Bin(":>" | "@@", ..) if read == ClassRead::SvgChildren => Unknown,
+            Ast::Bin(":>", _, elem) if read == ClassRead::SvgChildren => {
+                self.class_for(scope, elem, depth + 1, ClassRead::SvgElement)
+            }
+            Ast::Bin("@@", ..) if read == ClassRead::SvgChildren => Unknown,
+            Ast::Apply(n, args)
+                if n == crate::bundled::JAVA_OVERRIDE
+                    && let [Ast::Str(op), key, default] = args.as_slice()
+                    && op == "TLCExt!TLCGetOrDefault" =>
+            {
+                // a register value can equal its default but have a different Java class
+                match Self::literal_register(scope, key, depth + 1) {
+                    Some(k) if self.read_builtins(|b| b.uses_default(&k)) => built(default),
+                    _ => Unknown,
+                }
+            }
             Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => Function,
             Ast::Tuple(_) | Ast::Record(_) | Ast::Bool(_) | Ast::Num(_) | Ast::Str(_) => Plain,
             Ast::Except(base, _) if read == ClassRead::Argument => built(base),
@@ -26773,17 +26802,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let one_group = matches!(bounds, [b] if b.tuple || b.names.len() == 1);
         let domain = DomEagerness::of(&sets);
         let sets = sets.value();
-        // a failed conversion leaves a FcnLambdaValue. Caching a sorted graph here
-        // would make a later EXCEPT compare keys TLC never visits
-        if usage == ConstructorUse::Value && sets.iter().any(|s| self.literal_sort_stops(s)) {
-            return Err("materializing a function whose domain TLC cannot sort".into());
-        }
         let eagerness = if usage == ConstructorUse::Compare && domain == DomEagerness::Eager {
             DomEagerness::Forced
         } else {
             self.constructor_eagerness(cx, env, body, domain)
         };
         let is_lazy = eagerness == DomEagerness::Lazy;
+        // Tool.eval sorts reducible domains when converting to FcnRcdValue.
+        // A failing conversion cannot populate the cache probed by lazy_fn
+        if usage != ConstructorUse::AtKey && sets.iter().any(|s| self.literal_sort_stops(s)) {
+            if is_lazy {
+                return Err("materializing a lazy function whose domain TLC cannot sort".into());
+            }
+            self.check(cx, false.into(), Kind::Error(Raise::Core));
+        }
         let part_sets = || -> Vec<V> {
             let mut out = Vec::new();
             for (b, s) in bounds.iter().zip(sets) {
@@ -27062,9 +27094,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// A field or domain lookup can read the environment without building its record
-    pub(crate) fn io_env_body(&self, e: &Ast) -> bool {
-        matches!(e, Ast::Apply(op, args) if op == crate::bundled::JAVA_OVERRIDE
-            && matches!(args.as_slice(), [Ast::Str(id)] if id == "IOUtils!IOEnv"))
+    pub(crate) fn io_env_body(&self, mut e: &'a Ast) -> bool {
+        // a chain of aliases still refers to the same environment projection
+        for _ in 0..=self.defs.len() {
+            match e {
+                Ast::Ident(n) if let Some(body) = self.global_def(&None, n) => e = body,
+                Ast::Apply(op, args) => {
+                    return op == crate::bundled::JAVA_OVERRIDE
+                        && matches!(args.as_slice(), [Ast::Str(id)] if id == "IOUtils!IOEnv");
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn is_io_env(&self, env: &Env<'a>, e: &Ast) -> bool {
@@ -27716,9 +27758,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.ev_unforced(cx, env, elem)?;
                 }
             }
-            _ if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, x, 0)?
-                && self.recursive_entry(&scope, cons.body) =>
-            {
+            _ if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, x, 0)? => {
                 self.bound_sets(cx, &scope, cons.bounds)?;
             }
             _ => {

@@ -18,7 +18,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use warpspec_value::draw::DrawCall;
+use warpspec_value::{RecordForm, draw::DrawCall};
 
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -571,13 +571,6 @@ impl<'p> Machine<'p> {
             // the Java picks the JSON form by how TLC holds the value: a function on 1..n is
             // an array, a tuple an object keyed from 0, a function on strings an object and a
             // record no array
-            (Java::ToJsonArray, [v @ Value::Rec(..)]) => {
-                match self.held_if_ambiguous(v, &args[0], env) {
-                    Held::Function => Ok(str_of(&formats::to_json_object(v, budget)?)),
-                    Held::Plain => Ok(str_of(&formats::to_json_array(v, budget)?)),
-                    Held::Unknown => Err(unheld(op, v)),
-                }
-            }
             (Java::ToJsonArray, [v]) => Ok(str_of(&formats::to_json_array(v, budget)?)),
             (Java::ToJsonObject, [v @ Value::Seq(..)]) => {
                 match self.held_if_ambiguous(v, &args[0], env) {
@@ -624,36 +617,11 @@ impl<'p> Machine<'p> {
                 Ok(Value::TRUE)
             }
             (Java::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
-            (Java::SvgElemToString, [e]) => {
-                match self.svg_held(e, &args[0], env, 0) {
-                    Held::Function => {
-                        return Err(Fault::eval(format!(
-                            "SVGElemToString of {e}, an element of which is a function rather than a record"
-                        )));
-                    }
-                    Held::Unknown => return Err(unheld(op, e)),
-                    Held::Plain => {}
-                }
-                Ok(str_of(&formats::svg_elem(e)?))
-            }
+            (Java::SvgElemToString, [e]) => Ok(str_of(&formats::svg_elem(e)?)),
             (Java::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
             }
-            // the Java casts both points to records
-            (Java::PointOnLine, [from, to, k]) => {
-                for (v, e) in [(from, &args[0]), (to, &args[1])] {
-                    match self.held_if_ambiguous(v, e, env) {
-                        Held::Function => {
-                            return Err(Fault::eval(format!(
-                                "PointOnLine expected a record, got {v}"
-                            )));
-                        }
-                        Held::Unknown => return Err(unheld(op, v)),
-                        Held::Plain => {}
-                    }
-                }
-                formats::point_on_line(from, to, k, i, budget)
-            }
+            (Java::PointOnLine, [from, to, k]) => formats::point_on_line(from, to, k, i, budget),
             (Java::ChiSquare, [e, a, Value::Str(alpha)]) => {
                 formats::chi_square(e, a, alpha.as_str(), budget)
             }
@@ -2166,12 +2134,13 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// [`Self::held`] of `e`, whose value is `v`, where TLC could hold `v` as either a
-    /// function or the tuple or record it equals; any other value is the one it is
+    /// A sequence may still stand for a function on 1..n. Records carry their Java class
     fn held_if_ambiguous(&self, v: &Value, e: &'p Expr, env: &Env<'p>) -> Held {
         match v {
-            Value::Seq(..) | Value::Rec(..) => self.held(e, env, 0),
-            Value::Fun(..) | Value::LazyFun(_) => Held::Function,
+            Value::Seq(..) => self.held(e, env, 0),
+            Value::Rec(_, RecordForm::Function) | Value::Fun(..) | Value::LazyFun(_) => {
+                Held::Function
+            }
             _ => Held::Plain,
         }
     }
@@ -2252,7 +2221,16 @@ impl<'p> Machine<'p> {
         match e {
             Expr::FuncCons(..) | Expr::Builtin(Bi::ColonGt | Bi::AtAt, _) => Held::Function,
             Expr::Tuple(_) | Expr::Record(_) | Expr::Lit(_) => Held::Plain,
-            // TLC's Sequences operators build tuples, and the Java builds tuples and records
+            // these overrides can return a function on 1..n that looks like a tuple
+            Expr::Builtin(
+                Bi::Java(
+                    Java::TlcGetOrDefault
+                    | Java::IoDeserialize
+                    | Java::FromCbor
+                    | Java::CborDeserialize,
+                ),
+                _,
+            ) => Held::Unknown,
             Expr::Builtin(
                 Bi::Append
                 | Bi::Tail
@@ -2279,108 +2257,6 @@ impl<'p> Machine<'p> {
                 Some((x, xenv)) => self.held(x, &xenv, depth + 1),
                 None => Held::Unknown,
             },
-        }
-    }
-
-    /// How TLC holds the SVG element `v`, which `e` builds, and each of its children: a
-    /// child the Java finds held as a function fails its cast to a record
-    fn svg_held(&self, v: &Value, e: &'p Expr, env: &Env<'p>, depth: u32) -> Held {
-        let h = self.held_if_ambiguous(v, e, env);
-        if h != Held::Plain || depth > HELD_DEPTH {
-            return if h == Held::Plain { Held::Unknown } else { h };
-        }
-        let Value::Rec(fs, _) = v else {
-            return Held::Plain;
-        };
-        let Some(kids) = fs
-            .iter()
-            .find(|(n, _)| n.as_str() == "children")
-            .map(|(_, c)| c)
-        else {
-            return Held::Plain;
-        };
-        let kids: Vec<&Value> = match kids {
-            Value::Seq(xs, _) => xs.iter().collect(),
-            Value::Rec(cs, _) => cs.iter().map(|(_, c)| c).collect(),
-            _ => return Held::Plain,
-        };
-        if kids.is_empty() {
-            return Held::Plain;
-        }
-        let field = fs
-            .iter()
-            .find(|(n, _)| n.as_str() == "children")
-            .map(|(n, _)| n);
-        let Some((ce, cenv)) = field.and_then(|f| self.field_expr(e, env, f, depth)) else {
-            return Held::Unknown;
-        };
-        let Some((ce, cenv)) = self.resolve(ce, cenv, depth) else {
-            return Held::Unknown;
-        };
-        let exprs: Vec<(&'p Expr, Env<'p>)> = match ce {
-            // a constant TLC built, as `held` takes it
-            Expr::Lit(_) => return Held::Plain,
-            Expr::Tuple(xs) => xs.iter().map(|x| (x, cenv.clone())).collect(),
-            Expr::Record(cs) => cs.iter().map(|(_, x)| (x, cenv.clone())).collect(),
-            // children a function gives, which the Java takes as it takes a tuple: each is
-            // the body, its bound names standing for keys whose form is not followed
-            Expr::FuncCons(binds, body) => {
-                let env = binds.iter().fold(cenv, |env, b| {
-                    push(&env, (0..b.n).map(|_| Binding::Val(Value::TRUE)).collect())
-                });
-                vec![(&**body, env); kids.len()]
-            }
-            _ => return Held::Unknown,
-        };
-        if exprs.len() != kids.len() {
-            return Held::Unknown;
-        }
-        // one child held as a function fails the whole element, unless another is unknown
-        let held: Vec<Held> = kids
-            .iter()
-            .zip(&exprs)
-            .map(|(k, (x, xenv))| self.svg_held(k, x, xenv, depth + 1))
-            .collect();
-        if held.contains(&Held::Unknown) {
-            Held::Unknown
-        } else if held.contains(&Held::Function) {
-            Held::Function
-        } else {
-            Held::Plain
-        }
-    }
-
-    /// The expression and environment of field `field` of the record `e` builds, where tier
-    /// 0 can follow it to a record literal
-    fn field_expr(
-        &self,
-        e: &'p Expr,
-        env: &Env<'p>,
-        field: &Atom,
-        depth: u32,
-    ) -> Option<(&'p Expr, Env<'p>)> {
-        if depth > HELD_DEPTH {
-            return None;
-        }
-        match e {
-            Expr::Record(fs) => fs
-                .iter()
-                .find(|(n, _)| n == field)
-                .map(|(_, x)| (x, env.clone())),
-            Expr::Except(base, ups) => {
-                let touched = ups.iter().any(|(path, _)| match path.first() {
-                    Some(PathEl::Field(f)) => f == field,
-                    _ => true,
-                });
-                if touched {
-                    return None;
-                }
-                self.field_expr(base, env, field, depth + 1)
-            }
-            _ => {
-                let (x, xenv) = self.follow(e, env)?;
-                self.field_expr(x, &xenv, field, depth + 1)
-            }
         }
     }
 

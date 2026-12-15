@@ -2696,6 +2696,11 @@ impl Builtins {
         })
     }
 
+    /// Whether TLCGetOrDefault takes the class of its default in this evaluation
+    pub(crate) fn uses_default(&self, k: &CV) -> bool {
+        self.before_checker() || (self.in_assume() && self.register(k).is_none())
+    }
+
     fn register(&self, k: &CV) -> Option<CV> {
         let pending = self
             .frames
@@ -2959,7 +2964,9 @@ impl Builtins {
                 .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
             ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
             ("Json!ToJson", [v]) => self.json_pure(v, held(0), json_node),
-            ("Json!ToJsonArray", [v]) => self.json_pure(v, held(0), json_array),
+            ("Json!ToJsonArray", [v]) => {
+                array_writer(v, classes.first()).and_then(|write| self.json_pure(v, held(0), write))
+            }
             ("Json!ToJsonObject", [v]) => self.json_pure(v, held(0), json_object),
             ("CBOR!ToCBOR", [v]) => cbor::encode(v, "ToCBOR").map(bytes_tuple),
             ("CBOR!FromCBOR", [v])
@@ -3084,7 +3091,9 @@ impl Builtins {
                 .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
             ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
             ("Json!ToJson", [v]) => self.json(v, held(0), json_node),
-            ("Json!ToJsonArray", [v]) => self.json(v, held(0), json_array),
+            ("Json!ToJsonArray", [v]) => {
+                array_writer(v, classes.first()).and_then(|write| self.json(v, held(0), write))
+            }
             ("Json!ToJsonObject", [v]) => self.json(v, held(0), json_object),
             ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v, held(1)),
             ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v, held(1)),
@@ -5948,6 +5957,18 @@ fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldF
     }
     o.push('}');
     Ok(())
+}
+
+// getArrayNode falls back to getObjectNode for a function on string keys.
+// A RecordValue with the same graph fails the cast
+fn array_writer(v: &CV, class: Option<&HeldClass>) -> R<JsonWriter> {
+    match (v, class) {
+        (CV::Rec(_) | CV::ReplayRecord(_), Some(HeldClass::Function)) => Ok(json_object),
+        (CV::Rec(_) | CV::ReplayRecord(_), Some(HeldClass::Unknown) | None) => {
+            Err("ToJsonArray of a value whose Java class is unknown".into())
+        }
+        _ => Ok(json_array),
+    }
 }
 
 fn json_array(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {

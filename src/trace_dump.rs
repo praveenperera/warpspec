@@ -297,6 +297,8 @@ fn counterexample(draft: &Draft, verdict: &Verdict) -> Option<Trace> {
 struct State {
     n: u64,
     vars: Vec<(String, String)>,
+    // TLC prints record keys unquoted. Only the structured state preserves their boundaries
+    values: Option<Map<String, Value>>,
 }
 
 /// One step of a trace, between two of its states by index
@@ -476,6 +478,7 @@ fn state(v: &Value) -> Option<(State, StepAction)> {
     let s = State {
         n: v.get("state")?.as_u64()?,
         vars,
+        values: v.get("vars").and_then(Value::as_object).cloned(),
     };
     let action = v.get("action").and_then(Value::as_str).unwrap_or_default();
     let call = v.get("call").and_then(Value::as_str);
@@ -740,11 +743,55 @@ pub fn write_all(dumps: &[&Rendered]) -> Vec<Written> {
         .collect()
 }
 
+// only functions on composite or mixed keys need the printed graph. The report
+// represents them as pairs, but TLC uses each key's TLA+ text as a JSON property
+fn contains_pairs(v: &Value) -> bool {
+    match v {
+        Value::Array(xs) => {
+            (!xs.is_empty()
+                && xs
+                    .iter()
+                    .all(|x| x.as_array().is_some_and(|a| a.len() == 2)))
+                || xs.iter().any(contains_pairs)
+        }
+        Value::Object(fs) => fs.values().any(contains_pairs),
+        _ => false,
+    }
+}
+
+fn state_value(text: &str, value: Option<&Value>) -> Result<Value, String> {
+    let Some(value) = value else {
+        if text.contains('[') {
+            return Err("a record in a trace without structured values".into());
+        }
+        return parse_value(text).map(|v| tlc_json(&v));
+    };
+    if !text.contains(":>") || !contains_pairs(value) {
+        return Ok(value.clone());
+    }
+    // a field name can itself contain function or record syntax. Never take
+    // record boundaries from text when the original keys can change its parse
+    fn unquoted_key(v: &Value) -> bool {
+        match v {
+            Value::Array(xs) => xs.iter().any(unquoted_key),
+            Value::Object(fs) => fs
+                .iter()
+                .any(|(k, x)| !warpspec_intern::is_name(k) || unquoted_key(x)),
+            _ => false,
+        }
+    }
+    if unquoted_key(value) {
+        return Err("a trace with both function pairs and non-identifier keys".into());
+    }
+    parse_value(text).map(|v| tlc_json(&v))
+}
+
 fn to_json(trace: &Trace, info: &SpecInfo) -> Result<Value, String> {
     let record = |s: &State| -> Result<Value, String> {
         let mut out = Map::new();
         for (name, text) in &s.vars {
-            out.insert(name.clone(), tlc_json(&parse_value(text)?));
+            let value = s.values.as_ref().and_then(|vs| vs.get(name));
+            out.insert(name.clone(), state_value(text, value)?);
         }
         Ok(Value::Object(out))
     };
@@ -1182,6 +1229,23 @@ fn var_name(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_function_graph_needs_printed_pair_keys() {
+        let pairs = json!([[[1, 2], -1]]);
+        assert_eq!(
+            state_value("(<<1, 2>> :> -1)", Some(&pairs)),
+            Ok(json!({"<<1, 2>>": -1}))
+        );
+        assert_eq!(
+            state_value("<<<<<<1, 2>>, -1>>>>", Some(&pairs)),
+            Ok(pairs.clone())
+        );
+        let text = "[a |-> 1, b |-> (<<1, 2>> :> -1)]";
+        let ambiguous = json!({"a |-> 1, b": pairs});
+        assert!(state_value(text, Some(&ambiguous)).is_err());
+        assert!(state_value(text, None).is_err());
+    }
 
     #[test]
     fn reads_values_as_tlc_prints_them_into_tlcs_json() {

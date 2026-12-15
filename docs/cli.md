@@ -300,6 +300,8 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 
 The interpreter sorts the members of a set such as `{1, "a"}` before it evaluates a filter or a quantifier over that set. TLC cannot compare these members. The error occurs even if the filter would discard every member. A filter over `SUBSET S` can stay unevaluated until an operation needs its members.
 
+For `f == [y \in {1, "a"} |-> 0]`, TLC can evaluate `<<f, 1>>[2]` and `[f EXCEPT ![1] = 2][1]` without sorting the domain. `DOMAIN f`, `Len(<<f, 1>>)`, and an unapplied `[f EXCEPT ![1] = 2]` require the function value. Sorting its domain raises an evaluation error.
+
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.
 
 Set operators give their result a source even when they return an operand. For example, if `C == Nat \X {1}`, testing `<<TRUE,1>> \in C` in the action gives exit 255. Testing the same tuple in `C \cup {}` or `{} \cup C` gives exit 75. Reading `C` through a parameter, tuple or record preserves its original source.
@@ -308,7 +310,11 @@ For a set built in the action, exit 75 applies when the error occurs while TLC c
 
 Use `--cpu --cpu-backend interp` for records with field names that are not TLC identifiers. For example, TLC prints the JSON record `{"0":1}` as `[0 |-> 1]` and the equal function as `("0" :> 1)`. A cold default check that finishes in the interpreter keeps both forms. The interpreter preserves field names and their order in `ALIAS` traces and in `POSTCONDITION` values from `CounterExample`, `TLCGet`, and startup draws. TLC prints record fields without quotes. To prevent a change in meaning, replay stops with exit 1 for a field that contains `|->`, `]`, or a comma, or that starts or ends with whitespace. Empty names and internal spaces are supported. The JIT, rustc, and GPU backends stop with exit 1 when they read such a record, even inside a set or a sequence. They still accept the string key `"0"` in a function.
 
-The interpreter preserves all record fields from `IODeserialize`, including `""` and `"a b"`. You can still test any environment variable name with `k \in DOMAIN IOEnv`. The JIT and rustc backends can also list `DOMAIN IOEnv` when some names cannot be record fields.
+The interpreter preserves all record fields from `IODeserialize`, including `""` and `"a b"`. JSON trace dumps use the structured state, so a key such as `"a |-> 1, b"` stays one key. A dump reports an error if it needs the printed form of a function with composite keys and cannot read the record fields safely.
+
+The SVG operators require records for points and elements, including child elements. `ToJsonArray` accepts a function on string keys and writes a JSON object, as TLC does. These rules also apply when `TLCGetOrDefault` returns the value.
+
+You can test any environment variable name with `k \in DOMAIN IOEnv`. The JIT and rustc backends can also list `DOMAIN IOEnv` when some names cannot be record fields. An unused definition such as `Env == IOEnv` does not require the whole record.
 
 In a breadth-first check, a 32-bit integer overflow in `Next`, `CONSTRAINT`, or `ACTION_CONSTRAINT` exits 255 with or without `--tlc-ints`. Both modes report a confirmed arithmetic overflow as `int_overflow` and include the operation in `error.computing`. Other module failures such as division by zero use `next_evaluation`. A constraint error counts the generated successor and includes it in the trace. An error in `Next` stops at the parent state. If the runner gives conflicting results, the check exits 1 without a verdict.
 

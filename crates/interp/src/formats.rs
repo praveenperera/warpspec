@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 use crate::error::{Fault, R};
 use crate::value::{Atom, Budget, Interner, Value};
+use warpspec_value::RecordForm;
 
 /// Java's `String.format(template, params)` for the string parameters CSVWrite passes:
 /// `%[index$][flags][width][.precision]conversion`, where `index` is a position or `<` for
@@ -435,7 +436,9 @@ pub(crate) fn to_json_array(v: &Value, budget: Budget<'_>) -> R<String> {
     match v {
         Value::Seq(xs, _) => write_json_array(&mut o, xs, budget)?,
         Value::Set(_) | Value::Lazy(_) => write_json_array(&mut o, &v.members(budget)?, budget)?,
-        Value::Fun(..) => write_json_object(&mut o, v, budget)?,
+        Value::Fun(..) | Value::Rec(_, RecordForm::Function) => {
+            write_json_object(&mut o, v, budget)?
+        }
         Value::LazyFun(id) => {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             return to_json_array(&mat, budget);
@@ -870,11 +873,10 @@ fn ln_gamma(x: f64) -> f64 {
 }
 
 /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
-/// names, its inner text with `<<` and `>>` escaped, then its children. The caller checks
-/// that the element is a record TLC holds as one rather than as a function
+/// names, its escaped inner text and its children. Java casts each element to RecordValue
 pub(crate) fn svg_elem(e: &Value) -> R<String> {
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
-    let Value::Rec(fs, _) = e else {
+    let Value::Rec(fs, RecordForm::Record) = e else {
         return Err(bad(format!("an SVG element must be a record, not {e}")));
     };
     let get = |f: &str| field(fs, f).ok_or_else(|| bad(format!("{e} has no field {f}")));
@@ -935,7 +937,7 @@ pub(crate) fn point_on_line(
     budget: Budget<'_>,
 ) -> R<Value> {
     let at = |p: &Value, f: &str| match p {
-        Value::Rec(fs, _) => match field(fs, f) {
+        Value::Rec(fs, RecordForm::Record) => match field(fs, f) {
             Some(Value::Int(i)) => int32("PointOnLine", i),
             _ => Err(no_integer(p, f)),
         },

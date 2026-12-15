@@ -145,13 +145,6 @@ enum FunctionBuild {
     Force,
 }
 
-/// A mixed enumeration is reducible for set operations, but listing its keys
-/// would fail before a lazy function application or EXCEPT selects a key
-fn eager_function_domains(sets: &[Value]) -> bool {
-    sets.iter()
-        .all(|s| value::is_reducible(s) && value::unsorted_enum(s).is_none())
-}
-
 /// An early application shares its domain only with its own recursive calls
 struct EarlyDomain<'a>(&'a RefCell<Vec<(OpId, Vec<Value>)>>);
 
@@ -1600,30 +1593,7 @@ impl<'p> Machine<'p> {
                     .collect::<R<Vec<_>>>()?;
                 Ok(Value::Lazy(LazySet::new(Lazy::RecSet(fs))))
             }
-            Expr::Except(f, ups) => {
-                let mut v = self.eval(f, env, cx)?;
-                for (path, x) in ups {
-                    let keys = path
-                        .iter()
-                        .map(|el| match el {
-                            PathEl::Field(a) => Ok(Value::Str(a.clone())),
-                            PathEl::Idx(ix) => {
-                                let vs = ix
-                                    .iter()
-                                    .map(|i| self.eval(i, env, cx))
-                                    .collect::<R<Vec<_>>>()?;
-                                if vs.len() == 1 {
-                                    Ok(vs.into_iter().next().expect("one index"))
-                                } else {
-                                    Value::seq(vs, self.budget())
-                                }
-                            }
-                        })
-                        .collect::<R<Vec<_>>>()?;
-                    v = self.except(&v, &keys, x, env, cx)?;
-                }
-                Ok(v)
-            }
+            Expr::Except(f, ups) => self.eval_except(f, ups, env, cx, None),
             Expr::App(f, args) => {
                 let _lazy = self.enter_lazy();
                 let target = self.eval_target(f, env, cx)?;
@@ -2386,16 +2356,14 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        if !eager_function_domains(sets) {
+        if !sets.iter().all(value::is_reducible) {
             let budget = self.budget();
             let mut keep_lazy = false;
             for s in sets {
                 if !s.is_set() {
                     continue;
                 }
-                if value::unsorted_enum(s).is_some()
-                    || matches!(s, Value::Lazy(l) if value::is_unlisted(l))
-                {
+                if matches!(s, Value::Lazy(l) if value::is_unlisted(l)) {
                     keep_lazy = true;
                     break;
                 }
@@ -2441,7 +2409,7 @@ impl<'p> Machine<'p> {
         let mut kv = Vec::new();
         let single = binds.len() == 1;
         let mut keys: Vec<Value> = Vec::new();
-        let eager = eager_function_domains(sets);
+        let eager = sets.iter().all(value::is_reducible);
         let _domain = self.early_domain(body, sets);
         let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
             let k = if single {
@@ -2563,6 +2531,17 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let _g = self.enter()?;
         match e {
+            // Tool.eval carries KeepLazy through tuple elements and EXCEPT updates
+            Expr::Tuple(xs) if mode == LazyMode::KeepAll => Value::seq(
+                xs.iter()
+                    .map(|x| self.eval_component(x, env, cx, Some(mode)))
+                    .collect::<R<Vec<_>>>()?,
+                self.budget(),
+            )
+            .map(Callable::Val),
+            Expr::Except(f, ups) if mode == LazyMode::KeepAll => self
+                .eval_except(f, ups, env, cx, Some(mode))
+                .map(Callable::Val),
             Expr::FuncCons(binds, body) if mode == LazyMode::KeepAll => {
                 let sets = self.bind_sets(binds, env, cx)?;
                 Ok(Callable::Lambda {
@@ -2761,7 +2740,15 @@ impl<'p> Machine<'p> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
             if self.kept(id) {
-                return self.call_global(id, args, env, cx).map(Callable::Val);
+                // pure constants can fold on first use. If that fold fails,
+                // SpecProcessor leaves the definition to the caller's EvalControl
+                match self.call_global(id, args, env, cx) {
+                    Err(f)
+                        if mode == LazyMode::KeepAll
+                            && f.is_tlc_error()
+                            && !self.prog.startup.eager[id as usize] => {}
+                    result => return result.map(Callable::Val),
+                }
             }
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
@@ -3473,7 +3460,76 @@ impl<'p> Machine<'p> {
         Ok(true)
     }
 
-    fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    /// A tuple or update needs a value slot even when it holds an unapplied function
+    fn eval_component(
+        &self,
+        x: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+        mode: Option<LazyMode>,
+    ) -> R<Value> {
+        let Some(mode) = mode else {
+            return self.eval(x, env, cx);
+        };
+        match self.eval_lazy_mode(x, env, cx, mode)? {
+            Callable::Val(v) => Ok(v),
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+            } => self.alloc_lazy_fun(LazyFunEntry {
+                binds,
+                sets,
+                body,
+                env,
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+            }),
+        }
+    }
+
+    fn eval_except(
+        &self,
+        f: &'p Expr,
+        ups: &'p [(Vec<PathEl>, Expr)],
+        env: &Env<'p>,
+        cx: &Ctx,
+        mode: Option<LazyMode>,
+    ) -> R<Value> {
+        let mut v = self.eval_component(f, env, cx, mode)?;
+        for (path, x) in ups {
+            let keys = path
+                .iter()
+                .map(|el| match el {
+                    PathEl::Field(a) => Ok(Value::Str(a.clone())),
+                    PathEl::Idx(ix) => {
+                        let vs = ix
+                            .iter()
+                            .map(|i| self.eval_component(i, env, cx, mode))
+                            .collect::<R<Vec<_>>>()?;
+                        if vs.len() == 1 {
+                            Ok(vs.into_iter().next().expect("one index"))
+                        } else {
+                            Value::seq(vs, self.budget())
+                        }
+                    }
+                })
+                .collect::<R<Vec<_>>>()?;
+            v = self.except(&v, &keys, x, env, cx, mode)?;
+        }
+        Ok(v)
+    }
+
+    fn except(
+        &self,
+        v: &Value,
+        keys: &[Value],
+        x: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+        mode: Option<LazyMode>,
+    ) -> R<Value> {
         if keys.is_empty() {
             return Ok(v.clone());
         }
@@ -3486,7 +3542,7 @@ impl<'p> Machine<'p> {
                 cur = next;
             }
             let env2 = push(env, vec![Binding::Val(cur)]);
-            let new = self.eval(x, &env2, cx)?;
+            let new = self.eval_component(x, &env2, cx, mode)?;
             return self.take_except_val(v, keys, new);
         }
         let Some((k, rest)) = keys.split_first() else {
@@ -3541,9 +3597,10 @@ impl<'p> Machine<'p> {
         };
         let new = if rest.is_empty() {
             let env2 = push(env, vec![Binding::Val(old)]);
-            self.eval(x, &env2, cx)?.normalized(self.budget())?
+            self.eval_component(x, &env2, cx, mode)?
+                .normalized(self.budget())?
         } else {
-            self.except(&old, rest, x, env, cx)?
+            self.except(&old, rest, x, env, cx, mode)?
         };
         replace_at(v, k, new, self.budget())
     }

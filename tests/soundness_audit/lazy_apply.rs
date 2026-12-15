@@ -1257,6 +1257,7 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
 fn mixed_domains_stay_lazy_until_a_function_is_listed() {
     for (definition, inv) in [
         ("", r#"<<[y \in {1, "a"} |-> 0], 1>>[2] = 1"#),
+        (r#"f == [y \in {1, "a"} |-> 0]"#, "<<f, 1>>[2] = 1"),
         (
             "",
             r#"LET f == [y \in {1, "a"} |-> 0] IN ([f EXCEPT ![1] = 2][1] = 2)"#,
@@ -1275,6 +1276,58 @@ fn mixed_domains_stay_lazy_until_a_function_is_listed() {
                 assert_eq!(code, Some(0), "{inv} on {at}: {v}");
                 assert_eq!(counts(&v), (1, 2, 1), "{inv} on {at}: {v}");
                 assert!(v["trace"].is_null(), "{inv} on {at}: {v}");
+            }
+        }
+    }
+}
+
+/// Outside an application TLC sorts the mixed domain even when a sequence
+/// operation, record projection or EXCEPT would discard the function
+#[test]
+fn mixed_domains_are_sorted_outside_an_application() {
+    for inv in [
+        r#"Len(<<[y \in {1, "a"} |-> 0], 1>>) = 2"#,
+        r#"1 \in DOMAIN [y \in {1, "a"} |-> 0]"#,
+        r#"1 \in DOMAIN TopF"#,
+        "Len(<<DOMAIN TopF, 1>>) = 2",
+        "Len(<<[TopF EXCEPT ![1] = 2], 1>>) = 2",
+        r#"1 \in DOMAIN [TopF EXCEPT ![1] = 2]"#,
+        r#"[a |-> [y \in {1, "a"} |-> 0], b |-> 1].b = 1"#,
+        r#"Head(Tail(<<[y \in {1, "a"} |-> 0], 1>>)) = 1"#,
+        r#"SubSeq(<<[y \in {1, "a"} |-> 0], 1>>, 2, 2) = <<1>>"#,
+        r#"Cardinality({<<[y \in {1, "a"} |-> 0], 1>>}) = 1"#,
+        "[TopF EXCEPT ![1] = 2] # TopF",
+        r#"LET f == [y \in {1,"a"} |-> 0] IN [f EXCEPT ![1] = 2] # [f EXCEPT ![1] = 3]"#,
+        r#"LET f == [y \in {1,"a"} |-> 0] IN Cardinality(DOMAIN [f EXCEPT ![1] = 2]) = 2"#,
+        r#"<<[y \in {1, "a"} |-> 0]>> # <<1>>"#,
+        "<<TopF>> # <<>>",
+        "Len(<<TopF>>) = 1",
+        "{TopF} # {}",
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, FiniteSets
+VARIABLE x
+TopF == [y \in {{1, "a"}} |-> 0]
+Init == x = 0
+Next == UNCHANGED x
+Inv == {inv}
+====
+"#
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(75), "{inv} on {at}: {v}");
+                assert_eq!(v["result"], "error", "{inv} on {at}: {v}");
+                assert!(
+                    v["violation"].is_null() && v["stats"].is_null(),
+                    "{inv} on {at}: {v}"
+                );
+                if v["trace"].is_array() {
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{inv} on {at}: {v}");
+                    assert_eq!(v["stopped_bfs"]["generated"], 1, "{inv} on {at}: {v}");
+                }
             }
         }
     }

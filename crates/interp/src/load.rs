@@ -3136,7 +3136,10 @@ impl<'a> Loader<'a> {
             // the definition it copies; a recursive function definition (`OPCODE_rfs`) builds
             // a lazy `FcnLambdaValue` at startup in TLC, evaluating its domain once without
             // eagerly computing its entries
+            // IOEnv is read through field and domain projections. A definition
+            // that only names the environment need not construct the whole map
             let keepable = op.params.is_empty()
+                && !matches!(op.body, Expr::Builtin(Bi::Java(Java::IoEnv), _))
                 && !v
                 && i < self.defs.len()
                 && !self.statement(i)

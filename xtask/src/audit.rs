@@ -91,6 +91,7 @@ fn check_fixtures(root: &Path, source: &Path, tokens: TokenStream) -> Result<()>
 const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_guard"];
 
 // these owners share value evaluation, ordering and printable representations
+const RECORDS: &[&str] = &["hostile_text", "trace_validation"];
 const VALUES: &[&str] = &[
     "membership",
     "membership_eval",
@@ -145,6 +146,7 @@ const RULES: &[(&str, &[&str])] = &[
             "successor_order",
         ],
     ),
+    ("crates/gen/src/alias.rs", RECORDS),
     ("crates/gen/src/cbor", &["cbor"]),
     ("crates/gen/src/cfg", &["config_props", "property_setup"]),
     ("crates/gen/src/compile", &["let_effects"]),
@@ -180,7 +182,9 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/gen/src/lib", &["let_effects"]),
     ("crates/gen/src/liveness", &["temporal_shape"]),
     ("crates/gen/src/model", &["fuzztla", "enabled_overflow"]),
+    ("crates/gen/src/plan.rs", RECORDS),
     ("crates/gen/src/possible", &["possible_dump"]),
+    ("crates/gen/src/postcondition.rs", RECORDS),
     ("crates/gen/src/rt", VALUES),
     (
         "crates/gen/src/shadow",
@@ -189,6 +193,7 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/stage",
         &[
+            "connected_components",
             "union_staging",
             "lazy_sets",
             "membership",
@@ -298,6 +303,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/intern/", &["intern_order"]),
     ("crates/intern/src/arena", &["intern_unlift", "allocation"]),
+    ("crates/intern/src/bmp.rs", RECORDS),
     ("crates/intern/src/fmt", VALUES),
     (
         "crates/intern/src/ops",
@@ -326,6 +332,7 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/interp/src/eval",
         &[
+            "lazy_apply",
             "membership",
             "membership_eval",
             "membership_kinds",
@@ -343,6 +350,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/interp/src/fp64",
         &["fingerprint", "lazy_fingerprint"],
     ),
+    ("crates/interp/src/java.rs", RECORDS),
     ("crates/interp/src/level", &["level_bounds"]),
     (
         "crates/interp/src/live",
@@ -358,6 +366,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/interp/src/simulate",
         &["sim_effects", "tlc_seed", "tlcget_modes"],
     ),
+    ("crates/interp/src/tlc_bin.rs", RECORDS),
     ("crates/interp/src/value", VALUES),
     ("crates/interp/tests/specs/", VALUES),
     ("crates/kernels/", ENGINE_TESTS),
@@ -397,6 +406,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/sema/src/liveness",
         &["temporal_shape", "property_names"],
     ),
+    ("crates/sema/src/order", &["startup_scope"]),
     (
         "crates/sema/src/overrides",
         &["overrides", "local_instance"],
@@ -509,7 +519,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("src/postcondition", &["possible_dump"]),
     ("src/symmetry", &["symmetry_liveness"]),
     ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
-    ("src/trace_dump", &["trace_validation"]),
+    ("src/trace_dump", RECORDS),
     (
         "src/zero_rustc",
         &[
@@ -856,6 +866,16 @@ mod tests {
                 "hostile_text",
             ),
             ("crates/intern/src/fmt.rs", "trace_validation"),
+            ("crates/intern/src/bmp.rs", "hostile_text"),
+            ("crates/interp/src/tlc_bin.rs", "trace_validation"),
+            ("crates/interp/src/java.rs", "hostile_text"),
+            ("crates/gen/src/alias.rs", "hostile_text"),
+            ("crates/gen/src/postcondition.rs", "trace_validation"),
+            ("crates/gen/src/plan.rs", "trace_validation"),
+            ("src/trace_dump.rs", "hostile_text"),
+            ("crates/interp/src/eval.rs", "lazy_apply"),
+            ("crates/gen/src/stage.rs", "connected_components"),
+            ("crates/sema/src/order.rs", "startup_scope"),
             ("crates/value/src/val.rs", "membership_eval"),
             ("crates/interp/src/eval.rs", "stored_sets"),
             ("crates/interp/src/formats.rs", "hostile_text"),
