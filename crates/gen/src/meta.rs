@@ -4,12 +4,11 @@
 //!
 //! A CLI run writes the record once its arguments parse, naming only the contract, and again
 //! when it ends, so a run that crashes leaves one warpspec reads as unfinished. An in-process
-//! run captures the same [`GenMeta`] and formatted lines directly in a thread-local sink on
-//! its worker thread without touching stderr or disk
+//! run captures the same [`GenMeta`] and formatted lines directly in a session sink without touching stderr or disk
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -17,46 +16,63 @@ use warpspec_trace::gen_meta::{
     Effect, GenFailure, GenHint, GenMeta, InitCut, Site, StoredSets, Summary, UnderSymmetry,
 };
 
-enum Sink {
-    /// CLI / subprocess mode: echoes protocol lines to stderr and writes `--meta-out` if set
-    Cli {
-        file: Option<PathBuf>,
-        meta: GenMeta,
-    },
-    /// In-process mode: records into `GenMeta` and captures protocol lines without writing stderr
-    InProcess { meta: GenMeta, stderr: String },
+/// Protocol output owned by one invocation
+pub(crate) struct MetaSink {
+    meta: RefCell<GenMeta>,
+    stderr: Option<RefCell<String>>,
 }
 
-thread_local! {
-    /// The active sink on this generator worker thread; `None` in direct unit-test calls
-    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
-}
-
-fn with_meta(f: impl FnOnce(&mut GenMeta)) {
-    SINK.with(|cell| {
-        if let Some(sink) = cell.borrow_mut().as_mut() {
-            match sink {
-                Sink::Cli { meta, .. } | Sink::InProcess { meta, .. } => f(meta),
-            }
+impl Default for MetaSink {
+    fn default() -> Self {
+        Self {
+            meta: RefCell::new(GenMeta::started()),
+            stderr: None,
         }
-    });
+    }
 }
 
-fn emit_line(line: &str) {
-    SINK.with(|cell| match cell.borrow_mut().as_mut() {
-        Some(Sink::InProcess { stderr, .. }) => {
-            let _ = writeln!(stderr, "{line}");
+impl MetaSink {
+    pub(crate) fn in_process() -> Self {
+        Self {
+            stderr: Some(RefCell::default()),
+            ..Self::default()
         }
-        Some(Sink::Cli { .. }) | None => {
+    }
+
+    fn emit_line(&self, line: &str) {
+        if let Some(stderr) = &self.stderr {
+            let _ = writeln!(stderr.borrow_mut(), "{line}");
+        } else {
             eprintln!("{line}");
         }
-    });
+    }
+
+    fn with_meta(&self, f: impl FnOnce(&mut GenMeta)) {
+        f(&mut self.meta.borrow_mut());
+    }
+
+    pub(crate) fn finish(
+        &self,
+        failure: Option<(GenFailure, Option<GenHint>)>,
+    ) -> (GenMeta, String) {
+        let mut meta = self.meta.replace(GenMeta::started());
+        meta.generator_id = identity();
+        meta.finished = true;
+        if let Some((failure, hint)) = failure {
+            meta.failure = Some(failure);
+            meta.hint = hint;
+        }
+        (
+            meta,
+            self.stderr.as_ref().map(RefCell::take).unwrap_or_default(),
+        )
+    }
 }
 
 /// Writes the record to a file beside `path` and renames it over `path`, so a reader never
 /// sees half a record, and a file `path` already names, another link to it included, keeps
 /// its contents rather than being truncated in place
-fn write(path: &Path, meta: &GenMeta) -> Result<()> {
+pub(crate) fn write(path: &Path, meta: &GenMeta) -> Result<()> {
     let text = serde_json::to_string(meta)?;
     let err = |e: std::io::Error| eyre!("--meta-out {}: {e}", path.display());
     let name = path
@@ -133,154 +149,84 @@ pub fn write_started(path: &Path) -> Result<()> {
     write(path, &meta)
 }
 
-/// Starts CLI-mode metadata recording on the current worker thread
-pub fn enter_cli(file: Option<PathBuf>) {
-    let meta = GenMeta {
-        generator_id: identity(),
-        ..GenMeta::started()
-    };
-    SINK.with(|cell| {
-        *cell.borrow_mut() = Some(Sink::Cli { file, meta });
-    });
-}
-
-/// Finishes CLI-mode metadata recording on the current worker thread and writes `--meta-out`
-pub fn leave_cli(failure: Option<(GenFailure, Option<GenHint>)>) -> Result<()> {
-    let sink = SINK.with(|cell| cell.borrow_mut().take());
-    let Some(Sink::Cli {
-        file: Some(path),
-        mut meta,
-    }) = sink
-    else {
-        return Ok(());
-    };
-    meta.finished = true;
-    if let Some((f, h)) = failure {
-        meta.failure = Some(f);
-        meta.hint = h;
+impl MetaSink {
+    /// A note for the user
+    pub(crate) fn note(&self, n: String) {
+        self.emit_line(&format!("note: {n}"));
+        self.with_meta(|m| m.notes.push(n));
     }
-    write(&path, &meta)
-}
 
-/// Starts in-process metadata recording on the current worker thread (capturing protocol lines
-/// instead of printing to stderr)
-pub fn enter_in_process() {
-    let meta = GenMeta {
-        generator_id: identity(),
-        ..GenMeta::started()
-    };
-    SINK.with(|cell| {
-        *cell.borrow_mut() = Some(Sink::InProcess {
-            meta,
-            stderr: String::new(),
-        });
-    });
-}
+    /// A line the constants printed through Print or PrintT, as TLC prints it before its search
+    pub(crate) fn print(&self, line: &str) {
+        self.emit_line(&format!("print: {line}"));
+        self.with_meta(|m| m.prints.push(line.to_string()));
+    }
 
-/// Finishes in-process metadata recording on the current worker thread, returning the final
-/// [`GenMeta`] and captured protocol lines
-pub fn leave_in_process(failure: Option<(GenFailure, Option<GenHint>)>) -> (GenMeta, String) {
-    let sink = SINK.with(|cell| cell.borrow_mut().take());
-    let (failure, hint) = match failure {
-        Some((f, h)) => (Some(f), h),
-        None => (None, None),
-    };
-    match sink {
-        Some(Sink::InProcess { mut meta, stderr }) => {
-            meta.finished = true;
-            meta.failure = failure;
-            meta.hint = hint;
-            (meta, stderr)
+    /// What evaluating the constants did outside the spec and cfg, every one of it
+    pub(crate) fn effects(&self, effects: &[Effect]) {
+        for e in effects {
+            self.emit_line(&format!("effects: {e}"));
         }
-        _ => (
-            GenMeta {
-                finished: true,
-                failure,
-                hint,
-                generator_id: identity(),
-                ..GenMeta::started()
-            },
-            String::new(),
-        ),
+        self.with_meta(|m| m.effects = Some(effects.to_vec()));
     }
-}
 
-/// A note for the user
-pub fn note(n: String) {
-    emit_line(&format!("note: {n}"));
-    with_meta(|m| m.notes.push(n));
-}
-
-/// A line the constants printed through Print or PrintT, as TLC prints it before its search
-pub fn print(line: &str) {
-    emit_line(&format!("print: {line}"));
-    with_meta(|m| m.prints.push(line.to_string()));
-}
-
-/// What evaluating the constants did outside the spec and cfg, every one of it
-pub fn effects(effects: &[Effect]) {
-    for e in effects {
-        emit_line(&format!("effects: {e}"));
+    /// Notes that `--no-effects` refused an effect whose result the evaluation needed
+    pub(crate) fn withheld(&self) {
+        self.with_meta(|m| m.withheld = true);
     }
-    with_meta(|m| m.effects = Some(effects.to_vec()));
-}
 
-/// Notes that `--no-effects` refused an effect whose result the evaluation needed
-pub fn withheld() {
-    with_meta(|m| m.withheld = true);
-}
+    /// Whether the current evaluation omitted an effect it needed
+    pub(crate) fn has_withheld(&self) -> bool {
+        let mut withheld = false;
+        self.with_meta(|m| withheld = m.withheld);
+        withheld
+    }
 
-/// Whether the current evaluation omitted an effect it needed
-pub fn has_withheld() -> bool {
-    let mut withheld = false;
-    with_meta(|m| withheld = m.withheld);
-    withheld
-}
+    /// The written model's size
+    pub(crate) fn summary(&self, out: &Path, s: Summary) {
+        self.emit_line(&format!("{}: {s}", out.display()));
+        self.with_meta(|m| m.summary = Some(s));
+    }
 
-/// The written model's size
-pub fn summary(out: &Path, s: Summary) {
-    emit_line(&format!("{}: {s}", out.display()));
-    with_meta(|m| m.summary = Some(s));
-}
+    /// The model's overflow sites, in id order
+    pub(crate) fn sites(&self, sites: Vec<Site>) {
+        self.with_meta(|m| m.sites = sites);
+    }
 
-/// The model's overflow sites, in id order
-pub fn sites(sites: Vec<Site>) {
-    with_meta(|m| m.sites = sites);
-}
+    /// Next's actions in TLC's coverage order
+    pub(crate) fn actions(&self, actions: &[String]) {
+        self.with_meta(|m| m.actions = actions.to_vec());
+    }
 
-/// Next's actions in TLC's coverage order
-pub fn actions(actions: &[String]) {
-    with_meta(|m| m.actions = actions.to_vec());
-}
+    /// What a run that computes all of Init before it checks a state meets past an error on
+    /// Init's first state, or the CONSTRAINT error on an initial state hides from `--simulate`
+    pub(crate) fn init_cut(&self, cut: InitCut) {
+        self.with_meta(|m| m.init_cut = cut);
+    }
 
-/// What a run that computes all of Init before it checks a state meets past an error on
-/// Init's first state, or the CONSTRAINT error on an initial state hides from `--simulate`
-pub fn init_cut(cut: InitCut) {
-    with_meta(|m| m.init_cut = cut);
-}
+    /// The SPECIFICATION has no `[][Next]_v`, so an error computing a successor is TLC's error
+    /// with no action
+    pub(crate) fn no_next_action(&self) {
+        self.with_meta(|m| m.no_next_action = true);
+    }
 
-/// The SPECIFICATION has no `[][Next]_v`, so an error computing a successor is TLC's error
-/// with no action
-pub fn no_next_action() {
-    with_meta(|m| m.no_next_action = true);
-}
+    /// The temporal checks under the cfg's SYMMETRY
+    pub(crate) fn symmetry_liveness(&self, u: &UnderSymmetry) {
+        self.with_meta(|m| m.symmetry_liveness = Some(u.clone()));
+    }
 
-/// The temporal checks under the cfg's SYMMETRY
-pub fn symmetry_liveness(u: &UnderSymmetry) {
-    with_meta(|m| m.symmetry_liveness = Some(u.clone()));
-}
+    /// How TLC holds the sets each state variable of the written model stores
+    pub(crate) fn stored_sets(&self, sets: &StoredSets) {
+        self.with_meta(|m| m.stored_sets = Some(sets.clone()));
+    }
 
-/// How TLC holds the sets each state variable of the written model stores
-pub fn stored_sets(sets: &StoredSets) {
-    with_meta(|m| m.stored_sets = Some(sets.clone()));
-}
-
-/// Records the entry points emitted for every runner
-pub fn runner(model: &crate::model::Model) {
-    with_meta(|m| {
-        m.runner = Some(warpspec_trace::gen_meta::RunnerFeatures {
-            one_worker: model.rt.as_ref().map(|r| r.one_worker),
-            invariant_failed: true,
-        })
-    });
+    /// Records the entry points emitted for every runner
+    pub(crate) fn runner(&self, model: &crate::model::Model) {
+        self.with_meta(|m| {
+            m.runner = Some(warpspec_trace::gen_meta::RunnerFeatures {
+                one_worker: model.rt.as_ref().map(|r| r.one_worker),
+                invariant_failed: true,
+            })
+        });
+    }
 }

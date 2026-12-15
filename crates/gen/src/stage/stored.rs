@@ -67,9 +67,9 @@ fn places(reps: &NestedReps) -> Places {
 fn place_key(k: &CV) -> PlaceKey {
     match k {
         CV::Int(i) => PlaceKey::Int(*i),
-        CV::Str(s) => PlaceKey::Str(s.clone()),
+        CV::Str(s) => PlaceKey::Str(s.to_string()),
         CV::Bool(b) => PlaceKey::Bool(*b),
-        CV::Model(m) => PlaceKey::Model(m.clone()),
+        CV::Model(m) => PlaceKey::Model(m.to_string()),
         k => PlaceKey::Value(crate::layout::value(k).to_tla()),
     }
 }
@@ -77,7 +77,7 @@ fn place_key(k: &CV) -> PlaceKey {
 /// The nested reps the record's `places` are read as, keys sorted as `NestedReps` finds them
 /// and read back with the cfg's model values `models`; a key that does not read back leaves
 /// the places it keys unknown, which a read stops on
-fn nested_reps(p: &Places, models: &HashSet<String>) -> NestedReps {
+fn nested_reps(order: &super::TlcOrder, p: &Places, models: &HashSet<String>) -> NestedReps {
     match p {
         Places::Listed => NestedReps::Listed,
         Places::Set(form) => NestedReps::Set(var_set_rep(*form)),
@@ -87,12 +87,14 @@ fn nested_reps(p: &Places, models: &HashSet<String>) -> NestedReps {
                 .map(|(k, r)| {
                     let k = match k {
                         PlaceKey::Int(i) => CV::Int(*i),
-                        PlaceKey::Str(s) => CV::Str(s.clone()),
+                        PlaceKey::Str(s) => order.string(s.clone()),
                         PlaceKey::Bool(b) => CV::Bool(*b),
-                        PlaceKey::Model(m) => CV::Model(m.clone()),
-                        PlaceKey::Value(text) => crate::alias::parse_value(text, models).ok()?,
+                        PlaceKey::Model(m) => CV::Model(order.name(m.clone())),
+                        PlaceKey::Value(text) => {
+                            crate::alias::parse_value(order, text, models).ok()?
+                        }
                     };
-                    Some((k, nested_reps(r, models)))
+                    Some((k, nested_reps(order, r, models)))
                 })
                 .collect::<Option<Vec<_>>>();
             match read {
@@ -107,7 +109,7 @@ fn nested_reps(p: &Places, models: &HashSet<String>) -> NestedReps {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// How TLC holds the sets each state variable stores, as the settled reps say, for every
@@ -137,7 +139,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut nested = self.var_nested_reps.borrow_mut();
         for (var, held) in sets {
             tops.insert(var.clone(), var_set_rep(held.set));
-            nested.insert(var.clone(), nested_reps(&held.places, models));
+            nested.insert(var.clone(), nested_reps(&self.order, &held.places, models));
         }
     }
 
@@ -207,7 +209,7 @@ mod tests {
                 (PlaceKey::Str("a".into()), Places::Set(SetForm::Subset)),
             ])
         );
-        assert!(nested_reps(&recorded, &HashSet::new()).reads_as(&reps));
+        assert!(nested_reps(&Default::default(), &recorded, &HashSet::new()).reads_as(&reps));
         // a place keyed by a set is carried as its text, which reads back as the set
         let keyed = NestedReps::Keys(vec![(
             CV::Set(vec![CV::Int(1)]),
@@ -221,7 +223,7 @@ mod tests {
                 Places::Set(SetForm::Subset)
             )])
         );
-        assert!(nested_reps(&recorded, &HashSet::new()).reads_as(&keyed));
+        assert!(nested_reps(&Default::default(), &recorded, &HashSet::new()).reads_as(&keyed));
         // one constant lazy set is not carried, and reads as unknown
         assert_eq!(
             set_form(&VarSetRep::ConstLazy(Box::new(V::C(CV::Set(vec![]))))),

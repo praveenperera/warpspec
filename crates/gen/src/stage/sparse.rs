@@ -90,7 +90,7 @@ fn rev_bits(b: u64, n: u32) -> u64 {
     b.reverse_bits() >> (64 - n)
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// The order key of the packed code `code` of type `t`, as a Rust expression; `code`
@@ -277,7 +277,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Ty::Rec(_) | Ty::Fun(_) | Ty::Var { .. } => {
                     let mut off = base;
                     let kids: Vec<(CV, &Ty)> = match t {
-                        Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
+                        Ty::Rec(fs) => fs.iter().map(|(n, t)| (ord.string(n.clone()), t)).collect(),
                         Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
                         Ty::Var { shapes, fields } => {
                             let w = crate::ty::clog2(shapes.len() as u128);
@@ -303,7 +303,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             off += w;
                             fields
                                 .iter()
-                                .map(|(n, t)| (CV::Str(n.clone()), t))
+                                .map(|(n, t)| (ord.string(n.clone()), t))
                                 .collect()
                         }
                         _ => unreachable!(),
@@ -555,7 +555,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let tk = self.tlc_key_expr(cx, &perm, &code);
             items.push((tk, g));
         }
-        let sorted = self.sp_build(cx, t, items, cap, sp_overflow())?;
+        let sorted = self.sp_build(cx, t, items, cap, sp_overflow(&self.round.sites))?;
         let V::Sparse(_, sn, sks) = &sorted else {
             unreachable!()
         };
@@ -653,11 +653,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             (Ty::Rec(_) | Ty::Fun(_), _) => {
                 let kv: Vec<(CV, &Ty)> = match t {
-                    Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
+                    Ty::Rec(fs) => fs
+                        .iter()
+                        .map(|(n, t)| (self.order.string(n.clone()), t))
+                        .collect(),
                     Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
                     _ => unreachable!(),
                 };
-                let Some(g) = graph(v) else {
+                let Some(g) = graph(&self.order, v) else {
                     return Ok(C(CV::Bool(false)));
                 };
                 if g.len() != kv.len() || g.iter().zip(&kv).any(|((a, _), (b, _))| a != b) {
@@ -688,14 +691,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let (shapes, fields): (Vec<CV>, &[(String, Ty)]) = match t {
             Ty::Rec(fs) => (
                 vec![CV::set(
-                    fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
+                    &self.order.tracker,
+                    fs.iter()
+                        .map(|(n, _)| self.order.string(n.clone()))
+                        .collect(),
                 )],
                 fs,
             ),
             Ty::Var { shapes, fields } => (shapes.list.clone(), fields),
             _ => unreachable!(),
         };
-        let Some((shape, vf)) = rec_parts(v) else {
+        let Some((shape, vf)) = rec_parts(&self.order, v) else {
             return Ok(C(CV::Bool(false)));
         };
         let have = match &shape {
@@ -743,7 +749,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return match self.key_const(t, c) {
                 Some(k) => Ok(Root::u64(k)),
                 None => {
-                    let k = overflow(Why::EncodingLimit, "set", "members its keys encode");
+                    let k = self.round.sites.overflow(
+                        Why::EncodingLimit,
+                        "set",
+                        "members its keys encode",
+                    );
                     self.check(cx, false.into(), k);
                     Ok(Root::u64(0))
                 }
@@ -797,7 +807,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // compared with a value of another of those kinds, so `TRUE \in s` for a nonempty
         // set of integers is its error rather than FALSE, as is a record whose field clashes
         // so with a member's that TLC reaches
-        if clashes(t, x) {
+        if clashes(&self.order, t, x) {
             if lit(n) != Some(0) {
                 let mut err = V::C(CV::Bool(false));
                 for (m, g) in self.sp_members(cx, s)? {
@@ -809,7 +819,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
             }
             // a variant record that may hold a record without the clash may be a member
-            if surely_clashes(t, x) {
+            if surely_clashes(&self.order, t, x) {
                 return Ok(V::C(CV::Bool(false)));
             }
         }
@@ -1035,7 +1045,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub(super) fn sp_ty_of(&self, x: &V) -> Option<Ty> {
         match x {
             V::C(c @ (CV::Set(_) | CV::Rec(_) | CV::Tup(_))) => {
-                Ty::elem_of(std::slice::from_ref(c)).ok()
+                Ty::elem_of(&self.order, std::slice::from_ref(c)).ok()
             }
             V::Rec(fs) => Some(Ty::Rec(
                 fs.iter()
@@ -1062,10 +1072,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if xs.is_empty() {
                     None
                 } else {
-                    Some(Ty::elem_of(&xs)?)
+                    Some(Ty::elem_of(&self.order, &xs)?)
                 }
             }
-            V::Set(u, _) if !u.is_empty() => Some(Ty::elem_of(&u.list)?),
+            V::Set(u, _) if !u.is_empty() => Some(Ty::elem_of(&self.order, &u.list)?),
             V::Set(..) => None,
             V::Elems(_) | V::X(_) => {
                 let xs: Vec<&V> = match v {
@@ -1084,7 +1094,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         .ok_or_else(|| format!("a member {x:?} with no packed type"))?;
                     acc = Some(match acc {
                         None => t,
-                        Some(a) => Self::ty_join(&a, &t)
+                        Some(a) => self
+                            .ty_join(&a, &t)
                             .ok_or_else(|| format!("members of types {a:?} and {t:?}"))?,
                     });
                 }
@@ -1103,7 +1114,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             };
             acc = Some(match acc {
                 None => t,
-                Some(a) => Self::ty_join(&a, &t)
+                Some(a) => self
+                    .ty_join(&a, &t)
                     .ok_or_else(|| format!("sparse set members of types {a:?} and {t:?}"))?,
             });
         }
@@ -1226,7 +1238,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     Ok(match s {
                         V::Set(u, _)
                             if u.len().saturating_add(self.sp_room(other)?) > MAX_ITEMS
-                                && super::assigning_univ(u) =>
+                                && self.assigning_univ(u) =>
                         {
                             Some(u.clone())
                         }
@@ -1246,7 +1258,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     return Ok(V::C(CV::Set(vec![])));
                 }
                 let cap = items.len().min(MAX_ITEMS);
-                let u = self.sp_build(cx, &t, items, cap, sp_overflow())?;
+                let u = self.sp_build(cx, &t, items, cap, sp_overflow(&self.round.sites))?;
                 if let V::Sparse(_, n, _) = &u
                     && lit(n).is_none()
                 {
@@ -1343,7 +1355,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         if let V::C(c) = x {
             let xs = c.elems()?;
-            if xs.len() > ks.len() && !xs.iter().any(|e| clashes(t, &V::C(e.clone()))) {
+            if xs.len() > ks.len() && !xs.iter().any(|e| clashes(&self.order, t, &V::C(e.clone())))
+            {
                 return Ok(V::C(CV::Bool(false)));
             }
         }
@@ -1416,10 +1429,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // members of kinds no type holds both of are never equal, so neither are the
             // sets unless both are empty; TLC compares sets of one size member by member in
             // order, so the first pair stops it with an error where their kinds clash
-            (V::Sparse(ta, n, _), V::Sparse(tb, m, _)) if Self::ty_join(ta, tb).is_none() => {
+            (V::Sparse(ta, n, _), V::Sparse(tb, m, _)) if self.ty_join(ta, tb).is_none() => {
                 let (ma, mb) = (self.sp_members(cx, a)?, self.sp_members(cx, b)?);
                 if let (Some((x, _)), Some((y, _))) = (ma.first(), mb.first())
-                    && clashes(tb, x)
+                    && clashes(&self.order, tb, x)
                 {
                     let sized =
                         V::B(self.t(
@@ -1439,15 +1452,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             (V::Sparse(ta, n, _), V::Sparse(tb, m, _)) => {
                 let t = self.sp_join(&[a, b])?;
-                let x = self.to_sparse(cx, a, &t, self.sp_room(a)?, sp_overflow())?;
-                let y = self.to_sparse(cx, b, &t, self.sp_room(b)?, sp_overflow())?;
+                let x =
+                    self.to_sparse(cx, a, &t, self.sp_room(a)?, sp_overflow(&self.round.sites))?;
+                let y =
+                    self.to_sparse(cx, b, &t, self.sp_room(b)?, sp_overflow(&self.round.sites))?;
                 // a type that holds both sides' members may hold members TLC refuses to
                 // compare, as records whose field is a set of integers on one side and of
                 // Booleans on the other: TLC compares sets of one size pair by pair in
                 // order, so the first unequal pair stops it, with an error where they clash
                 if ta != tb {
                     let (ma, mb) = (self.sp_members(cx, a)?, self.sp_members(cx, b)?);
-                    if ma.first().is_some_and(|(x, _)| clashes(tb, x)) {
+                    if ma.first().is_some_and(|(x, _)| clashes(&self.order, tb, x)) {
                         let (V::Sparse(_, _, kx), V::Sparse(_, _, ky)) = (&x, &y) else {
                             unreachable!()
                         };
@@ -1490,7 +1505,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     return Ok(V::C(CV::Bool(false)));
                 }
                 let s = if matches!(a, V::Sparse(..)) { a } else { b };
-                if xs.iter().any(|x| clashes(t, &V::C(x.clone()))) {
+                if xs.iter().any(|x| clashes(&self.order, t, &V::C(x.clone()))) {
                     return self.sp_eq_clash(cx, s, n, &xs);
                 }
                 let Some(keys) = xs
@@ -1507,7 +1522,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         .map(|k| (Root::u64(k), V::C(CV::Bool(true))))
                         .collect(),
                     ks.len(),
-                    sp_overflow(),
+                    sp_overflow(&self.round.sites),
                 )?;
                 self.sp_eq(cx, s, &lits)
             }
@@ -1579,12 +1594,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut err = V::C(CV::Bool(false));
         for (x, (m, _)) in xs.iter().zip(&members) {
             let x = V::C(x.clone());
-            if clashes(t, &x) {
+            if clashes(&self.order, t, &x) {
                 let c = self.tlc_clash(cx, t, &x, m)?;
                 let hit = self.and(cx, reached.clone(), c)?;
                 err = self.or(cx, err, hit)?;
                 // a member that equals none of the type's ends the comparison unequal
-                if surely_clashes(t, &x) {
+                if surely_clashes(&self.order, t, &x) {
                     reached = V::C(CV::Bool(false));
                     break;
                 }
@@ -1608,10 +1623,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let t = self.sp_join(&[a, b])?;
         let cap = self.sp_room(a)?.max(self.sp_room(b)?).min(MAX_ITEMS);
         let x = Self::under(cx, cs, true, |cx| {
-            self.to_sparse(cx, a, &t, cap, sp_overflow())
+            self.to_sparse(cx, a, &t, cap, sp_overflow(&self.round.sites))
         })?;
         let y = Self::under(cx, cs, false, |cx| {
-            self.to_sparse(cx, b, &t, cap, sp_overflow())
+            self.to_sparse(cx, b, &t, cap, sp_overflow(&self.round.sites))
         })?;
         let (V::Sparse(_, n, ks), V::Sparse(_, m, ls)) = (&x, &y) else {
             unreachable!()
@@ -1675,7 +1690,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             items.push((k, g));
         }
         let cap = items.len().min(MAX_ITEMS);
-        self.sp_build(cx, &t, items, cap, sp_overflow())
+        self.sp_build(cx, &t, items, cap, sp_overflow(&self.round.sites))
     }
 
     /// Writes a value into a sparse set's layout
@@ -1693,7 +1708,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             unreachable!()
         };
         let elem = Rc::new((**elem).clone());
-        let s = self.to_sparse(cx, v, &elem, ps.len(), sp_overflow())?;
+        let s = self.to_sparse(cx, v, &elem, ps.len(), sp_overflow(&self.round.sites))?;
         let V::Sparse(_, count, ks) = &s else {
             unreachable!()
         };
@@ -1772,7 +1787,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Whether TLC stops comparing `x`, which `clashes` with type `t`, with `m`, a value of
@@ -1780,7 +1795,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// at the first that differ, so a clash counts only where every field before it is equal
     fn tlc_clash(&self, cx: &mut Cx, t: &Ty, x: &V, m: &V) -> R<V> {
         let tf = Self::class_clash(t, x);
-        if tf || !clashes(t, x) {
+        if tf || !clashes(&self.order, t, x) {
             return Ok(V::C(CV::Bool(tf)));
         }
         if set_clash(t, x) {
@@ -1794,10 +1809,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         // a value only the run picks clashes as the one it holds. Choices that clash alike,
         // as records that agree up to the clashing field do, share one test of the choice
-        if let Some((sel, views)) = alternatives(x) {
+        if let Some((sel, views)) = alternatives(&self.order, x) {
             let mut groups: Vec<(V, Vec<CV>)> = Vec::new();
             for (which, view) in views {
-                if !clashes(t, &view) {
+                if !clashes(&self.order, t, &view) {
                     continue;
                 }
                 let c = self.tlc_clash(cx, t, &view, m)?;
@@ -1814,25 +1829,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             for (c, ws) in groups {
                 let is = match &ws[..] {
                     [w] => self.eq(cx, &sel, &V::C(w.clone()))?,
-                    _ => self.holds(cx, &sel, &V::C(CV::set(ws)))?,
+                    _ => self.holds(cx, &sel, &V::C(CV::set(&self.order.tracker, ws)))?,
                 };
                 let hit = self.and(cx, is, c)?;
                 err = self.or(cx, err, hit)?;
             }
             return Ok(err);
         }
-        let xf = cmp_fields(t, x).expect("a clash inside a value with fields");
+        let xf = cmp_fields(&self.order, t, x).expect("a clash inside a value with fields");
         // a variant record's member has the field set TLC compares values under only when
         // its shape is the probe's
-        let (mut reached, mf) = match (t, rec_parts(m)) {
+        let (mut reached, mf) = match (t, rec_parts(&self.order, m)) {
             (Ty::Var { .. }, Some((shape, mf))) => {
-                let names = CV::set(xf.iter().map(|(k, ..)| k.clone()).collect());
+                let names = CV::set(
+                    &self.order.tracker,
+                    xf.iter().map(|(k, ..)| k.clone()).collect(),
+                );
                 let same = self.eq(cx, &shape, &V::C(names))?;
-                (same, mf.into_iter().map(|(n, v)| (CV::Str(n), v)).collect())
+                (
+                    same,
+                    mf.into_iter()
+                        .map(|(n, v)| (self.order.string(n), v))
+                        .collect(),
+                )
             }
             _ => (
                 V::C(CV::Bool(true)),
-                graph(m).ok_or_else(|| format!("a member of {t:?} without fields: {m:?}"))?,
+                graph(&self.order, m)
+                    .ok_or_else(|| format!("a member of {t:?} without fields: {m:?}"))?,
             ),
         };
         let mut err = V::C(CV::Bool(false));
@@ -1840,12 +1864,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let Some((_, mv)) = mf.iter().find(|(j, _)| j == k) else {
                 return Err(format!("field {k} missing from a member of {t:?}").into());
             };
-            if clashes(ft, xv) {
+            if clashes(&self.order, ft, xv) {
                 let c = self.tlc_clash(cx, ft, xv, mv)?;
                 let hit = self.and(cx, reached.clone(), c)?;
                 err = self.or(cx, err, hit)?;
                 // a field that surely clashes equals no member's, so TLC compares no further
-                if surely_clashes(ft, xv) {
+                if surely_clashes(&self.order, ft, xv) {
                     return Ok(err);
                 }
             }
@@ -1993,22 +2017,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 /// Whether comparing `x` with some value of type `t` stops TLC: a value of a kind ([`Top`])
 /// refuses to compare with the type's, or such a value inside a record or tuple whose fields
 /// are the type's, or a set of one class of scalar against sets of another
-pub(super) fn clashes(t: &Ty, x: &V) -> bool {
-    clash_in(t, x, false)
+pub(super) fn clashes(order: &TlcOrder, t: &Ty, x: &V) -> bool {
+    clash_in(order, t, x, false)
 }
 
 /// Whether comparing `x` with every value of type `t` stops TLC, whatever record a variant
 /// record among its parts holds, so `x` equals none of them
-pub(super) fn surely_clashes(t: &Ty, x: &V) -> bool {
-    clash_in(t, x, true)
+pub(super) fn surely_clashes(order: &TlcOrder, t: &Ty, x: &V) -> bool {
+    clash_in(order, t, x, true)
 }
 
 /// `clashes` when `all` is false, else `surely_clashes`: a value only the run picks clashes
 /// in some or in every value it may hold
-fn clash_in(t: &Ty, x: &V, all: bool) -> bool {
+fn clash_in(order: &TlcOrder, t: &Ty, x: &V, all: bool) -> bool {
     let x = untagged(x);
-    if let Some((_, views)) = alternatives(x) {
-        let mut each = views.iter().map(|(_, v)| clash_in(t, v, all));
+    if let Some((_, views)) = alternatives(order, x) {
+        let mut each = views.iter().map(|(_, v)| clash_in(order, t, v, all));
         return if all {
             each.all(|c| c)
         } else {
@@ -2025,7 +2049,8 @@ fn clash_in(t: &Ty, x: &V, all: bool) -> bool {
         return !all;
     }
     <Gen>::class_clash(t, x)
-        || cmp_fields(t, x).is_some_and(|xf| xf.iter().any(|(_, v, ft)| clash_in(ft, v, all)))
+        || cmp_fields(order, t, x)
+            .is_some_and(|xf| xf.iter().any(|(_, v, ft)| clash_in(order, ft, v, all)))
 }
 
 /// Whether `x` is a set of values of one class and `t` a set of values of another: TLC
@@ -2086,7 +2111,7 @@ fn consts_of(x: &V) -> Option<Vec<CV>> {
                     })
                     .collect();
             }
-            let CV::Set(all) = CV::set(combos.into_iter().map(CV::set).collect()) else {
+            let CV::Set(all) = CV::listed(combos.into_iter().map(CV::listed).collect()) else {
                 unreachable!()
             };
             all
@@ -2148,7 +2173,7 @@ fn set_kind(x: &V) -> Option<Top> {
 /// knows: the runtime value that picks the choice, and each choice as (the constant that
 /// picks it, the value it then is). An enum's choices are its values; a variant record's are
 /// its field sets, with the record of those fields, and the model values it may be instead
-fn alternatives(x: &V) -> Option<(V, Vec<(CV, V)>)> {
+fn alternatives(order: &TlcOrder, x: &V) -> Option<(V, Vec<(CV, V)>)> {
     if let V::E(u, _) = x {
         // an enum of scalars clashes as one kind, which `top` reads off it
         if u.list
@@ -2172,13 +2197,13 @@ fn alternatives(x: &V) -> Option<(V, Vec<(CV, V)>)> {
         let names = sh.elems().ok()?;
         let view: Vec<(String, V)> = fs
             .iter()
-            .filter(|(n, _)| names.contains(&CV::Str(n.clone())))
+            .filter(|(n, _)| names.iter().any(|k| matches!(k, CV::Str(s) if s == n)))
             .cloned()
             .collect();
         if view.len() != names.len() {
             return None;
         }
-        out.push((sh.clone(), norm(V::Rec(view))));
+        out.push((sh.clone(), norm(order, V::Rec(view))));
     }
     Some((shape, out))
 }
@@ -2189,23 +2214,23 @@ type CmpField<'t> = (CV, V, &'t Ty);
 
 /// The fields of `x` in the order TLC compares them, with the type `t` gives each, when `x`
 /// is a record of one of `t`'s field sets or a tuple of `t`'s length
-fn cmp_fields<'t>(t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
-    let xf: Vec<(CV, V)> = match rec_parts(x) {
-        Some((V::C(_), fs)) => fs.into_iter().map(|(n, v)| (CV::Str(n), v)).collect(),
+fn cmp_fields<'t>(order: &TlcOrder, t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
+    let xf: Vec<(CV, V)> = match rec_parts(order, x) {
+        Some((V::C(_), fs)) => fs.into_iter().map(|(n, v)| (order.string(n), v)).collect(),
         Some(_) => return None,
-        None => graph(x)?,
+        None => graph(order, x)?,
     };
     let fts = match t {
         Ty::Rec(fs) => (fs.len() == xf.len()
             && fs
                 .iter()
                 .zip(&xf)
-                .all(|((n, _), (k, _))| *k == CV::Str(n.clone())))
+                .all(|((n, _), (k, _))| *k == order.string(n.clone())))
         .then(|| fs.iter().map(|(_, t)| t).collect())?,
         Ty::Fun(kv) => (kv.len() == xf.len() && kv.iter().zip(&xf).all(|((j, _), (k, _))| j == k))
             .then(|| kv.iter().map(|(_, t)| t).collect())?,
         Ty::Var { shapes, fields } => {
-            let names = CV::set(xf.iter().map(|(k, _)| k.clone()).collect());
+            let names = CV::listed(xf.iter().map(|(k, _)| k.clone()).collect());
             if !shapes.list.contains(&names) {
                 return None;
             }
@@ -2213,7 +2238,7 @@ fn cmp_fields<'t>(t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
                 .map(|(k, _)| {
                     fields
                         .iter()
-                        .find(|(n, _)| CV::Str(n.clone()) == *k)
+                        .find(|(n, _)| order.string(n.clone()) == *k)
                         .map(|(_, t)| t)
                 })
                 .collect::<Option<Vec<_>>>()?
@@ -2250,6 +2275,6 @@ fn top_of_all<'c>(mut xs: impl Iterator<Item = &'c CV>) -> Option<Top> {
 
 /// The kind of a check that fails where a sparse set outgrows the member slots it is built
 /// with, which no wider layout flag holds
-fn sp_overflow() -> Kind {
-    overflow(Why::SetCap, "set", "members up to its capacity")
+fn sp_overflow(sites: &Sites) -> Kind {
+    sites.overflow(Why::SetCap, "set", "members up to its capacity")
 }

@@ -27,42 +27,17 @@ enum Helper {
 /// The helpers one model's code calls: what its staging recorded, owned by the model so a
 /// later generation that fails cannot take them from it
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct Helpers(BTreeSet<Helper>);
+pub struct Helpers(RefCell<BTreeSet<Helper>>);
 
-thread_local! {
-    /// The helpers the staging or emission running on this thread calls
-    static USED: RefCell<BTreeSet<Helper>> = const { RefCell::new(BTreeSet::new()) };
-}
+impl Helpers {
+    fn need(&self, h: Helper) {
+        self.0.borrow_mut().insert(h);
+    }
 
-fn need(h: Helper) {
-    USED.with(|u| {
-        u.borrow_mut().insert(h);
-    });
-}
-
-/// Starts a staging with no helpers used
-pub fn reset() {
-    USED.with(|u| u.borrow_mut().clear());
-}
-
-/// The helpers the staging that just ran used, for its model to own
-pub fn take() -> Helpers {
-    Helpers(USED.with(|u| std::mem::take(&mut *u.borrow_mut())))
-}
-
-/// Runs `f`, the emission of a model whose staging used `staged`, with those helpers as the
-/// ones in use, so `names` and `source` inside it list them and the ones `f` adds
-pub fn emitting<T>(staged: &Helpers, f: impl FnOnce() -> T) -> T {
-    let was = USED.with(|u| u.replace(staged.0.clone()));
-    let r = f();
-    USED.with(|u| u.replace(was));
-    r
-}
-
-/// The names of the helpers in use, for a module that imports them
-pub fn names() -> Vec<String> {
-    USED.with(|u| {
-        u.borrow()
+    /// The names of the helpers in use, for a module that imports them
+    pub fn names(&self) -> Vec<String> {
+        self.0
+            .borrow()
             .iter()
             .flat_map(|h| match *h {
                 Helper::Ops(n) => ["and", "or", "not", "shl", "shr"]
@@ -72,21 +47,19 @@ pub fn names() -> Vec<String> {
                 Helper::Conv { from, to } => vec![format!("w{from}_to{to}")],
             })
             .collect()
-    })
-}
+    }
 
-/// The Rust source of the helpers in use
-pub fn source() -> String {
-    let mut o = String::new();
-    USED.with(|u| {
-        for h in u.borrow().iter() {
+    /// The Rust source of the helpers in use
+    pub fn source(&self) -> String {
+        let mut o = String::new();
+        for h in self.0.borrow().iter() {
             match *h {
                 Helper::Ops(n) => ops(n, &mut o),
                 Helper::Conv { from, to } => conv(from, to, &mut o),
             }
         }
-    });
-    o
+        o
+    }
 }
 
 /// Word `i` of carrier `x` of `n` words, as a u64
@@ -110,7 +83,7 @@ fn from_words(n: u32, ws: &[String]) -> String {
 }
 
 fn ops(n: u32, o: &mut String) {
-    let t = Word { n }.ty();
+    let t = carrier(n);
     let each = |f: &dyn Fn(u32) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
     writeln!(
         o,
@@ -172,7 +145,7 @@ fn ops(n: u32, o: &mut String) {
 }
 
 fn conv(from: u32, to: u32, o: &mut String) {
-    let (ft, tt) = (Word { n: from }.ty(), Word { n: to }.ty());
+    let (ft, tt) = (carrier(from), carrier(to));
     let ws: Vec<String> = (0..to).map(|i| word_of(from, "x", i)).collect();
     writeln!(
         o,
@@ -182,31 +155,46 @@ fn conv(from: u32, to: u32, o: &mut String) {
     .unwrap();
 }
 
+fn carrier(n: u32) -> super::BindTy {
+    match n {
+        1 => super::BindTy::U64,
+        2 => super::BindTy::Int(Int::U128),
+        n => super::BindTy::Words(n as usize),
+    }
+}
+
 /// The Rust value a packed sequence lives in: `n` 64-bit words, as a u64 for one, a u128
 /// for two, and a `[u64; n]` past that
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Word {
+pub struct Word<'a> {
+    helpers: &'a Helpers,
     n: u32,
 }
 
-impl Word {
+impl<'a> Word<'a> {
     /// The carrier of a value of type `t`: only a sequence spans more than one word
-    pub fn of(t: &Ty) -> Word {
-        let n = match t {
+    pub fn of(helpers: &'a Helpers, t: &Ty) -> Self {
+        Word {
+            helpers,
+            n: Self::width(t),
+        }
+    }
+
+    pub fn width(t: &Ty) -> u32 {
+        match t {
             Ty::Seq { .. } => t.width().map_or(1, |w| w.div_ceil(64).max(1)),
             _ => 1,
-        };
-        Word { n }
+        }
     }
 
     fn big(self) -> bool {
         self.n > 2
     }
 
-    pub(super) fn helper(n: u32, op: Wide) -> String {
+    pub(super) fn helper(helpers: &Helpers, n: u32, op: Wide) -> String {
         let suffix = match op {
             Wide::Convert(to) => {
-                need(Helper::Conv { from: n, to });
+                helpers.need(Helper::Conv { from: n, to });
                 return format!("w{n}_to{to}");
             }
             Wide::And => "and",
@@ -215,7 +203,7 @@ impl Word {
             Wide::Shl => "shl",
             Wide::Shr => "shr",
         };
-        need(Helper::Ops(n));
+        helpers.need(Helper::Ops(n));
         format!("w{n}_{suffix}")
     }
 
@@ -226,11 +214,7 @@ impl Word {
 
     /// The binding type of this carrier
     pub fn ty(self) -> super::BindTy {
-        match self.n {
-            1 => super::BindTy::U64,
-            2 => super::BindTy::Int(Int::U128),
-            n => super::BindTy::Words(n as usize),
-        }
+        carrier(self.n)
     }
 
     /// Zero in this carrier
@@ -312,7 +296,7 @@ impl Word {
     /// The bits set in both operands
     pub fn and(self, a: &Root, b: &Root) -> Root {
         if self.big() {
-            a.wide(self.n, Wide::And, Some(b))
+            a.wide(self.helpers, self.n, Wide::And, Some(b))
         } else {
             a.binary(BinOp::BitAnd, b)
         }
@@ -320,7 +304,7 @@ impl Word {
     /// The bits set in either operand
     pub fn or(self, a: &Root, b: &Root) -> Root {
         if self.big() {
-            a.wide(self.n, Wide::Or, Some(b))
+            a.wide(self.helpers, self.n, Wide::Or, Some(b))
         } else {
             a.binary(BinOp::BitOr, b)
         }
@@ -328,7 +312,7 @@ impl Word {
     /// The complement across the entire carrier
     pub fn not(self, e: &Root) -> Root {
         if self.big() {
-            e.wide(self.n, Wide::Not, None)
+            e.wide(self.helpers, self.n, Wide::Not, None)
         } else {
             e.not()
         }
@@ -364,7 +348,7 @@ impl Word {
     /// and u128 and give zero for wider carriers
     pub fn shl_dyn(self, e: &Root, s: &Root) -> Root {
         if self.big() {
-            e.wide(self.n, Wide::Shl, Some(s))
+            e.wide(self.helpers, self.n, Wide::Shl, Some(s))
         } else {
             e.wrapping_shl(s)
         }
@@ -372,7 +356,7 @@ impl Word {
     /// Shift right with the same count rules as `shl_dyn`
     pub fn shr_dyn(self, e: &Root, s: &Root) -> Root {
         if self.big() {
-            e.wide(self.n, Wide::Shr, Some(s))
+            e.wide(self.helpers, self.n, Wide::Shr, Some(s))
         } else {
             e.wrapping_shr(s)
         }
@@ -394,7 +378,7 @@ impl Word {
             (f, t) if f == t => e.clone(),
             (1, _) => to.up(e),
             (_, 1) => from.down(e),
-            (_, t) => e.wide(from.n, Wide::Convert(t), None),
+            (_, t) => e.wide(from.helpers, from.n, Wide::Convert(t), None),
         }
     }
 }
@@ -404,12 +388,12 @@ mod tests {
 
     #[test]
     fn helpers_spell_each_word_and_shift() {
-        reset();
-        let w = Word { n: 3 };
+        let helpers = &Helpers::default();
+        let w = Word { helpers, n: 3 };
         let x = Root::local(super::super::operand::Binding::Family);
         assert_eq!(w.shl(&x, 70), "w3_shl(it, 70)");
-        assert_eq!(Word::conv(Word { n: 2 }, w, &x), "w2_to3(it)");
-        let src = source();
+        assert_eq!(Word::conv(Word { helpers, n: 2 }, w, &x), "w2_to3(it)");
+        let src = helpers.source();
         assert!(
             src.contains("fn w3_and(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { [a[0] & b[0], a[1] & b[1], a[2] & b[2]] }"),
             "{src}"
@@ -432,8 +416,7 @@ mod tests {
             w.field(&x, 60, 8),
             "(((it[0 as usize] >> 60) | (it[1 as usize] << 4)) & 255)"
         );
-        assert!(names().contains(&"w3_shr".to_string()));
-        reset();
-        assert!(names().is_empty());
+        assert!(helpers.names().contains(&"w3_shr".to_string()));
+        assert!(Helpers::default().names().is_empty());
     }
 }

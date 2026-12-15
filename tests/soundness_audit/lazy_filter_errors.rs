@@ -854,3 +854,45 @@ Next == n = 0 /\ n' = 1 /\ Mem(<<n,1>>, C)
         }
     }
 }
+
+/// A sibling field update must preserve the delayed error on the projected field
+#[test]
+fn projected_filter_survives_calls_and_except() {
+    use crate::harness::counts;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (predicate, exit) in [
+        (r"{} \subseteq Wrap(Pass(Bad))", 0),
+        ("Cardinality(Wrap(Pass(Bad))) = 0", 10),
+    ] {
+        let module = format!(
+            r"---- MODULE M ----
+EXTENDS Integers, FiniteSets
+Pass(x) == x
+Wrap(x) == LET r == [keep |-> x, n |-> 0] IN [r EXCEPT !.n = @ + 1].keep
+Bad == {{p \in SUBSET {{1}} : 1 \div Cardinality(p) = 0}}
+ASSUME {predicate}
+====
+"
+        );
+        let (tla, cfg) = write_spec(dir.path(), "M", &module, "");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, report) = check(&tla, &cfg, backend, &[]);
+            if matches!(backend, "jit" | "rustc") {
+                // the compiled engines cannot place the deferred runtime check in an ASSUME
+                assert_eq!(code, Some(1), "{predicate} {backend}: {report}");
+                assert_eq!(report["result"], "stopped");
+                assert_eq!(report["error"]["kind"], "generation");
+                assert!(report["stats"].is_null() && report["trace"].is_null());
+                continue;
+            }
+            assert_eq!(code, Some(exit), "{predicate} {backend}: {report}");
+            if exit == 0 {
+                assert_eq!(counts(&report), (0, 0, 0));
+            } else {
+                assert_eq!(report["error"]["kind"], "assumption");
+                assert!(report["stats"].is_null());
+            }
+        }
+    }
+}

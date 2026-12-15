@@ -9,7 +9,7 @@
 //! element by element (a record's names before its values, a function's domain before
 //! its values), and tuples, records and functions against each other as functions. An
 //! untyped model value comes before any other value. Strings, record names and model
-//! values are ordered by when TLC interned each (`name_cmp`), so a record's fields are
+//! values are ordered by when TLC interned each, so a record's fields are
 //! stored, packed and printed in that order, and values of other different kinds, which
 //! TLC stops on comparing, keep a fixed order
 
@@ -23,7 +23,7 @@ use crate::stage::{Forms, TlcOrder, unknown_form};
 
 /// Immutable fields of a compiled record or a record from a completed run
 #[derive(Clone, Debug, Eq)]
-pub struct Record(Vec<(String, CV)>, Option<Box<[usize]>>);
+pub struct Record(Vec<(Name, CV)>, Option<Box<[usize]>>);
 
 // the observed print order belongs to this occurrence, never to record identity
 impl PartialEq for Record {
@@ -66,7 +66,7 @@ impl Record {
     }
 
     /// Keep the caller's order for a record already ordered by TLC
-    pub(crate) fn in_order(fs: Vec<(String, CV)>, mode: RecordMode<'_>) -> R<CV> {
+    pub(crate) fn in_order(fs: Vec<(Name, CV)>, mode: RecordMode<'_>) -> R<CV> {
         for (name, _) in &fs {
             if let Err(e) = Self::check_name(name) {
                 return match mode {
@@ -92,9 +92,9 @@ impl Record {
 
     /// Keep the order observed in a trace without assigning startup ranks
     /// to names created during the search
-    pub(crate) fn from_trace(fs: Vec<(String, CV)>) -> R<CV> {
+    pub(crate) fn from_trace(fs: Vec<(Name, CV)>) -> R<CV> {
         let mut fields: Vec<_> = fs.into_iter().enumerate().collect();
-        fields.sort_by(|(_, (a, _)), (_, (b, _))| name_cmp(a, b));
+        fields.sort_by(|(_, (a, _)), (_, (b, _))| a.cmp(b));
         let mut order = vec![0; fields.len()];
         let fs = fields
             .into_iter()
@@ -112,7 +112,7 @@ impl Record {
     }
 
     /// The fields as observed in replay, or in normalized order for other records
-    pub(crate) fn printed(&self) -> impl Iterator<Item = &(String, CV)> {
+    pub(crate) fn printed(&self) -> impl Iterator<Item = &(Name, CV)> {
         (0..self.len()).map(|i| &self.0[self.1.as_ref().map_or(i, |order| order[i])])
     }
 
@@ -121,7 +121,7 @@ impl Record {
     }
 
     /// RecordValue.takeExcept replaces values in place in a copy of the field array
-    pub(crate) fn with_values(&self, fields: Vec<(String, CV)>) -> R<Self> {
+    pub(crate) fn with_values(&self, fields: Vec<(Name, CV)>) -> R<Self> {
         if !self.iter().map(|p| &p.0).eq(fields.iter().map(|p| &p.0)) {
             return Err("an update that changes a record's field names".into());
         }
@@ -138,7 +138,7 @@ impl Record {
 }
 
 impl std::ops::Deref for Record {
-    type Target = [(String, CV)];
+    type Target = [(Name, CV)];
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -146,8 +146,8 @@ impl std::ops::Deref for Record {
 }
 
 impl<'a> IntoIterator for &'a Record {
-    type Item = &'a (String, CV);
-    type IntoIter = std::slice::Iter<'a, (String, CV)>;
+    type Item = &'a (Name, CV);
+    type IntoIter = std::slice::Iter<'a, (Name, CV)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -155,7 +155,7 @@ impl<'a> IntoIterator for &'a Record {
 }
 
 impl IntoIterator for Record {
-    type Item = (String, CV);
+    type Item = (Name, CV);
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -163,21 +163,112 @@ impl IntoIterator for Record {
     }
 }
 
+/// A constant name keeps the model order used by ordered collections
+#[derive(Clone)]
+pub struct Name {
+    text: String,
+    order: OrderTracker,
+}
+
+impl Name {
+    pub(crate) fn renamed(&self, text: String) -> Self {
+        Self::new(text, &self.order)
+    }
+    pub(crate) fn new(text: String, order: &OrderTracker) -> Self {
+        Self {
+            text,
+            order: order.clone(),
+        }
+    }
+
+    pub(crate) fn into_text(self) -> String {
+        self.text
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.text.fmt(f)
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.text.fmt(f)
+    }
+}
+
+impl std::hash::Hash for Name {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.text.hash(h);
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.order.domain_key() == other.order.domain_key() && self.text == other.text
+    }
+}
+
+impl Eq for Name {}
+
+impl PartialEq<str> for Name {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<String> for Name {
+    fn eq(&self, other: &String) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<Name> for String {
+    fn eq(&self, other: &Name) -> bool {
+        *self == other.text
+    }
+}
+
+impl PartialOrd for Name {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // unrelated generations can have opposite name orders. Their keys
+        // must never interleave, even when two names have identical text
+        self.order
+            .domain_key()
+            .cmp(&other.order.domain_key())
+            .then_with(|| self.order.ranks.cmp_names(&self.text, &other.text))
+    }
+}
+
 #[derive(Clone, Debug, Eq)]
 pub enum CV {
     Bool(bool),
     Int(i64),
-    Str(String),
-    /// A model value from the cfg
-    Model(String),
-    /// A sequence, or any function with domain 1..n
+    Str(Name),
+    /// a model value from the cfg
+    Model(Name),
+    /// a sequence, or any function with domain 1..n
     Tup(Vec<CV>),
     Rec(Record),
     /// An external record read while replaying a completed search, never packed
     ReplayRecord(Record),
     Fun(Vec<(CV, CV)>),
     Set(Vec<CV>),
-    Sym(Box<Sym>),
+    Sym(Description),
 }
 
 // record and function keys compare by value even when a decoder must keep their forms apart
@@ -273,7 +364,7 @@ pub enum Sym {
 
 pub use warpspec_value::{Fault, FaultClass, R, TlcException};
 
-pub use warpspec_sema::{MadeAt, NameOrder, model_type, name_cmp, sort_fields};
+pub use warpspec_sema::{MadeAt, model_type};
 pub use warpspec_value::{
     Clash, DEFAULT_MAX_SET_SIZE, EvalErrorKind, LISTED_SUBSET_BASE, MAX_LISTED, MAX_SUBSET_BASE,
     SetRep, Top, clash,
@@ -532,9 +623,9 @@ impl CV {
 
     /// The graph of a function TLC's `toTuple` takes, its values in index order: its domain
     /// is exactly 1..n
-    pub(crate) fn tuple_graph(&self) -> Option<Vec<CV>> {
+    pub(crate) fn tuple_graph(&self, ord: &TlcOrder) -> Option<Vec<CV>> {
         let g = self.graph()?;
-        let repr = FcnRepr::of_cv(self)?;
+        let repr = FcnRepr::of_cv(self, ord)?;
         FcnDomain::of_repr(g.iter().map(|(k, _)| k), repr)
             .tuple
             .then(|| tuple_order(g.iter().map(|(k, _)| k)).map(|i| g[i].1.clone()))
@@ -563,79 +654,82 @@ pub(crate) enum FcnRepr {
     DomainFcn,
 }
 
-thread_local! {
-    /// The forms a constant `<<>>` may stand for in the generation under way: the forms of
-    /// the empty functions it has folded or packed away (`Seen::untracked`)
-    static EMPTY_FORMS: Cell<Forms> = const { Cell::new(Forms::TUPLE) };
-    /// The form `<<>>` is taken as while `in_forms` evaluates one of them
-    static EMPTY_AS: Cell<Option<FcnRepr>> = const { Cell::new(None) };
-    /// Whether the evaluation under `in_forms` took the form of some `<<>>`
-    static EMPTY_READ: Cell<bool> = const { Cell::new(false) };
-    /// Whether any `FcnRepr::of_cv` call since the last `reset_empty_read` read `<<>>`
-    static ANY_EMPTY_READ: Cell<bool> = const { Cell::new(false) };
+/// Forms of folded empty functions observed during one staging pass
+#[derive(Debug)]
+pub(crate) struct EmptyForms {
+    forms: Cell<Forms>,
+    current: Cell<Option<FcnRepr>>,
+    read: Cell<bool>,
+    any_read: Cell<bool>,
 }
 
-/// Clears the pass-wide record of whether `FcnRepr::of_cv` inspected `<<>>`
-pub(crate) fn reset_empty_read() {
-    ANY_EMPTY_READ.with(|c| c.set(false));
-}
-
-/// Whether `FcnRepr::of_cv` has inspected `<<>>` since `reset_empty_read`
-pub(crate) fn empty_was_read() -> bool {
-    ANY_EMPTY_READ.with(Cell::get)
-}
-
-/// Sets the forms a constant `<<>>` may stand for, until the next call
-pub(crate) fn set_empty_forms(f: Forms) {
-    EMPTY_FORMS.with(|c| c.set(f));
-}
-
-/// `op` as TLC answers it whatever form each constant `<<>>` it reads stands for: evaluated
-/// once per form it may have (`set_empty_forms`), refused where TLC's answers differ, since a
-/// `TupleValue` and a `FcnRcdValue` take `toRcd()` apart only where they are empty. Nested
-/// calls take the form their caller chose
-pub(crate) fn in_forms<T: PartialEq>(op: impl Fn() -> R<T>) -> R<T> {
-    let forms = EMPTY_FORMS.with(Cell::get);
-    if forms.only_tuples() || EMPTY_AS.with(Cell::get).is_some() {
-        return op();
-    }
-    let run = |r: FcnRepr| {
-        EMPTY_AS.with(|c| c.set(Some(r)));
-        let out = op();
-        EMPTY_AS.with(|c| c.set(None));
-        out
-    };
-    EMPTY_READ.with(|c| c.set(false));
-    let first = run(FcnRepr::Tuple);
-    if !EMPTY_READ.with(Cell::get) {
-        return first;
-    }
-    let same = |a: &R<T>, b: &R<T>| match (a, b) {
-        (Ok(x), Ok(y)) => x == y,
-        (Err(x), Err(y)) => x == y || x.is_tlc_error() && y.is_tlc_error(),
-        _ => false,
-    };
-    for (f, r) in [
-        (Forms::LISTED, FcnRepr::DomainFcn),
-        (Forms::INTERVAL, FcnRepr::IntervalFcn),
-    ] {
-        if forms.union(f) == forms && !same(&first, &run(r)) {
-            return Err(unknown_form("in a constant").into());
+impl Default for EmptyForms {
+    fn default() -> Self {
+        Self {
+            forms: Cell::new(Forms::TUPLE),
+            current: Cell::default(),
+            read: Cell::default(),
+            any_read: Cell::default(),
         }
     }
-    first
+}
+
+impl EmptyForms {
+    pub(crate) fn was_read(&self) -> bool {
+        self.any_read.get()
+    }
+
+    pub(crate) fn set(&self, forms: Forms) {
+        self.forms.set(forms);
+    }
+
+    /// `op` as TLC answers it whatever form each constant `<<>>` it reads stands for: evaluated
+    /// once per form it may have, refused where TLC's answers differ, since a
+    /// `TupleValue` and a `FcnRcdValue` take `toRcd()` apart only where they are empty. Nested
+    /// calls take the form their caller chose
+    pub(crate) fn in_forms<T: PartialEq>(&self, op: impl Fn() -> R<T>) -> R<T> {
+        let forms = self.forms.get();
+        if forms.only_tuples() || self.current.get().is_some() {
+            return op();
+        }
+        let run = |r: FcnRepr| {
+            self.current.set(Some(r));
+            let out = op();
+            self.current.set(None);
+            out
+        };
+        self.read.set(false);
+        let first = run(FcnRepr::Tuple);
+        if !self.read.get() {
+            return first;
+        }
+        let same = |a: &R<T>, b: &R<T>| match (a, b) {
+            (Ok(x), Ok(y)) => x == y,
+            (Err(x), Err(y)) => x == y || x.is_tlc_error() && y.is_tlc_error(),
+            _ => false,
+        };
+        for (f, r) in [
+            (Forms::LISTED, FcnRepr::DomainFcn),
+            (Forms::INTERVAL, FcnRepr::IntervalFcn),
+        ] {
+            if forms.union(f) == forms && !same(&first, &run(r)) {
+                return Err(unknown_form("in a constant").into());
+            }
+        }
+        first
+    }
 }
 
 impl FcnRepr {
     /// TLC's representation of a canonical constant function; `None` for non-functions. A
     /// `<<>>` takes the form `in_forms` gives it
-    pub(crate) fn of_cv(c: &CV) -> Option<Self> {
+    pub(crate) fn of_cv(c: &CV, ord: &TlcOrder) -> Option<Self> {
         match c {
             CV::Rec(fs) | CV::ReplayRecord(fs) if !fs.is_empty() => Some(Self::Record),
             CV::Tup(xs) if xs.is_empty() => {
-                ANY_EMPTY_READ.with(|c| c.set(true));
-                Some(EMPTY_AS.with(Cell::get).map_or(Self::Tuple, |r| {
-                    EMPTY_READ.with(|c| c.set(true));
+                ord.empty.any_read.set(true);
+                Some(ord.empty.current.get().map_or(Self::Tuple, |r| {
+                    ord.empty.read.set(true);
                     r
                 }))
             }
@@ -700,8 +794,8 @@ impl FcnDomain {
         }
     }
 
-    pub(crate) fn of_cv(c: &CV) -> Option<FcnDomain> {
-        let repr = FcnRepr::of_cv(c)?;
+    pub(crate) fn of_cv(c: &CV, ord: &TlcOrder) -> Option<FcnDomain> {
+        let repr = FcnRepr::of_cv(c, ord)?;
         let g = c.graph()?;
         Some(Self::of_repr(g.iter().map(|(k, _)| k), repr))
     }
@@ -1094,12 +1188,23 @@ impl CV {
 
     /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
     /// `SUBSET b` form, the one `CV::powerset` gives it
-    pub fn set(xs: Vec<CV>) -> CV {
-        let s = CV::listed(xs);
-        match s.powerset_base() {
-            Some(b) if b.len() > LISTED_SUBSET_BASE => CV::Sym(Box::new(Sym::Subset(CV::Set(b)))),
-            _ => s,
+    pub fn set(tracker: &OrderTracker, xs: Vec<CV>) -> CV {
+        match Self::canonical_members(xs) {
+            Ok(list) => CV::Set(list),
+            Err(base) => tracker.describe(Sym::Subset(CV::Set(base))),
         }
+    }
+
+    /// Sorted members, or the base if the canonical representation is symbolic
+    pub(crate) fn canonical_members(xs: Vec<CV>) -> Result<Vec<CV>, Vec<CV>> {
+        let set = Self::listed(xs);
+        if let Some(base) = set.powerset_base()
+            && base.len() > LISTED_SUBSET_BASE
+        {
+            return Err(base);
+        }
+        let CV::Set(list) = set else { unreachable!() };
+        Ok(list)
     }
 
     /// The set of `xs`, listed whatever it is
@@ -1111,7 +1216,7 @@ impl CV {
 
     /// `SUBSET b`, listed when `b` is listed with at most `LISTED_SUBSET_BASE` elements and
     /// held as `SUBSET b` otherwise, so the two forms never hold the same value
-    pub fn powerset(b: CV) -> CV {
+    pub fn powerset(tracker: &OrderTracker, b: CV) -> CV {
         // a finite base held as a description, such as [a : {1}], is listed first, so equal
         // powersets share one base
         let b = match b {
@@ -1127,7 +1232,7 @@ impl CV {
         // normalizing {1, TRUE}, unlike a literal listed set {{}, {TRUE}, {1}, {TRUE, 1}}
         let small =
             matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE && !SortShape::of(&b).bad());
-        let sub = CV::Sym(Box::new(Sym::Subset(b)));
+        let sub = tracker.describe(Sym::Subset(b));
         if !small {
             return sub;
         }
@@ -1158,11 +1263,11 @@ impl CV {
     /// The union of two constant sets, kept described when either is infinite, in TLC's
     /// `SetCupValue` order (the first `Reducible` operand — `Set` or `Interval` — comes first,
     /// then the other; otherwise `a` then `b`)
-    pub fn cup(a: CV, b: CV) -> R<CV> {
+    pub fn cup(tracker: &OrderTracker, a: CV, b: CV) -> R<CV> {
         if let (Ok(x), Ok(y)) = (a.elems(), b.elems()) {
-            return Ok(CV::set(x.into_iter().chain(y).collect()));
+            return Ok(CV::set(tracker, x.into_iter().chain(y).collect()));
         }
-        CV::cup_described(a, b)
+        CV::cup_described(tracker, a, b)
     }
 
     /// `a \cup b` kept described, as TLC keeps a `SetCupValue` it builds lazily, which only
@@ -1219,19 +1324,25 @@ impl CV {
         Ok(())
     }
 
+    pub(crate) fn field_text(fs: &[(Name, CV)]) -> Vec<(String, CV)> {
+        fs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+    pub(crate) fn has_field_name(&self, name: &str) -> bool {
+        matches!(self, CV::Set(names) if names.iter().any(|x| matches!(x, CV::Str(s) if s == name)))
+    }
     /// A record read from input, before the compiler can normalize or intern it
-    pub fn try_rec(fs: Vec<(String, CV)>) -> R<CV> {
+    pub fn try_rec(fs: Vec<(Name, CV)>) -> R<CV> {
         Self::input_record(fs, RecordMode::Compile)
     }
 
     /// Finalizers replay interpreted inputs without building a packed model
-    pub(crate) fn input_record(mut fs: Vec<(String, CV)>, mode: RecordMode<'_>) -> R<CV> {
-        sort_fields(&mut fs);
+    pub(crate) fn input_record(mut fs: Vec<(Name, CV)>, mode: RecordMode<'_>) -> R<CV> {
+        fs.sort_by(|a, b| a.0.cmp(&b.0));
         Record::in_order(fs, mode)
     }
 
     /// Rebuild a record from known fields of a compiled shape or a built-in record
-    pub fn rec(fs: Vec<(String, CV)>) -> CV {
+    pub fn rec(fs: Vec<(Name, CV)>) -> CV {
         Self::try_rec(fs).expect("compiled record fields are TLC identifiers")
     }
 
@@ -1324,12 +1435,12 @@ impl CV {
     /// the empty function being the empty record. None for anything else
     pub(crate) fn record_fields(&self) -> Option<Vec<(String, CV)>> {
         let fs = match self {
-            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.to_vec(),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => CV::field_text(fs),
             CV::Tup(xs) if xs.is_empty() => Vec::new(),
             CV::Fun(kv) => kv
                 .iter()
                 .map(|(k, v)| match k {
-                    CV::Str(s) => Some((s.clone(), v.clone())),
+                    CV::Str(s) => Some((s.to_string(), v.clone())),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?,
@@ -1364,7 +1475,10 @@ impl CV {
                 .find(|(n, _)| n == f)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
-            CV::Fun(_) => self.apply(&CV::Str(f.to_owned())),
+            CV::Fun(kv) => kv
+                .iter()
+                .find_map(|(k, v)| matches!(k, CV::Str(n) if n == f).then(|| v.clone()))
+                .ok_or_else(|| eval_error(format!("\"{f}\" not in the domain of {self}"))),
             // TLC's error, as selecting a field is applying the record to its name
             _ => Err(eval_error(format!("field {f} of a non-record {self}"))),
         }
@@ -1374,10 +1488,11 @@ impl CV {
     pub fn elems(&self) -> R<Vec<CV>> {
         match self {
             CV::Set(xs) => Ok(xs.clone()),
-            CV::Sym(s) => match &**s {
+            CV::Sym(description) => match &**description {
                 // listed one at a time by `members`, in value order
                 Sym::FuncSet(..) | Sym::RecSet(_) | Sym::Product(_) => {
-                    let CV::Set(xs) = CV::set(self.members()?.collect()) else {
+                    let CV::Set(xs) = CV::set(&description.tracker, self.members()?.collect())
+                    else {
                         unreachable!()
                     };
                     Ok(xs)
@@ -1394,6 +1509,7 @@ impl CV {
                     let mut out = Vec::new();
                     for m in 0u64..(1 << base.len()) {
                         out.push(CV::set(
+                            &description.tracker,
                             base.iter()
                                 .enumerate()
                                 .filter(|(i, _)| m >> i & 1 == 1)
@@ -1620,12 +1736,15 @@ impl CV {
             }
             Sym::RecSet(fs) => {
                 let mut fs = fs.clone();
-                sort_fields(&mut fs);
+                s.tracker.ranks.sort_fields(&mut fs);
                 let mut parts = Vec::new();
                 for (_, s) in &fs {
                     parts.push(s.elems()?);
                 }
-                let names: Vec<String> = fs.into_iter().map(|(n, _)| n).collect();
+                let names: Vec<Name> = fs
+                    .into_iter()
+                    .map(|(n, _)| Name::new(n, &s.tracker))
+                    .collect();
                 Box::new(
                     Choices::new(parts)
                         .map(move |vs| CV::rec(names.iter().cloned().zip(vs).collect())),
@@ -1939,14 +2058,14 @@ impl CV {
     /// Membership in a constant set, symbolic or listed, as TLC tests it: `ord` is the order
     /// it compares a record's fields in
     pub fn member(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
-        in_forms(|| self.member_as(s, ord))
+        ord.empty.in_forms(|| self.member_as(s, ord))
     }
 
     /// Membership in a constant set as a quiet test (`holds`) sees it, where the caller
     /// raises TLC's errors apart: a listed set is searched without the comparisons that may
     /// stop TLC, and a described set is tested as `member` tests it
     pub fn holds_in(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
-        in_forms(|| match s {
+        ord.empty.in_forms(|| match s {
             CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
             _ => self.member(s, ord),
         })
@@ -2029,7 +2148,7 @@ impl CV {
                 },
                 // TLC takes only a function on 1..n, stopping with a module error on any other
                 // and propagating each element's own membership error without wrapping
-                Sym::Seq(e) => match self.tuple_graph() {
+                Sym::Seq(e) => match self.tuple_graph(ord) {
                     Some(xs) => {
                         for x in xs {
                             if !x.member(e, ord)? {
@@ -2044,7 +2163,7 @@ impl CV {
                     let Some(g) = self.graph() else {
                         return self.outside_fn_set();
                     };
-                    let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
+                    let dom = CV::set(&ord.tracker, g.iter().map(|(k, _)| k.clone()).collect());
                     if !fn_domain_eq(&dom, d, ord).map_err(demote_module_err)? {
                         return Ok(false);
                     }
@@ -2129,12 +2248,12 @@ impl CV {
                     }
                 }
                 // TLC takes only a function whose `toRcd()` succeeds, stopping on any other
-                Sym::RecSet(fs) => match (self.graph(), FcnDomain::of_cv(self)) {
+                Sym::RecSet(fs) => match (self.graph(), FcnDomain::of_cv(self, ord)) {
                     (Some(g), Some(dom)) if dom.record => {
                         let rf: Vec<(String, CV)> = g
                             .into_iter()
                             .filter_map(|(k, v)| match k {
-                                CV::Str(n) => Some((n, v)),
+                                CV::Str(n) => Some((n.into_text(), v)),
                                 _ => None,
                             })
                             .collect();
@@ -2201,13 +2320,13 @@ impl CV {
                     let Some(g) = self.graph() else {
                         return Ok(false);
                     };
-                    let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
-                    let range = CV::set(g.iter().map(|(_, v)| v.clone()).collect());
+                    let dom = CV::set(&ord.tracker, g.iter().map(|(k, _)| k.clone()).collect());
+                    let range = CV::set(&ord.tracker, g.iter().map(|(_, v)| v.clone()).collect());
                     Ok(set_eq(&dom, b)? && set_eq(&range, b)?)
                 }
                 // TLC takes a tuple, finds any other function on integers outside, and stops
                 // on any other value
-                Sym::Product(ss) => match (self.tuple_graph(), self.graph()) {
+                Sym::Product(ss) => match (self.tuple_graph(ord), self.graph()) {
                     (Some(xs), _) if xs.len() == ss.len() => {
                         for (x, s) in xs.iter().zip(ss) {
                             if !x.member(s, ord).map_err(demote_module_err)? {
@@ -2254,7 +2373,7 @@ pub(crate) fn flat_comparable(a: &CV, b: &CV) -> bool {
 /// Where that order is not known, a pair that stops TLC is taken to stop it wherever it is,
 /// so the order never hides an error
 pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> R<bool> {
-    in_forms(|| Ok(stops_eq(a, b, ord)))
+    ord.empty.in_forms(|| Ok(stops_eq(a, b, ord)))
 }
 
 /// `eq_stops` in the form of `<<>>` the caller chose
@@ -2295,8 +2414,8 @@ fn stops_eq(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
                 let ks: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let ls: Vec<&CV> = h.iter().map(|(l, _)| l).collect();
                 if ks != ls {
-                    let ra = FcnRepr::of_cv(a).unwrap_or(FcnRepr::DomainFcn);
-                    let rb = FcnRepr::of_cv(b).unwrap_or(FcnRepr::DomainFcn);
+                    let ra = FcnRepr::of_cv(a, ord).unwrap_or(FcnRepr::DomainFcn);
+                    let rb = FcnRepr::of_cv(b, ord).unwrap_or(FcnRepr::DomainFcn);
                     if domains_stop(&ks, ra, &ls, rb) {
                         return true;
                     }
@@ -2475,14 +2594,14 @@ impl Ord for CV {
         match (self, o) {
             (CV::Bool(a), CV::Bool(b)) => a.cmp(b),
             (CV::Int(a), CV::Int(b)) => a.cmp(b),
-            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => name_cmp(a, b),
+            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => a.cmp(b),
             (CV::Tup(a), CV::Tup(b)) | (CV::Set(a), CV::Set(b)) => {
                 a.len().cmp(&b.len()).then_with(|| a.cmp(b))
             }
             (CV::Rec(a), CV::Rec(b)) | (CV::ReplayRecord(a), CV::ReplayRecord(b)) => cmp_fun(
                 a.len(),
                 b.len(),
-                |i| name_cmp(&a[i].0, &b[i].0),
+                |i| a[i].0.cmp(&b[i].0),
                 |i| a[i].1.cmp(&b[i].1),
             ),
             (CV::Fun(a), CV::Fun(b)) => cmp_fun(
@@ -2518,18 +2637,37 @@ impl Ord for CV {
 /// The most members two finite sets of one size may have for their order to list them
 const MAX_ORDER_LIST: u128 = 1 << 16;
 
-thread_local! {
-    /// The first pair of sets compared whose order TLC decides but this order cannot
-    /// follow: two of one size too large to list, or one set held in two forms. The
-    /// generator refuses a model once this is set
-    pub static UNDECIDED_ORDER: RefCell<Option<String>> = const { RefCell::new(None) };
+/// Records a comparison which cannot follow TLC in this generation
+#[derive(Clone, Debug, Default)]
+pub struct OrderTracker {
+    /// Retries share a domain. Unscoped literal values use lexical order
+    pub(crate) domain: Option<std::rc::Rc<()>>,
+    pub(crate) ranks: warpspec_sema::TlcNameOrder,
+    pub(crate) pending: std::rc::Rc<RefCell<Option<String>>>,
 }
 
-/// Records that `a` and `b` were ordered without TLC's order, keeping the first pair
-fn undecided(a: &CV, b: &CV) {
-    UNDECIDED_ORDER.with(|u| {
-        let mut u = u.borrow_mut();
-        if u.is_none() {
+impl OrderTracker {
+    fn domain_key(&self) -> Option<*const ()> {
+        self.domain.as_ref().map(std::rc::Rc::as_ptr)
+    }
+
+    pub(crate) fn take(&self) -> Option<String> {
+        self.pending.take()
+    }
+
+    pub(crate) fn undecided(&self) -> bool {
+        self.pending.borrow().is_some()
+    }
+
+    pub(crate) fn describe(&self, value: Sym) -> CV {
+        CV::Sym(Description {
+            value: Box::new(value),
+            tracker: self.clone(),
+        })
+    }
+
+    fn record(&self, a: &CV, b: &CV) {
+        if !self.undecided() {
             let short = |v: &CV| {
                 let s = v.to_string();
                 match s.char_indices().nth(120) {
@@ -2537,9 +2675,48 @@ fn undecided(a: &CV, b: &CV) {
                     None => s,
                 }
             };
-            *u = Some(format!("{} and {}", short(a), short(b)));
+            self.pending
+                .replace(Some(format!("{} and {}", short(a), short(b))));
         }
-    });
+    }
+}
+
+/// A described set carries the comparison sink even inside an ordered collection
+#[derive(Clone)]
+pub struct Description {
+    value: Box<Sym>,
+    pub(crate) tracker: OrderTracker,
+}
+
+impl std::ops::Deref for Description {
+    type Target = Sym;
+    fn deref(&self) -> &Sym {
+        &self.value
+    }
+}
+
+impl AsRef<Sym> for Description {
+    fn as_ref(&self) -> &Sym {
+        self
+    }
+}
+
+impl fmt::Debug for Description {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value.fmt(f)
+    }
+}
+
+impl PartialEq for Description {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+impl Eq for Description {}
+impl std::hash::Hash for Description {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
+    }
 }
 
 /// The members of a finite set of `n` members in order, when few enough to list
@@ -2555,7 +2732,7 @@ fn listing(s: &CV, n: u128) -> Option<Vec<CV>> {
 /// member in order. The order is total on the key (size, listed before unlisted, members,
 /// form), so sorting stays consistent; where that key departs from TLC, between sets of
 /// one size that cannot both be listed or one set held in two forms, the pair is recorded
-/// in `UNDECIDED_ORDER`
+/// by the comparison tracker
 fn cmp_sets(a: &CV, b: &CV) -> Ordering {
     let (x, y) = (a.count().unwrap(), b.count().unwrap());
     x.cmp(&y).then_with(|| {
@@ -2579,7 +2756,12 @@ fn cmp_sets(a: &CV, b: &CV) -> Ordering {
             (None, None) => (Ordering::Equal, false),
         };
         if !decided {
-            undecided(a, b);
+            // two listed sets compare directly in CV::cmp
+            for value in [a, b] {
+                if let CV::Sym(description) = value {
+                    description.tracker.record(a, b);
+                }
+            }
         }
         o.then_with(form)
     })
@@ -2755,7 +2937,7 @@ pub struct IntRoom {
     pub slack: i64,
     /// Whether members past `span` still widen the universe: a finite set Next builds from
     /// other values, as `s' = {x + 100}` lists, widens it, but a universe that creeps on past
-    /// `span` from its own members is held to `span` (see `stage::PAST_ROOM`)
+    /// `span` from its own members is held to `span` (see `ctx::Feedback::past_room`)
     pub open: bool,
 }
 
@@ -2766,7 +2948,7 @@ pub struct Univ {
     pub list: Vec<CV>,
     pub idx: BTreeMap<CV, usize>,
     /// For a universe inferred from Init rather than declared by TypeOK, the name that
-    /// a request to widen it is filed under (see `stage::WIDEN`)
+    /// a request to widen it is filed under (see `ctx::Feedback::widen`)
     pub tag: Option<String>,
     /// For an inferred universe, the integers a member listed from a runtime value's possible
     /// values may hold for it to widen the universe (see `stage::want_listed`)
@@ -2780,24 +2962,19 @@ pub struct Univ {
     digest: std::cell::OnceCell<(u64, u64)>,
 }
 
-thread_local! {
-    /// Whether `Univ`'s Debug renders the digest of its members rather than the members
-    static UNIV_DIGESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+/// Compact cycle keys for values containing repeated universes
+pub(crate) struct DigestFmt<'a, T: ?Sized>(pub(crate) &'a T);
 
-/// Runs `f` with every universe rendered by Debug as a digest of its members: a key of
-/// values that hold enums of a large universe, as a ledger of records does, then stays
-/// short, and equal universes still render alike
-pub fn with_univ_digests<T>(f: impl FnOnce() -> T) -> T {
-    let was = UNIV_DIGESTS.replace(true);
-    let r = f();
-    UNIV_DIGESTS.set(was);
-    r
+impl<T: fmt::Debug + ?Sized> fmt::Display for DigestFmt<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // derived Debug passes the minus flag to nested fields, including each universe
+        write!(f, "{:-?}", self.0)
+    }
 }
 
 impl fmt::Debug for Univ {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if UNIV_DIGESTS.get() {
+        if f.sign_minus() {
             let (a, b) = self.digest.get_or_init(|| {
                 use std::hash::{Hash, Hasher};
                 // two hashers seeded apart
@@ -3105,7 +3282,6 @@ mod tests {
             "a_1".to_string(),
         ];
         let ord = TlcOrder::new(names.clone());
-        let _guard = ord.install();
         let interner = warpspec_sema::Interner::with_order(names);
         let budget = warpspec_value::Budget::OUTSIDE_EVAL;
 
@@ -3131,20 +3307,24 @@ mod tests {
         );
         assert_eq!(crate::layout::value(&function).to_tla(), text);
 
-        // strings and records sort by UniqueString intern order (z before a)
-        let cv_set = CV::set(vec![CV::Str("a".into()), CV::Str("z".into())]);
+        // Strings and records sort by UniqueString intern order (z before a).
+        let cv_set = CV::set(
+            &Default::default(),
+            vec![ord.string("a".into()), ord.string("z".into())],
+        );
         let val_set = cv_set.to_value(&interner, budget).unwrap();
         assert_eq!(val_set.to_string(), "{\"z\", \"a\"}");
 
-        let cv_rec = CV::rec(vec![("a".into(), CV::Int(1)), ("z".into(), CV::Int(2))]);
+        let cv_rec = ord.record(vec![("a".into(), CV::Int(1)), ("z".into(), CV::Int(2))]);
         let val_rec = cv_rec.to_value(&interner, budget).unwrap();
         assert_eq!(val_rec.to_string(), "[z |-> 2, a |-> 1]");
 
         // Lazy SUBSET and FunSet membership agree between CV and warpspec_value::Value.
-        let base = CV::set(vec![CV::Int(1), CV::Int(2)]);
-        let subset = CV::Sym(Box::new(Sym::Subset(base.clone())));
-        let fset = CV::Sym(Box::new(Sym::FuncSet(base.clone(), base.clone())));
-        let sub_member = CV::set(vec![CV::Int(2)]);
+        let base = CV::set(&Default::default(), vec![CV::Int(1), CV::Int(2)]);
+        let subset = crate::cv::OrderTracker::default().describe(Sym::Subset(base.clone()));
+        let fset =
+            crate::cv::OrderTracker::default().describe(Sym::FuncSet(base.clone(), base.clone()));
+        let sub_member = CV::set(&Default::default(), vec![CV::Int(2)]);
         let fcn_member = CV::Tup(vec![CV::Int(2), CV::Int(1)]);
 
         assert_eq!(
@@ -3167,8 +3347,8 @@ mod tests {
         );
 
         // Untyped vs typed model value comparison agrees with warpspec-value.
-        let untyped = CV::Model("m1".into());
-        let typed = CV::Model("a_1".into());
+        let untyped = CV::Model(ord.name("m1".into()));
+        let typed = CV::Model(ord.name("a_1".into()));
         let int1 = CV::Int(1);
         assert!(
             !warpspec_value::eq(
@@ -3214,10 +3394,10 @@ mod tests {
     #[test]
     fn record_equals_checks_to_rcd_directionally() {
         let ord = TlcOrder::default();
-        let rec = CV::rec(vec![("a".into(), CV::Int(0))]);
+        let rec = ord.record(vec![("a".into(), CV::Int(0))]);
         let tup2 = CV::Tup(vec![CV::Int(0), CV::Int(1)]);
         let empty = CV::Tup(vec![]);
-        let a = CV::Str("a".into());
+        let a = ord.string("a".into());
 
         // RecordValue.equals calls rhs.toRcd() before checking lengths
         assert!(eq_stops(&rec, &tup2, &ord).unwrap());
@@ -3236,10 +3416,10 @@ mod tests {
             FcnRepr::Record
         ));
 
-        let rec_set = CV::Sym(Box::new(Sym::RecSet(vec![(
+        let rec_set = crate::cv::OrderTracker::default().describe(Sym::RecSet(vec![(
             "a".into(),
-            CV::set(vec![CV::Int(0)]),
-        )])));
+            CV::set(&Default::default(), vec![CV::Int(0)]),
+        )]));
         assert!(!empty.member(&rec_set, &ord).unwrap());
         assert!(tup2.member(&rec_set, &ord).is_err());
     }
@@ -3248,10 +3428,10 @@ mod tests {
     /// for a singleton codomain and none for an empty one (TLC 2026.11.28)
     #[test]
     fn seq_is_never_empty() {
-        let sym = |s: Sym| CV::Sym(Box::new(s));
-        let seq = |xs: Vec<CV>| sym(Sym::Seq(CV::set(xs)));
+        let sym = |s: Sym| crate::cv::OrderTracker::default().describe(s);
+        let seq = |xs: Vec<CV>| sym(Sym::Seq(CV::set(&Default::default(), xs)));
         assert_eq!(seq(vec![]).tlc_is_empty(), Ok(false));
-        let onto = |d: CV, r: Vec<CV>| sym(Sym::FuncSet(d, CV::set(r)));
+        let onto = |d: CV, r: Vec<CV>| sym(Sym::FuncSet(d, CV::set(&Default::default(), r)));
         assert_eq!(onto(seq(vec![]), vec![CV::Int(0)]).tlc_size(), Ok(1));
         assert_eq!(onto(seq(vec![CV::Int(1)]), vec![]).tlc_size(), Ok(0));
         assert_eq!(onto(seq(vec![CV::Int(1)]), vec![]).tlc_is_empty(), Ok(true));

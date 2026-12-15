@@ -58,7 +58,7 @@ impl Function {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// `[x \in S |-> e]` for one bound over a set known only at run time, reusing the already
@@ -262,7 +262,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let (dom, _) = fun.listed()?;
         let same = self.eq(cx, dom, &V::C(CV::set(keys.to_vec())))?;
         if !matches!(same, V::C(CV::Bool(true))) {
-            let k = overflow(Why::EncodingLimit, "function", "its fixed domain");
+            let k = self
+                .round
+                .sites
+                .overflow(Why::EncodingLimit, "function", "its fixed domain");
             self.check(cx, bv(&same)?, k);
         }
         let mut g = Vec::new();
@@ -276,7 +279,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             };
             g.push((k.clone(), v));
         }
-        regraph(like, g)
+        regraph(&self.order, like, g)
     }
 
     /// `f \in S` for a function over a runtime domain: a function set by its domain and

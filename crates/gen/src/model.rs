@@ -118,7 +118,7 @@ impl Pruned {
         sl.cx
             .checks
             .iter()
-            .any(|(_, k)| *k == stage::Kind::Truncated)
+            .any(|(_, k)| matches!(k, stage::Kind::Truncated(_)))
             || self.invs.iter().any(Invariant::may_fail)
             || self
                 .actions
@@ -149,9 +149,8 @@ pub struct InitPruned {
 }
 
 pub struct Model {
-    /// Orders names as TLC does for as long as the model is used, as it is emitted too
-    /// (`cv::NameOrder`)
-    pub names: cv::NameOrder,
+    /// Name ranks used to decode and emit this model
+    pub names: crate::stage::TlcOrder,
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
     /// The place in Init's order of each of `init`'s states: how many distinct states Init
@@ -866,7 +865,13 @@ pub(crate) fn bounded_seq_subset<'a>(
             })
             .collect();
     }
-    Ty::of_set(&CV::Sym(Box::new(cv::Sym::Subset(CV::set(all))))).map(Some)
+    Ty::of_set(
+        &g.order,
+        &g.order
+            .tracker
+            .describe(cv::Sym::Subset(CV::set(&g.order.tracker, all))),
+    )
+    .map(Some)
 }
 
 /// Types the value at each key of `v`, whose type `t` Init's functions on one domain gave, by
@@ -901,14 +906,16 @@ pub(crate) fn typed_by_key<'a>(
             continue;
         };
         let s = match *op {
-            "\\subseteq" => CV::Sym(Box::new(cv::Sym::Subset(s))),
+            "\\subseteq" => g.order.tracker.describe(cv::Sym::Subset(s)),
             _ => s,
         };
         // a set with no encoding of its own leaves the value to Init and Next, as for `v \in S`,
         // and so does a SUBSET infinite in its integers, whose fixed room would replace the
         // type Init's values and Next's stores give that key
-        let (Some((_, kt)), Ok(mut st)) = (kv.iter_mut().find(|(d, _)| *d == k), Ty::of_set(&s))
-        else {
+        let (Some((_, kt)), Ok(mut st)) = (
+            kv.iter_mut().find(|(d, _)| *d == k),
+            Ty::of_set(&g.order, &s),
+        ) else {
             continue;
         };
         if st.holds_open_sparse() {
@@ -1045,7 +1052,7 @@ pub(crate) fn bounded_rec_subset<'a>(
         _ => false,
     });
     if !listable {
-        let elem = Ty::of_set(&CV::Sym(rs.clone()))?;
+        let elem = Ty::of_set(&g.order, &CV::Sym(rs.clone()))?;
         let Ty::Rec(mut fs) = elem else {
             unreachable!("a record set types as a record")
         };
@@ -1070,13 +1077,15 @@ pub(crate) fn bounded_rec_subset<'a>(
             f.clone(),
             match bounds.get(f.as_str()) {
                 None => set.clone(),
-                Some((Some(lo), Some(hi))) => CV::set((*lo..=*hi).map(CV::Int).collect()),
+                Some((Some(lo), Some(hi))) => {
+                    CV::set(&g.order.tracker, (*lo..=*hi).map(CV::Int).collect())
+                }
                 Some(_) => unreachable!("every field is bounded on both sides"),
             },
         ));
     }
-    let base = CV::Sym(Box::new(cv::Sym::RecSet(listed)));
-    Ty::of_set(&CV::Sym(Box::new(cv::Sym::Subset(base)))).map(Some)
+    let base = g.order.tracker.describe(cv::Sym::RecSet(listed));
+    Ty::of_set(&g.order, &g.order.tracker.describe(cv::Sym::Subset(base))).map(Some)
 }
 
 /// The name `Ty::claimed` gives the leaf at `path`
@@ -1375,19 +1384,19 @@ pub(crate) fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> O
             .ev(&mut cx, env, r)
             .ok()
             .and_then(|x| g.const_cv(&x))
-            .map(|s| CV::Sym(Box::new(cv::Sym::Subset(s)))),
+            .map(|s| g.order.tracker.describe(cv::Sym::Subset(s))),
         Ast::Bin("=", l, r) if is_v(l) => g
             .ev(&mut cx, env, r)
             .ok()
             .and_then(|x| g.const_cv(&x))
-            .map(|x| CV::set(vec![x])),
+            .map(|x| CV::set(&g.order.tracker, vec![x])),
         Ast::Or(xs) => {
             let mut out = Vec::new();
             for x in xs {
                 // every disjunct must confine v, or the union is not a bound
                 out.extend(type_set(g, env, v, x)?.elems().ok()?);
             }
-            Some(CV::set(out))
+            Some(CV::set(&g.order.tracker, out))
         }
         _ => None,
     }

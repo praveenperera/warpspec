@@ -369,7 +369,7 @@ impl<'p> Machine<'p> {
         while let Some(id) = live.pending.pop() {
             match id {
                 Handle::Function(id) => {
-                    let f = &funs[id.0 as usize];
+                    let f = funs[id.0 as usize].entry();
                     live.values(&f.sets)?;
                     for update in &f.excepts {
                         live.values(&update.path)?;

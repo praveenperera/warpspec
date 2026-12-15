@@ -5,6 +5,7 @@
 //! tracks the frames it entered inside the expression it began at ([`Ctx`]) and reads any
 //! slot beyond them from the run's frames ([`Env`]), as [`Outer`] says
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use warpspec_sema::level::{Form, JavaOp, LevelHost, LevelWalk, Unfold, from_rank, reads_by_args};
@@ -36,23 +37,11 @@ pub(crate) struct Ctx<'p> {
 }
 
 struct Frame<'p> {
-    /// This frame's own number, unique for the thread, so a scope keeps one identity while a
+    /// This frame's own number, unique within the walk, so a scope keeps one identity while a
     /// frame freed and allocated again at its address never takes it
     id: u64,
     kind: Kind<'p>,
     up: Option<Rc<Frame<'p>>>,
-}
-
-thread_local! {
-    static NEXT_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-}
-
-fn next_frame() -> u64 {
-    NEXT_FRAME.with(|n| {
-        let id = n.get();
-        n.set(id + 1);
-        id
-    })
 }
 
 enum Kind<'p> {
@@ -76,11 +65,11 @@ impl<'p> Ctx<'p> {
         }
     }
 
-    fn push(&self, kind: Kind<'p>) -> Self {
+    fn push(&self, walk: &IrLevels<'p>, kind: Kind<'p>) -> Self {
         Ctx {
             env: self.env.clone(),
             frames: Some(Rc::new(Frame {
-                id: next_frame(),
+                id: walk.next_frame(),
                 kind,
                 up: self.frames.clone(),
             })),
@@ -88,8 +77,8 @@ impl<'p> Ctx<'p> {
         }
     }
 
-    fn bound(&self, n: usize) -> Self {
-        (0..n).fold(self.clone(), |c, _| c.push(Kind::Bound))
+    fn bound(&self, walk: &IrLevels<'p>, n: usize) -> Self {
+        (0..n).fold(self.clone(), |c, _| c.push(walk, Kind::Bound))
     }
 
     /// The identity of this scope: the frame the walk entered last and the run's frames
@@ -137,8 +126,8 @@ pub(crate) enum Key {
 }
 
 /// The interpreter's compiled operators, as the level rules read them
-#[derive(Clone, Copy)]
 pub(crate) struct IrLevels<'p> {
+    last_frame: Cell<u64>,
     pub(crate) ops: &'p [OpDef],
     pub(crate) outer: Outer,
 }
@@ -167,6 +156,24 @@ fn key(e: &Expr, scope: Scope) -> Key {
 }
 
 impl<'p> IrLevels<'p> {
+    fn new(ops: &'p [OpDef], outer: Outer) -> Self {
+        Self {
+            ops,
+            outer,
+            last_frame: Cell::new(0),
+        }
+    }
+
+    fn next_frame(&self) -> u64 {
+        let id = self
+            .last_frame
+            .get()
+            .checked_add(1)
+            .expect("level frame limit");
+        self.last_frame.set(id);
+        id
+    }
+
     fn least(&self, id: OpId) -> Level {
         from_rank(self.ops[id as usize].least_level)
     }
@@ -185,8 +192,10 @@ impl<'p> IrLevels<'p> {
         let top = Ctx::new(&None);
         let frames = match (sem, args) {
             _ if op.params.is_empty() => top,
-            (LevelSemantics::SanyLexical, Some((xs, c))) => top.push(Kind::Params(xs, c.clone())),
-            _ => top.push(Kind::Bound),
+            (LevelSemantics::SanyLexical, Some((xs, c))) => {
+                top.push(self, Kind::Params(xs, c.clone()))
+            }
+            _ => top.push(self, Kind::Bound),
         };
         Unfold {
             key: Key::Op(id),
@@ -214,8 +223,8 @@ impl<'p> IrLevels<'p> {
     ) -> Form<Node<'p>, Key> {
         let by_args = reads_by_args(sem, d.params.iter().map(|&a| a as usize), args.len());
         let frames = match sem {
-            LevelSemantics::SanyLexical => home.push(Kind::Params(args, c.clone())),
-            LevelSemantics::TlcBound => home.push(Kind::Bound),
+            LevelSemantics::SanyLexical => home.push(self, Kind::Params(args, c.clone())),
+            LevelSemantics::TlcBound => home.push(self, Kind::Bound),
         };
         Form::Use {
             least: Level::Constant,
@@ -258,7 +267,7 @@ impl<'p> IrLevels<'p> {
                     if d.params.is_empty() {
                         lazy(
                             &d.body,
-                            before.push(Kind::Let(g, before.clone())),
+                            before.push(self, Kind::Let(g, before.clone())),
                             before.scope(),
                         )
                     } else {
@@ -311,7 +320,7 @@ impl<'p> IrLevels<'p> {
                 },
                 Kind::Let(g, before) => {
                     let d = &g.defs[s.idx as usize];
-                    let home = before.push(Kind::Let(g, before.clone()));
+                    let home = before.push(self, Kind::Let(g, before.clone()));
                     self.let_call(d, home, before.scope(), args, c, sem)
                 }
             };
@@ -332,9 +341,9 @@ impl<'p> IrLevels<'p> {
                 let around = home.scope();
                 self.let_call(d, home, around, args, c, sem)
             }
-            Binding::Op(Closure::Lambda(l, e)) if self.outer == Outer::Bound => {
-                counted(Some(Node::Expr(&l.body, Ctx::new(e).push(Kind::Bound))))
-            }
+            Binding::Op(Closure::Lambda(l, e)) if self.outer == Outer::Bound => counted(Some(
+                Node::Expr(&l.body, Ctx::new(e).push(self, Kind::Bound)),
+            )),
             Binding::Op(Closure::Let(d, f)) if self.outer == Outer::Bound => {
                 let home = Ctx::new(&Some(f.clone()));
                 let around = home.scope();
@@ -365,7 +374,7 @@ impl<'p> LevelHost for IrLevels<'p> {
             Node::Expr(e, c) => (*e, c),
         };
         let at = |x: &'p Expr| Node::Expr(x, c.clone());
-        let under = |x: &'p Expr, n: usize| Node::Expr(x, c.bound(n));
+        let under = |x: &'p Expr, n: usize| Node::Expr(x, c.bound(self, n));
         match e {
             Expr::Lit(_) | Expr::EvalError(_) | Expr::Unsupported(_) => Form::Constant,
             Expr::Var(_) | Expr::Fresh(_) => Form::Variable,
@@ -400,7 +409,7 @@ impl<'p> LevelHost for IrLevels<'p> {
             Expr::Let(g, body) => match sem {
                 LevelSemantics::SanyLexical => Form::Let {
                     defs: Vec::new(),
-                    body: Node::Expr(body, c.push(Kind::Let(g, c.clone()))),
+                    body: Node::Expr(body, c.push(self, Kind::Let(g, c.clone()))),
                 },
                 // TLC walks each definition with the LET's names bound to constants
                 LevelSemantics::TlcBound => Form::Let {
@@ -443,13 +452,7 @@ impl<'p> LevelHost for IrLevels<'p> {
 
 /// Each operator's level under `sem`, its parameters constants
 pub(crate) fn op_levels(ops: &[OpDef], sem: LevelSemantics) -> Vec<Level> {
-    let mut w = LevelWalk::new(
-        IrLevels {
-            ops,
-            outer: Outer::Bound,
-        },
-        sem,
-    );
+    let mut w = LevelWalk::new(IrLevels::new(ops, Outer::Bound), sem);
     (0..ops.len())
         .map(|i| w.level(&Node::Op(i as OpId)))
         .collect()
@@ -463,7 +466,11 @@ pub(crate) fn expr_level<'p>(
     sem: LevelSemantics,
     outer: Outer,
 ) -> Level {
-    warpspec_sema::level::level_of(IrLevels { ops, outer }, &Node::Expr(e, Ctx::new(env)), sem)
+    warpspec_sema::level::level_of(
+        IrLevels::new(ops, outer),
+        &Node::Expr(e, Ctx::new(env)),
+        sem,
+    )
 }
 
 /// TLC's bound on the level of `e` (`getLevelBound`) in the run's frames `env`

@@ -623,12 +623,15 @@ pub(crate) fn spec_inits<'a>(
         }
         kept.push((a, env));
     }
-    Ok(conjoin_inits(kept))
+    Ok(conjoin_inits(&g.round.frames, kept))
 }
 
 /// The conjunction TLC builds from a SPECIFICATION's state predicates as its Init, or None
 /// when it has none
-pub(crate) fn conjoin_inits(mut kept: Vec<act::Scoped<'_>>) -> Option<act::Scoped<'_>> {
+pub(crate) fn conjoin_inits<'a>(
+    frames: &stage::Frames,
+    mut kept: Vec<act::Scoped<'a>>,
+) -> Option<act::Scoped<'a>> {
     match kept.len() {
         0 => None,
         1 => kept.pop(),
@@ -645,7 +648,7 @@ pub(crate) fn conjoin_inits(mut kept: Vec<act::Scoped<'_>>) -> Option<act::Scope
             for (k, (a, e)) in kept.into_iter().enumerate() {
                 // no TLA+ source can write the name, so it shadows nothing
                 let n = format!("(SPECIFICATION conjunct {k})");
-                env = stage::bind(&env, &n, Bind::Lazy(a, e, stage::LazyFrom::Action));
+                env = frames.bind(&env, &n, Bind::Lazy(a, e, stage::LazyFrom::Action));
                 names.push(Ast::Ident(n));
             }
             Some((Box::leak(Box::new(Ast::And(names))), env))
@@ -832,12 +835,12 @@ pub(crate) fn check_properties<'c>(
         // zero-argument conjunct it holds as a value other than TRUE
         let value = |m: &str| {
             if let Some(v) = held.get(m) {
-                return Some(cfg_cv(v));
+                return Some(cfg_cv(&g.order, v));
             }
             if g.java_methods.contains_key(m)
                 && let Some((_, v)) = cfg.constants.iter().find(|(c, _)| c == m)
             {
-                return Some(cfg_cv(v));
+                return Some(cfg_cv(&g.order, v));
             }
             // TLC computes each constant-level definition with no `<-` once, at startup, a
             // numeral or string too, and the walk reads that value
@@ -1700,8 +1703,8 @@ pub(crate) fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
 /// which skips the prints and writes: a caller that ran this generation to see the model
 /// learns it cannot stand for one that performs them. A run that stops before naming them
 /// leaves them unknown in the `--meta-out` record
-pub(crate) fn report_effects(io: Option<&const_eval::Io>) {
-    meta::effects(io.map_or(&[], |io| io.effects.as_slice()));
+pub(crate) fn report_effects(meta: &meta::MetaSink, io: Option<&const_eval::Io>) {
+    meta.effects(io.map_or(&[], |io| io.effects.as_slice()));
 }
 
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
@@ -1764,7 +1767,7 @@ pub(crate) fn refuse_unsortable_cfg_sets(g: &Gen, cfg: &cfg::Base) -> Result<()>
         }
     }
     for (n, v) in &cfg.constants {
-        if stops(&cfg_cv(v), &g.order) {
+        if stops(&cfg_cv(&g.order, v), &g.order) {
             bail!(
                 "the cfg's value of {n}, {v}, holds a set TLC cannot sort, which stops TLC at startup"
             );
@@ -1773,14 +1776,17 @@ pub(crate) fn refuse_unsortable_cfg_sets(g: &Gen, cfg: &cfg::Base) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn cfg_cv(v: &cfg::Value) -> CV {
+pub(crate) fn cfg_cv(order: &stage::TlcOrder, v: &cfg::Value) -> CV {
     match v {
         cfg::Value::Int(i) => CV::Int(i64::from(*i)),
-        cfg::Value::Str(s) => CV::Str(s.clone()),
+        cfg::Value::Str(s) => order.string(s.clone()),
         cfg::Value::Bool(b) => CV::Bool(*b),
-        cfg::Value::Model(s) => CV::Model(s.clone()),
-        cfg::Value::Set(xs) => CV::set(xs.iter().map(cfg_cv).collect()),
-        cfg::Value::Tuple(xs) => CV::Tup(xs.iter().map(cfg_cv).collect()),
+        cfg::Value::Model(s) => CV::Model(order.name(s.clone())),
+        cfg::Value::Set(xs) => CV::set(
+            &order.tracker,
+            xs.iter().map(|v| cfg_cv(order, v)).collect(),
+        ),
+        cfg::Value::Tuple(xs) => CV::Tup(xs.iter().map(|v| cfg_cv(order, v)).collect()),
     }
 }
 
@@ -2011,6 +2017,7 @@ pub(crate) fn new_gen<'a>(
     let substituted_copies = substituted_copies(modules, uses);
     Gen::new(
         stage::GenCore {
+            round: Default::default(),
             defs,
             action_unroll: stage::FAMILY_ELEMS,
             unrolled_members: std::cell::Cell::new(false),
@@ -2028,12 +2035,13 @@ pub(crate) fn new_gen<'a>(
             consts: cfg
                 .constants
                 .iter()
-                .map(|(n, v)| (n.clone(), cfg_cv(v)))
-                .chain(
-                    scoped_values
-                        .iter()
-                        .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
-                )
+                .map(|(n, v)| (n.clone(), cfg_cv(&order, v)))
+                .chain(scoped_values.iter().map(|s| {
+                    (
+                        cfg::value_name(&s.module, &s.name),
+                        cfg_cv(&order, &s.value),
+                    )
+                }))
                 .chain(tables.iter().cloned())
                 .collect(),
             subst: cfg.substitutions.iter().cloned().collect(),
@@ -2175,12 +2183,17 @@ pub(crate) fn new_option_gen<'a>(
         .constants
         .iter()
         .filter(|(n, _)| shared_consts.contains(n.as_str()))
-        .map(|(n, v)| (n.clone(), cfg_cv(v)))
+        .map(|(n, v)| (n.clone(), cfg_cv(&order, v)))
         .chain(
             scoped_values
                 .iter()
                 .filter(|s| has_module(&opt.modules, &s.module))
-                .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
+                .map(|s| {
+                    (
+                        cfg::value_name(&s.module, &s.name),
+                        cfg_cv(&order, &s.value),
+                    )
+                }),
         )
         .chain(
             tables
@@ -2263,6 +2276,7 @@ pub(crate) fn new_option_gen<'a>(
     let substituted_copies = substituted_copies(&opt.modules, &opt.uses);
     Gen::new(
         stage::GenCore {
+            round: Default::default(),
             defs,
             action_unroll: stage::FAMILY_ELEMS,
             unrolled_members: std::cell::Cell::new(false),

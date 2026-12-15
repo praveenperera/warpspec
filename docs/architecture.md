@@ -4,6 +4,10 @@ warpspec stages a TLA+ spec and its TLC config into a typed model, then runs bre
 
 The interpreter and generator share `warpspec-sema` for module and Java override resolution, action splitting, and liveness classification and setup. The generator lowers staged expressions directly to typed LIR for Cranelift, Metal and CUDA. It emits Rust separately for the rustc runner.
 
+Each generation owns its name order, diagnostics and record of external effects. A retry can reuse the same input without repeating a write. Each staging attempt starts with fresh bindings, helper requests and fault sites. A later generation on the same thread cannot change the order of names in an earlier model.
+
+A lazy value carries the checks that TLC postpones. For example, updating one record field with `EXCEPT` preserves the checks on a function in another field. Reading one key evaluates only that key. A check that needs the whole function must evaluate all its keys.
+
 Run backend tests and examples that use the generator’s `fixtures` feature from inside a WarpSpec checkout. They load the TLA+ inputs from that checkout at run time.
 
 ## Checking your own spec

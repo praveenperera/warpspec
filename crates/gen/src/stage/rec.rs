@@ -418,7 +418,7 @@ fn offset_ids(l: &mut Lay) {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Short-circuit the tests leading to the recursive call. After the loop the
@@ -639,7 +639,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 .iter()
                 .position(|c| *c == Comp::Param(i))
                 .map_or_else(|| args[i].clone(), |k| cur[k].clone());
-            env = bind(&env, p, Bind::Val(v));
+            env = self.round.frames.bind(&env, p, Bind::Val(v));
         }
         env
     }
@@ -1035,7 +1035,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 for x in xs {
                     all.extend(Self::listing(&self.loop_ty(x, false)?)?);
                 }
-                let CV::Set(list) = CV::set(all) else {
+                let CV::Set(list) = CV::set(&self.order.tracker, all) else {
                     return None;
                 };
                 Some(Ty::Set(Rc::new(Univ::new(list))))
@@ -1047,7 +1047,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let t = self.loop_ty(x, false)?;
                     elem = Some(match elem {
                         None => t,
-                        Some(e) => Self::ty_join(&e, &t)?,
+                        Some(e) => self.ty_join(&e, &t)?,
                     });
                 }
                 Some(Ty::Seq {
@@ -1062,7 +1062,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     .collect::<Option<_>>()?,
             )),
             V::Tup(_) | V::Fun(_) => {
-                let g = graph(v)?;
+                let g = graph(&self.order, v)?;
                 Some(Ty::Fun(
                     g.iter()
                         .map(|(k, x)| Some((k.clone(), self.loop_ty(x, false)?)))
@@ -1129,9 +1129,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             all.dedup();
             return Some(Ty::Set(Rc::new(Univ::new(all))));
         }
-        let CV::Set(list) = CV::set(cs.to_vec()) else {
-            return None;
-        };
+        let list = CV::canonical_members(cs.to_vec()).ok()?;
         Some(Ty::Enum(Rc::new(Univ::new(list))))
     }
 
@@ -1144,7 +1142,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (Lt::C(x), Lt::C(y)) if x == y => return Some(a.clone()),
             (Lt::C(x), Lt::C(y)) => Self::const_ty(&[x.clone(), y.clone()], seq)?,
             (Lt::C(x), Lt::T(t)) | (Lt::T(t), Lt::C(x)) => self.join_const(t, x, seq)?,
-            (Lt::T(s), Lt::T(t)) => Self::join_tys(s, t)?,
+            (Lt::T(s), Lt::T(t)) => self.join_tys(s, t)?,
         };
         if Lt::T(j.clone()) == *a {
             return Some(a.clone());
@@ -1159,24 +1157,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         match t {
             Ty::Enum(u) => {
-                let CV::Set(list) = CV::set(u.list.iter().cloned().chain([x.clone()]).collect())
-                else {
+                let CV::Set(list) = CV::set(
+                    &self.order.tracker,
+                    u.list.iter().cloned().chain([x.clone()]).collect(),
+                ) else {
                     return None;
                 };
                 Some(Ty::Enum(Rc::new(Univ::new(list))))
             }
-            _ => Self::join_tys(t, &Self::const_ty(std::slice::from_ref(x), seq)?),
+            _ => self.join_tys(t, &Self::const_ty(std::slice::from_ref(x), seq)?),
         }
     }
 
     /// `ty_join`, with bitsets over the union of their universes, and an empty sequence's
     /// placeholder element taking the other side's element type
-    fn join_tys(s: &Ty, t: &Ty) -> Option<Ty> {
+    fn join_tys(&self, s: &Ty, t: &Ty) -> Option<Ty> {
         match (s, t) {
             (Ty::Set(u), Ty::Set(w)) => {
-                let CV::Set(list) = CV::set(u.list.iter().chain(&w.list).cloned().collect()) else {
-                    return None;
-                };
+                let list =
+                    CV::canonical_members(u.list.iter().chain(&w.list).cloned().collect()).ok()?;
                 Some(Ty::Set(Rc::new(Univ::new(list))))
             }
             (
@@ -1204,7 +1203,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     cap_c: false,
                 })
             }
-            _ => Self::ty_join(s, t),
+            _ => self.ty_join(s, t),
         }
     }
 

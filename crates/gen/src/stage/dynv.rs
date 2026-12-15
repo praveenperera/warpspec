@@ -251,7 +251,7 @@ pub enum Walk {
     FirstThenReverse,
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Whether the model holds interned values at all, so no other model pays for the
@@ -344,8 +344,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             CV::Int(i) => SeedOp::Int(
                 i32::try_from(*i).map_err(|_| format!("{i} is outside TLC's 32-bit integers"))?,
             ),
-            CV::Str(x) => SeedOp::Str(x.clone()),
-            CV::Model(m) => SeedOp::Model(m.clone()),
+            CV::Str(x) => SeedOp::Str(x.to_string()),
+            CV::Model(m) => SeedOp::Model(m.to_string()),
             CV::Tup(xs) => SeedOp::Seq(list(xs)?),
             CV::ReplayRecord(_) => {
                 return Err("cannot intern a record from a finished search".into());
@@ -676,7 +676,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let names = shape.elems()?;
                     let mut parts = Vec::new();
                     for (n, x) in fields {
-                        if !names.contains(&CV::Str(n.clone())) {
+                        if !names.contains(&self.order.string(n.clone())) {
                             continue;
                         }
                         let id = self.h_str(n)?;
@@ -709,7 +709,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         handle: StageExpr::from(h),
                     }),
                 );
-                let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
+                let k = self.round.sites.overflow(
+                    Why::EncodingLimit,
+                    "enum",
+                    "a value of its universe",
+                );
                 self.check(cx, at.binary(BinOp::Ne, Root::u64(u64::MAX)), k);
                 V::E(
                     u.clone(),
@@ -745,7 +749,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             word: c,
                         }),
                     );
-                    let k = overflow(Why::EncodingLimit, "set", "members of its universe");
+                    let k = self.round.sites.overflow(
+                        Why::EncodingLimit,
+                        "set",
+                        "members of its universe",
+                    );
                     self.check(cx, Root::from(&w).field(1), k);
                     ws.push((
                         self.t(cx, BindTy::U64, Root::from(&w).field(0)),
@@ -775,7 +783,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Ty::Seq { elem, cap, .. } => {
                 let cap = cap.unwrap_or(0);
                 let n = self.h_call(cx, ArenaFn::Len, h);
-                let k = overflow(Why::SeqLen, "sequence", format!("at most {cap} elements"));
+                let k = self.round.sites.overflow(
+                    Why::SeqLen,
+                    "sequence",
+                    format!("at most {cap} elements"),
+                );
                 self.check(cx, Root::from(&n).binary(BinOp::Le, Root::from(&cap)), k);
                 let es = self.bind_expr(
                     cx,
@@ -822,7 +834,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             unreachable!()
         };
         let cap = cap.unwrap_or(0);
-        let w = Word::of(t);
+        let w = Word::of(&self.round.words, t);
         let lw = clog2(cap as u128 + 1);
         let ew = elem.width()?;
         let mut parts = vec![w.up(&Root::from(&iv(len)?).cast(Int::U64))];
@@ -1032,7 +1044,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 Sym::RecSet(fs) => {
                     let mut fs = fs.clone();
-                    crate::cv::sort_fields(&mut fs);
+                    self.order.sort_fields(&mut fs);
                     LazySet::RecSet(
                         fs.iter()
                             .map(|(n, x)| Ok((self.h_str(n)?, self.lazy_set(x)?)))
@@ -1262,7 +1274,7 @@ fn lazy_mem_raise(c: &CV) -> Raise {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// A quantifier, CHOOSE, set filter, set map or function constructor with a bound over
@@ -1604,7 +1616,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let [n] = b.names.as_slice() else {
                 return Err("a bound naming several values without a tuple".into());
             };
-            return Ok(bind(env, n, Bind::Val(x.clone())));
+            return Ok(self.round.frames.bind(env, n, Bind::Val(x.clone())));
         }
         let V::H(h) = x else { unreachable!() };
         // TLC binds `<<a, b>>` only to a tuple of exactly as many elements
@@ -1619,7 +1631,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         for (i, n) in b.names.iter().enumerate() {
             let k = self.h_const(&CV::Int(i as i64 + 1))?;
             let c = self.h_call(cx, ArenaFn::Apply, [h.clone(), k.clone()]);
-            env2 = bind(&env2, n, Bind::Val(V::H(c)));
+            env2 = self.round.frames.bind(&env2, n, Bind::Val(V::H(c)));
         }
         Ok(env2)
     }

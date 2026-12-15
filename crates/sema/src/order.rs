@@ -228,59 +228,7 @@ impl NameRanks {
     }
 }
 
-thread_local! {
-    /// The ranks each live `NameOrder` on this thread installed, in the order installed, the
-    /// last of which orders names (`name_cmp`).
-    static NAME_RANKS: RefCell<Vec<(u64, Rc<NameRanks>)>> = const { RefCell::new(Vec::new()) };
-    static NEXT_ORDER: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Orders strings, model values and record field names on this thread by its ranks
-/// (`name_cmp`) while it lives. Dropped, on return or unwinding alike, it gives the order back
-/// to the one installed before it that still lives, whatever order the two are dropped in.
-#[must_use = "the order holds only while the guard lives"]
-pub struct NameOrder {
-    id: u64,
-}
-
-impl NameOrder {
-    pub fn install(ranks: Rc<NameRanks>) -> Self {
-        let id = NEXT_ORDER.with(|n| {
-            let id = n.get();
-            n.set(id + 1);
-            id
-        });
-        NAME_RANKS.with(|r| r.borrow_mut().push((id, ranks)));
-        NameOrder { id }
-    }
-}
-
-impl Drop for NameOrder {
-    fn drop(&mut self) {
-        NAME_RANKS.with(|r| r.borrow_mut().retain(|(id, _)| *id != self.id));
-    }
-}
-
-/// TLC's order on two strings, model values or record field names (`UniqueString.compareTo`),
-/// which is when it interned each (`NameRanks`): a name the active order does not rank comes
-/// after every ranked one, and then by its text.
-pub fn name_cmp(a: &str, b: &str) -> Ordering {
-    if a == b {
-        return Ordering::Equal;
-    }
-    NAME_RANKS.with(|r| match r.borrow().last() {
-        Some((_, ranks)) => ranks.cmp(a, b),
-        None => a.cmp(b),
-    })
-}
-
-/// Sorts a record's fields in TLC's order of their names (`name_cmp`).
-pub fn sort_fields<T>(fs: &mut [(String, T)]) {
-    fs.sort_by(|a, b| name_cmp(&a.0, &b.0));
-}
-
-/// Shared handle to a `NameRanks` table, supporting thread-local installation, startup string
-/// interning, and record-field ordering queries.
+/// Shared name ranks for one model, including strings interned during startup
 #[derive(Clone, Debug, Default)]
 pub struct TlcNameOrder {
     ranks: Rc<NameRanks>,
@@ -292,11 +240,6 @@ impl TlcNameOrder {
         TlcNameOrder {
             ranks: Rc::new(NameRanks::new(names)),
         }
-    }
-
-    /// Installs this order as the active thread-local [`NameOrder`] while the guard lives.
-    pub fn install(&self) -> NameOrder {
-        NameOrder::install(self.ranks.clone())
     }
 
     /// When TLC interned `name`, if known.
@@ -358,6 +301,11 @@ impl TlcNameOrder {
     /// Compares two names directly against this order without relying on thread-local state.
     pub fn cmp_names(&self, a: &str, b: &str) -> Ordering {
         self.ranks.cmp(a, b)
+    }
+
+    /// Sorts record fields by the order in which this model interned their names
+    pub fn sort_fields<T>(&self, fields: &mut [(String, T)]) {
+        fields.sort_by(|a, b| self.cmp_names(&a.0, &b.0));
     }
 
     /// Access the underlying `Rc<NameRanks>`.
@@ -639,20 +587,16 @@ mod tests {
     }
 
     #[test]
-    fn name_order_guards_nest_and_restore_on_drop() {
-        let outer = TlcNameOrder::new(["z".into(), "a".into()]);
-        let inner = TlcNameOrder::new(["a".into(), "z".into()]);
-        assert_eq!(name_cmp("a", "z"), Ordering::Less);
-        {
-            let _g1 = outer.install();
-            assert_eq!(name_cmp("z", "a"), Ordering::Less);
-            {
-                let _g2 = inner.install();
-                assert_eq!(name_cmp("a", "z"), Ordering::Less);
-            }
-            assert_eq!(name_cmp("z", "a"), Ordering::Less);
-        }
-        assert_eq!(name_cmp("a", "z"), Ordering::Less);
+    fn live_models_sort_the_same_fields_independently() {
+        let first = TlcNameOrder::new(["z".into(), "a".into()]);
+        let second = TlcNameOrder::new(["a".into(), "z".into()]);
+        let mut fields = [("a".to_owned(), 1), ("z".to_owned(), 2)];
+        first.sort_fields(&mut fields);
+        assert_eq!(fields[0], ("z".to_owned(), 2));
+        second.sort_fields(&mut fields);
+        assert_eq!(fields[0], ("a".to_owned(), 1));
+        first.sort_fields(&mut fields);
+        assert_eq!(fields[0], ("z".to_owned(), 2));
     }
 
     #[test]

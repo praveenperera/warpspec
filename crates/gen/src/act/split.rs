@@ -2,7 +2,7 @@
 
 use crate::cv::{CV, Fault, R};
 use crate::level::{DeclaredLevels, Level, Levels};
-use crate::stage::{Act, ActionMember, Bind, Cx, Env, Gen, V, bind, lookup_scoped};
+use crate::stage::{Act, ActionMember, Bind, Cx, Env, Gen, V, lookup_scoped};
 use crate::startup::{StartupBinding, StartupScope};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -235,7 +235,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
     }
     fn bind_args(&self, c: &Callee<'a, Env<'a>, String>, args: &[Self::Value]) -> Env<'a> {
         c.params.iter().zip(args).fold(c.env.clone(), |e, (n, x)| {
-            let next = bind(&e, n, x.binding());
+            let next = self.g.round.frames.bind(&e, n, x.binding());
             if matches!(x, Argument::Operator(..)) {
                 self.operator_params
                     .borrow_mut()

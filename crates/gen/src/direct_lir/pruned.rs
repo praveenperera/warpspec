@@ -28,8 +28,8 @@ pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
     match c {
         CV::Int(x) => out.push(Op::Int(*x)),
         CV::Bool(x) => out.push(Op::Bool(*x)),
-        CV::Model(x) => out.push(Op::ModelValue(x.clone())),
-        CV::Str(x) => out.push(Op::String(x.clone())),
+        CV::Model(x) => out.push(Op::ModelValue(x.to_string())),
+        CV::Str(x) => out.push(Op::String(x.to_string())),
         CV::Set(xs) | CV::Tup(xs) => {
             out.push(Op::Open(if matches!(c, CV::Set(_)) {
                 abi::KIND_SET
@@ -56,7 +56,7 @@ pub(super) fn visit(c: &CV, out: &mut Vec<Op>) {
             for (k, x) in &kv {
                 match (shape, k) {
                     (Shape::Seq, _) => {}
-                    (Shape::Rec, CV::Str(n)) => out.push(Op::Field(n.clone())),
+                    (Shape::Rec, CV::Str(n)) => out.push(Op::Field(n.to_string())),
                     _ => visit(k, out),
                 }
                 visit(x, out);
@@ -99,7 +99,7 @@ pub(super) fn build(out: &mut ModuleBuilder, m: &Model, words: u64, depth: u64) 
                         .cx
                         .checks
                         .iter()
-                        .filter(|(_, k)| *k == stage::Kind::Truncated)
+                        .filter(|(_, k)| matches!(k, stage::Kind::Truncated(_)))
                         .map(|(c, _)| c)
                         .collect();
                     let mut roots: Vec<_> = trunc.iter().map(|c| c.code()).collect();

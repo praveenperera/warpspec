@@ -18,6 +18,7 @@ use warpspec_trace::gen_meta::GenHint;
 /// What loading the modules learned about them, beyond their definitions
 #[derive(Default)]
 pub(crate) struct Uses {
+    meta: Rc<meta::MetaSink>,
     let_overrides: warpspec_sema::let_instance::LetOverrides,
     /// the definition `I!__sub_x` of each variable x an INSTANCE substitutes
     pub(crate) abstract_vars: HashSet<String>,
@@ -619,7 +620,8 @@ fn load(
             if e.downcast_ref::<NotLowered>().is_none() {
                 return Err(e);
             }
-            meta::note(format!("INSTANCE {} not loaded: {e}", inst.module));
+            uses.meta
+                .note(format!("INSTANCE {} not loaded: {e}", inst.module));
             skipped.push(inst.module.clone());
             continue;
         }
@@ -649,7 +651,8 @@ fn load(
             match pinst::variable_params(&inst, &group) {
                 Ok(with_vars) => inst = with_vars,
                 Err(e) => {
-                    meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
+                    uses.meta
+                        .note(format!("INSTANCE {} not expanded: {e}", inst.module));
                     skipped.push(inst.module.clone());
                     continue;
                 }
@@ -875,7 +878,8 @@ fn load(
                 m.origins.extend(x.origins);
             }
             Err(e) => {
-                meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
+                uses.meta
+                    .note(format!("INSTANCE {} not expanded: {e}", inst.module));
                 skipped.push(inst.module.clone());
             }
         }
@@ -1029,7 +1033,8 @@ fn expand_let_instances(
                     if e.downcast_ref::<NotLowered>().is_none() {
                         return Err(e);
                     }
-                    meta::note(format!("INSTANCE {} not loaded: {e}", inst.module));
+                    uses.meta
+                        .note(format!("INSTANCE {} not loaded: {e}", inst.module));
                     skipped.push(inst.module.clone());
                     return Ok(Ast::Let(Vec::new(), Box::new(body)));
                 }
@@ -1061,7 +1066,8 @@ fn expand_let_instances(
                         ))
                     }
                     Err(e) => {
-                        meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
+                        uses.meta
+                            .note(format!("INSTANCE {} not expanded: {e}", inst.module));
                         skipped.push(inst.module.clone());
                         Ok(Ast::Let(Vec::new(), Box::new(body)))
                     }
@@ -1702,8 +1708,6 @@ pub(crate) struct Front {
     pub(crate) parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
     /// The order TLC sorts strings and model values in
     pub(crate) order: stage::TlcOrder,
-    /// Orders every value made on this thread by `order` until the generation drops it
-    pub(crate) name_order: cv::NameOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
     pub(crate) tables: Vec<(String, CV)>,
     /// The cfg's value TLC holds for each declared constant or definition, through `<-`,
@@ -1724,17 +1728,21 @@ pub(crate) struct Front {
 
 /// Loads and checks `args.spec` and reads `args.cfg`, refusing what the generator does not
 /// support in either
-pub(crate) fn front(args: &Args) -> Result<Front> {
+pub(crate) fn front(session: &crate::ctx::GenSession, args: &Args) -> Result<Front> {
     let name = args.spec.file_stem().unwrap().to_string_lossy().to_string();
     let mut modules = Vec::new();
-    let mut uses = Uses::default();
+    let mut uses = Uses {
+        meta: session.meta.clone(),
+        ..Default::default()
+    };
     let mut skipped = Vec::new();
     // TLC reads the cfg before it parses the spec, so a malformed cfg is reported first
     let parsed = cfg::parse(&args.cfg, args.tlc_ints)?;
     let mut sources = check_spec(args, &mut uses)?;
     // every value made from here on, the cfg's included, takes TLC's order of the names
-    let order = tlc_order(args, &sources);
-    let name_order = order.install();
+    let mut order = tlc_order(args, &sources);
+    order.tracker.domain = Some(session.name_domain.clone());
+    order.tracker.pending = session.undecided.clone();
     let cfg::Cfg {
         base: mut cfg,
         scoped_values,
@@ -2021,8 +2029,8 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         }
         let def = cfg::install_table(&mut modules, &t)?;
         let graph = t.rows.iter().map(|(args, v)| {
-            let key = CV::Tup(args.iter().map(cfg_cv).collect());
-            (key, cfg_cv(v))
+            let key = CV::Tup(args.iter().map(|v| cfg_cv(&order, v)).collect());
+            (key, cfg_cv(&order, v))
         });
         // the sort is stable and keeps the first of equal keys, so the first entry wins, as in TLC
         tables.push((cfg::table_name(&t.name), CV::fun(graph.collect())));
@@ -2077,7 +2085,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
             found = true;
         }
         if found {
-            tables.push((name, cfg_cv(v)));
+            tables.push((name, cfg_cv(&order, v)));
         }
     }
     cfg.substitutions.extend(standard_values);
@@ -2112,7 +2120,6 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         cfg_written,
         parsed,
         order,
-        name_order,
         tables,
         held,
         builtin_substs,

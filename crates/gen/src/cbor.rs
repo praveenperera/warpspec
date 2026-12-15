@@ -43,7 +43,7 @@ pub fn decode(
 }
 
 impl Data for CV {
-    type Name = String;
+    type Name = crate::cv::Name;
     const ENGINE: &'static str = "generator";
     fn text(name: &Self::Name) -> &str {
         name.as_str()
@@ -143,14 +143,14 @@ impl Ranks<'_> {
 }
 
 impl Build<CV> for Ranks<'_> {
-    fn intern(&mut self, s: &str) -> R<String> {
+    fn intern(&mut self, s: &str) -> R<crate::cv::Name> {
         self.meet(s)?;
-        Ok(s.to_owned())
+        Ok(self.order.name(s.to_owned()))
     }
-    fn compare(&self, a: &String, b: &String) -> Ordering {
+    fn compare(&self, a: &crate::cv::Name, b: &crate::cv::Name) -> Ordering {
         self.cmp(a, b)
     }
-    fn model(&self, n: String) -> CV {
+    fn model(&self, n: crate::cv::Name) -> CV {
         CV::Model(n)
     }
     fn boolean(&self, b: bool) -> CV {
@@ -163,9 +163,9 @@ impl Build<CV> for Ranks<'_> {
         Ok(CV::Tup(xs))
     }
     fn set(&self, xs: Vec<CV>) -> R<CV> {
-        Ok(CV::set(xs))
+        Ok(CV::set(&self.order.tracker, xs))
     }
-    fn record(&self, fields: Vec<(String, CV)>) -> R<CV> {
+    fn record(&self, fields: Vec<(crate::cv::Name, CV)>) -> R<CV> {
         CV::input_record(fields, self.mode)
     }
     fn function(&self, kv: Vec<(CV, CV)>) -> R<CV> {
@@ -187,15 +187,15 @@ mod tests {
     }
 
     fn s(x: &str) -> CV {
-        CV::Str(x.to_string())
+        CV::Str(x.into())
     }
 
     fn m(x: &str) -> CV {
-        CV::Model(x.to_string())
+        CV::Model(x.into())
     }
 
     fn rec(fs: &[(&str, CV)]) -> CV {
-        CV::rec(fs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+        CV::rec(fs.iter().map(|(k, v)| ((*k).into(), v.clone())).collect())
     }
 
     fn fun(kv: &[(CV, CV)]) -> CV {
@@ -203,11 +203,11 @@ mod tests {
     }
 
     fn set(xs: &[CV]) -> CV {
-        CV::set(xs.to_vec())
+        CV::set(&Default::default(), xs.to_vec())
     }
 
     fn sym(s: Sym) -> CV {
-        CV::Sym(Box::new(s))
+        crate::cv::OrderTracker::default().describe(s)
     }
 
     /// The model values of the cfg the TLC runs declared
@@ -337,7 +337,7 @@ mod tests {
                 vec![131, 24, 100, 24, 200, 25, 1, 44],
             ),
             (
-                CV::powerset(set(&[i(1), i(2)])),
+                CV::powerset(&Default::default(), set(&[i(1), i(2)])),
                 vec![
                     217, 1, 2, 132, 217, 1, 2, 128, 217, 1, 2, 129, 1, 217, 1, 2, 129, 2, 217, 1,
                     2, 130, 1, 2,
@@ -401,7 +401,7 @@ mod tests {
             // TLC's FromCBOR(ToCBOR(v)) = v holds for every value here, a described set
             // coming back listed, and an empty one that cannot list itself as {}
             let listed = match &v {
-                CV::Sym(_) => CV::set(v.elems().unwrap_or_default()),
+                CV::Sym(_) => CV::set(&Default::default(), v.elems().unwrap_or_default()),
                 _ => v.clone(),
             };
             assert_eq!(dec(&bytes), Ok(listed), "{v}");
@@ -454,7 +454,7 @@ mod tests {
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                CV::cup(set(&[i(1)]), sym(Sym::Nat)).unwrap(),
+                CV::cup(&Default::default(), set(&[i(1)]), sym(Sym::Nat)).unwrap(),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (

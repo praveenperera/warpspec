@@ -1993,7 +1993,7 @@ impl<'a> Live<'a> {
                     // an instance substitutes into the action before the ENABLED its code
                     // states sees it, primes excepted, as for `ENABLED` itself
                     base.fresh = g.inst_scope.get(&(act as *const Ast as usize)).cloned();
-                    base.enabled_at = crate::stage::frames_made();
+                    base.enabled_at = g.round.frames.frames_made();
                     for st in &cx.stmts {
                         seen.insert(st.clone());
                     }

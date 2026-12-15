@@ -17,7 +17,7 @@ use crate::ty::{KeySeg, Lay, Pos, Ty, clog2};
 
 /// The universes enums and sets index into, each listed once
 #[derive(Default)]
-struct Univs(Vec<Rc<Univ>>);
+struct Univs(Vec<Rc<Univ>>, TlcOrder);
 
 impl Univs {
     fn ix(&mut self, u: &Rc<Univ>) -> usize {
@@ -33,7 +33,7 @@ impl Univs {
 
 /// How `m`'s states decode
 pub fn describe(m: &Model) -> Result<desc::Layout, String> {
-    let mut us = Univs::default();
+    let mut us = Univs(Vec::new(), m.names.clone());
     let vars = m
         .layout
         .vars
@@ -60,13 +60,15 @@ pub(crate) fn value(c: &CV) -> Val {
     match c {
         CV::Bool(b) => Val::Bool(*b),
         CV::Int(i) => Val::Int(*i),
-        CV::Str(s) => Val::Str(s.clone()),
-        CV::Model(s) => Val::Model(s.clone()),
+        CV::Str(s) => Val::Str(s.to_string()),
+        CV::Model(s) => Val::Model(s.to_string()),
         CV::Tup(xs) => Val::Seq(xs.iter().map(value).collect()),
         CV::Set(xs) => Val::Set(xs.iter().map(value).collect()),
-        CV::Rec(fs) | CV::ReplayRecord(fs) => {
-            Val::Rec(fs.printed().map(|(n, x)| (n.clone(), value(x))).collect())
-        }
+        CV::Rec(fs) | CV::ReplayRecord(fs) => Val::Rec(
+            fs.printed()
+                .map(|(n, x)| (n.to_string(), value(x)))
+                .collect(),
+        ),
         CV::Fun(_) => {
             let kv = c.graph().unwrap_or_default();
             match keyed(kv.into_iter().map(|(k, x)| (k, value(&x))).collect()) {
@@ -91,7 +93,7 @@ fn keyed<T>(kids: Vec<(CV, T)>) -> Map<T> {
         Shape::Rec => Map::Rec(
             kids.into_iter()
                 .map(|(k, x)| match k {
-                    CV::Str(n) => (n, x),
+                    CV::Str(n) => (n.into_text(), x),
                     // Shape::of names a record only when every key is a string
                     other => (other.to_string(), x),
                 })
@@ -138,11 +140,7 @@ fn ty(t: &Ty, us: &mut Univs) -> desc::Ty {
                         .list
                         .iter()
                         .enumerate()
-                        .filter(|(_, sh)| {
-                            CV::Str(n.clone())
-                                .member(sh, &TlcOrder::default())
-                                .unwrap_or(false)
-                        })
+                        .filter(|(_, sh)| sh.has_field_name(n))
                         .map(|(i, _)| i as u64)
                         .collect(),
                     bits: width(ft),
@@ -179,7 +177,7 @@ fn ty(t: &Ty, us: &mut Univs) -> desc::Ty {
                 .collect(),
         )),
         Ty::Fun(_) => desc::Ty::Map(keyed(
-            keys_of(t)
+            keys_of(t, &us.1)
                 .into_iter()
                 .map(|(k, ft)| {
                     (
