@@ -528,6 +528,8 @@ pub enum Probe {
     Link(bool),
     /// Whether opening a file that exists to write is denied
     Denied(bool),
+    /// Identity before any subsequent process can replace or unlink the file
+    Identity(file::Identity),
 }
 
 /// The disk facts a run looked up, by [`Builtins`]'s key for the lookup
@@ -2103,10 +2105,12 @@ impl Builtins {
             Nothing,
             File,
         }
-        let at = |this: &mut Self, a: &Path| match this.view(a) {
-            FileWas::Dir => At::Dir,
-            FileWas::Missing => At::Nothing,
-            FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
+        let at = |this: &mut Self, a: &Path| -> R<At> {
+            Ok(match this.view(a)? {
+                FileWas::Dir => At::Dir,
+                FileWas::Missing => At::Nothing,
+                FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
+            })
         };
         let ancestors: Vec<PathBuf> = p
             .ancestors()
@@ -2116,16 +2120,19 @@ impl Builtins {
             .collect();
         let parent = ancestors.first().cloned();
         for a in &ancestors {
-            match at(self, a) {
+            match at(self, a)? {
                 At::Dir => break,
                 At::Nothing => {}
                 At::File => return Ok(Some(Unwritable::FileOnPath)),
             }
         }
-        if !mkdirs && parent.as_ref().is_some_and(|d| at(self, d) == At::Nothing) {
+        if !mkdirs
+            && let Some(d) = parent
+            && at(self, &d)? == At::Nothing
+        {
             return Ok(Some(Unwritable::MissingParent));
         }
-        Ok((self.view(&p) == FileWas::Dir).then_some(Unwritable::DirAtPath))
+        Ok((self.view(&p)? == FileWas::Dir).then_some(Unwritable::DirAtPath))
     }
 
     /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it
@@ -3416,7 +3423,7 @@ impl Builtins {
                         cur = self.canonical(&cur).ok_or_else(missing)?;
                     } else {
                         let on_disk = self.on_disk(&cur);
-                        if !self.made_dir(&on_disk) {
+                        if !self.made_dir(&on_disk)? {
                             return Err(missing());
                         }
                     }
@@ -3455,14 +3462,48 @@ impl Builtins {
         }
     }
 
+    fn disk(&mut self) -> (DiskProbes<'_>, impl Iterator<Item = file::Write<'_>>) {
+        let from = self
+            .last_run
+            .map_or(0, |l| l.writes)
+            .max(self.startup_writes);
+        let probes = DiskProbes {
+            live: self.mode.after_startup(),
+            count: self.last_run.map_or(0, |l| l.count),
+            replay: self.replay.as_ref(),
+            recorded: &mut self.io.probed,
+        };
+        (probes, self.io.writes.iter().skip(from).map(Write::pending))
+    }
+
+    fn probe(&mut self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
+        self.disk().0.probe(kind, p, live)
+    }
+}
+
+struct DiskProbes<'a> {
+    live: bool,
+    count: usize,
+    replay: Option<&'a Record>,
+    recorded: &'a mut Probed,
+}
+
+impl DiskProbes<'_> {
+    fn identity(&mut self, p: &Path) -> file::Identity {
+        match self.probe("identity", p, || Probe::Identity(file::Identity::lookup(p))) {
+            Probe::Identity(identity) => identity,
+            _ => file::Identity::Unknown,
+        }
+    }
+
     /// What looking up `kind` of `p` found, as the record replayed holds it, as an earlier
     /// round of this generation found it, or as the disk answers now: after the same process
     /// the answer is the same, though a later process may have changed the disk since
     fn probe(&mut self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
-        if self.mode.after_startup() {
+        if self.live {
             return live();
         }
-        let count = self.last_run.map_or(0, |l| l.count);
+        let count = self.count;
         let key = format!("{count}:{kind}:{}", p.display());
         let found = self
             .replay
@@ -3471,10 +3512,12 @@ impl Builtins {
             .or_else(|| PROBED.with(|s| s.borrow().get(&key).cloned()))
             .unwrap_or_else(live);
         PROBED.with(|s| s.borrow_mut().insert(key.clone(), found.clone()));
-        self.io.probed.insert(key, found.clone());
+        self.recorded.insert(key, found.clone());
         found
     }
+}
 
+impl Builtins {
     /// Where `p` leads, if it exists
     fn canonical(&mut self, p: &Path) -> Option<PathBuf> {
         match self.probe("canonical", p, || Probe::Canonical(p.canonicalize().ok())) {
@@ -3516,17 +3559,14 @@ impl Builtins {
         }
     }
 
-    /// A process may remove files and directories created by all earlier writes
-    fn pending_files(&self) -> impl Iterator<Item = file::Write<'_>> {
-        let from = self
-            .last_run
-            .map_or(0, |l| l.writes)
-            .max(self.startup_writes);
-        self.io.writes[from..].iter().map(Write::pending)
-    }
-
-    fn made_dir(&self, dir: &Path) -> bool {
-        self.pending_files().any(|w| w.creates_directory(dir))
+    fn made_dir(&mut self, dir: &Path) -> R<bool> {
+        let (mut probes, writes) = self.disk();
+        for w in writes {
+            if w.creates_directory(dir, &mut |p| probes.identity(p))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Records a file write, which the generator performs once the model is generated:
@@ -3545,14 +3585,14 @@ impl Builtins {
             && let Some(dir) = p.parent()
             && !dir.as_os_str().is_empty()
             && !self.is_dir(dir)
-            && !self.made_dir(dir)
+            && !self.made_dir(dir)?
         {
             return Err(eval_error(format!(
                 "{op}: {}: no such directory",
                 p.display()
             )));
         }
-        if self.view(&p) == FileWas::Dir {
+        if self.view(&p)? == FileWas::Dir {
             return Err(eval_error(format!("{op}: {}: is a directory", p.display())));
         }
         self.effect(Effect::Writes(p.display().to_string()));
@@ -3595,8 +3635,10 @@ impl Builtins {
     }
 
     /// What file `p` holds as this round's writes and processes leave it
-    fn view(&mut self, p: &Path) -> FileWas {
-        self.base(p).overlay(p, self.pending_files())
+    fn view(&mut self, p: &Path) -> R<FileWas> {
+        let base = self.base(p);
+        let (mut probes, writes) = self.disk();
+        base.overlay(p, writes, |path| probes.identity(path))
     }
 
     /// The text of a file, as the writes recorded so far leave it
@@ -3618,7 +3660,7 @@ impl Builtins {
             return Err(special_refusal(&p, op).into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        match self.view(&p) {
+        match self.view(&p)? {
             FileWas::Bytes(b) => Ok(b),
             FileWas::Missing => Err(eval_error(format!(
                 "{op}: {}: No such file or directory (os error 2)",
@@ -3634,8 +3676,8 @@ impl Builtins {
 
     /// Whether file `p` exists as this round's writes and processes leave it, a directory
     /// or a file that cannot be read included
-    fn exists(&mut self, p: &Path) -> bool {
-        self.view(p) != FileWas::Missing
+    fn exists(&mut self, p: &Path) -> R<bool> {
+        Ok(self.view(p)? != FileWas::Missing)
     }
 
     /// FromCBOR: the value a sequence of bytes encodes
@@ -3689,7 +3731,7 @@ impl Builtins {
     fn cbor_deserialize(&mut self, path: &str) -> R<CV> {
         let op = format!("CBORDeserialize could not read {path}");
         let p = self.path(path, "CBORDeserialize")?;
-        if !self.exists(&p) {
+        if !self.exists(&p)? {
             self.effect(Effect::Reads(p.display().to_string()));
             return Err(eval_error(format!("{op}: the file does not exist.")));
         }
@@ -3697,7 +3739,7 @@ impl Builtins {
             return Err(special_refusal(&p, "CBORDeserialize").into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        let bytes = match self.view(&p) {
+        let bytes = match self.view(&p)? {
             FileWas::Bytes(b) => b,
             FileWas::Dir => {
                 return Err(eval_error(format!(
@@ -3814,7 +3856,7 @@ impl Builtins {
     /// does not exist
     fn read_if_exists(&mut self, path: &str, op: &str) -> R<Option<String>> {
         let p = self.path(path, op)?;
-        if !self.exists(&p) {
+        if !self.exists(&p)? {
             self.effect(Effect::Reads(p.display().to_string()));
             return Ok(None);
         }
@@ -4163,7 +4205,7 @@ impl Builtins {
             return Err(special_refusal(&p, "Serialize").into());
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        let was = self.view(&p);
+        let was = self.view(&p)?;
         let is_dir = was == FileWas::Dir;
         // Java writes bytes without decoding what was there, so any bytes may be replaced;
         // it reads none, so a file it may write but not read takes a write that replaces or
@@ -4190,9 +4232,10 @@ impl Builtins {
                 ).into());
             }
         };
-        let missing_dir = p
-            .parent()
-            .is_some_and(|d| !d.as_os_str().is_empty() && !self.is_dir(d) && !self.made_dir(d));
+        let missing_dir = match p.parent() {
+            Some(d) => !d.as_os_str().is_empty() && !self.is_dir(d) && !self.made_dir(d)?,
+            None => false,
+        };
         match &prior {
             None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
                 return failed(self, format!("java.nio.file.NoSuchFileException: {path}"));
@@ -4266,7 +4309,10 @@ impl Builtins {
             return Some(Err(special_refusal(&p, "Deserialize").into()));
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        let viewed = self.view(&p);
+        let viewed = match self.view(&p) {
+            Ok(was) => was,
+            Err(e) => return Some(Err(e)),
+        };
         Some(Ok(match viewed {
             FileWas::Missing => failed(self, format!("java.nio.file.NoSuchFileException: {path}")),
             FileWas::Dir => failed(self, "java.io.IOException: Is a directory".into()),

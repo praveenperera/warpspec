@@ -1345,7 +1345,7 @@ impl<'p> Machine<'p> {
                         cur = cur.canonicalize().map_err(|_| missing())?;
                     } else {
                         cur = on_disk(&cur);
-                        if !self.pending_directory(&cur) {
+                        if !self.pending_directory(&cur)? {
                             return Err(missing());
                         }
                     }
@@ -1498,20 +1498,25 @@ impl<'p> Machine<'p> {
                 p.display()
             )));
         }
-        Ok(file_was(p).overlay(
+        file_was(p).overlay(
             p,
             self.pending_writes
                 .borrow()
                 .iter()
                 .map(PendingWrite::pending),
-        ))
+            file::Identity::lookup,
+        )
     }
 
-    fn pending_directory(&self, p: &Path) -> bool {
-        self.pending_writes
-            .borrow()
-            .iter()
-            .any(|w| w.pending().creates_directory(p))
+    fn pending_directory(&self, p: &Path) -> R<bool> {
+        for w in self.pending_writes.borrow().iter() {
+            if w.pending()
+                .creates_directory(p, &mut file::Identity::lookup)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The text of a file

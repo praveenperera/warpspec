@@ -460,6 +460,9 @@ mod tests {
             assert!(code.contains("fn"));
             for direct in [
                 "fs::write(",
+                "File::create",
+                "fs::rename(",
+                "remove_file(",
                 "OpenOptions",
                 "Command::new(",
                 "process::Command",

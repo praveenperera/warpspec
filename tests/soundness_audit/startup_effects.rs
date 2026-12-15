@@ -980,3 +980,98 @@ fn pending_writes_preserve_file_access_and_create_parent_directories() {
         }
     }
 }
+
+/// TLC truncates the original inode, so both names read [1] before the check ends
+#[cfg(unix)]
+#[test]
+fn a_hard_link_sees_an_init_write_in_invariants_and_postconditions() {
+    use crate::harness::AUTO_COLD;
+    use std::fs;
+
+    for (property, cfg, exit) in [
+        (
+            r#"Inv == JsonDeserialize("link.json") = <<x - 1>>"#,
+            "INVARIANT Inv",
+            1,
+        ),
+        (
+            r#"Inv == JsonDeserialize("link.json") = <<x>>"#,
+            "INVARIANT Inv",
+            0,
+        ),
+        (
+            r#"Post == TLCGet("distinct") = 1 /\ JsonDeserialize("link.json") = <<0>>"#,
+            "POSTCONDITION Post",
+            10,
+        ),
+    ] {
+        let spec = format!(
+            r#"---- MODULE Main ----
+EXTENDS Naturals, TLC, Json
+VARIABLE x
+Init == x = 1 /\ JsonSerialize("state.json", <<x>>)
+Next == x' = x
+{property}
+====
+"#
+        );
+        for backend in [AUTO_COLD, "interp"] {
+            let dir = tempdir().unwrap();
+            let d = dir.path();
+            fs::write(d.join("state.json"), "[0]").unwrap();
+            fs::hard_link(d.join("state.json"), d.join("link.json")).unwrap();
+            write_spec(d, "Main", &spec, &format!("INIT Init NEXT Next {cfg}"));
+            let (code, v) = check_in(d, "Main", backend, &[]);
+            assert_eq!(code, Some(exit), "{backend}: {v}");
+            assert!(v["trace"].is_null());
+            if exit == 1 {
+                // TLC exits 12, but recovering the trace could repeat the write
+                assert_eq!(v["result"], "stopped");
+                assert!(v["stats"].is_null() && v["violation"].is_null());
+            } else {
+                assert_eq!(counts(&v), (1, 2, 1));
+                if exit == 10 {
+                    assert_eq!(v["violation"]["kind"], "postcondition");
+                    assert_eq!(v["violation"]["property"], "Post");
+                }
+            }
+            for name in ["state.json", "link.json"] {
+                assert_eq!(
+                    fs::read_to_string(d.join(name)).unwrap(),
+                    if exit == 1 { "[0]" } else { "[1]" }
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn postconditions_read_case_aliases_of_new_and_existing_files() {
+    use std::fs;
+    let spec = r#"---- MODULE Main ----
+EXTENDS Naturals, TLC, Json
+VARIABLE x
+Init == x = 1
+Next == x' = x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("Out.json", <<1>>) /\ JsonDeserialize("out.json") = <<1>>
+====
+"#;
+    for existing in [false, true] {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        fs::write(d.join("Probe"), "").unwrap();
+        if !d.join("probe").exists() {
+            return;
+        }
+        if existing {
+            fs::write(d.join("Out.json"), "[0]").unwrap();
+        }
+        write_spec(d, "Main", spec, "INIT Init NEXT Next POSTCONDITION Post");
+        let (code, v) = check_in(d, "Main", "interp", &[]);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(counts(&v), (1, 2, 1));
+        assert!(v["trace"].is_null());
+        assert_eq!(fs::read_to_string(d.join("out.json")).unwrap(), "[1]");
+    }
+}

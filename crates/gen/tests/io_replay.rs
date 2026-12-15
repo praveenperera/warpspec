@@ -407,3 +407,33 @@ Next == UNCHANGED x
         assert_eq!(record["ran"].as_object().unwrap().len(), 1);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn replay_keeps_the_file_identity_seen_before_a_link_was_replaced() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let spec = r#"---- MODULE Rp ----
+EXTENDS TLC, Json
+VARIABLE x
+ASSUME JsonSerialize("state.json", <<1>>)
+ASSUME JsonDeserialize("link.json") = <<1>>
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    fs::write(dir.join("Rp.tla"), spec).unwrap();
+    fs::write(dir.join("Rp.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    fs::write(dir.join("state.json"), "[0]").unwrap();
+    fs::hard_link(dir.join("state.json"), dir.join("link.json")).unwrap();
+    let out = generate(dir, &["--io-record", "rec.json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(read(dir, "link.json"), "[1]");
+    fs::remove_file(dir.join("link.json")).unwrap();
+    fs::write(dir.join("link.json"), "[2]").unwrap();
+    let out = generate(dir, &["--no-effects", "--io-replay", "rec.json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(read(dir, "link.json"), "[2]");
+}
