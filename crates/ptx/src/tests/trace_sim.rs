@@ -497,8 +497,8 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         (9, FaultKind::EvalError),
         (10, FaultKind::EvalError),
         (11, FaultKind::ModuleError),
-        // the conditional receiver leaves the exception source unknown in Next
-        (12, FaultKind::UnknownError),
+        // comparing the singleton's nested set forces the mixed literal at x = 12
+        (12, FaultKind::EvalError),
         (13, FaultKind::EvalError),
         (14, FaultKind::EvalError),
         (15, FaultKind::EvalError),
