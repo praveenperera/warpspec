@@ -3301,7 +3301,11 @@ impl Builtins {
         if let Some(ref vars) = self.env {
             return Ok(vars);
         }
-        let entries = warpspec_sema::order::io_environment(&self.config.env)?;
+        let Ok(entries) = warpspec_sema::order::io_environment(&self.config.env) else {
+            // a projection or atoi can still run without knowing System.getenv's order
+            self.order.unknown_environment();
+            return Ok(self.environment_map());
+        };
         for (key, value) in &entries {
             self.order.intern_environment(key)?;
             self.order.intern_environment(value)?;
@@ -3315,8 +3319,12 @@ impl Builtins {
             return self.startup_environment();
         }
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
+        Ok(self.environment_map())
+    }
+
+    fn environment_map(&mut self) -> &BTreeMap<String, String> {
         let env_overrides = &self.config.env;
-        Ok(self.env.get_or_insert_with(|| {
+        self.env.get_or_insert_with(|| {
             let mut vars: BTreeMap<String, String> = std::env::vars_os()
                 .map(|(k, v)| {
                     (
@@ -3332,7 +3340,7 @@ impl Builtins {
                 };
             }
             vars
-        }))
+        })
     }
 
     /// IOUtils requires tuples for commands and templates and records for TXT options.

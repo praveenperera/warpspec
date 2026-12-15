@@ -4,6 +4,7 @@
 mod closures;
 
 use closures::Closures;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -16,6 +17,14 @@ use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpDef, OpId, PathEl, S
 use crate::load::Program;
 use crate::memory::{BudgetedVec, Gate};
 use crate::value::{self, Atom, Cutoff, Dom, Items, Lazy, LazySet, Listed, Origin, Value};
+
+/// Materialize only the outer function for Java's toFcnRcd and toRcd conversions
+pub(crate) fn concrete_function<'v>(v: &'v Value, budget: value::Budget<'_>) -> R<Cow<'v, Value>> {
+    match v {
+        Value::LazyFun(id) => Ok(Cow::Owned(budget.lazy_eval()?.fun_materialize(*id)?)),
+        _ => Ok(Cow::Borrowed(v)),
+    }
+}
 
 /// The frames of local names, innermost first
 pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
@@ -1153,7 +1162,7 @@ impl<'p> Machine<'p> {
             .startup_end
             .get()
             .map_or_else(|| interner.ranked(), |end| end.interned);
-        let names = interner.names_in(self.prog.interned_at_load..end);
+        let names = interner.names_in(self.prog.interned_at_load..end.min(interner.known_prefix()));
         Ok(crate::ReplayInputs { draws, names })
     }
 
@@ -1379,11 +1388,17 @@ impl<'p> Machine<'p> {
     pub fn eval(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         // Tool.eval passes the target's control to every operand, including Java
         // arguments. Only the target of an application adds KeepLazy
-        if self.keep_lazy.get() {
-            return self.eval_component(e, env, cx);
-        }
-        let _g = self.enter()?;
-        self.eval_node(e, env, cx)
+        let result = if self.keep_lazy.get() {
+            self.eval_component(e, env, cx)
+        } else {
+            let _g = self.enter()?;
+            self.eval_node(e, env, cx)
+        };
+        self.prog
+            .interner
+            .check_order()
+            .map_err(Fault::unsupported)?;
+        result
     }
 
     fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
@@ -1637,10 +1652,7 @@ impl<'p> Machine<'p> {
                 };
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
-                let rv = match rv {
-                    Value::LazyFun(id) => value::LazyEval::fun_materialize(self, id)?,
-                    other => other,
-                };
+                let rv = concrete_function(&rv, self.budget())?;
                 if rv.is_fcn() {
                     match rv.apply(&Value::Str(a.clone()), self.budget())? {
                         Some(v) => Ok(v),
@@ -2708,17 +2720,19 @@ impl<'p> Machine<'p> {
     }
 
     /// IOUtils constructs ENV in its static initializer on the first method call
-    pub(crate) fn initialize_io_utils(&self) -> R<()> {
-        if !self.environment_loaded.get() {
-            for (key, value) in
-                warpspec_sema::order::io_environment(&[]).map_err(Fault::unsupported)?
-            {
-                self.prog.interner.atom(&key);
-                self.prog.interner.atom(&value);
+    pub(crate) fn initialize_io_utils(&self) {
+        if !self.environment_loaded.replace(true) {
+            let interner = &self.prog.interner;
+            match warpspec_sema::order::io_environment(&[]) {
+                Ok(entries) => {
+                    for (key, value) in entries {
+                        interner.atom(&key);
+                        interner.atom(&value);
+                    }
+                }
+                Err(reason) => interner.unknown_environment(reason),
             }
-            self.environment_loaded.set(true);
         }
-        Ok(())
     }
 
     /// A replaced name resolves to the definition even when its target already holds a value
@@ -2728,7 +2742,8 @@ impl<'p> Machine<'p> {
             op.body,
             Expr::Builtin(Bi::Java(crate::java::Java::IoEnv), _)
         ) {
-            return self.initialize_io_utils();
+            self.initialize_io_utils();
+            return Ok(());
         }
         if !op.rec_fn {
             return match slot {
@@ -2948,7 +2963,8 @@ impl<'p> Machine<'p> {
             .iter()
             .map(|b| if b.tuple { 1 } else { b.n as usize })
             .sum();
-        let parts: Vec<Value> = match (binds.len(), &key) {
+        let key = self.argument_tuple(&key, names > 1)?;
+        let parts: Vec<Value> = match (binds.len(), key.as_ref()) {
             (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
                 return Err(Fault::unsupported(format!(
                     "applying a function constructor of {names} bounds at the longer tuple \
@@ -2964,7 +2980,10 @@ impl<'p> Machine<'p> {
             if !value::member(part, set, self.budget())? {
                 return Err(domain_miss(&key));
             }
-            inner = push(&inner, bind_slots(b, part)?);
+            inner = push(
+                &inner,
+                bind_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
+            );
         }
         if let Some(mode) = result_mode {
             self.eval_lazy_mode(body, &inner, cx, mode)
@@ -3725,6 +3744,67 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Only tuple patterns and multiple parameters destructure an argument
+    fn argument_tuple<'a>(&self, arg: &'a Value, destructure: bool) -> R<Cow<'a, Value>> {
+        if destructure
+            && matches!(arg, Value::LazyFun(_))
+            && let Some(xs) = self.to_tuple(arg)?
+        {
+            return Ok(Cow::Owned(Value::tuple(xs)));
+        }
+        Ok(Cow::Borrowed(arg))
+    }
+
+    /// TLC's FcnLambdaValue.toTuple checks each key before selecting its value.
+    /// Materializing the graph first would run bodies past a bad key and before EXCEPT
+    pub(crate) fn to_tuple(&self, v: &Value) -> R<Option<Items<Value>>> {
+        let id = match v {
+            Value::Seq(xs, _) => return Ok(Some(xs.clone())),
+            Value::LazyFun(id) => *id,
+            _ => return Ok(None),
+        };
+        // TLC can evaluate the whole body again while printing the rejected argument
+        let rejected = || {
+            let body = self.lazy_funs.borrow()[id.0 as usize].body;
+            if crate::load::diagnostic_has_effects(body, &self.prog.ops) {
+                Err(Fault::unsupported(
+                    "effects in a function TLC prints in a sequence error",
+                ))
+            } else {
+                Ok(None)
+            }
+        };
+        let domain = {
+            let arena = self.lazy_funs.borrow();
+            let [set] = arena[id.0 as usize].sets.as_slice() else {
+                return rejected();
+            };
+            set.clone()
+        };
+        let budget = self.budget();
+        if matches!(&domain, Value::Lazy(l) if matches!(&**l, Lazy::Interval(..))) {
+            value::tlc_size(&domain, budget)?;
+        } else if value::definitely_non_enumerable(&domain, budget)? {
+            return Err(Fault::eval(
+                r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable.",
+            ));
+        }
+        let keys = Members::normalized(&domain, budget)?;
+        let mut xs = Vec::new();
+        for i in 0..keys.len() {
+            budget.tick()?;
+            let k = keys.get(i, budget)?;
+            if !matches!(k, Value::Int(n) if n > 0 && n as u128 == i + 1) {
+                return rejected();
+            }
+            let x = self.lazy_fun_select(id, &k)?.ok_or_else(|| {
+                Fault::unsupported("a sequence key outside the function's own domain")
+            })?;
+            budget.push(&mut xs, x)?;
+        }
+        budget.items(xs).map(Some)
+    }
+
     /// Evaluates a lazy function's base body at `k` (`Ok(None)` when outside the domain),
     /// matching TLC's `FcnLambdaValue.select` / `apply`
     fn eval_lazy_fun_base(
@@ -3746,6 +3826,8 @@ impl<'p> Machine<'p> {
                 return Ok(None);
             }
             let b = &entry.binds[0];
+            let arg = self.argument_tuple(k, b.tuple)?;
+            let k = arg.as_ref();
             if b.tuple {
                 let Value::Seq(xs, _) = k else {
                     return Err(Fault::eval(format!(
@@ -3758,7 +3840,7 @@ impl<'p> Machine<'p> {
             }
             inner = push(&inner, bind_slots(b, k)?);
         } else {
-            let Value::Seq(xs, _) = k else {
+            let Some(xs) = self.to_tuple(k)? else {
                 return Err(Fault::eval(format!(
                     "In applying a function, the argument list {k} does not match its formal parameter."
                 )));
@@ -3780,6 +3862,8 @@ impl<'p> Machine<'p> {
                 if !value::member(part, set, budget).map_err(Fault::demote_module)? {
                     return Ok(None);
                 }
+                let arg = self.argument_tuple(part, b.tuple)?;
+                let part = arg.as_ref();
                 if b.tuple {
                     let Value::Seq(parts, _) = part else {
                         return Err(Fault::eval(format!(
@@ -4035,8 +4119,9 @@ impl<'p> Machine<'p> {
                 self.budget(),
             )?,
         };
-        let keys: Vec<Value> = match (binds.len(), &arg) {
-            (1, _) => vec![arg.clone()],
+        let arg = self.argument_tuple(&arg, binds.len() > 1)?;
+        let keys: Vec<Value> = match (binds.len(), arg.as_ref()) {
+            (1, k) => vec![k.clone()],
             (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
             _ => Vec::new(),
         };
@@ -4053,7 +4138,10 @@ impl<'p> Machine<'p> {
             if !value::member(key, set, self.budget())? {
                 return Err(outside());
             }
-            out = push(&out, bind_slots(b, key)?);
+            out = push(
+                &out,
+                bind_slots(b, self.argument_tuple(key, b.tuple)?.as_ref())?,
+            );
         }
         Ok(out)
     }

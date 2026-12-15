@@ -103,6 +103,7 @@ fn replay_sees_what_the_recorded_run_saw() {
 /// Reads a file before any process runs, through a directory and a link that the last
 /// process removes, then runs one that rewrites it and writes another, and one that replaces
 /// that other with a directory; TLC passes every ASSUME
+#[cfg(unix)]
 const ORDER_SPEC: &str = r#"---- MODULE Rp ----
 EXTENDS TLC, IOUtils
 VARIABLE x

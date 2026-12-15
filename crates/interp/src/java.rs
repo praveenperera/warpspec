@@ -22,7 +22,8 @@ use warpspec_value::{RecordForm, draw::DrawCall};
 
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, let_frame, lookup, push,
+    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
+    let_frame, lookup, push,
 };
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
@@ -489,7 +490,7 @@ impl<'p> Machine<'p> {
             })
             .collect::<R<Vec<Value>>>()?;
         if op.id().initializes_environment() {
-            self.initialize_io_utils()?;
+            self.initialize_io_utils();
         }
         match (op, vals.as_slice()) {
             (
@@ -503,7 +504,6 @@ impl<'p> Machine<'p> {
             ) => vs
                 .iter()
                 .try_for_each(|v| self.record_order_holds(&op.name(), v))?,
-            (Java::SvgElemToString, [e]) => self.svg_attrs_order_holds(e)?,
             (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars, _), ..]) => {
                 vars.iter()
                     .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?
@@ -584,22 +584,22 @@ impl<'p> Machine<'p> {
             }
             (Java::ToJsonObject, [v]) => Ok(str_of(&formats::to_json_object(v, budget)?)),
             (Java::JsonSerialize, [Value::Str(p), v]) => {
-                if !matches!(v, Value::Seq(..) | Value::Rec(..)) {
-                    return Err(Fault::eval(format!(
-                        "JsonSerialize of {v}, which is not a sequence or record"
-                    )));
-                }
-                let text = formats::json_file_text(v, budget)?;
+                let text = match self.to_tuple(v)? {
+                    Some(xs) => formats::json_file_text(&Value::tuple(xs), budget)?,
+                    None => {
+                        formats::json_file_text(concrete_function(v, budget)?.as_ref(), budget)?
+                    }
+                };
                 self.write_file(op, p, text.into_bytes())?;
                 Ok(Value::TRUE)
             }
             (Java::NdJsonSerialize, [Value::Str(p), v]) => {
-                if !matches!(v, Value::Seq(..)) {
+                let Some(xs) = self.to_tuple(v)? else {
                     return Err(Fault::eval(format!(
                         "ndJsonSerialize of {v}, which is not a sequence"
                     )));
-                }
-                let text = formats::nd_json_file_text(v, budget)?;
+                };
+                let text = formats::nd_json_file_text(&Value::tuple(xs), budget)?;
                 self.write_file(op, p, text.into_bytes())?;
                 Ok(Value::TRUE)
             }
@@ -620,7 +620,9 @@ impl<'p> Machine<'p> {
                 Ok(Value::TRUE)
             }
             (Java::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
-            (Java::SvgElemToString, [e]) => Ok(str_of(&formats::svg_elem(e)?)),
+            (Java::SvgElemToString, [e]) => Ok(str_of(&formats::svg_elem(e, budget, &|v| {
+                self.record_order_holds("SVG!SVGElemToString", v)
+            })?)),
             (Java::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
             }
@@ -694,7 +696,10 @@ impl<'p> Machine<'p> {
                 let entries = merge_bags(left, right, budget)?;
                 Value::merged_function(entries, budget)
             }
-            (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
+            (Java::IsInjective, [v]) => {
+                let tuple = self.to_tuple(v)?.map(Value::tuple);
+                is_injective(tuple.as_ref().unwrap_or(v), budget).map(Value::Bool)
+            }
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);
@@ -1026,14 +1031,8 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let node_k = self.prog.interner.atom("node");
         let edge_k = self.prog.interner.atom("edge");
-        let g_mat;
-        let g = match g {
-            Value::LazyFun(id) => {
-                g_mat = budget.lazy_eval()?.fun_materialize(*id)?;
-                &g_mat
-            }
-            other => other,
-        };
+        let graph = concrete_function(g, budget)?;
+        let g = graph.as_ref();
         fn lookup_field(g: &Value, key: crate::value::Atom) -> R<Option<&Value>> {
             match g {
                 Value::Rec(fs, _) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
@@ -1074,14 +1073,8 @@ impl<'p> Machine<'p> {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         for e in edges.iter() {
             budget.tick()?;
-            let e_mat;
-            let e = match e {
-                Value::LazyFun(id) => {
-                    e_mat = budget.lazy_eval()?.fun_materialize(*id)?;
-                    &e_mat
-                }
-                other => other,
-            };
+            let tuple = self.to_tuple(e)?.map(Value::tuple);
+            let e = tuple.as_ref().unwrap_or(e);
             let endpoints = match e {
                 Value::Seq(xs, _) if xs.len() == 2 => Some((&xs[0], &xs[1])),
                 Value::Fun(es, _)
@@ -1129,7 +1122,8 @@ impl<'p> Machine<'p> {
         };
         let budget = self.budget();
         let i = &self.prog.interner;
-        let Value::Rec(fs, _) = g else {
+        let graph = concrete_function(g, budget)?;
+        let Value::Rec(fs, _) = graph.as_ref() else {
             return decline("which is no record");
         };
         let field = |n: &str| {
@@ -1463,7 +1457,7 @@ impl<'p> Machine<'p> {
     /// CSVWrite: the sequence's members, each as TLC prints it, formatted into the template
     /// and appended as a line
     fn csv_write(&self, template: &str, v: &Value, path: &Atom) -> R<Value> {
-        let Value::Seq(xs, _) = v else {
+        let Some(xs) = self.to_tuple(v)? else {
             return Err(Fault::eval(format!(
                 "CSVWrite of {v}, which is not a sequence"
             )));
@@ -1478,7 +1472,7 @@ impl<'p> Machine<'p> {
     /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
     /// each as TLC prints it, joined by `delim`, appended as lines in TLC's order of the names
     fn csv_write_record(&self, r: &Value, delim: &str, headers: bool, path: &Atom) -> R<Value> {
-        let fields: Vec<(Atom, Value)> = match r {
+        let fields: Vec<(Atom, Value)> = match concrete_function(r, self.budget())?.as_ref() {
             Value::Rec(fs, _) => fs.to_vec(),
             Value::Seq(xs, _) if xs.is_empty() => Vec::new(),
             _ => {
@@ -1503,7 +1497,7 @@ impl<'p> Machine<'p> {
     /// CSVRead: each line of the file, split where Java's `String.split` splits it on
     /// `delim`, as a record of `columns`; `<<>>` for a file that does not exist
     fn csv_read(&self, columns: &Value, delim: &str, path: &str) -> R<Value> {
-        let Value::Seq(cols, _) = columns else {
+        let Some(cols) = self.to_tuple(columns)? else {
             return Err(Fault::eval(format!(
                 "CSVRead of the columns {columns}, which are not a sequence"
             )));
@@ -1624,8 +1618,8 @@ impl<'p> Machine<'p> {
         let members = s.members(budget)?;
         let mut seqs = Vec::with_capacity(members.len());
         for m in members.iter() {
-            match m {
-                Value::Seq(xs, _) => seqs.push(xs.clone()),
+            match self.to_tuple(m)? {
+                Some(xs) => seqs.push(xs),
                 _ => return refuse("a set of other values than sequences"),
             }
         }
@@ -1727,42 +1721,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// [`Machine::record_order_holds`] for SVGElemToString, which writes each element's
-    /// attributes in their order and reads the rest of an element by name
-    fn svg_attrs_order_holds(&self, e: &Value) -> R<()> {
-        let Value::Rec(fs, _) = e else {
-            return Ok(());
-        };
-        for (k, v) in fs.iter() {
-            match k.as_str() {
-                "attrs" => self.record_order_holds("SVG!SVGElemToString", v)?,
-                "children" => match v {
-                    Value::Seq(xs, _) | Value::Set(xs) => {
-                        xs.iter().try_for_each(|c| self.svg_attrs_order_holds(c))?
-                    }
-                    Value::Rec(cs, _) => {
-                        // the Java writes children held in a record in that record's order
-                        if cs.len() > 1 {
-                            self.record_order_holds("SVG!SVGElemToString", v)?;
-                        }
-                        cs.iter()
-                            .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?
-                    }
-                    Value::Fun(cs, _) => cs
-                        .iter()
-                        .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
-                    Value::LazyFun(id) => {
-                        let mat = self.budget().lazy_eval()?.fun_materialize(*id)?;
-                        self.svg_attrs_order_holds(&mat)?;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted
     /// with `params` as Java's `String.format` does for the template operators, in the
     /// working directory with the environment plus `vars`, and gives its exit value and output
@@ -1814,7 +1772,10 @@ impl<'p> Machine<'p> {
                 })?;
             }
         }
-        let vars: Vec<(String, String)> = match vars {
+        let vars = vars
+            .map(|v| concrete_function(v, self.budget()))
+            .transpose()?;
+        let vars: Vec<(String, String)> = match vars.as_deref() {
             None => Vec::new(),
             Some(Value::Rec(fs, _)) => fs
                 .iter()
@@ -3124,14 +3085,10 @@ fn add_counts(total: i64, count: i64) -> R<i64> {
 /// whose every image value is a positive integer (`n > 0`), and `FALSE` for any other value.
 fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
     let pos_int = |x: &Value| matches!(x, Value::Int(n) if *n > 0);
-    match v {
+    match concrete_function(v, budget)?.as_ref() {
         Value::Seq(xs, _) => Ok(xs.iter().all(pos_int)),
         Value::Rec(fs, _) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
         Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
-        Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-            is_a_bag(&mat, budget)
-        }
         _ => Ok(false),
     }
 }
@@ -3142,11 +3099,8 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
 /// which it meets in an order that depends on how it holds `v`; the interpreter refuses both
 /// rather than word TLC's error
 fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
-    if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-        return is_injective(&mat, budget);
-    }
-    let values: Vec<&Value> = match v {
+    let f = concrete_function(v, budget)?;
+    let values: Vec<&Value> = match f.as_ref() {
         Value::Seq(xs, _) => xs.iter().collect(),
         Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
         Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),

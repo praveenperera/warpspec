@@ -7,13 +7,13 @@
 //! 2. The names `warpspec_syntax::tlc_interned_names` collects from the spec,
 //! 3. Any strings created dynamically during TLC startup (constant definitions and `ASSUME`s).
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 static NEXT_INTERNER_ID: AtomicU64 = AtomicU64::new(1);
@@ -97,11 +97,18 @@ pub struct NameRanks {
     made: RefCell<HashMap<String, usize>>,
     /// Names seen only in the environment must not enter generated model text
     environment: RefCell<HashSet<String>>,
-    /// Whether startup has closed; only an ordered trace can assign more ranks
-    closed: Cell<bool>,
+    ranking: Cell<Ranking>,
     /// The unranked names compared with one another, whose order a later rank could
     /// contradict.
     placed: RefCell<HashSet<String>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Ranking {
+    #[default]
+    Startup,
+    TraceOnly,
+    UnknownEnvironment,
 }
 
 impl NameRanks {
@@ -132,10 +139,13 @@ impl NameRanks {
     /// string met only after the startup closed, or one some comparison already placed among
     /// the unranked names, cannot take its rank without reordering what was ordered then.
     pub fn make(&self, s: &str, at: MadeAt) -> Result<(), String> {
-        if self.rank(s).is_some() || at == MadeAt::AfterSearch {
+        if self.ranking.get() == Ranking::UnknownEnvironment
+            || self.rank(s).is_some()
+            || at == MadeAt::AfterSearch
+        {
             return Ok(());
         }
-        if self.closed.get() && at != MadeAt::Trace {
+        if self.ranking.get() == Ranking::TraceOnly && at != MadeAt::Trace {
             return Err(format!(
                 "the string {s:?}, which TLC interns as its startup makes it, was made only after the generator ordered the model's names, so its values may not follow TLC's order"
             ));
@@ -153,7 +163,9 @@ impl NameRanks {
 
     /// Ends TLC's startup: every name ranked so far keeps its rank, and no other is ranked.
     pub fn close(&self) {
-        self.closed.set(true);
+        if self.ranking.get() == Ranking::Startup {
+            self.ranking.set(Ranking::TraceOnly);
+        }
         self.placed.borrow_mut().clear();
     }
 
@@ -187,7 +199,7 @@ impl NameRanks {
             // a rank either takes later puts it after every name ranked now but before the
             // other, which its text may not
             (None, None) => {
-                if !self.closed.get() {
+                if self.ranking.get() == Ranking::Startup {
                     let mut placed = self.placed.borrow_mut();
                     for n in [a, b] {
                         if !placed.contains(n) {
@@ -292,6 +304,12 @@ impl TlcNameOrder {
         Ok(())
     }
 
+    /// Keep the known prefix when IOUtils may have interned later names in any order
+    pub fn unknown_environment(&self) {
+        self.ranks.ranking.set(Ranking::UnknownEnvironment);
+        self.ranks.placed.borrow_mut().clear();
+    }
+
     /// Ends TLC's startup: every name ranked so far keeps its rank, and no other is ranked.
     pub fn close(&self) {
         self.ranks.close();
@@ -334,6 +352,8 @@ pub struct Atom(Rc<AtomData>);
 struct AtomData {
     interner_id: u64,
     rank: u32,
+    /// Only the interner that can still publish an answer owns the comparison flag
+    uncertain: Option<Weak<Cell<bool>>>,
     text: Box<str>,
     /// The type a model value of this name has ([`model_type`]), read as it is interned, as
     /// every comparison of two model values reads it.
@@ -399,6 +419,13 @@ impl Ord for Atom {
         if Rc::ptr_eq(&self.0, &other.0) {
             Ordering::Equal
         } else if self.0.interner_id == other.0.interner_id {
+            // Ord must remain total for internal collections. A result that used
+            // this tie-break cannot be published as TLC's answer
+            if let (Some(used), Some(_)) = (&self.0.uncertain, &other.0.uncertain)
+                && let Some(used) = used.upgrade()
+            {
+                used.set(true);
+            }
             self.0.rank.cmp(&other.0.rank)
         } else {
             self.0.interner_id.cmp(&other.0.interner_id)
@@ -417,6 +444,13 @@ impl fmt::Debug for Atom {
 pub struct Interner {
     id: u64,
     map: RefCell<HashMap<Box<str>, Atom>>,
+    unknown: OnceCell<UnknownOrder>,
+}
+
+struct UnknownOrder {
+    prefix: usize,
+    compared: Rc<Cell<bool>>,
+    reason: String,
 }
 
 impl Default for Interner {
@@ -424,11 +458,44 @@ impl Default for Interner {
         Self {
             id: NEXT_INTERNER_ID.fetch_add(1, AtomicOrdering::Relaxed),
             map: RefCell::new(HashMap::new()),
+            unknown: OnceCell::new(),
         }
     }
 }
 
 impl Interner {
+    /// Mark the end of the known prefix before IOUtils interns the environment
+    pub fn unknown_environment(&self, reason: String) {
+        self.unknown.get_or_init(|| UnknownOrder {
+            prefix: self.ranked(),
+            compared: Rc::default(),
+            reason,
+        });
+    }
+
+    /// Only names in the known prefix can be replayed in insertion order
+    pub fn known_prefix(&self) -> usize {
+        self.unknown
+            .get()
+            .map_or_else(|| self.ranked(), |u| u.prefix)
+    }
+
+    /// Whether another interner can reproduce the order from a list of names
+    pub fn can_snapshot_order(&self) -> bool {
+        self.unknown.get().is_none()
+    }
+
+    /// Reject an evaluation that compared distinct names of unknown relative order
+    #[inline]
+    pub fn check_order(&self) -> Result<(), String> {
+        if let Some(u) = self.unknown.get()
+            && u.compared.get()
+        {
+            return Err(u.reason.clone());
+        }
+        Ok(())
+    }
+
     /// An interner that ranks `names` first, each by its first occurrence.
     pub fn with_order(names: impl IntoIterator<Item = String>) -> Self {
         let i = Self::default();
@@ -462,6 +529,7 @@ impl Interner {
         let a = Atom(Rc::new(AtomData {
             interner_id: self.id,
             rank,
+            uncertain: self.unknown.get().map(|u| Rc::downgrade(&u.compared)),
             text: s.into(),
             model_type: model_type(s),
         }));
@@ -550,6 +618,29 @@ mod tests {
             assert_eq!(name_cmp("z", "a"), Ordering::Less);
         }
         assert_eq!(name_cmp("a", "z"), Ordering::Less);
+    }
+
+    #[test]
+    fn unknown_environment_keeps_the_prefix_and_refuses_only_uncertain_order() {
+        let names = Interner::with_order(["prefix".into()]);
+        names.unknown_environment("unknown order".into());
+        let z = names.atom("z");
+        let a = names.atom("a");
+        assert_eq!(names.known_prefix(), 1);
+        assert!(names.atom("prefix") < z);
+        assert_ne!(a, z);
+        assert_eq!(a.cmp(&a), Ordering::Equal);
+        assert_eq!(names.check_order(), Ok(()));
+        let _ = a.cmp(&z);
+        assert_eq!(names.check_order(), Err("unknown order".into()));
+
+        let order = TlcNameOrder::new(["prefix".into()]);
+        order.unknown_environment();
+        order.intern("z", MadeAt::Startup).unwrap();
+        order.close();
+        order.intern("a", MadeAt::Trace).unwrap();
+        assert_eq!(order.fields(&["z", "prefix"]), Some(vec![1, 0]));
+        assert_eq!(order.fields(&["z", "a"]), None);
     }
 
     #[test]

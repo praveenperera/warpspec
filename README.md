@@ -101,6 +101,10 @@ WarpSpec prints a function with a nonempty domain as a record when every key is 
 
 The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary files. For example, it prints `{"0":1}` as `[0 |-> 1]`. JSON trace dumps keep the original keys, including spaces and empty names. Aliases and postconditions keep these field names and their order. If a field name makes the printed record ambiguous, replay stops with exit 1. A cold default check can run this model in the interpreter. JIT, rustc, and GPU checks stop with exit 1 when a record field is not a TLC identifier. Use `--cpu --cpu-backend interp` for these records.
 
+The interpreter accepts functions on `1..n` as sequences. For example, `Tail([i \in 1..2 |-> i])[1]` returns `2`.
+
+IOUtils calls such as `atoi` can run even when the order of the environment variables is unknown. If a check needs that order to sort two new strings, it stops with exit 1.
+
 If the search cannot identify the first failure in TLC’s order, it stops with an error instead of reporting a different failure.
 
 See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, plus [docs/pcal.md](docs/pcal.md) and [docs/conform.md](docs/conform.md).

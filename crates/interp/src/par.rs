@@ -1600,7 +1600,7 @@ impl ParPool {
     ) -> Option<Self> {
         let snapshot = prog.worker_snapshot.as_ref()?.clone();
         let workers = (prog.workers as usize).max(1);
-        if workers <= 1 {
+        if workers <= 1 || !prog.interner.can_snapshot_order() {
             return None;
         }
         // Constant memos containing opaque lazy closures (`LazyFun` / `Lazy::Filter`) are

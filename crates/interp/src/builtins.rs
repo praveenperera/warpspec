@@ -294,16 +294,6 @@ impl Machine<'_> {
     }
 }
 
-fn seq_of(v: &Value, op: &str) -> R<Items<Value>> {
-    match v {
-        Value::Seq(xs, _) => Ok(xs.clone()),
-        v => Err(Fault::module(format!(
-            "Attempted to apply {op} to {} {v}, which is not a sequence",
-            v.describe()
-        ))),
-    }
-}
-
 impl<'p> Machine<'p> {
     /// The operator an argument expression passes
     pub(crate) fn closure_of(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
@@ -340,6 +330,14 @@ impl<'p> Machine<'p> {
             }
         }
         let ev = |i: usize| self.eval(&args[i], env, cx);
+        let seq_of = |v: &Value, op: &str| {
+            self.to_tuple(v)?.ok_or_else(|| {
+                Fault::module(format!(
+                    "Attempted to apply {op} to {} {v}, which is not a sequence",
+                    v.describe()
+                ))
+            })
+        };
         // TLC evaluates every argument of an operator its Java overrides, left to right, before
         // the method checks any: a later argument's error comes before an earlier one's type
         let both = || -> R<(Value, Value)> { Ok((ev(0)?, ev(1)?)) };
@@ -994,7 +992,8 @@ impl<'p> Machine<'p> {
         let el = self.closure_of(&args[2], env)?;
         let budget = self.budget();
         let i = &self.prog.interner;
-        let Value::Rec(fs, _) = &g else {
+        let graph = crate::eval::concrete_function(&g, budget)?;
+        let Value::Rec(fs, _) = graph.as_ref() else {
             return Err(Fault::eval(format!(
                 "DotDiGraph: first argument {g} is not a graph record"
             )));
@@ -1025,7 +1024,7 @@ impl<'p> Machine<'p> {
         }
         for e in edges.iter() {
             budget.tick()?;
-            let Value::Seq(pair, _) = e else {
+            let Some(pair) = self.to_tuple(e)? else {
                 return Err(Fault::eval(format!(
                     "DotDiGraph: edge {e} is not a pair <<from, to>>"
                 )));
@@ -1077,6 +1076,10 @@ impl<'p> Machine<'p> {
     fn java_run(&self, bi: Bi, op: &Closure<'p>, vals: Vec<Value>, cx: &Ctx) -> R<Value> {
         let budget = self.budget();
         let name = java_name(bi);
+        let java_tuple = |v: &Value, which: &str, name: &str| {
+            self.to_tuple(v)?
+                .ok_or_else(|| arg_error(which, name, "sequence", v))
+        };
         match (bi, vals.as_slice()) {
             (Bi::FoldSet, [base, set]) => {
                 let xs = java_enumerable(set, name, budget)?;
@@ -1587,14 +1590,6 @@ fn index(i: usize) -> R<Value> {
         .map_err(|_| Fault::unsupported("a sequence longer than TLC's integers"))
 }
 
-/// The elements of `v`, an argument a Java override takes as a sequence (`toTuple`)
-fn java_tuple(v: &Value, which: &str, name: &str) -> R<Items<Value>> {
-    match v {
-        Value::Seq(xs, _) => Ok(xs.clone()),
-        v => Err(arg_error(which, name, "sequence", v)),
-    }
-}
-
 /// Checks `v`, an argument a Java override takes as a function (`FunctionValue`)
 fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
     if v.is_fcn() {
@@ -1705,8 +1700,8 @@ pub(crate) fn permute(
 /// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
 /// infinite set is TLC's error
 fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
-    if let Value::LazyFun(id) = v {
-        return budget.lazy_eval()?.fun_materialize(id);
+    if let Value::LazyFun(_) = v {
+        return Ok(crate::eval::concrete_function(&v, budget)?.into_owned());
     }
     let Value::Lazy(l) = &v else {
         return Ok(v);

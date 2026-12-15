@@ -5793,6 +5793,10 @@ impl TlcOrder {
         self.inner.intern_environment(s).map_err(Into::into)
     }
 
+    pub(crate) fn unknown_environment(&self) {
+        self.inner.unknown_environment();
+    }
+
     /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
     /// layouts, arena and traces follow, and a string made later stays unranked
     pub fn close(&self) {
@@ -21444,6 +21448,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && let Some(s) = a.first_mut()
         {
             sequence_operand(s);
+            // TLC can evaluate the body again to print a function in a type error
+            if cx.keep_lazy
+                && self.runs_effects(&args[0], env)
+                && graph(s).is_some()
+                && seq_graph(s).is_none()
+            {
+                return Err("effects in a function TLC prints in a sequence error".into());
+            }
         }
         // a sequence held as one of a set of constant tuples, such as a variable typed by
         // {<<>>, <<1>>, <<1, 2>>}: the result for each, chosen by the value's index

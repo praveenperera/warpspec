@@ -5491,6 +5491,11 @@ fn direct_effect(e: &Expr) -> bool {
     }
 }
 
+/// Includes effects reached through operators when TLC prints a rejected function
+pub(crate) fn diagnostic_has_effects(e: &Expr, ops: &[OpDef]) -> bool {
+    reaches_effect(e, &op_effectful(ops))
+}
+
 fn reaches_effect(e: &Expr, effectful: &[bool]) -> bool {
     if direct_effect(e) {
         return true;

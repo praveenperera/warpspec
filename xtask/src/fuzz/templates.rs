@@ -1429,7 +1429,7 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let _ = writeln!(body, "Init == x = 0");
     // an integer that is `x + 1` when TLC leaves the failing body unforced
     let lazy_int = |rng: &mut Rng, features: &mut BTreeSet<&'static str>| -> String {
-        let (e, feature) = match rng.below(7) {
+        let (e, feature) = match rng.below(8) {
             0 => (format!("<<x + 1, {f}>>[1]"), "tuple_pick"),
             1 => (format!("[a |-> x + 1, b |-> {f}][\"a\"]"), "record_bracket"),
             2 => (format!("Pick(x + 1, {f})"), "op_arg"),
@@ -1439,6 +1439,10 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
                 r"IF x < 0 THEN (((1073741824 + x) * 1073741824) * (-8)) \div (-1) ELSE x + 1"
                     .to_string(),
                 "guarded_div",
+            ),
+            6 => (
+                r"Append([i \in 1..2 |-> i], x + 1)[3]".into(),
+                "lazy_sequence",
             ),
             _ => (
                 format!("IF x = {} THEN {f}[TRUE] ELSE x + 1", rng.range(1, k)),
@@ -2906,6 +2910,7 @@ mod tests {
                     "record_dot",
                     "op_arg",
                     "lazy_apply",
+                    "lazy_sequence",
                     "forced_late",
                     "guarded_div",
                     "domain",

@@ -942,6 +942,73 @@ fn environment_names_precede_computed_strings() {
     }
 }
 
+/// IOUtils can run without the order of System.getenv until two new names need ordering
+#[test]
+fn unknown_environment_order_allows_independent_io_utils_calls() {
+    let dir = tempdir().unwrap();
+    for (defs, init, exit) in [
+        (r#"ASSUME atoi("bad") = 0"#, "0", 10),
+        (r#"N == atoi("1") ASSUME IOEnv.WS_FIELD = "works""#, "0", 0),
+        (
+            r#"N == atoi("1") ASSUME PrintT(SetToSeq({"z" \o "_key", "a" \o "_key"}))"#,
+            "0",
+            1,
+        ),
+        (
+            r#"N == atoi("1") ASSUME PrintT(SetToSeq({"z" \o "_key", "later" \o "_key"}))"#,
+            "0",
+            1,
+        ),
+        (
+            r#"N == atoi("1")"#,
+            r#"SetToSeq({"z" \o "_key", "a" \o "_key"})"#,
+            1,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, IOUtils, Sequences, SequencesExt\nVARIABLE x\n{defs}\nInit == x = {init}\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let mut cmd = crate::harness::warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+                "--no-cache",
+            ]);
+            // Aa and BB have the same Java hash. A tree bin forces the unknown
+            // order path on Unix too, independent of the size of the environment
+            for i in 0..16 {
+                let key: String = (0..4)
+                    .map(|bit| if i & (1 << bit) == 0 { "Aa" } else { "BB" })
+                    .collect();
+                cmd.env(key, "1");
+            }
+            let out = cmd
+                .env("WS_FIELD", "works")
+                .env("z_key", "1")
+                .env("a_key", "2")
+                .output()
+                .unwrap();
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{defs} {init} {b}: {v}");
+            assert_eq!(v["prints"], json!([]), "{b}: {v}");
+            if exit == 1 {
+                assert_eq!(v["result"], "stopped", "{b}: {v}");
+                for field in ["stats", "violation", "trace"] {
+                    assert_eq!(v[field], json!(null), "{b}: {v}");
+                }
+            } else if exit == 0 {
+                assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+            }
+        }
+    }
+}
+
 /// Replay reads the order of fields observed in the search without moving
 /// their names into the startup interner
 #[test]
