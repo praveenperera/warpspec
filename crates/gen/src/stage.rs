@@ -3492,6 +3492,8 @@ pub struct GenCore<'a> {
     /// and this one (see `repr`), shared with the caller, which reads it even where this
     /// generation fails
     pub seen: Rc<RefCell<Seen>>,
+    /// Field names that require a distinct record form in a trace
+    pub(crate) record_fields: Rc<RefCell<repr::RecordFields>>,
     /// The form of a value that carries none, from the forms earlier generations saw
     /// (`Seen::untracked`), fixed for this one
     pub untracked: Repr,
@@ -9034,6 +9036,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             C(CV::Bool(false)) => return Ok(b),
             _ => bv(c)?,
         };
+        if [&a, &b]
+            .into_iter()
+            .any(|v| self.record_fields.borrow().may_change_form(v))
+        {
+            return Err(
+                "a runtime choice may change the TLC text of a record or an equal function".into(),
+            );
+        }
         if Self::any_h(&a, &b) {
             // each arm interned where it is taken, so its errors hold only there
             let x = Self::under(cx, &cs, true, |cx| self.lift(cx, &a))?;
@@ -20974,7 +20984,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .with_effects(|b| b.java(op, &vals, &fcns, &held))
                     .unwrap_or_else(|| self.read_builtins(|b| b.java_pure(op, &vals, &fcns, &held)))
                 {
-                    Some(r) => r.map(V::C),
+                    Some(r) => r.map(|v| {
+                        self.record_fields.borrow_mut().observe(&v);
+                        V::C(v)
+                    }),
                     None => Err(crate::bundled::override_error(op).into()),
                 };
             }

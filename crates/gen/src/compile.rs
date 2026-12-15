@@ -375,6 +375,7 @@ fn compile_staged(
                 args.limits,
             );
             og.tlc_ints = args.tlc_ints;
+            og.record_fields = g.record_fields.clone();
             og
         })
         .collect();
@@ -2720,6 +2721,15 @@ fn compile_staged(
             let tried = a.eval(&g, &s, &s, alias::StepLevel { cur: 1, next: 1 });
             g.builtins.set_trace(None);
             tried.map_err(e)?;
+        }
+    }
+    // every backend decodes these same slots, after all staged inputs have been seen
+    for (n, t) in &types {
+        let fixed = unchanged_vars.contains(n) && inferred.contains_key(n);
+        if g.record_fields.borrow().ambiguous(t, fixed) {
+            bail!(
+                "the packed state for {n} cannot distinguish a record from an equal function with different TLC text"
+            );
         }
     }
     let layout = g.layout.take().unwrap();

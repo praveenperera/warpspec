@@ -1,5 +1,4 @@
-//! The forms of one TLC value that only its empty case tells apart, and what the state
-//! encoding keeps of them.
+//! How the generator tracks TLC forms that can share one value and one fingerprint
 //!
 //! TLC holds the empty function as a `TupleValue` (`<<>>`), as a `FcnRcdValue` over a listed
 //! domain (`[x \in {} |-> e]`) or as one over an `IntervalValue` (`[x \in 2..1 |-> e]`), and the
@@ -9,10 +8,95 @@
 //! The state encoding and the constant universes keep only the value, so a value read back from
 //! them takes its form from what was stored ([`Seen`]), and never from a guess
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::{CV, R, V};
+use super::{CV, R, Sym, Ty, V};
+
+/// External field names for which a record and its equal function have different TLC text
+#[derive(Default)]
+pub(crate) struct RecordFields(BTreeSet<String>);
+
+impl RecordFields {
+    /// Remember the fields before constant folding or a universe can merge equal values
+    pub(super) fn observe(&mut self, value: &CV) {
+        match value {
+            CV::Rec(fs) => {
+                for (name, v) in fs {
+                    if !warpspec_intern::is_name(name) {
+                        self.0.insert(name.clone());
+                    }
+                    self.observe(v);
+                }
+            }
+            CV::Fun(kv) => {
+                for (k, v) in kv {
+                    self.observe(k);
+                    self.observe(v);
+                }
+            }
+            CV::Set(xs) | CV::Tup(xs) => xs.iter().for_each(|v| self.observe(v)),
+            CV::Sym(s) if let Sym::Subset(base) = &**s => self.observe(base),
+            CV::Sym(_) | CV::Int(_) | CV::Bool(_) | CV::Model(_) | CV::Str(_) => {}
+        }
+    }
+
+    /// A domain key can itself be an aggregate with a form the universe discards
+    fn key(&self, k: &CV) -> bool {
+        matches!(k, CV::Str(n) if self.0.contains(n)) || self.member(k)
+    }
+
+    fn member(&self, c: &CV) -> bool {
+        match c {
+            CV::Rec(fs) => fs.iter().any(|(n, x)| self.0.contains(n) || self.member(x)),
+            CV::Fun(kv) => kv.iter().any(|(k, x)| self.key(k) || self.member(x)),
+            CV::Set(xs) | CV::Tup(xs) => xs.iter().any(|x| self.member(x)),
+            CV::Sym(_) => true,
+            CV::Int(_) | CV::Bool(_) | CV::Model(_) | CV::Str(_) => false,
+        }
+    }
+
+    /// Packed states retain one form per slot or universe member. A fixed record inferred
+    /// from Init keeps its outer form when Next can only copy it. Its members can still
+    /// share codes, for example two equal elements in different sets
+    pub(crate) fn ambiguous(&self, t: &Ty, fixed: bool) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let nested = |t| self.ambiguous(t, false);
+        match t {
+            Ty::Int { .. } | Ty::Bool => false,
+            Ty::Dyn => true,
+            Ty::Rec(fs) => fs
+                .iter()
+                .any(|(n, t)| (!fixed && self.0.contains(n)) || nested(t)),
+            Ty::Var { fields, .. } => fields.iter().any(|(n, t)| self.0.contains(n) || nested(t)),
+            Ty::Fun(kv) => kv.iter().any(|(k, t)| self.key(k) || nested(t)),
+            Ty::Map { keys, val } => keys.list.iter().any(|k| self.key(k)) || nested(val),
+            Ty::Set(u) | Ty::Enum(u) => u.list.iter().any(|x| self.member(x)),
+            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => nested(elem),
+        }
+    }
+
+    /// A runtime choice has one form even when its arms print differently. Check before
+    /// folding equal constants, selecting graph entries or combining set universes
+    pub(super) fn may_change_form(&self, v: &V) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        match v {
+            V::C(x) => self.member(x),
+            V::E(u, _) | V::Set(u, _) => u.list.iter().any(|x| self.member(x)),
+            V::Rec(fs) | V::Var(_, _, fs) => fs.iter().any(|(n, _)| self.0.contains(n)),
+            V::Fun(kv) => kv.iter().any(|(k, _)| self.key(k)),
+            V::Map { keys, .. } => keys.list.iter().any(|k| self.key(k)),
+            V::Seq(t, ..) | V::Sparse(t, ..) => self.ambiguous(t, false),
+            V::Elems(xs) => xs.iter().any(|x| self.may_change_form(x)),
+            // component selection and arena conversion check their inputs separately
+            V::Tup(_) | V::H(_) | V::X(_) | V::RtFun(..) | V::I(_) | V::B(_) => false,
+        }
+    }
+}
 
 /// Whether a value is held over an `IntervalValue`, or is the listed form: never, always,
 /// where a Boolean code holds at run time, or for values the generator cannot tell apart

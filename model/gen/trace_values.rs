@@ -2,22 +2,22 @@
 //!
 //! Types:
 //! - str: enum of 1
-//! - fn: [node-1: 0..31, ok: 0..31]
+//! - fn: [2 keys -> 0..31]
 //! - sub: subset of 2 values
 //! - big: subset of 70 values
 //!
 //! Notes:
 //! - str: type inferred from Init and widened from Next (enum of 1)
-//! - fn: type inferred from Init and widened from Next ([node-1: 0..?, ok: 0..?])
+//! - fn: type inferred from Init and widened from Next ([2 keys -> 0..?])
 //! - big: type inferred from Init and widened from Next (subset of 70 values)
-//! - fn.node-1: no upper bound; encoded up to 31 (overflow is detected)
-//! - fn.ok: no upper bound; encoded up to 31 (overflow is detected)
+//! - fn["node-1"]: no upper bound; encoded up to 31 (overflow is detected)
+//! - fn["ok"]: no upper bound; encoded up to 31 (overflow is detected)
 //!
 //! Layout, 2 words ([c] marks a bound from CONSTRAINT):
 //! - word 0 bit  0: big (set bits 0..64): 64 bits
 //! - word 1 bit  0: big (set bits 64..70): 6 bits
-//! - word 1 bit  6: fn.node-1: 5 bits
-//! - word 1 bit 11: fn.ok: 5 bits
+//! - word 1 bit  6: fn["node-1"]: 5 bits
+//! - word 1 bit 11: fn["ok"]: 5 bits
 //! - word 1 bit 16: sub (set bits 0..2): 2 bits
 //!
 //! Slots:

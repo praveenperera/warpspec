@@ -3,7 +3,7 @@
 //! defined a helper for each `sp_build_K_L(` or `sp_keep_K(` it found anywhere in its own text,
 //! so a string could add a 999,999-slot helper or one the real calls never needed
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use crate::harness::{counts, json, run};
@@ -201,6 +201,8 @@ fn external_records_keep_their_field_names() {
                     assert_eq!(code, Some(1), "{read} {at}: {v}");
                     assert_eq!(v["result"], "stopped", "{read} {at}: {v}");
                     assert_eq!(v["prints"], json!([]), "{read} {at}: {v}");
+                    assert_eq!(v["stats"], json!(null), "{read} {at}: {v}");
+                    assert_eq!(v["trace"], json!(null), "{read} {at}: {v}");
                 } else {
                     assert_eq!(code, Some(0), "{read} {at}: {v}");
                     assert_eq!(v["prints"], json!([text]), "{read} {at}: {v}");
@@ -326,4 +328,123 @@ Inv == x # fn
             assert_eq!(v["trace"][0]["vars"]["x"], json!({"0":1}), "{at}: {v}");
         }
     }
+}
+
+/// Both examples reach the invariant failure at depth three. Compilation may stop
+/// before the search if a single encoding would lose the selected form
+fn check_record_forms(tla: &str, verify: impl Fn(&str, &Value)) {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for backend in BACKENDS.into_iter().chain(["interp", "auto"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], backend) {
+            if code == Some(1) && matches!(backend, "jit" | "rustc" | "auto") {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                for field in ["stats", "trace", "violation", "compiled_bfs", "stopped_bfs"] {
+                    assert_eq!(v[field], json!(null), "{at} {field}: {v}");
+                }
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                continue;
+            }
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 3, "{at}: {v}");
+            let totals = if v["compiled_bfs"].is_null() {
+                &v["stopped_bfs"]
+            } else {
+                &v["compiled_bfs"]
+            };
+            for field in ["distinct", "generated", "depth"] {
+                assert_eq!(totals[field], 3, "{at}: {v}");
+            }
+            assert_eq!(totals["queue"], 0, "{at}: {v}");
+            verify(&at, &v);
+        }
+    }
+}
+
+/// The states change the printed form of y, including inside a set
+#[test]
+fn equal_records_and_functions_can_change_form_between_states() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    std::fs::write(&path, r#"{"0":1}"#).unwrap();
+    let rec = "[0 |-> 1]";
+    let fun = r#"("0" :> 1)"#;
+    for (first, next, expected) in [
+        ("rec", "IF x = 0 THEN rec ELSE fn", [rec, rec, fun]),
+        ("fn", "IF x = 0 THEN fn ELSE rec", [fun, fun, rec]),
+        (
+            "{rec}",
+            "IF x = 0 THEN {rec} ELSE {fn}",
+            ["{[0 |-> 1]}", "{[0 |-> 1]}", r#"{("0" :> 1)}"#],
+        ),
+        // a direct store can lose the form even without a runtime choice
+        ("rec", "fn", [rec, fun, fun]),
+        ("fn", "rec", [fun, rec, rec]),
+        (
+            "{rec}",
+            "{fn}",
+            ["{[0 |-> 1]}", r#"{("0" :> 1)}"#, r#"{("0" :> 1)}"#],
+        ),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, Json, TLC
+VARIABLES x, y
+rec == JsonDeserialize("{}")
+fn == "0" :> 1
+Init == x = 0 /\ y = {first}
+Next == x < 2 /\ x' = x + 1 /\ y' = {next}
+Inv == x < 2
+====
+"#,
+            path.display()
+        );
+        check_record_forms(&tla, |at, v| {
+            for (i, y) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    v["trace"][i]["tla"],
+                    json!({"x":i.to_string(),"y":y}),
+                    "{first} to {next} on {at}: {v}"
+                );
+            }
+        });
+    }
+}
+
+/// A temporary can lose the same distinction before PrintT sees it
+#[test]
+fn a_runtime_choice_of_equal_values_keeps_their_tlc_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    std::fs::write(&path, r#"{"0":1}"#).unwrap();
+    let tla = format!(
+        r#"---- MODULE M ----
+EXTENDS Naturals, Json, TLC
+VARIABLE x
+rec == JsonDeserialize("{}")
+fn == "0" :> 1
+Init == x = 0
+Next == x < 2 /\ x' = x + 1 /\ PrintT(IF x = 0 THEN rec ELSE fn)
+Inv == x < 2
+====
+"#,
+        path.display()
+    );
+    check_record_forms(&tla, |at, v| {
+        let rec = "[0 |-> 1]";
+        let fun = r#"("0" :> 1)"#;
+        assert_eq!(
+            v["prints"],
+            json!([rec, fun, rec, fun, rec, fun]),
+            "{at}: {v}"
+        );
+        for i in 0..3 {
+            assert_eq!(
+                v["trace"][i]["tla"],
+                json!({"x":i.to_string()}),
+                "{at}: {v}"
+            );
+        }
+    });
 }
