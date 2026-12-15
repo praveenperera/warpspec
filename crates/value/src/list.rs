@@ -565,6 +565,7 @@ impl<T> List<T> {
     pub(crate) fn retain_order(&self, slots: Vec<usize>) {
         assert_eq!(self.header().strong.get(), 1);
         assert_eq!(self.len(), slots.len());
+        debug_assert!(slots.iter().all(|&s| s < self.len()));
         assert!(
             self.header()
                 .order

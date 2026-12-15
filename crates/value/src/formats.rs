@@ -291,7 +291,11 @@ fn record_fields(v: &Value) -> R<Option<Items<(Atom, Value)>>> {
     }
     Ok(match v {
         Value::Rec(fs, _) => Some(fs.clone()),
-        Value::Seq(xs, _) if xs.is_empty() => Some(Items::empty()),
+        Value::Seq(xs, crate::Dom::Tuple | crate::Dom::Listed | crate::Dom::Unbuilt)
+            if xs.is_empty() =>
+        {
+            Some(Items::empty())
+        }
         _ => None,
     })
 }
@@ -331,6 +335,7 @@ pub fn to_json_array(v: &Value, budget: Budget<'_>) -> R<String> {
 
 /// Json's ToJsonObject: a record or function as an object
 pub fn to_json_object(v: &Value, budget: Budget<'_>) -> R<String> {
+    let v = &materialized(v, budget)?;
     if matches!(
         v,
         Value::Seq(
@@ -595,12 +600,15 @@ pub fn chi_square(expected: &Value, actual: &Value, alpha: &str, budget: Budget<
     let bad = |m: String| Fault::eval(format!("ChiSquare: {m}"));
     // the Java pairs the counts by position, each function's in TLC's order of its domain
     let counts = |f: &Value| -> R<Vec<i64>> {
+        let f = f
+            .to_fcn_rcd(budget)?
+            .ok_or_else(|| Fault::module("ChiSquare requires functions"))?;
         f.normalize_order()?;
-        let values: Vec<Value> = match f {
+        let values: Vec<Value> = match &f {
             Value::Rec(fs, _) => fs.iter().map(|(_, v)| v.clone()).collect(),
             _ => f
                 .graph(budget)?
-                .ok_or_else(|| module_argument("ChiSquare", "a function", f, budget))?
+                .expect("converted function has a graph")
                 .into_iter()
                 .map(|(_, v)| v)
                 .collect(),
@@ -799,11 +807,7 @@ pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
         let _ = write!(out, " {}='{}'", n.as_str().replace('_', "-"), v.as_str());
     }
     out.push('>');
-    out.push_str(
-        &string("innerText")?
-            .replace("<<", "&lt;&lt;")
-            .replace(">>", "&gt;&gt;"),
-    );
+    let text_at = out.len();
     let children = get("children")?;
     let entries = children.snapshot(b)?.ok_or_else(|| {
         bad(format!(
@@ -814,6 +818,12 @@ pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
         b.tick()?;
         out.push_str(&svg_elem(&c, b)?);
     }
+    out.insert_str(
+        text_at,
+        &string("innerText")?
+            .replace("<<", "&lt;&lt;")
+            .replace(">>", "&gt;&gt;"),
+    );
     let _ = write!(out, "</{name}>");
     Ok(out)
 }
@@ -859,7 +869,7 @@ fn no_integer(p: &Value, f: &str) -> Fault {
 
 /// `[x |-> x, y |-> y]`, interning `x` before `y` as the Java builds it
 fn point(x: i32, y: i32, interner: &Interner, budget: Budget<'_>) -> R<Value> {
-    Value::rec(
+    Value::insertion_record(
         vec![
             (interner.atom("x"), Value::Int(x as i64)),
             (interner.atom("y"), Value::Int(y as i64)),

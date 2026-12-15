@@ -6,14 +6,14 @@ use crate::{
 type Graph = Vec<(Value, Value)>;
 
 fn graph(op: &str, v: &Value, b: Budget<'_>) -> R<Graph> {
-    v.snapshot(b)?
+    v.fcn_entries(b)?
         .ok_or_else(|| module_argument(op, "a function with a finite domain", v, b))
 }
 
 // both conversions precede the first argument check in the Java methods
 fn operands(op: &str, left: &Value, right: &Value, b: Budget<'_>) -> R<(Graph, Graph)> {
-    let lhs = left.snapshot(b)?;
-    let rhs = right.snapshot(b)?;
+    let lhs = left.fcn_entries(b)?;
+    let rhs = right.fcn_entries(b)?;
     let invalid = |v: &Value| module_argument(op, "a function with a finite domain", v, b);
     Ok((
         lhs.ok_or_else(|| invalid(left))?,
@@ -42,9 +42,9 @@ pub fn empty_bag() -> Value {
     Value::Seq(crate::Items::empty(), Dom::Listed)
 }
 
-/// IsABag tests the range without sorting the keys
+/// IsABag tests the range after converting the operand to a function
 pub fn is_a_bag(v: &Value, b: Budget<'_>) -> R<bool> {
-    Ok(v.snapshot(b)?.as_ref().is_some_and(valid))
+    Ok(v.fcn_entries(b)?.as_ref().is_some_and(valid))
 }
 
 /// BagCardinality validates each count immediately before adding it
@@ -64,7 +64,10 @@ pub fn bag_cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
 }
 
 fn lookup(op: &str, key: &Value, v: &Value, b: Budget<'_>) -> R<i32> {
-    let entries = graph(op, v, b)?;
+    // the Java override dereferences null before it can format an invalid operand
+    let entries = v
+        .fcn_entries(b)?
+        .ok_or_else(|| Fault::module(format!("{op} requires a function")))?;
     for (k, count) in entries {
         b.tick()?;
         if eq(key, &k, b)? {
@@ -102,10 +105,10 @@ fn accumulate(out: &mut Graph, key: Value, count: Value, b: Budget<'_>) -> R<()>
 
 /// BagCup compares each right key with the original left keys
 pub fn bag_cup(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
-    let a = left.snapshot(b)?;
-    let c = right.snapshot(b)?;
+    let a = left.fcn_entries(b)?;
+    let c = right.fcn_entries(b)?;
     let checked = |entries: Option<Graph>, v: &Value| {
-        let entries = entries.ok_or_else(|| module_argument("(+)", "a bag", v, b))?;
+        let entries = entries.ok_or_else(|| Fault::module("BagCup requires functions"))?;
         if !valid(&entries) {
             return Err(module_argument("(+)", "a bag", v, b));
         }
@@ -185,7 +188,7 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
         return Ok(first.clone());
     }
     let snapshot = |x: &Value| {
-        x.snapshot(b)?
+        x.fcn_entries(b)?
             .ok_or_else(|| module_argument("BagUnion", "a set of bags", set, b))
     };
     let mut out = snapshot(first)?;
@@ -211,11 +214,11 @@ pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Va
 
 /// BagToSet returns the domain without inspecting multiplicities
 pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
-    if !bag.is_fcn() {
-        return Err(module_argument("BagToSet", "a function", bag, b));
-    }
+    let bag = bag
+        .to_fcn_rcd(b)?
+        .ok_or_else(|| module_argument("BagToSet", "a function", bag, b))?;
     if bag.normalization() == Normalization::Insertion {
-        let entries = graph("BagToSet", bag, b)?;
+        let entries = graph("BagToSet", &bag, b)?;
         return Value::set_unsized(b.collect(entries.into_iter().map(|(k, _)| k))?, b, true);
     }
     bag.domain(b)

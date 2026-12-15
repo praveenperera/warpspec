@@ -1854,7 +1854,10 @@ impl PartialOrd for Value {
 /// A total order that is TLC's where TLC can compare, and by kind where it cannot
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp(self, other, Budget::OUTSIDE_EVAL).unwrap_or_else(|_| {
+        cmp(self, other, Budget::OUTSIDE_EVAL.for_storage()).unwrap_or_else(|_| {
+            if self == other {
+                return Ordering::Equal;
+            }
             self.kind()
                 .cmp(&other.kind())
                 .then_with(|| format!("{self}").cmp(&format!("{other}")))
@@ -1954,6 +1957,19 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 (Some(s), Some(t)) if s != t => Err(clash("compare", a, b)),
                 _ => Ok(x.cmp(y)),
             }
+        }
+        (Value::Lazy(l), Value::Model(_)) if matches!(**l, Lazy::Any) => Ok(Ordering::Greater),
+        (Value::Lazy(l), Value::Lazy(r))
+            if matches!(**l, Lazy::Any)
+                && matches!(
+                    **r,
+                    Lazy::Any | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
+                ) =>
+        {
+            Err(Fault::module(format!(
+                "Attempted to compare ANY with the value\n{}",
+                crate::formats::ppr(&b.to_tla_string(budget)?)
+            )))
         }
         // TLC's `FcnLambdaValue.compareTo` materializes `this` before inspecting `obj`, so
         // comparing `[n \in Nat |-> n]` against an untyped model value raises, whereas the
@@ -4533,12 +4549,11 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         if untyped(x) {
             Ok(false)
         } else {
-            Err(crate::module_argument(
-                "membership",
-                &format!("a member of {s}"),
-                x,
-                budget,
-            ))
+            let value = crate::formats::ppr(&x.to_tla_string(budget)?);
+            let set = s.to_tla_string(budget)?;
+            Err(Fault::module(format!(
+                "Attempted to check if the value:\n{value}\nis an element of {set}."
+            )))
         }
     };
     match l {

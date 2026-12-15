@@ -34,3 +34,10 @@ in their current order. CSV output calls `Value::deep_normalize` before
 formatting. SVG requires a record for each element and reads attributes in
 snapshot order. `Value::tuple_items` converts an empty record to an empty
 tuple without changing the original record.
+
+Use `Value::to_fcn_rcd` for Java operators that convert arguments to
+functions. It materializes lazy functions and normalizes records in place.
+An insertion-ordered function keeps its order. `Value::snapshot` reads the
+current order without normalizing a record. Worker state equality treats
+empty records and sequences as equal while preserving their classes for
+operations that require exact identity.

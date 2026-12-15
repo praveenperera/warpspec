@@ -287,6 +287,36 @@ impl Value {
         }
     }
 
+    /// TLC's toFcnRcd normalizes records in place but keeps a function's current order
+    pub fn to_fcn_rcd(&self, b: Budget<'_>) -> R<Option<Self>> {
+        Ok(Some(match self {
+            Self::LazyFun(id) => return b.lazy_eval()?.fun_materialize(*id)?.to_fcn_rcd(b),
+            Self::Rec(fields, RecordForm::Record) => {
+                self.normalize_order()?;
+                if fields.is_empty() {
+                    Self::Seq(crate::Items::empty(), Dom::Listed)
+                } else {
+                    Self::Rec(fields.clone(), RecordForm::Function)
+                }
+            }
+            Self::Seq(xs, Dom::Tuple) => Self::Seq(xs.clone(), Dom::Interval),
+            Self::Seq(xs, Dom::Unbuilt) => Self::Seq(xs.clone(), Dom::Listed),
+            Self::Fun(kv, Dom::Unbuilt) => Self::Fun(kv.clone(), Dom::Listed),
+            Self::Rec(fields, RecordForm::Function) if fields.0.unbuilt() => {
+                Self::Rec(b.items_of(fields)?, RecordForm::Function)
+            }
+            Self::Seq(..) | Self::Fun(..) | Self::Rec(..) => self.clone(),
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn fcn_entries(&self, b: Budget<'_>) -> R<Option<Vec<(Self, Self)>>> {
+        match self.to_fcn_rcd(b)? {
+            Some(f) => f.snapshot(b),
+            None => Ok(None),
+        }
+    }
+
     /// Snapshot in the order Java visits the domain, without normalizing the original
     pub fn snapshot(&self, b: Budget<'_>) -> R<Option<Vec<(Self, Self)>>> {
         if let Self::LazyFun(id) = self {
@@ -319,7 +349,7 @@ impl Value {
 pub fn module_argument(op: &str, expected: &str, value: &Value, b: Budget<'_>) -> Fault {
     match value.to_tla_string(b) {
         Ok(s) => Fault::module(format!(
-            "{op} expected {expected}, got {}",
+            "Applying {op} to the following value,\nwhich is not {expected}:\n{}",
             crate::formats::ppr(&s)
         )),
         Err(f) => f,

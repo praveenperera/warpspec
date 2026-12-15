@@ -49,16 +49,20 @@ pub(crate) fn is_permutation(kv: Vec<(Value, Value)>, base: &Value, b: Budget<'_
             return Ok(false);
         }
     }
-    let mut seen = b.vec(kv.len())?;
-    for (_, v) in kv {
-        b.tick()?;
-        if !member(&v, base, b)? {
-            return Ok(false);
+    // once no permutation matches this prefix, TLC never compares the remaining values
+    let mut used = b.vec(domain.len())?;
+    used.resize(domain.len(), false);
+    'entry: for (_, v) in kv {
+        for (taken, candidate) in used.iter_mut().zip(domain.iter()) {
+            b.tick()?;
+            if !*taken && eq(&v, candidate, b)? {
+                *taken = true;
+                continue 'entry;
+            }
         }
-        seen.push(v);
+        return Ok(false);
     }
-    let n = seen.len();
-    Ok(Value::set_unsized(seen, b, true)?.members(b)?.len() == n)
+    Ok(true)
 }
 
 /// TLC's UNION retains a UnionValue unless both levels are enumerations
@@ -122,19 +126,20 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
 
 /// Left-biased function override, preserving construction order for subsequent folds
 pub fn override_function(left: &Value, right: &Value, b: Budget<'_>) -> R<Value> {
-    let entries = |v: &Value| {
-        v.snapshot(b)?
-            .ok_or_else(|| crate::module_argument("@@", "a function", v, b))
-    };
-    let mut out = entries(left)?;
+    let lhs = left.fcn_entries(b)?;
+    let rhs = right.fcn_entries(b)?;
+    let mut out = lhs.ok_or_else(|| crate::module_argument("@@", "a function", left, b))?;
+    let rhs = rhs.ok_or_else(|| crate::module_argument("@@", "a function", right, b))?;
     let len = out.len();
-    'rhs: for (k, v) in entries(right)? {
+    b.check_set_size(len as u64)?;
+    'rhs: for (k, v) in rhs {
         for (existing, _) in &out[..len] {
             b.tick()?;
             if eq(&k, existing, b)? {
                 continue 'rhs;
             }
         }
+        b.check_set_size(out.len() as u64 + 1)?;
         b.push(&mut out, (k, v))?;
     }
     Value::insertion_function(out, b)
@@ -437,11 +442,8 @@ impl Bitwise {
 
 /// Functions!IsInjective compares the images, including fields of record sets
 pub fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
-    if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-        return is_injective(&mat, budget);
-    }
-    let values: Vec<&Value> = match v {
+    let function = v.to_fcn_rcd(budget)?;
+    let values: Vec<&Value> = match function.as_ref().unwrap_or(v) {
         Value::Seq(xs, _) => xs.iter().collect(),
         Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
         Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),

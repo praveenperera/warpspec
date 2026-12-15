@@ -942,6 +942,16 @@ impl<'a> WireReader<'a> {
                 }
                 Some(true)
             }
+            // empty records and sequences share a state key, but have distinct runtime classes
+            (TAG_SEQ, Value::Rec(fs, _)) if !exact_dom && fs.is_empty() => {
+                self.u8();
+                Some(self.u32() == 0)
+            }
+            (TAG_REC | TAG_STRING_FUNCTION | TAG_UNBUILT_STRING_FUNCTION, Value::Seq(xs, _))
+                if !exact_dom && xs.is_empty() =>
+            {
+                Some(self.u32() == 0)
+            }
             (TAG_SEQ, Value::Seq(xs, dom)) => {
                 let wdom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
@@ -3593,6 +3603,26 @@ mod tests {
                 panic!("expected a lazy filter")
             };
             assert!(matches!(lazy.as_ref(), Lazy::FailedFilter(_, _, decoded) if decoded == &err));
+        }
+    }
+
+    #[test]
+    fn wire_equates_empty_records_and_sequences_without_losing_identity() {
+        let b = Budget::OUTSIDE_EVAL;
+        let i = Interner::default();
+        let record = Value::insertion_record(vec![], b).unwrap();
+        record.normalize_order().unwrap();
+        for dom in [Dom::Tuple, Dom::Interval, Dom::Listed, Dom::Unbuilt] {
+            let seq = Value::Seq(value::Items::empty(), dom);
+            for (a, c) in [(&record, &seq), (&seq, &record)] {
+                let mut buf = Vec::new();
+                encode_value(&mut buf, a, 0, &mut false);
+                buf.push(TAG_TRUE);
+                let cand = [c.clone(), Value::Bool(true)];
+                assert_eq!(a.hash64(), c.hash64());
+                assert!(wire_eq_state(&buf, &[], &cand, &[], &i, b).unwrap());
+                assert!(!wire_identical_state(&buf, &[], &cand, &[], &i, b).unwrap());
+            }
         }
     }
 
