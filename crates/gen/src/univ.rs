@@ -34,6 +34,23 @@ pub(crate) enum RecordMode<'a> {
 }
 
 impl Record {
+    /// Keep non-identifier string domains as functions throughout staging and decoding
+    pub(crate) fn for_layout(value: Value) -> R<Value> {
+        if let Value::Rec(fields, RecordForm::Function) = &value
+            && fields.iter().any(|(name, _)| !Self::accepts(name))
+        {
+            let graph = fields
+                .iter()
+                .map(|(key, image)| (Value::Str(key.clone()), image.clone()))
+                .collect();
+            return Ok(Value::Fun(
+                fields.updated(graph, Budget::OUTSIDE_EVAL)?,
+                Dom::Listed,
+            ));
+        }
+        Ok(value)
+    }
+
     /// Whether a function on this key can share the compiled record representation
     pub(crate) fn accepts(name: &str) -> bool {
         warpspec_intern::is_name(name)
@@ -2252,19 +2269,62 @@ thread_local! {
     /// generator refuses a model once this is set
     pub static UNDECIDED_ORDER: RefCell<Option<String>> = const { RefCell::new(None) };
 }
-/// TLC orders finite sets of the same size by their listings. Two descriptions of
-/// the same set cannot be distinguished by a structural key during staging
-pub(crate) fn compare_descriptions(a: &Value, b: &Value) -> Option<Ordering> {
-    let order = if a.count()? <= 1 << 16 {
-        warpspec_value::cmp(a, b, Budget::OUTSIDE_EVAL).ok()
-    } else {
-        None
+fn undecided(a: &Value, b: &Value) {
+    UNDECIDED_ORDER.with_borrow_mut(|pair| {
+        pair.get_or_insert_with(|| format!("{} and {}", a.brief(), b.brief()));
+    });
+}
+
+/// Keep layout keys distinct until the generator can refuse an ambiguous representation
+pub(crate) fn staged_set_order(a: &Value, b: &Value) -> Option<Ordering> {
+    let size = match (a.count(), b.count()) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => return None,
     };
+    if size.is_ne() || a == b {
+        return Some(size);
+    }
+    let listing = |v: &Value| match v {
+        Value::Set(xs) => Some(xs.to_vec()),
+        _ if v.count()? <= 1 << 16 => v.elems().ok(),
+        _ => None,
+    };
+    let order = match (listing(a), listing(b)) {
+        (Some(x), Some(y)) => {
+            if let Some(ord) = TlcOrder::active()
+                && ord.cmp_list(&x, &y).is_none()
+            {
+                undecided(a, b);
+            }
+            let order = x.cmp(&y);
+            if order.is_ne() {
+                return Some(order);
+            }
+            Ordering::Equal
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    };
+    undecided(a, b);
+    order.is_ne().then_some(order)
+}
+
+/// Compare same-sized finite descriptions only when their members have known TLC order
+pub(crate) fn compare_descriptions(a: &Value, b: &Value, ord: &TlcOrder) -> Option<Ordering> {
+    let compare = || {
+        if a.count()? > 1 << 16 {
+            return None;
+        }
+        let x = ord.sort(&a.elems().ok()?)?;
+        let y = ord.sort(&b.elems().ok()?)?;
+        ord.cmp_list(&x, &y)
+    };
+    let order = compare();
     if order.is_none_or(|o| o.is_eq()) && a != b {
-        UNDECIDED_ORDER.with(|pair| {
-            pair.borrow_mut()
-                .get_or_insert_with(|| format!("{} and {}", a.brief(), b.brief()));
-        });
+        undecided(a, b);
     }
     order
 }

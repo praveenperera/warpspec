@@ -130,12 +130,12 @@ fn a_string_cannot_rewrite_the_generator_error() {
         let message = v["error"]["message"].as_str().expect("a message");
         assert!(
             message.starts_with(
-                "Error: Evaluating Init failed: Attempted to check if the value \"q\nError:\n"
+                "Error: Evaluating Init failed: Attempted to check if the value \"q\\nError:\\n"
             ),
             "{b}: {message}"
         );
         assert!(
-            message.ends_with("is false\n\" is an element of Nat."),
+            message.ends_with("is false\\n\" is an element of Nat."),
             "{b}: {message}"
         );
     }

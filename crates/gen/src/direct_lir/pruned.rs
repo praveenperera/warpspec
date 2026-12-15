@@ -45,7 +45,7 @@ pub(super) fn visit(c: &Value, out: &mut Vec<Op>) {
         }
         Value::Fun(_, _) | Value::Rec(_, _) => {
             let kv = c.stage_graph().expect("function graph");
-            let shape = if matches!(c, Value::Rec(_, _)) {
+            let shape = if matches!(c, Value::Rec(_, warpspec_value::RecordForm::Record)) {
                 Shape::Rec
             } else {
                 Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>())

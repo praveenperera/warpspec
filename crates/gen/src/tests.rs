@@ -5402,3 +5402,39 @@ Next == A(PrintT("arg") /\ TLCGet("revision") = "unknown")"#;
         },
     );
 }
+
+#[test]
+fn csvpad_refuses_excessive_output_before_writing() {
+    use crate::const_eval::{Builtins, Config};
+    use crate::univ::{Fault, Staged, Value};
+    let mut builtins = Builtins::new(Config::default(), crate::stage::TlcOrder::default());
+    let args = [
+        Value::string("%2000000000s".into()),
+        Value::tuple_entries(vec![Value::Int(1)]),
+        Value::string("c.csv".into()),
+    ];
+    assert!(matches!(
+        builtins.java("CSV!CSVWrite", &args, &[false; 3], &[]),
+        Some(Err(Fault::Unsupported(_)))
+    ));
+}
+
+#[test]
+fn csv_refuses_nested_sets_without_tlc_string_ranks() {
+    use crate::const_eval::{Builtins, Config};
+    use crate::univ::{Fault, Staged, Value};
+    let mut builtins = Builtins::new(Config::default(), crate::stage::TlcOrder::default());
+    let set = Value::stage_set(vec![
+        Value::string("100".into()),
+        Value::string("20".into()),
+    ]);
+    let args = [
+        Value::string("%s".into()),
+        Value::tuple_entries(vec![set]),
+        Value::string("c.csv".into()),
+    ];
+    assert!(matches!(
+        builtins.java("CSV!CSVWrite", &args, &[false; 3], &[]),
+        Some(Err(Fault::Unsupported(_)))
+    ));
+}

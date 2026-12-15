@@ -538,24 +538,40 @@ impl Hasher for Prehashed {
 thread_local! {
     static PROBES: std::cell::RefCell<Vec<Vec<std::rc::Weak<Cell<bool>>>>> = const {std::cell::RefCell::new(Vec::new())};
 }
-
 /// Isolate normalization of shared insertion orders in a speculative evaluation
 pub fn isolated_order<T>(evaluate: impl FnOnce() -> T) -> T {
-    struct Restore;
+    let Err(value) = try_order(|| Err::<std::convert::Infallible, T>(evaluate()));
+    value
+}
+
+/// Commit normalization only if the operation succeeds, including in an enclosing probe
+pub(crate) fn try_order<T, E>(evaluate: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    struct Restore {
+        committed: bool,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
             PROBES.with_borrow_mut(|scopes| {
-                for flag in scopes.pop().expect("active probe") {
-                    if let Some(flag) = flag.upgrade() {
-                        flag.set(false)
+                let log = scopes.pop().expect("active normalization");
+                if self.committed {
+                    if let Some(parent) = scopes.last_mut() {
+                        parent.extend(log);
+                    }
+                } else {
+                    for flag in log {
+                        if let Some(flag) = flag.upgrade() {
+                            flag.set(false);
+                        }
                     }
                 }
             });
         }
     }
     PROBES.with_borrow_mut(|scopes| scopes.push(Vec::new()));
-    let _restore = Restore;
-    evaluate()
+    let mut restore = Restore { committed: false };
+    let result = evaluate();
+    restore.committed = result.is_ok();
+    result
 }
 
 enum EntryOrder {
@@ -568,7 +584,7 @@ enum EntryOrder {
 }
 
 impl<T> List<T> {
-    pub(crate) fn copy_order_to(&self, target: &Self, b: crate::Budget<'_>) -> crate::R<()> {
+    pub(crate) fn copy_order_to<U>(&self, target: &List<U>, b: crate::Budget<'_>) -> crate::R<()> {
         match self.header().order.get().map(Box::as_ref) {
             Some(EntryOrder::Insertion { slots, normalized }) => {
                 target.retain_order(InsertionOrder(b.vec_of(slots)?));

@@ -10,7 +10,9 @@ Constants use `warpspec_value::Value` in both the generator and the interpreter.
 The generator keeps universe bounds and layout information in `univ.rs`.
 A set literal retains its written order for membership tests. Operations such
 as `Cardinality` force comparisons before the generator removes duplicates.
-If the generator cannot reproduce TLC’s order, it stops without a verdict.
+Finite sets compare by size and then by their members, including when one
+set is stored as a description. If the generator cannot reproduce TLC’s order, it
+stops without a verdict.
 
 - `direct_lir::lower` keeps the checks on states that constraints discard. It keeps
   the original positions of discarded initial states and the visitor operations

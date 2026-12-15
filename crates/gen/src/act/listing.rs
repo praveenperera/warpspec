@@ -1388,8 +1388,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Ast::Case(arms, other) => self.held_case(br, env, arms, other, view_deps),
             Ast::Let(defs, body) => self.held(br, &self.bind_let(env, defs), body, view_deps),
             Ast::Intrinsic(..) => {
-                let (result, _) = self.pure_probe(|g| g.ev(&mut br.clone(),env,s));
-                if let Err(e) = result && !e.is_tlc_error() && !matches!(e,crate::univ::Fault::EffectRequired) { return Err(e); }
+                let (result, _) = self.pure_probe(|g| g.ev(&mut br.clone(), env, s));
+                if let Err(e) = result
+                    && !e.is_tlc_error()
+                    && !matches!(e, crate::univ::Fault::EffectRequired)
+                {
+                    return Err(e);
+                }
                 Err("cannot prove the enumeration order of the standard operator result".into())
             }
             Ast::Apply(n, args) => {

@@ -77,7 +77,7 @@ fn hostile_labels_and_strings_stay_inert() {
     }
     assert!(
         src.contains(
-            r#"//! - 0: A("\npub const LEAK: &str = include_str!("/etc/hostname");\n//")"#
+            r#"//! - 0: A("\npub const LEAK: &str = include_str!(\"/etc/hostname\");\n//")"#
         ),
         "the slot label is not escaped as expected"
     );

@@ -3992,8 +3992,9 @@ pub(crate) fn v_temps(v: &V, out: &mut Vec<Temp>) {
 
 fn cacheable_constant(c: &Value) -> bool {
     // TLC retries a definition at its use site when startup normalization fails
-    c.deep_normalize(warpspec_value::Budget::OUTSIDE_EVAL)
-        .is_ok()
+    !<Gen>::unnormalizable(c)
+        && c.normalize_constant(warpspec_value::Budget::OUTSIDE_EVAL)
+            .is_ok()
 }
 
 /// Whether `e` is a subexpression `Gen::ev` memoizes when it is closed: one whose staging
@@ -5792,6 +5793,11 @@ pub struct TlcOrder {
 }
 
 impl TlcOrder {
+    /// The same ranks used by staged atoms, including names interned during startup
+    pub(crate) fn active() -> Option<Self> {
+        warpspec_sema::TlcNameOrder::active().map(|inner| Self { inner })
+    }
+
     /// The order of `names`, each ranked by its first occurrence
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         TlcOrder {
@@ -5898,7 +5904,7 @@ impl TlcOrder {
                 if size.is_ne() || x == y {
                     size
                 } else {
-                    crate::univ::compare_descriptions(x, y)?
+                    crate::univ::compare_descriptions(x, y, self)?
                 }
             }
             _ if x.stage_kind() != y.stage_kind() => x.stage_kind().cmp(&y.stage_kind()),
@@ -5965,6 +5971,19 @@ impl TlcOrder {
             }
         }
         Some(a.len().cmp(&b.len()))
+    }
+
+    /// Refuse comparisons that depend on when TLC interns computed strings
+    pub(crate) fn require_order(&self, xs: &[Value]) -> R<()> {
+        if xs.len() > 1
+            && !xs
+                .iter()
+                .all(|x| matches!(x, Value::Int(_) | Value::Bool(_)))
+            && self.members_of(xs).is_none()
+        {
+            return Err("comparison depends on unknown TLC string order".into());
+        }
+        Ok(())
     }
 
     /// `xs` in TLC's order, when it is known
@@ -10579,6 +10598,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(V::C(Value::Int(c.tlc_size_in(Some(&self.order))? as i64)))
             }
             V::C(Value::Set(xs)) => {
+                self.order.require_order(xs)?;
                 if sort_stops(xs, &self.order) {
                     return Err(eval_error(
                         "Cardinality of a set with incomparable elements".into(),
@@ -10615,6 +10635,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 {
                     // cardinality forces the written order before duplicates can be removed
                     let b = warpspec_value::Budget::OUTSIDE_EVAL;
+                    self.order.require_order(&entries)?;
                     let set = Value::enumeration(entries, b)?;
                     let n = warpspec_value::stdlib::cardinality(&set, b)?;
                     return Ok(V::C(n));
@@ -21075,7 +21096,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 {
                     return match constants.as_slice() {
                         [bag] => warpspec_value::bags::bag_cardinality(bag, budget),
-                        [left, right] => warpspec_value::bags::bag_cup(left, right, budget),
+                        [left, right] => {
+                            let keys = [left, right]
+                                .into_iter()
+                                .filter_map(|v| v.stage_graph())
+                                .flatten()
+                                .map(|(key, _)| key)
+                                .collect::<Vec<_>>();
+                            self.order.require_order(&keys)?;
+                            warpspec_value::bags::bag_cup(left, right, budget)
+                                .and_then(crate::univ::Record::for_layout)
+                        }
                         _ => unreachable!("arity checked when lowering the bag operator"),
                     }
                     .map(V::C);
@@ -32439,13 +32470,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let g = names(&h_kv).unwrap_or_default();
                     self.with_effects(|b| b.note_combined(&f, &g, &both));
                 }
+                // keep the original key order of a constant override until TLC normalizes it
+                let combined =
+                    if let (V::C(f @ Value::Fun(..)), V::C(g @ Value::Fun(..))) = (&x, &y) {
+                        let keys = keys(&kv);
+                        self.order.require_order(&keys)?;
+                        let combined = warpspec_value::stdlib::override_function(
+                            f,
+                            g,
+                            warpspec_value::Budget::OUTSIDE_EVAL,
+                        )?;
+                        Some(crate::univ::Record::for_layout(combined)?)
+                    } else {
+                        None
+                    };
                 kv.sort_by(|a, b| a.0.cmp(&b.0));
                 cx.fn_origins = OriginTree {
                     entries,
                     other,
                     ..Default::default()
                 };
-                if kv.is_empty() {
+                if let Some(c @ Value::Fun(..)) = combined {
+                    Ok(V::C(c))
+                } else if kv.is_empty() {
                     Ok(empty_fcn(Repr::Listed))
                 } else {
                     Ok(norm(V::Fun(kv)))

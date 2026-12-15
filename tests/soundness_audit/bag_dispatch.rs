@@ -281,7 +281,7 @@ fn bag_cup_compares_from_the_right_key() {
         // answer the lookup without ever comparing the function to a model value
         (
             r"(([n \in Nat |-> n] :> 1) (+) ((m1 :> 1) @@ (m2 :> 1)))[m2] = 1",
-            Tlc::Refused,
+            Tlc::Successor(75, "next_evaluation", &trace),
         ),
     ] {
         let spec = format!(

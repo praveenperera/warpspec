@@ -792,29 +792,7 @@ impl<'p> Machine<'p> {
             }
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
-                let budget = self.budget();
-                let (Some(mut kv), Some(gv)) = (f.graph(budget)?, g.graph(budget)?) else {
-                    return Err(Fault::module(format!(
-                        "Attempted to apply @@ to {f} and {g}, which are not both functions"
-                    )));
-                };
-                // TLC's CombineFcn asks each key of g whether it equals a key of f, in turn,
-                // which compares sets as built rather than by their listings
-                let n = kv.len();
-                for (k, v) in gv {
-                    let mut found = false;
-                    for (fk, _) in &kv[..n] {
-                        budget.tick()?;
-                        if value::eq(&k, fk, budget)? {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        budget.push(&mut kv, (k, v))?;
-                    }
-                }
-                Value::fun(kv, Dom::Listed, budget)
+                warpspec_value::stdlib::override_function(&f, &g, self.budget())
             }
             Bi::Permutations => {
                 let s = ev(0)?.members(self.budget()).map_err(|f| match f {
@@ -866,7 +844,7 @@ impl<'p> Machine<'p> {
             }
             Bi::ToString => {
                 let v = ev(0)?;
-                if crate::value::holds_multi_field_record(&v) {
+                if warpspec_value::val::has_unknown_record_order(&v) {
                     return Err(Fault::unsupported(
                         "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
                     ));

@@ -207,6 +207,15 @@ pub struct TlcNameOrder {
 }
 
 impl TlcNameOrder {
+    /// Return the name ranks installed for the current evaluation
+    pub fn active() -> Option<Self> {
+        NAME_RANKS.with_borrow(|orders| {
+            orders.last().map(|(_, ranks)| Self {
+                ranks: ranks.clone(),
+            })
+        })
+    }
+
     /// Creates an order from `names`, each ranked by its first occurrence.
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         TlcNameOrder {

@@ -250,6 +250,11 @@ impl Value {
         }
     }
 
+    /// Keep the original order at each use site if startup discards this definition
+    pub fn normalize_constant(&self, b: Budget<'_>) -> R<()> {
+        crate::list::try_order(|| self.deep_normalize(b))
+    }
+
     /// Normalize nested values in snapshot order before normalizing their container
     pub fn deep_normalize(&self, b: Budget<'_>) -> R<()> {
         b.tick()?;

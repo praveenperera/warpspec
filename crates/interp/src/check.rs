@@ -964,12 +964,7 @@ pub fn run<F: FnMut(Progress)>(
     };
     let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    let run = || run_with(&m, prog, limits.clone(), &mut notes, progress);
-    let r = if limits.cancel.is_some() || limits.max_elapsed.is_some() {
-        warpspec_value::list::isolated_order(run)
-    } else {
-        run()
-    };
+    let r = run_with(&m, prog, limits.clone(), &mut notes, progress);
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
     // was evaluating and whatever caught the fault on the way out
     if let Some(why) = m.memory.stopped()

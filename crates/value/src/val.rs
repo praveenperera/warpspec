@@ -472,8 +472,8 @@ impl<'a> Budget<'a> {
 pub struct Items<T>(pub(crate) List<T>);
 
 impl<T> Items<T> {
-    /// Copy entries after a value-only update, keeping the domain and independent normalization state
-    pub fn updated(&self, entries: Vec<T>, b: Budget<'_>) -> R<Self> {
+    /// Copy entries with an unchanged domain, keeping the domain and independent normalization state
+    pub fn updated<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
         assert_eq!(self.len(), entries.len());
         let updated = b.items(entries)?;
         self.0.copy_order_to(&updated.0, b)?;
@@ -2077,7 +2077,37 @@ fn function_order(a: &Value, b: &Value) -> Ordering {
     })
 }
 
+type CompareSets = fn(&Value, &Value) -> Option<Ordering>;
+thread_local! {
+    static SET_ORDER: std::cell::Cell<Option<CompareSets>> = const { std::cell::Cell::new(None) };
+}
+
+/// Apply a staging order to described sets, including keys nested in other values.
+/// The caller must keep the order stable for the lifetime of sorted collections and
+/// break ties between structurally distinct descriptions
+pub fn with_set_order<T>(compare: CompareSets, evaluate: impl FnOnce() -> T) -> T {
+    struct Restore(Option<CompareSets>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SET_ORDER.set(self.0);
+        }
+    }
+    let _guard = Restore(SET_ORDER.replace(Some(compare)));
+    evaluate()
+}
+
 fn set_order(a: &Value, b: &Value) -> Ordering {
+    if (matches!(a, Value::Lazy(_)) || matches!(b, Value::Lazy(_)))
+        && let Some(compare) = SET_ORDER.get()
+        && let Some(order) = compare(a, b)
+    {
+        return order;
+    }
+    structural_set_order(a, b)
+}
+
+// distinguish descriptions when semantic comparison cannot decide
+fn structural_set_order(a: &Value, b: &Value) -> Ordering {
     // intervals and held sets compare exactly as their listings, without expanding a range
     let length = |v: &Value| {
         v.listed().map(|xs| xs.len() as u128).or_else(|| {
@@ -2098,7 +2128,7 @@ fn set_order(a: &Value, b: &Value) -> Ordering {
             (Some((lo, hi)), None) => (lo..=hi)
                 .map(Value::Int)
                 .cmp(b.listed().unwrap().iter().cloned()),
-            (None, Some(_)) => set_order(b, a).reverse(),
+            (None, Some(_)) => structural_set_order(b, a).reverse(),
             (None, None) => a.listed().unwrap().cmp(b.listed().unwrap()),
         }),
     }
@@ -4028,8 +4058,8 @@ pub fn holds_multi_field_record(v: &Value) -> bool {
     any_record(v, |fs| fs.len() > 1)
 }
 
-// a materialized graph can include records from engines that retained only sorted fields
-fn has_unknown_record_order(v: &Value) -> bool {
+/// Whether a multi-field record lost its construction order
+pub fn has_unknown_record_order(v: &Value) -> bool {
     any_record(v, |fs| fs.len() > 1 && !fs.0.tracks_order())
 }
 

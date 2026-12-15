@@ -2,6 +2,9 @@
 
 Use one interner and evaluation budget for all values in a check.
 
+Use `Value::normalize_constant` before caching a definition. If a nested
+comparison fails, this restores the order of all entries already visited.
+
 Use `list::isolated_order` around speculative evaluations that share values
 with the caller. Comparisons can change the order seen inside the evaluation.
 The caller sees the original order when the evaluation ends. An `EXCEPT`

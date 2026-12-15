@@ -3163,8 +3163,14 @@ impl Builtins {
 
     fn set_to_seq(&self, s: &Value) -> R<Value> {
         let b = Budget::OUTSIDE_EVAL;
-        let Value::Set(xs) = s else {
-            return warpspec_value::stdlib::set_to_seq(s, b);
+        let listed;
+        let xs = match s {
+            Value::Set(xs) => &xs[..],
+            Value::Lazy(_) if s.count().is_some() => {
+                listed = s.elems()?;
+                listed.as_slice()
+            }
+            _ => return warpspec_value::stdlib::set_to_seq(s, b),
         };
         if crate::stage::sort_stops(xs, &self.order) {
             return Err(eval_error(format!(
@@ -3695,10 +3701,43 @@ impl Builtins {
         Ok(v)
     }
 
+    // CSV normalizes nested values before printing. Computed strings in tuple slots
+    // and function images need no rank unless a surrounding collection compares them
+    fn require_csv_order(&self, v: &Value) -> R<()> {
+        match v {
+            Value::Seq(xs, _) => xs.iter().try_for_each(|x| self.require_csv_order(x)),
+            Value::Rec(fs, _) => {
+                self.order
+                    .fields(&fs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>())
+                    .ok_or("CSV record has unknown TLC field order")?;
+                fs.iter().try_for_each(|(_, x)| self.require_csv_order(x))
+            }
+            Value::Fun(kv, _) => {
+                self.order
+                    .members(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>())
+                    .ok_or("CSV function has unknown TLC domain order")?;
+                for (k, x) in kv.iter() {
+                    self.require_csv_order(k)?;
+                    self.require_csv_order(x)?;
+                }
+                Ok(())
+            }
+            Value::Set(xs) => {
+                self.order.require_order(xs)?;
+                xs.iter().try_for_each(|x| self.require_csv_order(x))
+            }
+            Value::Lazy(_) if !names_known(v, &self.order) => {
+                Err("CSV set has unknown TLC member order".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// CSVWrite: `template` formatted with the values of `v`, each as TLC prints it, appended
     /// as a line. TLC deep-normalizes `v` first (`CSV.write`), so every record in it, also
     /// one built right there, lists its fields in TLC's order of names
     fn csv_write(&mut self, template: &str, v: &Value, path: &str) -> R<Value> {
+        self.require_csv_order(v)?;
         let line = formats::csv_write(template, v, Budget::OUTSIDE_EVAL)?;
         self.write_file(path, line.as_bytes(), true, false, "CSVWrite")?;
         Ok(Value::Bool(true))
@@ -3709,6 +3748,7 @@ impl Builtins {
     /// record first (`CSV.writeRecord`), so its fields and every record in its values are in
     /// TLC's order of names, which `record_fields` keeps
     fn csv_write_record(&mut self, r: &Value, delim: &str, headers: bool, path: &str) -> R<Value> {
+        self.require_csv_order(r)?;
         let text = formats::csv_write_record(r, delim, headers, Budget::OUTSIDE_EVAL)?;
         self.write_file(path, text.as_bytes(), true, false, "CSVWriteRecord")?;
         Ok(Value::Bool(true))
@@ -3816,8 +3856,12 @@ impl Builtins {
         if let Some(ps) = params {
             let ps = strings(ps, "strings")?;
             for a in &mut argv {
-                *a = java_format(a, &ps)
-                    .map_err(|m| eval_error(m.message().replacen("CSVWrite", op, 1)))?;
+                *a = java_format(a, &ps).map_err(|fault| match fault {
+                    warpspec_value::Fault::Eval(message) => {
+                        eval_error(message.replacen("CSVWrite", op, 1))
+                    }
+                    other => other,
+                })?;
             }
         }
         let vars: Vec<(String, String)> = match env {
@@ -5272,9 +5316,12 @@ fn write_tlc(o: &mut String, v: &Value, ord: Option<&Printer>, held: &HeldFields
         }
         Value::Fun(kv, _) => {
             let member = held.member();
-            let kv = ord
-                .and_then(|t| t.order.sort_graph(kv.to_vec()))
-                .unwrap_or_else(|| kv.to_vec());
+            let kv = if v.normalization() == warpspec_value::Normalization::Insertion {
+                kv.snapshot_iter().cloned().collect()
+            } else {
+                ord.and_then(|t| t.order.sort_graph(kv.to_vec()))
+                    .unwrap_or_else(|| kv.to_vec())
+            };
             o.push('(');
             for (i, (k, x)) in kv.iter().enumerate() {
                 if i > 0 {
@@ -5426,7 +5473,13 @@ fn json_snapshot(v: &Value, ord: Option<&Printer>, held: &HeldFields) -> R<Value
         ),
         Value::Set(_) | Value::Lazy(_) => {
             let xs = v.elems()?;
-            let ordered = ord.and_then(|p| p.order.sort(&xs)).unwrap_or(xs);
+            let ordered = match ord {
+                Some(p) => p
+                    .order
+                    .sort(&xs)
+                    .ok_or("JSON set has unknown TLC member order")?,
+                None => xs,
+            };
             Value::Set(
                 b.items(
                     ordered
@@ -5437,9 +5490,13 @@ fn json_snapshot(v: &Value, ord: Option<&Printer>, held: &HeldFields) -> R<Value
             )
         }
         Value::Fun(kv, dom) => {
-            let ordered = ord
-                .and_then(|p| p.order.sort_graph(kv.to_vec()))
-                .unwrap_or_else(|| kv.to_vec());
+            let ordered = match ord {
+                Some(p) => p
+                    .order
+                    .sort_graph(kv.to_vec())
+                    .ok_or("JSON function has unknown TLC domain order")?,
+                None => kv.to_vec(),
+            };
             Value::Fun(
                 b.items(
                     ordered

@@ -2969,7 +2969,7 @@ impl<'p> Machine<'p> {
         }
         // SpecProcessor discards a constant that fails deepNormalize. Its
         // body runs again at the use site with the current action's source
-        if let Err(fault) = v.deep_normalize(self.budget()) {
+        if let Err(fault) = v.normalize_constant(self.budget()) {
             if fault.is_refusal() {
                 return Err(fault);
             }

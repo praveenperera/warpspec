@@ -66,8 +66,10 @@ pub(crate) fn value(c: &Value) -> Val {
         Value::Model(s) => Val::Model(s.to_string()),
         Value::Seq(xs, _) => Val::Seq(xs.iter().map(value).collect()),
         Value::Set(xs) => Val::Set(xs.iter().map(value).collect()),
-        Value::Rec(fs, _) => Val::Rec(fs.iter().map(|(n, x)| (n.to_string(), value(x))).collect()),
-        Value::Fun(_, _) => {
+        Value::Rec(fs, warpspec_value::RecordForm::Record) => {
+            Val::Rec(fs.iter().map(|(n, x)| (n.to_string(), value(x))).collect())
+        }
+        Value::Fun(_, _) | Value::Rec(_, warpspec_value::RecordForm::Function) => {
             let kv = c.stage_graph().unwrap_or_default();
             match keyed(kv.into_iter().map(|(k, x)| (k, value(&x))).collect()) {
                 Map::Seq(xs) => Val::Seq(xs),

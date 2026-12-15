@@ -2112,7 +2112,7 @@ fn cv_calls(c: &Value, o: &mut String) {
         Value::Rec(_, _) | Value::Fun(_, _) => {
             let kv = c.stage_graph().unwrap();
             let keys: Vec<&Value> = kv.iter().map(|(k, _)| k).collect();
-            let shape = if matches!(c, Value::Rec(_, _)) {
+            let shape = if matches!(c, Value::Rec(_, warpspec_value::RecordForm::Record)) {
                 Shape::Rec
             } else {
                 Shape::of(&keys)

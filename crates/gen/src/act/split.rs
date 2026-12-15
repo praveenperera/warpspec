@@ -34,7 +34,6 @@ impl<'a> Argument<'a> {
     }
     fn display(&self) -> String {
         match self {
-            Self::Value(Value::Str(s)) => format!("\"{s}\""),
             Self::Value(v) => v.to_string(),
             Self::Member(..) => unreachable!("domain member used as a call argument"),
             Self::Operator(_, n) => format!("<Operator {n}>"),

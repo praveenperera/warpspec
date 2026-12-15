@@ -54,24 +54,26 @@ pub(crate) fn compile(
         promoted.clear();
         let staged = Rc::new(RefCell::new(seen.clone()));
         let mut init_seen = None;
-        let res =
-            compile_staged(args, extra, reach, promoted, &staged, &mut init_seen).map_err(|e| {
-                if promoted.is_empty() {
-                    e
-                } else {
-                    Promoted {
-                        leaves: promoted.clone(),
-                        cause: e,
-                    }
-                    .into()
+        let res = warpspec_value::val::with_set_order(univ::staged_set_order, || {
+            compile_staged(args, extra, reach, promoted, &staged, &mut init_seen)
+        })
+        .map_err(|e| {
+            if promoted.is_empty() {
+                e
+            } else {
+                Promoted {
+                    leaves: promoted.clone(),
+                    cause: e,
                 }
-            });
+                .into()
+            }
+        });
         // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
         // whether two forms of one set are equal, so neither the model nor an error such as a
         // false ASSUME would be TLC's
         if let Some(pair) = univ::UNDECIDED_ORDER.with(|u| u.take()) {
             bail!(
-                "TLC orders the sets {pair} by their members, which are too many to list or held in two forms"
+                "TLC orders the sets {pair} by their members, but their order or representation is uncertain"
             );
         }
         // an intermediate widening round, an enum promotion, or a temporaries-cap retry discards
@@ -3887,6 +3889,10 @@ impl Rooms {
 
 /// Generates the model, regenerating while inferred universes or invariant bounds widen
 pub(crate) fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
+    warpspec_value::val::with_set_order(univ::staged_set_order, || generate_in_order(args))
+}
+
+fn generate_in_order(args: &Args) -> Result<(Model, Report)> {
     // inferred universes grow until no successor stores a value outside them
     let mut extra: BTreeMap<String, BTreeSet<Value>> = BTreeMap::new();
     let mut round = 0;
