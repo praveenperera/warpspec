@@ -27,3 +27,10 @@ Use one interner and evaluation budget for all values in a check.
 `Lazy::Any` and `Lazy::Perms` are always available. Pass the check's interner
 to `longest_common_prefix` for string results. Integer function keys print
 in sorted order without changing the order seen by bag operators.
+
+Use `Value::insertion_record` to retain JSON or CSV field order. A duplicate
+CSV column name causes a refusal. Use `Items::snapshot_iter` to read values
+in their current order. CSV output calls `Value::deep_normalize` before
+formatting. SVG requires a record for each element and reads attributes in
+snapshot order. `Value::tuple_items` converts an empty record to an empty
+tuple without changing the original record.

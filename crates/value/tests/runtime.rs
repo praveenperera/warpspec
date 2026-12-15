@@ -74,11 +74,11 @@ fn singleton_union_remains_enumerable_and_fails_when_printed() {
         assert_eq!(union.runtime_class(), Class::Union);
         assert!(matches!(
             module_argument("test", "bag", &union, B),
-            Fault::Eval(_)
+            Fault::Sourced(_)
         ));
         assert!(matches!(
             bags::bag_cardinality(&tuple(vec![union.clone()]), B),
-            Err(Fault::Eval(_))
+            Err(Fault::Sourced(_))
         ));
         assert!(matches!(
             stdlib::cardinality(&union, B),
@@ -103,7 +103,7 @@ fn singleton_union_remains_enumerable_and_fails_when_printed() {
         Err(Fault::Module(_))
     ));
     let union = stdlib::union(set(vec![nat.clone()]), B).unwrap();
-    assert!(matches!(member(&union, &nat, B), Err(Fault::Eval(_))));
+    assert!(matches!(member(&union, &nat, B), Err(Fault::Sourced(_))));
 }
 
 #[test]
@@ -517,7 +517,7 @@ fn module_errors_preserve_printing_faults_and_overflow() {
     let invalid = Value::insertion_function(vec![(union.clone(), Int(0))], B).unwrap();
     assert!(matches!(
         bags::fold_bag(&invalid, Int(0), B, |a, _| Ok(a)),
-        Err(Fault::Eval(_))
+        Err(Fault::Sourced(_))
     ));
     let i = Interner::default();
     for v in [&Int(1), &union] {
@@ -686,7 +686,7 @@ fn preallocated_results_and_enumerators_bypass_set_growth_limits() {
 }
 
 #[test]
-fn file_and_svg_operators_convert_lazy_and_string_keyed_functions() {
+fn svg_requires_record_elements_but_file_operators_convert_functions() {
     use warpspec_value::{LazyEval, LazyFilterId, LazyFunId, R};
     struct Functions(Vec<Value>);
     impl LazyEval for Functions {
@@ -716,15 +716,15 @@ fn file_and_svg_operators_convert_lazy_and_string_keyed_functions() {
     let s = |name: &str| Value::Str(i.atom(name));
     let f = Value::insertion_function(vec![(s("a"), Int(1))], B).unwrap();
     let elem = |name: &str, children: Value| {
-        Value::insertion_function(
+        Value::insertion_record(
             vec![
-                (s("name"), s(name)),
+                (i.atom("name"), s(name)),
                 (
-                    s("attrs"),
+                    i.atom("attrs"),
                     Value::insertion_function(vec![(s("id"), s(name))], B).unwrap(),
                 ),
-                (s("innerText"), s("")),
-                (s("children"), children),
+                (i.atom("innerText"), s("")),
+                (i.atom("children"), children),
             ],
             B,
         )
@@ -757,11 +757,203 @@ fn file_and_svg_operators_convert_lazy_and_string_keyed_functions() {
         formats::json_file_text(&handle(1), b).unwrap(),
         r#"[{"a":1}]"#
     );
-    for v in [root, handle(2)] {
-        assert_eq!(
-            formats::svg_elem(&v, b).unwrap(),
-            "<g id='g'><y id='y'></y><x id='x'></x></g>"
-        );
-        assert_eq!(keys(&children), [Int(2), Int(1)]);
+    assert_eq!(
+        formats::svg_elem(&root, b).unwrap(),
+        "<g id='g'><y id='y'></y><x id='x'></x></g>"
+    );
+    assert_eq!(keys(&children), [Int(2), Int(1)]);
+    let function = Value::insertion_function(root.snapshot(b).unwrap().unwrap(), b).unwrap();
+    for v in [function, handle(2)] {
+        assert!(matches!(formats::svg_elem(&v, b), Err(Fault::Eval(_))));
     }
+}
+
+#[test]
+fn empty_json_records_convert_without_losing_their_class() {
+    let i = Interner::default();
+    let e = formats::json_file_value("{}", "empty", &i, B).unwrap();
+    assert_eq!(formats::json_file_text(&e, B).unwrap(), "{}");
+    assert_eq!(formats::nd_json_file_text(&e, B).unwrap(), "");
+    assert_eq!(
+        formats::csv_write("empty", &e, B).unwrap(),
+        format!("empty{NEWLINE}")
+    );
+    assert_eq!(
+        formats::csv_read(&e, ",", None, &i, B).unwrap(),
+        Value::empty_seq()
+    );
+    assert!(!stdlib::contains_in_seq(&e, &Int(1), B).unwrap());
+    let sorted = stdlib::sort_seq(&e, B, |_, _| unreachable!()).unwrap();
+    assert_eq!(sorted.runtime_class(), Class::Tuple);
+    assert_eq!(sorted, Value::empty_seq());
+    let one = set(vec![Int(1)]);
+    assert!(member(&e, &lazy(Lazy::Seq(one.clone())), B).unwrap());
+    assert!(!member(&e, &lazy(Lazy::Product(vec![one, set(vec![Int(2)])])), B).unwrap());
+    assert_eq!(e.runtime_class(), Class::Record);
+    assert_eq!(e.to_tla_string(B).unwrap(), "[]");
+}
+
+#[test]
+fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
+    let i = Interner::with_order(["a", "b"].map(String::from));
+    let s = |n: &str| Value::Str(i.atom(n));
+    let json = || formats::json_file_value(r#"{"b":1,"a":2}"#, "input", &i, B).unwrap();
+    let record = json();
+    assert_eq!(formats::to_json(&record, B).unwrap(), r#"{"b":1,"a":2}"#);
+    assert_eq!(record.to_tla_string(B).unwrap(), "[b |-> 1, a |-> 2]");
+    assert_eq!(record.apply(&s("a"), B).unwrap(), Some(Int(2)));
+    assert_eq!(record.normalization(), Normalization::Insertion);
+    let line = formats::csv_write("%s", &tuple(vec![record.clone()]), B).unwrap();
+    assert_eq!(line, format!("[a |-> 2, b |-> 1]{NEWLINE}"));
+    assert_eq!(record.normalization(), Normalization::Normalized);
+    let outer =
+        Value::insertion_record(vec![(i.atom("b"), json()), (i.atom("a"), Int(0))], B).unwrap();
+    assert_eq!(
+        formats::csv_write_record(&outer, ";", true, B).unwrap(),
+        format!("a;b{NEWLINE}0;[a |-> 2, b |-> 1]{NEWLINE}")
+    );
+    let read = |cols| formats::csv_read(&tuple(cols), ",", Some("1,2"), &i, B);
+    let rows = read(vec![s("b"), s("a")]).unwrap();
+    assert_eq!(
+        formats::to_json(&rows, B).unwrap(),
+        r#"[{"b":"1","a":"2"}]"#
+    );
+    assert!(matches!(
+        read(vec![s("a"), s("a")]),
+        Err(Fault::Unsupported(_))
+    ));
+    let attrs = formats::json_file_value(r#"{"b":"1","a":"2"}"#, "attrs", &i, B).unwrap();
+    let root = Value::rec(
+        vec![
+            (i.atom("name"), s("g")),
+            (i.atom("attrs"), attrs.clone()),
+            (i.atom("innerText"), s("")),
+            (i.atom("children"), Value::empty_seq()),
+        ],
+        B,
+    )
+    .unwrap();
+    assert_eq!(formats::svg_elem(&root, B).unwrap(), "<g b='1' a='2'></g>");
+    assert_eq!(attrs.normalization(), Normalization::Insertion);
+}
+
+#[test]
+fn permutations_compare_domains_first_and_union_grows_a_bounded_listing() {
+    let p = lazy(Lazy::Perms(lazy(Lazy::Interval(1, 2))));
+    let f = Value::insertion_function(vec![(Int(1), Value::TRUE), (Int(3), Int(1))], B).unwrap();
+    assert!(!member(&f, &p, B).unwrap());
+    let bad = Value::insertion_function(vec![(Int(1), Value::TRUE), (Int(2), Int(1))], B).unwrap();
+    assert!(matches!(member(&bad, &p, B), Err(Fault::Eval(_))));
+    let mut b = B;
+    b.max_set_size = 5;
+    let perms = lazy(Lazy::Perms(lazy(Lazy::Interval(1, 4))));
+    for outer in [
+        set(vec![perms.clone()]),
+        Value::set_sorted(Items::small(vec![perms])),
+    ] {
+        assert!(matches!(stdlib::union(outer, b), Err(Fault::Eval(_))));
+    }
+    assert_eq!(
+        stdlib::union(set(vec![p.clone()]), b).unwrap(),
+        p.force(b).unwrap()
+    );
+    let xs = Items::small((1..=11).map(Int).collect());
+    let diff = Value::unreduced_walk(
+        xs,
+        true,
+        Origin::Diff(lazy(Lazy::Interval(1, 11)), Value::empty_set()),
+    );
+    assert!(matches!(
+        stdlib::quantify(&diff, b, |_| unreachable!()),
+        Err(Fault::Eval(_))
+    ));
+}
+
+#[test]
+fn sequence_overrides_preserve_fault_order_and_return_tuples() {
+    let i = Interner::default();
+    let non_tuple = graph(&[(1, 1), (3, 2)]);
+    let s = set(vec![
+        tuple(vec![Int(1)]),
+        tuple(vec![Int(2)]),
+        non_tuple.clone(),
+    ]);
+    assert_eq!(
+        stdlib::longest_common_prefix(&s, &i, B).unwrap(),
+        Value::empty_seq()
+    );
+    let s = set(vec![Value::empty_seq(), tuple(vec![Int(2)]), non_tuple]);
+    assert!(matches!(
+        stdlib::longest_common_prefix(&s, &i, B),
+        Err(Fault::Module(_))
+    ));
+    let f = graph(&[(1, 5)]);
+    for result in [
+        stdlib::remove_first(&f, &Int(6), B),
+        stdlib::remove_first_match(&f, B, |_| Ok(false)),
+    ] {
+        let v = result.unwrap();
+        assert_eq!(v.domain_form(), Some(Dom::Tuple));
+        assert_eq!(formats::to_json_object(&v, B).unwrap(), r#"{"0":5}"#);
+    }
+    assert!(matches!(
+        stdlib::set_to_seq(&lazy(Lazy::Nat), B),
+        Err(Fault::Module(_))
+    ));
+    let f = graph(&[(4, 2), (2, 1), (1, 2), (3, 1)]);
+    assert_eq!(
+        stdlib::anti_function(&f, B).unwrap(),
+        tuple(vec![Int(2), Int(1)])
+    );
+}
+
+#[test]
+fn canonical_storage_never_publishes_comparison_side_effects() {
+    let union = |n| lazy(Lazy::Union(set(vec![lazy(Lazy::Interval(n, n))])));
+    let lhs = union(1);
+    let rhs = union(2);
+    let singleton = |key| Value::insertion_function(vec![(key, Int(1))], B).unwrap();
+    let result =
+        stdlib::override_function(&singleton(lhs.clone()), &singleton(rhs.clone()), B).unwrap();
+    assert_eq!(result.snapshot(B).unwrap().unwrap().len(), 2);
+    assert_eq!(lhs.normalization(), Normalization::Lazy);
+    assert_eq!(rhs.normalization(), Normalization::Normalized);
+    let a = graph(&[(2, 3), (1, 4)]);
+    let b = graph(&[(2, 1), (1, 2)]);
+    let outer =
+        Value::insertion_function(vec![(a.clone(), Int(1)), (b.clone(), Int(2))], B).unwrap();
+    assert_eq!(outer.snapshot(B).unwrap().unwrap().len(), 2);
+    assert_eq!(keys(&a), [Int(2), Int(1)]);
+    assert_eq!(keys(&b), [Int(2), Int(1)]);
+    let u = union(3);
+    let model = Value::Model(Interner::default().atom("m"));
+    assert!(!eq(&u, &model, B).unwrap());
+    assert_eq!(u.normalization(), Normalization::Normalized);
+    let held = Value::Lazy(Lazy::Held(Items::small(vec![Int(1)]), lhs.clone()).into());
+    warpspec_value::fingerprinted(&held);
+    assert_eq!(lhs.normalization(), Normalization::Normalized);
+    let invalid = lazy(Lazy::Union(set(vec![lazy(Lazy::Nat)])));
+    assert!(matches!(invalid.to_tla_string(B), Err(Fault::Sourced(_))));
+    let Value::Lazy(l) = &invalid else {
+        unreachable!()
+    };
+    l.clear_source();
+    assert!(matches!(invalid.to_tla_string(B), Err(Fault::Eval(_))));
+}
+
+#[test]
+fn json_obeys_the_value_memory_budget() {
+    use warpspec_value::{Gate, MemoryLimit};
+    let i = Interner::default();
+    let gate = Gate::with_byte_cap(MemoryLimit::default(), 32);
+    let v = Value::Str(i.atom(&"x".repeat(128)));
+    assert!(matches!(
+        formats::to_json(&v, Budget::with_memory(&gate)),
+        Err(Fault::Unsupported(_))
+    ));
+    let gate = Gate::with_byte_cap(MemoryLimit::default(), 32);
+    assert!(matches!(
+        formats::json_file_value("[1,2,3,4,5]", "input", &i, Budget::with_memory(&gate)),
+        Err(Fault::Unsupported(_))
+    ));
 }

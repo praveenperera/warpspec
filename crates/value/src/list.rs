@@ -52,7 +52,7 @@ struct Header {
     /// The parts' hash, [`UNKNOWN`] until computed.
     hash: Cell<u64>,
     len: usize,
-    // keep both flags beside the checked reference count in the same word
+    // a checked u32 keeps the flags in the same word, aborting on clone overflow
     strong: Cell<u32>,
     /// Whether a model value is among the parts, once computed.
     model: Cell<Flag>,

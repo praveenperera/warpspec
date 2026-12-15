@@ -42,10 +42,17 @@ pub(crate) fn is_permutation(kv: Vec<(Value, Value)>, base: &Value, b: Budget<'_
     if kv.len() as u64 != crate::tlc_size(base, b)? {
         return Ok(false);
     }
-    let mut seen = b.vec(kv.len())?;
-    for (k, v) in kv {
+    let domain = base.members(b)?;
+    for ((key, _), expected) in kv.iter().zip(domain.iter()) {
         b.tick()?;
-        if !member(&k, base, b)? || !member(&v, base, b)? {
+        if !eq(key, expected, b)? {
+            return Ok(false);
+        }
+    }
+    let mut seen = b.vec(kv.len())?;
+    for (_, v) in kv {
+        b.tick()?;
+        if !member(&v, base, b)? {
             return Ok(false);
         }
         seen.push(v);
@@ -56,17 +63,20 @@ pub(crate) fn is_permutation(kv: Vec<(Value, Value)>, base: &Value, b: Budget<'_
 
 /// TLC's UNION retains a UnionValue unless both levels are enumerations
 pub fn union(s: Value, b: Budget<'_>) -> R<Value> {
-    let Some(outer) = crate::set_enum_items(&s)
-        .filter(|xs| xs.iter().all(|s| crate::set_enum_items(s).is_some()))
-    else {
+    if !crate::is_set_enum(&s) {
         return Ok(Value::Lazy(Lazy::Union(s).into()));
+    }
+    let enumeration = |v: &Value| match crate::set_enum_items(v) {
+        Some(xs) => Ok(xs.clone()),
+        None => v.members(b),
     };
+    let outer = enumeration(&s)?;
+    if !outer.iter().all(crate::is_set_enum) {
+        return Ok(Value::Lazy(Lazy::Union(s).into()));
+    }
     let mut out = Vec::new();
     for inner in outer.iter() {
-        for x in crate::set_enum_items(inner)
-            .expect("set enumeration")
-            .iter()
-        {
+        for x in enumeration(inner)?.iter() {
             b.tick()?;
             if !contains(&out, x, b)? {
                 b.check_set_size(out.len() as u64 + 1)?;
@@ -196,7 +206,7 @@ pub fn quantify(
 ) -> R<Value> {
     enumerable("Quantify", set, b)?;
     let mut n = 0;
-    for x in set.members_for_enum(b)?.iter() {
+    for x in set.members(b)?.iter() {
         b.tick()?;
         n += i64::from(predicate(x)?)
     }
@@ -234,15 +244,13 @@ pub fn fold_function(
 
 /// SetToSeq lists a set in TLC order
 pub fn set_to_seq(set: &Value, b: Budget<'_>) -> R<Value> {
+    enumerable("SetToSeq", set, b)?;
     set.members(b).map(Value::tuple)
 }
 
 fn tuple(v: &Value, b: Budget<'_>) -> R<crate::Items<Value>> {
-    match v {
-        Value::Seq(xs, _) => Ok(xs.clone()),
-        Value::LazyFun(id) => tuple(&b.lazy_eval()?.fun_materialize(*id)?, b),
-        _ => Err(crate::module_argument("sequence operator", "a tuple", v, b)),
-    }
+    v.tuple_items(b)?
+        .ok_or_else(|| crate::module_argument("sequence operator", "a tuple", v, b))
 }
 
 /// SortSeq uses TLC's stable insertion sort, including its comparator call order
@@ -344,7 +352,7 @@ pub fn remove_first_match(
             return Ok(Value::tuple(b.items(out)?));
         }
     }
-    Ok(seq.clone())
+    Ok(Value::tuple(xs))
 }
 
 /// LongestCommonPrefix of a nonempty set of tuples or strings
@@ -391,6 +399,9 @@ pub fn longest_common_prefix(s: &Value, interner: &crate::Interner, b: Budget<'_
         for i in 0..n {
             b.tick()?;
             if !eq(&first[i], &ys[i], b)? {
+                if i == 0 {
+                    return Ok(Value::empty_seq());
+                }
                 n = i;
                 break;
             }
@@ -653,17 +664,20 @@ pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
     let entries = f
         .graph(b)?
         .ok_or_else(|| crate::module_argument("AntiFunction", "a function", f, b))?;
-    let mut out = Vec::new();
-    'entry: for (key, image) in entries {
-        for (v, _) in &out {
-            b.tick()?;
-            if eq(&image, v, b)? {
-                continue 'entry;
-            }
+    // stable sorting keeps the first preimage in domain order for each image
+    let mut inverse = b.collect(entries.into_iter().map(|(k, v)| (v, k)))?;
+    crate::try_sort_by(&mut inverse, b, |a, c| crate::cmp(&a.0, &c.0, b))?;
+    let mut out: Vec<(Value, Value)> = b.vec(inverse.len())?;
+    for (image, key) in inverse {
+        b.tick()?;
+        if let Some((prior, _)) = out.last()
+            && eq(prior, &image, b)?
+        {
+            continue;
         }
-        b.push(&mut out, (image, key))?;
+        out.push((image, key));
     }
-    Value::fun(out, Dom::Listed, b)
+    fun_sorted(out, Dom::Listed, b)
 }
 
 /// Enumerate kSubset directly in lexicographic order when a caller requires its listing

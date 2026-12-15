@@ -2,7 +2,7 @@
 use std::fmt::Write as _;
 
 use crate::error::{Fault, R};
-use crate::{Atom, Budget, Interner, RecordForm, Value, module_argument};
+use crate::{Atom, Budget, Interner, Items, RecordForm, Value, module_argument};
 
 const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
@@ -285,11 +285,13 @@ pub fn java_parse_double(s: &str) -> Option<R<f64>> {
     body.parse::<f64>().ok().map(|x| Ok(sign(x)))
 }
 
-fn record_fields(v: &Value) -> R<Option<&[(Atom, Value)]>> {
-    v.normalize_order()?;
+fn record_fields(v: &Value) -> R<Option<Items<(Atom, Value)>>> {
+    if !matches!(v, Value::Rec(_, RecordForm::Record)) {
+        v.normalize_order()?;
+    }
     Ok(match v {
-        Value::Rec(fs, _) => Some(fs),
-        Value::Seq(xs, _) if xs.is_empty() => Some(&[]),
+        Value::Rec(fs, _) => Some(fs.clone()),
+        Value::Seq(xs, _) if xs.is_empty() => Some(Items::empty()),
         _ => None,
     })
 }
@@ -346,7 +348,8 @@ pub fn to_json_object(v: &Value, budget: Budget<'_>) -> R<String> {
 /// The text JsonSerialize writes for `v`, which must be a sequence or record
 pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
     let v = materialized(v, budget)?;
-    if !matches!(v, Value::Seq(..)) && record_fields(&v)?.is_none() {
+    // JsonSerialize checks conversions but writes the original value
+    if v.tuple_items(budget)?.is_none() && record_fields(&v)?.is_none() {
         return Err(module_argument(
             "JsonSerialize",
             "a sequence or record",
@@ -360,12 +363,13 @@ pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
 /// The text ndJsonSerialize writes for sequence `v`: each element's JSON on a line of its own
 pub fn nd_json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
     let v = materialized(v, budget)?;
-    let Value::Seq(xs, _) = &v else {
+    let Some(xs) = v.tuple_items(budget)? else {
         return Err(module_argument("ndJsonSerialize", "a sequence", &v, budget));
     };
     let mut text = String::new();
     for x in xs.iter() {
-        text.push_str(&to_json(x, budget)?);
+        write_json(&mut text, x, budget)?;
+        budget.reserve_str(&mut text, 1)?;
         text.push('\n');
     }
     Ok(text)
@@ -383,6 +387,7 @@ pub fn json_file_value(
             "JsonDeserialize of {path}, which starts with a byte order mark Gson reads past in a way the interpreter does not reproduce"
         )));
     }
+    budget.admit(text.len() as u64)?;
     let j: serde_json::Value = serde_json::from_str(text).map_err(|e| unparsed(path, e))?;
     from_json(&j, interner, budget)
 }
@@ -412,15 +417,17 @@ pub fn nd_json_file_value(
         if line.is_empty() {
             continue;
         }
+        budget.admit(line.len() as u64)?;
         let j: serde_json::Value = serde_json::from_str(line)
             .map_err(|e| unparsed(&format!("{path} at line {}", i + 1), e))?;
-        out.push(from_json(&j, interner, budget)?);
+        budget.push(&mut out, from_json(&j, interner, budget)?)?;
     }
     Value::seq(out, budget)
 }
 
 /// `s` as a JSON string, escaped as Gson escapes it
-fn json_string(o: &mut String, s: &str) {
+fn json_string(o: &mut String, s: &str, b: Budget<'_>) -> R<()> {
+    b.reserve_str(o, s.len().saturating_mul(6).saturating_add(2))?;
     o.push('"');
     for c in s.chars() {
         match c {
@@ -442,15 +449,18 @@ fn json_string(o: &mut String, s: &str) {
         }
     }
     o.push('"');
+    Ok(())
 }
 
 fn write_json(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
+    budget.tick()?;
+    budget.reserve_str(o, 22)?;
     match v {
         Value::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
         Value::Int(i) => {
             let _ = write!(o, "{i}");
         }
-        Value::Str(s) | Value::Model(s) => json_string(o, s.as_str()),
+        Value::Str(s) | Value::Model(s) => json_string(o, s.as_str(), budget)?,
         Value::Seq(xs, _) => write_json_array(o, xs, budget)?,
         Value::Set(_) | Value::Lazy(_) => write_json_array(o, &v.members(budget)?, budget)?,
         Value::Rec(..) | Value::Fun(..) => write_json_object(o, v, budget)?,
@@ -463,13 +473,16 @@ fn write_json(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
 }
 
 fn write_json_array(o: &mut String, xs: &[Value], budget: Budget<'_>) -> R<()> {
+    budget.reserve_str(o, 2)?;
     o.push('[');
     for (i, x) in xs.iter().enumerate() {
+        budget.reserve_str(o, 1)?;
         if i > 0 {
             o.push(',');
         }
         write_json(o, x, budget)?;
     }
+    budget.reserve_str(o, 1)?;
     o.push(']');
     Ok(())
 }
@@ -481,45 +494,57 @@ fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
         let mat = budget.lazy_eval()?.fun_materialize(*id)?;
         return write_json_object(o, &mat, budget);
     }
-    let pairs: Vec<(String, &Value)> = match v {
-        Value::Rec(fs, _) => v
-            .snapshot_iter(fs)
-            .map(|(a, x)| (a.as_str().to_string(), x))
-            .collect(),
-        Value::Seq(xs, _) => xs
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (i.to_string(), x))
-            .collect(),
-        Value::Fun(kv, _) => v
-            .print_entries(kv, true)?
-            .map(|(k, x)| {
-                let key = match k {
-                    Value::Str(s) => s.as_str().to_string(),
-                    k => k.to_tla_string(budget)?,
-                };
-                Ok((key, x))
-            })
-            .collect::<R<Vec<_>>>()?,
-        _ => return Err(Fault::eval(format!("{v} as a JSON object"))),
-    };
-    // Gson's object keeps one value for a key, and which one depends on the Java's order
-    // of the function's domain
-    let mut keys = std::collections::HashSet::new();
-    if let Some((k, _)) = pairs.iter().find(|(k, _)| !keys.insert(k.as_str())) {
-        return Err(Fault::unsupported(format!(
-            "the JSON object of {v}, which has the key {k:?} twice"
-        )));
-    }
+    budget.reserve_str(o, 2)?;
     o.push('{');
-    for (i, (k, x)) in pairs.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    let mut field = |key: &str, x: &Value| -> R<()> {
+        budget.reserve_str(o, 1)?;
+        if !first {
             o.push(',');
         }
-        json_string(o, k);
+        first = false;
+        json_string(o, key, budget)?;
+        budget.reserve_str(o, 1)?;
         o.push(':');
-        write_json(o, x, budget)?;
+        write_json(o, x, budget)
+    };
+    match v {
+        Value::Rec(fs, _) => {
+            for (a, x) in fs.snapshot_iter() {
+                field(a.as_str(), x)?;
+            }
+        }
+        Value::Seq(xs, _) => {
+            for (i, x) in xs.iter().enumerate() {
+                field(&i.to_string(), x)?;
+            }
+        }
+        Value::Fun(kv, _) => {
+            // unlike record names, distinct TLC keys can print as the same JSON key
+            budget.admit_items::<String>(kv.len())?;
+            let mut keys = std::collections::HashSet::new();
+            keys.try_reserve(kv.len())
+                .map_err(|_| Fault::unsupported("JSON key allocation failed"))?;
+            for (k, x) in v.print_entries(kv, true)? {
+                let key = match k {
+                    Value::Str(s) => {
+                        budget.admit(s.as_str().len() as u64)?;
+                        s.as_str().to_owned()
+                    }
+                    _ => k.to_tla_string(budget)?,
+                };
+                if keys.contains(&key) {
+                    return Err(Fault::unsupported(format!(
+                        "the JSON object of {v}, which has the key {key:?} twice"
+                    )));
+                }
+                field(&key, x)?;
+                keys.insert(key);
+            }
+        }
+        _ => return Err(Fault::eval(format!("{v} as a JSON object"))),
     }
+    budget.reserve_str(o, 1)?;
     o.push('}');
     Ok(())
 }
@@ -530,19 +555,14 @@ fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> 
     use serde_json::Value as J;
     Ok(match j {
         J::Array(xs) => Value::seq(
-            xs.iter()
-                .map(|x| from_json(x, interner, budget))
-                .collect::<R<Vec<_>>>()?,
+            budget.try_collect(xs.iter().map(|x| from_json(x, interner, budget)))?,
             budget,
         )?,
-        J::Object(m) if m.is_empty() => Value::Rec(crate::Items::empty(), RecordForm::Record),
-        J::Object(m) => Value::rec(
-            m.iter()
-                .map(|(k, v)| {
-                    let k = interner.atom(k);
-                    Ok((k, from_json(v, interner, budget)?))
-                })
-                .collect::<R<_>>()?,
+        J::Object(m) => Value::insertion_record(
+            budget.try_collect(m.iter().map(|(k, v)| {
+                let k = interner.atom(k);
+                Ok((k, from_json(v, interner, budget)?))
+            }))?,
             budget,
         )?,
         J::Bool(b) => Value::Bool(*b),
@@ -755,9 +775,8 @@ fn ln_gamma(x: f64) -> f64 {
 /// SVG's SVGElemToString: the element's tag with its attributes in TLC's order of their
 /// names, its inner text with `<<` and `>>` escaped, then its children.
 pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
-    let e = materialized(e, b)?;
     let bad = |m: String| Fault::eval(format!("SVGElemToString: {m}"));
-    let Some(fs) = record_fields(&e)? else {
+    let Value::Rec(fs, RecordForm::Record) = e else {
         return Err(bad(format!("an SVG element must be a record, not {e}")));
     };
     let get = |f: &str| field(fs, f).ok_or_else(|| bad(format!("{e} has no field {f}")));
@@ -767,10 +786,10 @@ pub fn svg_elem(e: &Value, b: Budget<'_>) -> R<String> {
     };
     let name = string("name")?;
     let attrs = materialized(get("attrs")?, b)?;
-    let attrs = record_fields(&attrs)?
+    let fields = record_fields(&attrs)?
         .ok_or_else(|| bad(format!("the attributes {attrs} are not a record")))?;
     let mut out = format!("<{name}");
-    for (n, v) in attrs {
+    for (n, v) in fields.snapshot_iter() {
         let Value::Str(v) = v else {
             return Err(bad(format!(
                 "the attribute {} is {v}, not a string",
@@ -1197,9 +1216,10 @@ mod pprint {
 /// CSVWrite produces one formatted line, including the terminating newline
 pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
     let v = materialized(v, b)?;
-    let Value::Seq(xs, _) = &v else {
+    let Some(xs) = v.tuple_items(b)? else {
         return Err(module_argument("CSVWrite", "a sequence", &v, b));
     };
+    Value::tuple(xs.clone()).deep_normalize(b)?;
     let params = b.try_collect(xs.iter().map(|v| v.to_tla_string(b)))?;
     let mut line = java_format(template, &params)?;
     line.push_str(LINE_END);
@@ -1211,6 +1231,7 @@ pub fn csv_write_record(v: &Value, delim: &str, headers: bool, b: Budget<'_>) ->
     let v = materialized(v, b)?;
     let fields =
         record_fields(&v)?.ok_or_else(|| module_argument("CSVWriteRecord", "a record", &v, b))?;
+    v.deep_normalize(b)?;
     let mut out = String::new();
     if headers {
         out.push_str(
@@ -1236,7 +1257,7 @@ pub fn csv_read(
     b: Budget<'_>,
 ) -> R<Value> {
     let columns = materialized(columns, b)?;
-    let Value::Seq(cols, _) = &columns else {
+    let Some(cols) = columns.tuple_items(b)? else {
         return Err(module_argument("CSVRead", "column names", &columns, b));
     };
     let Some(text) = text else {
@@ -1255,7 +1276,7 @@ pub fn csv_read(
         }
         b.push(
             &mut out,
-            Value::rec(
+            Value::insertion_record(
                 b.collect(
                     names
                         .iter()

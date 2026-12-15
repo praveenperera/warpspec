@@ -123,11 +123,42 @@ impl Value {
         }
     }
 
+    /// Construct a RecordValue in file order, with canonical fields for lookup and hashing
+    pub fn insertion_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
+        let mut indices = b.collect(0..fields.len())?;
+        try_sort_by(&mut indices, b, |&i, &j| Ok(fields[i].0.cmp(&fields[j].0)))?;
+        if indices
+            .windows(2)
+            .any(|pair| fields[pair[0]].0 == fields[pair[1]].0)
+        {
+            return Err(Fault::unsupported("duplicate record fields"));
+        }
+        let mut order = b.collect(0..fields.len())?;
+        for (slot, &i) in indices.iter().enumerate() {
+            order[i] = slot;
+        }
+        let sorted = b.items_from(fields.len(), indices.into_iter().map(|i| fields[i].clone()))?;
+        sorted.0.retain_order(order);
+        Ok(Self::Rec(sorted, RecordForm::Record))
+    }
+
+    /// TLC tuple conversion, including an empty RecordValue and a function on 1..n
+    pub fn tuple_items(&self, b: Budget<'_>) -> R<Option<crate::Items<Self>>> {
+        match self {
+            Self::Seq(xs, _) => Ok(Some(xs.clone())),
+            Self::Rec(fs, RecordForm::Record) if fs.is_empty() => Ok(Some(crate::Items::empty())),
+            Self::LazyFun(id) => b.lazy_eval()?.fun_materialize(*id)?.tuple_items(b),
+            _ => Ok(None),
+        }
+    }
+
     /// Build a FcnRcdValue while retaining its original key order for Java snapshots
     pub fn insertion_function(entries: Vec<(Self, Self)>, b: Budget<'_>) -> R<Self> {
         if entries.is_empty() {
             return fun_sorted(entries, Dom::Listed, b);
         }
+        // storage order must not publish the effects of TLC comparisons
+        let b = b.for_storage();
         let mut indices = b.collect(0..entries.len())?;
         if let Err(fault) = try_sort_by(&mut indices, b, |&i, &j| {
             let (x, y) = (&entries[i].0, &entries[j].0);
@@ -161,10 +192,6 @@ impl Value {
         Ok(v)
     }
 
-    pub(crate) fn snapshot_iter<'a, T>(&'a self, xs: &'a [T]) -> impl Iterator<Item = &'a T> {
-        let order = self.insertion_order();
-        (0..xs.len()).map(move |i| &xs[order.map_or(i, |p| p[i])])
-    }
     // the tuple test sorts a copy only after all keys pass its integer check
     pub(crate) fn print_entries<'a>(
         &'a self,
@@ -182,7 +209,8 @@ impl Value {
         Ok((0..kv.len()).map(move |i| &kv[order.map_or(i, |p| p[i])]))
     }
 
-    pub(crate) fn insertion_order(&self) -> Option<&[usize]> {
+    /// Canonical slots in the original iteration order until TLC normalizes this value
+    pub fn insertion_order(&self) -> Option<&[usize]> {
         match self {
             Self::Seq(xs, _) => xs.0.insertion_order(),
             Self::Rec(xs, _) => xs.0.insertion_order(),
@@ -197,6 +225,48 @@ impl Value {
         } else {
             None
         }
+    }
+
+    /// Normalize nested values in snapshot order before normalizing their container
+    pub fn deep_normalize(&self, b: Budget<'_>) -> R<()> {
+        b.tick()?;
+        let visit = |v: &Self| v.deep_normalize(b);
+        match self {
+            Self::Seq(xs, _) | Self::Set(xs) => xs.snapshot_iter().try_for_each(visit)?,
+            Self::Rec(fs, _) => fs.snapshot_iter().try_for_each(|(_, v)| visit(v))?,
+            Self::Fun(kv, _) => kv.snapshot_iter().try_for_each(|(_, v)| visit(v))?,
+            Self::Lazy(l) => match &**l {
+                Lazy::Held(_, base)
+                | Lazy::Union(base)
+                | Lazy::Subset(base)
+                | Lazy::FailedFilter(base, ..) => visit(base)?,
+                Lazy::Cup(a, c, _) | Lazy::Cap(a, c) | Lazy::Diff(a, c) | Lazy::FunSet(a, c) => {
+                    visit(a)?;
+                    visit(c)?;
+                }
+                Lazy::Product(ss) => ss.iter().try_for_each(visit)?,
+                Lazy::RecSet(fs) => fs.iter().try_for_each(|(_, v)| visit(v))?,
+                Lazy::Unreduced(xs, _, Origin::Enum) => {
+                    xs.iter().try_for_each(visit)?;
+                    self.members(b)?;
+                }
+                Lazy::Unreduced(_, _, Origin::Filter(s, _)) => visit(s)?,
+                Lazy::Unreduced(_, _, Origin::Cap(a, c) | Origin::Diff(a, c)) => {
+                    visit(a)?;
+                    visit(c)?;
+                }
+                Lazy::Filter(id) => visit(&b.lazy_eval()?.filter_base(*id)?)?,
+                Lazy::Any
+                | Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::Interval(..)
+                | Lazy::Seq(_)
+                | Lazy::Perms(_) => {}
+            },
+            Self::LazyFun(_) | Self::Bool(_) | Self::Int(_) | Self::Model(_) | Self::Str(_) => {}
+        }
+        self.normalize_order()
     }
 
     /// Normalize the shared function domain or raise its deferred comparison fault
@@ -223,7 +293,7 @@ impl Value {
             return b.lazy_eval()?.fun_materialize(*id)?.snapshot(b);
         }
         if let Self::Fun(kv, _) = self {
-            return b.collect(self.snapshot_iter(kv).cloned()).map(Some);
+            return b.collect(kv.snapshot_iter().cloned()).map(Some);
         }
         let graph = self.graph(b)?;
         if let (Some(kv), Some(order)) = (&graph, self.insertion_order()) {
