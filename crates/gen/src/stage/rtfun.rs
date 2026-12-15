@@ -7,7 +7,7 @@
 
 use super::*;
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// `[x \in S |-> e]` for one bound over a set known only at run time, reusing the already
@@ -97,7 +97,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     fn fn_domain(&self, f: &V) -> Option<V> {
         match f {
             V::RtFun(dom, _) => Some((**dom).clone()),
-            _ => graph(f).map(|g| V::C(CV::set(g.into_iter().map(|(k, _)| k).collect()))),
+            _ => graph(&self.order, f).map(|g| {
+                V::C(CV::set(
+                    &self.order.tracker,
+                    g.into_iter().map(|(k, _)| k).collect(),
+                ))
+            }),
         }
     }
 
@@ -213,9 +218,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// have to be stored there; another domain cannot be encoded and stops the run
     pub(super) fn rtfun_on(&self, cx: &mut Cx, f: &V, keys: &[CV], like: &V) -> R<V> {
         let V::RtFun(dom, _) = f else { unreachable!() };
-        let same = self.eq(cx, dom, &V::C(CV::set(keys.to_vec())))?;
+        let same = self.eq(cx, dom, &V::C(CV::set(&self.order.tracker, keys.to_vec())))?;
         if !matches!(same, V::C(CV::Bool(true))) {
-            let k = overflow(Why::EncodingLimit, "function", "its fixed domain");
+            let k = self
+                .round
+                .sites
+                .overflow(Why::EncodingLimit, "function", "its fixed domain");
             self.check(cx, bv(&same)?, k);
         }
         let mut g = Vec::new();
@@ -229,7 +237,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             };
             g.push((k.clone(), v));
         }
-        regraph(like, g)
+        regraph(&self.order, like, g)
     }
 
     /// `f \in S` for a function over a runtime domain: a function set by its domain and

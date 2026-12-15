@@ -167,7 +167,7 @@ pub(crate) fn fault_cause(kind: Kind) -> warpspec_abi::FaultCause {
         Kind::Error(Raise::Module) => FaultCause::ModuleError,
         Kind::Error(Raise::Undefined) => FaultCause::UndefinedIdent,
         Kind::Error(Raise::Unknown) => FaultCause::UnknownError,
-        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
+        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated(_) | Kind::Constrained => {
             FaultCause::EncodingLimit
         }
     }
@@ -403,7 +403,7 @@ pub(crate) fn slot_checks<'a>(m: &'a Model, sl: &Slot, body: Body) -> SlotChecks
             sl.cx
                 .checks
                 .get(i)
-                .is_some_and(|(_, k)| k.overflows() || *k == Kind::Truncated)
+                .is_some_and(|(_, k)| k.overflows() || matches!(k, Kind::Truncated(_)))
         })
         .collect();
     // each error check, each successor left incomplete, each check a guard raised, and each
@@ -857,9 +857,12 @@ pub(crate) fn is_field(k: &CV) -> bool {
 }
 
 /// A record's fields or a function's domain, as keys
-pub(crate) fn keys_of(t: &Ty) -> Vec<(CV, &Ty)> {
+pub(crate) fn keys_of<'a>(t: &'a Ty, order: &crate::stage::TlcOrder) -> Vec<(CV, &'a Ty)> {
     match t {
-        Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
+        Ty::Rec(fs) => fs
+            .iter()
+            .map(|(n, t)| (order.string(n.clone()), t))
+            .collect(),
         Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
         _ => Vec::new(),
     }

@@ -53,19 +53,17 @@ pub fn stage_with_handles(
         args.dyn_vars
             .insert((*name).into(), "explicit handle representation".into());
     }
-    crate::compile::generate_nullable(&args).map(|(m, r, _)| (m, r))
+    crate::compile::generate_nullable(&Default::default(), &args).map(|(m, r, _)| (m, r))
 }
 
 /// Build a non-verdict probe without discarded-state checks
 pub fn lower_skipping_pruned_checks(m: &Model) -> Result<Module, DirectLowerUnsupported> {
-    stage::emitting_sites(&m.sites, || build(m, Pruned::Omit))
-        .map_err(|e| DirectLowerUnsupported(e.to_string()))
+    build(m, Pruned::Omit).map_err(|e| DirectLowerUnsupported(e.to_string()))
 }
 
 /// Build a verdict module with discarded-state checks and trace decoders
 pub fn lower(m: &Model) -> Result<Module, DirectLowerUnsupported> {
-    stage::emitting_sites(&m.sites, || build(m, Pruned::Keep))
-        .map_err(|e| DirectLowerUnsupported(e.to_string()))
+    build(m, Pruned::Keep).map_err(|e| DirectLowerUnsupported(e.to_string()))
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Pruned {

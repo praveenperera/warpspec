@@ -14,7 +14,7 @@ use crate::stage::Raise;
 use crate::stage::Root;
 use crate::stage::{
     AssignedSet, Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN,
-    Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind,
+    Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS,
     bound_before_enabled, instance_role, is_fresh, lookup,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -192,10 +192,10 @@ fn int_code(v: &V) -> Root {
 /// The value TLC's startup (`SpecProcessor.processConstants`) gives `a` itself, which its
 /// lookup of a definition whose body is `a` returns: a numeral's or a string's. A numeral past
 /// TLC's integers stops TLC at startup wherever it is
-fn startup_literal(a: &Ast) -> Option<CV> {
+fn startup_literal(order: &crate::stage::TlcOrder, a: &Ast) -> Option<CV> {
     match a {
         Ast::Num(n) if i32::try_from(*n).is_ok() => Some(CV::Int(*n)),
-        Ast::Str(s) => Some(CV::Str(s.clone())),
+        Ast::Str(s) => Some(order.string(s.clone())),
         _ => None,
     }
 }
@@ -249,8 +249,11 @@ pub enum CfgBinding<'s, 'a> {
     Undefined,
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
-    Gen<'a, B, C>
+impl<
+    'a,
+    B: crate::const_eval::BuiltinsAccess,
+    C: std::borrow::Borrow<crate::stage::GenCore<'a>> + Clone,
+> Gen<'a, B, C>
 {
     fn guard(&self, br: Cx, v: V) -> R<Option<Cx>> {
         let mut br = br;
@@ -815,7 +818,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     ) -> (Cx, Env<'a>) {
         b0.used_prime = br.used_prime;
         b0.label.push(format!("{name}=*"));
-        (b0, bind(env, name, Bind::Val(value)))
+        (b0, self.round.frames.bind(env, name, Bind::Val(value)))
     }
     /// Runs `walk`, an action walked without the conjuncts after it (`Gen::cont` when
     /// `more` says some follow), so a lazy filter in it, whose members TLC interleaves with
@@ -999,7 +1002,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if (may <= unroll && copies() <= FAMILY_COPY_BYTES) || br.family.len() >= FAMILY_LEVELS {
             if may > WITNESS_ELEMS && br.cursor.is_none() {
                 self.unrolled_members.set(true);
-                crate::stage::UNROLLED_MEMBERS.with(|u| u.set(true));
+                self.round.feedback.encoding.unrolled_members.set(true);
             }
             return Ok(None);
         }
@@ -2628,7 +2631,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             }
             _ => return Err("an action function applied to a value known only at run time".into()),
         }
-        let e3 = bind(&e2, x, Bind::Val(k));
+        let e3 = self.round.frames.bind(&e2, x, Bind::Val(k));
         // the body is one call deeper, and the conjuncts after it run at the outer depth
         let d = self.depth.get();
         if d >= MAX_CALL_DEPTH {
@@ -3173,7 +3176,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         fn walk<
             'a,
             B: crate::const_eval::BuiltinsAccess,
-            C: std::borrow::Borrow<crate::stage::GenCore<'a>>,
+            C: std::borrow::Borrow<crate::stage::GenCore<'a>> + Clone,
         >(
             g: &Gen<'a, B, C>,
             a: &'a Ast,
@@ -3427,7 +3430,7 @@ impl<'a> Gen<'a> {
                 // returns the value startup gave the literal, which cannot be a spec
                 Some(Bind::Lazy(b, _, from))
                     if from.names_action()
-                        && let Some(v) = startup_literal(b) =>
+                        && let Some(v) = startup_literal(&self.order, b) =>
                 {
                     Err(Config(format!(
                         "The operator {n}, which equals {v}, cannot be used as a spec"

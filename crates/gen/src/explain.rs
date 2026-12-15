@@ -55,7 +55,7 @@ enum Site {
 /// `input`, where `level` is the state's level in the behavior (1 for an initial state, or the
 /// source state's level for `action_constraint`), and writes
 /// `{"error": message | null, "refused": reason | null}` to `args.out`
-pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
+pub fn explain_error(session: &crate::ctx::GenSession, args: &Args, input: &Path) -> Result<()> {
     let Front {
         modules,
         option_scopes,
@@ -70,12 +70,12 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         tables,
         java_methods,
         skipped_defs,
-        name_order: _name_order,
         ..
-    } = front(args)?;
-    let builtins = const_eval::EffectBuiltins::new(
+    } = front(session, args)?;
+    let builtins = const_eval::EffectBuiltins::for_session(
         builtins_config(args, &cfg, &scoped_values)?,
         order.clone(),
+        session,
     );
     let mut g = new_gen(
         &modules,
@@ -183,7 +183,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                 .ok_or_else(|| eyre!("{v} is not given as TLA+ text or null"))?;
             cvs.insert(
                 v.clone(),
-                parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?,
+                parse_value(&g.order, text, &models).map_err(|m| eyre!("{v}: {m}"))?,
             );
         }
         let mut over = g.read_printed_state(&cvs);

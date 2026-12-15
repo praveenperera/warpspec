@@ -174,8 +174,14 @@ impl Root {
     pub(crate) fn fill(&self, n: u32) -> Self {
         Self::new(Op::Fill(n.into()), [self.clone()], format!("[{self}; {n}]"))
     }
-    pub(crate) fn wide(&self, n: u32, op: Wide, rhs: Option<&Self>) -> Self {
-        let name = super::words::Word::helper(n, op);
+    pub(crate) fn wide(
+        &self,
+        helpers: &super::WordHelpers,
+        n: u32,
+        op: Wide,
+        rhs: Option<&Self>,
+    ) -> Self {
+        let name = super::words::Word::helper(helpers, n, op);
         let args = std::iter::once(self)
             .chain(rhs)
             .cloned()

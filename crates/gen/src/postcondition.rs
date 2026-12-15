@@ -158,9 +158,14 @@ pub(crate) fn replay_startup<'a>(
             .wrap_err(DrawReplayError)?
             .into_iter()
             .map(|StartupDraw { call, result }| {
-                alias::parse_value_with_bound(&result, &models, g.builtins.value_vec_bound())
-                    .map(|result| StartupDraw { call, result })
-                    .map_err(|m| eyre!(m))
+                alias::parse_value_with_bound(
+                    &g.order,
+                    &result,
+                    &models,
+                    g.builtins.value_vec_bound(),
+                )
+                .map(|result| StartupDraw { call, result })
+                .map_err(|m| eyre!(m))
             })
             .collect::<Result<Vec<_>>>()
             .wrap_err(DrawReplayError)?;
@@ -191,6 +196,7 @@ pub(crate) fn replay_startup<'a>(
 /// `--eval-postcondition`: each POSTCONDITION of the cfg over the finished run in `input`,
 /// written to `args.out`
 pub fn evaluate(
+    session: &crate::ctx::GenSession,
     args: &crate::Args,
     input: &Path,
     post: Option<(
@@ -215,14 +221,13 @@ pub fn evaluate(
         postconditions_written,
         java_methods,
         skipped_defs,
-        name_order: _name_order,
         ..
-    } = front(args)?;
+    } = front(session, args)?;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     // every evaluation reads the run's settings, the ASSUMEs and _POSSIBLE predicates
     // replayed here included, as TLC evaluated them under the run's
     let config = builtins_config(args, &cfg, &scoped_values)?;
-    let builtins = const_eval::EffectBuiltins::new(config, order.clone());
+    let builtins = const_eval::EffectBuiltins::for_session(config, order.clone(), session);
     let mut g = new_gen(
         &modules,
         &mut uses,
@@ -325,7 +330,7 @@ pub fn evaluate(
     };
     let counts = replay_witnesses(&g, &cfg, &preds, &req, &models, workers, scope);
     // a withheld search effect is a refusal, never a partial witness report
-    if crate::meta::has_withheld()
+    if session.meta.has_withheld()
         && let Some(possible::Replay::Stops(stop)) = &counts
         && stop.cause == possible::Cause::Effects
     {
@@ -351,16 +356,16 @@ pub fn evaluate(
         counters: ints(&req["counters"])?.into_iter().collect(),
         stats: stats_record(&req["stats"], &req["stats_unknown"])?,
         missing: req["missing"].as_str().map(str::to_string),
-        counter_example: counter_example(&modules, next, &req["counterexample"], &models)?,
+        counter_example: counter_example(&g.order, &modules, next, &req["counterexample"], &models)?,
         named_unknown: search_sets_named(&g, &cfg, None).then(|| {
             "the spec may write a named register as it explores, whose value warpspec does not keep".to_string()
         }),
         possible: counts.as_ref().map(|r| match r {
-            possible::Replay::Clean(c) => Ok(possible::Witnessed::of(&preds, c)),
+            possible::Replay::Clean(c) => Ok(possible::Witnessed::of(&g.order, &preds, c)),
             possible::Replay::Stops(s) => Err(s.message()),
             possible::Replay::Unknown(why) => Err(why.clone()),
         }),
-        regs: parse_regs(&req["regs"], &models, g.builtins.value_vec_bound())?,
+        regs: parse_regs(&g.order, &req["regs"], &models, g.builtins.value_vec_bound())?,
     });
 
     let mut results = Vec::new();
@@ -462,7 +467,7 @@ pub fn evaluate(
                 unreachable!("stopped above")
             }
             possible::Replay::Clean(c) if c.total(i).is_none_or(|n| n == 0) => {
-                printed_counts = Some(possible::printed(&preds, c, |n| g.order.rank(n)));
+                printed_counts = Some(possible::printed(&g.order, &preds, c));
                 "false"
             }
             possible::Replay::Clean(_) => "true",
@@ -495,7 +500,7 @@ pub fn evaluate(
 
     let mut io = g.builtins.take_io();
     io.printed.extend(printed_counts);
-    if refused || crate::meta::has_withheld() {
+    if refused || session.meta.has_withheld() {
         io.printed.clear();
         dumped.clear();
     } else if !args.no_effects {
@@ -991,6 +996,7 @@ fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
 /// Final numeric TLC registers from the request (`{"42": "20"}`), parsed as TLA+ values;
 /// None when the run kept no registers
 fn parse_regs(
+    order: &stage::TlcOrder,
     v: &Value,
     models: &HashSet<String>,
     value_vec_bound: u64,
@@ -1011,7 +1017,7 @@ fn parse_regs(
             .ok_or_else(|| eyre!("register {k} is not given as TLA+ text: {val}"))?;
         regs.insert(
             id,
-            alias::parse_value_with_bound(text, models, value_vec_bound),
+            alias::parse_value_with_bound(order, text, models, value_vec_bound),
         );
     }
     Ok(Some(regs))
@@ -1019,32 +1025,37 @@ fn parse_regs(
 
 /// TLC's record for action `name`: the name and where its right-hand side is, or Next's when
 /// the spec defines no operator of that name, as for a disjunct of Next
-fn action(modules: &[Module], name: &str, next: &str) -> CV {
+fn action(order: &stage::TlcOrder, modules: &[Module], name: &str, next: &str) -> CV {
     match location(modules, name).or_else(|| location(modules, next)) {
-        Some((m, r)) => action_at(name, m, Some(r)),
-        None => action_at(name, "", None),
+        Some((m, r)) => action_at(order, name, m, Some(r)),
+        None => action_at(order, name, "", None),
     }
 }
 
 /// TLC's record for a stuttering step closing a lasso, which no action of the spec takes
-fn stuttering() -> CV {
-    action_at("UnnamedAction", "--TLA+ BUILTINS--", None)
+fn stuttering(order: &stage::TlcOrder) -> CV {
+    action_at(order, "UnnamedAction", "--TLA+ BUILTINS--", None)
 }
 
 /// `[name, location]` of an action at `r` in `module`, or at line 0 when none
-fn action_at(name: &str, module: &str, r: Option<warpspec_syntax::Range>) -> CV {
+fn action_at(
+    order: &stage::TlcOrder,
+    name: &str,
+    module: &str,
+    r: Option<warpspec_syntax::Range>,
+) -> CV {
     let n =
         |f: fn(&warpspec_syntax::Range) -> u32| CV::Int(r.as_ref().map_or(0, |r| i64::from(f(r))));
-    CV::rec(vec![
-        ("name".into(), CV::Str(name.to_string())),
+    order.record(vec![
+        ("name".into(), order.string(name.to_string())),
         (
             "location".into(),
-            CV::rec(vec![
+            order.record(vec![
                 ("beginLine".into(), n(|r| r.begin_line)),
                 ("beginColumn".into(), n(|r| r.begin_col)),
                 ("endLine".into(), n(|r| r.end_line)),
                 ("endColumn".into(), n(|r| r.end_col)),
-                ("module".into(), CV::Str(module.to_string())),
+                ("module".into(), order.string(module.to_string())),
             ]),
         ),
     ])
@@ -1054,15 +1065,16 @@ fn action_at(name: &str, module: &str, r: Option<warpspec_syntax::Range>) -> CV 
 /// "to", "name"}]}`, states numbered from 1, or the empty one for `null`; an action with
 /// `"stuttering": true` is a lasso closing on its last state
 fn counter_example(
+    order: &stage::TlcOrder,
     modules: &[Module],
     next: &str,
     ce: &Value,
     models: &HashSet<String>,
 ) -> Result<CV> {
     let empty = || {
-        CV::rec(vec![
-            ("state".into(), CV::set(Vec::new())),
-            ("action".into(), CV::set(Vec::new())),
+        order.record(vec![
+            ("state".into(), CV::listed(Vec::new())),
+            ("action".into(), CV::listed(Vec::new())),
         ])
     };
     if ce.is_null() {
@@ -1073,7 +1085,7 @@ fn counter_example(
         .as_array()
         .ok_or(eyre!("the counterexample has no states"))?
     {
-        states.push(state(s, models)?);
+        states.push(state(order, s, models)?);
     }
     let numbered = |i: usize| -> Result<CV> {
         let s = states
@@ -1092,8 +1104,8 @@ fn counter_example(
                 .ok_or(eyre!("a counterexample step has no {k}"))
         };
         let taken = match a["stuttering"].as_bool() {
-            Some(true) => stuttering(),
-            _ => action(modules, a["name"].as_str().unwrap_or(next), next),
+            Some(true) => stuttering(order),
+            _ => action(order, modules, a["name"].as_str().unwrap_or(next), next),
         };
         actions.push(CV::Tup(vec![
             numbered(ix("from")?)?,
@@ -1105,20 +1117,20 @@ fn counter_example(
         .map(numbered)
         .collect::<Result<Vec<_>>>()?;
     let mut fields = vec![
-        ("state".into(), CV::set(state_set)),
-        ("action".into(), CV::set(actions)),
+        ("state".into(), CV::listed(state_set)),
+        ("action".into(), CV::listed(actions)),
     ];
     // TLC's `CounterExample` names `console` only when the search had already stopped, so
     // printed no counterexample for this one
     if ce["console"] == Value::Bool(false) {
         fields.insert(1, ("console".into(), CV::Bool(false)));
     }
-    Ok(CV::rec(fields))
+    Ok(order.record(fields))
 }
 
 /// One state as the trace printed it, `{field: TLA+ text}`, as the record TLC makes of it:
 /// the variables, or the ALIAS's fields when the trace went through one
-fn state(s: &Value, models: &HashSet<String>) -> Result<CV> {
+fn state(order: &stage::TlcOrder, s: &Value, models: &HashSet<String>) -> Result<CV> {
     let s = s.as_object().ok_or(eyre!("a state is not an object"))?;
     let mut fields = BTreeMap::new();
     for (k, text) in s {
@@ -1127,8 +1139,10 @@ fn state(s: &Value, models: &HashSet<String>) -> Result<CV> {
             .ok_or(eyre!("{k} is not given as TLA+ text"))?;
         fields.insert(
             k.clone(),
-            alias::parse_value(text, models).map_err(|m| eyre!("{k}: {m}"))?,
+            alias::parse_value(order, text, models).map_err(|m| eyre!("{k}: {m}"))?,
         );
     }
-    CV::try_rec(fields.into_iter().collect()).map_err(|m| eyre!(m))
+    order
+        .try_record(fields.into_iter().collect())
+        .map_err(|m| eyre!(m))
 }

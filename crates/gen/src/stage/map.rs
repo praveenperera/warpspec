@@ -6,8 +6,8 @@
 //! which keeps equal maps equal as words
 
 use super::{
-    Bind, Cx, Env, Gen, Intv, Kind, Repr, TlcOrder, Top, V, Why, bind, bv, cv_tlc_eq, empty_fcn,
-    graph, map_dom, mask, overflow, possible, rec_fields, stops, top, top_cv, tops, unknown_form,
+    Bind, Cx, Env, Gen, Intv, Kind, Repr, TlcOrder, Top, V, Why, bv, cv_tlc_eq, empty_fcn, graph,
+    map_dom, mask, possible, rec_fields, stops, top, top_cv, tops, unknown_form,
 };
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
 use crate::stage::BindTy;
@@ -59,7 +59,7 @@ fn const_words(keys: &Univ, present: impl IntoIterator<Item = usize>) -> Vec<(Ro
 
 /// The sorted union of two key lists
 fn union(a: Vec<CV>, b: Vec<CV>) -> Rc<Univ> {
-    let CV::Set(list) = CV::set(a.into_iter().chain(b).collect()) else {
+    let CV::Set(list) = CV::listed(a.into_iter().chain(b).collect()) else {
         unreachable!()
     };
     Rc::new(Univ::new(list))
@@ -195,7 +195,7 @@ fn form(c: &CV) -> Form {
     match c {
         CV::Tup(xs) => Form::Tup(xs.iter().map(form).collect()),
         CV::Rec(fs) | CV::ReplayRecord(fs) => {
-            Form::Rec(fs.iter().map(|(n, x)| (n.clone(), form(x))).collect())
+            Form::Rec(fs.iter().map(|(n, x)| (n.to_string(), form(x))).collect())
         }
         CV::Fun(kv) => Form::Fun(kv.iter().map(|(k, x)| (form(k), form(x))).collect()),
         CV::Set(xs) => {
@@ -357,7 +357,7 @@ fn key_classes(keys: &Univ) -> BTreeMap<Top, Vec<usize>> {
     by
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// Whether a bitset holds any of the members at indices `ix`
@@ -578,7 +578,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// Raises TLC's error where `sure` holds and stops the run where `unsure` does
     pub(super) fn raise_sure(&self, cx: &mut Cx, (sure, unsure): (V, V)) -> R<()> {
-        let unsure_kind = overflow(Why::EvalUncertain, "function", "its keys");
+        let unsure_kind = self
+            .round
+            .sites
+            .overflow(Why::EvalUncertain, "function", "its keys");
         for (c, kind) in [
             (sure, Kind::Error(crate::stage::Raise::Core)),
             (unsure, unsure_kind),
@@ -600,7 +603,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         const MAX_PAIRS: usize = 1 << 12;
         let flat = |v: &V| matches!(v, V::C(_) | V::E(..));
         if !(flat(a) && flat(b)) {
-            if let (Some(g), Some(h)) = (graph(a), graph(b)) {
+            if let (Some(g), Some(h)) = (graph(&self.order, a), graph(&self.order, b)) {
                 return self.items_clash(cx, V::C(CV::Bool(true)), &g, &h);
             }
             if let Some(c) = self.seq_clash(cx, a, b)? {
@@ -748,7 +751,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     }
                     (len, xs)
                 }
-                _ => match super::seq_graph(v) {
+                _ => match super::seq_graph(&self.order, v) {
                     Some(g) => (
                         V::C(CV::Int(g.len() as i64)),
                         g.into_iter()
@@ -782,7 +785,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub(super) fn clash_with(&self, cx: &mut Cx, a: &V, b: &CV) -> R<(V, V)> {
         let no = || V::C(CV::Bool(false));
         if let (V::Rec(_) | V::Fun(_), CV::Rec(_) | CV::Fun(_)) = (a, b)
-            && let (Some(xs), Some(ys)) = (rec_fields(a), rec_fields(&V::C(b.clone())))
+            && let (Some(xs), Some(ys)) = (
+                rec_fields(&self.order, a),
+                rec_fields(&self.order, &V::C(b.clone())),
+            )
         {
             let ys: Vec<(String, CV)> = ys
                 .into_iter()
@@ -795,7 +801,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if xs.len() != ys.len() || xs.iter().zip(&ys).any(|(x, y)| x.0 != y.0) {
                 return Ok((no(), no()));
             }
-            let names: Vec<CV> = xs.iter().map(|(n, _)| CV::Str(n.clone())).collect();
+            let names: Vec<CV> = xs
+                .iter()
+                .map(|(n, _)| self.order.string(n.clone()))
+                .collect();
             let names: Vec<&CV> = names.iter().collect();
             let pairs: Vec<(V, CV)> = match self.order.members(&names) {
                 Some(order) => order
@@ -827,9 +836,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             (V::C(_) | V::E(..), _) => Ok((self.cmp_clash(cx, a, &V::C(b.clone()))?, no())),
             (V::Tup(_) | V::Fun(_), CV::Tup(ys))
-                if super::seq_graph(a).is_some_and(|g| g.len() == ys.len()) =>
+                if super::seq_graph(&self.order, a).is_some_and(|g| g.len() == ys.len()) =>
             {
-                let pairs: Vec<(V, CV)> = graph(a)
+                let pairs: Vec<(V, CV)> = graph(&self.order, a)
                     .unwrap_or_default()
                     .into_iter()
                     .zip(ys)
@@ -856,7 +865,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.ordered_clash(cx, at, &pairs)
             }
             // functions on 1..n of two lengths are unequal before any element is compared
-            (V::Tup(_) | V::Fun(_), CV::Tup(_)) if super::seq_graph(a).is_some() => {
+            (V::Tup(_) | V::Fun(_), CV::Tup(_)) if super::seq_graph(&self.order, a).is_some() => {
                 Ok((no(), no()))
             }
             (V::Set(..), CV::Set(_)) => {
@@ -986,8 +995,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 all
             }
-            V::Var(_, _, fs) => fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
-            _ => graph(v)?.into_iter().map(|(k, _)| k).collect(),
+            V::Var(_, _, fs) => fs
+                .iter()
+                .map(|(n, _)| self.order.string(n.clone()))
+                .collect(),
+            _ => graph(&self.order, v)?.into_iter().map(|(k, _)| k).collect(),
         })
     }
 
@@ -1075,10 +1087,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             vs[i] = self.seq_at(cx, t, c, &V::C(CV::Int(k)))?;
                         }
                         None => {
-                            crate::stage::want(keys, &CV::Int(k));
+                            self.round.feedback.want(keys, &CV::Int(k));
                             let ok = self.not(cx, inside)?;
                             if !matches!(ok, V::C(CV::Bool(true))) {
-                                let k = overflow(Why::EncodingLimit, "function", "its keys");
+                                let k = self.round.sites.overflow(
+                                    Why::EncodingLimit,
+                                    "function",
+                                    "its keys",
+                                );
                                 self.check(cx, bv(&ok)?, k);
                             }
                         }
@@ -1103,7 +1119,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let one =
                         Self::under(cx, &cs, true, |cx| self.as_map(cx, &V::C(x.clone()), keys))?;
                     let Some((d, vs)) = one else {
-                        let k = overflow(Why::EncodingLimit, "function", "its keys");
+                        let k =
+                            self.round
+                                .sites
+                                .overflow(Why::EncodingLimit, "function", "its keys");
                         self.check(cx, Root::from(&c).binary(BinOp::Ne, Root::from(&i)), k);
                         continue;
                     };
@@ -1130,7 +1149,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if let Some(rec) = self.is_record(cx, v)
                     && !matches!(rec, V::C(CV::Bool(true)))
                 {
-                    let k = overflow(Why::EncodingLimit, "function", "records of its field sets");
+                    let k = self.round.sites.overflow(
+                        Why::EncodingLimit,
+                        "function",
+                        "records of its field sets",
+                    );
                     self.check(cx, bv(&rec)?, k);
                 }
                 let shape = V::E(u.clone(), c.clone());
@@ -1138,17 +1161,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut vs = vec![absent(); keys.len()];
                 for (n, x) in fs {
                     let has = self.has_field(cx, &shape, n)?;
-                    let k = CV::Str(n.clone());
+                    let k = self.order.string(n.clone());
                     match keys.idx.get(&k) {
                         Some(&i) => {
                             bits[i] = has;
                             vs[i] = x.clone();
                         }
                         None => {
-                            crate::stage::want(keys, &k);
+                            self.round.feedback.want(keys, &k);
                             let ok = self.not(cx, has)?;
                             if !matches!(ok, V::C(CV::Bool(true))) {
-                                let k = overflow(Why::EncodingLimit, "function", "its keys");
+                                let k = self.round.sites.overflow(
+                                    Why::EncodingLimit,
+                                    "function",
+                                    "its keys",
+                                );
                                 self.check(cx, bv(&ok)?, k);
                             }
                         }
@@ -1160,7 +1187,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 (ws, vs)
             }
             _ => {
-                let Some(g) = graph(v) else {
+                let Some(g) = graph(&self.order, v) else {
                     return Ok(None);
                 };
                 let mut present = Vec::new();
@@ -1172,8 +1199,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             vs[i] = x;
                         }
                         None => {
-                            crate::stage::want(keys, &k);
-                            let k = overflow(Why::EncodingLimit, "function", "its keys");
+                            self.round.feedback.want(keys, &k);
+                            let k = self.round.sites.overflow(
+                                Why::EncodingLimit,
+                                "function",
+                                "its keys",
+                            );
                             self.check(cx, false.into(), k);
                         }
                     }
@@ -1799,7 +1830,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let both = self.and(cx, other, empty)?;
             if !matches!(both, V::C(CV::Bool(false))) {
                 let ok = self.not(cx, both)?;
-                let k = overflow(Why::EvalUncertain, "function", "its keys");
+                let k = self
+                    .round
+                    .sites
+                    .overflow(Why::EvalUncertain, "function", "its keys");
                 self.check(cx, bv(&ok)?, k);
             }
         }
@@ -1822,7 +1856,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             unreachable!()
         };
         let (lw, ew, cap) = Self::seq_parts(t);
-        let wd = super::Word::of(t);
+        let wd = super::Word::of(&self.round.words, t);
         let at = |k: usize| keys.idx.get(&CV::Int(k as i64)).copied();
         // every key that is no positive integer is absent, and each that is follows the one
         // before it; one past the type's length is a sequence too long for it
@@ -1860,7 +1894,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // key, keeps every key the map may hold, so the next round types a map over them
         if !matches!(ok, V::C(CV::Bool(true))) {
             self.widen_to_map(elem, 0, &graph);
-            let k = overflow(Why::EncodingLimit, "function", "its keys");
+            let k = self
+                .round
+                .sites
+                .overflow(Why::EncodingLimit, "function", "its keys");
             self.check(cx, bv(&ok)?, k);
         }
         let long = self.and(cx, ok, long)?;
@@ -1869,7 +1906,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let kind = if *cap_c {
                 Kind::Constrained
             } else {
-                overflow(Why::SeqLen, "sequence", format!("at most {cap} elements"))
+                self.round.sites.overflow(
+                    Why::SeqLen,
+                    "sequence",
+                    format!("at most {cap} elements"),
+                )
             };
             self.check(cx, bv(&fits)?, kind);
         }
@@ -1926,6 +1967,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 return Ok(empty_fcn(repr));
             }
             return super::regraph(
+                &self.order,
                 &V::Fun(vec![]),
                 by_key.into_iter().map(|(k, (_, v))| (k, v)).collect(),
             );
@@ -2002,7 +2044,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut unsure = V::C(CV::Bool(false));
         for (ks, rows) in groups {
             // a listed function on as many keys, which TLC cannot compare with the map's
-            let (sure, maybe) = self.domain_clash(cx, keys, dom, &V::C(CV::set(ks.clone())))?;
+            let (sure, maybe) = self.domain_clash(
+                cx,
+                keys,
+                dom,
+                &V::C(CV::set(&self.order.tracker, ks.clone())),
+            )?;
             err = self.or(cx, err, sure)?;
             unsure = self.or(cx, unsure, maybe)?;
             let Some(ix) = ks
@@ -2042,7 +2089,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         if !matches!(unsure, V::C(CV::Bool(false))) {
             let ok = self.not(cx, unsure)?;
-            let k = overflow(Why::EvalUncertain, "function", "its keys");
+            let k = self
+                .round
+                .sites
+                .overflow(Why::EvalUncertain, "function", "its keys");
             self.check(cx, bv(&ok)?, k);
         }
         Ok(acc)
@@ -2055,7 +2105,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         const MAX_ROWS: usize = 1 << 14;
         let cols: Vec<Vec<CV>> = (0..ix.len())
             .map(|j| {
-                let CV::Set(c) = CV::set(rows.iter().map(|r| r[j].clone()).collect()) else {
+                let CV::Set(c) = CV::set(
+                    &self.order.tracker,
+                    rows.iter().map(|r| r[j].clone()).collect(),
+                ) else {
                     unreachable!()
                 };
                 c
@@ -2326,7 +2379,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Sym::Perms(_) => {
                 return Err(format!(
                     "membership of a runtime value in {}, which is too large to list",
-                    CV::Sym(Box::new(sym.clone()))
+                    self.order.tracker.describe(sym.clone())
                 )
                 .into());
             }
@@ -2435,7 +2488,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let items: Vec<((Option<usize>, V), V)> = fs
             .iter()
             .map(|(n, s)| {
-                let at = keys.idx.get(&CV::Str(n.clone())).copied();
+                let at = keys.idx.get(&self.order.string(n.clone())).copied();
                 ((at, s.clone()), V::C(CV::Bool(true)))
             })
             .collect();
@@ -2725,7 +2778,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // a value that is no function, such as `NULL`, makes a map inferred from Init an
         // enum of every value
         if let Some(path) = super::map_path(keys) {
-            super::widen_leaf(path, v);
+            self.round.feedback.widen_leaf(path, v);
         }
         let Some((ws, vs)) = self.as_map(cx, v, keys)? else {
             return Err(format!("expected a function, got {v:?}").into());
@@ -2818,7 +2871,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         let kind = if sorted {
                             Kind::Error(crate::stage::Raise::Core)
                         } else {
-                            overflow(Why::Form, "comparison", "values it orders")
+                            self.round
+                                .sites
+                                .overflow(Why::Form, "comparison", "values it orders")
                         };
                         self.check(cx, bv(&ok)?, kind);
                     }
@@ -2831,7 +2886,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             let kind = if sorted && ms.len() == 2 {
                                 Kind::Error(crate::stage::Raise::Core)
                             } else {
-                                overflow(Why::Form, "comparison", "values it orders")
+                                self.round.sites.overflow(
+                                    Why::Form,
+                                    "comparison",
+                                    "values it orders",
+                                )
                             };
                             let ok = self.not(cx, err)?;
                             self.check(cx, bv(&ok)?, kind);
@@ -2911,15 +2970,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         env: &Env<'a>,
         name: &str,
-        ms: &[(V, V)],
+        ms: super::Carried<&[(V, V)]>,
     ) -> Vec<(Env<'a>, V)> {
-        ms.iter()
-            .map(|(m, g)| (bind(env, name, Bind::Val(m.clone())), g.clone()))
+        ms.value()
+            .iter()
+            .map(|(m, g)| {
+                (
+                    self.round
+                        .frames
+                        .bind_member(env, name, ms.as_ref().map(|_| m.clone())),
+                    g.clone(),
+                )
+            })
             .collect()
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// A map as a record (`rec`) or function on the fixed domain `ks`, for storing where the
@@ -2946,12 +3013,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let ix = match same {
             (V::C(CV::Bool(true)), ix) => ix,
             (V::C(CV::Bool(false)), _) => {
-                let k = overflow(Why::EncodingLimit, "function", "its keys");
+                let k = self
+                    .round
+                    .sites
+                    .overflow(Why::EncodingLimit, "function", "its keys");
                 self.check(cx, false.into(), k);
                 return Ok(None);
             }
             (b, ix) => {
-                let k = overflow(Why::EncodingLimit, "function", "its keys");
+                let k = self
+                    .round
+                    .sites
+                    .overflow(Why::EncodingLimit, "function", "its keys");
                 self.check(cx, bv(&b)?, k);
                 ix
             }
@@ -2960,7 +3033,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(Some(if rec {
             V::Rec(
                 kv.map(|(k, x)| match k {
-                    CV::Str(n) => (n, x),
+                    CV::Str(n) => (n.into_text(), x),
                     _ => unreachable!(),
                 })
                 .collect(),
@@ -2982,7 +3055,7 @@ pub(super) fn holds_map(v: &V) -> bool {
     }
 }
 
-impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>> + Clone>
     Gen<'a, B, C>
 {
     /// The key a function constructor's bounds name in `env`: the bound value, or the tuple of

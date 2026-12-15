@@ -1,5 +1,6 @@
 //! Staged compilation pass: Init/Next/constraint/pruned staging and widening/interning rounds.
 
+use crate::ctx::{EncodingRequests, Feedback, GenSession};
 use crate::frontend::{Front, check_postcondition_ops, front};
 use crate::model::{
     Applied, InitFail, InitPruned, Invariant, Invariants, Model, Pruned, Report, ShownSuccessor,
@@ -20,7 +21,7 @@ use crate::{
     flush_init_prints, hinted, init_eval_error, init_failed, init_invariants_may_fail,
     later_init_acts, let_register_write,
 };
-use crate::{act, alias, const_eval, cv, emit, liveness, meta, rt, stage, sym, ty};
+use crate::{act, alias, const_eval, cv, emit, liveness, rt, stage, sym, ty};
 use act::{SpecParts, SpecTemporal};
 use color_eyre::eyre::{Result, bail, eyre};
 use cv::CV;
@@ -40,6 +41,8 @@ use warpspec_trace::gen_meta::{GenHint, InitCut};
 /// invariant integer bounds, by how far successors were staged to reach past them
 /// and `promoted` records optional changes of representation
 pub(crate) fn compile(
+    feedback: &Rc<Feedback>,
+    session: &GenSession,
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
@@ -47,15 +50,13 @@ pub(crate) fn compile(
 ) -> Result<(Model, Report)> {
     let mut seen = stage::Seen::default();
     for pass in 0.. {
-        cv::UNDECIDED_ORDER.with(|u| u.take());
-        cv::reset_empty_read();
-        stage::SITES.with(|t| *t.borrow_mut() = Default::default());
-        stage::reset_word_helpers();
         promoted.clear();
-        let staged = Rc::new(RefCell::new(seen.clone()));
-        let mut init_seen = None;
-        let res =
-            compile_staged(args, extra, reach, promoted, &staged, &mut init_seen).map_err(|e| {
+        let mut forms = StagedForms {
+            seen: Rc::new(RefCell::new(seen.clone())),
+            after_init: None,
+        };
+        let res = compile_staged(feedback, session, args, extra, reach, promoted, &mut forms)
+            .map_err(|e| {
                 if promoted.is_empty() {
                     e
                 } else {
@@ -69,20 +70,20 @@ pub(crate) fn compile(
         // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
         // whether two forms of one set are equal, so neither the model nor an error such as a
         // false ASSUME would be TLC's
-        if let Some(pair) = cv::UNDECIDED_ORDER.with(|u| u.take()) {
+        if let Some(pair) = session.undecided.take() {
             bail!(
                 "TLC orders the sets {pair} by their members, which are too many to list or held in two forms"
             );
         }
         // an intermediate widening round, an enum promotion, or a temporaries-cap retry discards
         // this pass's result regardless, so skip settling `seen` until the round settles
-        let will_widen = stage::WIDEN.with(|w| {
-            w.borrow()
-                .iter()
-                .any(|(t, x)| !extra.get(t).is_some_and(|s| s.contains(x)))
-        });
+        let will_widen = feedback
+            .widen
+            .borrow()
+            .iter()
+            .any(|(t, x)| !extra.get(t).is_some_and(|s| s.contains(x)));
         let will_retry_loops = !args.member_loops
-            && stage::UNROLLED_MEMBERS.with(|u| u.get())
+            && feedback.encoding.unrolled_members.get()
             && res
                 .as_ref()
                 .is_err_and(|e| format!("{e}").contains("temporaries"));
@@ -90,15 +91,15 @@ pub(crate) fn compile(
         {
             return res;
         }
-        // when nothing before Init finished read `seen`, `untracked` or `EMPTY_FORMS`,
+        // when nothing before Init finished read `seen`, `untracked` or `EmptyForms`,
         // Next/invariants/liveness already ran with Init's forms in place
-        if let Some(after_init) = init_seen {
+        if let Some(after_init) = forms.after_init {
             seen = after_init;
         }
         // a pass reads each place as holding the forms the one before saw stored there, so
         // its model, or the error it stopped on, is TLC's only once staging sees no form it
         // did not read
-        if !seen.merge(&staged.borrow()) {
+        if !seen.merge(&forms.seen.borrow()) {
             return res;
         }
         // each pass that changes adds at least one form at a place or to what was packed, so
@@ -251,18 +252,23 @@ impl InitStream {
     }
 }
 
+struct StagedForms {
+    seen: Rc<RefCell<stage::Seen>>,
+    after_init: Option<stage::Seen>,
+}
+
 fn compile_staged(
+    feedback: &Rc<Feedback>,
+    session: &GenSession,
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
     promoted: &mut BTreeSet<Widening>,
-    staged: &Rc<RefCell<stage::Seen>>,
-    init_seen: &mut Option<stage::Seen>,
+    forms: &mut StagedForms,
 ) -> Result<(Model, Report)> {
     let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
     // a constant `<<>>` stands for any empty function the last pass folded or stored
-    let untracked = staged.borrow().untracked();
-    cv::set_empty_forms(untracked);
+    let untracked = forms.seen.borrow().untracked();
     let Front {
         modules,
         option_scopes,
@@ -282,9 +288,9 @@ fn compile_staged(
         root_overridden,
         java_methods,
         skipped_defs,
-        name_order,
         ..
-    } = front(args)?;
+    } = front(session, args)?;
+    order.empty.set(untracked);
     let named = checked_names(&cfg);
     let cfg_hidden = std::mem::take(&mut uses.cfg_hidden);
     let root_locals = args
@@ -293,9 +299,10 @@ fn compile_staged(
         .and_then(|s| uses.locals.get(&*s.to_string_lossy()))
         .map(|l| l.own.clone())
         .unwrap_or_default();
-    let builtins = const_eval::EffectBuiltins::new(
+    let builtins = const_eval::EffectBuiltins::for_session(
         builtins_config(args, &cfg, &scoped_values)?,
         order.clone(),
+        session,
     );
     let mut g = new_gen(
         &modules,
@@ -312,12 +319,13 @@ fn compile_staged(
         builtins.clone(),
         args.limits,
     );
+    g.round.feedback = feedback.clone();
     g.shared_sets
         .scan_defs(cfg_written.values().chain(&view_written).map(|d| &**d));
     g.tlc_ints = args.tlc_ints;
     g.cfg_hidden = cfg_hidden;
     g.assigned_shortcut = !args.no_assigned_shortcut;
-    g.seen = staged.clone();
+    g.seen = forms.seen.clone();
     g.untracked = untracked.repr();
     g.expr_loc = Some(Rc::new({
         let (modules, cfg_written, parsed) = (&modules, &cfg_written, &parsed);
@@ -356,7 +364,7 @@ fn compile_staged(
         .collect();
     crate::startup::check_search_writers(&g, &cfg)?;
     // what the constants print and write from here on stands should the round fail
-    let io = const_eval::KeepIo::new(&g.builtins);
+    let io = const_eval::KeepIo::new(&g.builtins, session);
     let mut opt_gens: Vec<Gen<'_>> = option_scopes
         .iter()
         .map(|opt| {
@@ -747,7 +755,7 @@ fn compile_staged(
                 }
                 // a set with no encoding of its own, such as `Int \cup {NULL}`, leaves the
                 // type to Init and Next, and the invariant is still checked as written
-                match Ty::of_set(&s) {
+                match Ty::of_set(&g.order, &s) {
                     Ok(t) => found = Some(t),
                     Err(_)
                         if let Some(t) = bounded_seq_subset(&g, &inv_conj, v, &s).map_err(e)? =>
@@ -801,7 +809,7 @@ fn compile_staged(
                         .collect::<Option<Vec<_>>>()
                         .and_then(|f| f.first().copied())
                     {
-                        meta::init_cut(InitCut {
+                        session.meta.init_cut(InitCut {
                             before_first: true,
                             ..InitCut::default()
                         });
@@ -860,7 +868,7 @@ fn compile_staged(
                     ));
                     Ty::Enum(Rc::new(cv::Univ::tagged(Vec::new(), v.clone())))
                 } else {
-                    let mut t = Ty::infer(v, &vals, extra, inferred_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                    let mut t = Ty::infer(&g.order, &session.nullable, v, &vals, extra, inferred_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
                     if unchanged_vars.contains(v)
                         && matches!(t, Ty::Int { hi: None, .. })
                         && !vals.is_empty()
@@ -892,9 +900,9 @@ fn compile_staged(
             }
         };
         let mut t = t;
-        t.sparsify(v).map_err(e)?;
+        t.sparsify(&g.order, v).map_err(e)?;
         if t.holds_sparse() {
-            stage::SPARSIFIED.with(|s| s.borrow_mut().insert(v.clone()));
+            feedback.encoding.sparsified.borrow_mut().insert(v.clone());
         }
         types.push((v.clone(), t));
     }
@@ -1105,7 +1113,13 @@ fn compile_staged(
                 if args.simulate_depth.is_some() && live.temporal.is_empty() {
                     None
                 } else {
-                    let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
+                    let c = sym::canon(
+                        &g.order.tracker,
+                        feedback.clone(),
+                        g.layout.as_ref().unwrap(),
+                        &gens,
+                    )
+                    .map_err(e)?;
                     notes.push(match c.walk {
                         sym::Walk::Whole { order } => format!(
                             "SYMMETRY {n}: fingerprints the least of each state's {order} images"
@@ -1130,7 +1144,13 @@ fn compile_staged(
                 "VIEW {vn} together with SYMMETRY {sn} and temporal PROPERTIES is not supported in compiled mode"
             );
         }
-        let fixed = sym::fixed_vars(g.layout.as_ref().unwrap(), &sym_gens).map_err(e)?;
+        let fixed = sym::fixed_vars(
+            &g.order.tracker,
+            feedback.clone(),
+            g.layout.as_ref().unwrap(),
+            &sym_gens,
+        )
+        .map_err(e)?;
         if crate::startup::view_uses_unfixed_or_runtime(&g, body, &fixed) {
             bail!(
                 "VIEW {vn} together with SYMMETRY {sn} is not supported: TLC fingerprints the view of each orbit's least state in its value order, which the generator's symmetry reduction does not reproduce"
@@ -1227,7 +1247,7 @@ fn compile_staged(
             };
             if emitted == 0 {
                 flush_init_prints(&g.builtins, start.iter().map(|(_, x)| x));
-                meta::init_cut(InitCut {
+                session.meta.init_cut(InitCut {
                     before_first: true,
                     ..InitCut::default()
                 });
@@ -1339,7 +1359,7 @@ fn compile_staged(
                         ..InitCut::default()
                     };
                     if cut != InitCut::default() {
-                        meta::init_cut(cut);
+                        session.meta.init_cut(cut);
                     }
                     flush_init_prints(&g.builtins, start.iter().map(|(_, x)| x));
                     return Err(init_eval_error(&why));
@@ -1356,7 +1376,7 @@ fn compile_staged(
                     ..InitCut::default()
                 };
                 if left_out != InitCut::default() {
-                    meta::init_cut(left_out);
+                    session.meta.init_cut(left_out);
                 }
                 init_error = Some(
                     InitStop::constraint(format!("{INIT_FAILED}{why}"))
@@ -1395,7 +1415,7 @@ fn compile_staged(
                         );
                         // TLC's -dfid fingerprints the state only once all of Init is computed
                         // and the states before it checked, and its -simulate never does
-                        meta::init_cut(InitCut {
+                        session.meta.init_cut(InitCut {
                             whole_init: true,
                             ..InitCut::default()
                         });
@@ -1589,7 +1609,7 @@ fn compile_staged(
                         ));
                         // TLC's -dfid evaluates the VIEW only once all of Init is computed
                         if later_init_acts(&init_brs[i + 1..], &started) {
-                            meta::init_cut(InitCut {
+                            session.meta.init_cut(InitCut {
                                 whole_init: true,
                                 ..InitCut::default()
                             });
@@ -1622,15 +1642,16 @@ fn compile_staged(
         }
     }
     // Init has now recorded every empty-function form stored by initial states; if nothing
-    // before this point depended on `seen`, `untracked` or `EMPTY_FORMS`, expose Init's forms
+    // before this point depended on `seen`, `untracked` or `EmptyForms`, expose Init's forms
     // before staging Next, invariants and liveness so the pass settles without a full restage
     // when Next adds no further form
-    if !g.read_seen.get() && !cv::empty_was_read() && view_def.is_none() && init_pruned.is_empty() {
+    if !g.read_seen.get() && !order.empty.was_read() && view_def.is_none() && init_pruned.is_empty()
+    {
         let s = g.seen.borrow().clone();
         let u = s.untracked();
         g.untracked = u.repr();
-        cv::set_empty_forms(u);
-        *init_seen = Some(s);
+        order.empty.set(u);
+        forms.after_init = Some(s);
     }
     // TLC never evaluates the branches from the one that raised its error
     let mut init_brs = init_brs;
@@ -1901,9 +1922,9 @@ fn compile_staged(
                     composed,
                     *check_ix,
                 ));
-            } else if *k == stage::Kind::Truncated
+            } else if matches!(k, stage::Kind::Truncated(_))
                 && let Some((_, ck)) = b.checks.get_mut(*check_ix)
-                && *ck == stage::Kind::Truncated
+                && matches!(ck, stage::Kind::Truncated(_))
             {
                 *ck = k.stopping();
             }
@@ -2032,11 +2053,14 @@ fn compile_staged(
                         // a packed variable given a value read from the arena takes values its
                         // inferred type never saw, so it is held in the arena too
                         if !l.holds_dyn() && <stage::Gen>::holds_h(&v) {
-                            stage::DYN_WANT.with(|w| {
-                                w.borrow_mut().entry(n.clone()).or_insert_with(|| {
+                            feedback
+                                .encoding
+                                .dyn_want
+                                .borrow_mut()
+                                .entry(n.clone())
+                                .or_insert_with(|| {
                                     "Next stores values read from the interned arena into it".into()
                                 });
-                            });
                         }
                         if let Some(t) = inferred.get(n) {
                             g.want_shape(n, t, l, &v);
@@ -2048,9 +2072,9 @@ fn compile_staged(
                             (None, _) | (_, Some(_)) => stage::Store::State,
                             (Some(_), None) => stage::Store::Scratch,
                         };
-                        stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
+                        g.round.sites.store.replace(Some(n.as_str().into()));
                         let wrote = g.write_lay(b, l, &v, store, writes);
-                        stage::STORE.with(|s| *s.borrow_mut() = None);
+                        g.round.sites.store.take();
                         wrote.map_err(e)?
                     }
                     None => missing.push(n.clone()),
@@ -2248,7 +2272,7 @@ fn compile_staged(
                         if rt_checks {
                             rt_lazy_unpacked.extend(lazy_vars);
                         }
-                        let k = stage::overflow(
+                        let k = g.round.sites.overflow(
                             stage::Why::EvalUncertain,
                             "Next",
                             format!(
@@ -2300,9 +2324,9 @@ fn compile_staged(
             b.post.splice(0..0, dep);
         }
         for (_, _, _, _, _, k, check_ix) in &b.err_at {
-            if *k == stage::Kind::Truncated
+            if matches!(k, stage::Kind::Truncated(_))
                 && let Some((_, ck)) = b.checks.get_mut(*check_ix)
-                && *ck == stage::Kind::Truncated
+                && matches!(ck, stage::Kind::Truncated(_))
             {
                 *ck = k.stopping();
             }
@@ -2550,6 +2574,7 @@ fn compile_staged(
         ));
     }
     place_invariant_effects(
+        &g.round.sites,
         &mut each,
         &mut invariant_effects,
         &mut slots,
@@ -2711,8 +2736,10 @@ fn compile_staged(
                 .find_map(|a| consts(&a))
         {
             // the behavior TLCExt's Trace gives there is that one state
-            let state =
-                CV::try_rec(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).map_err(e)?;
+            let state = g
+                .order
+                .try_record(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .map_err(e)?;
             g.builtins.set_trace(Some(const_eval::Behavior {
                 purpose: const_eval::TracePurpose::Probe,
                 states: std::rc::Rc::from([state]),
@@ -2744,7 +2771,7 @@ fn compile_staged(
         })
         .collect();
     let model = Model {
-        names: name_order,
+        names: g.order.clone(),
         intern,
         interned,
         layout,
@@ -2771,8 +2798,8 @@ fn compile_staged(
         inline: args.inline,
         sym_gens,
         sparse: g.sparse.take(),
-        sites: stage::SITES.with(|t| t.borrow().0.clone()),
-        word_helpers: stage::take_word_helpers(),
+        sites: g.round.sites.snapshot(),
+        word_helpers: g.round.words.clone(),
         no_next_action: no_next,
         wide_forks,
         unrolled_members: g.unrolled_members.get(),
@@ -2945,7 +2972,7 @@ fn stage_constraint<'a>(
 fn stage_rt_constraint<
     'a,
     B: const_eval::BuiltinsAccess,
-    C: std::borrow::Borrow<stage::GenCore<'a>>,
+    C: std::borrow::Borrow<stage::GenCore<'a>> + Clone,
 >(
     g: &Gen<'a, B, C>,
     residual: &[(&'a Ast, Env<'a>)],
@@ -2986,6 +3013,7 @@ fn stage_rt_constraint<
 /// Gives each invariant overflow a single meaning across kept and pruned states. Only a
 /// predicate with both kinds needs a separate invariant for its guarded effect checks
 fn place_invariant_effects(
+    sites: &stage::Sites,
     each: &mut Vec<Invariant>,
     runtime: &mut Vec<Vec<String>>,
     slots: &mut [Slot],
@@ -3022,7 +3050,7 @@ fn place_invariant_effects(
         } else {
             name.clone()
         };
-        stage::site_id(stage::Site {
+        sites.intern(stage::Site {
             why: stage::Why::InvariantEffect,
             at,
             detail: name,
@@ -3306,15 +3334,19 @@ const MAX_DYN: usize = 64;
 
 /// Generates the model, under `--tlc-ints` with the widest room for open-sided integers that
 /// stages
-pub(crate) fn generate(args: &Args) -> Result<(Model, Report)> {
+pub(crate) fn generate(
+    session: &GenSession,
+    encoding: &Rc<EncodingRequests>,
+    args: &Args,
+) -> Result<(Model, Report)> {
     if !args.tlc_ints {
-        return generate_leaves(args);
+        return generate_leaves(session, encoding, args);
     }
     // TLC's whole range stages unless a value of an open-sided integer is stored where its
     // universe is listed (a sequence or set of them), which takes too many values to list;
     // a narrower room keeps the spec checkable, and a value past it stops the check as the
     // encoding's overflow, as it would without the flag
-    let full = match generate_leaves(args) {
+    let full = match generate_leaves(session, encoding, args) {
         Err(e)
             if e.downcast_ref::<Rejected>().is_none()
                 && !e
@@ -3333,7 +3365,7 @@ pub(crate) fn generate(args: &Args) -> Result<(Model, Report)> {
     {
         let mut wide = args.clone();
         wide.dyn_vars.insert(seq.variable.clone(), seq.why.clone());
-        if let Ok(out) = generate_leaves(&wide) {
+        if let Ok(out) = generate_leaves(session, encoding, &wide) {
             return Ok(out);
         }
     }
@@ -3341,10 +3373,10 @@ pub(crate) fn generate(args: &Args) -> Result<(Model, Report)> {
         int_bits,
         ..args.clone()
     };
-    let mut out = generate_leaves(&with(None))?;
+    let mut out = generate_leaves(session, encoding, &with(None))?;
     let mut bits = DEFAULT_INT_BITS;
     for b in [16, 8] {
-        if let Ok(o) = generate_leaves(&with(Some(b))) {
+        if let Ok(o) = generate_leaves(session, encoding, &with(Some(b))) {
             (out, bits) = (o, b);
             break;
         }
@@ -3447,18 +3479,18 @@ pub(crate) fn too_large(bytes: usize, limit: usize, live: bool) -> String {
 /// records, which do not unroll per value. Should that generation fail, as on an operation a
 /// variant record does not take, it is made again with those leaves typed as enums, which
 /// take every operation on constants
-pub(crate) fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
+pub(crate) fn generate_nullable(
+    session: &GenSession,
+    args: &Args,
+) -> Result<(Model, Report, String)> {
     // a process may already have flushed earlier writes when a variant operation fails
     // both representations must replay the same startup reads, writes and process results
-    const_eval::begin_generation();
-    ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
-    let first = generate_interned(args);
-    if first.is_ok() || ty::NULLABLE_RECORDS.get() != ty::Nullable::Used {
+    let first = generate_interned(session, args);
+    if first.is_ok() || session.nullable.get() != ty::Nullable::Used {
         return first;
     }
-    ty::NULLABLE_RECORDS.set(ty::Nullable::Enum);
-    let out = generate_interned(args);
-    ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
+    session.nullable.set(ty::Nullable::Enum);
+    let out = generate_interned(session, args);
     let (model, mut report, src) = match out {
         Ok(out) => out,
         // with variant records the model generated, over the code limit, so raising the limit
@@ -3505,9 +3537,9 @@ struct Oversize {
 /// generated over the limit and then fails to generate with its sets interned says so, with
 /// the limit that lets the first generation through, since that error alone would not say the
 /// model generates
-fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
+fn generate_interned(session: &GenSession, args: &Args) -> Result<(Model, Report, String)> {
     let mut oversize = None;
-    intern_until_generated(args, &mut oversize).map_err(|e| match oversize {
+    intern_until_generated(session, args, &mut oversize).map_err(|e| match oversize {
         Some(Oversize { bytes, limit, vars }) if !vars.is_empty() => {
             e.wrap_err(OverLimit(format!(
                 "{}, and the model does not generate with {} held as interned handles instead",
@@ -3526,6 +3558,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
 /// `generate_interned`'s rounds, recording in `oversize` the first generation over the code
 /// limit
 fn intern_until_generated(
+    session: &GenSession,
     args: &Args,
     oversize: &mut Option<Oversize>,
 ) -> Result<(Model, Report, String)> {
@@ -3543,13 +3576,11 @@ fn intern_until_generated(
     };
     let mut best_large: Option<(Model, Report, String)> = None;
     loop {
-        stage::DYN_WANT.with(|w| w.borrow_mut().clear());
-        stage::SPARSIFIED.with(|s| s.borrow_mut().clear());
-        stage::UNROLLED_MEMBERS.with(|u| u.set(false));
-        let res = generate(&args);
-        let wanted = stage::DYN_WANT.with(|w| w.take());
-        let sparse = stage::SPARSIFIED.with(|s| s.take());
-        let unrolled = stage::UNROLLED_MEMBERS.with(|u| u.get());
+        let encoding = Rc::new(EncodingRequests::default());
+        let res = generate(session, &encoding, &args);
+        let wanted = encoding.dyn_want.take();
+        let sparse = encoding.sparsified.take();
+        let unrolled = encoding.unrolled_members.get();
         let mut grew = false;
         for (v, why) in wanted {
             if let Entry::Vacant(e) = args.dyn_vars.entry(v) {
@@ -3738,8 +3769,12 @@ fn dyn_candidate(error: &color_eyre::Report) -> Option<(String, String)> {
 /// prevents generation. An enum can grow without bound under arithmetic, and a runtime
 /// function can still require sequence operations such as Append. Retry each change
 /// independently so one such sequence does not prevent a different function losing keys
-fn generate_leaves(args: &Args) -> Result<(Model, Report)> {
-    let first = match generate_rounds(args) {
+fn generate_leaves(
+    session: &GenSession,
+    encoding: &Rc<EncodingRequests>,
+    args: &Args,
+) -> Result<(Model, Report)> {
+    let first = match generate_rounds(session, encoding, args) {
         Err(e) => e,
         out => return out,
     };
@@ -3761,7 +3796,7 @@ fn generate_leaves(args: &Args) -> Result<(Model, Report)> {
         ..args.clone()
     };
     let mut stay = leaves.clone();
-    let mut out = match generate_rounds(&with(&stay)) {
+    let mut out = match generate_rounds(session, encoding, &with(&stay)) {
         Ok(out) => out,
         // the original failure also occurs with the initial representations
         Err(e) => {
@@ -3774,7 +3809,7 @@ fn generate_leaves(args: &Args) -> Result<(Model, Report)> {
     for leaf in &leaves {
         let mut fewer = stay.clone();
         fewer.remove(leaf);
-        if let Ok(o) = generate_rounds(&with(&fewer)) {
+        if let Ok(o) = generate_rounds(session, encoding, &with(&fewer)) {
             stay = fewer;
             out = o;
         }
@@ -3799,7 +3834,7 @@ fn int_extent<'x>(xs: impl Iterator<Item = &'x CV>) -> Option<(i64, i64)> {
 }
 
 /// The inferred universes widened past their integer room across generation rounds (see
-/// `stage::PAST_ROOM`)
+/// `ctx::Feedback::past_room`)
 #[derive(Default)]
 struct Rooms {
     /// The values that widened each universe past its room, dropped if it is held there
@@ -3825,24 +3860,29 @@ impl Rooms {
         self.creeps.clear();
     }
 
-    /// Widens `extra` by the round's `stage::WIDEN` requests and takes its `stage::PAST_ROOM`
+    /// Widens `extra` by the round's `ctx::Feedback::widen` requests and takes its `ctx::Feedback::past_room`
     /// ones, holding each universe that keeps creeping on past its room, or widened past it
     /// too many rounds, to the room in `args` and dropping its values past the room from
     /// `extra`: whether a universe grew or was newly held, so the round must run again
-    fn settle(&mut self, args: &mut Args, extra: &mut BTreeMap<String, BTreeSet<CV>>) -> bool {
+    fn settle(
+        &mut self,
+        feedback: &Feedback,
+        args: &mut Args,
+        extra: &mut BTreeMap<String, BTreeSet<CV>>,
+    ) -> bool {
         // a value another universe widened to hold in an earlier round is a copy of one a
         // variable may hold, as `dst' = src` stores a round after `src` widens, rather than
         // one listed from a runtime integer's range; a value only another variable's Init
         // gives, or one two universes reach in the same round, is listed
         let copied = |t: &str, x: &CV| extra.iter().any(|(w, xs)| w != t && xs.contains(x));
         let mut wider: BTreeMap<String, (Vec<CV>, i64)> = BTreeMap::new();
-        for (t, x, slack) in stage::PAST_ROOM.with(|p| p.take()) {
+        for (t, x, slack) in feedback.past_room.take() {
             if !copied(&t, &x) {
                 wider.entry(t).or_insert((Vec::new(), slack)).0.push(x);
             }
         }
         let mut grew = false;
-        for (t, x) in stage::WIDEN.with(|w| w.take()) {
+        for (t, x) in feedback.widen.take() {
             grew |= extra.entry(t).or_default().insert(x);
         }
         for (t, (xs, slack)) in wider {
@@ -3876,7 +3916,11 @@ impl Rooms {
 }
 
 /// Generates the model, regenerating while inferred universes or invariant bounds widen
-pub(crate) fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
+pub(crate) fn generate_rounds(
+    session: &GenSession,
+    encoding: &Rc<EncodingRequests>,
+    args: &Args,
+) -> Result<(Model, Report)> {
     // inferred universes grow until no successor stores a value outside them
     let mut extra: BTreeMap<String, BTreeSet<CV>> = BTreeMap::new();
     let mut round = 0;
@@ -3885,13 +3929,14 @@ pub(crate) fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
     let mut args = args.clone();
     let mut rooms = Rooms::default();
     let out = loop {
-        stage::WIDEN.with(|w| w.borrow_mut().clear());
-        stage::REACH.with(|r| r.borrow_mut().clear());
-        stage::PAST_ROOM.with(|p| p.borrow_mut().clear());
-        let res = compile(&args, &extra, &none, &mut promoted);
-        let grew = rooms.settle(&mut args, &mut extra);
+        let feedback = Rc::new(Feedback {
+            encoding: encoding.clone(),
+            ..Default::default()
+        });
+        let res = compile(&feedback, session, &args, &extra, &none, &mut promoted);
+        let grew = rooms.settle(&feedback, &mut args, &mut extra);
         if !grew {
-            let reach = stage::REACH.with(|r| r.take());
+            let reach = feedback.reach.take();
             if reach.is_empty() || res.is_err() {
                 break res?;
             }
@@ -3907,11 +3952,20 @@ pub(crate) fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
             let mut wide_round = 0;
             rooms.widened_bounds();
             let wide = loop {
-                stage::WIDEN.with(|w| w.borrow_mut().clear());
-                stage::PAST_ROOM.with(|p| p.borrow_mut().clear());
-                let out = compile(&args, &wide_extra, &reach, &mut BTreeSet::new());
+                let feedback = Rc::new(Feedback {
+                    encoding: encoding.clone(),
+                    ..Default::default()
+                });
+                let out = compile(
+                    &feedback,
+                    session,
+                    &args,
+                    &wide_extra,
+                    &reach,
+                    &mut BTreeSet::new(),
+                );
                 // a successor past a widened bound can store into a universe past its room too
-                let grew = rooms.settle(&mut args, &mut wide_extra);
+                let grew = rooms.settle(&feedback, &mut args, &mut wide_extra);
                 wide_round += 1;
                 if out.is_err() || !grew || wide_round > 64 {
                     break out.and_then(|o| {
@@ -4262,7 +4316,7 @@ Next == UNCHANGED x
             path.to_str().unwrap(),
         ]);
         for expected in [vec!["0"], vec!["0", "1"]] {
-            let (_, report, _) = generate_nullable(&args).unwrap();
+            let (_, report, _) = generate_nullable(&Default::default(), &args).unwrap();
             report.io.apply().unwrap();
             let csv = fs::read_to_string(path.join("out.csv")).unwrap();
             assert_eq!(csv.lines().collect::<Vec<_>>(), expected);
