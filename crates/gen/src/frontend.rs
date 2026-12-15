@@ -1,15 +1,17 @@
 //! Frontend pass: SANY module loading, local clash renaming, and `.cfg` override resolution.
 
 use crate::startup::{cfg_cv, tlc_order};
+use crate::univ::Staged;
 use crate::{Args, NotLowered, Rejected, config_error, hinted, too_big};
-use crate::{act, bundled, cfg, cv, meta, shadow, stage, subst};
+use crate::{act, bundled, cfg, meta, shadow, stage, subst, univ};
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::CV;
 use shadow::Loaded;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use univ::Value;
 use warpspec_modules::Standard;
 use warpspec_sema::{JAVA_STANDARD, OverrideEntry, OverrideKind, STANDARD, SpecProcessor};
+use warpspec_syntax::lower::Intrinsic;
 use warpspec_syntax::lower::{Assume, Ast, Def, InternalRef, Module, pinst, rename};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
@@ -1703,9 +1705,9 @@ pub(crate) struct Front {
     /// The order TLC sorts strings and model values in
     pub(crate) order: stage::TlcOrder,
     /// Orders every value made on this thread by `order` until the generation drops it
-    pub(crate) name_order: cv::NameOrder,
+    pub(crate) name_order: univ::NameOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
-    pub(crate) tables: Vec<(String, CV)>,
+    pub(crate) tables: Vec<(String, Value)>,
     /// The cfg's value TLC holds for each declared constant or definition, through `<-`,
     /// which it reads in place of the name: one other than TRUE for an INVARIANT or PROPERTY
     /// is refused where TLC reaches the name, as is a conjunct of a PROPERTY not TRUE
@@ -2021,11 +2023,11 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         }
         let def = cfg::install_table(&mut modules, &t)?;
         let graph = t.rows.iter().map(|(args, v)| {
-            let key = CV::Tup(args.iter().map(cfg_cv).collect());
+            let key = Value::tuple_entries(args.iter().map(cfg_cv).collect());
             (key, cfg_cv(v))
         });
         // the sort is stable and keeps the first of equal keys, so the first entry wins, as in TLC
-        tables.push((cfg::table_name(&t.name), CV::fun(graph.collect())));
+        tables.push((cfg::table_name(&t.name), Value::stage_fun(graph.collect())));
         cfg.substitutions.push((t.name, def));
     }
     // a definition of the root module's scope the cfg gives a value is that value wherever
@@ -2405,7 +2407,7 @@ fn resolve_standard_substitutions(
             .defs
             .iter()
             .map(|d| {
-                if d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX) {
+                if d.instance == warpspec_syntax::lower::InstanceRole::BuiltinCopy {
                     return d.clone();
                 }
                 let (om, on) = written_as(m, d);
@@ -2643,8 +2645,8 @@ fn refuse_cfg_overridden_let_instances(
                                 if overrides.contains(&(None, on.clone()))
                                     || overrides.contains(&(Some(om.clone()), on.clone())) =>
                             {
-                                Ast::Apply(
-                                    bundled::LET_CFG_OVERRIDE.into(),
+                                Ast::Intrinsic(
+                                    Intrinsic::LetCfgOverride,
                                     vec![Ast::Str(format!("{om}!{on}"))],
                                 )
                             }
@@ -2866,7 +2868,7 @@ fn rename_standard_uses(
     for md in modules.iter_mut() {
         for j in 0..md.defs.len() {
             let d = md.defs[j].clone();
-            if d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX) {
+            if d.instance == warpspec_syntax::lower::InstanceRole::BuiltinCopy {
                 continue;
             }
             let (om, on) = written_as(md, &d);
@@ -2899,7 +2901,7 @@ fn rename_standard_uses(
 /// `.cfg`, TLC runs `tlc2.module.Bags.BagIn` directly and never calls cfg-overridden operators
 /// like `BagToSet <- Override` referenced inside `Bags.tla`. Because the generator evaluates
 /// some Java methods from their built-in TLA+ bodies, we clone any referenced definitions
-/// under un-overrideable `!jb!<module>!<op>` names before `.cfg` overrides mutate module bodies,
+/// under private qualified names before `.cfg` overrides mutate module bodies,
 /// and rewrite free operator references inside Java-overridden bodies (and their pristine helper
 /// copies) to call those pristine copies or `!standard!<op>`. Direct overrides of a Java-overridden
 /// operator itself (`BagIn <- Override`, `BagIn = TRUE`, `BagIn <-[Bags] Override`) still override
@@ -2918,10 +2920,10 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
     fn is_synthetic_refusal(body: &Ast) -> bool {
         matches!(
             body,
-            Ast::Apply(op, _)
-                if op == bundled::JAVA_OVERRIDE
-                    || op == bundled::MODIFIED_JAVA
-                    || op == bundled::QUALIFIED_NATIVE
+            Ast::Intrinsic(
+                Intrinsic::JavaOverride | Intrinsic::ModifiedJava | Intrinsic::QualifiedNative,
+                _
+            )
         )
     }
 
@@ -2947,10 +2949,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
         queued: &mut HashSet<String>,
         queue: &mut Vec<(String, Rc<Def>)>,
     ) -> String {
-        if bound.contains(x)
-            || x.starts_with(bundled::JAVA_BUILTIN_PREFIX)
-            || x.starts_with(stage::STANDARD)
-        {
+        if bound.contains(x) || x.starts_with(stage::STANDARD) {
             return x.to_string();
         }
         if let Some((tom, ton, tdef)) = def_lookup.get(x) {
@@ -2960,7 +2959,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
             ) {
                 return format!("{}{ton}", stage::STANDARD);
             }
-            let jb_name = format!("{}{tom}!{ton}", bundled::JAVA_BUILTIN_PREFIX);
+            let jb_name = format!("{tom}::{ton}");
             if queued.insert(jb_name.clone()) {
                 queue.push((jb_name.clone(), tdef.clone()));
             }
@@ -3134,7 +3133,7 @@ fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
             body: new_body,
             in_recursive: orig_def.in_recursive,
             origin: None,
-            instance: Default::default(),
+            instance: warpspec_syntax::lower::InstanceRole::BuiltinCopy,
         }));
     }
 

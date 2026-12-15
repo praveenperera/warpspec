@@ -497,6 +497,30 @@ Next == W /\ UNCHANGED x"#
 }
 
 fn mixed_failures(rng: &mut Rng) -> TextSpec {
+    if rng.below(6) == 0 {
+        let (constants, test, assignments) = match rng.below(5) {
+            0 => ("", r#"LET S == {1, "a"} IN Cardinality(S) = 2"#, ""),
+            1 => ("", r#"Cardinality({2, 1, "a"}) = 3"#, ""),
+            2 => ("", "Cardinality({Nat, STRING}) = 2", ""),
+            3 => (
+                "CONSTANTS m1, m2",
+                r"m2 \in {UNION {Nat}, m1, m2}",
+                "CONSTANTS m1 = m1 m2 = m2\n",
+            ),
+            _ => (
+                "CONSTANTS m1, m2",
+                r"m2 \in {SUBSET Nat, m1, m2}",
+                "CONSTANTS m1 = m1 m2 = m2\n",
+            ),
+        };
+        return small_case(
+            ", FiniteSets",
+            format!("{constants}\nInit == x = 0\nNext == x' = x\nInv == {test}"),
+            &format!("{assignments}INVARIANT Inv\n"),
+            false,
+            "mixed_set_comparisons",
+        );
+    }
     if rng.below(5) == 0 {
         let bad = rng.range(1, 4);
         return small_case(

@@ -13,17 +13,16 @@
 //! stored, packed and printed in that order, and values of other different kinds, which
 //! TLC stops on comparing, keep a fixed order
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 
-use crate::stage::{Forms, TlcOrder, unknown_form};
+use crate::stage::TlcOrder;
 
-/// Immutable fields of a compiled record or a record from a completed run
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Record(Vec<(String, CV)>);
+/// Name checks for records that enter a compiled layout
+pub struct Record;
 
 /// Generation must stop even if startup would normally retry a failed definition.
 /// Only a finalizer can read an interpreted record without packing it
@@ -52,265 +51,134 @@ impl Record {
     }
 
     /// Keep the caller's order for a record already ordered by TLC
-    pub(crate) fn in_order(fs: Vec<(String, CV)>, mode: RecordMode<'_>) -> R<CV> {
+    pub(crate) fn in_order(fs: Vec<(String, Value)>, mode: RecordMode<'_>) -> R<Value> {
         for (name, _) in &fs {
             if let Err(e) = Self::check_name(name) {
                 return match mode {
                     RecordMode::Compile => Err(e),
                     RecordMode::Startup(stop) => Err(stop.get_or_init(|| e).clone()),
-                    RecordMode::Replay => Ok(CV::ReplayRecord(Self(fs))),
+                    RecordMode::Replay => Ok(Value::record_entries(fs)),
                 };
             }
         }
-        Ok(CV::Rec(Self(fs)))
-    }
-
-    /// Transform the values without changing any field names
-    pub(crate) fn map(&self, f: impl Fn(&CV) -> CV) -> Self {
-        Self(self.iter().map(|(n, x)| (n.clone(), f(x))).collect())
+        Ok(Value::record_entries(fs))
     }
 }
-
-impl std::ops::Deref for Record {
-    type Target = [(String, CV)];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
+use warpspec_value::{Atom, Budget, Dom, Items, RecordForm};
+pub use warpspec_value::{Lazy, Value, flat_comparable};
+fn entries<T>(xs: Vec<T>) -> Items<T> {
+    Budget::OUTSIDE_EVAL
+        .items(xs)
+        .expect("constant list allocation")
+}
+pub(crate) trait Staged {
+    fn string(s: String) -> Value;
+    fn model(s: String) -> Value;
+    fn tuple_entries(xs: Vec<Value>) -> Value;
+    fn function_entries(kv: Vec<(Value, Value)>) -> Value;
+    fn set_entries(xs: Vec<Value>) -> Value;
+    fn lazy_set(s: Lazy) -> Value;
+    fn record_entries(fs: Vec<(String, Value)>) -> Value;
+    fn fingerprintable(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<(), Unfingerprintable>;
+    fn state_size(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<u128, Unfingerprintable>;
+    fn wrong_kind(&self, s: &Value) -> R<bool>;
+    fn wrong_kind_module(&self, s: &Value) -> R<bool>;
+    fn outside_fn_set(&self) -> R<bool>;
+    fn outside_seq_set(&self) -> R<bool>;
+    fn outside_product(&self) -> R<bool>;
+    fn tuple_graph(&self) -> Option<Vec<Value>>;
+    fn stage_kind(&self) -> u8;
+    fn infinite_in_ints(&self) -> bool;
+    fn is_nonempty(&self) -> bool;
+    fn count(&self) -> Option<u128>;
+    fn tlc_size(&self) -> R<u64>;
+    fn tlc_size_in(&self, ord: Option<&TlcOrder>) -> R<u64>;
+    fn holds_unsized_interval(&self) -> bool;
+    fn tlc_is_empty(&self) -> R<bool>;
+    fn tlc_is_empty_in(&self, ord: Option<&TlcOrder>) -> R<bool>;
+    fn stage_set(xs: Vec<Value>) -> Value;
+    fn stage_listed(xs: Vec<Value>) -> Value;
+    fn powerset(b: Value) -> Value;
+    fn powerset_base(&self) -> Option<Vec<Value>>;
+    fn cup(a: Value, b: Value) -> R<Value>;
+    fn cup_described(a: Value, b: Value) -> R<Value>;
+    fn try_rec(fs: Vec<(String, Value)>) -> R<Value>;
+    fn input_record(fs: Vec<(String, Value)>, mode: RecordMode<'_>) -> R<Value>;
+    fn stage_rec(fs: Vec<(String, Value)>) -> Value;
+    fn stage_fun(kv: Vec<(Value, Value)>) -> Value;
+    fn numeric_record(&self) -> bool;
+    fn int_extent(&self) -> Option<(i64, i64)>;
+    fn stage_graph(&self) -> Option<Vec<(Value, Value)>>;
+    fn record_fields(&self) -> Option<Vec<(String, Value)>>;
+    fn stage_apply(&self, arg: &Value) -> R<Value>;
+    fn field(&self, f: &str) -> R<Value>;
+    fn elems(&self) -> R<Vec<Value>>;
+    fn tlc_enumerable_class(&self) -> TlcEnumerableClass;
+    fn walk(&self) -> R<Vec<Value>>;
+    fn subseteq_in(&self, s: &Value, ord: Option<&TlcOrder>) -> R<bool>;
+    fn is_any(&self) -> bool;
+    fn stage_members(&self) -> R<Box<dyn Iterator<Item = Value>>>;
+    fn too_many(&self) -> bool;
+    fn brief(&self) -> String;
+    fn is_empty_set(&self) -> bool;
+    fn is_finite_shape(&self) -> Option<bool>;
+    fn finite(&self) -> R<bool>;
+    fn finite_in(&self, ord: Option<&TlcOrder>) -> R<bool>;
+    fn member(&self, s: &Value, ord: &TlcOrder) -> R<bool>;
+    fn holds_in(&self, s: &Value, ord: &TlcOrder) -> R<bool>;
+    fn member_as(&self, s: &Value, ord: &TlcOrder) -> R<bool>;
+}
+impl Staged for Value {
+    fn string(s: String) -> Value {
+        Value::Str(Atom::staged(&s))
     }
-}
-
-impl<'a> IntoIterator for &'a Record {
-    type Item = &'a (String, CV);
-    type IntoIter = std::slice::Iter<'a, (String, CV)>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+    fn model(s: String) -> Value {
+        Value::Model(Atom::staged(&s))
     }
-}
-
-impl IntoIterator for Record {
-    type Item = (String, CV);
-    type IntoIter = std::vec::IntoIter<Self::Item>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+    fn tuple_entries(xs: Vec<Value>) -> Value {
+        Value::Seq(entries(xs), Dom::Tuple)
     }
-}
-
-#[derive(Clone, Debug, Eq)]
-pub enum CV {
-    Bool(bool),
-    Int(i64),
-    Str(String),
-    /// A model value from the cfg
-    Model(String),
-    /// A sequence, or any function with domain 1..n
-    Tup(Vec<CV>),
-    Rec(Record),
-    /// An external record read while replaying a completed search, never packed
-    ReplayRecord(Record),
-    Fun(Vec<(CV, CV)>),
-    Set(Vec<CV>),
-    Sym(Box<Sym>),
-}
-
-// record and function keys compare by value even when a decoder must keep their forms apart
-impl PartialEq for CV {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Int(a), Self::Int(b)) => a == b,
-            (Self::Str(a), Self::Str(b)) | (Self::Model(a), Self::Model(b)) => a == b,
-            (Self::Set(a), Self::Set(b)) | (Self::Tup(a), Self::Tup(b)) => a == b,
-            (Self::Sym(a), Self::Sym(b)) => a == b,
-            (Self::Rec(a), Self::Rec(b)) | (Self::ReplayRecord(a), Self::ReplayRecord(b)) => a == b,
-            (Self::Fun(a), Self::Fun(b)) => a == b,
-            (Self::ReplayRecord(fs), Self::Fun(kv)) | (Self::Fun(kv), Self::ReplayRecord(fs)) => {
-                fs.len() == kv.len()
-                    && fs
-                        .iter()
-                        .zip(kv)
-                        .all(|((name, v), (k, x))| matches!(k, Self::Str(n) if n == name) && v == x)
-            }
-            _ => false,
-        }
+    fn function_entries(kv: Vec<(Value, Value)>) -> Value {
+        Value::Fun(entries(kv), Dom::Listed)
     }
-}
-
-impl Hash for CV {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        if !matches!(self, Self::ReplayRecord(_) | Self::Fun(_)) {
-            std::mem::discriminant(self).hash(h);
-        }
-        match self {
-            Self::Bool(v) => v.hash(h),
-            Self::Int(v) => v.hash(h),
-            Self::Str(v) | Self::Model(v) => v.hash(h),
-            Self::Tup(xs) | Self::Set(xs) => xs.hash(h),
-            Self::Sym(s) => s.hash(h),
-            Self::Fun(kv) => {
-                kv.len().hash(h);
-                for (k, x) in kv {
-                    match k {
-                        Self::Str(name) => name.hash(h),
-                        _ => k.hash(h),
-                    }
-                    x.hash(h);
-                }
-            }
-            Self::Rec(fs) => fs.hash(h),
-            Self::ReplayRecord(fs) => {
-                fs.len().hash(h);
-                for (name, x) in fs {
-                    // hash each field like the string key in the equivalent function graph
-                    name.hash(h);
-                    x.hash(h);
-                }
-            }
-        }
+    fn set_entries(xs: Vec<Value>) -> Value {
+        Value::Set(entries(xs))
     }
-}
-
-/// A set described rather than listed
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Sym {
-    Nat,
-    Int,
-    Str,
-    Seq(CV),
-    FuncSet(CV, CV),
-    Subset(CV),
-    RecSet(Vec<(String, CV)>),
-    Product(Vec<CV>),
-    /// a union with an infinite operand, such as `Int \cup {NULL}`: two or more sets, none of
-    /// them itself a union, which is only ever tested for membership
-    Cup(Vec<CV>),
-    /// `a \ b` with `a` infinite and `b` listed, such as `Nat \ {0}`, which is only ever
-    /// tested for membership, as TLC tests it: in `a` and not in `b`
-    Diff(CV, CV),
-    /// `Permutations(b)` of a listed set too large to list its bijections, which is only
-    /// tested for membership and counted
-    Perms(CV),
-    /// TLC's `Any`, which every value is a member of and which is never enumerated
-    Any,
-    /// A set TLC keeps lazy (`SetCapValue`, `SetDiffValue`, `UnionValue`) whose members,
-    /// listed here, pass `-maxSetSize`: TLC tests membership in it without listing it, and
-    /// fails to list it anywhere it normalizes it, which the generator refuses rather than
-    /// tell apart from the walks TLC makes without listing it
-    Unlisted(CV),
-    /// A large constant integer interval `lo..hi` (`hi >= lo`, length past `max_set_size`),
-    /// kept symbolic so `Cardinality`, `IsFiniteSet` and `\in` work without listing it while
-    /// keeping `CV::Set` strictly disjoint in size
-    Interval(i64, i64),
-}
-
-pub use warpspec_value::{Fault, FaultClass, R, TlcException};
-
-pub use warpspec_sema::{MadeAt, NameOrder, model_type, name_cmp, sort_fields};
-pub use warpspec_value::{
-    Clash, DEFAULT_MAX_SET_SIZE, EvalErrorKind, LISTED_SUBSET_BASE, MAX_LISTED, MAX_SUBSET_BASE,
-    SetRep, Top, clash,
-};
-
-impl warpspec_value::HasSetRep for CV {
-    fn set_rep(&self) -> SetRep {
-        match self {
-            CV::Sym(s) if matches!(**s, Sym::Perms(_)) => SetRep::Enum,
-            // an interval past -maxSetSize the generator describes rather than lists
-            CV::Sym(s) if matches!(**s, Sym::Interval(..)) => SetRep::Interval,
-            CV::Sym(_) => SetRep::Lazy,
-            _ => SetRep::Enum,
-        }
+    fn lazy_set(s: Lazy) -> Value {
+        Value::Lazy(s.into())
     }
-}
-
-/// The most members of a constant interval the generator walks one by one, for
-/// `\subseteq` or a quantifier, past which it is refused
-const MAX_INTERVAL_WALK: u128 = warpspec_value::LIST_LIMIT as u128;
-
-/// Whether each member of the nonempty interval `lo..hi` is in `s`, told from `s`'s
-/// description where every member's membership test answers without an error, as TLC's
-/// `member` answers on each: `None` where the members must be tested one by one. A union
-/// tests its first operand first, so it is told only from that operand
-fn interval_within(lo: i64, hi: i64, s: &CV) -> Option<bool> {
-    let CV::Sym(sym) = s else {
-        return None;
-    };
-    match &**sym {
-        Sym::Interval(a, b) => Some(*a <= lo && hi <= *b),
-        Sym::Nat => Some(lo >= 0),
-        Sym::Int | Sym::Any => Some(true),
-        Sym::Cup(parts) => parts
-            .first()
-            .and_then(|p| interval_within(lo, hi, p).filter(|w| *w)),
-        _ => None,
+    fn record_entries(fs: Vec<(String, Value)>) -> Value {
+        Value::Rec(
+            entries(fs.into_iter().map(|(k, v)| (Atom::staged(&k), v)).collect()),
+            RecordForm::Record,
+        )
     }
-}
-
-/// The most members a described finite set may have for a SUBSET of it to list it as its base
-const MAX_LISTED_BASE: u128 = 1 << 16;
-
-/// The kind of the constant `c`
-pub fn top_cv(c: &CV) -> Top {
-    match c {
-        CV::Int(_) => Top::Int,
-        CV::Bool(_) => Top::Bool,
-        CV::Str(_) => Top::Str,
-        CV::Model(m) => Top::Model(model_type(m)),
-        CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Top::Fcn,
-        CV::Sym(s) if matches!(**s, Sym::Any) => Top::Any,
-        CV::Set(_) | CV::Sym(_) => Top::Set,
-    }
-}
-
-/// Why TLC cannot fingerprint a value, which it must to store it in a state
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Unfingerprintable {
-    /// An infinite set, which TLC cannot enumerate
-    Infinite(CV),
-    /// `--tlc-ints`: a set whose number of elements is past TLC's 32-bit integers, which it
-    /// fails computing as it enumerates the set (`EC.TLC_MODULE_OVERFLOW`)
-    TooLarge(CV),
-    /// A set, or a function's domain, holding two values TLC cannot compare, such as
-    /// `{1, TRUE}`, which its sort stops on as it normalizes the value
-    Unordered(CV),
-}
-
-impl CV {
-    /// Which representation of a function a value is, to break a tie between two of them
-    fn fun_form(&self) -> u8 {
-        match self {
-            CV::Tup(_) => 0,
-            CV::Rec(_) => 1,
-            _ => 2,
-        }
-    }
-
     /// Whether TLC can fingerprint this value as a state's: it normalizes every set it holds
     /// by listing its members, so a described set must be finite and, with `tlc_ints`, have a
     /// number of elements TLC's 32-bit integers hold, and it sorts every set and function
     /// domain, which stops on two members it cannot compare in its order `ord`
     /// (`stage::sort_stops`)
-    pub fn fingerprintable(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<(), Unfingerprintable> {
-        let each = |xs: &mut dyn Iterator<Item = &CV>| {
+    fn fingerprintable(&self, tlc_ints: bool, ord: &TlcOrder) -> Result<(), Unfingerprintable> {
+        let each = |xs: &mut dyn Iterator<Item = &Value>| {
             xs.map(|x| x.fingerprintable(tlc_ints, ord))
                 .find(Result::is_err)
                 .unwrap_or(Ok(()))
         };
         match self {
-            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
-            CV::Tup(xs) => each(&mut xs.iter()),
-            CV::Set(_) => self.state_size(tlc_ints, ord).map(|_| ()),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => each(&mut fs.iter().map(|(_, x)| x)),
-            CV::Fun(kv) => {
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+            Value::Seq(xs, _) => each(&mut xs.iter()),
+            Value::Set(_) => self.state_size(tlc_ints, ord).map(|_| ()),
+            Value::Rec(fs, _) => each(&mut fs.iter().map(|(_, x)| x)),
+            Value::Fun(kv, _) => {
                 each(&mut kv.iter().flat_map(|(k, v)| [k, v]))?;
-                let keys: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
+                let keys: Vec<Value> = kv.iter().map(|(k, _)| k.clone()).collect();
                 if crate::stage::sort_stops(&keys, ord) {
                     return Err(Unfingerprintable::Unordered(self.clone()));
                 }
                 Ok(())
             }
-            CV::Sym(_) => self.state_size(tlc_ints, ord).map(|_| ()),
+            Value::Lazy(_) => self.state_size(tlc_ints, ord).map(|_| ()),
         }
     }
 
@@ -323,7 +191,7 @@ impl CV {
             _ => Err(too_large()),
         };
         // an empty factor empties the product, whatever the others hold
-        let product = |xs: &mut dyn Iterator<Item = &CV>| -> Result<u128, Unfingerprintable> {
+        let product = |xs: &mut dyn Iterator<Item = &Value>| -> Result<u128, Unfingerprintable> {
             let sizes: Vec<_> = xs.map(|x| x.state_size(tlc_ints, ord)).collect();
             if sizes.iter().any(|n| matches!(n, Ok(0))) {
                 return Ok(0);
@@ -335,7 +203,7 @@ impl CV {
             Ok(n)
         };
         match self {
-            CV::Set(xs) => {
+            Value::Set(xs) => {
                 xs.iter()
                     .try_for_each(|x| x.fingerprintable(tlc_ints, ord))?;
                 if crate::stage::sort_stops(xs, ord) {
@@ -343,23 +211,30 @@ impl CV {
                 }
                 Ok(xs.len() as u128)
             }
-            CV::Sym(s) => match &**s {
+            Value::Lazy(s) => match &**s {
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
                 // TLC's Any is a set it cannot enumerate, so it fingerprints it no more than
                 // an infinite one
-                Sym::Nat
-                | Sym::Int
-                | Sym::Str
-                | Sym::Any
-                | Sym::Seq(_)
-                | Sym::Cup(_)
-                | Sym::Diff(..) => Err(Unfingerprintable::Infinite(self.clone())),
+                Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::Any
+                | Lazy::Seq(_)
+                | Lazy::Cup(..)
+                | Lazy::Diff(..) => Err(Unfingerprintable::Infinite(self.clone())),
                 // TLC's SubsetValue overflows past 30 elements, as 2^31 is past its integers
-                Sym::Subset(b) => match b.state_size(tlc_ints, ord)? {
+                Lazy::Subset(b) => match b.state_size(tlc_ints, ord)? {
                     n if n < 31 => Ok(1 << n),
                     n if !tlc_ints && n < 127 => Ok(1 << n),
                     _ => Err(too_large()),
                 },
-                Sym::FuncSet(d, c) => {
+                Lazy::FunSet(d, c) => {
                     // `[{} -> S]` is `{<<>>}`, and `[D -> {}]` empty, whatever the other side
                     let d = d.state_size(tlc_ints, ord);
                     if matches!(d, Ok(0)) {
@@ -380,15 +255,15 @@ impl CV {
                     Ok(n)
                 }
                 // TLC sizes an interval as it normalizes it, which stops past 2^31 - 1 members
-                Sym::Interval(..) => match self.count() {
+                Lazy::Interval(..) => match self.count() {
                     Some(n) if n <= i32::MAX as u128 => Ok(n),
                     _ => Err(too_large()),
                 },
                 // TLC lists a lazy set to normalize it, which fails past -maxSetSize
-                Sym::Unlisted(_) => Err(too_large()),
-                Sym::RecSet(fs) => product(&mut fs.iter().map(|(_, s)| s)),
-                Sym::Product(xs) => product(&mut xs.iter()),
-                Sym::Perms(b) => {
+                Lazy::Held(_, _) => Err(too_large()),
+                Lazy::RecSet(fs) => product(&mut fs.iter().map(|(_, s)| s)),
+                Lazy::Product(xs) => product(&mut xs.iter()),
+                Lazy::Perms(b) => {
                     let mut n: u128 = 1;
                     for k in 1..=b.state_size(tlc_ints, ord)? {
                         n = fits(n.checked_mul(k))?;
@@ -406,9 +281,9 @@ impl CV {
     /// than calling it outside, which a negation would turn into a pass
     /// TLC's test of a value of a kind the set `s` cannot hold: an untyped model value is in
     /// no such set, and any other value stops TLC (`ModelValue.modelValueMember`)
-    pub(crate) fn wrong_kind(&self, s: &CV) -> R<bool> {
+    fn wrong_kind(&self, s: &Value) -> R<bool> {
         match self {
-            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            Value::Model(m) if model_type(m).is_none() => Ok(false),
             _ => Err(eval_error(format!(
                 "Attempted to check if the value {self} is an element of {s}"
             ))),
@@ -417,18 +292,18 @@ impl CV {
 
     /// As [`Self::wrong_kind`], for `Nat`, `Int`, `STRING`, and `Seq(S)` whose `member()`
     /// throws a standard-module `EvalException` directly (exit 255 in Next)
-    pub(crate) fn wrong_kind_module(&self, s: &CV) -> R<bool> {
+    fn wrong_kind_module(&self, s: &Value) -> R<bool> {
         match self {
-            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            Value::Model(m) if model_type(m).is_none() => Ok(false),
             _ => Err(module_error(format!(
                 "Attempted to check if the value {self} is an element of {s}"
             ))),
         }
     }
 
-    pub(crate) fn outside_fn_set(&self) -> R<bool> {
+    fn outside_fn_set(&self) -> R<bool> {
         match self {
-            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            Value::Model(m) if model_type(m).is_none() => Ok(false),
             _ => Err(eval_error(format!(
                 "Attempted to check if the value {self} is an element of a set of functions"
             ))),
@@ -437,9 +312,9 @@ impl CV {
 
     /// As [`Self::outside_fn_set`], for `Seq(S)` whose `member()` throws a standard-module
     /// `EvalException` directly (exit 255 in Next)
-    pub(crate) fn outside_seq_set(&self) -> R<bool> {
+    fn outside_seq_set(&self) -> R<bool> {
         match self {
-            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            Value::Model(m) if model_type(m).is_none() => Ok(false),
             _ => Err(module_error(format!(
                 "Attempted to check if the value {self} is an element of a set of sequences"
             ))),
@@ -449,13 +324,13 @@ impl CV {
     /// A value that is no tuple tested against a Cartesian product, as TLC's
     /// `SetOfTuplesValue.member` tests it: an untyped model value and a function on integers
     /// other than `1..n` are outside, and anything else stops TLC rather than being outside
-    pub(crate) fn outside_product(&self) -> R<bool> {
+    fn outside_product(&self) -> R<bool> {
         match self {
-            CV::Model(m) if model_type(m).is_none() => Ok(false),
-            CV::Model(m) => Err(eval_error(format!(
+            Value::Model(m) if model_type(m).is_none() => Ok(false),
+            Value::Model(m) => Err(eval_error(format!(
                 "Attempted to check if the typed model value {m} is an element of a set of tuples"
             ))),
-            CV::Fun(g) if g.iter().all(|(k, _)| matches!(k, CV::Int(_))) => Ok(false),
+            Value::Fun(g, _) if g.iter().all(|(k, _)| matches!(k, Value::Int(_))) => Ok(false),
             _ => Err(eval_error(format!(
                 "Attempted to check if non-tuple\n{self}\nis in the set of tuples"
             ))),
@@ -464,242 +339,29 @@ impl CV {
 
     /// The graph of a function TLC's `toTuple` takes, its values in index order: its domain
     /// is exactly 1..n
-    pub(crate) fn tuple_graph(&self) -> Option<Vec<CV>> {
-        let g = self.graph()?;
+    fn tuple_graph(&self) -> Option<Vec<Value>> {
+        let g = self.stage_graph()?;
         let repr = FcnRepr::of_cv(self)?;
         FcnDomain::of_repr(g.iter().map(|(k, _)| k), repr)
             .tuple
             .then(|| tuple_order(g.iter().map(|(k, _)| k)).map(|i| g[i].1.clone()))
             .map(Iterator::collect)
     }
-}
-
-/// How TLC represents a function value, which determines `toRcd()`, `toTuple()`, and
-/// directional equality (`RecordValue.equals` / `FcnRcdValue.equals`):
-/// - `Tuple`: `TupleValue` (`<<...>>`, `Tail`, `SubSeq`, etc.) — `toTuple()` always succeeds;
-///   `toRcd()` succeeds iff empty (`<<>>`)
-/// - `Record`: `RecordValue` (`[a |-> ...]`) — `toRcd()` always succeeds; `toTuple()` succeeds
-///   iff empty; `RecordValue.equals(other)` calls `other.toRcd()` before comparing lengths
-/// - `IntervalFcn`: `FcnRcdValue(intv != null, domain == null)` (`[i \in a..b |-> e]` and
-///   elements of `[a..b -> R]`) — `toRcd()` always returns null, even when the interval is
-///   empty (`2..1`, `1..0`); `toTuple()` succeeds iff empty or `1..n`
-/// - `DomainFcn`: `FcnRcdValue(intv == null, domain != null)` (`[x \in S |-> e]` for
-///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
-///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
-///   keys are `1..n` (including empty)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FcnRepr {
-    Tuple,
-    Record,
-    IntervalFcn,
-    DomainFcn,
-}
-
-thread_local! {
-    /// The forms a constant `<<>>` may stand for in the generation under way: the forms of
-    /// the empty functions it has folded or packed away (`Seen::untracked`)
-    static EMPTY_FORMS: Cell<Forms> = const { Cell::new(Forms::TUPLE) };
-    /// The form `<<>>` is taken as while `in_forms` evaluates one of them
-    static EMPTY_AS: Cell<Option<FcnRepr>> = const { Cell::new(None) };
-    /// Whether the evaluation under `in_forms` took the form of some `<<>>`
-    static EMPTY_READ: Cell<bool> = const { Cell::new(false) };
-    /// Whether any `FcnRepr::of_cv` call since the last `reset_empty_read` read `<<>>`
-    static ANY_EMPTY_READ: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Clears the pass-wide record of whether `FcnRepr::of_cv` inspected `<<>>`
-pub(crate) fn reset_empty_read() {
-    ANY_EMPTY_READ.with(|c| c.set(false));
-}
-
-/// Whether `FcnRepr::of_cv` has inspected `<<>>` since `reset_empty_read`
-pub(crate) fn empty_was_read() -> bool {
-    ANY_EMPTY_READ.with(Cell::get)
-}
-
-/// Sets the forms a constant `<<>>` may stand for, until the next call
-pub(crate) fn set_empty_forms(f: Forms) {
-    EMPTY_FORMS.with(|c| c.set(f));
-}
-
-/// `op` as TLC answers it whatever form each constant `<<>>` it reads stands for: evaluated
-/// once per form it may have (`set_empty_forms`), refused where TLC's answers differ, since a
-/// `TupleValue` and a `FcnRcdValue` take `toRcd()` apart only where they are empty. Nested
-/// calls take the form their caller chose
-pub(crate) fn in_forms<T: PartialEq>(op: impl Fn() -> R<T>) -> R<T> {
-    let forms = EMPTY_FORMS.with(Cell::get);
-    if forms.only_tuples() || EMPTY_AS.with(Cell::get).is_some() {
-        return op();
-    }
-    let run = |r: FcnRepr| {
-        EMPTY_AS.with(|c| c.set(Some(r)));
-        let out = op();
-        EMPTY_AS.with(|c| c.set(None));
-        out
-    };
-    EMPTY_READ.with(|c| c.set(false));
-    let first = run(FcnRepr::Tuple);
-    if !EMPTY_READ.with(Cell::get) {
-        return first;
-    }
-    let same = |a: &R<T>, b: &R<T>| match (a, b) {
-        (Ok(x), Ok(y)) => x == y,
-        (Err(x), Err(y)) => x == y || x.is_tlc_error() && y.is_tlc_error(),
-        _ => false,
-    };
-    for (f, r) in [
-        (Forms::LISTED, FcnRepr::DomainFcn),
-        (Forms::INTERVAL, FcnRepr::IntervalFcn),
-    ] {
-        if forms.union(f) == forms && !same(&first, &run(r)) {
-            return Err(unknown_form("in a constant").into());
-        }
-    }
-    first
-}
-
-impl FcnRepr {
-    /// TLC's representation of a canonical constant function; `None` for non-functions. A
-    /// `<<>>` takes the form `in_forms` gives it
-    pub(crate) fn of_cv(c: &CV) -> Option<Self> {
-        match c {
-            CV::Rec(fs) | CV::ReplayRecord(fs) if !fs.is_empty() => Some(Self::Record),
-            CV::Tup(xs) if xs.is_empty() => {
-                ANY_EMPTY_READ.with(|c| c.set(true));
-                Some(EMPTY_AS.with(Cell::get).map_or(Self::Tuple, |r| {
-                    EMPTY_READ.with(|c| c.set(true));
-                    r
-                }))
-            }
-            CV::Tup(_) => Some(Self::Tuple),
-            CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Some(Self::DomainFcn),
-            _ => None,
-        }
-    }
-
-    /// The form of a canonical constant with keys `ks`, which `CV::fun` gives it
-    pub(crate) fn of_keys(ks: &[&CV]) -> Self {
-        if !ks.is_empty() && ks.iter().all(|k| crate::plan::is_field(k)) {
-            Self::Record
-        } else if ks
-            .iter()
-            .enumerate()
-            .all(|(i, k)| **k == CV::Int(i as i64 + 1))
-        {
-            Self::Tuple
-        } else {
-            Self::DomainFcn
-        }
-    }
-
-    /// Whether `toFcnRcd()` carries an `IntervalValue` domain (`intv != null`)
-    pub(crate) fn has_intv(self) -> bool {
-        matches!(self, Self::Tuple | Self::IntervalFcn)
-    }
-}
-
-/// What TLC's sets of tuples, sequences and records make of a function from its domain and
-/// representation (`toTuple`, `toRcd`, and `SetOfTuplesValue`'s integer-domain check)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FcnDomain {
-    /// `toTuple` takes it: its domain is 1..n (including empty)
-    pub tuple: bool,
-    /// `toRcd` takes it: not an interval-domain `FcnRcdValue`, and every key is a string
-    /// (which holds for `<<>>` and `[x \in {} |-> ...]` but not `[x \in 2..1 |-> ...]`)
-    pub record: bool,
-    /// every key is an integer, so a set of tuples finds it outside rather than stopping
-    pub ints: bool,
-}
-
-impl FcnDomain {
-    pub(crate) fn of_repr<'c>(keys: impl IntoIterator<Item = &'c CV>, repr: FcnRepr) -> FcnDomain {
-        let (mut ints, mut all_strs, mut all_ints) = (Vec::new(), true, true);
-        for k in keys {
-            match k {
-                CV::Int(i) => {
-                    ints.push(*i);
-                    all_strs = false;
-                }
-                CV::Str(_) => all_ints = false,
-                _ => (all_ints, all_strs) = (false, false),
-            }
-        }
-        ints.sort_unstable();
-        FcnDomain {
-            tuple: all_ints && ints.iter().zip(1..).all(|(&k, i)| k == i),
-            record: repr != FcnRepr::IntervalFcn && all_strs,
-            ints: all_ints,
-        }
-    }
-
-    pub(crate) fn of_cv(c: &CV) -> Option<FcnDomain> {
-        let repr = FcnRepr::of_cv(c)?;
-        let g = c.graph()?;
-        Some(Self::of_repr(g.iter().map(|(k, _)| k), repr))
-    }
-}
-
-/// Whether TLC stops on `x = y` for functions, tuples or records of representations `x` and
-/// `y` whose domains `xs` and `ys` differ, before it compares any value. A non-empty record `x`
-/// calls `y.toRcd()` first (stopping whenever `y` is an interval-domain function — even empty —
-/// or has any non-string key). Of two domains of equal size, a tuple or interval-domain
-/// function stops on keys that are not integers, untyped model values included, and otherwise
-/// TLC compares the keys themselves, stopping on two it cannot compare
-pub(crate) fn domains_stop(xs: &[&CV], x: FcnRepr, ys: &[&CV], y: FcnRepr) -> bool {
-    let ints = |ks: &[&CV]| ks.iter().all(|k| matches!(k, CV::Int(_)));
-    (x == FcnRepr::Record && !xs.is_empty() && !FcnDomain::of_repr(ys.iter().copied(), y).record)
-        || (xs.len() == ys.len()
-            && ((x.has_intv() && !ints(ys))
-                || (y.has_intv() && !ints(xs))
-                || xs.iter().any(|k| {
-                    ys.iter()
-                        .any(|l| clash(top_cv(k), top_cv(l)) == Some(Clash::Error))
-                })))
-}
-
-/// The positions of a tuple's keys 1..n in index order
-pub(crate) fn tuple_order<'c>(
-    keys: impl IntoIterator<Item = &'c CV>,
-) -> impl Iterator<Item = usize> {
-    let mut at: Vec<(i64, usize)> = keys
-        .into_iter()
-        .enumerate()
-        .map(|(i, k)| match k {
-            CV::Int(n) => (*n, i),
-            _ => (i64::MAX, i),
-        })
-        .collect();
-    at.sort_unstable();
-    at.into_iter().map(|(_, i)| i)
-}
-
-/// TLC's test that a function on the domain `dom` has the domain `d` of `[d -> r]`
-/// (`SetEnumValue.equals`): sets of different sizes are unequal, and sets of one size compare
-/// their sorted members pairwise, stopping on two it cannot compare, as `1` and `"a"`
-pub(crate) fn fn_domain_eq(dom: &CV, d: &CV, ord: &TlcOrder) -> R<bool> {
-    if eq_stops(d, dom, ord)? {
-        return Err(eval_error(format!(
-            "Attempted to check equality of the domain {dom} of a function with {d}"
-        )));
-    }
-    set_eq(dom, d)
-}
-
-impl CV {
     /// The rank of a value's kind, which orders values of different kinds: an untyped model
     /// value first, as TLC orders it before any other value, tuples, records and functions
     /// as one kind, since TLC compares them as functions, and listed and described finite
     /// sets as one kind, since TLC compares them by their members
-    pub(crate) fn kind(&self) -> u8 {
+    fn stage_kind(&self) -> u8 {
         match self {
-            CV::Model(_) => 0,
-            CV::Bool(_) => 1,
-            CV::Int(_) => 2,
-            CV::Str(_) => 3,
-            CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => 4,
-            CV::Set(_) => 5,
-            CV::Sym(_) if self.count().is_some() => 5,
-            CV::Sym(_) => 6,
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Model(_) => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) => 2,
+            Value::Str(_) => 3,
+            Value::Seq(_, _) | Value::Rec(_, _) | Value::Fun(_, _) => 4,
+            Value::Set(_) => 5,
+            Value::Lazy(_) if self.count().is_some() => 5,
+            Value::Lazy(_) => 6,
         }
     }
 
@@ -707,34 +369,47 @@ impl CV {
     /// finite, or built from such sets as records, tuples, functions on a finite domain and
     /// unions, as a set of messages with a field `sv : Nat` is. Its members then pack once
     /// each such integer is given bits
-    pub fn infinite_in_ints(&self) -> bool {
-        let CV::Sym(s) = self else {
+    fn infinite_in_ints(&self) -> bool {
+        let Value::Lazy(s) = self else {
             return true;
         };
         match &**s {
-            Sym::Nat | Sym::Int => true,
-            Sym::RecSet(fs) => fs.iter().all(|(_, x)| x.infinite_in_ints()),
-            Sym::Product(xs) | Sym::Cup(xs) => xs.iter().all(CV::infinite_in_ints),
-            Sym::FuncSet(d, c) => d.is_finite_shape() == Some(true) && c.infinite_in_ints(),
-            Sym::Unlisted(x) => x.infinite_in_ints(),
+            Lazy::Nat | Lazy::Int => true,
+            Lazy::RecSet(fs) => fs.iter().all(|(_, x)| x.infinite_in_ints()),
+            Lazy::Product(xs) => xs.iter().all(Value::infinite_in_ints),
+            Lazy::Cup(a, b, _) => a.infinite_in_ints() && b.infinite_in_ints(),
+            Lazy::FunSet(d, c) => d.is_finite_shape() == Some(true) && c.infinite_in_ints(),
+            Lazy::Held(_, x) => x.infinite_in_ints(),
             _ => self.is_finite_shape() == Some(true),
         }
     }
 
     /// Whether a constant set is known to have at least one member without listing it
-    pub fn is_nonempty(&self) -> bool {
+    fn is_nonempty(&self) -> bool {
         match self {
-            CV::Set(xs) => !xs.is_empty(),
-            CV::Sym(s) => match &**s {
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) | Sym::Seq(_) | Sym::Any => true,
-                Sym::Interval(lo, hi) => lo <= hi,
-                Sym::Product(ss) => ss.iter().all(CV::is_nonempty),
-                Sym::RecSet(fs) => fs.iter().all(|(_, s)| s.is_nonempty()),
-                Sym::FuncSet(d, c) => d.is_empty_set() || c.is_nonempty(),
-                Sym::Cup(ss) => ss.iter().any(CV::is_nonempty),
-                Sym::Unlisted(x) => x.is_nonempty(),
-                Sym::Perms(_) => true,
-                Sym::Diff(..) => false,
+            Value::Set(xs) => !xs.is_empty(),
+            Value::Lazy(s) => match &**s {
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::Subset(_)
+                | Lazy::Seq(_)
+                | Lazy::Any => true,
+                Lazy::Interval(lo, hi) => lo <= hi,
+                Lazy::Product(ss) => ss.iter().all(Value::is_nonempty),
+                Lazy::RecSet(fs) => fs.iter().all(|(_, s)| s.is_nonempty()),
+                Lazy::FunSet(d, c) => d.is_empty_set() || c.is_nonempty(),
+                Lazy::Cup(a, b, _) => a.is_nonempty() || b.is_nonempty(),
+                Lazy::Held(_, x) => x.is_nonempty(),
+                Lazy::Perms(_) => true,
+                Lazy::Diff(..) => false,
             },
             _ => false,
         }
@@ -742,21 +417,21 @@ impl CV {
 
     /// How many members a finite set has, counted from its description without listing it;
     /// none for an infinite set or a count past `u128`
-    pub fn count(&self) -> Option<u128> {
-        fn product<'a>(mut xs: impl Iterator<Item = &'a CV>) -> Option<u128> {
+    fn count(&self) -> Option<u128> {
+        fn product<'a>(mut xs: impl Iterator<Item = &'a Value>) -> Option<u128> {
             xs.try_fold(1u128, |acc, x| acc.checked_mul(x.count()?))
         }
         match self {
-            CV::Set(xs) => Some(xs.len() as u128),
-            CV::Sym(s) => match &**s {
-                Sym::Interval(lo, hi) => Some(if hi < lo {
+            Value::Set(xs) => Some(xs.len() as u128),
+            Value::Lazy(s) => match &**s {
+                Lazy::Interval(lo, hi) => Some(if hi < lo {
                     0
                 } else {
                     (*hi as i128 - *lo as i128 + 1) as u128
                 }),
                 // the one function on an empty domain, whatever the codomain; a singleton
                 // codomain also has cardinality 1 regardless of domain size
-                Sym::FuncSet(d, c) => match d.count() {
+                Lazy::FunSet(d, c) => match d.count() {
                     Some(0) => Some(1),
                     Some(n) => match c.count()? {
                         0 => Some(0),
@@ -769,10 +444,10 @@ impl CV {
                         _ => None,
                     },
                 },
-                Sym::RecSet(fs) => product(fs.iter().map(|(_, s)| s)),
-                Sym::Product(ss) => product(ss.iter()),
-                Sym::Subset(b) => 1u128.checked_shl(u32::try_from(b.count()?).ok()?),
-                Sym::Perms(b) => (1..=b.count()?).try_fold(1u128, |acc, k| acc.checked_mul(k)),
+                Lazy::RecSet(fs) => product(fs.iter().map(|(_, s)| s)),
+                Lazy::Product(ss) => product(ss.iter()),
+                Lazy::Subset(b) => 1u128.checked_shl(u32::try_from(b.count()?).ok()?),
+                Lazy::Perms(b) => (1..=b.count()?).try_fold(1u128, |acc, k| acc.checked_mul(k)),
                 _ => None,
             },
             _ => None,
@@ -783,16 +458,16 @@ impl CV {
     /// raises: an interval of more than 2^31 - 1 members, a count past TLC's 32-bit integers,
     /// a set TLC cannot list (`Nat`, `Seq(S)`, `Nat \cup {0}`) and a value that is not a
     /// set. This is what TLC observes, which differs from the mathematical size
-    /// [`CV::count`] gives: TLC asks the size or emptiness of each part of a set of
+    /// [`Value::count`] gives: TLC asks the size or emptiness of each part of a set of
     /// functions, records or tuples in its own order, so `Cardinality([0..2147483647 -> {0}])`
     /// fails on the domain's size although it is 1. A set the generator cannot count as TLC
     /// does is refused
-    pub fn tlc_size(&self) -> R<u64> {
+    fn tlc_size(&self) -> R<u64> {
         self.tlc_size_in(None)
     }
 
-    /// [`CV::tlc_size`] with TLC's field-name interning order for record sets
-    pub fn tlc_size_in(&self, ord: Option<&TlcOrder>) -> R<u64> {
+    /// [`Value::tlc_size`] with TLC's field-name interning order for record sets
+    fn tlc_size_in(&self, ord: Option<&TlcOrder>) -> R<u64> {
         const MAX: u64 = i32::MAX as u64;
         let over = || {
             eval_error(format!(
@@ -800,8 +475,8 @@ impl CV {
             ))
         };
         let sym = match self {
-            CV::Set(xs) => return Ok(xs.len() as u64),
-            CV::Sym(sym) => sym,
+            Value::Set(xs) => return Ok(xs.len() as u64),
+            Value::Lazy(sym) => sym,
             _ => {
                 return Err(eval_error(format!(
                     "Attempted to compute the number of elements of {self}, which is not a set"
@@ -809,7 +484,12 @@ impl CV {
             }
         };
         match &**sym {
-            Sym::Interval(lo, hi) => {
+            warpspec_value::Lazy::Cap(..)
+            | warpspec_value::Lazy::Union(_)
+            | warpspec_value::Lazy::Filter(_)
+            | warpspec_value::Lazy::FailedFilter(..)
+            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            Lazy::Interval(lo, hi) => {
                 let n = self.count().expect("an interval has a count");
                 if n > MAX as u128 {
                     return Err(eval_error(format!(
@@ -818,19 +498,20 @@ impl CV {
                 }
                 Ok(n as u64)
             }
-            Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any | Sym::Diff(..) => {
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Any | Lazy::Diff(..) => {
                 Err(eval_error(format!(
                     "Attempted to compute the number of elements in {self}, which TLC cannot list"
                 )))
             }
             // TLC sizes a lazy set by listing it, which fails past -maxSetSize
-            Sym::Unlisted(_) => Err(format!(
+            Lazy::Held(_, _) => Err(format!(
                 "the number of elements in {self}, which TLC lists past -maxSetSize to count"
             )
             .into()),
             // the generator keeps a union described when a side is infinite, which TLC
             // cannot list, or too large for it to list
-            Sym::Cup(xs) => {
+            Lazy::Cup(left, right, _) => {
+                let xs = [left, right];
                 for x in xs {
                     if !x.finite_in(ord)? {
                         return Err(eval_error(format!(
@@ -841,15 +522,15 @@ impl CV {
                 Err(format!("the number of elements in the large union {self}").into())
             }
             // TLC lists Permutations(S) when it builds it
-            Sym::Perms(_) => match self.count() {
+            Lazy::Perms(_) => match self.count() {
                 Some(n) if n <= MAX as u128 => Ok(n as u64),
                 _ => Err(format!("the number of elements in {self}").into()),
             },
-            Sym::Subset(b) => match b.tlc_size_in(ord)? {
+            Lazy::Subset(b) => match b.tlc_size_in(ord)? {
                 n if n >= 31 => Err(over()),
                 n => Ok(1 << n),
             },
-            Sym::FuncSet(d, c) => {
+            Lazy::FunSet(d, c) => {
                 if d.tlc_is_empty_in(ord)? {
                     return Ok(1);
                 }
@@ -871,10 +552,10 @@ impl CV {
                 }
                 Ok(n)
             }
-            Sym::RecSet(fs) => {
+            Lazy::RecSet(fs) => {
                 let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
                 if let Some(ix) = ord.and_then(|o| o.fields(&names)) {
-                    let ordered: Vec<&CV> = ix.into_iter().map(|i| &fs[i].1).collect();
+                    let ordered: Vec<&Value> = ix.into_iter().map(|i| &fs[i].1).collect();
                     tlc_product_size(ordered.into_iter(), &over, ord)
                 } else {
                     // without field order, evaluate emptiness across all fields and refuse if
@@ -905,32 +586,39 @@ impl CV {
                     tlc_product_size(fs.iter().map(|(_, s)| s), &over, ord)
                 }
             }
-            Sym::Product(ss) => tlc_product_size(ss.iter(), &over, ord),
+            Lazy::Product(ss) => tlc_product_size(ss.iter(), &over, ord),
         }
     }
 
     /// Whether this value is or holds a described interval of more than 2^31 - 1 members,
     /// which stops TLC wherever it sizes, lists or orders it
-    pub fn holds_unsized_interval(&self) -> bool {
+    fn holds_unsized_interval(&self) -> bool {
         match self {
-            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,
-            CV::Tup(xs) | CV::Set(xs) => xs.iter().any(CV::holds_unsized_interval),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => {
-                fs.iter().any(|(_, v)| v.holds_unsized_interval())
-            }
-            CV::Fun(g) => g
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+            Value::Seq(xs, _) | Value::Set(xs) => xs.iter().any(Value::holds_unsized_interval),
+            Value::Rec(fs, _) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
+            Value::Fun(g, _) => g
                 .iter()
                 .any(|(k, v)| k.holds_unsized_interval() || v.holds_unsized_interval()),
-            CV::Sym(s) => match &**s {
-                Sym::Interval(..) => self.tlc_size().is_err(),
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
-                Sym::Seq(x) | Sym::Subset(x) | Sym::Perms(x) => x.holds_unsized_interval(),
-                Sym::FuncSet(a, b) | Sym::Diff(a, b) => {
+            Value::Lazy(s) => match &**s {
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Interval(..) => self.tlc_size().is_err(),
+                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any => false,
+                Lazy::Seq(x) | Lazy::Subset(x) | Lazy::Perms(x) => x.holds_unsized_interval(),
+                Lazy::FunSet(a, b) | Lazy::Diff(a, b) => {
                     a.holds_unsized_interval() || b.holds_unsized_interval()
                 }
-                Sym::RecSet(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
-                Sym::Product(xs) | Sym::Cup(xs) => xs.iter().any(CV::holds_unsized_interval),
-                Sym::Unlisted(x) => x.holds_unsized_interval(),
+                Lazy::RecSet(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
+                Lazy::Product(xs) => xs.iter().any(Value::holds_unsized_interval),
+                Lazy::Cup(a, b, _) => a.holds_unsized_interval() || b.holds_unsized_interval(),
+                Lazy::Held(_, x) => x.holds_unsized_interval(),
             },
         }
     }
@@ -939,15 +627,15 @@ impl CV {
     /// raises: it asks an interval its size, which fails past 2^31 - 1 members, and fails on a
     /// value that is not a set and on `Any`. A union or difference, which TLC answers by
     /// listing as it built it, is refused
-    pub fn tlc_is_empty(&self) -> R<bool> {
+    fn tlc_is_empty(&self) -> R<bool> {
         self.tlc_is_empty_in(None)
     }
 
-    /// [`CV::tlc_is_empty`] with TLC's field-name interning order for record sets
-    pub fn tlc_is_empty_in(&self, ord: Option<&TlcOrder>) -> R<bool> {
+    /// [`Value::tlc_is_empty`] with TLC's field-name interning order for record sets
+    fn tlc_is_empty_in(&self, ord: Option<&TlcOrder>) -> R<bool> {
         let sym = match self {
-            CV::Set(xs) => return Ok(xs.is_empty()),
-            CV::Sym(sym) => sym,
+            Value::Set(xs) => return Ok(xs.is_empty()),
+            Value::Lazy(sym) => sym,
             _ => {
                 return Err(eval_error(format!(
                     "Attempted to check whether {self} is empty, which is not a set"
@@ -955,18 +643,26 @@ impl CV {
             }
         };
         match &**sym {
-            Sym::Interval(..) => Ok(self.tlc_size_in(ord)? == 0),
+            warpspec_value::Lazy::Cap(..)
+            | warpspec_value::Lazy::Union(_)
+            | warpspec_value::Lazy::Filter(_)
+            | warpspec_value::Lazy::FailedFilter(..)
+            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            Lazy::Interval(..) => Ok(self.tlc_size_in(ord)? == 0),
             // `Seq(S)` holds `<<>>`, and TLC's Sequences answers by its bound, which `Seq` sets
             // to 2^31 - 1, so never empty
-            Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Subset(_) | Sym::Perms(_) => {
-                Ok(false)
-            }
+            Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Seq(_)
+            | Lazy::Subset(_)
+            | Lazy::Perms(_) => Ok(false),
             // AnySet leaves `isEmpty` to UserObj, which fails
-            Sym::Any => Err(eval_error(format!(
+            Lazy::Any => Err(eval_error(format!(
                 "Attempted to check whether {self} is empty, which TLC does not answer"
             ))),
-            Sym::FuncSet(d, c) => Ok(!d.tlc_is_empty_in(ord)? && c.tlc_is_empty_in(ord)?),
-            Sym::RecSet(fs) => {
+            Lazy::FunSet(d, c) => Ok(!d.tlc_is_empty_in(ord)? && c.tlc_is_empty_in(ord)?),
+            Lazy::RecSet(fs) => {
                 let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
                 if let Some(ix) = ord.and_then(|o| o.fields(&names)) {
                     for i in ix {
@@ -999,7 +695,7 @@ impl CV {
                     Ok(any_empty)
                 }
             }
-            Sym::Product(ss) => {
+            Lazy::Product(ss) => {
                 for s in ss {
                     if s.tlc_is_empty_in(ord)? {
                         return Ok(true);
@@ -1007,7 +703,7 @@ impl CV {
                 }
                 Ok(false)
             }
-            Sym::Cup(_) | Sym::Diff(..) | Sym::Unlisted(_) => Err(format!(
+            Lazy::Cup(..) | Lazy::Diff(..) | Lazy::Held(_, _) => Err(format!(
                 "whether {self} is empty, which TLC answers by listing it as it built it"
             )
             .into()),
@@ -1015,223 +711,188 @@ impl CV {
     }
 
     /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
-    /// `SUBSET b` form, the one `CV::powerset` gives it
-    pub fn set(xs: Vec<CV>) -> CV {
-        let s = CV::listed(xs);
+    /// `SUBSET b` form, the one `Value::powerset` gives it
+    fn stage_set(xs: Vec<Value>) -> Value {
+        let s = Value::stage_listed(xs);
         match s.powerset_base() {
-            Some(b) if b.len() > LISTED_SUBSET_BASE => CV::Sym(Box::new(Sym::Subset(CV::Set(b)))),
+            Some(b) if b.len() > LISTED_SUBSET_BASE => {
+                Value::lazy_set(Lazy::Subset(Value::set_entries(b)))
+            }
             _ => s,
         }
     }
 
     /// The set of `xs`, listed whatever it is
-    pub fn listed(mut xs: Vec<CV>) -> CV {
+    fn stage_listed(mut xs: Vec<Value>) -> Value {
         xs.sort();
         xs.dedup();
-        CV::Set(xs)
+        Value::set_entries(xs)
     }
 
     /// `SUBSET b`, listed when `b` is listed with at most `LISTED_SUBSET_BASE` elements and
     /// held as `SUBSET b` otherwise, so the two forms never hold the same value
-    pub fn powerset(b: CV) -> CV {
+    fn powerset(b: Value) -> Value {
         // a finite base held as a description, such as [a : {1}], is listed first, so equal
         // powersets share one base
         let b = match b {
-            CV::Sym(_)
+            Value::Lazy(_)
                 if b.count().is_some_and(|n| n <= MAX_LISTED_BASE) && !SortShape::of(&b).bad() =>
             {
-                b.elems().map(CV::Set).unwrap_or(b)
+                b.elems().map(Value::set_entries).unwrap_or(b)
             }
             b => b,
         };
         // keep SUBSET b symbolic when b has incomparable members (such as {1, TRUE}): TLC's
         // SubsetValue tests `{} \in SUBSET {1, TRUE}` by subset (vacuously TRUE) without
         // normalizing {1, TRUE}, unlike a literal listed set {{}, {TRUE}, {1}, {TRUE, 1}}
-        let small =
-            matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE && !SortShape::of(&b).bad());
-        let sub = CV::Sym(Box::new(Sym::Subset(b)));
+        let small = matches!(&b, Value::Set(xs) if xs.len() <= LISTED_SUBSET_BASE && !SortShape::of(&b).bad());
+        let sub = Value::lazy_set(Lazy::Subset(b));
         if !small {
             return sub;
         }
         match sub.elems() {
-            Ok(xs) => CV::Set(xs),
+            Ok(xs) => Value::set_entries(xs),
             Err(_) => sub,
         }
     }
 
     /// The members of `b` when this listed set is `SUBSET b`: its members are sets, and there
     /// are 2^n of them for the n values they hold between them
-    pub fn powerset_base(&self) -> Option<Vec<CV>> {
-        let CV::Set(xs) = self else { return None };
+    fn powerset_base(&self) -> Option<Vec<Value>> {
+        let Value::Set(xs) = self else { return None };
         if !xs.len().is_power_of_two() {
             return None;
         }
         let mut all = Vec::new();
         for x in xs {
-            let CV::Set(ys) = x else { return None };
+            let Value::Set(ys) = x else { return None };
             all.extend(ys.iter().cloned());
         }
-        let CV::Set(b) = CV::listed(all) else {
+        let Value::Set(b) = Value::stage_listed(all) else {
             unreachable!()
         };
-        (b.len() < usize::BITS as usize && xs.len() == 1 << b.len()).then_some(b)
+        (b.len() < usize::BITS as usize && xs.len() == 1 << b.len()).then_some(b.to_vec())
     }
 
     /// The union of two constant sets, kept described when either is infinite, in TLC's
     /// `SetCupValue` order (the first `Reducible` operand — `Set` or `Interval` — comes first,
     /// then the other; otherwise `a` then `b`)
-    pub fn cup(a: CV, b: CV) -> R<CV> {
+    fn cup(a: Value, b: Value) -> R<Value> {
         if let (Ok(x), Ok(y)) = (a.elems(), b.elems()) {
-            return Ok(CV::set(x.into_iter().chain(y).collect()));
+            return Ok(Value::stage_set(x.into_iter().chain(y).collect()));
         }
-        CV::cup_described(a, b)
+        Value::cup_described(a, b)
     }
 
     /// `a \cup b` kept described, as TLC keeps a `SetCupValue` it builds lazily, which only
     /// membership tests: its operands, a Reducible one first as TLC puts it, unions taken
     /// apart and empty listed operands left out
-    pub fn cup_described(a: CV, b: CV) -> R<CV> {
-        let reducible = |v: &CV| {
-            matches!(v, CV::Set(_)) || matches!(v, CV::Sym(s) if matches!(**s, Sym::Interval(..)))
+    fn cup_described(a: Value, b: Value) -> R<Value> {
+        let reducible = |v: &Value| {
+            matches!(v, Value::Set(_))
+                || matches!(v, Value::Lazy(s) if matches!(**s, Lazy::Interval(..)))
         };
         let ordered = if !reducible(&a) && reducible(&b) {
             [b, a]
         } else {
             [a, b]
         };
-        let mut parts = Vec::new();
-        for s in ordered {
-            match s {
-                CV::Sym(sym) => match *sym {
-                    Sym::Cup(xs) => {
-                        for x in xs {
-                            if !parts.contains(&x) {
-                                parts.push(x);
-                            }
-                        }
-                    }
-                    sym => {
-                        let v = CV::Sym(Box::new(sym));
-                        if !parts.contains(&v) {
-                            parts.push(v);
-                        }
-                    }
-                },
-                CV::Set(ref xs) if xs.is_empty() => {}
-                CV::Set(_) => {
-                    if !parts.contains(&s) {
-                        parts.push(s);
-                    }
-                }
-                _ => return Err(format!("union of a non-set {s}").into()),
+        match ordered {
+            [a, b]
+                if matches!(a, Value::Set(_) | Value::Lazy(_))
+                    && matches!(b, Value::Set(_) | Value::Lazy(_)) =>
+            {
+                Ok(Value::lazy_set(Lazy::cup(a, b)))
             }
+            _ => Err("union of a non-set".into()),
         }
-        let mut deduped = Vec::with_capacity(parts.len());
-        for p in parts {
-            if !deduped.contains(&p) {
-                deduped.push(p);
-            }
-        }
-        if deduped.len() == 1 {
-            return Ok(deduped.pop().unwrap());
-        }
-        Ok(CV::Sym(Box::new(Sym::Cup(deduped))))
     }
 
     /// A record read from input, before the compiler can normalize or intern it
-    pub fn try_rec(fs: Vec<(String, CV)>) -> R<CV> {
+    fn try_rec(fs: Vec<(String, Value)>) -> R<Value> {
         Self::input_record(fs, RecordMode::Compile)
     }
 
     /// Finalizers replay interpreted inputs without building a packed model
-    pub(crate) fn input_record(mut fs: Vec<(String, CV)>, mode: RecordMode<'_>) -> R<CV> {
+    fn input_record(mut fs: Vec<(String, Value)>, mode: RecordMode<'_>) -> R<Value> {
         sort_fields(&mut fs);
         Record::in_order(fs, mode)
     }
 
     /// Rebuild a record from known fields of a compiled shape or a built-in record
-    pub fn rec(fs: Vec<(String, CV)>) -> CV {
+    fn stage_rec(fs: Vec<(String, Value)>) -> Value {
         Self::try_rec(fs).expect("compiled record fields are TLC identifiers")
     }
 
     /// A function from its graph; domain 1..n (or empty) becomes a tuple, and a nonempty
     /// domain of field names a record, which has the same printed form
-    pub fn fun(mut kv: Vec<(CV, CV)>) -> CV {
+    fn stage_fun(mut kv: Vec<(Value, Value)>) -> Value {
         kv.sort_by(|a, b| a.0.cmp(&b.0));
         kv.dedup_by(|a, b| a.0 == b.0);
         let is_seq = kv
             .iter()
             .enumerate()
-            .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
+            .all(|(i, (k, _))| *k == Value::Int(i as i64 + 1));
         if is_seq {
-            return CV::Tup(kv.into_iter().map(|(_, v)| v).collect());
+            return Value::Seq(
+                entries(kv.into_iter().map(|(_, v)| v).collect()),
+                Dom::Listed,
+            );
         }
         if kv.iter().all(|(k, _)| crate::plan::is_field(k)) {
-            return CV::Rec(Record(
-                kv.into_iter()
-                    .map(|(k, v)| match k {
-                        CV::Str(n) => (n, v),
-                        _ => unreachable!(),
-                    })
-                    .collect(),
-            ));
+            return Value::Rec(
+                entries(
+                    kv.into_iter()
+                        .map(|(k, v)| match k {
+                            Value::Str(n) => (n, v),
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                ),
+                RecordForm::Function,
+            );
         }
-        CV::Fun(kv)
-    }
-
-    pub fn as_int(&self) -> R<i64> {
-        match self {
-            CV::Int(i) => Ok(*i),
-            _ => Err(format!("expected an integer, got {self}").into()),
-        }
+        Value::function_entries(kv)
     }
 
     /// Whether this record carries an integer that arithmetic can change in a map key
-    pub(crate) fn numeric_record(&self) -> bool {
-        matches!(self, CV::Rec(_) | CV::ReplayRecord(_)) && self.int_extent().is_some()
+    fn numeric_record(&self) -> bool {
+        matches!(self, Value::Rec(_, _)) && self.int_extent().is_some()
     }
 
     /// The least and greatest integers anywhere in the value, through records, tuples,
     /// functions and sets; None when it holds none
-    pub fn int_extent(&self) -> Option<(i64, i64)> {
+    fn int_extent(&self) -> Option<(i64, i64)> {
         let join = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| match (a, b) {
             (Some((l, h)), Some((m, k))) => Some((l.min(m), h.max(k))),
             (a, b) => a.or(b),
         };
         match self {
-            CV::Int(i) => Some((*i, *i)),
-            CV::Tup(xs) | CV::Set(xs) => xs.iter().map(CV::int_extent).fold(None, join),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => {
-                fs.iter().map(|(_, x)| x.int_extent()).fold(None, join)
-            }
-            CV::Fun(kv) => kv
+            Value::Int(i) => Some((*i, *i)),
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Seq(xs, _) | Value::Set(xs) => xs.iter().map(Value::int_extent).fold(None, join),
+            Value::Rec(fs, _) => fs.iter().map(|(_, x)| x.int_extent()).fold(None, join),
+            Value::Fun(kv, _) => kv
                 .iter()
                 .map(|(k, x)| join(k.int_extent(), x.int_extent()))
                 .fold(None, join),
-            CV::Bool(_) | CV::Str(_) | CV::Model(_) | CV::Sym(_) => None,
-        }
-    }
-
-    pub fn as_bool(&self) -> R<bool> {
-        match self {
-            CV::Bool(b) => Ok(*b),
-            _ => Err(format!("expected a boolean, got {self}").into()),
+            Value::Bool(_) | Value::Str(_) | Value::Model(_) | Value::Lazy(_) => None,
         }
     }
 
     /// The function's graph, viewing a tuple as a function on 1..n
-    pub fn graph(&self) -> Option<Vec<(CV, CV)>> {
+    fn stage_graph(&self) -> Option<Vec<(Value, Value)>> {
         match self {
-            CV::Fun(kv) => Some(kv.clone()),
-            CV::Tup(xs) => Some(
+            Value::Fun(kv, _) => Some(kv.to_vec()),
+            Value::Seq(xs, _) => Some(
                 xs.iter()
                     .enumerate()
-                    .map(|(i, v)| (CV::Int(i as i64 + 1), v.clone()))
+                    .map(|(i, v)| (Value::Int(i as i64 + 1), v.clone()))
                     .collect(),
             ),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => Some(
+            Value::Rec(fs, _) => Some(
                 fs.iter()
-                    .map(|(k, v)| (CV::Str(k.clone()), v.clone()))
+                    .map(|(k, v)| (Value::string(k.to_string()), v.clone()))
                     .collect(),
             ),
             _ => None,
@@ -1240,33 +901,33 @@ impl CV {
 
     /// The fields of this value as TLC converts it to a record: a record, or a function on strings,
     /// the empty function being the empty record. None for anything else
-    pub(crate) fn record_fields(&self) -> Option<Vec<(String, CV)>> {
+    fn record_fields(&self) -> Option<Vec<(String, Value)>> {
         let fs = match self {
-            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.to_vec(),
-            CV::Tup(xs) if xs.is_empty() => Vec::new(),
-            CV::Fun(kv) => kv
+            Value::Rec(fs, _) => fs.to_vec(),
+            Value::Seq(xs, _) if xs.is_empty() => Vec::new(),
+            Value::Fun(kv, _) => kv
                 .iter()
                 .map(|(k, v)| match k {
-                    CV::Str(s) => Some((s.clone(), v.clone())),
+                    Value::Str(s) => Some((s.clone(), v.clone())),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?,
             _ => return None,
         };
-        Some(fs)
+        Some(fs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
 
-    pub fn apply(&self, arg: &CV) -> R<CV> {
+    fn stage_apply(&self, arg: &Value) -> R<Value> {
         match (self, arg) {
-            (CV::Tup(xs), CV::Int(i)) if *i >= 1 && (*i as usize) <= xs.len() => {
+            (Value::Seq(xs, _), Value::Int(i)) if *i >= 1 && (*i as usize) <= xs.len() => {
                 Ok(xs[*i as usize - 1].clone())
             }
-            (CV::Rec(fs) | CV::ReplayRecord(fs), CV::Str(k)) => fs
+            (Value::Rec(fs, _), Value::Str(k)) => fs
                 .iter()
                 .find(|(n, _)| n == k)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| eval_error(format!("no field {k}"))),
-            (CV::Fun(kv), _) => kv
+            (Value::Fun(kv, _), _) => kv
                 .iter()
                 .find(|(k, _)| k == arg)
                 .map(|(_, v)| v.clone())
@@ -1275,32 +936,39 @@ impl CV {
         }
     }
 
-    pub fn field(&self, f: &str) -> R<CV> {
+    fn field(&self, f: &str) -> R<Value> {
         match self {
-            CV::Rec(fs) | CV::ReplayRecord(fs) => fs
+            Value::Rec(fs, _) => fs
                 .iter()
                 .find(|(n, _)| n == f)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
-            CV::Fun(_) => self.apply(&CV::Str(f.to_owned())),
+            Value::Fun(_, _) => self.stage_apply(&Value::string(f.to_owned())),
             // TLC's error, as selecting a field is applying the record to its name
             _ => Err(eval_error(format!("field {f} of a non-record {self}"))),
         }
     }
 
     /// The elements of a finite set, enumerating symbolic sets when they are finite
-    pub fn elems(&self) -> R<Vec<CV>> {
+    fn elems(&self) -> R<Vec<Value>> {
         match self {
-            CV::Set(xs) => Ok(xs.clone()),
-            CV::Sym(s) => match &**s {
+            Value::Set(xs) => Ok(xs.to_vec()),
+            Value::Lazy(s) => match &**s {
                 // listed one at a time by `members`, in value order
-                Sym::FuncSet(..) | Sym::RecSet(_) | Sym::Product(_) => {
-                    let CV::Set(xs) = CV::set(self.members()?.collect()) else {
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::FunSet(..) | Lazy::RecSet(_) | Lazy::Product(_) => {
+                    let Value::Set(xs) = Value::stage_set(self.stage_members()?.collect()) else {
                         unreachable!()
                     };
-                    Ok(xs)
+                    Ok(xs.to_vec())
                 }
-                Sym::Subset(s) => {
+                Lazy::Subset(s) => {
                     let base = s.elems()?;
                     if base.len() > MAX_SUBSET_BASE {
                         return Err(format!(
@@ -1311,7 +979,7 @@ impl CV {
                     }
                     let mut out = Vec::new();
                     for m in 0u64..(1 << base.len()) {
-                        out.push(CV::set(
+                        out.push(Value::stage_set(
                             base.iter()
                                 .enumerate()
                                 .filter(|(i, _)| m >> i & 1 == 1)
@@ -1319,29 +987,32 @@ impl CV {
                                 .collect(),
                         ));
                     }
-                    let CV::Set(xs) = CV::listed(out) else {
+                    let Value::Set(xs) = Value::stage_listed(out) else {
                         unreachable!()
                     };
-                    Ok(xs)
+                    Ok(xs.to_vec())
                 }
-                Sym::Perms(b) => Err(format!(
+                Lazy::Perms(b) => Err(format!(
                     "Permutations of {} elements is too large to list",
                     b.elems()?.len()
                 )
                 .into()),
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Cup(_) | Sym::Diff(..) => {
-                    Err(format!("cannot enumerate the infinite set {self}").into())
-                }
-                Sym::Unlisted(_) => Err(format!(
+                Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::Seq(_)
+                | Lazy::Cup(..)
+                | Lazy::Diff(..) => Err(format!("cannot enumerate the infinite set {self}").into()),
+                Lazy::Held(_, _) => Err(format!(
                     "listing {self}, which TLC keeps lazy and fails to list past -maxSetSize"
                 )
                 .into()),
                 // TLC stops on any use of Any that lists it, such as its emptiness
-                Sym::Any => Err(eval_error("Shouldn't enumerate the value ANY".into())),
+                Lazy::Any => Err(eval_error("Shouldn't enumerate the value ANY".into())),
                 // TLC walks an interval without a `ValueVec`, so listing one is no error of
                 // TLC's: an operation that walks it, as `\subseteq` does, handles it itself,
                 // and the generator refuses one that would list it
-                Sym::Interval(lo, hi) => Err(format!(
+                Lazy::Interval(lo, hi) => Err(format!(
                     "listing the interval {lo}..{hi}, past -maxSetSize, which the generator keeps \
                      described"
                 )
@@ -1350,75 +1021,34 @@ impl CV {
             _ => Err(format!("expected a set, got {self}").into()),
         }
     }
-}
-
-/// TLC's outer `Enumerable` value-class classification (`val instanceof Enumerable` in
-/// `SetCapValue$Enumerator`), independent of whether enumerating inner operands succeeds
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TlcEnumerableClass {
-    /// Implements `tlc2.value.impl.Enumerable` (`SetEnumValue`, `IntervalValue`, `SetCapValue`,
-    /// `SetDiffValue`, `SetCupValue`, `SetPredValue`, `SetOfTuplesValue`, `SetOfFcnsValue`,
-    /// `SetOfRcdsValue`, `SubsetValue`, `UnionValue`)
-    Enumerable,
-    /// Does not implement `Enumerable` (`UserValue` such as `Int`, `Nat`, `STRING`, `Seq(S)`,
-    /// `ANY`, and non-set values)
-    NonEnumerable,
-    /// Outer `Enumerable` class varies across runtime values and cannot be fixed statically
-    Unknown,
-}
-
-/// Which operand TLC's `SetCapValue$Enumerator` enumerates
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapSide {
-    Left,
-    Right,
-}
-
-/// Chooses which operand TLC's `SetCapValue$Enumerator` lists, matching
-/// `if (set1 instanceof Enumerable) ... else if (set2 instanceof Enumerable) ...`
-pub fn cap_enumerated_side(left: TlcEnumerableClass, right: TlcEnumerableClass) -> R<CapSide> {
-    match (left, right) {
-        (TlcEnumerableClass::Enumerable, _) => Ok(CapSide::Left),
-        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Enumerable) => Ok(CapSide::Right),
-        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::NonEnumerable) => {
-            Err("cannot enumerate intersection when neither operand is Enumerable in TLC".into())
-        }
-        (TlcEnumerableClass::Unknown, _)
-        | (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Unknown) => {
-            Err("cannot determine whether intersection operand implements Enumerable in TLC".into())
-        }
-    }
-}
-
-impl CV {
     /// Whether TLC's outer value class for this constant implements `Enumerable`
-    pub fn tlc_enumerable_class(&self) -> TlcEnumerableClass {
+    fn tlc_enumerable_class(&self) -> TlcEnumerableClass {
         match self {
-            CV::Set(_) => TlcEnumerableClass::Enumerable,
-            CV::Sym(sym) => match &**sym {
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any => {
+            Value::Set(_) => TlcEnumerableClass::Enumerable,
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Lazy(sym) => match &**sym {
+                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Any => {
                     TlcEnumerableClass::NonEnumerable
                 }
-                Sym::Product(_)
-                | Sym::FuncSet(..)
-                | Sym::RecSet(_)
-                | Sym::Subset(_)
-                | Sym::Perms(_)
-                | Sym::Cup(_)
-                | Sym::Diff(..)
+                Lazy::Cap(..) | Lazy::Union(_) | Lazy::Filter(_) | Lazy::FailedFilter(..) | Lazy::Unreduced(..) | Lazy::Product(_)
+                | Lazy::FunSet(..)
+                | Lazy::RecSet(_)
+                | Lazy::Subset(_)
+                | Lazy::Perms(_)
+                | Lazy::Cup(..)
+                | Lazy::Diff(..)
                 // `IntervalValue`, and the lazy `SetCapValue`, `SetDiffValue` and `UnionValue`
                 // an unlisted set stands for, are each an `EnumerableValue`
-                | Sym::Interval(..)
-                | Sym::Unlisted(_) => TlcEnumerableClass::Enumerable,
+                | Lazy::Interval(..)
+                | Lazy::Held(_, _) => TlcEnumerableClass::Enumerable,
             },
-            CV::Int(_)
-            | CV::Bool(_)
-            | CV::Str(_)
-            | CV::Model(_)
-            | CV::Tup(_)
-            | CV::Rec(_)
-            | CV::ReplayRecord(_)
-            | CV::Fun(_) => TlcEnumerableClass::NonEnumerable,
+            Value::Int(_)
+            | Value::Bool(_)
+            | Value::Str(_)
+            | Value::Model(_)
+            | Value::Seq(_, _)
+            | Value::Rec(_, _)
+            | Value::Fun(_, _) => TlcEnumerableClass::NonEnumerable,
         }
     }
 
@@ -1426,11 +1056,11 @@ impl CV {
     /// `x \in S` in Init walks them: an interval past `-maxSetSize`, which TLC enumerates
     /// with no `ValueVec`, is walked up to [`MAX_INTERVAL_WALK`] members and refused past it,
     /// so a `ValueVec` the walk fills raises TLC's error where TLC does
-    pub fn walk(&self) -> R<Vec<CV>> {
-        let CV::Sym(sym) = self else {
+    fn walk(&self) -> R<Vec<Value>> {
+        let Value::Lazy(sym) = self else {
             return self.elems();
         };
-        let Sym::Interval(lo, hi) = **sym else {
+        let Lazy::Interval(lo, hi) = **sym else {
             return self.elems();
         };
         let n = self.count().unwrap_or(u128::MAX);
@@ -1441,21 +1071,16 @@ impl CV {
             )
             .into());
         }
-        Ok((lo..=hi).map(CV::Int).collect())
+        Ok((lo..=hi).map(Value::Int).collect())
     }
 
     /// `self \subseteq s` for a constant set `self`, as TLC's `isSubsetEq` decides it: each
     /// member in order tested for membership in `s`. An interval is walked without listing
     /// it, and a walk past [`MAX_INTERVAL_WALK`] members is refused
-    pub fn subseteq(&self, s: &CV) -> R<bool> {
-        self.subseteq_in(s, None)
-    }
-
-    /// [`CV::subseteq`] with TLC's field-name interning order for record sets
-    pub fn subseteq_in(&self, s: &CV, ord: Option<&TlcOrder>) -> R<bool> {
+    fn subseteq_in(&self, s: &Value, ord: Option<&TlcOrder>) -> R<bool> {
         let unknown = TlcOrder::default();
         let ord = ord.unwrap_or(&unknown);
-        let CV::Sym(sym) = self else {
+        let Value::Lazy(sym) = self else {
             for x in self.elems()? {
                 if !x.member(s, ord)? {
                     return Ok(false);
@@ -1463,7 +1088,7 @@ impl CV {
             }
             return Ok(true);
         };
-        let Sym::Interval(lo, hi) = **sym else {
+        let Lazy::Interval(lo, hi) = **sym else {
             for x in self.elems()? {
                 if !x.member(s, ord)? {
                     return Ok(false);
@@ -1484,7 +1109,7 @@ impl CV {
             );
         }
         for i in lo..=hi {
-            if !CV::Int(i).member(s, ord)? {
+            if !Value::Int(i).member(s, ord)? {
                 return Ok(false);
             }
         }
@@ -1492,18 +1117,19 @@ impl CV {
     }
 
     /// Whether this is TLC's `Any`
-    pub fn is_any(&self) -> bool {
-        matches!(self, CV::Sym(s) if matches!(**s, Sym::Any))
+    fn is_any(&self) -> bool {
+        matches!(self, Value::Lazy(s) if matches!(**s, Lazy::Any))
     }
 
     /// The members of a finite set one at a time, in the value order `elems` lists them, a
     /// described function, record or tuple set's built as they are taken rather than listed
     /// first: a filter over millions of records holds only those it keeps
-    pub fn members(&self) -> R<Box<dyn Iterator<Item = CV>>> {
-        let CV::Sym(s) = self else {
+    fn stage_members(&self) -> R<Box<dyn Iterator<Item = Value>>> {
+        let Value::Lazy(s) = self else {
             return Ok(Box::new(self.elems()?.into_iter()));
         };
-        if matches!(&**s, Sym::FuncSet(..) | Sym::RecSet(_) | Sym::Product(_)) && self.too_many() {
+        if matches!(&**s, Lazy::FunSet(..) | Lazy::RecSet(_) | Lazy::Product(_)) && self.too_many()
+        {
             return Err(match self.count() {
                 Some(n) => format!(
                     "{} has {} members, too many to enumerate",
@@ -1522,34 +1148,34 @@ impl CV {
         // order: its parts' members are, and the sets' members compare part by part, a
         // record's in the order of its sorted field names
         Ok(match &**s {
-            Sym::FuncSet(d, c) => {
+            Lazy::FunSet(d, c) => {
                 let d = d.elems()?;
                 // [{} -> C] is {<<>>} whatever C is, an infinite C included
                 let c = if d.is_empty() { Vec::new() } else { c.elems()? };
                 Box::new(
                     Choices::new(vec![c; d.len()])
-                        .map(move |vs| CV::fun(d.iter().cloned().zip(vs).collect())),
+                        .map(move |vs| Value::stage_fun(d.iter().cloned().zip(vs).collect())),
                 )
             }
-            Sym::RecSet(fs) => {
+            Lazy::RecSet(fs) => {
                 let mut fs = fs.clone();
-                sort_fields(&mut fs);
+                fs.sort_by(|a, b| a.0.cmp(&b.0));
                 let mut parts = Vec::new();
                 for (_, s) in &fs {
                     parts.push(s.elems()?);
                 }
-                let names: Vec<String> = fs.into_iter().map(|(n, _)| n).collect();
+                let names: Vec<String> = fs.into_iter().map(|(n, _)| n.to_string()).collect();
                 Box::new(
                     Choices::new(parts)
-                        .map(move |vs| CV::rec(names.iter().cloned().zip(vs).collect())),
+                        .map(move |vs| Value::stage_rec(names.iter().cloned().zip(vs).collect())),
                 )
             }
-            Sym::Product(ss) => {
+            Lazy::Product(ss) => {
                 let mut parts = Vec::new();
                 for s in ss {
                     parts.push(s.elems()?);
                 }
-                Box::new(Choices::new(parts).map(CV::Tup))
+                Box::new(Choices::new(parts).map(Value::tuple_entries))
             }
             _ => Box::new(self.elems()?.into_iter()),
         })
@@ -1566,67 +1192,82 @@ impl CV {
 
     /// The set written short for a message, as TLC writes an interval: `a..b` for a run of
     /// consecutive integers, and a long listed set by its first members and its size
-    pub fn brief(&self) -> String {
-        let all = |xs: &[CV], sep: &str| xs.iter().map(CV::brief).collect::<Vec<_>>().join(sep);
+    fn brief(&self) -> String {
+        let all =
+            |xs: &[Value], sep: &str| xs.iter().map(Value::brief).collect::<Vec<_>>().join(sep);
         match self {
-            CV::Set(xs)
+            Value::Set(xs)
                 if xs.len() > 2
                     && xs.iter().enumerate().all(|(i, x)| match (x, &xs[0]) {
-                        (CV::Int(x), CV::Int(lo)) => *x == lo + i as i64,
+                        (Value::Int(x), Value::Int(lo)) => *x == lo + i as i64,
                         _ => false,
                     }) =>
             {
                 format!("{}..{}", xs[0], xs[xs.len() - 1])
             }
-            CV::Set(xs) if xs.len() > 8 => {
+            Value::Set(xs) if xs.len() > 8 => {
                 format!("{{{}, ... ({} members)}}", all(&xs[..3], ", "), xs.len())
             }
-            CV::Set(xs) => format!("{{{}}}", all(xs, ", ")),
-            CV::Sym(s) => match &**s {
-                Sym::Nat => "Nat".into(),
-                Sym::Int => "Int".into(),
-                Sym::Str => "STRING".into(),
-                Sym::Any => "ANY".into(),
-                Sym::Seq(e) => format!("Seq({})", e.brief()),
-                Sym::FuncSet(d, c) => format!("[{} -> {}]", d.brief(), c.brief()),
-                Sym::Subset(b) => format!("SUBSET {}", b.brief()),
-                Sym::RecSet(fs) => format!(
+            Value::Set(xs) => format!("{{{}}}", all(xs, ", ")),
+            Value::Lazy(s) => match &**s {
+                Lazy::Nat => "Nat".into(),
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Int => "Int".into(),
+                Lazy::Strings => "STRING".into(),
+                Lazy::Any => "ANY".into(),
+                Lazy::Seq(e) => format!("Seq({})", e.brief()),
+                Lazy::FunSet(d, c) => format!("[{} -> {}]", d.brief(), c.brief()),
+                Lazy::Subset(b) => format!("SUBSET {}", b.brief()),
+                Lazy::RecSet(fs) => format!(
                     "[{}]",
                     fs.iter()
                         .map(|(n, x)| format!("{n} : {}", x.brief()))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                Sym::Product(xs) => all(xs, " \\X "),
-                Sym::Cup(xs) => all(xs, " \\cup "),
-                Sym::Unlisted(x) => x.brief(),
-                Sym::Diff(a, b) => format!("{} \\ {}", a.brief(), b.brief()),
-                Sym::Perms(b) => format!("Permutations({})", b.brief()),
-                Sym::Interval(lo, hi) => format!("{lo}..{hi}"),
+                Lazy::Product(xs) => all(xs, " \\X "),
+                Lazy::Cup(a, b, _) => all(&[a.clone(), b.clone()], " \\cup "),
+                Lazy::Held(_, x) => x.brief(),
+                Lazy::Diff(a, b) => format!("{} \\ {}", a.brief(), b.brief()),
+                Lazy::Perms(b) => format!("Permutations({})", b.brief()),
+                Lazy::Interval(lo, hi) => format!("{lo}..{hi}"),
             },
             _ => self.to_string(),
         }
     }
 
     /// Whether this constant set is structurally empty without listing its members
-    pub fn is_empty_set(&self) -> bool {
+    fn is_empty_set(&self) -> bool {
         match self {
-            CV::Set(xs) => xs.is_empty(),
-            CV::Sym(s) => match &**s {
-                Sym::Interval(lo, hi) => hi < lo,
-                Sym::Product(ss) => ss.iter().any(CV::is_empty_set),
-                Sym::RecSet(fs) => fs.iter().any(|(_, x)| x.is_empty_set()),
-                Sym::FuncSet(d, c) => d.is_nonempty() && c.is_empty_set(),
-                Sym::Cup(ss) => ss.iter().all(CV::is_empty_set),
-                Sym::Unlisted(x) => x.is_empty_set(),
-                Sym::Nat
-                | Sym::Int
-                | Sym::Str
-                | Sym::Subset(_)
-                | Sym::Seq(_)
-                | Sym::Perms(_)
-                | Sym::Diff(..)
-                | Sym::Any => false,
+            Value::Set(xs) => xs.is_empty(),
+            Value::Lazy(s) => match &**s {
+                Lazy::Interval(lo, hi) => hi < lo,
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Product(ss) => ss.iter().any(Value::is_empty_set),
+                Lazy::RecSet(fs) => fs.iter().any(|(_, x)| x.is_empty_set()),
+                Lazy::FunSet(d, c) => d.is_nonempty() && c.is_empty_set(),
+                Lazy::Cup(a, b, _) => a.is_empty_set() && b.is_empty_set(),
+                Lazy::Held(_, x) => x.is_empty_set(),
+                Lazy::Nat
+                | Lazy::Int
+                | Lazy::Strings
+                | Lazy::Subset(_)
+                | Lazy::Seq(_)
+                | Lazy::Perms(_)
+                | Lazy::Diff(..)
+                | Lazy::Any => false,
             },
             _ => false,
         }
@@ -1636,13 +1277,20 @@ impl CV {
     /// invoking TLC's `isEmpty()` or `size()` evaluation rules (so internal representation checks
     /// never raise 32-bit interval overflow or `Seq` cardinality errors). Returns `None` for
     /// non-sets or sets whose finiteness is indeterminate from shape alone
-    pub fn is_finite_shape(&self) -> Option<bool> {
+    fn is_finite_shape(&self) -> Option<bool> {
         match self {
-            CV::Set(_) => Some(true),
-            CV::Sym(sym) => match &**sym {
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Any => Some(false),
-                Sym::Interval(..) | Sym::Unlisted(_) | Sym::Perms(_) => Some(true),
-                Sym::Seq(e) => {
+            Value::Set(_) => Some(true),
+            Value::Lazy(sym) => match &**sym {
+                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any => Some(false),
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Interval(..) | Lazy::Held(_, _) | Lazy::Perms(_) => Some(true),
+                Lazy::Seq(e) => {
                     if e.is_empty_set() {
                         Some(true)
                     } else if e.is_nonempty() {
@@ -1651,7 +1299,7 @@ impl CV {
                         None
                     }
                 }
-                Sym::FuncSet(d, c) => {
+                Lazy::FunSet(d, c) => {
                     if d.is_empty_set() || c.is_empty_set() || c.count() == Some(1) {
                         return Some(true);
                     }
@@ -1665,8 +1313,8 @@ impl CV {
                         _ => None,
                     }
                 }
-                Sym::Subset(b) => b.is_finite_shape(),
-                Sym::RecSet(fs) => {
+                Lazy::Subset(b) => b.is_finite_shape(),
+                Lazy::RecSet(fs) => {
                     if fs.iter().any(|(_, x)| x.is_empty_set()) {
                         return Some(true);
                     }
@@ -1686,8 +1334,8 @@ impl CV {
                         None
                     }
                 }
-                Sym::Product(xs) => {
-                    if xs.iter().any(CV::is_empty_set) {
+                Lazy::Product(xs) => {
+                    if xs.iter().any(Value::is_empty_set) {
                         return Some(true);
                     }
                     let mut all_finite = true;
@@ -1700,13 +1348,14 @@ impl CV {
                     }
                     if all_finite {
                         Some(true)
-                    } else if xs.iter().all(CV::is_nonempty) {
+                    } else if xs.iter().all(Value::is_nonempty) {
                         Some(false)
                     } else {
                         None
                     }
                 }
-                Sym::Cup(xs) => {
+                Lazy::Cup(left, right, _) => {
+                    let xs = [left, right];
                     let mut all_finite = true;
                     for x in xs {
                         match x.is_finite_shape() {
@@ -1717,7 +1366,7 @@ impl CV {
                     }
                     if all_finite { Some(true) } else { None }
                 }
-                Sym::Diff(a, b) => match a.is_finite_shape()? {
+                Lazy::Diff(a, b) => match a.is_finite_shape()? {
                     true => Some(true),
                     false => match b.is_finite_shape()? {
                         true => Some(false),
@@ -1730,21 +1379,28 @@ impl CV {
     }
 
     /// Whether a constant set is finite, as TLC's IsFiniteSet
-    pub fn finite(&self) -> R<bool> {
+    fn finite(&self) -> R<bool> {
         self.finite_in(None)
     }
 
-    /// [`CV::finite`] with TLC's field-name interning order for record sets
-    pub fn finite_in(&self, ord: Option<&TlcOrder>) -> R<bool> {
+    /// [`Value::finite`] with TLC's field-name interning order for record sets
+    fn finite_in(&self, ord: Option<&TlcOrder>) -> R<bool> {
         Ok(match self {
-            CV::Set(_) => true,
-            CV::Sym(sym) => match &**sym {
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
-                Sym::Interval(..) | Sym::Unlisted(_) => true,
+            Value::Set(_) => true,
+            Value::Lazy(sym) => match &**sym {
+                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any => false,
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Interval(..) | Lazy::Held(_, _) => true,
                 // only <<>> is a sequence over the empty set; TLC's Sequences.isFinite checks
                 // range.isFinite() && range.isEmpty()
-                Sym::Seq(e) => e.finite_in(ord)? && e.tlc_is_empty_in(ord)?,
-                Sym::FuncSet(d, c) => {
+                Lazy::Seq(e) => e.finite_in(ord)? && e.tlc_is_empty_in(ord)?,
+                Lazy::FunSet(d, c) => {
                     let fd = d.finite_in(ord)?;
                     if fd && d.tlc_is_empty_in(ord)? {
                         return Ok(true);
@@ -1758,8 +1414,8 @@ impl CV {
                     }
                     fc && c.tlc_size_in(ord)? == 1
                 }
-                Sym::Subset(b) => b.finite_in(ord)?,
-                Sym::RecSet(fs) => {
+                Lazy::Subset(b) => b.finite_in(ord)?,
+                Lazy::RecSet(fs) => {
                     let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
                     if let Some(ix) = ord.and_then(|o| o.fields(&names)) {
                         let mut all = true;
@@ -1810,7 +1466,7 @@ impl CV {
                         any_empty || all
                     }
                 }
-                Sym::Product(xs) => {
+                Lazy::Product(xs) => {
                     let mut all = true;
                     for x in xs {
                         if x.finite_in(ord)? {
@@ -1823,7 +1479,8 @@ impl CV {
                     }
                     all
                 }
-                Sym::Cup(xs) => {
+                Lazy::Cup(left, right, _) => {
+                    let xs = [left, right];
                     for x in xs {
                         if !x.finite_in(ord)? {
                             return Ok(false);
@@ -1831,7 +1488,7 @@ impl CV {
                     }
                     true
                 }
-                Sym::Diff(a, b) => {
+                Lazy::Diff(a, b) => {
                     if a.finite_in(ord)? {
                         true
                     } else if b.finite_in(ord)? {
@@ -1842,7 +1499,7 @@ impl CV {
                         )));
                     }
                 }
-                Sym::Perms(_) => true,
+                Lazy::Perms(_) => true,
             },
             _ => return Err(eval_error(format!("IsFiniteSet of a non-set {self}"))),
         })
@@ -1850,26 +1507,26 @@ impl CV {
 
     /// Membership in a constant set, symbolic or listed, as TLC tests it: `ord` is the order
     /// it compares a record's fields in
-    pub fn member(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
-        in_forms(|| self.member_as(s, ord))
+    fn member(&self, s: &Value, ord: &TlcOrder) -> R<bool> {
+        self.member_as(s, ord)
     }
 
     /// Membership in a constant set as a quiet test (`holds`) sees it, where the caller
     /// raises TLC's errors apart: a listed set is searched without the comparisons that may
     /// stop TLC, and a described set is tested as `member` tests it
-    pub fn holds_in(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
-        in_forms(|| match s {
-            CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
+    fn holds_in(&self, s: &Value, ord: &TlcOrder) -> R<bool> {
+        match s {
+            Value::Set(xs) => Ok(xs.binary_search(self).is_ok()),
             _ => self.member(s, ord),
-        })
+        }
     }
 
-    fn member_as(&self, s: &CV, ord: &TlcOrder) -> R<bool> {
+    fn member_as(&self, s: &Value, ord: &TlcOrder) -> R<bool> {
         // TLC compares the value with the members it searches, and an interval of more than
         // 2^31 - 1 members stops it when sized, which the search here does not model
-        if matches!(s, CV::Set(xs) if !xs.is_empty())
+        if matches!(s, Value::Set(xs) if !xs.is_empty())
             && (self.holds_unsized_interval()
-                || matches!(s, CV::Set(xs) if xs.iter().any(CV::holds_unsized_interval)))
+                || matches!(s, Value::Set(xs) if xs.iter().any(Value::holds_unsized_interval)))
         {
             return Err(format!(
                 "membership of {self} in {s}, which compares an interval TLC cannot size"
@@ -1877,18 +1534,18 @@ impl CV {
             .into());
         }
         match s {
-            CV::Set(xs) => {
+            Value::Set(xs) => {
                 // TLC searches a set the spec writes by asking each member whether it equals
                 // the value, and stops on comparing two values it does not compare, at the top
                 // or inside, as `{} \in 1..4` and `<<1>> \in {<<TRUE>>}` do
                 let found = xs.binary_search(self).is_ok();
-                // xs is sorted by CV::kind(): Bool(1), Int(2) and Str(3) each occupy a
+                // xs is sorted by Value::stage_kind(): Bool(1), Int(2) and Str(3) each occupy a
                 // contiguous range, so a matching primitive can never stop on any member
                 let same_prim = matches!(
                     (self, xs.first(), xs.last()),
-                    (CV::Bool(_), Some(CV::Bool(_)), Some(CV::Bool(_)))
-                        | (CV::Int(_), Some(CV::Int(_)), Some(CV::Int(_)))
-                        | (CV::Str(_), Some(CV::Str(_)), Some(CV::Str(_)))
+                    (Value::Bool(_), Some(Value::Bool(_)), Some(Value::Bool(_)))
+                        | (Value::Int(_), Some(Value::Int(_)), Some(Value::Int(_)))
+                        | (Value::Str(_), Some(Value::Str(_)), Some(Value::Str(_)))
                 );
                 if xs.is_empty() || same_prim {
                     return Ok(found);
@@ -1917,13 +1574,20 @@ impl CV {
                     "{self} \\in {s}: whether TLC compares {self} with a member it cannot compare it with depends on the order the spec wrote the set in, which the generator does not keep"
                 ).into())
             }
-            CV::Sym(sym) => match &**sym {
-                Sym::Any => Ok(true),
+            Value::Lazy(sym) => match &**sym {
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Any => Ok(true),
                 // TLC tests membership in a lazy set without listing it
-                Sym::Unlisted(x) => self.member(x, ord),
-                Sym::Interval(lo, hi) => match self {
-                    CV::Int(i) => Ok(*lo <= *i && *i <= *hi),
-                    CV::Model(m) if model_type(m).is_none() => Ok(false),
+                Lazy::Held(_, x) => self.member(x, ord),
+                Lazy::Interval(lo, hi) => match self {
+                    Value::Int(i) => Ok(*lo <= *i && *i <= *hi),
+                    Value::Model(m) if model_type(m).is_none() => Ok(false),
                     _ if hi < lo => Ok(false),
                     _ => Err(eval_error(format!(
                         "{self} compared with the members of {s}"
@@ -1932,16 +1596,16 @@ impl CV {
                 // Nat, Int, STRING and Seq(S) are UserObj module sets whose member() throws
                 // EvalException directly (exit 255 in Next), whereas composite set values wrap
                 // inner exceptions in FingerprintException (exit 75 in Next)
-                Sym::Nat | Sym::Int | Sym::Str => match (&**sym, self) {
-                    (Sym::Nat, CV::Int(i)) => Ok(*i >= 0),
-                    (Sym::Int, CV::Int(_)) | (Sym::Str, CV::Str(_)) => Ok(true),
+                Lazy::Nat | Lazy::Int | Lazy::Strings => match (&**sym, self) {
+                    (Lazy::Nat, Value::Int(i)) => Ok(*i >= 0),
+                    (Lazy::Int, Value::Int(_)) | (Lazy::Strings, Value::Str(_)) => Ok(true),
                     // an untyped model value is in none of them, and a typed one stops TLC
                     // ("Attempted to check if the typed model value a_A is an element of")
                     _ => self.wrong_kind_module(s),
                 },
                 // TLC takes only a function on 1..n, stopping with a module error on any other
                 // and propagating each element's own membership error without wrapping
-                Sym::Seq(e) => match self.tuple_graph() {
+                Lazy::Seq(e) => match self.tuple_graph() {
                     Some(xs) => {
                         for x in xs {
                             if !x.member(e, ord)? {
@@ -1952,15 +1616,15 @@ impl CV {
                     }
                     None => self.wrong_kind_module(s),
                 },
-                Sym::FuncSet(d, c) => {
-                    let Some(g) = self.graph() else {
+                Lazy::FunSet(d, c) => {
+                    let Some(g) = self.stage_graph() else {
                         return self.outside_fn_set();
                     };
-                    let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
+                    let dom = Value::stage_set(g.iter().map(|(k, _)| k.clone()).collect());
                     if !fn_domain_eq(&dom, d, ord).map_err(demote_module_err)? {
                         return Ok(false);
                     }
-                    let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+                    let keys: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
                     if let Some(order) = ord.members(&keys) {
                         for i in order {
                             if !g[i].1.member(c, ord).map_err(demote_module_err)? {
@@ -1988,17 +1652,17 @@ impl CV {
                         (None, missing) => Ok(!missing),
                     }
                 }
-                Sym::Subset(b) => {
+                Lazy::Subset(b) => {
                     let owned;
-                    let xs: &[CV] = match self {
-                        CV::Set(xs) => xs,
+                    let xs: &[Value] = match self {
+                        Value::Set(xs) => xs,
                         // an interval past -maxSetSize is walked in its order, never listed
-                        CV::Sym(i) if matches!(**i, Sym::Interval(..)) => {
+                        Value::Lazy(i) if matches!(**i, Lazy::Interval(..)) => {
                             return self.subseteq_in(b, Some(ord)).map_err(demote_module_err);
                         }
                         // a described set, such as SUBSET (1..13), by its members, refused when it
                         // has too many to list
-                        CV::Sym(_) => {
+                        Value::Lazy(_) => {
                             owned = self.elems()?;
                             &owned
                         }
@@ -2006,7 +1670,7 @@ impl CV {
                     };
                     // when no member of either set can fail comparison with any other, binary
                     // search matches TLC in O(|xs| log |bs|) instead of scanning bs per element
-                    if let CV::Set(bs) = b
+                    if let Value::Set(bs) = b
                         && !SortShape::all(xs.iter())
                             .unify(SortShape::all(bs.iter()))
                             .bad()
@@ -2041,12 +1705,12 @@ impl CV {
                     }
                 }
                 // TLC takes only a function whose `toRcd()` succeeds, stopping on any other
-                Sym::RecSet(fs) => match (self.graph(), FcnDomain::of_cv(self)) {
+                Lazy::RecSet(fs) => match (self.stage_graph(), FcnDomain::of_cv(self)) {
                     (Some(g), Some(dom)) if dom.record => {
-                        let rf: Vec<(String, CV)> = g
+                        let rf: Vec<(String, Value)> = g
                             .into_iter()
                             .filter_map(|(k, v)| match k {
-                                CV::Str(n) => Some((n, v)),
+                                Value::Str(n) => Some((n.to_string(), v)),
                                 _ => None,
                             })
                             .collect();
@@ -2071,7 +1735,7 @@ impl CV {
                             }
                             return Ok(true);
                         }
-                        let mut by_name: BTreeMap<&str, &CV> =
+                        let mut by_name: BTreeMap<&str, &Value> =
                             fs.iter().map(|(m, fset)| (m.as_str(), fset)).collect();
                         let (mut failed, mut missing) = (None, false);
                         for (n, v) in rf {
@@ -2098,7 +1762,8 @@ impl CV {
                     }
                     _ => self.wrong_kind(s),
                 },
-                Sym::Cup(ss) => {
+                Lazy::Cup(left, right, _) => {
+                    let ss = [left, right];
                     for s in ss {
                         if self.member(s, ord).map_err(demote_module_err)? {
                             return Ok(true);
@@ -2106,20 +1771,20 @@ impl CV {
                     }
                     Ok(false)
                 }
-                Sym::Diff(a, b) => Ok(self.member(a, ord).map_err(demote_module_err)?
+                Lazy::Diff(a, b) => Ok(self.member(a, ord).map_err(demote_module_err)?
                     && !self.member(b, ord).map_err(demote_module_err)?),
                 // a bijection on b: its domain is b and its values are b, each once
-                Sym::Perms(b) => {
-                    let Some(g) = self.graph() else {
+                Lazy::Perms(b) => {
+                    let Some(g) = self.stage_graph() else {
                         return Ok(false);
                     };
-                    let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
-                    let range = CV::set(g.iter().map(|(_, v)| v.clone()).collect());
+                    let dom = Value::stage_set(g.iter().map(|(k, _)| k.clone()).collect());
+                    let range = Value::stage_set(g.iter().map(|(_, v)| v.clone()).collect());
                     Ok(set_eq(&dom, b)? && set_eq(&range, b)?)
                 }
                 // TLC takes a tuple, finds any other function on integers outside, and stops
                 // on any other value
-                Sym::Product(ss) => match (self.tuple_graph(), self.graph()) {
+                Lazy::Product(ss) => match (self.tuple_graph(), self.stage_graph()) {
                     (Some(xs), _) if xs.len() == ss.len() => {
                         for (x, s) in xs.iter().zip(ss) {
                             if !x.member(s, ord).map_err(demote_module_err)? {
@@ -2136,28 +1801,247 @@ impl CV {
         }
     }
 }
+pub use warpspec_value::{Fault, FaultClass, R, TlcException};
 
-/// Whether structural equality agrees with TLC in either direction without building
-/// function graphs. A mismatch of record domains or tuple lengths ends the comparison
-/// before any values. Otherwise every pair must compare safely in any evaluation order
-pub(crate) fn flat_comparable(a: &CV, b: &CV) -> bool {
-    match (a, b) {
-        (
-            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_),
-            CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_),
-        ) => clash(top_cv(a), top_cv(b)) != Some(Clash::Error),
-        (CV::Tup(xs), CV::Tup(ys)) => {
-            xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| flat_comparable(x, y))
+pub use warpspec_sema::{MadeAt, NameOrder, model_type, name_cmp, sort_fields};
+pub use warpspec_value::{
+    Clash, DEFAULT_MAX_SET_SIZE, EvalErrorKind, LISTED_SUBSET_BASE, MAX_LISTED, MAX_SUBSET_BASE,
+    SetRep, Top, clash,
+};
+
+/// The most members of a constant interval the generator walks one by one, for
+/// `\subseteq` or a quantifier, past which it is refused
+const MAX_INTERVAL_WALK: u128 = warpspec_value::LIST_LIMIT as u128;
+
+/// Whether each member of the nonempty interval `lo..hi` is in `s`, told from `s`'s
+/// description where every member's membership test answers without an error, as TLC's
+/// `member` answers on each: `None` where the members must be tested one by one. A union
+/// tests its first operand first, so it is told only from that operand
+fn interval_within(lo: i64, hi: i64, s: &Value) -> Option<bool> {
+    let Value::Lazy(sym) = s else {
+        return None;
+    };
+    match &**sym {
+        Lazy::Interval(a, b) => Some(*a <= lo && hi <= *b),
+        Lazy::Nat => Some(lo >= 0),
+        Lazy::Int | Lazy::Any => Some(true),
+        Lazy::Cup(a, b, _) => [a, b]
+            .first()
+            .and_then(|p| interval_within(lo, hi, p).filter(|w| *w)),
+        _ => None,
+    }
+}
+
+/// The most members a described finite set may have for a SUBSET of it to list it as its base
+const MAX_LISTED_BASE: u128 = 1 << 16;
+
+/// The kind of the constant `c`
+pub fn top_cv(c: &Value) -> Top {
+    match c {
+        Value::Int(_) => Top::Int,
+        warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+        Value::Bool(_) => Top::Bool,
+        Value::Str(_) => Top::Str,
+        Value::Model(m) => Top::Model(model_type(m)),
+        Value::Seq(_, _) | Value::Rec(_, _) | Value::Fun(_, _) => Top::Fcn,
+        Value::Lazy(s) if matches!(**s, Lazy::Any) => Top::Any,
+        Value::Set(_) | Value::Lazy(_) => Top::Set,
+    }
+}
+
+/// Why TLC cannot fingerprint a value, which it must to store it in a state
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unfingerprintable {
+    /// An infinite set, which TLC cannot enumerate
+    Infinite(Value),
+    /// `--tlc-ints`: a set whose number of elements is past TLC's 32-bit integers, which it
+    /// fails computing as it enumerates the set (`EC.TLC_MODULE_OVERFLOW`)
+    TooLarge(Value),
+    /// A set, or a function's domain, holding two values TLC cannot compare, such as
+    /// `{1, TRUE}`, which its sort stops on as it normalizes the value
+    Unordered(Value),
+}
+
+/// How TLC represents a function value, which determines `toRcd()`, `toTuple()`, and
+/// directional equality (`RecordValue.equals` / `FcnRcdValue.equals`):
+/// - `Tuple`: `TupleValue` (`<<...>>`, `Tail`, `SubSeq`, etc.) — `toTuple()` always succeeds;
+///   `toRcd()` succeeds iff empty (`<<>>`)
+/// - `Record`: `RecordValue` (`[a |-> ...]`) — `toRcd()` always succeeds; `toTuple()` succeeds
+///   iff empty; `RecordValue.equals(other)` calls `other.toRcd()` before comparing lengths
+/// - `IntervalFcn`: `FcnRcdValue(intv != null, domain == null)` (`[i \in a..b |-> e]` and
+///   elements of `[a..b -> R]`) — `toRcd()` always returns null, even when the interval is
+///   empty (`2..1`, `1..0`); `toTuple()` succeeds iff empty or `1..n`
+/// - `DomainFcn`: `FcnRcdValue(intv == null, domain != null)` (`[x \in S |-> e]` for
+///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
+///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
+///   keys are `1..n` (including empty)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FcnRepr {
+    Tuple,
+    Record,
+    IntervalFcn,
+    DomainFcn,
+}
+
+impl FcnRepr {
+    pub(crate) fn of_cv(c: &Value) -> Option<Self> {
+        match c {
+            Value::Rec(_, RecordForm::Record) => Some(Self::Record),
+            Value::Rec(_, RecordForm::Function) => Some(Self::DomainFcn),
+            Value::Seq(_, dom) | Value::Fun(_, dom) => Some(match dom {
+                Dom::Tuple => Self::Tuple,
+                Dom::Interval => Self::IntervalFcn,
+                Dom::Listed | Dom::Unbuilt => Self::DomainFcn,
+            }),
+            _ => None,
         }
-        (CV::Rec(xs), CV::Rec(ys)) => {
-            xs.len() != ys.len()
-                || xs.iter().zip(ys).any(|((m, _), (n, _))| m != n)
-                || xs
-                    .iter()
-                    .zip(ys)
-                    .all(|((_, x), (_, y))| flat_comparable(x, y))
+    }
+    /// The form of a canonical constant with keys `ks`, which `Value::stage_fun` gives it
+    pub(crate) fn of_keys(ks: &[&Value]) -> Self {
+        if !ks.is_empty() && ks.iter().all(|k| crate::plan::is_field(k)) {
+            Self::Record
+        } else if ks
+            .iter()
+            .enumerate()
+            .all(|(i, k)| **k == Value::Int(i as i64 + 1))
+        {
+            Self::Tuple
+        } else {
+            Self::DomainFcn
         }
-        _ => false,
+    }
+
+    /// Whether `toFcnRcd()` carries an `IntervalValue` domain (`intv != null`)
+    pub(crate) fn has_intv(self) -> bool {
+        matches!(self, Self::Tuple | Self::IntervalFcn)
+    }
+}
+
+/// What TLC's sets of tuples, sequences and records make of a function from its domain and
+/// representation (`toTuple`, `toRcd`, and `SetOfTuplesValue`'s integer-domain check)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FcnDomain {
+    /// `toTuple` takes it: its domain is 1..n (including empty)
+    pub tuple: bool,
+    /// `toRcd` takes it: not an interval-domain `FcnRcdValue`, and every key is a string
+    /// (which holds for `<<>>` and `[x \in {} |-> ...]` but not `[x \in 2..1 |-> ...]`)
+    pub record: bool,
+    /// every key is an integer, so a set of tuples finds it outside rather than stopping
+    pub ints: bool,
+}
+
+impl FcnDomain {
+    pub(crate) fn of_repr<'c>(
+        keys: impl IntoIterator<Item = &'c Value>,
+        repr: FcnRepr,
+    ) -> FcnDomain {
+        let (mut ints, mut all_strs, mut all_ints) = (Vec::new(), true, true);
+        for k in keys {
+            match k {
+                Value::Int(i) => {
+                    ints.push(*i);
+                    all_strs = false;
+                }
+                Value::Str(_) => all_ints = false,
+                _ => (all_ints, all_strs) = (false, false),
+            }
+        }
+        ints.sort_unstable();
+        FcnDomain {
+            tuple: all_ints && ints.iter().zip(1..).all(|(&k, i)| k == i),
+            record: repr != FcnRepr::IntervalFcn && all_strs,
+            ints: all_ints,
+        }
+    }
+
+    pub(crate) fn of_cv(c: &Value) -> Option<FcnDomain> {
+        let repr = FcnRepr::of_cv(c)?;
+        let g = c.stage_graph()?;
+        Some(Self::of_repr(g.iter().map(|(k, _)| k), repr))
+    }
+}
+
+/// Whether TLC stops on `x = y` for functions, tuples or records of representations `x` and
+/// `y` whose domains `xs` and `ys` differ, before it compares any value. A non-empty record `x`
+/// calls `y.toRcd()` first (stopping whenever `y` is an interval-domain function — even empty —
+/// or has any non-string key). Of two domains of equal size, a tuple or interval-domain
+/// function stops on keys that are not integers, untyped model values included, and otherwise
+/// TLC compares the keys themselves, stopping on two it cannot compare
+pub(crate) fn domains_stop(xs: &[&Value], x: FcnRepr, ys: &[&Value], y: FcnRepr) -> bool {
+    let ints = |ks: &[&Value]| ks.iter().all(|k| matches!(k, Value::Int(_)));
+    (x == FcnRepr::Record && !xs.is_empty() && !FcnDomain::of_repr(ys.iter().copied(), y).record)
+        || (xs.len() == ys.len()
+            && ((x.has_intv() && !ints(ys))
+                || (y.has_intv() && !ints(xs))
+                || xs.iter().any(|k| {
+                    ys.iter()
+                        .any(|l| clash(top_cv(k), top_cv(l)) == Some(Clash::Error))
+                })))
+}
+
+/// The positions of a tuple's keys 1..n in index order
+pub(crate) fn tuple_order<'c>(
+    keys: impl IntoIterator<Item = &'c Value>,
+) -> impl Iterator<Item = usize> {
+    let mut at: Vec<(i64, usize)> = keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| match k {
+            Value::Int(n) => (*n, i),
+            _ => (i64::MAX, i),
+        })
+        .collect();
+    at.sort_unstable();
+    at.into_iter().map(|(_, i)| i)
+}
+
+/// TLC's test that a function on the domain `dom` has the domain `d` of `[d -> r]`
+/// (`SetEnumValue.equals`): sets of different sizes are unequal, and sets of one size compare
+/// their sorted members pairwise, stopping on two it cannot compare, as `1` and `"a"`
+pub(crate) fn fn_domain_eq(dom: &Value, d: &Value, ord: &TlcOrder) -> R<bool> {
+    if eq_stops(d, dom, ord)? {
+        return Err(eval_error(format!(
+            "Attempted to check equality of the domain {dom} of a function with {d}"
+        )));
+    }
+    set_eq(dom, d)
+}
+
+/// TLC's outer `Enumerable` value-class classification (`val instanceof Enumerable` in
+/// `SetCapValue$Enumerator`), independent of whether enumerating inner operands succeeds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlcEnumerableClass {
+    /// Implements `tlc2.value.impl.Enumerable` (`SetEnumValue`, `IntervalValue`, `SetCapValue`,
+    /// `SetDiffValue`, `SetCupValue`, `SetPredValue`, `SetOfTuplesValue`, `SetOfFcnsValue`,
+    /// `SetOfRcdsValue`, `SubsetValue`, `UnionValue`)
+    Enumerable,
+    /// Does not implement `Enumerable` (`UserValue` such as `Int`, `Nat`, `STRING`, `Seq(S)`,
+    /// `ANY`, and non-set values)
+    NonEnumerable,
+    /// Outer `Enumerable` class varies across runtime values and cannot be fixed statically
+    Unknown,
+}
+
+/// Which operand TLC's `SetCapValue$Enumerator` enumerates
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapSide {
+    Left,
+    Right,
+}
+
+/// Chooses which operand TLC's `SetCapValue$Enumerator` lists, matching
+/// `if (set1 instanceof Enumerable) ... else if (set2 instanceof Enumerable) ...`
+pub fn cap_enumerated_side(left: TlcEnumerableClass, right: TlcEnumerableClass) -> R<CapSide> {
+    match (left, right) {
+        (TlcEnumerableClass::Enumerable, _) => Ok(CapSide::Left),
+        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Enumerable) => Ok(CapSide::Right),
+        (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::NonEnumerable) => {
+            Err("cannot enumerate intersection when neither operand is Enumerable in TLC".into())
+        }
+        (TlcEnumerableClass::Unknown, _)
+        | (TlcEnumerableClass::NonEnumerable, TlcEnumerableClass::Unknown) => {
+            Err("cannot determine whether intersection operand implements Enumerable in TLC".into())
+        }
     }
 }
 
@@ -2165,12 +2049,12 @@ pub(crate) fn flat_comparable(a: &CV, b: &CV) -> bool {
 /// or at a pair of members it reaches, in its order `ord`, before the first that differ.
 /// Where that order is not known, a pair that stops TLC is taken to stop it wherever it is,
 /// so the order never hides an error
-pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> R<bool> {
-    in_forms(|| Ok(stops_eq(a, b, ord)))
+pub fn eq_stops(a: &Value, b: &Value, ord: &TlcOrder) -> R<bool> {
+    Ok(stops_eq(a, b, ord))
 }
 
 /// `eq_stops` in the form of `<<>>` the caller chose
-fn stops_eq(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
+fn stops_eq(a: &Value, b: &Value, ord: &TlcOrder) -> bool {
     match clash(top_cv(a), top_cv(b)) {
         Some(Clash::Error) => return true,
         Some(Clash::Unequal) => return false,
@@ -2178,21 +2062,23 @@ fn stops_eq(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
     }
     match (a, b) {
         // two sets of sequences compare their element sets
-        (CV::Sym(x), CV::Sym(y)) if matches!((&**x, &**y), (Sym::Seq(_), Sym::Seq(_))) => {
-            let (Sym::Seq(p), Sym::Seq(q)) = (&**x, &**y) else {
+        (Value::Lazy(x), Value::Lazy(y))
+            if matches!((&**x, &**y), (Lazy::Seq(_), Lazy::Seq(_))) =>
+        {
+            let (Lazy::Seq(p), Lazy::Seq(q)) = (&**x, &**y) else {
                 unreachable!()
             };
             stops_eq(p, q, ord)
         }
-        (CV::Sym(x), CV::Sym(y)) => match (java_set(x), java_set(y)) {
+        (Value::Lazy(x), Value::Lazy(y)) => match (java_set(x), java_set(y)) {
             (Some(p), Some(q)) => p != q,
             (None, None) => false,
             _ => true,
         },
-        (CV::Sym(x), _) | (_, CV::Sym(x)) => java_set(x).is_some(),
+        (Value::Lazy(x), _) | (_, Value::Lazy(x)) => java_set(x).is_some(),
         // TLC normalizes both sets before it compares their sizes, so either one it cannot
         // sort stops it, as `{1, TRUE} = {1, TRUE}` does
-        (CV::Set(xs), CV::Set(ys)) => {
+        (Value::Set(xs), Value::Set(ys)) => {
             crate::stage::sort_stops(xs, ord)
                 || crate::stage::sort_stops(ys, ord)
                 || xs.len() == ys.len()
@@ -2202,10 +2088,10 @@ fn stops_eq(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
                         ord,
                     )
         }
-        _ => match (a.graph(), b.graph()) {
+        _ => match (a.stage_graph(), b.stage_graph()) {
             (Some(g), Some(h)) => {
-                let ks: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
-                let ls: Vec<&CV> = h.iter().map(|(l, _)| l).collect();
+                let ks: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
+                let ls: Vec<&Value> = h.iter().map(|(l, _)| l).collect();
                 if ks != ls {
                     let ra = FcnRepr::of_cv(a).unwrap_or(FcnRepr::DomainFcn);
                     let rb = FcnRepr::of_cv(b).unwrap_or(FcnRepr::DomainFcn);
@@ -2230,7 +2116,7 @@ fn stops_eq(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
 /// Whether TLC stops comparing two equally long lists of a set's elements or a domain's
 /// keys, which it walks in its order `ord`; where either order is not known, any pair that
 /// would stop it counts
-fn ordered_stop(xs: &[&CV], ys: &[&CV], ord: &TlcOrder) -> bool {
+fn ordered_stop(xs: &[&Value], ys: &[&Value], ord: &TlcOrder) -> bool {
     match (ord.members(xs), ord.members(ys)) {
         (Some(i), Some(j)) => pairs_stop(i.iter().zip(&j).map(|(&p, &q)| (xs[p], ys[q])), ord),
         _ => xs.iter().any(|x| ys.iter().any(|y| stops_eq(x, y, ord))),
@@ -2239,12 +2125,12 @@ fn ordered_stop(xs: &[&CV], ys: &[&CV], ord: &TlcOrder) -> bool {
 
 /// Which of the sets TLC implements in Java, which compare with no set but one of their own
 /// kind, `s` is; Nat and Int compare with each other
-pub(crate) fn java_set(s: &Sym) -> Option<u8> {
+pub(crate) fn java_set(s: &Lazy) -> Option<u8> {
     match s {
-        Sym::Nat | Sym::Int => Some(0),
-        Sym::Str => Some(1),
-        Sym::Seq(_) => Some(2),
-        Sym::Any => Some(3),
+        Lazy::Nat | Lazy::Int => Some(0),
+        Lazy::Strings => Some(1),
+        Lazy::Seq(_) => Some(2),
+        Lazy::Any => Some(3),
         _ => None,
     }
 }
@@ -2262,20 +2148,22 @@ pub(crate) enum SortShape {
     /// a typed model value, by its type
     Model(char),
     Set(Box<SortShape>),
-    Fun(Box<SortShape>, BTreeMap<CV, SortShape>),
+    Fun(Box<SortShape>, BTreeMap<Value, SortShape>),
     /// values TLC may fail to compare
     Bad,
 }
 
 impl SortShape {
-    pub(crate) fn of(c: &CV) -> SortShape {
-        let fun = |dom: SortShape, kv: BTreeMap<CV, SortShape>| SortShape::Fun(Box::new(dom), kv);
+    pub(crate) fn of(c: &Value) -> SortShape {
+        let fun =
+            |dom: SortShape, kv: BTreeMap<Value, SortShape>| SortShape::Fun(Box::new(dom), kv);
         match c {
-            CV::Bool(_) => SortShape::Bool,
-            CV::Int(_) => SortShape::Int,
-            CV::Str(_) => SortShape::Str,
-            CV::Model(m) => model_type(m).map_or(SortShape::Any, SortShape::Model),
-            CV::Tup(xs) => fun(
+            Value::Bool(_) => SortShape::Bool,
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Int(_) => SortShape::Int,
+            Value::Str(_) => SortShape::Str,
+            Value::Model(m) => model_type(m).map_or(SortShape::Any, SortShape::Model),
+            Value::Seq(xs, _) => fun(
                 if xs.is_empty() {
                     SortShape::Any
                 } else {
@@ -2283,37 +2171,37 @@ impl SortShape {
                 },
                 (1..)
                     .zip(xs)
-                    .map(|(i, x)| (CV::Int(i), SortShape::of(x)))
+                    .map(|(i, x)| (Value::Int(i), SortShape::of(x)))
                     .collect(),
             ),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => fun(
+            Value::Rec(fs, _) => fun(
                 if fs.is_empty() {
                     SortShape::Any
                 } else {
                     SortShape::Str
                 },
                 fs.iter()
-                    .map(|(n, x)| (CV::Str(n.clone()), SortShape::of(x)))
+                    .map(|(n, x)| (Value::string(n.to_string()), SortShape::of(x)))
                     .collect(),
             ),
-            CV::Fun(kv) => fun(
+            Value::Fun(kv, _) => fun(
                 SortShape::all(kv.iter().map(|(k, _)| k)),
                 kv.iter()
                     .map(|(k, x)| (k.clone(), SortShape::of(x)))
                     .collect(),
             ),
-            CV::Set(xs) => SortShape::Set(Box::new(SortShape::all(xs.iter()))),
+            Value::Set(xs) => SortShape::Set(Box::new(SortShape::all(xs.iter()))),
             // Java sets such as `Seq({})` compare only with their own kind even when finite
-            CV::Sym(s) if java_set(s).is_some() => SortShape::Bad,
-            CV::Sym(_) => match (c.is_finite_shape(), c.elems()) {
-                (Some(true), Ok(xs)) => SortShape::of(&CV::Set(xs)),
+            Value::Lazy(s) if java_set(s).is_some() => SortShape::Bad,
+            Value::Lazy(_) => match (c.is_finite_shape(), c.elems()) {
+                (Some(true), Ok(xs)) => SortShape::of(&Value::set_entries(xs)),
                 _ => SortShape::Bad,
             },
         }
     }
 
     /// The shape of values that compare with every one of `xs`
-    pub(crate) fn all<'c>(xs: impl Iterator<Item = &'c CV>) -> SortShape {
+    pub(crate) fn all<'c>(xs: impl Iterator<Item = &'c Value>) -> SortShape {
         xs.fold(SortShape::Any, |a, x| a.unify(SortShape::of(x)))
     }
 
@@ -2347,7 +2235,7 @@ impl SortShape {
 }
 
 /// Whether TLC stops comparing the pairs in order, which it does until two differ
-fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a CV, &'a CV)>, ord: &TlcOrder) -> bool {
+fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a Value, &'a Value)>, ord: &TlcOrder) -> bool {
     for (p, q) in pairs {
         if stops_eq(p, q, ord) {
             return true;
@@ -2358,149 +2246,27 @@ fn pairs_stop<'a>(pairs: impl Iterator<Item = (&'a CV, &'a CV)>, ord: &TlcOrder)
     }
     false
 }
-
-/// Compares two functions as TLC does: by domain size, then the domains element by
-/// element, then the values; `key` and `val` compare the `i`th key and value
-fn cmp_fun(
-    n: usize,
-    m: usize,
-    key: impl Fn(usize) -> Ordering,
-    val: impl Fn(usize) -> Ordering,
-) -> Ordering {
-    n.cmp(&m)
-        .then_with(|| {
-            (0..n)
-                .map(&key)
-                .find(|o| o.is_ne())
-                .unwrap_or(Ordering::Equal)
-        })
-        .then_with(|| {
-            (0..n)
-                .map(&val)
-                .find(|o| o.is_ne())
-                .unwrap_or(Ordering::Equal)
-        })
-}
-
-impl Ord for CV {
-    fn cmp(&self, o: &Self) -> Ordering {
-        match (self, o) {
-            (CV::Bool(a), CV::Bool(b)) => a.cmp(b),
-            (CV::Int(a), CV::Int(b)) => a.cmp(b),
-            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => name_cmp(a, b),
-            (CV::Tup(a), CV::Tup(b)) | (CV::Set(a), CV::Set(b)) => {
-                a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-            }
-            (CV::Rec(a), CV::Rec(b)) | (CV::ReplayRecord(a), CV::ReplayRecord(b)) => cmp_fun(
-                a.len(),
-                b.len(),
-                |i| name_cmp(&a[i].0, &b[i].0),
-                |i| a[i].1.cmp(&b[i].1),
-            ),
-            (CV::Fun(a), CV::Fun(b)) => cmp_fun(
-                a.len(),
-                b.len(),
-                |i| a[i].0.cmp(&b[i].0),
-                |i| a[i].1.cmp(&b[i].1),
-            ),
-            // break ties for noncanonical graphs so ordering agrees with derived equality
-            (
-                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
-                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
-            ) => {
-                let (a, b) = (self.graph().unwrap(), o.graph().unwrap());
-                cmp_fun(
-                    a.len(),
-                    b.len(),
-                    |i| a[i].0.cmp(&b[i].0),
-                    |i| a[i].1.cmp(&b[i].1),
-                )
-                .then_with(|| self.fun_form().cmp(&o.fun_form()))
-            }
-            // values of different kinds order by kind before any form compares them, so two
-            // descriptions, one finite and one not, cannot order apart from their kinds
-            _ if self.kind() != o.kind() => self.kind().cmp(&o.kind()),
-            _ if self.kind() == 5 => cmp_sets(self, o),
-            (CV::Sym(a), CV::Sym(b)) => a.cmp(b),
-            _ => self.kind().cmp(&o.kind()),
-        }
-    }
-}
-
-/// The most members two finite sets of one size may have for their order to list them
-const MAX_ORDER_LIST: u128 = 1 << 16;
-
 thread_local! {
     /// The first pair of sets compared whose order TLC decides but this order cannot
     /// follow: two of one size too large to list, or one set held in two forms. The
     /// generator refuses a model once this is set
     pub static UNDECIDED_ORDER: RefCell<Option<String>> = const { RefCell::new(None) };
 }
-
-/// Records that `a` and `b` were ordered without TLC's order, keeping the first pair
-fn undecided(a: &CV, b: &CV) {
-    UNDECIDED_ORDER.with(|u| {
-        let mut u = u.borrow_mut();
-        if u.is_none() {
-            let short = |v: &CV| {
-                let s = v.to_string();
-                match s.char_indices().nth(120) {
-                    Some((i, _)) => format!("{}...", &s[..i]),
-                    None => s,
-                }
-            };
-            *u = Some(format!("{} and {}", short(a), short(b)));
-        }
-    });
-}
-
-/// The members of a finite set of `n` members in order, when few enough to list
-fn listing(s: &CV, n: u128) -> Option<Vec<CV>> {
-    match s {
-        CV::Set(xs) => Some(xs.clone()),
-        _ if n <= MAX_ORDER_LIST => s.elems().ok(),
-        _ => None,
+/// TLC orders finite sets of the same size by their listings. Two descriptions of
+/// the same set cannot be distinguished by a structural key during staging
+pub(crate) fn compare_descriptions(a: &Value, b: &Value) -> Option<Ordering> {
+    let order = if a.count()? <= 1 << 16 {
+        warpspec_value::cmp(a, b, Budget::OUTSIDE_EVAL).ok()
+    } else {
+        None
+    };
+    if order.is_none_or(|o| o.is_eq()) && a != b {
+        UNDECIDED_ORDER.with(|pair| {
+            pair.borrow_mut()
+                .get_or_insert_with(|| format!("{} and {}", a.brief(), b.brief()));
+        });
     }
-}
-
-/// Two finite sets, either listed or described, in TLC's order: by size, then member by
-/// member in order. The order is total on the key (size, listed before unlisted, members,
-/// form), so sorting stays consistent; where that key departs from TLC, between sets of
-/// one size that cannot both be listed or one set held in two forms, the pair is recorded
-/// in `UNDECIDED_ORDER`
-fn cmp_sets(a: &CV, b: &CV) -> Ordering {
-    let (x, y) = (a.count().unwrap(), b.count().unwrap());
-    x.cmp(&y).then_with(|| {
-        if a == b {
-            return Ordering::Equal;
-        }
-        let form = || match (a, b) {
-            (CV::Set(p), CV::Set(q)) => p.cmp(q),
-            (CV::Sym(p), CV::Sym(q)) => p.cmp(q),
-            (CV::Set(_), _) => Ordering::Less,
-            _ => Ordering::Greater,
-        };
-        // decided when both list and their members differ, as equal members are one set
-        let (o, decided) = match (listing(a, x), listing(b, y)) {
-            (Some(p), Some(q)) => {
-                let o = p.cmp(&q);
-                (o, o.is_ne())
-            }
-            (Some(_), None) => (Ordering::Less, false),
-            (None, Some(_)) => (Ordering::Greater, false),
-            (None, None) => (Ordering::Equal, false),
-        };
-        if !decided {
-            undecided(a, b);
-        }
-        o.then_with(form)
-    })
-}
-
-impl PartialOrd for CV {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
+    order
 }
 
 /// `a = b` as TLC's `IntervalValue.equals` begins it when `a` is a described interval: it
@@ -2508,21 +2274,21 @@ impl PartialOrd for CV {
 /// whatever `b` is, and answers another interval by its bounds, so `(0..5) = (0..2^31-1)` is
 /// FALSE while the reverse stops TLC. None where `a` is no described interval or `b` is no
 /// interval, which TLC compares as the set it lists
-pub fn interval_tlc_eq(a: &CV, b: &CV) -> R<Option<bool>> {
-    let CV::Sym(x) = a else { return Ok(None) };
-    let Sym::Interval(lo, hi) = **x else {
+pub fn interval_tlc_eq(a: &Value, b: &Value) -> R<Option<bool>> {
+    let Value::Lazy(x) = a else { return Ok(None) };
+    let Lazy::Interval(lo, hi) = **x else {
         return Ok(None);
     };
     // a described interval is never empty, so TLC never sizes `b`
     a.tlc_size()?;
     Ok(match b {
-        CV::Sym(y) if let Sym::Interval(c, d) = **y => Some((lo, hi) == (c, d)),
+        Value::Lazy(y) if let Lazy::Interval(c, d) = **y => Some((lo, hi) == (c, d)),
         _ => None,
     })
 }
 
 /// Set equality where either side may be symbolic but finite
-pub fn set_eq(a: &CV, b: &CV) -> R<bool> {
+pub fn set_eq(a: &Value, b: &Value) -> R<bool> {
     if let Some(e) = interval_tlc_eq(a, b)? {
         return Ok(e);
     }
@@ -2535,21 +2301,23 @@ pub fn set_eq(a: &CV, b: &CV) -> R<bool> {
     }
     // TLC's Any compares with nothing, itself included; Any against another value fails
     // below, as the generator cannot list Any
-    if let (CV::Sym(x), CV::Sym(y)) = (a, b)
-        && matches!((&**x, &**y), (Sym::Any, Sym::Any))
+    if let (Value::Lazy(x), Value::Lazy(y)) = (a, b)
+        && matches!((&**x, &**y), (Lazy::Any, Lazy::Any))
     {
         return Err(eval_error(
             "Attempted to compare ANY with the value\nANY".into(),
         ));
     }
-    if let (CV::Sym(x), CV::Sym(y)) = (a, b)
-        && let (Sym::Subset(p), Sym::Subset(q)) = (&**x, &**y)
+    if let (Value::Lazy(x), Value::Lazy(y)) = (a, b)
+        && let (Lazy::Subset(p), Lazy::Subset(q)) = (&**x, &**y)
     {
-        return Ok(if matches!(p, CV::Sym(_)) || matches!(q, CV::Sym(_)) {
-            set_eq(p, q)?
-        } else {
-            p == q
-        });
+        return Ok(
+            if matches!(p, Value::Lazy(_)) || matches!(q, Value::Lazy(_)) {
+                set_eq(p, q)?
+            } else {
+                p == q
+            },
+        );
     }
     if a == b {
         return Ok(true);
@@ -2613,50 +2381,6 @@ fn grouped(n: u128) -> String {
     out
 }
 
-impl fmt::Display for CV {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            CV::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
-            CV::Int(i) => write!(f, "{i}"),
-            CV::Str(s) => write!(f, "\"{s}\""),
-            CV::Model(s) => write!(f, "{s}"),
-            CV::Tup(xs) => write!(
-                f,
-                "<<{}>>",
-                xs.iter()
-                    .map(|x| x.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => write!(
-                f,
-                "[{}]",
-                fs.iter()
-                    .map(|(k, v)| format!("{k} |-> {v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            CV::Fun(kv) => write!(
-                f,
-                "({})",
-                kv.iter()
-                    .map(|(k, v)| format!("{k} :> {v}"))
-                    .collect::<Vec<_>>()
-                    .join(" @@ ")
-            ),
-            CV::Set(xs) => write!(
-                f,
-                "{{{}}}",
-                xs.iter()
-                    .map(|x| x.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            CV::Sym(s) => write!(f, "{s:?}"),
-        }
-    }
-}
-
 /// The integers an inferred universe's members listed from a runtime value's possible values
 /// may hold (see `stage::want_listed`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2675,8 +2399,8 @@ pub struct IntRoom {
 pub struct Univ {
     /// The members in value order, so that ranging over a bitset's members, and `CHOOSE`
     /// taking the first that fits, follow TLC's order
-    pub list: Vec<CV>,
-    pub idx: BTreeMap<CV, usize>,
+    pub list: Vec<Value>,
+    pub idx: BTreeMap<Value, usize>,
     /// For a universe inferred from Init rather than declared by TypeOK, the name that
     /// a request to widen it is filed under (see `stage::WIDEN`)
     pub tag: Option<String>,
@@ -2711,12 +2435,13 @@ impl fmt::Debug for Univ {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if UNIV_DIGESTS.get() {
             let (a, b) = self.digest.get_or_init(|| {
-                use std::hash::{Hash, Hasher};
+                use std::hash::Hash;
                 // two hashers seeded apart
                 let mut h = [
                     std::hash::DefaultHasher::new(),
                     std::hash::DefaultHasher::new(),
                 ];
+                use std::hash::Hasher;
                 h[1].write_u8(1);
                 for h in &mut h {
                     self.list.hash(h);
@@ -2736,7 +2461,7 @@ impl fmt::Debug for Univ {
 
 impl Univ {
     /// A universe of `list`'s members, sorted and deduplicated
-    pub fn new(mut list: Vec<CV>) -> Self {
+    pub fn new(mut list: Vec<Value>) -> Self {
         list.sort();
         list.dedup();
         let idx = list
@@ -2770,7 +2495,7 @@ impl Univ {
         }
     }
 
-    pub fn tagged(list: Vec<CV>, tag: String) -> Self {
+    pub fn tagged(list: Vec<Value>, tag: String) -> Self {
         Univ {
             tag: Some(tag),
             ..Univ::new(list)
@@ -2779,7 +2504,7 @@ impl Univ {
 
     /// An inferred universe of `list`'s members whose listed members keep their integers
     /// within `room`
-    pub fn roomed(list: Vec<CV>, tag: String, room: IntRoom) -> Self {
+    pub fn roomed(list: Vec<Value>, tag: String, room: IntRoom) -> Self {
         Univ {
             room: Some(room),
             ..Univ::tagged(list, tag)
@@ -2808,7 +2533,7 @@ impl PartialEq for Univ {
 /// TLC's `size()` of a set of records or tuples with parts `parts`: 0 when one is empty, asked
 /// of each in order until one is, and otherwise their product, failing past 32 bits
 fn tlc_product_size<'a>(
-    parts: impl Iterator<Item = &'a CV> + Clone,
+    parts: impl Iterator<Item = &'a Value> + Clone,
     over: &dyn Fn() -> Fault,
     ord: Option<&TlcOrder>,
 ) -> R<u64> {
@@ -2825,105 +2550,6 @@ fn tlc_product_size<'a>(
         }
     }
     Ok(n)
-}
-
-impl CV {
-    /// Converts this constant value to the canonical [`warpspec_value::Value`] representation,
-    /// using `interner` for TLC `UniqueString` intern order.
-    pub fn to_value(
-        &self,
-        interner: &warpspec_sema::Interner,
-        budget: warpspec_value::Budget<'_>,
-    ) -> warpspec_value::R<warpspec_value::Value> {
-        use warpspec_value::LazySet;
-        use warpspec_value::{Dom, Lazy, Value};
-        match self {
-            CV::Bool(b) => Ok(Value::Bool(*b)),
-            CV::Int(i) => Ok(Value::Int(*i)),
-            CV::Str(s) => Ok(Value::Str(interner.atom(s))),
-            CV::Model(m) => Ok(Value::Model(interner.atom(m))),
-            CV::Tup(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
-                    out.push(x.to_value(interner, budget)?);
-                }
-                Value::seq(out, budget)
-            }
-            CV::Rec(fs) | CV::ReplayRecord(fs) => {
-                let mut out = Vec::with_capacity(fs.len());
-                for (k, v) in fs {
-                    out.push((interner.atom(k), v.to_value(interner, budget)?));
-                }
-                Value::rec(out, budget)
-            }
-            CV::Fun(kv) => {
-                let mut out = Vec::with_capacity(kv.len());
-                for (k, v) in kv {
-                    out.push((k.to_value(interner, budget)?, v.to_value(interner, budget)?));
-                }
-                Value::fun(out, Dom::Listed, budget)
-            }
-            CV::Set(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
-                    out.push(x.to_value(interner, budget)?);
-                }
-                Value::set(out, budget, false)
-            }
-            CV::Sym(sym) => match &**sym {
-                Sym::Nat => Ok(Value::Lazy(LazySet::new(Lazy::Nat))),
-                Sym::Int => Ok(Value::Lazy(LazySet::new(Lazy::Int))),
-                Sym::Str => Ok(Value::Lazy(LazySet::new(Lazy::Strings))),
-                Sym::Interval(lo, hi) => Ok(Value::Lazy(LazySet::new(Lazy::Interval(*lo, *hi)))),
-                Sym::Seq(s) => Ok(Value::Lazy(LazySet::new(Lazy::Seq(
-                    s.to_value(interner, budget)?,
-                )))),
-                Sym::FuncSet(d, r) => Ok(Value::Lazy(LazySet::new(Lazy::FunSet(
-                    d.to_value(interner, budget)?,
-                    r.to_value(interner, budget)?,
-                )))),
-                Sym::Subset(b) => Ok(Value::Lazy(LazySet::new(Lazy::Subset(
-                    b.to_value(interner, budget)?,
-                )))),
-                Sym::RecSet(fs) => {
-                    let mut out = Vec::with_capacity(fs.len());
-                    for (k, v) in fs {
-                        out.push((interner.atom(k), v.to_value(interner, budget)?));
-                    }
-                    out.sort_by(|a, b| a.0.cmp(&b.0));
-                    Ok(Value::Lazy(LazySet::new(Lazy::RecSet(out))))
-                }
-                Sym::Product(ps) => {
-                    let mut out = Vec::with_capacity(ps.len());
-                    for p in ps {
-                        out.push(p.to_value(interner, budget)?);
-                    }
-                    Ok(Value::Lazy(LazySet::new(Lazy::Product(out))))
-                }
-                Sym::Cup(parts) => {
-                    let mut it = parts.iter();
-                    let Some(first) = it.next() else {
-                        return Ok(Value::empty_set());
-                    };
-                    let mut acc = first.to_value(interner, budget)?;
-                    for p in it {
-                        let rhs = p.to_value(interner, budget)?;
-                        acc = Value::Lazy(LazySet::new(Lazy::cup(acc, rhs)));
-                    }
-                    Ok(acc)
-                }
-                Sym::Diff(a, b) => Ok(Value::Lazy(LazySet::new(Lazy::Diff(
-                    a.to_value(interner, budget)?,
-                    b.to_value(interner, budget)?,
-                )))),
-                Sym::Unlisted(_) | Sym::Any | Sym::Perms(_) => {
-                    Err(warpspec_value::Fault::unsupported(format!(
-                        "converting {self} to dynamic warpspec-value"
-                    )))
-                }
-            },
-        }
-    }
 }
 
 /// A core evaluation error from TLC
@@ -2972,100 +2598,27 @@ pub(crate) fn demote_all_err(fault: Fault) -> Fault {
 
 #[cfg(test)]
 mod tests {
-    use super::{CV, FcnDomain, FcnRepr, Sym, TlcOrder, domains_stop, eq_stops};
+    use super::{FcnDomain, FcnRepr, Lazy, Staged, TlcOrder, Value, domains_stop, eq_stops};
 
     #[test]
-    fn cv_and_warpspec_value_agree_on_ordering_equality_and_lazy_membership() {
-        let names = vec![
-            "z".to_string(),
-            "a".to_string(),
-            "m1".to_string(),
-            "a_1".to_string(),
-        ];
-        let ord = TlcOrder::new(names.clone());
+    fn replay_preserves_record_printing_and_intern_order() {
+        let ord = TlcOrder::new(vec!["z".into(), "a".into()]);
         let _guard = ord.install();
-        let interner = warpspec_sema::Interner::with_order(names);
-        let budget = warpspec_value::Budget::OUTSIDE_EVAL;
-
+        let fields = vec![("0".into(), Value::Int(1))];
         assert!(matches!(
-            CV::try_rec(vec![("0".into(), CV::Int(1))]),
+            Value::try_rec(fields.clone()),
             Err(super::Fault::Unsupported(_))
         ));
-        let function = CV::fun(vec![(CV::Str("0".into()), CV::Int(1))]);
-        let replay =
-            CV::input_record(vec![("0".into(), CV::Int(1))], super::RecordMode::Replay).unwrap();
-        assert!(matches!(replay, CV::ReplayRecord(_)));
-        assert_eq!(replay, function);
+        let replay = Value::input_record(fields, super::RecordMode::Replay).unwrap();
+        let function = Value::stage_fun(vec![(Value::string("0".into()), Value::Int(1))]);
+        let budget = warpspec_value::Budget::OUTSIDE_EVAL;
+        let graph = vec![(Value::string("0".into()), Value::Int(1))];
+        assert_eq!(replay.graph(budget).unwrap().as_ref(), Some(&graph));
+        assert_eq!(function.graph(budget).unwrap().as_ref(), Some(&graph));
         assert_eq!(replay.to_string(), "[0 |-> 1]");
-        assert_eq!(
-            replay.to_value(&interner, budget).unwrap().to_string(),
-            "[0 |-> 1]"
-        );
-        let text = r#"("0" :> 1)"#;
-        assert_eq!(function.to_string(), text);
-        assert_eq!(
-            function.to_value(&interner, budget).unwrap().to_string(),
-            text
-        );
-        assert_eq!(crate::layout::value(&function).to_tla(), text);
-
-        // strings and records sort by UniqueString intern order (z before a)
-        let cv_set = CV::set(vec![CV::Str("a".into()), CV::Str("z".into())]);
-        let val_set = cv_set.to_value(&interner, budget).unwrap();
-        assert_eq!(val_set.to_string(), "{\"z\", \"a\"}");
-
-        let cv_rec = CV::rec(vec![("a".into(), CV::Int(1)), ("z".into(), CV::Int(2))]);
-        let val_rec = cv_rec.to_value(&interner, budget).unwrap();
-        assert_eq!(val_rec.to_string(), "[z |-> 2, a |-> 1]");
-
-        // Lazy SUBSET and FunSet membership agree between CV and warpspec_value::Value.
-        let base = CV::set(vec![CV::Int(1), CV::Int(2)]);
-        let subset = CV::Sym(Box::new(Sym::Subset(base.clone())));
-        let fset = CV::Sym(Box::new(Sym::FuncSet(base.clone(), base.clone())));
-        let sub_member = CV::set(vec![CV::Int(2)]);
-        let fcn_member = CV::Tup(vec![CV::Int(2), CV::Int(1)]);
-
-        assert_eq!(
-            sub_member.member(&subset, &ord).unwrap(),
-            warpspec_value::member(
-                &sub_member.to_value(&interner, budget).unwrap(),
-                &subset.to_value(&interner, budget).unwrap(),
-                budget
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            fcn_member.member(&fset, &ord).unwrap(),
-            warpspec_value::member(
-                &fcn_member.to_value(&interner, budget).unwrap(),
-                &fset.to_value(&interner, budget).unwrap(),
-                budget
-            )
-            .unwrap()
-        );
-
-        // Untyped vs typed model value comparison agrees with warpspec-value.
-        let untyped = CV::Model("m1".into());
-        let typed = CV::Model("a_1".into());
-        let int1 = CV::Int(1);
-        assert!(
-            !warpspec_value::eq(
-                &untyped.to_value(&interner, budget).unwrap(),
-                &int1.to_value(&interner, budget).unwrap(),
-                budget
-            )
-            .unwrap()
-        );
-        assert!(
-            warpspec_value::eq(
-                &typed.to_value(&interner, budget).unwrap(),
-                &int1.to_value(&interner, budget).unwrap(),
-                budget
-            )
-            .is_err()
-        );
-        assert!(eq_stops(&typed, &int1, &ord).unwrap());
-        assert!(!eq_stops(&untyped, &int1, &ord).unwrap());
+        assert_eq!(crate::layout::value(&function).to_tla(), r#"("0" :> 1)"#);
+        let set = Value::stage_set(vec![Value::string("a".into()), Value::string("z".into())]);
+        assert_eq!(set.to_string(), r#"{"z", "a"}"#);
     }
 
     #[test]
@@ -3083,7 +2636,7 @@ mod tests {
         assert!(set_empty.record);
         assert!(set_empty.tuple);
 
-        let nonseq_intv = FcnDomain::of_repr(&[CV::Int(2), CV::Int(3)], FcnRepr::IntervalFcn);
+        let nonseq_intv = FcnDomain::of_repr(&[Value::Int(2), Value::Int(3)], FcnRepr::IntervalFcn);
         assert!(!nonseq_intv.record);
         assert!(!nonseq_intv.tuple);
         assert!(nonseq_intv.ints);
@@ -3092,10 +2645,10 @@ mod tests {
     #[test]
     fn record_equals_checks_to_rcd_directionally() {
         let ord = TlcOrder::default();
-        let rec = CV::rec(vec![("a".into(), CV::Int(0))]);
-        let tup2 = CV::Tup(vec![CV::Int(0), CV::Int(1)]);
-        let empty = CV::Tup(vec![]);
-        let a = CV::Str("a".into());
+        let rec = Value::stage_rec(vec![("a".into(), Value::Int(0))]);
+        let tup2 = Value::tuple_entries(vec![Value::Int(0), Value::Int(1)]);
+        let empty = Value::tuple_entries(vec![]);
+        let a = Value::string("a".into());
 
         // RecordValue.equals calls rhs.toRcd() before checking lengths
         assert!(eq_stops(&rec, &tup2, &ord).unwrap());
@@ -3114,10 +2667,10 @@ mod tests {
             FcnRepr::Record
         ));
 
-        let rec_set = CV::Sym(Box::new(Sym::RecSet(vec![(
-            "a".into(),
-            CV::set(vec![CV::Int(0)]),
-        )])));
+        let rec_set = Value::lazy_set(Lazy::RecSet(vec![(
+            warpspec_value::Atom::staged("a"),
+            Value::stage_set(vec![Value::Int(0)]),
+        )]));
         assert!(!empty.member(&rec_set, &ord).unwrap());
         assert!(tup2.member(&rec_set, &ord).is_err());
     }
@@ -3126,14 +2679,17 @@ mod tests {
     /// for a singleton codomain and none for an empty one (TLC 2026.11.28)
     #[test]
     fn seq_is_never_empty() {
-        let sym = |s: Sym| CV::Sym(Box::new(s));
-        let seq = |xs: Vec<CV>| sym(Sym::Seq(CV::set(xs)));
+        let sym = |s: Lazy| Value::lazy_set(s);
+        let seq = |xs: Vec<Value>| sym(Lazy::Seq(Value::stage_set(xs)));
         assert_eq!(seq(vec![]).tlc_is_empty(), Ok(false));
-        let onto = |d: CV, r: Vec<CV>| sym(Sym::FuncSet(d, CV::set(r)));
-        assert_eq!(onto(seq(vec![]), vec![CV::Int(0)]).tlc_size(), Ok(1));
-        assert_eq!(onto(seq(vec![CV::Int(1)]), vec![]).tlc_size(), Ok(0));
-        assert_eq!(onto(seq(vec![CV::Int(1)]), vec![]).tlc_is_empty(), Ok(true));
+        let onto = |d: Value, r: Vec<Value>| sym(Lazy::FunSet(d, Value::stage_set(r)));
+        assert_eq!(onto(seq(vec![]), vec![Value::Int(0)]).tlc_size(), Ok(1));
+        assert_eq!(onto(seq(vec![Value::Int(1)]), vec![]).tlc_size(), Ok(0));
+        assert_eq!(
+            onto(seq(vec![Value::Int(1)]), vec![]).tlc_is_empty(),
+            Ok(true)
+        );
         // AnySet leaves isEmpty to UserObj, which fails
-        assert!(sym(Sym::Any).tlc_is_empty().is_err());
+        assert!(sym(Lazy::Any).tlc_is_empty().is_err());
     }
 }

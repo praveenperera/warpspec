@@ -32,20 +32,21 @@
 //! warpspec reports as TLC does; on a state the search met, and for one that prints as TLC
 //! explores, warpspec does not reproduce it, and says so
 
+use crate::univ::Staged;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
 use std::rc::Rc;
 
-use serde_json::Value;
+use serde_json::Value as JsonValue;
 use warpspec_syntax::lower::{Ast, Module};
 use warpspec_syntax::resolved::Level;
 
 use crate::alias::{FirstStop, const_bool, first_stop, parse_value};
 use crate::cfg::Base;
-use crate::cv::CV;
 use crate::rt;
 use crate::stage::{Cx, Gen, Kind, Over, V};
+use crate::univ::Value;
 
 /// One `_POSSIBLE` predicate, as the cfg names it
 pub struct Pred<'a> {
@@ -78,7 +79,7 @@ pub fn preds<'a>(
                 .defs
                 .get(op)
                 .ok_or_else(|| format!("_POSSIBLE {name}: no operator {op} is defined"))?;
-            crate::cv::Record::check_name(name).map_err(|m| m.to_string())?;
+            crate::univ::Record::check_name(name).map_err(|m| m.to_string())?;
             Ok(Pred {
                 name: name.clone(),
                 location: location(modules, op).unwrap_or_else(|| op.to_string()),
@@ -349,27 +350,27 @@ pub fn count(
     };
     for line in std::io::BufReader::new(file).lines() {
         let line = line.map_err(|e| format!("read the witness log: {e}"))?;
-        let v: Value =
+        let v: JsonValue =
             serde_json::from_str(&line).map_err(|e| format!("the witness log: {e}: {line}"))?;
-        if let Some(why) = v.get("inexact").and_then(Value::as_str) {
+        if let Some(why) = v.get("inexact").and_then(JsonValue::as_str) {
             return Err(why.into());
         }
-        if let Some(why) = v.get("init_violated").and_then(Value::as_str) {
+        if let Some(why) = v.get("init_violated").and_then(JsonValue::as_str) {
             return at_init_stop(g, cfg, preds, workers, why, true);
         }
-        if let Some(why) = v.get("init_unplaced").and_then(Value::as_str) {
+        if let Some(why) = v.get("init_unplaced").and_then(JsonValue::as_str) {
             return at_init_stop(g, cfg, preds, workers, why, false);
         }
         if let Some(s) = v.get("s") {
             states.push(State::parse(g, s, models)?);
-        } else if v.get("i").is_some_and(Value::is_u64) {
+        } else if v.get("i").is_some_and(JsonValue::is_u64) {
             // the search starts from it; Init's copies are counted from Init itself
         } else if let Some([a, b, m]) = v
             .get("e")
-            .and_then(Value::as_array)
-            .and_then(|e| <&[Value; 3]>::try_from(e.as_slice()).ok())
+            .and_then(JsonValue::as_array)
+            .and_then(|e| <&[JsonValue; 3]>::try_from(e.as_slice()).ok())
         {
-            let ix = |x: &Value| {
+            let ix = |x: &JsonValue| {
                 x.as_u64()
                     .map(|i| i as usize)
                     .ok_or("a witness log edge is not [from, to, copies]")
@@ -615,7 +616,7 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
                     ..Default::default()
                 };
                 match g.ev(&mut cx, &None, &Ast::Ident(c.clone())) {
-                    Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() && cx.failed.is_none() => {
+                    Ok(V::C(Value::Bool(x))) if cx.checks.is_empty() && cx.failed.is_none() => {
                         if !x {
                             kept = false;
                             break;
@@ -639,9 +640,9 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
     Ok(out)
 }
 
-/// `_Possible!_Counts`: each predicate TLC evaluated and its count. `CV::rec` keeps a
+/// `_Possible!_Counts`: each predicate TLC evaluated and its count. `Value::stage_rec` keeps a
 /// record's fields sorted, so `printed` gives the text TLC prints for it
-pub fn record(preds: &[Pred], counts: &Counts) -> CV {
+pub fn record(preds: &[Pred], counts: &Counts) -> Value {
     as_record(fields(preds, |p| counts.total(p)))
 }
 
@@ -649,7 +650,7 @@ pub fn record(preds: &[Pred], counts: &Counts) -> CV {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Witnessed {
     /// `_Possible!_Counts`
-    pub counts: CV,
+    pub counts: Value,
     /// `_POSSIBLE`'s register on each worker
     pub registers: Registers,
 }
@@ -668,10 +669,10 @@ impl Witnessed {
 pub struct Registers {
     /// The register of TLC's first worker, which took every step in the schedule warpspec
     /// reports, as one TLC run with several workers may
-    pub explorer: CV,
+    pub explorer: Value,
     /// The register of each other worker, which only Init's states, on TLC's main thread,
     /// wrote; None when they evaluated no predicate, which leaves it unset
-    pub idle: Option<CV>,
+    pub idle: Option<Value>,
 }
 
 /// The registers TLC's workers hold when its first worker took every step
@@ -684,10 +685,10 @@ pub fn registers(preds: &[Pred], counts: &Counts) -> Registers {
 }
 
 /// The register `_Track` builds from `fields`: `<<>>` until one is added
-fn as_record(fields: Vec<(String, CV)>) -> CV {
+fn as_record(fields: Vec<(String, Value)>) -> Value {
     match fields {
-        f if f.is_empty() => CV::Tup(Vec::new()),
-        f => CV::rec(f),
+        f if f.is_empty() => Value::tuple_entries(Vec::new()),
+        f => Value::stage_rec(f),
     }
 }
 
@@ -701,13 +702,13 @@ pub fn printed(preds: &[Pred], counts: &Counts, rank: impl Fn(&str) -> Option<us
     // a name TLC interned while it read the spec has a rank, and one it did not follows
     f.sort_by_key(|(n, _)| rank(n).unwrap_or(usize::MAX));
     crate::const_eval::to_tlc_string(
-        &crate::cv::Record::in_order(f, crate::cv::RecordMode::Compile)
+        &crate::univ::Record::in_order(f, crate::univ::RecordMode::Compile)
             .expect("checked predicate names"),
     )
 }
 
 /// Each predicate `count` gives a count for, with it
-fn fields(preds: &[Pred], count: impl Fn(usize) -> Option<u64>) -> Vec<(String, CV)> {
+fn fields(preds: &[Pred], count: impl Fn(usize) -> Option<u64>) -> Vec<(String, Value)> {
     preds
         .iter()
         .enumerate()
@@ -715,7 +716,7 @@ fn fields(preds: &[Pred], count: impl Fn(usize) -> Option<u64>) -> Vec<(String, 
             count(i).map(|c| {
                 (
                     p.name.clone(),
-                    CV::Int(i64::try_from(c).unwrap_or(i64::MAX)),
+                    Value::Int(i64::try_from(c).unwrap_or(i64::MAX)),
                 )
             })
         })
@@ -727,12 +728,12 @@ struct State {
     /// Its variables and any that cannot be read as the model holds them
     over: Rc<Over>,
     /// Its unreadable variables, shared when this state is the primed target of an action
-    unreadable_next: Rc<BTreeMap<String, crate::cv::Fault>>,
+    unreadable_next: Rc<BTreeMap<String, crate::univ::Fault>>,
     held: Option<Vec<Option<bool>>>,
 }
 
 impl State {
-    fn parse(g: &Gen, s: &Value, models: &HashSet<String>) -> Result<Self, String> {
+    fn parse(g: &Gen, s: &JsonValue, models: &HashSet<String>) -> Result<Self, String> {
         let s = s
             .as_object()
             .ok_or("a witness log state is not an object")?;
@@ -740,7 +741,7 @@ impl State {
         for v in &g.vars {
             let text = s
                 .get(v)
-                .and_then(Value::as_str)
+                .and_then(JsonValue::as_str)
                 .ok_or_else(|| format!("a witness log state gives no TLA+ text for {v}"))?;
             let cv = parse_value(text, models).map_err(|m| format!("{v}: {m}"))?;
             cvs.insert(v.clone(), cv);
@@ -748,7 +749,7 @@ impl State {
         // read as the model read it, its sets held as TLC holds them; a predicate refuses
         // where it reads a variable whose places the model's reps do not follow
         let mut over = g.read_printed_state(&cvs);
-        let unreadable: BTreeMap<String, crate::cv::Fault> = std::mem::take(&mut over.unreadable)
+        let unreadable: BTreeMap<String, crate::univ::Fault> = std::mem::take(&mut over.unreadable)
             .into_iter()
             .map(|(v, m)| (v.clone(), format!("a witness log state's {v}: {m}").into()))
             .collect();
@@ -811,7 +812,7 @@ fn holds(
     pred: &Pred,
     cur: &Rc<Over>,
     next: &BTreeMap<String, V>,
-    unreadable_next: &Rc<BTreeMap<String, crate::cv::Fault>>,
+    unreadable_next: &Rc<BTreeMap<String, crate::univ::Fault>>,
 ) -> Result<bool, Uncounted> {
     let fails = |why: &str| {
         Uncounted::Stops(Stop {
@@ -842,7 +843,7 @@ fn holds(
         }
         None => {}
     }
-    let v = v.map_err(|m| match crate::cv::eval_message(&m) {
+    let v = v.map_err(|m| match crate::univ::eval_message(&m) {
         Some(m) => fails(m),
         None => unknown(m.message()),
     })?;
@@ -869,7 +870,7 @@ fn holds(
         }
     }
     match v {
-        V::C(CV::Bool(b)) => Ok(b),
+        V::C(Value::Bool(b)) => Ok(b),
         V::C(c) => Err(fails(&format!(
             "it is {}, not a Boolean",
             crate::const_eval::to_tlc_string(&c)

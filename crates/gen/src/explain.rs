@@ -17,11 +17,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use color_eyre::eyre::{Result, bail, eyre};
-use serde_json::{Value, json};
+use serde_json::{Value as JsonValue, json};
 
 use crate::alias::{FirstStop, const_bool, first_stop, model_values, parse_value};
-use crate::cv::{CV, EvalErrorKind};
 use crate::stage::{Cx, Gen, Kind, Over, Raise, V};
+use crate::univ::{EvalErrorKind, Value};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 use warpspec_trace::gen_meta::IntError;
@@ -114,7 +114,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             og
         })
         .collect();
-    let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    let req: JsonValue = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     // TLC's error comes after its startup: a definition keeps the value it had then, and the
     // registers hold what the ASSUMEs set, replayed from the run's I/O record
     // (`req["assumed_io"]`), which performs nothing again
@@ -296,7 +296,7 @@ fn from_err(m: Fault) -> Found {
     {
         return Found::Integer(error);
     }
-    match crate::cv::eval_message(&m) {
+    match crate::univ::eval_message(&m) {
         Some(msg) => Found::Error {
             message: msg.to_string(),
             kind: m.class().eval_error_kind().expect("TLC fault"),
@@ -529,8 +529,8 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
         // TLC expects a Boolean, and a value that is none is its error
         match g.expect_bool(cx, v).map_err(from_err)? {
             // TLC evaluates the next only where this one holds
-            V::C(CV::Bool(true)) => {}
-            V::C(CV::Bool(false)) => return Ok(false),
+            V::C(Value::Bool(true)) => {}
+            V::C(Value::Bool(false)) => return Ok(false),
             v => {
                 return Err(Found::Refused(format!(
                     "{what} is not a constant boolean here: {v:?}"

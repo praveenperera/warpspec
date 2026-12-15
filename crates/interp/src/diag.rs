@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::check::{Trace, show_state};
 use crate::error::{Fault, R};
-use crate::fp64::ValueFp64;
 use crate::load::Program;
 use crate::value::{Budget, Value};
+use warpspec_value::tlc_ext::ValueFp64;
 
 /// How `--dump-dot` / `--dump-states` writes explored states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +136,7 @@ fn base_action(name: &str) -> &str {
 
 /// Computes a 64-bit TLC-style fingerprint for a state (used as DOT node IDs).
 pub(crate) fn state_fp(prog: &Program, state: &[Value], budget: Budget<'_>) -> R<i64> {
-    let fp64 = ValueFp64::new(usize::from(prog.fp.unwrap_or(0)));
+    let fp64 = ValueFp64::new(usize::from(prog.fp.unwrap_or(0)))?;
     let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
     for (name, val) in prog.vars.iter().zip(state.iter()) {
         let vfp = match fp64.fingerprint(val, budget) {

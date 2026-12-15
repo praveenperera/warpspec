@@ -8,7 +8,8 @@
 
 use super::nested::NestedReps;
 use super::{Gen, ScalarKind, V, VarSetRep};
-use crate::cv::{CV, R};
+use crate::univ::Staged;
+use crate::univ::{R, Value};
 use std::collections::{BTreeMap, HashSet};
 use warpspec_trace::gen_meta::{PlaceKey, Places, ScalarBase, SetForm, StoredSets, VarSets};
 
@@ -64,12 +65,12 @@ fn places(reps: &NestedReps) -> Places {
 
 /// The record's key for the place at `k`: a scalar as itself, any other value as the TLA+
 /// text a state prints it as, which reads back as the same value
-fn place_key(k: &CV) -> PlaceKey {
+fn place_key(k: &Value) -> PlaceKey {
     match k {
-        CV::Int(i) => PlaceKey::Int(*i),
-        CV::Str(s) => PlaceKey::Str(s.clone()),
-        CV::Bool(b) => PlaceKey::Bool(*b),
-        CV::Model(m) => PlaceKey::Model(m.clone()),
+        Value::Int(i) => PlaceKey::Int(*i),
+        Value::Str(s) => PlaceKey::Str(s.to_string()),
+        Value::Bool(b) => PlaceKey::Bool(*b),
+        Value::Model(m) => PlaceKey::Model(m.to_string()),
         k => PlaceKey::Value(crate::layout::value(k).to_tla()),
     }
 }
@@ -86,10 +87,10 @@ fn nested_reps(p: &Places, models: &HashSet<String>) -> NestedReps {
                 .iter()
                 .map(|(k, r)| {
                     let k = match k {
-                        PlaceKey::Int(i) => CV::Int(*i),
-                        PlaceKey::Str(s) => CV::Str(s.clone()),
-                        PlaceKey::Bool(b) => CV::Bool(*b),
-                        PlaceKey::Model(m) => CV::Model(m.clone()),
+                        PlaceKey::Int(i) => Value::Int(*i),
+                        PlaceKey::Str(s) => Value::string(s.clone()),
+                        PlaceKey::Bool(b) => Value::Bool(*b),
+                        PlaceKey::Model(m) => Value::model(m.clone()),
                         PlaceKey::Value(text) => crate::alias::parse_value(text, models).ok()?,
                     };
                     Some((k, nested_reps(r, models)))
@@ -143,7 +144,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// State variable `var`'s value `cv`, as a printed state gives it, read as the model
     /// reads the variable: its sets tagged with how TLC holds them
-    pub(crate) fn read_printed(&self, var: &str, cv: CV) -> R<V> {
+    pub(crate) fn read_printed(&self, var: &str, cv: Value) -> R<V> {
         let x = self.tag_state_set(var, V::C(cv));
         self.tag_nested_sets(var, x)
     }
@@ -153,7 +154,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// evaluation refuses only where it does
     pub(crate) fn read_printed_state<'s>(
         &self,
-        state: impl IntoIterator<Item = (&'s String, &'s CV)>,
+        state: impl IntoIterator<Item = (&'s String, &'s Value)>,
     ) -> Over {
         let mut out = Over::default();
         for (var, cv) in state {
@@ -176,7 +177,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 #[derive(Clone, Debug, Default)]
 pub struct Over {
     pub vals: BTreeMap<String, V>,
-    pub unreadable: BTreeMap<String, crate::cv::Fault>,
+    pub unreadable: BTreeMap<String, crate::univ::Fault>,
 }
 
 impl Over {
@@ -196,8 +197,11 @@ mod tests {
     #[test]
     fn places_read_back_as_the_reps_they_record() {
         let reps = NestedReps::Keys(vec![
-            (CV::Int(2), NestedReps::Set(VarSetRep::Interval)),
-            (CV::Str("a".into()), NestedReps::Set(VarSetRep::Subset)),
+            (Value::Int(2), NestedReps::Set(VarSetRep::Interval)),
+            (
+                Value::string("a".into()),
+                NestedReps::Set(VarSetRep::Subset),
+            ),
         ]);
         let recorded = places(&reps);
         assert_eq!(
@@ -210,7 +214,7 @@ mod tests {
         assert!(nested_reps(&recorded, &HashSet::new()).reads_as(&reps));
         // a place keyed by a set is carried as its text, which reads back as the set
         let keyed = NestedReps::Keys(vec![(
-            CV::Set(vec![CV::Int(1)]),
+            Value::set_entries(vec![Value::Int(1)]),
             NestedReps::Set(VarSetRep::Subset),
         )]);
         let recorded = places(&keyed);
@@ -224,7 +228,9 @@ mod tests {
         assert!(nested_reps(&recorded, &HashSet::new()).reads_as(&keyed));
         // one constant lazy set is not carried, and reads as unknown
         assert_eq!(
-            set_form(&VarSetRep::ConstLazy(Box::new(V::C(CV::Set(vec![]))))),
+            set_form(&VarSetRep::ConstLazy(Box::new(V::C(Value::set_entries(
+                vec![]
+            ))))),
             SetForm::Unknown
         );
     }

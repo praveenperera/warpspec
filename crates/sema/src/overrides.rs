@@ -544,9 +544,6 @@ pub fn replace_string(id: JavaOverride, r: &str, s: &str, t: &str) -> Option<Str
     }
 }
 
-/// Internal application of a string callback with the original body as its last argument
-pub const STRING_CALLBACK: &str = "!java-string-callback";
-
 /// Preserves the source body for the cases where Java returns null
 pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
     use std::rc::Rc;
@@ -567,7 +564,7 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
                 name: d.name.clone(),
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
-                body: Ast::Apply(STRING_CALLBACK.into(), args),
+                body: Ast::Intrinsic(warpspec_syntax::lower::Intrinsic::StringCallback, args),
                 in_recursive: d.in_recursive,
                 instance: d.instance,
                 origin: d.origin.clone(),

@@ -1,9 +1,9 @@
 //! Resolve TLC actions before staging any successor branches
 
-use crate::cv::{CV, Fault, R};
 use crate::level::{DeclaredLevels, Level, Levels};
 use crate::stage::{Act, ActionMember, Bind, Cx, Env, Gen, V, bind, lookup_scoped};
 use crate::startup::{StartupBinding, StartupScope};
+use crate::univ::{Fault, R, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -19,7 +19,7 @@ struct Host<'g, 'a> {
 
 #[derive(Clone)]
 enum Argument<'a> {
-    Value(CV),
+    Value(Value),
     Member(Rc<[ActionMember]>, usize),
     Operator(Bind<'a>, String),
 }
@@ -34,6 +34,7 @@ impl<'a> Argument<'a> {
     }
     fn display(&self) -> String {
         match self {
+            Self::Value(Value::Str(s)) => format!("\"{s}\""),
             Self::Value(v) => v.to_string(),
             Self::Member(..) => unreachable!("domain member used as a call argument"),
             Self::Operator(_, n) => format!("<Operator {n}>"),
@@ -87,7 +88,7 @@ impl<'a> Host<'_, 'a> {
         g.promote_unconditional_fn_norms(&cx);
         Ok(value)
     }
-    fn value(&self, a: &'a Ast, env: &Env<'a>) -> Result<CV> {
+    fn value(&self, a: &'a Ast, env: &Env<'a>) -> Result<Value> {
         self.evaluate(|p, cx| {
             let v = p.ev(cx, env, a)?;
             p.const_cv(&v)

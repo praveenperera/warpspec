@@ -25,20 +25,21 @@
 //! What the stager cannot fold, or a `_format` Java rejects, is no TLC trace: such a state
 //! prints its variables, and the check reports why
 
+use crate::univ::Staged;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value as JsonValue, json};
 use warpspec_sema::evaluation::DefinitionSlot;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
 
-use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
     Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
 };
+use crate::univ::{Lazy, R, Value, eval_error};
 
 /// The ALIAS's error where a check TLC raises fails evaluating it
 const ALIAS_CHECK_FAILS: &str =
@@ -93,7 +94,7 @@ pub enum Aliased {
     /// TLC's evaluation error, which prints the state's variables and the message
     EvalError(String),
     /// A value that is no record, which prints the state's variables
-    NotRecord(CV),
+    NotRecord(Value),
     /// A state the stager cannot fold the ALIAS on, which TLC would evaluate, or whose
     /// `_format` cannot print it; it prints the state's variables, and the check reports why
     Refused(String),
@@ -159,7 +160,7 @@ fn order(v: Val, h: &Hint) -> Val {
 }
 
 /// A value with the field order of the record constructors that built it, which TLC prints,
-/// where a [`CV`]'s record fields are sorted
+/// where a [`Value`]'s record fields are sorted
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Shaped {
     /// A record constructor's fields, in the order written
@@ -168,7 +169,7 @@ pub(crate) enum Shaped {
     Tup(Vec<Shaped>),
     /// Any other value, with what is known of its records' order
     Val {
-        value: CV,
+        value: Value,
         hint: Hint,
         /// Built by a function constructor over a domain that is no interval, which TLC
         /// holds as a function even when the domain is empty, where `<<>>` and a function
@@ -178,7 +179,7 @@ pub(crate) enum Shaped {
 }
 
 impl Shaped {
-    fn plain(value: CV) -> Self {
+    fn plain(value: Value) -> Self {
         Shaped::Val {
             value,
             hint: Hint::None,
@@ -196,10 +197,12 @@ impl Shaped {
         }
     }
 
-    fn cv(&self) -> CV {
+    fn cv(&self) -> Value {
         match self {
-            Shaped::Rec(fs) => CV::rec(fs.iter().map(|(n, v)| (n.clone(), v.cv())).collect()),
-            Shaped::Tup(xs) => CV::Tup(xs.iter().map(Shaped::cv).collect()),
+            Shaped::Rec(fs) => {
+                Value::stage_rec(fs.iter().map(|(n, v)| (n.clone(), v.cv())).collect())
+            }
+            Shaped::Tup(xs) => Value::tuple_entries(xs.iter().map(Shaped::cv).collect()),
             Shaped::Val { value, .. } => value.clone(),
         }
     }
@@ -218,12 +221,12 @@ impl Shaped {
             Shaped::Rec(fs) => Some(fs.into_iter().map(|(n, v)| (n, v.val())).collect()),
             Shaped::Tup(_) => None,
             Shaped::Val {
-                value: CV::Tup(xs),
+                value: Value::Seq(xs, _),
                 fun: true,
                 ..
             } if xs.is_empty() => Some(Vec::new()),
             v @ Shaped::Val {
-                value: CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+                value: Value::Rec(_, _) | Value::Fun(_, _),
                 ..
             } => match v.val() {
                 Val::Rec(fs) => Some(fs),
@@ -331,8 +334,8 @@ impl<'a> Alias<'a> {
     pub fn eval(
         &self,
         g: &Gen<'a>,
-        cur: &BTreeMap<String, CV>,
-        next: &BTreeMap<String, CV>,
+        cur: &BTreeMap<String, Value>,
+        next: &BTreeMap<String, Value>,
         levels: StepLevel,
     ) -> R<Aliased> {
         if let Some(op) = &self.undefined {
@@ -379,7 +382,7 @@ impl<'a> Alias<'a> {
         let v = match v {
             Ok(v) => v,
             Err(m) => {
-                return match crate::cv::eval_message(&m) {
+                return match crate::univ::eval_message(&m) {
                     Some(m) => Ok(Aliased::EvalError(m.to_string())),
                     None => Err(self.refusal(m.message()).into()),
                 };
@@ -422,11 +425,11 @@ impl<'a> Alias<'a> {
     pub fn step(
         &self,
         g: &Gen<'a>,
-        cur: &BTreeMap<String, CV>,
-        next: &BTreeMap<String, CV>,
+        cur: &BTreeMap<String, Value>,
+        next: &BTreeMap<String, Value>,
         levels: StepLevel,
-        state: &[(String, CV)],
-    ) -> Value {
+        state: &[(String, Value)],
+    ) -> JsonValue {
         let aliased = self
             .eval(g, cur, next, levels)
             .unwrap_or_else(|m| Aliased::Refused(m.message().to_owned()));
@@ -535,7 +538,7 @@ fn shaped<'a>(
 ) -> R<Shaped> {
     // `e`'s value, reusing the values `known` holds for the parts this call has already
     // evaluated, so an effectful condition or argument runs once
-    let leaf_after = |cx: &mut Cx, known: Vec<(&'a Ast, V)>| -> R<CV> {
+    let leaf_after = |cx: &mut Cx, known: Vec<(&'a Ast, V)>| -> R<Value> {
         fold(g.with_known(known, || g.ev(cx, env, e))?).ok_or_else(|| {
             "its value depends on more than the state's variables and their successors".into()
         })
@@ -549,7 +552,7 @@ fn shaped<'a>(
         Ast::Record(fs) => {
             let mut out = Vec::new();
             for (n, x) in fs {
-                crate::cv::Record::check_name(n)?;
+                crate::univ::Record::check_name(n)?;
                 out.push((n.clone(), shaped(g, cx, env, x, d, in_startup)?));
             }
             Ok(Shaped::Rec(out))
@@ -575,8 +578,8 @@ fn shaped<'a>(
             }
         }
         Ast::If(c, a, b) => match g.ev(cx, env, c)? {
-            V::C(CV::Bool(true)) => shaped(g, cx, env, a, d, in_startup),
-            V::C(CV::Bool(false)) => shaped(g, cx, env, b, d, in_startup),
+            V::C(Value::Bool(true)) => shaped(g, cx, env, a, d, in_startup),
+            V::C(Value::Bool(false)) => shaped(g, cx, env, b, d, in_startup),
             cv => leaf_after(cx, vec![(&**c, cv)]).map(Shaped::plain),
         },
         // TLC takes the first arm whose condition holds
@@ -584,8 +587,8 @@ fn shaped<'a>(
             let mut known = Vec::new();
             for (c, x) in arms {
                 match g.ev(cx, env, c)? {
-                    V::C(CV::Bool(true)) => return shaped(g, cx, env, x, d, in_startup),
-                    V::C(CV::Bool(false)) => known.push((c, V::C(CV::Bool(false)))),
+                    V::C(Value::Bool(true)) => return shaped(g, cx, env, x, d, in_startup),
+                    V::C(Value::Bool(false)) => known.push((c, V::C(Value::Bool(false)))),
                     cv => {
                         known.push((c, cv));
                         return leaf_after(cx, known).map(Shaped::plain);
@@ -647,7 +650,7 @@ fn shaped<'a>(
         // TLC's own message, where the stager raises a check
         Ast::Apply(n, args) if n == "Assert" && args.len() == 2 && lookup(env, n).is_none() => {
             match g.ev(cx, env, &args[0])? {
-                V::C(CV::Bool(false)) => {
+                V::C(Value::Bool(false)) => {
                     let out = fold(g.ev(cx, env, &args[1])?)
                         .map_or_else(String::new, |m| value(&m).to_tla());
                     Err(eval_error(format!(
@@ -843,23 +846,23 @@ fn global_body<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
 }
 
 /// `v` as a constant, when every part of it is one
-pub fn fold(v: V) -> Option<CV> {
+pub fn fold(v: V) -> Option<Value> {
     Some(match v {
         V::C(c) => c,
-        V::Rec(fs) => CV::try_rec(
+        V::Rec(fs) => Value::try_rec(
             fs.into_iter()
                 .map(|(k, v)| Some((k, fold(v)?)))
                 .collect::<Option<_>>()?,
         )
         .ok()?,
-        V::Fun(kv) => CV::fun(
+        V::Fun(kv) => Value::stage_fun(
             kv.into_iter()
                 .map(|(k, v)| Some((k, fold(v)?)))
                 .collect::<Option<_>>()?,
         ),
-        V::Tup(xs) => CV::Tup(xs.into_iter().map(fold).collect::<Option<_>>()?),
-        V::Elems(xs) => CV::set(xs.into_iter().map(fold).collect::<Option<_>>()?),
-        V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
+        V::Tup(xs) => Value::tuple_entries(xs.into_iter().map(fold).collect::<Option<_>>()?),
+        V::Elems(xs) => Value::stage_set(xs.into_iter().map(fold).collect::<Option<_>>()?),
+        V::Map { keys, .. } if keys.is_empty() => Value::tuple_entries(vec![]),
         // a set read from a state variable is its members, as the trace prints it
         V::X(sx) => match *sx {
             SetX::Tagged { set, .. } => fold(*set)?,
@@ -872,15 +875,15 @@ pub fn fold(v: V) -> Option<CV> {
 /// One state as TLC prints it through the ALIAS, and as the trace's JSON `tla` and `vars`
 pub struct Printed {
     pub text: String,
-    pub tla: Value,
-    pub vars: Value,
+    pub tla: JsonValue,
+    pub vars: JsonValue,
 }
 
 /// `a` printed as TLC prints it, `state` being the state's variables in declaration order.
 /// The text is what TLC prints before the newline that ends a state: a line per field, or
 /// whatever a `_format` writes; a `_format` that is no string, or that Java rejects, is an
 /// error
-pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
+pub fn print(a: &Aliased, state: &[(String, Value)]) -> R<Printed> {
     let raw =
         || -> Vec<(String, Val)> { state.iter().map(|(n, v)| (n.clone(), value(v))).collect() };
     let (fields, format) = match a {
@@ -924,8 +927,8 @@ pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
             .collect(),
         None => fields.clone(),
     };
-    let object = |f: &dyn Fn(&Val) -> Value| {
-        Value::Object(
+    let object = |f: &dyn Fn(&Val) -> JsonValue| {
+        JsonValue::Object(
             kept.iter()
                 .map(|(n, v)| (n.clone(), f(v)))
                 .collect::<BTreeMap<_, _>>()
@@ -1064,7 +1067,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
 /// it stores that the model's generation wrote, says, so an evaluation over a printed state,
 /// which lists every set, reads it as the model did. A request without one comes from a check
 /// no generation settled, whose printed sets are read as listed
-pub fn hold_stored_sets(g: &Gen, req: &Value) -> color_eyre::Result<()> {
+pub fn hold_stored_sets(g: &Gen, req: &JsonValue) -> color_eyre::Result<()> {
     if let Some(sets) = req.get("stored_sets").filter(|s| !s.is_null()) {
         let sets: warpspec_trace::gen_meta::StoredSets = serde_json::from_value(sets.clone())
             .map_err(|e| color_eyre::eyre::eyre!("the request's stored_sets: {e}"))?;
@@ -1076,14 +1079,14 @@ pub fn hold_stored_sets(g: &Gen, req: &Value) -> color_eyre::Result<()> {
 /// The model values the cfg gives the constants, which a trace prints by name; a model value
 /// may be named as a set is, such as `Nat`
 pub fn model_values(g: &Gen) -> HashSet<String> {
-    fn walk(c: &CV, out: &mut HashSet<String>) {
+    fn walk(c: &Value, out: &mut HashSet<String>) {
         match c {
-            CV::Model(m) => {
-                out.insert(m.clone());
+            Value::Model(m) => {
+                out.insert(m.to_string());
             }
-            CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| walk(x, out)),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().for_each(|(_, x)| walk(x, out)),
-            CV::Fun(kv) => kv.iter().for_each(|(k, x)| {
+            Value::Seq(xs, _) | Value::Set(xs) => xs.iter().for_each(|x| walk(x, out)),
+            Value::Rec(fs, _) => fs.iter().for_each(|(_, x)| walk(x, out)),
+            Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
                 walk(k, out);
                 walk(x, out);
             }),
@@ -1097,13 +1100,17 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
 
 /// A value as a trace prints it (`warpspec_trace::Val::to_tla`), read back as a constant;
 /// `models` are the model values a name reads as before any set it could name
-pub fn parse_value(text: &str, models: &HashSet<String>) -> R<CV> {
-    parse_value_with_bound(text, models, crate::cv::DEFAULT_MAX_SET_SIZE)
+pub fn parse_value(text: &str, models: &HashSet<String>) -> R<Value> {
+    parse_value_with_bound(text, models, crate::univ::DEFAULT_MAX_SET_SIZE)
 }
 
 /// [`parse_value`] keeping integer intervals longer than `value_vec_bound` symbolic
-/// (`Sym::Interval`), matching how the stager represents constant intervals
-pub fn parse_value_with_bound(text: &str, models: &HashSet<String>, value_vec_bound: u64) -> R<CV> {
+/// (`Lazy::Interval`), matching how the stager represents constant intervals
+pub fn parse_value_with_bound(
+    text: &str,
+    models: &HashSet<String>,
+    value_vec_bound: u64,
+) -> R<Value> {
     let mut p = Parser {
         s: text.as_bytes(),
         at: 0,
@@ -1189,7 +1196,7 @@ impl Parser<'_> {
         Ok(self.text[start..self.at].to_string())
     }
 
-    fn value(&mut self) -> R<CV> {
+    fn value(&mut self) -> R<Value> {
         self.ws();
         let Some(&c) = self.s.get(self.at) else {
             return Err(self.err("a value").into());
@@ -1202,7 +1209,7 @@ impl Parser<'_> {
                     xs.push(p.value()?);
                     Ok(())
                 })?;
-                Ok(CV::set(xs))
+                Ok(Value::stage_set(xs))
             }
             b'<' => {
                 self.expect("<<")?;
@@ -1211,7 +1218,7 @@ impl Parser<'_> {
                     xs.push(p.value()?);
                     Ok(())
                 })?;
-                Ok(CV::Tup(xs))
+                Ok(Value::tuple_entries(xs))
             }
             b'[' => {
                 self.at += 1;
@@ -1222,7 +1229,7 @@ impl Parser<'_> {
                     fs.push((n, p.value()?));
                     Ok(())
                 })?;
-                CV::try_rec(fs)
+                Value::try_rec(fs)
             }
             b'(' => {
                 self.at += 1;
@@ -1233,7 +1240,7 @@ impl Parser<'_> {
                     kv.push((k, p.value()?));
                     Ok(())
                 })?;
-                Ok(CV::fun(kv))
+                Ok(Value::stage_fun(kv))
             }
             b'"' => self.string(),
             b'-' | b'0'..=b'9' => {
@@ -1241,11 +1248,11 @@ impl Parser<'_> {
                 if self.eat("..") {
                     let hi = self.int()?;
                     if hi < lo {
-                        return Ok(CV::Set(Vec::new()));
+                        return Ok(Value::set_entries(Vec::new()));
                     }
                     let span = i128::from(hi) - i128::from(lo) + 1;
                     if span > i128::from(self.value_vec_bound) {
-                        Ok(CV::Sym(Box::new(Sym::Interval(lo, hi))))
+                        Ok(Value::lazy_set(Lazy::Interval(lo, hi)))
                     } else if span > i128::from(warpspec_value::LIST_LIMIT) {
                         Err(format!(
                             "cannot read the state value {:?}: the interval {lo}..{hi} has {span} members, more than the {} warpspec lists",
@@ -1253,29 +1260,29 @@ impl Parser<'_> {
                             warpspec_value::LIST_LIMIT
                         ).into())
                     } else {
-                        Ok(CV::Set((lo..=hi).map(CV::Int).collect()))
+                        Ok(Value::set_entries((lo..=hi).map(Value::Int).collect()))
                     }
                 } else {
-                    Ok(CV::Int(lo))
+                    Ok(Value::Int(lo))
                 }
             }
             _ => {
                 let n = self.name()?;
                 Ok(match n.as_str() {
-                    "TRUE" => CV::Bool(true),
-                    "FALSE" => CV::Bool(false),
-                    _ if self.models.contains(&n) => CV::Model(n),
+                    "TRUE" => Value::Bool(true),
+                    "FALSE" => Value::Bool(false),
+                    _ if self.models.contains(&n) => Value::model(n),
                     // a set the trace printed by its description
-                    "Nat" => CV::Sym(Box::new(Sym::Nat)),
-                    "Int" => CV::Sym(Box::new(Sym::Int)),
-                    "STRING" => CV::Sym(Box::new(Sym::Str)),
+                    "Nat" => Value::lazy_set(Lazy::Nat),
+                    "Int" => Value::lazy_set(Lazy::Int),
+                    "STRING" => Value::lazy_set(Lazy::Strings),
                     "Real" | "BOOLEAN" | "SUBSET" | "UNION" | "Seq" => {
                         return Err(format!(
                             "cannot read the state value {:?}: it holds a set printed as its description",
                             self.text
                         ).into());
                     }
-                    _ => CV::Model(n),
+                    _ => Value::model(n),
                 })
             }
         }
@@ -1299,7 +1306,7 @@ impl Parser<'_> {
             .map_err(|_| self.err("an integer").into())
     }
 
-    fn string(&mut self) -> R<CV> {
+    fn string(&mut self) -> R<Value> {
         self.at += 1;
         let mut out = String::new();
         let mut chars = self.text[self.at..].char_indices();
@@ -1307,7 +1314,7 @@ impl Parser<'_> {
             match c {
                 '"' => {
                     self.at += i + 1;
-                    return Ok(CV::Str(out));
+                    return Ok(Value::string(out));
                 }
                 '\\' => out.push(match chars.next().map(|(_, c)| c) {
                     Some('"') => '"',
@@ -1327,33 +1334,36 @@ impl Parser<'_> {
 
 /// Whether a packed trace lost the distinction between a listed set and a SUBSET
 /// expression TLC displays by its base, including inside a tuple, record or function
-pub fn ambiguous_powerset(step: &Value) -> bool {
+pub fn ambiguous_powerset(step: &JsonValue) -> bool {
     use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
 
     // avoid parsing ordinary traces. A listed powerset has a power of two members,
     // each of which is a set, including the empty set
-    fn candidate(v: &Value) -> bool {
+    fn candidate(v: &JsonValue) -> bool {
         match v {
-            Value::Object(fs) => fs.values().any(candidate),
-            Value::Array(xs) => {
+            JsonValue::Object(fs) => fs.values().any(candidate),
+            JsonValue::Array(xs) => {
                 (xs.len() >= 1 << TLC_LISTED_SUBSET_BASE
                     && xs.len().is_power_of_two()
-                    && xs.iter().all(Value::is_array))
+                    && xs.iter().all(JsonValue::is_array))
                     || xs.iter().any(candidate)
             }
             _ => false,
         }
     }
-    fn ambiguous(v: &CV) -> bool {
+    fn ambiguous(v: &Value) -> bool {
         match v {
-            CV::Set(xs) => {
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Set(xs) => {
                 (xs.len() >= 1 << TLC_LISTED_SUBSET_BASE && v.powerset_base().is_some())
                     || xs.iter().any(ambiguous)
             }
-            CV::Tup(xs) => xs.iter().any(ambiguous),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| ambiguous(x)),
-            CV::Fun(fs) => fs.iter().any(|(k, x)| ambiguous(k) || ambiguous(x)),
-            CV::Bool(_) | CV::Int(_) | CV::Model(_) | CV::Str(_) | CV::Sym(_) => false,
+            Value::Seq(xs, _) => xs.iter().any(ambiguous),
+            Value::Rec(fs, _) => fs.iter().any(|(_, x)| ambiguous(x)),
+            Value::Fun(fs, _) => fs.iter().any(|(k, x)| ambiguous(k) || ambiguous(x)),
+            Value::Bool(_) | Value::Int(_) | Value::Model(_) | Value::Str(_) | Value::Lazy(_) => {
+                false
+            }
         }
     }
     step["vars"].as_object().is_some_and(|vars| {
@@ -1406,24 +1416,30 @@ mod tests {
         // a name is the set it names unless the cfg declares a model value of that name
         assert_eq!(
             parse_value("Nat", &none).unwrap(),
-            CV::Sym(Box::new(Sym::Nat))
+            Value::lazy_set(Lazy::Nat)
         );
         let models = HashSet::from(["Nat".to_string(), "BOOLEAN".to_string()]);
         assert_eq!(
             parse_value("<<Nat, BOOLEAN>>", &models).unwrap(),
-            CV::Tup(vec![CV::Model("Nat".into()), CV::Model("BOOLEAN".into())])
+            Value::tuple_entries(vec![
+                Value::model("Nat".into()),
+                Value::model("BOOLEAN".into())
+            ])
         );
         // intervals read back as sets (or symbolic intervals past value_vec_bound),
         // including inside aggregates
         assert_eq!(
             parse_value("1..2", &none).unwrap(),
-            CV::Set(vec![CV::Int(1), CV::Int(2)])
+            Value::set_entries(vec![Value::Int(1), Value::Int(2)])
         );
         assert_eq!(
             parse_value("-2..0", &none).unwrap(),
-            CV::Set(vec![CV::Int(-2), CV::Int(-1), CV::Int(0)])
+            Value::set_entries(vec![Value::Int(-2), Value::Int(-1), Value::Int(0)])
         );
-        assert_eq!(parse_value("2..1", &none).unwrap(), CV::Set(Vec::new()));
+        assert_eq!(
+            parse_value("2..1", &none).unwrap(),
+            Value::set_entries(Vec::new())
+        );
         assert_eq!(
             parse_value("<<1..2, [r |-> -1..0]>>", &none).unwrap(),
             parse_value("<<{1, 2}, [r |-> {-1, 0}]>>", &none).unwrap()
@@ -1438,11 +1454,11 @@ mod tests {
         );
         assert_eq!(
             parse_value_with_bound("1..20", &none, 10).unwrap(),
-            CV::Sym(Box::new(Sym::Interval(1, 20)))
+            Value::lazy_set(Lazy::Interval(1, 20))
         );
         assert_eq!(
             parse_value("0..1000000", &none).unwrap(),
-            CV::Sym(Box::new(Sym::Interval(0, 1_000_000)))
+            Value::lazy_set(Lazy::Interval(0, 1_000_000))
         );
         for bad in [
             "Real",
@@ -1481,7 +1497,7 @@ mod tests {
         };
         assert_eq!(print(&empty, &[]).unwrap().text, "");
 
-        let state = [("x".to_string(), CV::Int(1))];
+        let state = [("x".to_string(), Value::Int(1))];
         let err = Aliased::EvalError("The second argument of \\div is 0.".into());
         let p = print(&err, &state).unwrap();
         assert_eq!(
@@ -1492,7 +1508,7 @@ mod tests {
             p.vars["_ALIASEvalError"],
             "The second argument of \\div is 0."
         );
-        let p = print(&Aliased::NotRecord(CV::Int(7)), &state).unwrap();
+        let p = print(&Aliased::NotRecord(Value::Int(7)), &state).unwrap();
         assert_eq!(p.text, "x = 1\n");
         assert_eq!(p.vars.to_string(), r#"{"x":1}"#);
         let p = print(&Aliased::Refused("why".into()), &state).unwrap();

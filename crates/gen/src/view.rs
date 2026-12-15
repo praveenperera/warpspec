@@ -21,13 +21,13 @@
 
 use std::rc::Rc;
 
-use serde_json::{Value, json};
+use serde_json::{Value as JsonValue, json};
 use warpspec_syntax::lower::{Ast, Def};
 
 use crate::alias::{Aliased, FirstStop, const_bool, first_stop, fold, print};
 use crate::const_eval::to_tlc_string;
-use crate::cv::CV;
 use crate::stage::{Cx, Gen, Over, V};
+use crate::univ::Value;
 
 /// The cfg's VIEW, as `-view` prints a state through it
 pub struct View {
@@ -76,7 +76,7 @@ impl View {
     /// a state whose VIEW fails to evaluate, TLC's error (`kind` "eval_error"), where TLC
     /// stops printing the trace; and for a state it cannot print, why (`kind` "refused"),
     /// which then prints its variables
-    pub fn step(&self, g: &Gen, state: &[(String, CV)]) -> Value {
+    pub fn step(&self, g: &Gen, state: &[(String, Value)]) -> JsonValue {
         let raw = |m: &str| {
             let refused = Aliased::Refused(m.to_string());
             print(&refused, state)
@@ -92,7 +92,7 @@ impl View {
         }
     }
 
-    fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, Unprinted> {
+    fn text(&self, g: &Gen, state: &[(String, Value)]) -> Result<String, Unprinted> {
         // each variable read as the model read it, its sets held as TLC holds them; the VIEW
         // refuses where it reads one whose places the model's reps do not follow
         let over = Rc::new(g.read_printed_state(state.iter().map(|(k, v)| (k, v))));
@@ -107,9 +107,9 @@ impl View {
         };
         match &v {
             // a LET is no operator application, whose value TLC prints as itself; a function
-            // over `1..n` (normalized to CV::Tup) is a TLC function value rather than a
+            // over `1..n` (normalized to Value::Tup) is a TLC function value rather than a
             // TupleValue, so TLC prints it whole on one line too
-            CV::Tup(xs) if xs.len() == self.params && !matches!(body, Ast::Let(..)) => {
+            Value::Seq(xs, _) if xs.len() == self.params && !matches!(body, Ast::Let(..)) => {
                 match p.is_tuple(body, &[], 0) {
                     Some(true) => {
                         let lines = self.lines.as_ref().map_err(|others| {
@@ -140,7 +140,7 @@ impl View {
         }
     }
 
-    fn eval(&self, g: &Gen, over: &Rc<Over>) -> Result<CV, Unprinted> {
+    fn eval(&self, g: &Gen, over: &Rc<Over>) -> Result<Value, Unprinted> {
         let name = &self.name;
         let cannot =
             |why: &str| Unprinted::Refused(format!("-view: VIEW {name} cannot be printed: {why}"));
@@ -164,7 +164,7 @@ impl View {
             }
             None => {}
         }
-        let v = v.map_err(|m| match crate::cv::eval_message(&m) {
+        let v = v.map_err(|m| match crate::univ::eval_message(&m) {
             Some(m) => Unprinted::Fails(m.to_string()),
             None => cannot(m.message()),
         })?;
@@ -259,15 +259,16 @@ fn before<'s>(scope: &'s [Rc<Def>], n: &str) -> Option<(&'s Def, &'s [Rc<Def>])>
 
 /// `v` normalized, as TLC prints it whatever order it built it in: when no record in it has
 /// more than one field, whose order TLC prints as it built the record. None otherwise
-fn normalized(v: &CV) -> Option<String> {
-    fn ordered(v: &CV) -> bool {
+fn normalized(v: &Value) -> Option<String> {
+    fn ordered(v: &Value) -> bool {
         match v {
-            CV::Rec(fs) | CV::ReplayRecord(fs) => {
-                fs.len() > 1 || fs.iter().any(|(_, x)| ordered(x))
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Rec(fs, _) => fs.len() > 1 || fs.iter().any(|(_, x)| ordered(x)),
+            Value::Seq(xs, _) | Value::Set(xs) => xs.iter().any(ordered),
+            Value::Fun(kv, _) => kv.iter().any(|(k, x)| ordered(k) || ordered(x)),
+            Value::Lazy(_) | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
+                false
             }
-            CV::Tup(xs) | CV::Set(xs) => xs.iter().any(ordered),
-            CV::Fun(kv) => kv.iter().any(|(k, x)| ordered(k) || ordered(x)),
-            CV::Sym(_) | CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,
         }
     }
     (!ordered(v)).then(|| to_tlc_string(v))
@@ -428,11 +429,11 @@ impl Printer<'_, '_> {
     /// branches TLC evaluated, a state variable's value prints normalized, and anything else
     /// prints normalized when that is TLC's text whatever order TLC built it in. None where
     /// TLC's text is not known. `scope` holds the LET definitions `body` sees
-    fn printed(&self, body: &Ast, scope: &[Rc<Def>], v: &CV, depth: usize) -> Option<String> {
+    fn printed(&self, body: &Ast, scope: &[Rc<Def>], v: &Value, depth: usize) -> Option<String> {
         if depth > PRINT_DEPTH {
             return normalized(v);
         }
-        let next = |b: &Ast, v: &CV| self.printed(b, scope, v, depth + 1);
+        let next = |b: &Ast, v: &Value| self.printed(b, scope, v, depth + 1);
         match (body, v) {
             (Ast::Ident(n), _) => {
                 // a LET's own definitions shadow the module's, and are read where the
@@ -478,7 +479,7 @@ impl Printer<'_, '_> {
                     None => normalized(v),
                 }
             }
-            (Ast::Record(fs), CV::Rec(vals)) if fs.len() == vals.len() => {
+            (Ast::Record(fs), Value::Rec(vals, _)) if fs.len() == vals.len() => {
                 let fields: Option<Vec<String>> = fs
                     .iter()
                     .map(|(n, e)| {
@@ -488,7 +489,7 @@ impl Printer<'_, '_> {
                     .collect();
                 Some(format!("[{}]", fields?.join(", ")))
             }
-            (Ast::Tuple(es), CV::Tup(xs)) if es.len() == xs.len() => {
+            (Ast::Tuple(es), Value::Seq(xs, _)) if es.len() == xs.len() => {
                 let xs: Option<Vec<String>> = es.iter().zip(xs).map(|(e, x)| next(e, x)).collect();
                 Some(format!("<<{}>>", xs?.join(", ")))
             }
@@ -508,7 +509,7 @@ impl Printer<'_, '_> {
             ..Default::default()
         };
         match self.g.ev(&mut cx, &None, &e) {
-            Ok(V::C(CV::Bool(b)))
+            Ok(V::C(Value::Bool(b)))
                 if cx.failed.is_none()
                     && (cx.checks.iter())
                         .all(|(code, _)| const_bool(code.code()) == Some(true)) =>

@@ -2417,8 +2417,8 @@ Next == x' = x
         ]
     );
 
-    // TLC's Java fails on a string and on values it cannot compare, in words and an order
-    // the interpreter does not reproduce
+    // tuples have a fixed comparison order, while arbitrary functions can compare
+    // a different pair first
     // TLC compares TRUE with 1 here before it meets the duplicate 1s (exit 10)
     for (name, arg) in [
         ("IsInjStr", "\"ab\""),
@@ -2434,7 +2434,14 @@ Next == x' = x
             &Options::default(),
             Limits::default(),
         );
-        assert!(matches!(r, Err(Stop::Unsupported(_))), "{name}: {r:?}");
+        if name == "IsInjMixed" {
+            assert!(
+                matches!(r, Ok(ref report) if matches!(report.verdict, Verdict::Assumption { .. })),
+                "{name}: {r:?}"
+            );
+        } else {
+            assert!(matches!(r, Err(Stop::Unsupported(_))), "{name}: {r:?}");
+        }
     }
 }
 

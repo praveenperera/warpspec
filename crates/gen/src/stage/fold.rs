@@ -21,6 +21,7 @@
 //! `\cup` and `Append` build
 
 use super::*;
+use crate::univ::Staged;
 
 /// The most members a folded set may hold: each stages the step once
 const MAX_FOLD_MEMBERS: usize = 1 << 12;
@@ -65,7 +66,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // TLC evaluates the outermost step first, so a step that may skip its recursive call
         // or that has effects only folds innermost first where neither can show; the
         // element is bound so that its name hides any definition it shares
-        let step_env = bind(scope, fold.elem, Bind::Val(V::C(CV::Bool(true))));
+        let step_env = bind(scope, fold.elem, Bind::Val(V::C(Value::Bool(true))));
         let mut seen = HashSet::new();
         if !self.pure(fold.base, scope, &mut seen)
             || !self.pure(fold.step, &step_env, &mut seen)
@@ -99,7 +100,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if let Some(domain) = fold.domain {
             let env = bind(scope, p, Bind::Val(arg.clone()));
             match self.ev(cx, &env, domain)? {
-                V::C(CV::Bool(true)) => {}
+                V::C(Value::Bool(true)) => {}
                 V::C(_) => return Ok(None),
                 inside => self.check(cx, bv(&inside)?, Kind::Error(crate::stage::Raise::Core)),
             }
@@ -127,7 +128,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Ok(None);
         }
         // the base is reached on every set, at the end of the chain of calls
-        let base_env = bind(scope, fold.set, Bind::Val(V::C(CV::Set(vec![]))));
+        let base_env = bind(scope, fold.set, Bind::Val(V::C(Value::set_entries(vec![]))));
         let mut acc = self.ev(cx, &base_env, fold.base)?;
         // each partial value is chosen by whether the set holds its member, which is one
         // value for a scalar but not for a sequence or set that grows per member, whose
@@ -136,7 +137,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Ok(None);
         }
         for (e2, held, _) in members.into_iter().rev() {
-            if matches!(held, V::C(CV::Bool(false))) {
+            if matches!(held, V::C(Value::Bool(false))) {
                 continue;
             }
             let Some(Bind::Val(x)) = lookup(&e2, &fold.bound.names[0]) else {
@@ -500,12 +501,17 @@ fn rebinds(e: &Ast, names: &[&str]) -> bool {
 /// keeps one type whichever members the set holds
 pub(super) fn is_scalar(v: &V) -> bool {
     match v {
-        V::C(c) => matches!(c, CV::Int(_) | CV::Bool(_) | CV::Str(_) | CV::Model(_)),
+        V::C(c) => matches!(
+            c,
+            Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_)
+        ),
         V::I(_) | V::B(_) => true,
-        V::E(u, _) => u
-            .list
-            .iter()
-            .all(|c| matches!(c, CV::Int(_) | CV::Bool(_) | CV::Str(_) | CV::Model(_))),
+        V::E(u, _) => u.list.iter().all(|c| {
+            matches!(
+                c,
+                Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_)
+            )
+        }),
         _ => false,
     }
 }

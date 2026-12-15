@@ -589,25 +589,10 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::tuple(budget.items(out)?))
             }
-            Bi::IsFiniteSet => match ev(0)? {
-                Value::Lazy(l) => Ok(Value::Bool(value::finite(&l, self.budget())?)),
-                Value::Set(_) => Ok(Value::TRUE),
-                v => Err(Fault::eval(format!(
-                    "Attempted to apply IsFiniteSet to {} {v}, which is not a set",
-                    v.describe()
-                ))),
-            },
-            // TLC's Cardinality is its size(), which asks the size of each part of a set
-            // of functions, records or tuples, failing on one TLC cannot count even where
-            // the cardinality would not need it
-            Bi::Cardinality => match ev(0)? {
-                Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
-                v @ Value::Lazy(_) => count(value::tlc_size(&v, self.budget())?, "Cardinality"),
-                v => Err(Fault::module(format!(
-                    "Attempted to compute the cardinality of {} {v}, which is not a set",
-                    v.describe()
-                ))),
-            },
+            Bi::IsFiniteSet => {
+                warpspec_value::stdlib::is_finite_set(&ev(0)?, self.budget()).map(Value::Bool)
+            }
+            Bi::Cardinality => warpspec_value::stdlib::cardinality(&ev(0)?, self.budget()),
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
                 if out.has_opaque_lazy() || v.has_opaque_lazy() {
@@ -1001,7 +986,7 @@ impl<'p> Machine<'p> {
         if self.prog.fp.is_none() {
             self.record_choice(crate::eval::Draws::Other);
         }
-        let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
+        let fp64 = warpspec_value::tlc_ext::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)))?;
         let nodes = nodes_val.members(budget)?;
         let edges = edges_val.members(budget)?;
         let mut out = String::from("digraph MyGraph {");
@@ -1365,61 +1350,7 @@ impl<'p> Machine<'p> {
 
     /// `UNION s` on evaluated operand `s`
     pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
-        let budget = self.budget();
-        // TLC's `UnionValue.union` combines a `SetEnumValue` of `SetEnumValue`s eagerly and
-        // returns a lazy `UnionValue` for every other operand without inspecting or listing it
-        let Some(outer) = value::set_enum_items(&s) else {
-            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
-        };
-        if !outer.iter().all(value::is_set_enum) {
-            return Ok(Value::Lazy(LazySet::new(Lazy::Union(s))));
-        }
-        let mut xs = Vec::new();
-        let mut has_lazy = !matches!(&s, Value::Set(_));
-        for m in outer.iter() {
-            budget.tick()?;
-            if !matches!(m, Value::Set(_)) {
-                has_lazy = true;
-            }
-            let inner = match value::set_enum_items(m) {
-                Some(xs) => xs.clone(),
-                None => m.members(budget)?,
-            };
-            for x in inner.iter() {
-                budget.tick()?;
-                if matches!(x, Value::Lazy(_)) || x.needs_fingerprint_norm() {
-                    has_lazy = true;
-                }
-                budget.push(&mut xs, x.clone())?;
-            }
-        }
-        if !has_lazy {
-            let union = Value::set_unsized(xs, budget, true)?;
-            if let Value::Set(u) = &union {
-                budget.check_set_size(u.len() as u64)?;
-            }
-            return Ok(union);
-        }
-        // `UnionValue.union` inserts each element into an unnormalized `SetEnumValue`, testing
-        // `!result.member(elem)` via `equals` rather than `compareTo`, so elements that compare
-        // unequal lazily (such as `SUBSET Nat` vs `SUBSET Int`) succeed without being listed
-        let mut res: Vec<Value> = Vec::new();
-        for elem in xs {
-            budget.tick()?;
-            let mut present = false;
-            for existing in &res {
-                budget.tick()?;
-                if value::eq(existing, &elem, budget).map_err(Fault::demote_module)? {
-                    present = true;
-                    break;
-                }
-            }
-            if !present {
-                budget.push(&mut res, elem)?;
-                budget.check_set_size(res.len() as u64)?;
-            }
-        }
-        Value::enumeration(res, budget)
+        warpspec_value::stdlib::union(s, self.budget())
     }
 
     /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
@@ -1750,8 +1681,8 @@ mod tests {
         let union = |n| {
             let base = Value::Lazy(Lazy::Interval(1, n).into());
             let p = Value::Lazy(Lazy::Perms(base).into());
-            assert!(value::is_set_enum(&p));
-            assert!(value::set_enum_items(&p).is_none());
+            assert!(warpspec_value::is_set_enum(&p));
+            assert!(warpspec_value::set_enum_items(&p).is_none());
             m.builtin_big_union_val(Value::set_sorted(Items::small(vec![p])))
         };
         assert_eq!(union(2).unwrap().to_string(), "{<<1, 2>>, <<2, 1>>}");

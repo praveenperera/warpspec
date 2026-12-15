@@ -2,13 +2,14 @@
 
 use crate::stage::Root;
 use crate::startup::above_constant;
+use crate::univ::Staged;
 use crate::{InitStop, config_error};
-use crate::{const_eval, cv, liveness, rt, stage, sym, ty};
+use crate::{const_eval, liveness, rt, stage, sym, ty, univ};
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::CV;
 use stage::{Cx, Env, Gen, V};
 use std::collections::{BTreeMap, HashSet};
 use ty::{Edge, Layout, Step, Ty};
+use univ::Value;
 use warpspec_lir::ir::BinOp;
 use warpspec_syntax::lower::Ast;
 
@@ -101,7 +102,7 @@ pub struct ShownSuccessor {
     /// Each variable's value, every runtime set literal placed in a universe so its members
     /// print once and in order, or why it cannot be printed, which costs only a trace ending
     /// in this successor
-    pub(crate) vars: BTreeMap<String, crate::cv::R<ShownValue>>,
+    pub(crate) vars: BTreeMap<String, crate::univ::R<ShownValue>>,
     /// The slot's statements, then those `vars` add, which only the trace module runs
     pub stmts: Vec<stage::Stmt>,
 }
@@ -109,7 +110,7 @@ pub struct ShownSuccessor {
 /// Both backends use the same printable variable and its staging bindings
 pub(crate) struct ShownValue {
     pub value: V,
-    pub calls: crate::cv::R<Vec<crate::direct_lir::decoder::Call>>,
+    pub calls: crate::univ::R<Vec<crate::direct_lir::decoder::Call>>,
 }
 
 impl Pruned {
@@ -145,13 +146,13 @@ pub struct InitPruned {
     /// Its place in Init's order: how many initial states Init generated before it
     pub at: u32,
     /// The state's values in layout order, for the counterexample trace
-    pub vals: Vec<CV>,
+    pub vals: Vec<Value>,
 }
 
 pub struct Model {
     /// Orders names as TLC does for as long as the model is used, as it is emitted too
-    /// (`cv::NameOrder`)
-    pub names: cv::NameOrder,
+    /// (`univ::NameOrder`)
+    pub names: univ::NameOrder,
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
     /// The place in Init's order of each of `init`'s states: how many distinct states Init
@@ -432,8 +433,8 @@ impl<'a> Gen<'a> {
     /// The members of a SYMMETRY set with fewer than two, which TLC warns of and checks
     /// without symmetry, or `None` when it has two or more; `Permutations(S)` is listed only
     /// for S of at most one element
-    pub(crate) fn sym_few(&self, env: &Env<'a>, a: &'a Ast) -> crate::cv::R<Option<Vec<CV>>> {
-        let listed = |a: &'a Ast| -> crate::cv::R<Option<Vec<CV>>> {
+    pub(crate) fn sym_few(&self, env: &Env<'a>, a: &'a Ast) -> crate::univ::R<Option<Vec<Value>>> {
+        let listed = |a: &'a Ast| -> crate::univ::R<Option<Vec<Value>>> {
             match self.ev(&mut Cx::default(), env, a)? {
                 V::C(s) => {
                     let xs = s.elems()?;
@@ -482,7 +483,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         a: &'a Ast,
         out: &mut Vec<sym::Perm>,
-    ) -> crate::cv::R<()> {
+    ) -> crate::univ::R<()> {
         match a {
             Ast::Bin("\\cup", l, r) => {
                 self.sym_gens(env, l, out)?;
@@ -551,7 +552,7 @@ impl<'a> Gen<'a> {
     fn const_int(&self, env: &Env<'a>, a: &'a Ast) -> Option<i64> {
         let mut cx = Cx::default();
         match self.ev(&mut cx, env, a) {
-            Ok(V::C(CV::Int(i))) => Some(i),
+            Ok(V::C(Value::Int(i))) => Some(i),
             _ => None,
         }
     }
@@ -559,7 +560,7 @@ impl<'a> Gen<'a> {
     /// Whether `a` is TRUE in every state, so as a CONSTRAINT conjunct it neither prunes nor errs
     pub(crate) fn const_true(&self, env: &Env<'a>, a: &'a Ast) -> bool {
         let mut cx = Cx::default();
-        matches!(self.ev(&mut cx, env, a), Ok(V::C(CV::Bool(true))))
+        matches!(self.ev(&mut cx, env, a), Ok(V::C(Value::Bool(true))))
     }
 
     /// A bound `path op c` (or `c op path`, or on `Len(path)` or `Cardinality(path)`) as
@@ -739,7 +740,7 @@ pub(crate) fn describe(t: &Ty) -> String {
                 .join(", ")
         ),
         Ty::Var { shapes, fields } => {
-            let (atoms, recs): (Vec<&CV>, Vec<&CV>) =
+            let (atoms, recs): (Vec<&Value>, Vec<&Value>) =
                 shapes.list.iter().partition(|sh| ty::is_atom_shape(sh));
             let recs = format!(
                 "one of {} records [{}]",
@@ -798,13 +799,13 @@ pub(crate) fn bounded_seq_subset<'a>(
     g: &Gen<'a>,
     inv_conj: &[(&'a Ast, Env<'a>)],
     v: &str,
-    s: &CV,
-) -> crate::cv::R<Option<Ty>> {
-    let CV::Sym(sub) = s else { return Ok(None) };
-    let cv::Sym::Subset(CV::Sym(seq)) = &**sub else {
+    s: &Value,
+) -> crate::univ::R<Option<Ty>> {
+    let Value::Lazy(sub) = s else { return Ok(None) };
+    let univ::Lazy::Subset(Value::Lazy(seq)) = &**sub else {
         return Ok(None);
     };
-    let cv::Sym::Seq(elem) = &**seq else {
+    let univ::Lazy::Seq(elem) = &**seq else {
         return Ok(None);
     };
     let (mut lo, mut hi) = (0i64, None::<i64>);
@@ -840,10 +841,10 @@ pub(crate) fn bounded_seq_subset<'a>(
     }
     let es = elem.elems()?;
     let mut all = Vec::new();
-    let mut layer: Vec<Vec<CV>> = vec![vec![]];
+    let mut layer: Vec<Vec<Value>> = vec![vec![]];
     for n in 0..=hi {
         if n >= lo {
-            all.extend(layer.iter().map(|t| CV::Tup(t.clone())));
+            all.extend(layer.iter().map(|t| Value::tuple_entries(t.clone())));
         }
         if n == hi {
             break;
@@ -866,7 +867,7 @@ pub(crate) fn bounded_seq_subset<'a>(
             })
             .collect();
     }
-    Ty::of_set(&CV::Sym(Box::new(cv::Sym::Subset(CV::set(all))))).map(Some)
+    Ty::of_set(&Value::lazy_set(univ::Lazy::Subset(Value::stage_set(all)))).map(Some)
 }
 
 /// Types the value at each key of `v`, whose type `t` Init's functions on one domain gave, by
@@ -901,7 +902,7 @@ pub(crate) fn typed_by_key<'a>(
             continue;
         };
         let s = match *op {
-            "\\subseteq" => CV::Sym(Box::new(cv::Sym::Subset(s))),
+            "\\subseteq" => Value::lazy_set(univ::Lazy::Subset(s)),
             _ => s,
         };
         // a set with no encoding of its own leaves the value to Init and Next, as for `v \in S`,
@@ -944,7 +945,7 @@ pub(crate) fn int_bound<'a>(
         ),
         _ => return None,
     };
-    let Ok(V::C(CV::Int(k))) = g.ev(&mut Cx::default(), env, k) else {
+    let Ok(V::C(Value::Int(k))) = g.ev(&mut Cx::default(), env, k) else {
         return None;
     };
     Some(match op {
@@ -968,23 +969,23 @@ pub(crate) fn bounded_rec_subset<'a>(
     g: &Gen<'a>,
     inv_conj: &[(&'a Ast, Env<'a>)],
     v: &str,
-    s: &CV,
-) -> crate::cv::R<Option<Ty>> {
-    let CV::Sym(sub) = s else { return Ok(None) };
-    let cv::Sym::Subset(CV::Sym(rs)) = &**sub else {
+    s: &Value,
+) -> crate::univ::R<Option<Ty>> {
+    let Value::Lazy(sub) = s else { return Ok(None) };
+    let univ::Lazy::Subset(Value::Lazy(rs)) = &**sub else {
         return Ok(None);
     };
-    let cv::Sym::RecSet(fields) = &**rs else {
+    let univ::Lazy::RecSet(fields) = &**rs else {
         return Ok(None);
     };
     // each unbounded integer field with the bounds found for it so far
     let mut bounds: BTreeMap<&str, (Option<i64>, Option<i64>)> = BTreeMap::new();
     for (f, set) in fields {
         match set {
-            CV::Sym(x) if matches!(**x, cv::Sym::Int) => {
+            Value::Lazy(x) if matches!(**x, univ::Lazy::Int) => {
                 bounds.insert(f, (None, None));
             }
-            CV::Sym(x) if matches!(**x, cv::Sym::Nat) => {
+            Value::Lazy(x) if matches!(**x, univ::Lazy::Nat) => {
                 bounds.insert(f, (Some(0), None));
             }
             _ => {}
@@ -1032,7 +1033,7 @@ pub(crate) fn bounded_rec_subset<'a>(
         }
     }
     let open = |f: &str| match fields.iter().find(|(n, _)| n == f) {
-        Some((_, CV::Sym(x))) if matches!(**x, cv::Sym::Int) => (None, None),
+        Some((_, Value::Lazy(x))) if matches!(**x, univ::Lazy::Int) => (None, None),
         _ => (Some(0), None),
     };
     if bounds.iter().all(|(f, b)| *b == open(f)) {
@@ -1045,7 +1046,7 @@ pub(crate) fn bounded_rec_subset<'a>(
         _ => false,
     });
     if !listable {
-        let elem = Ty::of_set(&CV::Sym(rs.clone()))?;
+        let elem = Ty::of_set(&Value::Lazy(rs.clone()))?;
         let Ty::Rec(mut fs) = elem else {
             unreachable!("a record set types as a record")
         };
@@ -1070,13 +1071,15 @@ pub(crate) fn bounded_rec_subset<'a>(
             f.clone(),
             match bounds.get(f.as_str()) {
                 None => set.clone(),
-                Some((Some(lo), Some(hi))) => CV::set((*lo..=*hi).map(CV::Int).collect()),
+                Some((Some(lo), Some(hi))) => {
+                    Value::stage_set((*lo..=*hi).map(Value::Int).collect())
+                }
                 Some(_) => unreachable!("every field is bounded on both sides"),
             },
         ));
     }
-    let base = CV::Sym(Box::new(cv::Sym::RecSet(listed)));
-    Ty::of_set(&CV::Sym(Box::new(cv::Sym::Subset(base)))).map(Some)
+    let base = Value::lazy_set(univ::Lazy::RecSet(listed));
+    Ty::of_set(&Value::lazy_set(univ::Lazy::Subset(base))).map(Some)
 }
 
 /// The name `Ty::claimed` gives the leaf at `path`
@@ -1155,7 +1158,7 @@ fn view_lazy_norm<'a>(g: &Gen<'a>, env: &Env<'a>, a: &'a Ast, depth: usize) -> V
     if depth > 64 {
         return ViewNorm::Normalizes;
     }
-    let eval_c = |x: &'a Ast| -> Option<CV> {
+    let eval_c = |x: &'a Ast| -> Option<Value> {
         let mut cx = Cx::on("s");
         // a lazy set, such as a product, is the constant it stands for
         match g.ev(&mut cx, env, x) {
@@ -1197,8 +1200,8 @@ fn view_lazy_norm<'a>(g: &Gen<'a>, env: &Env<'a>, a: &'a Ast, depth: usize) -> V
             }
         }
         Ast::If(cond, then_a, else_a) => match eval_c(cond) {
-            Some(CV::Bool(true)) => view_lazy_norm(g, env, then_a, depth + 1),
-            Some(CV::Bool(false)) => view_lazy_norm(g, env, else_a, depth + 1),
+            Some(Value::Bool(true)) => view_lazy_norm(g, env, then_a, depth + 1),
+            Some(Value::Bool(false)) => view_lazy_norm(g, env, else_a, depth + 1),
             _ => ViewNorm::Normalizes,
         },
         Ast::Let(defs, body) => {
@@ -1364,7 +1367,7 @@ pub(crate) fn view_code<'a>(
 
 /// The constant set an invariant conjunct confines `v` to: `v \in S` gives S, `v \subseteq S`
 /// gives SUBSET S, `v = e` gives {e}, and a disjunction of those gives their union
-pub(crate) fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
+pub(crate) fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<Value> {
     let is_v = |l: &Ast| matches!(l, Ast::Ident(x) if x == v);
     let mut cx = Cx::default();
     match a {
@@ -1375,19 +1378,19 @@ pub(crate) fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> O
             .ev(&mut cx, env, r)
             .ok()
             .and_then(|x| g.const_cv(&x))
-            .map(|s| CV::Sym(Box::new(cv::Sym::Subset(s)))),
+            .map(|s| Value::lazy_set(univ::Lazy::Subset(s))),
         Ast::Bin("=", l, r) if is_v(l) => g
             .ev(&mut cx, env, r)
             .ok()
             .and_then(|x| g.const_cv(&x))
-            .map(|x| CV::set(vec![x])),
+            .map(|x| Value::stage_set(vec![x])),
         Ast::Or(xs) => {
             let mut out = Vec::new();
             for x in xs {
                 // every disjunct must confine v, or the union is not a bound
                 out.extend(type_set(g, env, v, x)?.elems().ok()?);
             }
-            Some(CV::set(out))
+            Some(Value::stage_set(out))
         }
         _ => None,
     }

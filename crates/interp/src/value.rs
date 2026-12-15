@@ -5,11 +5,11 @@ pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_value::{
     Budget, Cancel, Cutoff, Dom, Items, LIST_LIMIT, Lazy, LazyEval, LazyFilterId, LazyFunId,
     LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp,
-    definitely_non_enumerable, eq, failed_filter_error, fingerprinted, finite, finite_val,
-    fun_sorted, holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
-    is_reducible, is_set_enum, is_unlisted, lazy_len, materialize, member, model_type, same,
-    set_enum_items, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size,
-    union_walk_refused, unprintable_initial, unsorted_enum, unsorted_error, walkable,
+    definitely_non_enumerable, eq, failed_filter_error, fingerprinted, fun_sorted,
+    holds_multi_field_record, holds_unlisted_union, holds_unsorted, is_empty_reducible,
+    is_reducible, is_unlisted, lazy_len, materialize, member, model_type, same, strictly_sorted,
+    subset_at, subseteq, tlc_is_empty, tlc_size, union_walk_refused, unprintable_initial,
+    unsorted_enum, unsorted_error, walkable,
 };
 /// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
 /// matches wire encoding/decoding order, so coordinator and worker traversals assign

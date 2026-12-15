@@ -1,18 +1,26 @@
 //! CBOR adapter for generator constants
+use crate::univ::Staged;
 use std::cmp::Ordering;
 use warpspec_value::{
-    Fault, R,
-    cbor::{self, Build, Data, Expand, View},
+    R,
+    cbor::{self, Build, Expand},
 };
 
-use crate::cv::{CV, Sym, module_error as eval_error};
 use crate::stage::TlcOrder;
+use crate::univ::{Lazy, Value, module_error as eval_error};
 use std::collections::HashMap;
+// a CBOR exception crosses the Java module boundary before it reaches the compiled evaluator
+fn module_fault(fault: warpspec_value::Fault) -> warpspec_value::Fault {
+    match fault {
+        warpspec_value::Fault::Eval(m) => eval_error(m),
+        other => other,
+    }
+}
 
 /// The CBOR encoding of `v`, as `ToCBOR` gives it; `op` names the operator in error
 /// messages, such as `ToCBOR` or `CBORSerialize`
-pub fn encode(v: &CV, op: &str) -> Result<Vec<u8>, crate::cv::Fault> {
-    cbor::encode(v, op, &Constants)
+pub fn encode(v: &Value, op: &str) -> Result<Vec<u8>, crate::univ::Fault> {
+    cbor::encode(v, op, &Constants).map_err(module_fault)
 }
 
 /// The value of the one CBOR data item in `bytes`, as `FromCBOR` gives it; `op` starts every
@@ -26,9 +34,9 @@ pub fn decode(
     op: &str,
     model: &dyn Fn(&str) -> bool,
     order: &TlcOrder,
-    keep: Option<crate::cv::MadeAt>,
-    mode: crate::cv::RecordMode<'_>,
-) -> Result<CV, crate::cv::Fault> {
+    keep: Option<crate::univ::MadeAt>,
+    mode: crate::univ::RecordMode<'_>,
+) -> Result<Value, crate::univ::Fault> {
     cbor::decode(
         bytes,
         op,
@@ -40,68 +48,42 @@ pub fn decode(
             mode,
         },
     )
-}
-
-impl Data for CV {
-    type Name = String;
-    const ENGINE: &'static str = "generator";
-    fn text(name: &Self::Name) -> &str {
-        name.as_str()
-    }
-    fn string(name: Self::Name) -> Self {
-        Self::Str(name)
-    }
-    fn error(message: String) -> Fault {
-        Fault::module(message)
-    }
-    fn view(&self) -> View<'_, Self> {
-        match self {
-            Self::Int(n) => View::Int(*n),
-            Self::Bool(b) => View::Bool(*b),
-            Self::Str(s) => View::Str(s),
-            Self::Model(s) => View::Model(s),
-            Self::Rec(fs) | Self::ReplayRecord(fs) => View::Rec(fs),
-            Self::Set(xs) => View::Set(xs),
-            Self::Fun(kv) => View::Fun(kv),
-            Self::Tup(xs) => View::Seq(xs),
-            Self::Sym(_) => View::Lazy,
-        }
-    }
+    .map_err(module_fault)
 }
 
 struct Constants;
-impl Expand<CV> for Constants {
-    fn expand(&self, v: &CV, op: &str) -> R<CV> {
-        let CV::Sym(s) = v else { unreachable!() };
+impl Expand<Value> for Constants {
+    fn expand(&self, v: &Value, op: &str) -> R<Value> {
+        let Value::Lazy(s) = v else { unreachable!() };
         Ok(match &**s {
             // TLC holds these as special constants, which it never enumerates, even
             // Seq({}) whose one member is <<>>
-            Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any => {
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Any => {
                 return Err(eval_error(format!(
                     "{op} cannot encode a special set constant:\n{v}"
                 )));
             }
             // TLC deems [D -> {x}] finite whatever D, then fails to enumerate D
-            Sym::FuncSet(d, c) if !d.finite()? && c.count() == Some(1) => {
+            Lazy::FunSet(d, c) if !d.finite()? && c.count() == Some(1) => {
                 return Err(eval_error(format!(
                     "Attempted to enumerate a set of the form [D -> R],but the domain D:\n\
                          {d}\ncannot be enumerated."
                 )));
             }
             // a product with an empty factor is empty, whatever the other factors
-            Sym::RecSet(fs) if fs.iter().any(|(_, x)| is_empty(x)) => CV::Set(vec![]),
-            Sym::Product(xs) if xs.iter().any(is_empty) => CV::Set(vec![]),
+            Lazy::RecSet(fs) if fs.iter().any(|(_, x)| is_empty(x)) => Value::set_entries(vec![]),
+            Lazy::Product(xs) if xs.iter().any(is_empty) => Value::set_entries(vec![]),
             _ if !v.finite()? => {
                 return Err(eval_error(format!(
                     "{op} cannot encode an infinite set:\n{v}"
                 )));
             }
-            _ => CV::Set(v.elems()?),
+            _ => Value::set_entries(v.elems()?),
         })
     }
 }
 
-fn is_empty(s: &CV) -> bool {
+fn is_empty(s: &Value) -> bool {
     s.count() == Some(0)
 }
 
@@ -114,12 +96,12 @@ struct Ranks<'a> {
     made: HashMap<String, usize>,
     /// When TLC keeps the strings decoding makes, if it does, as it does evaluating a value
     /// once, so they join `order` for what is evaluated after
-    keep: Option<crate::cv::MadeAt>,
-    mode: crate::cv::RecordMode<'a>,
+    keep: Option<crate::univ::MadeAt>,
+    mode: crate::univ::RecordMode<'a>,
 }
 
 impl Ranks<'_> {
-    fn meet(&mut self, s: &str) -> Result<(), crate::cv::Fault> {
+    fn meet(&mut self, s: &str) -> Result<(), crate::univ::Fault> {
         if let Some(at) = self.keep {
             return self.order.intern(s, at);
         }
@@ -142,72 +124,78 @@ impl Ranks<'_> {
     }
 }
 
-impl Build<CV> for Ranks<'_> {
-    fn intern(&mut self, s: &str) -> R<String> {
+impl Build<Value> for Ranks<'_> {
+    fn intern(&mut self, s: &str) -> R<warpspec_value::Atom> {
         self.meet(s)?;
-        Ok(s.to_owned())
+        Ok(warpspec_value::Atom::staged(s))
     }
-    fn compare(&self, a: &String, b: &String) -> Ordering {
+    fn compare(&self, a: &warpspec_value::Atom, b: &warpspec_value::Atom) -> Ordering {
         self.cmp(a, b)
     }
-    fn model(&self, n: String) -> CV {
-        CV::Model(n)
+    fn model(&self, n: warpspec_value::Atom) -> Value {
+        Value::model(n.to_string())
     }
-    fn boolean(&self, b: bool) -> CV {
-        CV::Bool(b)
+    fn boolean(&self, b: bool) -> Value {
+        Value::Bool(b)
     }
-    fn integer(&self, n: i64) -> CV {
-        CV::Int(n)
+    fn integer(&self, n: i64) -> Value {
+        Value::Int(n)
     }
-    fn sequence(&self, xs: Vec<CV>) -> R<CV> {
-        Ok(CV::Tup(xs))
+    fn sequence(&self, xs: Vec<Value>) -> R<Value> {
+        Ok(Value::tuple_entries(xs))
     }
-    fn set(&self, xs: Vec<CV>) -> R<CV> {
-        Ok(CV::set(xs))
+    fn set(&self, xs: Vec<Value>) -> R<Value> {
+        Ok(Value::stage_set(xs))
     }
-    fn record(&self, fields: Vec<(String, CV)>) -> R<CV> {
-        CV::input_record(fields, self.mode)
+    fn record(&self, fields: Vec<(warpspec_value::Atom, Value)>) -> R<Value> {
+        Value::input_record(
+            fields
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v))
+                .collect(),
+            self.mode,
+        )
     }
-    fn function(&self, kv: Vec<(CV, CV)>) -> R<CV> {
-        Ok(CV::fun(kv))
+    fn function(&self, kv: Vec<(Value, Value)>) -> R<Value> {
+        Ok(Value::stage_fun(kv))
     }
-    fn listed(&self, v: &CV) -> R<CV> {
-        Ok(CV::Set(v.elems()?))
+    fn listed(&self, v: &Value) -> R<Value> {
+        Ok(Value::set_entries(v.elems()?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cv::module_error;
+    use crate::univ::module_error;
     use cbor::MAX_DEPTH;
 
-    fn i(n: i64) -> CV {
-        CV::Int(n)
+    fn i(n: i64) -> Value {
+        Value::Int(n)
     }
 
-    fn s(x: &str) -> CV {
-        CV::Str(x.to_string())
+    fn s(x: &str) -> Value {
+        Value::string(x.to_string())
     }
 
-    fn m(x: &str) -> CV {
-        CV::Model(x.to_string())
+    fn m(x: &str) -> Value {
+        Value::model(x.to_string())
     }
 
-    fn rec(fs: &[(&str, CV)]) -> CV {
-        CV::rec(fs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    fn rec(fs: &[(&str, Value)]) -> Value {
+        Value::stage_rec(fs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
     }
 
-    fn fun(kv: &[(CV, CV)]) -> CV {
-        CV::fun(kv.to_vec())
+    fn fun(kv: &[(Value, Value)]) -> Value {
+        Value::stage_fun(kv.to_vec())
     }
 
-    fn set(xs: &[CV]) -> CV {
-        CV::set(xs.to_vec())
+    fn set(xs: &[Value]) -> Value {
+        Value::stage_set(xs.to_vec())
     }
 
-    fn sym(s: Sym) -> CV {
-        CV::Sym(Box::new(s))
+    fn sym(s: Lazy) -> Value {
+        Value::lazy_set(s)
     }
 
     /// The model values of the cfg the TLC runs declared
@@ -215,14 +203,14 @@ mod tests {
         ["m", "n", "A_x", "A_y", "B_x"].contains(&name)
     }
 
-    fn dec(b: &[u8]) -> Result<CV, crate::cv::Fault> {
+    fn dec(b: &[u8]) -> Result<Value, crate::univ::Fault> {
         decode(
             b,
             "FromCBOR",
             &known,
             &TlcOrder::default(),
             None,
-            crate::cv::RecordMode::Compile,
+            crate::univ::RecordMode::Compile,
         )
     }
 
@@ -232,7 +220,7 @@ mod tests {
         let long = "héllo wörld, this string is long enough";
         let mut long_bytes = vec![120, 41];
         long_bytes.extend_from_slice(long.as_bytes());
-        let cases: Vec<(CV, Vec<u8>)> = vec![
+        let cases: Vec<(Value, Vec<u8>)> = vec![
             (i(0), vec![0]),
             (i(23), vec![23]),
             (i(24), vec![24, 24]),
@@ -247,20 +235,27 @@ mod tests {
             (i(-257), vec![57, 1, 0]),
             (i(-2147483648), vec![58, 127, 255, 255, 255]),
             (i(2147483647), vec![26, 127, 255, 255, 255]),
-            (CV::Bool(true), vec![245]),
-            (CV::Bool(false), vec![244]),
+            (Value::Bool(true), vec![245]),
+            (Value::Bool(false), vec![244]),
             (s(""), vec![96]),
             (s("a"), vec![97, 97]),
             (s("é"), vec![98, 195, 169]),
             (s(long), long_bytes),
-            (CV::Tup(vec![]), vec![128]),
-            (CV::Tup(vec![i(1), s("a")]), vec![130, 1, 97, 97]),
+            (Value::tuple_entries(vec![]), vec![128]),
+            (
+                Value::tuple_entries(vec![i(1), s("a")]),
+                vec![130, 1, 97, 97],
+            ),
             (
                 rec(&[("a", i(1)), ("bb", i(2))]),
                 vec![162, 97, 97, 1, 98, 98, 98, 2],
             ),
             (
-                rec(&[("bb", i(1)), ("a", i(2)), ("c", CV::Tup(vec![]))]),
+                rec(&[
+                    ("bb", i(1)),
+                    ("a", i(2)),
+                    ("c", Value::tuple_entries(vec![])),
+                ]),
                 vec![163, 97, 97, 2, 97, 99, 128, 98, 98, 98, 1],
             ),
             (fun(&[(s("a"), i(1))]), vec![161, 97, 97, 1]),
@@ -272,8 +267,8 @@ mod tests {
             (
                 fun(&[
                     (i(-1), s("x")),
-                    (i(300), CV::Bool(true)),
-                    (i(7), CV::Bool(false)),
+                    (i(300), Value::Bool(true)),
+                    (i(7), Value::Bool(false)),
                 ]),
                 vec![
                     217, 128, 232, 131, 130, 7, 244, 130, 25, 1, 44, 245, 130, 32, 97, 120,
@@ -301,17 +296,17 @@ mod tests {
             ),
             (
                 set(&[
-                    CV::Tup(vec![i(1)]),
-                    CV::Tup(vec![]),
-                    CV::Tup(vec![i(1), i(2)]),
+                    Value::tuple_entries(vec![i(1)]),
+                    Value::tuple_entries(vec![]),
+                    Value::tuple_entries(vec![i(1), i(2)]),
                 ]),
                 vec![217, 1, 2, 131, 128, 129, 1, 130, 1, 2],
             ),
             (
-                CV::Tup(vec![
+                Value::tuple_entries(vec![
                     set(&[i(1), i(2)]),
                     rec(&[("a", set(&[m("m")]))]),
-                    CV::Tup(vec![CV::Tup(vec![])]),
+                    Value::tuple_entries(vec![Value::tuple_entries(vec![])]),
                 ]),
                 vec![
                     131, 217, 1, 2, 130, 1, 2, 161, 97, 97, 217, 1, 2, 129, 216, 39, 97, 109, 129,
@@ -325,7 +320,7 @@ mod tests {
                 vec![217, 1, 2, 130, 216, 39, 97, 109, 216, 39, 97, 110],
             ),
             (
-                CV::Tup((1..=30).map(i).collect()),
+                Value::tuple_entries((1..=30).map(i).collect()),
                 [152, 30]
                     .into_iter()
                     .chain(1..=23)
@@ -333,24 +328,24 @@ mod tests {
                     .collect(),
             ),
             (
-                CV::Tup(vec![i(100), i(200), i(300)]),
+                Value::tuple_entries(vec![i(100), i(200), i(300)]),
                 vec![131, 24, 100, 24, 200, 25, 1, 44],
             ),
             (
-                CV::powerset(set(&[i(1), i(2)])),
+                Value::powerset(set(&[i(1), i(2)])),
                 vec![
                     217, 1, 2, 132, 217, 1, 2, 128, 217, 1, 2, 129, 1, 217, 1, 2, 129, 2, 217, 1,
                     2, 130, 1, 2,
                 ],
             ),
             (
-                sym(Sym::FuncSet(set(&[i(1), i(2)]), set(&[CV::Bool(true)]))),
+                sym(Lazy::FunSet(set(&[i(1), i(2)]), set(&[Value::Bool(true)]))),
                 vec![217, 1, 2, 129, 130, 245, 245],
             ),
             (
-                sym(Sym::RecSet(vec![
-                    ("a".to_string(), set(&[i(1), i(2)])),
-                    ("b".to_string(), set(&[s("x")])),
+                sym(Lazy::RecSet(vec![
+                    (warpspec_value::Atom::staged("a"), set(&[i(1), i(2)])),
+                    (warpspec_value::Atom::staged("b"), set(&[s("x")])),
                 ])),
                 vec![
                     217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 97, 120, 162, 97, 97, 2, 97, 98, 97,
@@ -358,7 +353,7 @@ mod tests {
                 ],
             ),
             (
-                sym(Sym::Product(vec![set(&[i(1), i(2)]), set(&[s("y")])])),
+                sym(Lazy::Product(vec![set(&[i(1), i(2)]), set(&[s("y")])])),
                 vec![217, 1, 2, 130, 130, 1, 97, 121, 130, 2, 97, 121],
             ),
             (
@@ -371,8 +366,8 @@ mod tests {
             ),
             (
                 fun(&[
-                    (CV::Tup(vec![i(1)]), i(2)),
-                    (CV::Tup(vec![i(2), i(3)]), i(4)),
+                    (Value::tuple_entries(vec![i(1)]), i(2)),
+                    (Value::tuple_entries(vec![i(2), i(3)]), i(4)),
                 ]),
                 vec![217, 128, 232, 130, 130, 129, 1, 2, 130, 130, 2, 3, 4],
             ),
@@ -385,13 +380,13 @@ mod tests {
             ),
             // TLC's [{} -> Nat] and [a : {}, b : Nat]
             (
-                sym(Sym::FuncSet(set(&[]), sym(Sym::Nat))),
+                sym(Lazy::FunSet(set(&[]), sym(Lazy::Nat))),
                 vec![217, 1, 2, 129, 128],
             ),
             (
-                sym(Sym::RecSet(vec![
-                    ("a".to_string(), set(&[])),
-                    ("b".to_string(), sym(Sym::Nat)),
+                sym(Lazy::RecSet(vec![
+                    (warpspec_value::Atom::staged("a"), set(&[])),
+                    (warpspec_value::Atom::staged("b"), sym(Lazy::Nat)),
                 ])),
                 vec![217, 1, 2, 128],
             ),
@@ -401,7 +396,7 @@ mod tests {
             // TLC's FromCBOR(ToCBOR(v)) = v holds for every value here, a described set
             // coming back listed, and an empty one that cannot list itself as {}
             let listed = match &v {
-                CV::Sym(_) => CV::set(v.elems().unwrap_or_default()),
+                Value::Lazy(_) => Value::stage_set(v.elems().unwrap_or_default()),
                 _ => v.clone(),
             };
             assert_eq!(dec(&bytes), Ok(listed), "{v}");
@@ -410,67 +405,73 @@ mod tests {
 
     #[test]
     fn empty_record_and_function_encode_as_empty_tuple() {
-        assert_eq!(encode(&CV::rec(vec![]), "ToCBOR"), Ok(vec![128]));
-        assert_eq!(encode(&CV::Fun(vec![]), "ToCBOR"), Ok(vec![128]));
+        assert_eq!(encode(&Value::stage_rec(vec![]), "ToCBOR"), Ok(vec![128]));
+        assert_eq!(
+            encode(&Value::function_entries(vec![]), "ToCBOR"),
+            Ok(vec![128])
+        );
     }
 
     #[test]
     fn refuses_what_tlc_cannot_encode() {
         let cases = [
             (
-                sym(Sym::Nat),
+                sym(Lazy::Nat),
                 "ToCBOR cannot encode a special set constant:",
             ),
             (
-                sym(Sym::Int),
+                sym(Lazy::Int),
                 "ToCBOR cannot encode a special set constant:",
             ),
             (
-                sym(Sym::Str),
+                sym(Lazy::Strings),
                 "ToCBOR cannot encode a special set constant:",
             ),
             (
-                sym(Sym::Seq(set(&[]))),
+                sym(Lazy::Seq(set(&[]))),
                 "ToCBOR cannot encode a special set constant:",
             ),
             (
-                sym(Sym::Seq(set(&[i(1)]))),
+                sym(Lazy::Seq(set(&[i(1)]))),
                 "ToCBOR cannot encode a special set constant:",
             ),
             (
-                sym(Sym::Subset(sym(Sym::Nat))),
+                sym(Lazy::Subset(sym(Lazy::Nat))),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                sym(Sym::RecSet(vec![("a".to_string(), sym(Sym::Nat))])),
+                sym(Lazy::RecSet(vec![(
+                    warpspec_value::Atom::staged("a"),
+                    sym(Lazy::Nat),
+                )])),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                sym(Sym::Product(vec![sym(Sym::Nat), set(&[i(1)])])),
+                sym(Lazy::Product(vec![sym(Lazy::Nat), set(&[i(1)])])),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                sym(Sym::Diff(sym(Sym::Nat), set(&[i(0)]))),
+                sym(Lazy::Diff(sym(Lazy::Nat), set(&[i(0)]))),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                CV::cup(set(&[i(1)]), sym(Sym::Nat)).unwrap(),
+                Value::cup(set(&[i(1)]), sym(Lazy::Nat)).unwrap(),
                 "ToCBOR cannot encode an infinite set:",
             ),
             (
-                sym(Sym::FuncSet(sym(Sym::Nat), set(&[i(1)]))),
+                sym(Lazy::FunSet(sym(Lazy::Nat), set(&[i(1)]))),
                 "Attempted to enumerate a set of the form [D -> R]",
             ),
             (i(1 << 31), "ToCBOR cannot encode the integer 2147483648"),
             (
-                CV::Tup(vec![i(-(1 << 31) - 1)]),
+                Value::tuple_entries(vec![i(-(1 << 31) - 1)]),
                 "ToCBOR cannot encode the integer -2147483649",
             ),
         ];
         for (v, msg) in cases {
             let e = encode(&v, "ToCBOR").unwrap_err();
             assert!(
-                matches!(&e, crate::cv::Fault::Module(m) if m.starts_with(msg)),
+                matches!(&e, crate::univ::Fault::Module(m) if m.starts_with(msg)),
                 "{v}: {e}"
             );
         }
@@ -492,22 +493,22 @@ mod tests {
                 let order = TlcOrder::default();
                 let mut v = i(0);
                 for _ in 1..MAX_DEPTH {
-                    v = CV::Tup(vec![v]);
+                    v = Value::tuple_entries(vec![v]);
                 }
                 assert_eq!(
-                    decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false, &order, None, crate::cv::RecordMode::Compile),
+                    decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false, &order, None, crate::univ::RecordMode::Compile),
                     Ok(v)
                 );
-                let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false, &order, None, crate::cv::RecordMode::Compile)
+                let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false, &order, None, crate::univ::RecordMode::Compile)
                     .unwrap_err();
                 assert_eq!(
                     e,
                     format!(
-                        "FromCBOR: CBOR nested more than {MAX_DEPTH} items deep at byte {MAX_DEPTH}, which the generator does not decode"
+                        "FromCBOR: CBOR nested more than {MAX_DEPTH} items deep at byte {MAX_DEPTH}, which the interpreter does not decode"
                     ).into()
                 );
                 // a million levels, which would overflow the stack without the bound
-                assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false, &order, None, crate::cv::RecordMode::Compile).is_err());
+                assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false, &order, None, crate::univ::RecordMode::Compile).is_err());
             })
             .expect("spawn the decoding thread")
             .join()
@@ -518,7 +519,7 @@ mod tests {
     #[test]
     fn decodes_as_tlc() {
         let ab = rec(&[("a", i(1)), ("b", i(2))]);
-        let cases: Vec<(&[u8], CV)> = vec![
+        let cases: Vec<(&[u8], Value)> = vec![
             (&[0], i(0)),
             (&[24, 5], i(5)),
             (&[25, 0, 5], i(5)),
@@ -527,16 +528,22 @@ mod tests {
             (&[58, 127, 255, 255, 255], i(-2147483648)),
             (&[26, 127, 255, 255, 255], i(2147483647)),
             (&[59, 0, 0, 0, 0, 127, 255, 255, 255], i(-2147483648)),
-            (&[245], CV::Bool(true)),
-            (&[244], CV::Bool(false)),
+            (&[245], Value::Bool(true)),
+            (&[244], Value::Bool(false)),
             (&[96], s("")),
             (&[98, 195, 169], s("é")),
             (&[120, 1, 97], s("a")),
-            (&[128], CV::Tup(vec![])),
-            (&[152, 2, 1, 2], CV::Tup(vec![i(1), i(2)])),
-            (&[160], CV::Tup(vec![])),
-            (&[162, 1, 10, 2, 20], CV::Tup(vec![i(10), i(20)])),
-            (&[162, 2, 20, 1, 10], CV::Tup(vec![i(10), i(20)])),
+            (&[128], Value::tuple_entries(vec![])),
+            (&[152, 2, 1, 2], Value::tuple_entries(vec![i(1), i(2)])),
+            (&[160], Value::tuple_entries(vec![])),
+            (
+                &[162, 1, 10, 2, 20],
+                Value::tuple_entries(vec![i(10), i(20)]),
+            ),
+            (
+                &[162, 2, 20, 1, 10],
+                Value::tuple_entries(vec![i(10), i(20)]),
+            ),
             (
                 &[162, 97, 98, 1, 97, 97, 2],
                 rec(&[("a", i(2)), ("b", i(1))]),
@@ -549,17 +556,26 @@ mod tests {
                 &[217, 128, 232, 130, 130, 5, 7, 130, 2, 3],
                 fun(&[(i(2), i(3)), (i(5), i(7))]),
             ),
-            (&[217, 128, 232, 128], CV::Tup(vec![])),
-            (&[217, 128, 232, 129, 130, 1, 9], CV::Tup(vec![i(9)])),
+            (&[217, 128, 232, 128], Value::tuple_entries(vec![])),
+            (
+                &[217, 128, 232, 129, 130, 1, 9],
+                Value::tuple_entries(vec![i(9)]),
+            ),
             (&[217, 128, 232, 129, 130, 97, 97, 9], rec(&[("a", i(9))])),
             (&[216, 39, 97, 109], m("m")),
             (&[216, 39, 99, 65, 95, 120], m("A_x")),
             (&[217, 1, 2, 130, 216, 39, 97, 109, 1], set(&[m("m"), i(1)])),
-            (&[161, 129, 1, 2], fun(&[(CV::Tup(vec![i(1)]), i(2))])),
+            (
+                &[161, 129, 1, 2],
+                fun(&[(Value::tuple_entries(vec![i(1)]), i(2))]),
+            ),
             (&[161, 216, 39, 97, 109, 1], fun(&[(m("m"), i(1))])),
             (
                 &[217, 1, 2, 130, 130, 1, 1, 130, 2, 97, 97],
-                set(&[CV::Tup(vec![i(1), i(1)]), CV::Tup(vec![i(2), s("a")])]),
+                set(&[
+                    Value::tuple_entries(vec![i(1), i(1)]),
+                    Value::tuple_entries(vec![i(2), s("a")]),
+                ]),
             ),
             (
                 &[162, 97, 97, 1, 216, 39, 97, 109, 2],
@@ -569,7 +585,7 @@ mod tests {
             // tuple or function with the record, which TLC can do
             (
                 &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 129, 1],
-                set(&[CV::Tup(vec![i(1)]), ab.clone()]),
+                set(&[Value::tuple_entries(vec![i(1)]), ab.clone()]),
             ),
             (
                 &[217, 1, 2, 130, 162, 97, 97, 1, 97, 98, 2, 161, 5, 7],
@@ -830,7 +846,7 @@ mod tests {
             &known,
             &TlcOrder::default(),
             None,
-            crate::cv::RecordMode::Compile,
+            crate::univ::RecordMode::Compile,
         );
         assert_eq!(
             e,
@@ -870,7 +886,7 @@ mod tests {
         ]);
         let e = dec(&mixed).unwrap_err();
         assert!(
-            matches!(&e, crate::cv::Fault::Module(m) if m.starts_with("FromCBOR: TLC cannot compare the elements")),
+            matches!(&e, crate::univ::Fault::Module(m) if m.starts_with("FromCBOR: TLC cannot compare the elements")),
             "{e}"
         );
         // a pairwise merge would compare TRUE with 3 before reaching 1
@@ -879,7 +895,7 @@ mod tests {
         mixed.extend(32..40);
         assert_eq!(
             dec(&mixed),
-            Err(Fault::Module(
+            Err(warpspec_value::Fault::Module(
                 "FromCBOR: TLC cannot compare the elements 1 and TRUE at byte 0.".into()
             ))
         );

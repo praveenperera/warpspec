@@ -10,6 +10,9 @@
 //! lowers each module to the expression tree evaluated here. See `stage.rs` for values, `act.rs` for successor enumeration,
 //! `ty.rs` for types and layout, `plan.rs` for shared planning, and `emit.rs` for generated Rust
 
+// normalization flags and cached hashes never change structural equality, ordering or hashing
+#![allow(clippy::mutable_key_type)]
+
 mod act;
 mod alias;
 pub use alias::ambiguous_powerset;
@@ -21,7 +24,6 @@ mod cfg;
 mod compile;
 mod const_eval;
 pub use const_eval::{FinalizerWrites, StartupFiles};
-mod cv;
 pub mod direct_lir;
 mod emit;
 mod explain;
@@ -49,6 +51,7 @@ mod sym;
 mod tests;
 mod text;
 mod ty;
+mod univ;
 mod view;
 
 pub(crate) use frontend::{Front, OptionScope, front, postcondition_scope, spec_library};
@@ -62,16 +65,17 @@ pub(crate) use startup::{
     new_option_gen, perform_effects, report_effects, startup_defs,
 };
 
+use crate::univ::Staged;
 use compile::{CodeSize, generate_nullable, too_large};
 use startup::{JvmProfileArg, parse_workers};
 
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
-use cv::CV;
 use stage::{Cx, Env, Gen, V};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use ty::Layout;
+use univ::Value;
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
 use warpspec_syntax::lower::pinst;
@@ -164,7 +168,7 @@ pub(crate) struct Args {
     #[arg(long = "max-temps", value_name = "N", default_value_t)]
     pub(crate) limits: stage::StageLimits,
     /// TLC's -maxSetSize bound on constructed enumerated sets (default 1,000,000)
-    #[arg(long, default_value_t = cv::DEFAULT_MAX_SET_SIZE, value_name = "N")]
+    #[arg(long, default_value_t = univ::DEFAULT_MAX_SET_SIZE, value_name = "N")]
     pub(crate) max_set_size: u64,
     /// Keep every state Init emits, in Init's order: a state two branches emit twice, and each
     /// state of a VIEW, as TLC's simulator checks each emission's invariants and picks a
@@ -286,7 +290,7 @@ pub(crate) struct Args {
     /// over the size limit (see `run`)
     #[arg(skip)]
     pub(crate) member_loops: bool,
-    /// Inferred universes, by tag, held to the integer room Init gives them (see `cv::IntRoom`
+    /// Inferred universes, by tag, held to the integer room Init gives them (see `univ::IntRoom`
     /// and `stage::PAST_ROOM`); set by `generate_rounds`
     #[arg(skip)]
     pub(crate) held_rooms: BTreeSet<String>,
@@ -583,13 +587,13 @@ pub(crate) fn too_big(m: &Module) -> Option<i64> {
 
 /// The error enumerating Init gave: TLC's evaluation error when it is one TLC raises too,
 /// otherwise what the generator could not lower, under `context`
-pub(crate) fn init_failed(context: &str, m: cv::Fault) -> color_eyre::Report {
+pub(crate) fn init_failed(context: &str, m: univ::Fault) -> color_eyre::Report {
     if stage::is_int_error(&m)
         && let Some(error) = IntError::parse(m.message())
     {
         return Rejected::InitInteger(error).into();
     }
-    match crate::cv::eval_message(&m) {
+    match crate::univ::eval_message(&m) {
         Some(why) => init_eval_error(why),
         None => eyre!("{context}{m}"),
     }
@@ -641,7 +645,7 @@ pub(crate) fn init_invariants_may_fail(
             ..Default::default()
         };
         let (held, used) = g.pure_probe(|g| g.ev(&mut cx, env, p));
-        used || !cx.checks.is_empty() || !matches!(held, Ok(V::C(CV::Bool(true))))
+        used || !cx.checks.is_empty() || !matches!(held, Ok(V::C(Value::Bool(true))))
     })
 }
 
@@ -800,7 +804,7 @@ fn eval_alias(
         }
         states.push(vals);
     }
-    let map = |i: usize| -> Result<BTreeMap<String, CV>> {
+    let map = |i: usize| -> Result<BTreeMap<String, Value>> {
         Ok(states
             .get(i)
             .ok_or(eyre!("no state {i}"))?
@@ -809,9 +813,9 @@ fn eval_alias(
             .collect())
     };
     // each state as Trace holds it, made once for every step that reads it
-    let records: std::rc::Rc<[CV]> = states
+    let records: std::rc::Rc<[Value]> = states
         .iter()
-        .map(|s| CV::try_rec(s.clone()).map_err(|m| eyre!(m)))
+        .map(|s| Value::try_rec(s.clone()).map_err(|m| eyre!(m)))
         .collect::<Result<_>>()?;
     let purpose = match through {
         Through::View(_) => const_eval::TracePurpose::View,

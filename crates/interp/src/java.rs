@@ -15,10 +15,10 @@
 //! Java hash map's order, a value the Java holds as a function where an equal tuple or
 //! record would pass) the operator is refused with the reason
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use warpspec_value::draw::DrawCall;
+use warpspec_value::{bags, stdlib};
 
 use crate::error::{Fault, R};
 use crate::eval::{
@@ -27,7 +27,7 @@ use crate::eval::{
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Dom, Lazy, Value, cmp, eq, fun_sorted};
+use crate::value::{Atom, Budget, Dom, Value, fun_sorted};
 use crate::{cbor, formats};
 
 use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect, Observation};
@@ -446,17 +446,6 @@ impl<'p> Machine<'p> {
             Java::CausalOrder => return self.causal_order(args, env, cx),
             Java::AssertError => return self.assert_error(args, env, cx),
             Java::TlcDefer => return Ok(Value::TRUE),
-            // IsABag inspects only the counts. TLC does not normalize a sum's keys
-            // until a caller uses the result as a function
-            Java::IsABag
-                if let [Expr::Builtin(Bi::Java(Java::BagCup), operands)] = args
-                    && let [left, right] = operands.as_slice() =>
-            {
-                let left = self.eval(left, env, cx)?;
-                let right = self.eval(right, env, cx)?;
-                merge_bags(&left, &right, self.budget())?;
-                return Ok(Value::TRUE);
-            }
             Java::TlcCache => return self.tlc_cache(args, env, cx),
             Java::PickSuccessor => return self.pick_successor(args, env, cx),
             Java::ToTrace => return self.to_trace_arg(args, env, cx),
@@ -634,7 +623,7 @@ impl<'p> Machine<'p> {
                     Held::Unknown => return Err(unheld(op, e)),
                     Held::Plain => {}
                 }
-                Ok(str_of(&formats::svg_elem(e)?))
+                Ok(str_of(&formats::svg_elem(e, budget)?))
             }
             (Java::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
@@ -666,13 +655,7 @@ impl<'p> Machine<'p> {
             (Java::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
                 .and_then(|r| self.regs.borrow().get(&r).cloned())
                 .unwrap_or_else(|| d.clone())),
-            (Java::SetToSeq, [s]) => {
-                if !s.is_set() {
-                    return Err(Fault::eval(format!("SetToSeq of {s}, which is not a set")));
-                }
-                // the Java lists the set as TLC normalizes it, which is its order here
-                Ok(Value::tuple(s.members(budget)?))
-            }
+            (Java::SetToSeq, [s]) => stdlib::set_to_seq(s, budget),
             (
                 Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs,
                 [Value::Str(r), Value::Str(s), Value::Str(t)],
@@ -689,40 +672,21 @@ impl<'p> Machine<'p> {
             (Java::ReplaceFirstSubSeq | Java::ReplaceAllSubSeqs, _) => {
                 self.eval(fallback.expect("callback body"), env, cx)
             }
-            (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
-            (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
-            (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v, self.budget())?)),
-            (Java::BagIn | Java::CopiesIn, [element, bag]) => {
-                let mut count = 0;
-                for (key, value) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
-                    if eq(element, &key, budget)? {
-                        count = crate::builtins::mod_int(&value)?;
-                        break;
-                    }
-                }
-                Ok(if op == Java::BagIn {
-                    Value::Bool(count > 0)
-                } else {
-                    Value::Int(count)
-                })
-            }
-            (Java::BagCardinality, [bag]) => {
-                let mut total = 0;
-                for (_, count) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
-                    total = add_counts(total, crate::builtins::mod_int(&count)?)?;
-                }
-                Ok(Value::Int(total))
-            }
-            (Java::BagCup, [left, right]) => {
-                let entries = merge_bags(left, right, budget)?;
-                Value::merged_function(entries, budget)
-            }
-            (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
+            (Java::SetToSeqs, [s]) => stdlib::set_to_seqs(s, budget),
+            (Java::LongestCommonPrefix, [s]) => stdlib::longest_common_prefix(s, i, budget),
+            (Java::IsABag, [v]) => bags::is_a_bag(v, budget).map(Value::Bool),
+            (Java::BagIn, [x, bag]) => bags::bag_in(x, bag, budget).map(Value::Bool),
+            (Java::CopiesIn, [x, bag]) => bags::copies_in(x, bag, budget),
+            (Java::BagCardinality, [bag]) => bags::bag_cardinality(bag, budget),
+            (Java::BagCup, [a, b]) => bags::bag_cup(a, b, budget),
+            (Java::IsInjective, [v]) => stdlib::is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);
                 }
-                let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
+                let fp64 = warpspec_value::tlc_ext::ValueFp64::new(usize::from(
+                    self.prog.fp.unwrap_or(0),
+                ))?;
                 let fp = fp64.fingerprint(v, budget)?;
                 Ok(Value::Int(i64::from(fp as i32)))
             }
@@ -1641,85 +1605,6 @@ impl<'p> Machine<'p> {
             &|m| self.has_model(m),
             self.budget(),
         )
-    }
-
-    /// SetToSeqs: every sequence holding each member of the finite set once, as a set
-    /// SequencesExt's LongestCommonPrefix as TLC's Java computes it: over the set's members in
-    /// the order TLC normalizes it, whose first is a shortest sequence, the prefix of the
-    /// first that every other shares. What the Java fails on, or computes otherwise than its
-    /// definition (strings, which TLC orders by when they were interned rather than by
-    /// length), is refused rather than worded as TLC words it
-    fn longest_common_prefix(&self, s: &Value) -> R<Value> {
-        let refuse = |why: &str| {
-            Err(Fault::unsupported(format!(
-                "LongestCommonPrefix of {s}, {why}, whose Java error the interpreter does not word as TLC does"
-            )))
-        };
-        if !s.is_set() {
-            return refuse("which is not a set");
-        }
-        let budget = self.budget();
-        if !matches!(crate::value::finite_val(s, budget), Ok(true)) {
-            return refuse("a set TLC cannot list");
-        }
-        let members = s.members(budget)?;
-        let mut seqs = Vec::with_capacity(members.len());
-        for m in members.iter() {
-            match m {
-                Value::Seq(xs, _) => seqs.push(xs.clone()),
-                _ => return refuse("a set of other values than sequences"),
-            }
-        }
-        let Some((first, rest)) = seqs.split_first() else {
-            return refuse("the empty set");
-        };
-        if rest.iter().any(|o| o.len() < first.len()) {
-            return refuse("whose first member as TLC orders it is not a shortest");
-        }
-        let mut upper = first.len();
-        for other in rest {
-            let mut idx = 0;
-            while idx < upper {
-                if !crate::value::eq(&first[idx], &other[idx], budget)? {
-                    upper = idx;
-                }
-                idx += 1;
-            }
-        }
-        Ok(Value::tuple(
-            budget.items_from(upper, first.iter().take(upper).cloned())?,
-        ))
-    }
-
-    fn set_to_seqs(&self, s: &Value) -> R<Value> {
-        if !s.is_set() {
-            return Err(Fault::unsupported(format!(
-                "SetToSeqs of {s}, which is not a set, whose Java error the interpreter does not word as TLC does"
-            )));
-        }
-        // TLC fails on a set it cannot list, in words tier 0 does not give
-        if !matches!(crate::value::finite_val(s, self.budget()), Ok(true)) {
-            return Err(Fault::unsupported(format!(
-                "SetToSeqs of the infinite set {s}"
-            )));
-        }
-        let budget = self.budget();
-        let xs = s.members(budget)?;
-        let n = xs.len();
-        if n > 9 {
-            return Err(Fault::unsupported(format!(
-                "SetToSeqs of a set of {n} members"
-            )));
-        }
-        let mut out = Vec::new();
-        let mut idx: Vec<usize> = (0..n).collect();
-        crate::builtins::permute(&mut idx, 0, &mut |p| {
-            out.push(Value::tuple(
-                budget.items_from(p.len(), p.iter().map(|&j| xs[j].clone()))?,
-            ));
-            Ok(())
-        })?;
-        Value::set(out, budget, true)
     }
 
     /// The record IOUtils' process and serialization operators give, its fields in TLC's
@@ -3194,130 +3079,6 @@ fn expr_mentions_op_with_env<'p>(
             hit
         }
     }
-}
-
-/// The positive entries of a bag sum, before TLC normalizes its domain
-fn merge_bags(left: &Value, right: &Value, budget: Budget<'_>) -> R<Vec<(Value, Value)>> {
-    if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
-        return Err(not_a_bag());
-    }
-    // graph keys are distinct and already in TLC order
-    let mut left = left
-        .graph(budget)?
-        .ok_or_else(not_a_bag)?
-        .into_iter()
-        .peekable();
-    let mut right = right
-        .graph(budget)?
-        .ok_or_else(not_a_bag)?
-        .into_iter()
-        .peekable();
-    let mut entries = Vec::new();
-    while let (Some((a, _)), Some((b, _))) = (left.peek(), right.peek()) {
-        // TLC calls equals on the right key. Conversion can fail on
-        // that side alone, for example a lazy key and a model value
-        let entry = match cmp(b, a, budget)? {
-            Ordering::Greater => left.next().unwrap(),
-            Ordering::Less => right.next().unwrap(),
-            Ordering::Equal => {
-                let (key, l) = left.next().unwrap();
-                let (_, r) = right.next().unwrap();
-                (key, Value::Int(add_counts(l.as_int()?, r.as_int()?)?))
-            }
-        };
-        budget.push(&mut entries, entry)?;
-    }
-    for entry in left.chain(right) {
-        budget.push(&mut entries, entry)?;
-    }
-    Ok(entries)
-}
-
-fn not_a_bag() -> Fault {
-    Fault::module("expected a bag of positive counts")
-}
-
-fn add_counts(total: i64, count: i64) -> R<i64> {
-    if count <= 0 {
-        return Err(Fault::module(format!(
-            "expected a positive bag count, got {count}"
-        )));
-    }
-    if count > i64::from(i32::MAX) - total {
-        // Java's Bags.addCounts uses Math.addExact in both integer modes.
-        // its EvalException is a module error even without --tlc-ints
-        return Err(Fault::module(format!(
-            "Overflow when computing {total}+{count}"
-        )));
-    }
-    Ok(total + count)
-}
-
-/// `Bags!IsABag(v)`: `TRUE` iff `v` is a function (sequence, record, or general function)
-/// whose every image value is a positive integer (`n > 0`), and `FALSE` for any other value.
-fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
-    let pos_int = |x: &Value| matches!(x, Value::Int(n) if *n > 0);
-    match v {
-        Value::Seq(xs, _) => Ok(xs.iter().all(pos_int)),
-        Value::Rec(fs, _) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
-        Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
-        Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-            is_a_bag(&mat, budget)
-        }
-        _ => Ok(false),
-    }
-}
-
-/// `Functions!IsInjective(v)` as TLC's Java computes it: whether no two of the values of the
-/// function, tuple or record `v`, or of the sets a set of records `[a : S, ...]` gives its
-/// fields, are equal. TLC fails on any other value, and on two values it cannot compare,
-/// which it meets in an order that depends on how it holds `v`; the interpreter refuses both
-/// rather than word TLC's error
-fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
-    if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-        return is_injective(&mat, budget);
-    }
-    let values: Vec<&Value> = match v {
-        Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
-        Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
-        Value::Lazy(l) => match &**l {
-            Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),
-            _ => {
-                return Err(Fault::unsupported(format!(
-                    "Functions!IsInjective of the set {v}, which TLC's Java fails on"
-                )));
-            }
-        },
-        _ => {
-            return Err(Fault::unsupported(format!(
-                "Functions!IsInjective of {v}, which is not a function and which TLC's Java fails on"
-            )));
-        }
-    };
-    // every pair is compared, even past a duplicate: TLC's Java visits the values in its own
-    // order, so an incomparable pair anywhere may fail there before any duplicate is found
-    let mut injective = true;
-    for (i, a) in values.iter().enumerate() {
-        for b in &values[i + 1..] {
-            // the pairs grow as the square of the length, so a long tuple must still see the
-            // deadline and cancellation
-            budget.tick()?;
-            match crate::value::eq(a, b, budget) {
-                Ok(true) => injective = false,
-                Ok(false) => {}
-                Err(Fault::Eval(m)) => {
-                    return Err(Fault::unsupported(format!(
-                        "Functions!IsInjective over values TLC's Java may compare in another order: {m}"
-                    )));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(injective)
 }
 
 /// Exact finite cardinality of a lazy set for `RandomSubset` unranking.

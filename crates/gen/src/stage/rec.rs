@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::stage::Root;
+use crate::univ::Staged;
 use warpspec_lir::ir::{BinOp, Int};
 
 /// The most iterations a recursion loop runs: past it the run stops with TLC's error, as
@@ -220,7 +221,7 @@ impl<'a> Plan<'a> {
 /// A loop value's packed type: a constant it always holds, which is not stored, or a type
 #[derive(Clone, Debug, PartialEq)]
 enum Lt {
-    C(CV),
+    C(Value),
     T(Ty),
 }
 
@@ -430,10 +431,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         plan: &Plan<'a>,
         finished: bool,
     ) -> R<(V, Vec<(V, &'a Ast)>)> {
-        let mut reached = V::C(CV::Bool(true));
+        let mut reached = V::C(Value::Bool(true));
         let mut cases = Vec::new();
         for (i, exit) in plan.exits.iter().enumerate() {
-            if matches!(reached, V::C(CV::Bool(false))) {
+            if matches!(reached, V::C(Value::Bool(false))) {
                 break;
             }
             if finished && i + 1 == plan.exits.len() {
@@ -453,7 +454,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if finished {
                 let taken = self.not(cx, step.clone())?;
                 let guard = self.and(cx, reached.clone(), taken)?;
-                if !matches!(guard, V::C(CV::Bool(false))) {
+                if !matches!(guard, V::C(Value::Bool(false))) {
                     cases.push((guard, exit.base));
                 }
             }
@@ -538,8 +539,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             comps.push(Comp::Right);
         }
         let ident = || match plan.acc {
-            Acc::Union => V::C(CV::Set(vec![])),
-            _ => V::C(CV::Tup(vec![])),
+            Acc::Union => V::C(Value::set_entries(vec![])),
+            _ => V::C(Value::tuple_entries(vec![])),
         };
         let init: Vec<V> = comps
             .iter()
@@ -651,12 +652,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             match w {
                 Wrap::Let(defs) => env = self.bind_let(&env, defs),
                 Wrap::Guard(c) => match self.ev(cx, &env, c)? {
-                    V::C(CV::Bool(true)) => {}
+                    V::C(Value::Bool(true)) => {}
                     V::B(g) => {
                         self.check(cx, g.clone(), Kind::Error(crate::stage::Raise::Core));
                         cx.conds.push(g);
                     }
-                    _ => return Err(crate::cv::eval_error("no CASE arm holds".into())),
+                    _ => return Err(crate::univ::eval_error("no CASE arm holds".into())),
                 },
             }
         }
@@ -756,7 +757,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let stop = self.not(cx, c.clone())?;
         let stop_code = bv(&stop)?;
         let mut next = cur.clone();
-        if !matches!(stop, V::C(CV::Bool(true))) {
+        if !matches!(stop, V::C(Value::Bool(true))) {
             let ok = (|| -> R<Option<()>> {
                 // the step's guards hold below; `Outer::leave` drops the conds they push
                 if let V::B(cs) = &c {
@@ -1035,10 +1036,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 for x in xs {
                     all.extend(Self::listing(&self.loop_ty(x, false)?)?);
                 }
-                let CV::Set(list) = CV::set(all) else {
+                let Value::Set(list) = Value::stage_set(all) else {
                     return None;
                 };
-                Some(Ty::Set(Rc::new(Univ::new(list))))
+                Some(Ty::Set(Rc::new(Univ::new(list.to_vec()))))
             }
             V::C(c) => Self::const_ty(std::slice::from_ref(c), seq),
             V::Tup(xs) if seq => {
@@ -1074,34 +1075,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// Every value of a scalar type, when there are few enough to make a bitset's universe
-    fn listing(t: &Ty) -> Option<Vec<CV>> {
+    fn listing(t: &Ty) -> Option<Vec<Value>> {
         match t {
             Ty::Int {
                 lo: Some(lo),
                 hi: Some(hi),
                 ..
-            } if hi - lo < MAX_POSSIBLE as i64 => Some((*lo..=*hi).map(CV::Int).collect()),
-            Ty::Bool => Some(vec![CV::Bool(false), CV::Bool(true)]),
+            } if hi - lo < MAX_POSSIBLE as i64 => Some((*lo..=*hi).map(Value::Int).collect()),
+            Ty::Bool => Some(vec![Value::Bool(false), Value::Bool(true)]),
             Ty::Enum(u) => Some(u.list.clone()),
             _ => None,
         }
     }
 
     /// The narrowest packed type of these constants
-    fn const_ty(cs: &[CV], seq: bool) -> Option<Ty> {
-        if cs.iter().all(|c| matches!(c, CV::Int(_))) {
+    fn const_ty(cs: &[Value], seq: bool) -> Option<Ty> {
+        if cs.iter().all(|c| matches!(c, Value::Int(_))) {
             let is: Vec<i64> = cs.iter().map(|c| c.as_int().unwrap()).collect();
             return Some(Ty::int_range(*is.iter().min()?, *is.iter().max()?));
         }
-        if cs.iter().all(|c| matches!(c, CV::Bool(_))) {
+        if cs.iter().all(|c| matches!(c, Value::Bool(_))) {
             return Some(Ty::Bool);
         }
-        if seq && cs.iter().all(|c| matches!(c, CV::Tup(_))) {
-            let elems: Vec<CV> = cs
+        if seq && cs.iter().all(|c| matches!(c, Value::Seq(_, _))) {
+            let elems: Vec<Value> = cs
                 .iter()
                 .flat_map(|c| {
-                    if let CV::Tup(x) = c {
-                        x.clone()
+                    if let Value::Seq(x, _) = c {
+                        x.to_vec()
                     } else {
                         vec![]
                     }
@@ -1109,7 +1110,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 .collect();
             let cap = cs
                 .iter()
-                .map(|c| if let CV::Tup(x) = c { x.len() } else { 0 })
+                .map(|c| if let Value::Seq(x, _) = c { x.len() } else { 0 })
                 .max()?;
             // no element yet: an element type the first one stored replaces
             let elem = if elems.is_empty() {
@@ -1123,16 +1124,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 cap_c: false,
             });
         }
-        if cs.iter().all(|c| matches!(c, CV::Set(_))) {
-            let mut all: Vec<CV> = cs.iter().flat_map(|c| c.elems().unwrap()).collect();
+        if cs.iter().all(|c| matches!(c, Value::Set(_))) {
+            let mut all: Vec<Value> = cs.iter().flat_map(|c| c.elems().unwrap()).collect();
             all.sort();
             all.dedup();
             return Some(Ty::Set(Rc::new(Univ::new(all))));
         }
-        let CV::Set(list) = CV::set(cs.to_vec()) else {
+        let Value::Set(list) = Value::stage_set(cs.to_vec()) else {
             return None;
         };
-        Some(Ty::Enum(Rc::new(Univ::new(list))))
+        Some(Ty::Enum(Rc::new(Univ::new(list.to_vec()))))
     }
 
     /// The type of a loop value that held `a` and now may also hold `v`; with `widen`, an
@@ -1153,17 +1154,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Some(Lt::T(j))
     }
 
-    fn join_const(&self, t: &Ty, x: &CV, seq: bool) -> Option<Ty> {
+    fn join_const(&self, t: &Ty, x: &Value, seq: bool) -> Option<Ty> {
         if self.encode_const(t, x).is_ok() {
             return Some(t.clone());
         }
         match t {
             Ty::Enum(u) => {
-                let CV::Set(list) = CV::set(u.list.iter().cloned().chain([x.clone()]).collect())
+                let Value::Set(list) =
+                    Value::stage_set(u.list.iter().cloned().chain([x.clone()]).collect())
                 else {
                     return None;
                 };
-                Some(Ty::Enum(Rc::new(Univ::new(list))))
+                Some(Ty::Enum(Rc::new(Univ::new(list.to_vec()))))
             }
             _ => Self::join_tys(t, &Self::const_ty(std::slice::from_ref(x), seq)?),
         }
@@ -1174,10 +1176,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     fn join_tys(s: &Ty, t: &Ty) -> Option<Ty> {
         match (s, t) {
             (Ty::Set(u), Ty::Set(w)) => {
-                let CV::Set(list) = CV::set(u.list.iter().chain(&w.list).cloned().collect()) else {
+                let Value::Set(list) =
+                    Value::stage_set(u.list.iter().chain(&w.list).cloned().collect())
+                else {
                     return None;
                 };
-                Some(Ty::Set(Rc::new(Univ::new(list))))
+                Some(Ty::Set(Rc::new(Univ::new(list.to_vec()))))
             }
             (
                 Ty::Seq {

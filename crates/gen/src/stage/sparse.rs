@@ -13,6 +13,7 @@
 use super::*;
 use crate::stage::BindTy;
 use crate::ty::{KeySeg, MAX_SET_CAP};
+use crate::univ::Staged;
 
 /// The value of a literal key or count, such as `12u64` or `0x1fu64`
 pub(super) fn lit(s: &Root) -> Option<u64> {
@@ -188,7 +189,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// The order key of a constant member, or None when type `t` cannot hold it
-    pub(crate) fn key_const(&self, t: &Ty, x: &CV) -> Option<u64> {
+    pub(crate) fn key_const(&self, t: &Ty, x: &Value) -> Option<u64> {
         // a member's code fits a word, as key_segments checks
         let code = u64::try_from(self.encode_const(t, x).ok()?).ok()?;
         Self::key_bits(t, code).ok()
@@ -205,7 +206,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let g = self.slot_used(cx, n, i);
             // a slot known to be unused holds padding, not a member, which must not be
             // re-encoded or tested; such slots follow every used one
-            if matches!(g, V::C(CV::Bool(false))) {
+            if matches!(g, V::C(Value::Bool(false))) {
                 continue;
             }
             // a literal key converts to a literal code, which decodes to constants
@@ -236,7 +237,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     if sort_stops(&u.list, ord) {
                         return None;
                     }
-                    let refs: Vec<&CV> = u.list.iter().collect();
+                    let refs: Vec<&Value> = u.list.iter().collect();
                     let order = ord.members(&refs)?;
                     let w = t.width().ok()?;
                     if w > 0 {
@@ -262,7 +263,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     if sort_stops(&u.list, ord) {
                         return None;
                     }
-                    let refs: Vec<&CV> = u.list.iter().collect();
+                    let refs: Vec<&Value> = u.list.iter().collect();
                     let order = ord.members(&refs)?;
                     if !order.iter().enumerate().all(|(i, &j)| i == j) {
                         return None;
@@ -276,8 +277,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 Ty::Rec(_) | Ty::Fun(_) | Ty::Var { .. } => {
                     let mut off = base;
-                    let kids: Vec<(CV, &Ty)> = match t {
-                        Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
+                    let kids: Vec<(Value, &Ty)> = match t {
+                        Ty::Rec(fs) => fs
+                            .iter()
+                            .map(|(n, t)| (Value::string(n.clone()), t))
+                            .collect(),
                         Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
                         Ty::Var { shapes, fields } => {
                             let w = crate::ty::clog2(shapes.len() as u128);
@@ -303,7 +307,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             off += w;
                             fields
                                 .iter()
-                                .map(|(n, t)| (CV::Str(n.clone()), t))
+                                .map(|(n, t)| (Value::string(n.clone()), t))
                                 .collect()
                         }
                         _ => unreachable!(),
@@ -313,11 +317,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         placed.push((k, ft, off));
                         off += ft.width().ok()?;
                     }
-                    let keys: Vec<CV> = placed.iter().map(|(k, _, _)| k.clone()).collect();
+                    let keys: Vec<Value> = placed.iter().map(|(k, _, _)| k.clone()).collect();
                     if sort_stops(&keys, ord) {
                         return None;
                     }
-                    let key_refs: Vec<&CV> = keys.iter().collect();
+                    let key_refs: Vec<&Value> = keys.iter().collect();
                     let order = ord.members(&key_refs)?;
                     for i in order {
                         let (_, ft, off) = placed[i];
@@ -496,7 +500,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         V::C(v) => Some(v.clone()),
                         _ => None,
                     })
-                    .collect::<Option<Vec<CV>>>()
+                    .collect::<Option<Vec<Value>>>()
                 {
                     if sort_stops(&cands, &self.order) {
                         return Err(
@@ -506,7 +510,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         );
                     }
                     if !self.in_tlc_order(cands.iter()) {
-                        let refs: Vec<&CV> = cands.iter().collect();
+                        let refs: Vec<&Value> = cands.iter().collect();
                         let order = self.order.members(&refs).ok_or_else(|| {
                             "ranging over a sparse set holding strings or model values in an order that depends on when TLC interned them, which is not known"
                                 .to_string()
@@ -531,7 +535,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut items = Vec::new();
         for (i, k) in ks.iter().enumerate() {
             let g = self.slot_used(cx, n, i);
-            if matches!(g, V::C(CV::Bool(false))) {
+            if matches!(g, V::C(Value::Bool(false))) {
                 continue;
             }
             let e = Self::code_expr(t, k)?;
@@ -550,7 +554,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut out = Vec::new();
         for (i, tk) in sks.iter().enumerate() {
             let g = self.slot_used(cx, sn, i);
-            if matches!(g, V::C(CV::Bool(false))) {
+            if matches!(g, V::C(Value::Bool(false))) {
                 continue;
             }
             let code = self.tlc_code_expr(cx, &perm, tk);
@@ -563,7 +567,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// Whether slot `i` of a set of `n` members holds one
     pub(super) fn slot_used(&self, cx: &mut Cx, n: &Root, i: usize) -> V {
         match lit(n) {
-            Some(c) => V::C(CV::Bool((i as u64) < c)),
+            Some(c) => V::C(Value::Bool((i as u64) < c)),
             None => V::B(self.t(
                 cx,
                 BindTy::Bool,
@@ -578,20 +582,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // how TLC holds a stored set leaves its members, which decide the fit, as they are
         let v = untagged(v);
         Ok(match (t, v) {
-            (_, C(c)) => C(CV::Bool(self.encode_const(t, c).is_ok())),
-            (Ty::Enum(u), E(w, _)) if u == w => C(CV::Bool(true)),
+            (_, C(c)) => C(Value::Bool(self.encode_const(t, c).is_ok())),
+            (Ty::Enum(u), E(w, _)) if u == w => C(Value::Bool(true)),
             // the members of the value's universe the type holds
             (_, E(w, _)) => {
-                let fit: Vec<CV> = w
+                let fit: Vec<Value> = w
                     .list
                     .iter()
                     .filter(|x| self.encode_const(t, x).is_ok())
                     .cloned()
                     .collect();
                 if fit.len() == w.len() {
-                    C(CV::Bool(true))
+                    C(Value::Bool(true))
                 } else {
-                    self.holds(cx, v, &C(CV::Set(fit)))?
+                    self.holds(cx, v, &C(Value::set_entries(fit)))?
                 }
             }
             (
@@ -602,12 +606,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 },
                 I(_),
             ) => {
-                let lo_ok = self.arith(cx, ">=", v.clone(), C(CV::Int(*lo)))?;
-                let hi_ok = self.arith(cx, "<=", v.clone(), C(CV::Int(*hi)))?;
+                let lo_ok = self.arith(cx, ">=", v.clone(), C(Value::Int(*lo)))?;
+                let hi_ok = self.arith(cx, "<=", v.clone(), C(Value::Int(*hi)))?;
                 self.and(cx, lo_ok, hi_ok)?
             }
-            (Ty::Bool, B(_)) => C(CV::Bool(true)),
-            (Ty::Enum(u), _) => self.holds(cx, v, &C(CV::Set(u.list.clone())))?,
+            (Ty::Bool, B(_)) => C(Value::Bool(true)),
+            (Ty::Enum(u), _) => self.holds(cx, v, &C(Value::set_entries(u.list.clone())))?,
             (Ty::Rec(_) | Ty::Var { .. }, Var(..)) | (Ty::Var { .. }, _) => {
                 self.sp_fits_rec(cx, t, v)?
             }
@@ -618,7 +622,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             // a bitset fits when it holds nothing outside the type's universe
             (Ty::Set(tu), Set(u, ws)) => {
-                let mut acc = C(CV::Bool(true));
+                let mut acc = C(Value::Bool(true));
                 for (i, y) in u.list.iter().enumerate() {
                     let (code, m) = &ws[i / 64];
                     if tu.idx.contains_key(y) || m >> (i % 64) & 1 == 0 {
@@ -631,8 +635,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 acc
             }
             (Ty::Set(tu), Elems(xs)) => {
-                let all = C(CV::Set(tu.list.clone()));
-                let mut acc = C(CV::Bool(true));
+                let all = C(Value::set_entries(tu.list.clone()));
+                let mut acc = C(Value::Bool(true));
                 for x in xs {
                     let inside = self.holds(cx, x, &all)?;
                     acc = self.and(cx, acc, inside)?;
@@ -640,18 +644,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 acc
             }
             (Ty::Rec(_) | Ty::Fun(_), _) => {
-                let kv: Vec<(CV, &Ty)> = match t {
-                    Ty::Rec(fs) => fs.iter().map(|(n, t)| (CV::Str(n.clone()), t)).collect(),
+                let kv: Vec<(Value, &Ty)> = match t {
+                    Ty::Rec(fs) => fs
+                        .iter()
+                        .map(|(n, t)| (Value::string(n.clone()), t))
+                        .collect(),
                     Ty::Fun(kv) => kv.iter().map(|(k, t)| (k.clone(), t)).collect(),
                     _ => unreachable!(),
                 };
                 let Some(g) = graph(v) else {
-                    return Ok(C(CV::Bool(false)));
+                    return Ok(C(Value::Bool(false)));
                 };
                 if g.len() != kv.len() || g.iter().zip(&kv).any(|((a, _), (b, _))| a != b) {
-                    return Ok(C(CV::Bool(false)));
+                    return Ok(C(Value::Bool(false)));
                 }
-                let mut acc = C(CV::Bool(true));
+                let mut acc = C(Value::Bool(true));
                 for ((_, x), (_, ft)) in g.iter().zip(&kv) {
                     let ok = self.sp_fits(cx, ft, x)?;
                     acc = self.and(cx, acc, ok)?;
@@ -665,7 +672,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
                 .into());
             }
-            _ => C(CV::Bool(false)),
+            _ => C(Value::Bool(false)),
         })
     }
 
@@ -673,10 +680,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// or `Ty::Var`): it has one of the type's field sets and each of its fields fits
     fn sp_fits_rec(&self, cx: &mut Cx, t: &Ty, v: &V) -> R<V> {
         use V::C;
-        let (shapes, fields): (Vec<CV>, &[(String, Ty)]) = match t {
+        let (shapes, fields): (Vec<Value>, &[(String, Ty)]) = match t {
             Ty::Rec(fs) => (
-                vec![CV::set(
-                    fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
+                vec![Value::stage_set(
+                    fs.iter().map(|(n, _)| Value::string(n.clone())).collect(),
                 )],
                 fs,
             ),
@@ -684,14 +691,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             _ => unreachable!(),
         };
         let Some((shape, vf)) = rec_parts(v) else {
-            return Ok(C(CV::Bool(false)));
+            return Ok(C(Value::Bool(false)));
         };
         let have = match &shape {
             V::E(u, _) => u.list.clone(),
             V::C(c) => vec![c.clone()],
             _ => unreachable!(),
         };
-        let mut acc = C(CV::Bool(false));
+        let mut acc = C(Value::Bool(false));
         for sh in have {
             if !shapes.contains(&sh) {
                 continue;
@@ -704,7 +711,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 sh.elems()?
             };
             for n in names {
-                let CV::Str(n) = n else {
+                let Value::Str(n) = n else {
                     return Err(format!("a field set holding {n:?}").into());
                 };
                 let (Some((_, ft)), Some((_, x))) = (
@@ -759,11 +766,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut hits = Vec::new();
         for (i, k) in ks.iter().enumerate() {
             let used = self.slot_used(cx, n, i);
-            if matches!(used, V::C(CV::Bool(false))) {
+            if matches!(used, V::C(Value::Bool(false))) {
                 continue;
             }
             let same = match (lit(k), lit(key)) {
-                (Some(a), Some(b)) => V::C(CV::Bool(a == b)),
+                (Some(a), Some(b)) => V::C(Value::Bool(a == b)),
                 _ => V::B(self.t(
                     cx,
                     BindTy::Bool,
@@ -787,7 +794,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // so with a member's that TLC reaches
         if clashes(t, x) {
             if lit(n) != Some(0) {
-                let mut err = V::C(CV::Bool(false));
+                let mut err = V::C(Value::Bool(false));
                 for (m, g) in self.sp_members(cx, s)? {
                     let c = self.tlc_clash(cx, t, x, &m)?;
                     let hit = self.and(cx, g, c)?;
@@ -798,12 +805,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             // a variant record that may hold a record without the clash may be a member
             if surely_clashes(t, x) {
-                return Ok(V::C(CV::Bool(false)));
+                return Ok(V::C(Value::Bool(false)));
             }
         }
         let ok = self.sp_fits(cx, t, x)?;
         let key = match &ok {
-            V::C(CV::Bool(false)) => return Ok(ok),
+            V::C(Value::Bool(false)) => return Ok(ok),
             V::C(_) => self.sp_key(cx, t, x)?,
             V::B(g) => Self::under(cx, g, true, |cx| self.sp_key(cx, t, x))?,
             _ => unreachable!(),
@@ -820,7 +827,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::Sparse(t2, n, ks) if t2 == t => {
                 for (i, k) in ks.iter().enumerate() {
                     let g = self.slot_used(cx, n, i);
-                    if !matches!(g, V::C(CV::Bool(false))) {
+                    if !matches!(g, V::C(Value::Bool(false))) {
                         out.push((k.clone(), g));
                     }
                 }
@@ -843,12 +850,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     ).into());
                 }
                 for x in xs {
-                    out.push((self.sp_key(cx, t, &V::C(x))?, V::C(CV::Bool(true))));
+                    out.push((self.sp_key(cx, t, &V::C(x))?, V::C(Value::Bool(true))));
                 }
             }
             V::Elems(xs) => {
                 for x in xs {
-                    out.push((self.sp_key(cx, t, x)?, V::C(CV::Bool(true))));
+                    out.push((self.sp_key(cx, t, x)?, V::C(Value::Bool(true))));
                 }
             }
             // each member keyed only where its guard holds, so a value it takes elsewhere
@@ -856,7 +863,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::X(sx) if let SetX::Guarded(ms) = &**sx => {
                 for (x, g) in ms {
                     let k = match g {
-                        V::C(CV::Bool(false)) => continue,
+                        V::C(Value::Bool(false)) => continue,
                         V::B(c) => Self::under(cx, c, true, |cx| self.sp_key(cx, t, x))?,
                         _ => self.sp_key(cx, t, x)?,
                     };
@@ -897,11 +904,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     ) -> R<V> {
         let items: Vec<(Root, V)> = items
             .into_iter()
-            .filter(|(_, g)| !matches!(g, V::C(CV::Bool(false))))
+            .filter(|(_, g)| !matches!(g, V::C(Value::Bool(false))))
             .collect();
         let all_lit: Option<Vec<u64>> = items
             .iter()
-            .map(|(k, g)| matches!(g, V::C(CV::Bool(true))).then(|| lit(k)).flatten())
+            .map(|(k, g)| {
+                matches!(g, V::C(Value::Bool(true)))
+                    .then(|| lit(k))
+                    .flatten()
+            })
             .collect();
         if let Some(mut keys) = all_lit {
             keys.sort();
@@ -959,8 +970,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if keep.len() > cap {
             return Err(format!("{} keep entries for {cap} slots", keep.len()).into());
         }
-        keep.resize(cap, V::C(CV::Bool(false)));
-        if keep.iter().all(|k| matches!(k, V::C(CV::Bool(false)))) {
+        keep.resize(cap, V::C(Value::Bool(false)));
+        if keep.iter().all(|k| matches!(k, V::C(Value::Bool(false)))) {
             return Ok(V::Sparse(t.clone(), Root::u64(0), vec![Root::u64(0); cap]));
         }
         let mut gs = Vec::new();
@@ -1001,11 +1012,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             unreachable!()
         };
         let members = self.sp_members(cx, s)?;
-        let mut keep = vec![V::C(CV::Bool(false)); ks.len()];
+        let mut keep = vec![V::C(Value::Bool(false)); ks.len()];
         let mut it = members.into_iter();
         for (i, slot) in keep.iter_mut().enumerate() {
             let used = self.slot_used(cx, n, i);
-            if matches!(used, V::C(CV::Bool(false))) {
+            if matches!(used, V::C(Value::Bool(false))) {
                 continue;
             }
             let (x, g) = it.next().expect("a used slot has a member");
@@ -1022,7 +1033,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// and tuples, which only a sparse set's members are typed from
     pub(super) fn sp_ty_of(&self, x: &V) -> Option<Ty> {
         match x {
-            V::C(c @ (CV::Set(_) | CV::Rec(_) | CV::Tup(_))) => {
+            V::C(c @ (Value::Set(_) | Value::Rec(_, _) | Value::Seq(_, _))) => {
                 Ty::elem_of(std::slice::from_ref(c)).ok()
             }
             V::Rec(fs) => Some(Ty::Rec(
@@ -1033,7 +1044,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::Tup(xs) => Some(Ty::Fun(
                 xs.iter()
                     .enumerate()
-                    .map(|(i, x)| Some((CV::Int(i as i64 + 1), self.sp_ty_of(x)?)))
+                    .map(|(i, x)| Some((Value::Int(i as i64 + 1), self.sp_ty_of(x)?)))
                     .collect::<Option<_>>()?,
             )),
             _ => self.ty_of(x),
@@ -1060,7 +1071,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     V::Elems(xs) => xs.iter().collect(),
                     V::X(sx) if let SetX::Guarded(ms) = &**sx => ms
                         .iter()
-                        .filter(|(_, g)| !matches!(g, V::C(CV::Bool(false))))
+                        .filter(|(_, g)| !matches!(g, V::C(Value::Bool(false))))
                         .map(|(x, _)| x)
                         .collect(),
                     _ => return Err(format!("{v:?} has no member type for a sparse set").into()),
@@ -1231,7 +1242,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut items = self.sp_items(cx, &a, &t)?;
                 items.extend(self.sp_items(cx, &b, &t)?);
                 if items.is_empty() {
-                    return Ok(V::C(CV::Set(vec![])));
+                    return Ok(V::C(Value::set_entries(vec![])));
                 }
                 let cap = items.len().min(MAX_ITEMS);
                 let u = self.sp_build(cx, &t, items, cap, sp_overflow())?;
@@ -1263,13 +1274,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut out = Vec::new();
                 for (x, g) in ms {
                     let inside = match g {
-                        V::C(CV::Bool(false)) => continue,
+                        V::C(Value::Bool(false)) => continue,
                         V::B(c) => Self::under(cx, c, true, |cx| self.sp_mem(cx, x, &b))?,
                         _ => self.sp_mem(cx, x, &b)?,
                     };
                     let lack = self.not(cx, inside)?;
                     let keep = self.and(cx, g.clone(), lack)?;
-                    if !matches!(keep, V::C(CV::Bool(false))) {
+                    if !matches!(keep, V::C(Value::Bool(false))) {
                         out.push((x.clone(), keep));
                     }
                 }
@@ -1283,7 +1294,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 for (x, g) in self.domain_of(cx, &a)? {
                     let x_in = V::C(x.clone());
                     let inside = match &g {
-                        V::C(CV::Bool(false)) => {
+                        V::C(Value::Bool(false)) => {
                             picked.push((x, g));
                             continue;
                         }
@@ -1308,10 +1319,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let V::Sparse(_, n, _) = x else {
                     unreachable!()
                 };
-                let mut acc = V::C(CV::Bool(true));
+                let mut acc = V::C(Value::Bool(true));
                 for (i, k) in ks.iter().enumerate() {
                     let used = self.slot_used(cx, n, i);
-                    if matches!(used, V::C(CV::Bool(false))) {
+                    if matches!(used, V::C(Value::Bool(false))) {
                         continue;
                     }
                     let has = self.sp_has(cx, &y, k)?;
@@ -1332,13 +1343,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if let V::C(c) = x {
             let xs = c.elems()?;
             if xs.len() > ks.len() && !xs.iter().any(|e| clashes(t, &V::C(e.clone()))) {
-                return Ok(V::C(CV::Bool(false)));
+                return Ok(V::C(Value::Bool(false)));
             }
         }
         let members: Vec<(V, V)> = match x {
             V::Elems(xs) => xs
                 .iter()
-                .map(|e| (e.clone(), V::C(CV::Bool(true))))
+                .map(|e| (e.clone(), V::C(Value::Bool(true))))
                 .collect(),
             _ => self
                 .domain_of(cx, x)?
@@ -1359,9 +1370,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         members: Vec<(V, V)>,
         inside: impl Fn(&Self, &mut Cx, &V) -> R<V>,
     ) -> R<V> {
-        let mut acc = V::C(CV::Bool(true));
+        let mut acc = V::C(Value::Bool(true));
         for (e, g) in members {
-            if matches!(g, V::C(CV::Bool(false))) {
+            if matches!(g, V::C(Value::Bool(false))) {
                 continue;
             }
             let guards: Vec<Root> = [&acc, &g]
@@ -1376,7 +1387,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let ng = self.not(cx, g)?;
             let ok = self.or(cx, ng, has)?;
             acc = self.and(cx, acc, ok)?;
-            if matches!(acc, V::C(CV::Bool(false))) {
+            if matches!(acc, V::C(Value::Bool(false))) {
                 break;
             }
         }
@@ -1447,11 +1458,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                                 Root::from(&n).binary(BinOp::Gt, Root::from(0)),
                             ),
                         ));
-                        let mut err = V::C(CV::Bool(false));
+                        let mut err = V::C(Value::Bool(false));
                         for (i, ((ea, ga), (eb, _))) in ma.iter().zip(&mb).enumerate() {
                             let here = self.and(cx, reach.clone(), ga.clone())?;
                             let c = match &here {
-                                V::C(CV::Bool(false)) => break,
+                                V::C(Value::Bool(false)) => break,
                                 V::B(g) => {
                                     Self::under(cx, g, true, |cx| self.tlc_clash(cx, tb, ea, eb))?
                                 }
@@ -1475,7 +1486,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (V::Sparse(t, n, ks), V::C(c)) | (V::C(c), V::Sparse(t, n, ks)) => {
                 let xs = c.elems()?;
                 if xs.len() > ks.len() {
-                    return Ok(V::C(CV::Bool(false)));
+                    return Ok(V::C(Value::Bool(false)));
                 }
                 let s = if matches!(a, V::Sparse(..)) { a } else { b };
                 if xs.iter().any(|x| clashes(t, &V::C(x.clone()))) {
@@ -1486,13 +1497,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     .map(|x| self.key_const(t, x))
                     .collect::<Option<Vec<u64>>>()
                 else {
-                    return Ok(V::C(CV::Bool(false)));
+                    return Ok(V::C(Value::Bool(false)));
                 };
                 let lits = self.sp_build(
                     cx,
                     t,
                     keys.into_iter()
-                        .map(|k| (Root::u64(k), V::C(CV::Bool(true))))
+                        .map(|k| (Root::u64(k), V::C(Value::Bool(true))))
                         .collect(),
                     ks.len(),
                     sp_overflow(),
@@ -1515,7 +1526,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 if let (Some(k), Some(j)) = (set_kind(other), top_of_type(t))
                     && stops(k, j)
                 {
-                    let held = self.arith(cx, ">", m, V::C(CV::Int(0)))?;
+                    let held = self.arith(cx, ">", m, V::C(Value::Int(0)))?;
                     let err = self.and(cx, sized, held)?;
                     let ok = self.not(cx, err)?;
                     self.check(cx, bv(&ok)?, Kind::Error(crate::stage::Raise::Core));
@@ -1527,7 +1538,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     self.and(cx, one, two)
                 };
                 let same = match &sized {
-                    V::C(CV::Bool(false)) => return Ok(sized),
+                    V::C(Value::Bool(false)) => return Ok(sized),
                     V::B(c) => Self::under(cx, c, true, both)?,
                     _ => both(cx)?,
                 };
@@ -1539,7 +1550,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// Whether the sets `a` and `b` are both empty, the one way sets whose members are of
     /// classes TLC refuses to compare are equal
     fn both_empty(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
-        let zero = V::C(CV::Int(0));
+        let zero = V::C(Value::Int(0));
         let (m, n) = (self.card(cx, a)?, self.card(cx, b)?);
         let none = self.eq(cx, &m, &zero)?;
         let none2 = self.eq(cx, &n, &zero)?;
@@ -1550,21 +1561,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// one of which clashes with `s`'s type: FALSE, but TLC compares sets of one size member
     /// by member in order, stopping at the first unequal pair, and stops with an error when
     /// that pair is one it refuses to compare
-    fn sp_eq_clash(&self, cx: &mut Cx, s: &V, n: &Root, xs: &[CV]) -> R<V> {
+    fn sp_eq_clash(&self, cx: &mut Cx, s: &V, n: &Root, xs: &[Value]) -> R<V> {
         let V::Sparse(t, ..) = s else { unreachable!() };
         let members = self.sp_members(cx, s)?;
         if members.len() < xs.len() {
-            return Ok(V::C(CV::Bool(false)));
+            return Ok(V::C(Value::Bool(false)));
         }
         let mut reached = match lit(n) {
-            Some(c) => V::C(CV::Bool(c == xs.len() as u64)),
+            Some(c) => V::C(Value::Bool(c == xs.len() as u64)),
             None => V::B(self.t(
                 cx,
                 BindTy::Bool,
                 Root::from(&n).binary(BinOp::Eq, Root::from(&xs.len())),
             )),
         };
-        let mut err = V::C(CV::Bool(false));
+        let mut err = V::C(Value::Bool(false));
         for (x, (m, _)) in xs.iter().zip(&members) {
             let x = V::C(x.clone());
             if clashes(t, &x) {
@@ -1573,13 +1584,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 err = self.or(cx, err, hit)?;
                 // a member that equals none of the type's ends the comparison unequal
                 if surely_clashes(t, &x) {
-                    reached = V::C(CV::Bool(false));
+                    reached = V::C(Value::Bool(false));
                     break;
                 }
             }
             let same = self.same(cx, &x, m)?;
             reached = self.and(cx, reached, same)?;
-            if matches!(reached, V::C(CV::Bool(false))) {
+            if matches!(reached, V::C(Value::Bool(false))) {
                 break;
             }
         }
@@ -1630,7 +1641,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             unreachable!()
         };
         match lit(n) {
-            Some(c) => V::C(CV::Int(c as i64)),
+            Some(c) => V::C(Value::Int(c as i64)),
             None => self.ti(
                 cx,
                 Root::from(&n).cast(Int::I64),
@@ -1727,7 +1738,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         t: &Ty,
         n: &Pos,
         ps: &[Pos],
-        v: &CV,
+        v: &Value,
         words: &mut [u64],
     ) -> R<()> {
         let Ty::Sparse { elem, .. } = t else {
@@ -1769,12 +1780,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     fn tlc_clash(&self, cx: &mut Cx, t: &Ty, x: &V, m: &V) -> R<V> {
         let tf = Self::class_clash(t, x);
         if tf || !clashes(t, x) {
-            return Ok(V::C(CV::Bool(tf)));
+            return Ok(V::C(Value::Bool(tf)));
         }
         if set_clash(t, x) {
             let (a, b) = (self.card(cx, x)?, self.card(cx, m)?);
             let sized = self.eq(cx, &a, &b)?;
-            let held = self.arith(cx, ">", a, V::C(CV::Int(0)))?;
+            let held = self.arith(cx, ">", a, V::C(Value::Int(0)))?;
             return self.and(cx, sized, held);
         }
         if nested_clash(t, x) {
@@ -1783,13 +1794,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // a value only the run picks clashes as the one it holds. Choices that clash alike,
         // as records that agree up to the clashing field do, share one test of the choice
         if let Some((sel, views)) = alternatives(x) {
-            let mut groups: Vec<(V, Vec<CV>)> = Vec::new();
+            let mut groups: Vec<(V, Vec<Value>)> = Vec::new();
             for (which, view) in views {
                 if !clashes(t, &view) {
                     continue;
                 }
                 let c = self.tlc_clash(cx, t, &view, m)?;
-                if matches!(c, V::C(CV::Bool(false))) {
+                if matches!(c, V::C(Value::Bool(false))) {
                     continue;
                 }
                 let key = format!("{c:?}");
@@ -1798,11 +1809,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     None => groups.push((c, vec![which])),
                 }
             }
-            let mut err = V::C(CV::Bool(false));
+            let mut err = V::C(Value::Bool(false));
             for (c, ws) in groups {
                 let is = match &ws[..] {
                     [w] => self.eq(cx, &sel, &V::C(w.clone()))?,
-                    _ => self.holds(cx, &sel, &V::C(CV::set(ws)))?,
+                    _ => self.holds(cx, &sel, &V::C(Value::stage_set(ws)))?,
                 };
                 let hit = self.and(cx, is, c)?;
                 err = self.or(cx, err, hit)?;
@@ -1814,16 +1825,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // its shape is the probe's
         let (mut reached, mf) = match (t, rec_parts(m)) {
             (Ty::Var { .. }, Some((shape, mf))) => {
-                let names = CV::set(xf.iter().map(|(k, ..)| k.clone()).collect());
+                let names = Value::stage_set(xf.iter().map(|(k, ..)| k.clone()).collect());
                 let same = self.eq(cx, &shape, &V::C(names))?;
-                (same, mf.into_iter().map(|(n, v)| (CV::Str(n), v)).collect())
+                (
+                    same,
+                    mf.into_iter().map(|(n, v)| (Value::string(n), v)).collect(),
+                )
             }
             _ => (
-                V::C(CV::Bool(true)),
+                V::C(Value::Bool(true)),
                 graph(m).ok_or_else(|| format!("a member of {t:?} without fields: {m:?}"))?,
             ),
         };
-        let mut err = V::C(CV::Bool(false));
+        let mut err = V::C(Value::Bool(false));
         for (k, xv, ft) in &xf {
             let Some((_, mv)) = mf.iter().find(|(j, _)| j == k) else {
                 return Err(format!("field {k} missing from a member of {t:?}").into());
@@ -1840,14 +1854,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // a set that may clash equals the member's only where both are empty
             let same = if set_clash(ft, xv) {
                 let (a, b) = (self.card(cx, xv)?, self.card(cx, mv)?);
-                let none = self.eq(cx, &a, &V::C(CV::Int(0)))?;
-                let none2 = self.eq(cx, &b, &V::C(CV::Int(0)))?;
+                let none = self.eq(cx, &a, &V::C(Value::Int(0)))?;
+                let none2 = self.eq(cx, &b, &V::C(Value::Int(0)))?;
                 self.and(cx, none, none2)?
             } else {
                 self.eq_lit(cx, xv, mv)?
             };
             reached = self.and(cx, reached, same)?;
-            if matches!(reached, V::C(CV::Bool(false))) {
+            if matches!(reached, V::C(Value::Bool(false))) {
                 break;
             }
         }
@@ -1864,10 +1878,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (_, V::C(c)) => (c.elems()?, x),
             // a runtime set literal clashes as the constant set it holds, of the few it may
             (V::Elems(_), _) if let Some(cs) = consts_of(x) => {
-                let mut err = V::C(CV::Bool(false));
+                let mut err = V::C(Value::Bool(false));
                 for c in cs {
                     let is = self.lit_is(cx, x, &c)?;
-                    if matches!(is, V::C(CV::Bool(false))) {
+                    if matches!(is, V::C(Value::Bool(false))) {
                         continue;
                     }
                     let hit = self.set_walk_clash(cx, &V::C(c), m)?;
@@ -1884,20 +1898,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         let (a, b) = (self.card(cx, x)?, self.card(cx, m)?);
         let sized = self.eq(cx, &a, &b)?;
-        if matches!(sized, V::C(CV::Bool(false))) || xs.is_empty() {
-            return Ok(V::C(CV::Bool(false)));
+        if matches!(sized, V::C(Value::Bool(false))) || xs.is_empty() {
+            return Ok(V::C(Value::Bool(false)));
         }
         // at[i]: TLC has found the first i members of `other` equal to the first i of `xs`
         // and compares its next member with xs[i]
-        let mut at = vec![V::C(CV::Bool(false)); xs.len() + 1];
-        at[0] = V::C(CV::Bool(true));
-        let mut err = V::C(CV::Bool(false));
+        let mut at = vec![V::C(Value::Bool(false)); xs.len() + 1];
+        at[0] = V::C(Value::Bool(true));
+        let mut err = V::C(Value::Bool(false));
         for (u, g) in self.domain_of(cx, other)? {
-            let mut next = vec![V::C(CV::Bool(false)); xs.len() + 1];
+            let mut next = vec![V::C(Value::Bool(false)); xs.len() + 1];
             next[xs.len()] = at[xs.len()].clone();
             let ng = self.not(cx, g.clone())?;
             for (i, xi) in xs.iter().enumerate() {
-                if matches!(at[i], V::C(CV::Bool(false))) {
+                if matches!(at[i], V::C(Value::Bool(false))) {
                     continue;
                 }
                 let here = self.and(cx, at[i].clone(), g.clone())?;
@@ -1918,29 +1932,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// Whether `x` is the constant `c`, for a value `consts_of` lists: a set literal is `c`
     /// when each element is a member of `c` and each member of `c` is an element, which needs
     /// no universe its runtime elements range over
-    fn lit_is(&self, cx: &mut Cx, x: &V, c: &CV) -> R<V> {
+    fn lit_is(&self, cx: &mut Cx, x: &V, c: &Value) -> R<V> {
         let V::Elems(ys) = x else {
             return self.same(cx, x, &V::C(c.clone()));
         };
         let Ok(cs) = c.elems() else {
-            return Ok(V::C(CV::Bool(false)));
+            return Ok(V::C(Value::Bool(false)));
         };
-        let mut hits = vec![vec![V::C(CV::Bool(false)); cs.len()]; ys.len()];
+        let mut hits = vec![vec![V::C(Value::Bool(false)); cs.len()]; ys.len()];
         for (i, y) in ys.iter().enumerate() {
             for (j, e) in cs.iter().enumerate() {
                 hits[i][j] = self.lit_is(cx, y, e)?;
             }
         }
-        let mut all = V::C(CV::Bool(true));
+        let mut all = V::C(Value::Bool(true));
         for row in &hits {
-            let mut any = V::C(CV::Bool(false));
+            let mut any = V::C(Value::Bool(false));
             for h in row {
                 any = self.or(cx, any, h.clone())?;
             }
             all = self.and(cx, all, any)?;
         }
         for j in 0..cs.len() {
-            let mut any = V::C(CV::Bool(false));
+            let mut any = V::C(Value::Bool(false));
             for row in &hits {
                 any = self.or(cx, any, row[j].clone())?;
             }
@@ -1959,10 +1973,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let Some(cs) = cs else {
             return self.same(cx, x, y);
         };
-        let mut out = V::C(CV::Bool(false));
+        let mut out = V::C(Value::Bool(false));
         for c in cs {
             let is = self.lit_is(cx, x, &c)?;
-            if matches!(is, V::C(CV::Bool(false))) {
+            if matches!(is, V::C(Value::Bool(false))) {
                 continue;
             }
             let same = self.same(cx, &V::C(c), y)?;
@@ -2029,7 +2043,7 @@ fn set_clash(t: &Ty, x: &V) -> bool {
 fn nested_clash(t: &Ty, x: &V) -> bool {
     let Ty::Set(u) = t else { return false };
     let xs = match untagged(x) {
-        V::C(c @ CV::Set(_)) => match c.elems() {
+        V::C(c @ Value::Set(_)) => match c.elems() {
             Ok(xs) => xs,
             Err(_) => return false,
         },
@@ -2051,13 +2065,13 @@ const MAX_LITERAL_VALUES: usize = 256;
 
 /// The constant values `x` may be, when they are few enough to list: a constant, a Boolean,
 /// an enum's values, and set literals of such values
-fn consts_of(x: &V) -> Option<Vec<CV>> {
+fn consts_of(x: &V) -> Option<Vec<Value>> {
     Some(match untagged(x) {
         V::C(c) => vec![c.clone()],
-        V::B(_) => vec![CV::Bool(false), CV::Bool(true)],
+        V::B(_) => vec![Value::Bool(false), Value::Bool(true)],
         V::E(u, _) => u.list.clone(),
         V::Elems(ys) => {
-            let mut combos: Vec<Vec<CV>> = vec![Vec::new()];
+            let mut combos: Vec<Vec<Value>> = vec![Vec::new()];
             for y in ys {
                 let cs = consts_of(y)?;
                 if combos.len() * cs.len() > MAX_LITERAL_VALUES {
@@ -2074,10 +2088,12 @@ fn consts_of(x: &V) -> Option<Vec<CV>> {
                     })
                     .collect();
             }
-            let CV::Set(all) = CV::set(combos.into_iter().map(CV::set).collect()) else {
+            let Value::Set(all) =
+                Value::stage_set(combos.into_iter().map(Value::stage_set).collect())
+            else {
                 unreachable!()
             };
-            all
+            all.to_vec()
         }
         _ => return None,
     })
@@ -2086,8 +2102,8 @@ fn consts_of(x: &V) -> Option<Vec<CV>> {
 /// Whether TLC comparing the constants `a` and `b` for equality stops with an error: values
 /// of classes it refuses to compare, or such values where it compares sets of one size, or
 /// functions of one domain, part by part in order up to the first unequal part
-fn cv_clash(a: &CV, b: &CV) -> bool {
-    let parts = |ps: Vec<(CV, CV)>| {
+fn cv_clash(a: &Value, b: &Value) -> bool {
+    let parts = |ps: Vec<(Value, Value)>| {
         for (x, y) in ps {
             if cv_clash(&x, &y) {
                 return true;
@@ -2106,7 +2122,7 @@ fn cv_clash(a: &CV, b: &CV) -> bool {
         },
         // TLC compares functions of one size key by key and value by value, the keys as
         // values in their own right, so keys TLC refuses to compare stop it too
-        (Top::Fcn, _) => match (a.graph(), b.graph()) {
+        (Top::Fcn, _) => match (a.stage_graph(), b.stage_graph()) {
             (Some(xs), Some(ys)) if xs.len() == ys.len() => parts(
                 xs.into_iter()
                     .zip(ys)
@@ -2122,7 +2138,7 @@ fn cv_clash(a: &CV, b: &CV) -> bool {
 /// The one class every member of the set `x` may have, if they share one
 fn set_kind(x: &V) -> Option<Top> {
     match untagged(x) {
-        V::C(CV::Set(xs)) => top_of_all(xs.iter()),
+        V::C(Value::Set(xs)) => top_of_all(xs.iter()),
         V::Set(u, _) => top_of_all(u.list.iter()),
         V::Elems(xs) => {
             let k = top(xs.first()?)?;
@@ -2136,7 +2152,7 @@ fn set_kind(x: &V) -> Option<Top> {
 /// knows: the runtime value that picks the choice, and each choice as (the constant that
 /// picks it, the value it then is). An enum's choices are its values; a variant record's are
 /// its field sets, with the record of those fields, and the model values it may be instead
-fn alternatives(x: &V) -> Option<(V, Vec<(CV, V)>)> {
+fn alternatives(x: &V) -> Option<(V, Vec<(Value, V)>)> {
     if let V::E(u, _) = x {
         // an enum of scalars clashes as one kind, which `top` reads off it
         if u.list
@@ -2160,7 +2176,7 @@ fn alternatives(x: &V) -> Option<(V, Vec<(CV, V)>)> {
         let names = sh.elems().ok()?;
         let view: Vec<(String, V)> = fs
             .iter()
-            .filter(|(n, _)| names.contains(&CV::Str(n.clone())))
+            .filter(|(n, _)| names.contains(&Value::string(n.clone())))
             .cloned()
             .collect();
         if view.len() != names.len() {
@@ -2173,13 +2189,13 @@ fn alternatives(x: &V) -> Option<(V, Vec<(CV, V)>)> {
 
 /// A field of a record or tuple compared with a member: its key, its value, and the type
 /// the member's field has
-type CmpField<'t> = (CV, V, &'t Ty);
+type CmpField<'t> = (Value, V, &'t Ty);
 
 /// The fields of `x` in the order TLC compares them, with the type `t` gives each, when `x`
 /// is a record of one of `t`'s field sets or a tuple of `t`'s length
 fn cmp_fields<'t>(t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
-    let xf: Vec<(CV, V)> = match rec_parts(x) {
-        Some((V::C(_), fs)) => fs.into_iter().map(|(n, v)| (CV::Str(n), v)).collect(),
+    let xf: Vec<(Value, V)> = match rec_parts(x) {
+        Some((V::C(_), fs)) => fs.into_iter().map(|(n, v)| (Value::string(n), v)).collect(),
         Some(_) => return None,
         None => graph(x)?,
     };
@@ -2188,12 +2204,12 @@ fn cmp_fields<'t>(t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
             && fs
                 .iter()
                 .zip(&xf)
-                .all(|((n, _), (k, _))| *k == CV::Str(n.clone())))
+                .all(|((n, _), (k, _))| *k == Value::string(n.clone())))
         .then(|| fs.iter().map(|(_, t)| t).collect())?,
         Ty::Fun(kv) => (kv.len() == xf.len() && kv.iter().zip(&xf).all(|((j, _), (k, _))| j == k))
             .then(|| kv.iter().map(|(_, t)| t).collect())?,
         Ty::Var { shapes, fields } => {
-            let names = CV::set(xf.iter().map(|(k, _)| k.clone()).collect());
+            let names = Value::stage_set(xf.iter().map(|(k, _)| k.clone()).collect());
             if !shapes.list.contains(&names) {
                 return None;
             }
@@ -2201,7 +2217,7 @@ fn cmp_fields<'t>(t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
                 .map(|(k, _)| {
                     fields
                         .iter()
-                        .find(|(n, _)| CV::Str(n.clone()) == *k)
+                        .find(|(n, _)| Value::string(n.clone()) == *k)
                         .map(|(_, t)| t)
                 })
                 .collect::<Option<Vec<_>>>()?
@@ -2211,7 +2227,7 @@ fn cmp_fields<'t>(t: &'t Ty, x: &V) -> Option<Vec<CmpField<'t>>> {
     Some(
         xf.into_iter()
             .zip(fts)
-            .map(|((k, v), ft): ((CV, V), &Ty)| (k, v, ft))
+            .map(|((k, v), ft): ((Value, V), &Ty)| (k, v, ft))
             .collect(),
     )
 }
@@ -2231,7 +2247,7 @@ fn top_of_type(t: &Ty) -> Option<Top> {
 }
 
 /// The one kind every value of `xs` has, if they share one
-fn top_of_all<'c>(mut xs: impl Iterator<Item = &'c CV>) -> Option<Top> {
+fn top_of_all<'c>(mut xs: impl Iterator<Item = &'c Value>) -> Option<Top> {
     let k = top_cv(xs.next()?);
     xs.all(|x| top_cv(x) == k).then_some(k)
 }

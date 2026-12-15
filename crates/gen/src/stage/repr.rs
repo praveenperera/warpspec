@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::{CV, R, V};
+use super::{R, V, Value};
 
 /// Whether a value is held over an `IntervalValue`, or is the listed form: never, always,
 /// where a Boolean code holds at run time, or for values the generator cannot tell apart
@@ -27,8 +27,8 @@ pub enum Intv {
 impl Intv {
     pub fn from_v(v: V) -> R<Self> {
         match v {
-            V::C(CV::Bool(false)) => Ok(Self::No),
-            V::C(CV::Bool(true)) => Ok(Self::Yes),
+            V::C(Value::Bool(false)) => Ok(Self::No),
+            V::C(Value::Bool(true)) => Ok(Self::Yes),
             V::B(c) => Ok(Self::Cond(c)),
             other => Err(format!("expected a boolean for interval flag, got {other:?}").into()),
         }
@@ -37,8 +37,8 @@ impl Intv {
     /// The Boolean the flag stands for, or None where the generator cannot tell
     pub fn known(&self) -> Option<V> {
         match self {
-            Self::No => Some(V::C(CV::Bool(false))),
-            Self::Yes => Some(V::C(CV::Bool(true))),
+            Self::No => Some(V::C(Value::Bool(false))),
+            Self::Yes => Some(V::C(Value::Bool(true))),
             Self::Cond(c) => Some(V::B(c.clone())),
             Self::Unknown => None,
         }
@@ -221,9 +221,9 @@ impl Place {
 
     /// The place of the value at key `k` where the function is read as a record, a step
     /// only a string key has; any other key's value is read as a member
-    pub fn key(&self, k: &CV) -> Place {
+    pub fn key(&self, k: &Value) -> Place {
         match k {
-            CV::Str(f) => self.field(f),
+            Value::Str(f) => self.field(f),
             _ => self.member(),
         }
     }

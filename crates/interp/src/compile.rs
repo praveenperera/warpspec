@@ -815,7 +815,7 @@ impl<'a> Compiler<'a> {
             Ast::Str(s) => Expr::Lit(Value::Str(self.g.interner.atom(s))),
             Ast::Bool(b) => Expr::Lit(Value::Bool(*b)),
             Ast::Ident(n) => self.ident(n),
-            Ast::Apply(n, args) if n == warpspec_sema::overrides::STRING_CALLBACK => {
+            Ast::Intrinsic(warpspec_syntax::lower::Intrinsic::StringCallback, args) => {
                 let [Ast::Str(name), rest @ ..] = args.as_slice() else {
                     unreachable!()
                 };
@@ -826,6 +826,7 @@ impl<'a> Compiler<'a> {
                 };
                 Expr::Builtin(Bi::Java(op), rest.iter().map(|a| self.expr(a)).collect())
             }
+            Ast::Intrinsic(..) => unsupported("generator-only intrinsic"),
             Ast::Apply(n, args) => self.apply(n, args),
             Ast::At => match self.lookup("@") {
                 Some((slot, _)) => Expr::Local(slot),

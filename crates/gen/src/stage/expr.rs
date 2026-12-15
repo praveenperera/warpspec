@@ -70,12 +70,12 @@ pub(crate) enum QuantUse {
 pub struct QuantFaultCode(u64);
 
 impl QuantFaultCode {
-    pub(super) fn encode(index: usize) -> crate::cv::R<Self> {
+    pub(super) fn encode(index: usize) -> crate::univ::R<Self> {
         u64::try_from(index)
             .ok()
             .and_then(|i| i.checked_add(2))
             .map(Self)
-            .ok_or_else(|| crate::cv::Fault::unsupported("too many quantifier checks"))
+            .ok_or_else(|| crate::univ::Fault::unsupported("too many quantifier checks"))
     }
 
     pub(crate) fn get(self) -> u64 {

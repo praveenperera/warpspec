@@ -81,6 +81,27 @@ pub const FUNCTION_APP: &str = "!app";
 /// definition `T!:` of `e`
 pub const THEOREM_STATEMENT: &str = "!:";
 
+/// A call introduced by semantic lowering, outside the user name space
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intrinsic {
+    /// Invoke a string override with a source fallback
+    StringCallback,
+    /// Evaluate a bundled Java override
+    JavaOverride,
+    /// Convert a bag multiplicity
+    BagCount,
+    /// Check operands before running a bag operation
+    CheckBags,
+    /// Check sequence arguments before a fold
+    CheckFold,
+    /// Reject a modified module with Java overrides
+    ModifiedJava,
+    /// Reject an inaccessible native operator
+    QualifiedNative,
+    /// Reject a configuration override inside a local instance
+    LetCfgOverride,
+}
+
 /// A lowered expression
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ast {
@@ -94,6 +115,8 @@ pub enum Ast {
     Ident(String),
     /// A name applied to arguments, possibly qualified (`I!Op(a)`)
     Apply(String, Vec<Ast>),
+    /// A semantic operation with its operands
+    Intrinsic(Intrinsic, Vec<Ast>),
     /// `@` in an EXCEPT
     At,
     /// `L :: e`, preserved so `SpecProcessor.processConfigProps` does not hoist labeled `[]P`
@@ -195,6 +218,8 @@ pub enum InstanceRole {
     Substitution,
     /// A definition wrapped in a SubstInNode, which TLC treats as one action
     SubstitutedCopy,
+    /// A private helper of a Java override, independent of configuration replacements
+    BuiltinCopy,
 }
 
 /// An operator definition
@@ -442,6 +467,7 @@ pub fn children(a: &Ast) -> Vec<&Ast> {
         Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Ident(_) | Ast::At => vec![],
         Ast::Lambda(_, x) => vec![x],
         Ast::Apply(_, v)
+        | Ast::Intrinsic(_, v)
         | Ast::And(v)
         | Ast::Or(v)
         | Ast::Product(v)
@@ -529,6 +555,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
         Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Ident(_) | Ast::At => a.clone(),
         Ast::Lambda(ps, x) => Ast::Lambda(ps.clone(), b(f(x))),
         Ast::Apply(n, v) => Ast::Apply(n.clone(), all(v, f)),
+        Ast::Intrinsic(op, v) => Ast::Intrinsic(*op, all(v, f)),
         Ast::And(v) => Ast::And(all(v, f)),
         Ast::Or(v) => Ast::Or(all(v, f)),
         Ast::Product(v) => Ast::Product(all(v, f)),

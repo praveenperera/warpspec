@@ -15,6 +15,7 @@
 
 use super::expr::Collection;
 use super::*;
+use crate::univ::Staged;
 use warpspec_lir::ir::LazySet;
 
 fn lazy_code(s: &LazySet) -> String {
@@ -52,12 +53,12 @@ pub struct Seeds {
     /// The names in TLC's order, which the model's arena orders strings and model values by
     order: Vec<String>,
     pub ops: Vec<(SeedOp, u32)>,
-    vals: HashMap<CV, u32>,
+    vals: HashMap<Value, u32>,
     strs: HashMap<String, u32>,
     /// Each universe whose members a model looks up as handles, with its table's index
     pub tables: Vec<(Rc<Univ>, Vec<u32>)>,
     /// Each lazily tested constant set, with its index
-    pub lazies: Vec<(CV, LazySet)>,
+    pub lazies: Vec<(Value, LazySet)>,
 }
 
 impl Default for Seeds {
@@ -323,39 +324,40 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// The handle literal of constant `c`, interned into the seed on first use
-    pub fn h_const(&self, c: &CV) -> R<Root> {
+    pub fn h_const(&self, c: &Value) -> R<Root> {
         Ok(Root::u32(self.h_seed(c)?))
     }
 
     /// The id of constant `c` in the seed, its parts seeded first
-    pub(super) fn h_seed(&self, c: &CV) -> R<u32> {
+    pub(super) fn h_seed(&self, c: &Value) -> R<u32> {
         if let Some(raw) = self.seeds.borrow().vals.get(c) {
             return Ok(*raw);
         }
-        let list = |xs: &[CV]| xs.iter().map(|x| self.h_seed(x)).collect::<R<Vec<_>>>();
+        let list = |xs: &[Value]| xs.iter().map(|x| self.h_seed(x)).collect::<R<Vec<_>>>();
         let op = match c {
-            CV::Bool(b) => SeedOp::Bool(*b),
-            CV::Int(i) => SeedOp::Int(
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Bool(b) => SeedOp::Bool(*b),
+            Value::Int(i) => SeedOp::Int(
                 i32::try_from(*i).map_err(|_| format!("{i} is outside TLC's 32-bit integers"))?,
             ),
-            CV::Str(x) => SeedOp::Str(x.clone()),
-            CV::Model(m) => SeedOp::Model(m.clone()),
-            CV::Tup(xs) => SeedOp::Seq(list(xs)?),
-            CV::ReplayRecord(_) => {
+            Value::Str(x) => SeedOp::Str(x.to_string()),
+            Value::Model(m) => SeedOp::Model(m.to_string()),
+            Value::Seq(xs, _) => SeedOp::Seq(list(xs)?),
+            Value::Rec(fs, _) if fs.iter().any(|(n, _)| !crate::univ::Record::accepts(n)) => {
                 return Err("cannot intern a record from a finished search".into());
             }
-            CV::Rec(fs) => SeedOp::Rec(
+            Value::Rec(fs, _) => SeedOp::Rec(
                 fs.iter()
                     .map(|(n, x)| Ok((self.h_str(n)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
             ),
-            CV::Fun(kv) => SeedOp::Func(
+            Value::Fun(kv, _) => SeedOp::Func(
                 kv.iter()
                     .map(|(k, x)| Ok((self.h_seed(k)?, self.h_seed(x)?)))
                     .collect::<R<_>>()?,
             ),
-            CV::Set(xs) => SeedOp::Set(list(xs)?),
-            CV::Sym(_) => {
+            Value::Set(xs) => SeedOp::Set(list(xs)?),
+            Value::Lazy(_) => {
                 // a set with no finite listing has no handle
                 let xs = c.elems()?;
                 if xs.len() > MAX_RANGE {
@@ -375,7 +377,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// The seeded string id of a record field name
     pub fn h_str(&self, n: &str) -> R<u32> {
-        crate::cv::Record::check_name(n)?;
+        crate::univ::Record::check_name(n)?;
         let mut s = self.seeds.borrow_mut();
         if let Some(raw) = s.strs.get(n) {
             return Ok(*raw);
@@ -505,8 +507,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::I(e) => self.h_call(cx, ArenaFn::Int, e),
             V::B(e) => {
                 let (t, f) = (
-                    self.h_const(&CV::Bool(true))?,
-                    self.h_const(&CV::Bool(false))?,
+                    self.h_const(&Value::Bool(true))?,
+                    self.h_const(&Value::Bool(false))?,
                 );
                 self.t(
                     cx,
@@ -562,7 +564,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let len = self.seq_len(cx, t, code);
                 let mut hs = Vec::new();
                 for k in 1..=cap.unwrap_or(0) {
-                    let x = self.seq_at(cx, t, code, &V::C(CV::Int(k as i64)))?;
+                    let x = self.seq_at(cx, t, code, &V::C(Value::Int(k as i64)))?;
                     hs.push(self.lift(cx, &x)?);
                 }
                 let n = iv(&len)?;
@@ -616,8 +618,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut pushes = Vec::new();
                 for (k, held, x) in es {
                     let gc = match held {
-                        V::C(CV::Bool(false)) => continue,
-                        V::C(CV::Bool(true)) => Root::from(true),
+                        V::C(Value::Bool(false)) => continue,
+                        V::C(Value::Bool(true)) => Root::from(true),
                         g => bv(g)?,
                     };
                     // a value outside the domain may be any bits, so it is lifted only there
@@ -670,7 +672,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     let names = shape.elems()?;
                     let mut parts = Vec::new();
                     for (n, x) in fields {
-                        if !names.contains(&CV::Str(n.clone())) {
+                        if !names.contains(&Value::string(n.clone())) {
                             continue;
                         }
                         let id = self.h_str(n)?;
@@ -776,7 +778,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     BindTy::Handles.checked(),
                     StageExpr::runtime(expr::RuntimeOp::Elements(h.into())),
                 );
-                let fls = self.h_const(&CV::Bool(false))?;
+                let fls = self.h_const(&Value::Bool(false))?;
                 let mut xs = Vec::new();
                 for k in 0..cap {
                     let x = self.bind_expr(
@@ -877,7 +879,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// The interned set of the values `v` whose condition `g` holds, each lifted only where
     /// its condition holds
     pub fn h_guarded(&self, cx: &mut Cx, picked: Vec<(V, V)>) -> R<V> {
-        let mut acc = self.h_const(&CV::Set(Vec::new()))?;
+        let mut acc = self.h_const(&Value::set_entries(Vec::new()))?;
         for (v, g) in picked {
             let add = |cx: &mut Cx, acc: &Root| -> R<Root> {
                 let h = self.lift(cx, &v)?;
@@ -885,8 +887,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Ok(self.h_call(cx, ArenaFn::Union, [acc.clone(), one.clone()]))
             };
             acc = match &g {
-                V::C(CV::Bool(false)) => continue,
-                V::C(CV::Bool(true)) => add(cx, &acc)?,
+                V::C(Value::Bool(false)) => continue,
+                V::C(Value::Bool(true)) => add(cx, &acc)?,
                 g => {
                     let gc = bv(g)?;
                     let u = Self::under(cx, &gc, true, |cx| add(cx, &acc))?;
@@ -909,7 +911,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 
     /// `x \in s` where either is a handle, or `s` is a constant with no listing
     pub fn h_mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
-        let is_rec_set = matches!(s, V::C(CV::Sym(sym)) if matches!(&**sym, Sym::RecSet(_)))
+        let is_rec_set = matches!(s, V::C(Value::Lazy(sym)) if matches!(&**sym, Lazy::RecSet(_)))
             || matches!(s, V::X(sx) if matches!(&**sx, SetX::RecSet(_)));
         if is_rec_set {
             match x {
@@ -924,7 +926,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 V::H(h) => match self.fcn_repr(x).interval() {
                     Intv::No => {}
                     Intv::Yes => {
-                        let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
+                        let empty_h = self.lift(cx, &V::C(Value::tuple_entries(vec![])))?;
                         self.check(
                             cx,
                             Root::from(&h).binary(BinOp::Ne, Root::from(&empty_h)),
@@ -962,10 +964,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// Whether membership in the constant set `c` is tested from its description rather than
     /// by listing it in the arena: a set with no finite listing, or a described one such as
     /// a set of records, whose listing may run to thousands of values
-    fn tests_lazily(&self, c: &CV) -> R<bool> {
+    fn tests_lazily(&self, c: &Value) -> R<bool> {
         match c {
             // listing a described set only to learn it is listable can exhaust memory
-            CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..)) => {
+            Value::Lazy(s)
+                if !matches!(&**s, Lazy::Diff(..) | Lazy::Perms(_) | Lazy::Interval(..)) =>
+            {
                 Ok(true)
             }
             _ => Ok(c.elems().is_err() || c.is_finite_shape() != Some(true)),
@@ -994,7 +998,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// A constant set as the model's lazily tested set
-    pub(super) fn h_lazy(&self, c: &CV) -> R<StageExpr> {
+    pub(super) fn h_lazy(&self, c: &Value) -> R<StageExpr> {
         let index = self.seeds.borrow().lazies.iter().position(|(x, _)| x == c);
         let k = match index {
             Some(k) => k,
@@ -1010,30 +1014,38 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         )))
     }
 
-    fn lazy_set(&self, c: &CV) -> R<LazySet> {
+    fn lazy_set(&self, c: &Value) -> R<LazySet> {
         let b = |x| self.lazy_set(x).map(Box::new);
         Ok(match c {
-            CV::Sym(s) => match &**s {
-                Sym::Nat => LazySet::Nat,
-                Sym::Int => LazySet::Int,
-                Sym::Str => LazySet::Str,
-                Sym::Any => LazySet::Any,
-                Sym::Seq(x) => LazySet::Seq(b(x)?),
-                Sym::Subset(x) => LazySet::Subset(b(x)?),
-                Sym::FuncSet(d, r) => LazySet::FuncSet(b(d)?, b(r)?),
-                Sym::Product(xs) => {
+            Value::Lazy(s) => match &**s {
+                warpspec_value::Lazy::Cap(..)
+                | warpspec_value::Lazy::Union(_)
+                | warpspec_value::Lazy::Filter(_)
+                | warpspec_value::Lazy::FailedFilter(..)
+                | warpspec_value::Lazy::Unreduced(..) => {
+                    unreachable!("not constructed during staging")
+                }
+                Lazy::Nat => LazySet::Nat,
+                Lazy::Int => LazySet::Int,
+                Lazy::Strings => LazySet::Str,
+                Lazy::Any => LazySet::Any,
+                Lazy::Seq(x) => LazySet::Seq(b(x)?),
+                Lazy::Subset(x) => LazySet::Subset(b(x)?),
+                Lazy::FunSet(d, r) => LazySet::FuncSet(b(d)?, b(r)?),
+                Lazy::Product(xs) => {
                     LazySet::Product(xs.iter().map(|x| self.lazy_set(x)).collect::<R<_>>()?)
                 }
-                Sym::RecSet(fs) => {
+                Lazy::RecSet(fs) => {
                     let mut fs = fs.clone();
-                    crate::cv::sort_fields(&mut fs);
+                    fs.sort_by(|a, b| a.0.cmp(&b.0));
                     LazySet::RecSet(
                         fs.iter()
                             .map(|(n, x)| Ok((self.h_str(n)?, self.lazy_set(x)?)))
                             .collect::<R<_>>()?,
                     )
                 }
-                Sym::Cup(xs) => {
+                Lazy::Cup(left, right, _) => {
+                    let xs = [left, right];
                     let mut it = xs.iter().rev();
                     let mut acc = self.lazy_set(it.next().ok_or("an empty union")?)?;
                     for x in it {
@@ -1041,7 +1053,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     }
                     acc
                 }
-                Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..) | Sym::Unlisted(_) => {
+                Lazy::Diff(..) | Lazy::Perms(_) | Lazy::Interval(..) | Lazy::Held(_, _) => {
                     return Err(format!(
                         "membership of an interned value in {c}, which the generator does not test lazily"
                     ).into());
@@ -1219,7 +1231,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// A non-handle loop body as an integer
     fn loop_int(&self, r: &V) -> R<Root> {
         match r {
-            V::C(CV::Int(i)) => Ok(Root::i64(i)),
+            V::C(Value::Int(i)) => Ok(Root::i64(i)),
             V::I(c) => Ok(c.clone()),
             _ => Err(format!("a fork count that is no integer: {r:?}").into()),
         }
@@ -1232,24 +1244,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
 /// is always `Module`, while `Seq(S)` for a non-module `S` can raise either `Module` or `Core`
 /// and is therefore `Unknown`); composite sets wrap inner exceptions in `FingerprintException`
 /// (exit 75, `Core`)
-fn lazy_mem_raise(c: &CV) -> Raise {
+fn lazy_mem_raise(c: &Value) -> Raise {
     match c {
-        CV::Sym(s) => match &**s {
-            Sym::Nat | Sym::Int | Sym::Str => Raise::Module,
-            Sym::Seq(e) => match lazy_mem_raise(e) {
+        Value::Lazy(s) => match &**s {
+            warpspec_value::Lazy::Cap(..)
+            | warpspec_value::Lazy::Union(_)
+            | warpspec_value::Lazy::Filter(_)
+            | warpspec_value::Lazy::FailedFilter(..)
+            | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+            Lazy::Nat | Lazy::Int | Lazy::Strings => Raise::Module,
+            Lazy::Seq(e) => match lazy_mem_raise(e) {
                 Raise::Module => Raise::Module,
                 _ => Raise::Unknown,
             },
-            Sym::Unlisted(inner) => lazy_mem_raise(inner),
-            Sym::Subset(_)
-            | Sym::FuncSet(..)
-            | Sym::RecSet(_)
-            | Sym::Product(_)
-            | Sym::Cup(_)
-            | Sym::Diff(..)
-            | Sym::Interval(..)
-            | Sym::Perms(_)
-            | Sym::Any => Raise::Core,
+            Lazy::Held(_, inner) => lazy_mem_raise(inner),
+            Lazy::Subset(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Cup(..)
+            | Lazy::Diff(..)
+            | Lazy::Interval(..)
+            | Lazy::Perms(_)
+            | Lazy::Any => Raise::Core,
         },
         _ => Raise::Core,
     }
@@ -1488,7 +1505,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             start.used_prime = false;
             let brs = self.enumerate(body, &env2, start)?;
             let mut seen: HashSet<crate::stage::Stmt> = sub.stmts.iter().cloned().collect();
-            let mut acc = V::C(CV::Bool(false));
+            let mut acc = V::C(Value::Bool(false));
             for mut b in brs {
                 // an `ENABLED <<A>>_v` takes a witness of A only where its step changes v,
                 // and the loop's guard is all that leaves it, so v is compared here
@@ -1505,7 +1522,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         sub.stmts.push(st.clone());
                     }
                 }
-                let mut g = V::C(CV::Bool(true));
+                let mut g = V::C(Value::Bool(true));
                 for c in b.pre.iter().chain(&b.post) {
                     g = self.and(sub, g, V::B(c.clone()))?;
                 }
@@ -1520,7 +1537,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     g = self.and(sub, g, c)?;
                 }
                 acc = self.or(sub, acc, g)?;
-                if matches!(acc, V::C(CV::Bool(true))) {
+                if matches!(acc, V::C(Value::Bool(true))) {
                     break;
                 }
             }
@@ -1610,7 +1627,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.check(cx, fits, Kind::Error(crate::stage::Raise::Core));
         let mut env2 = env.clone();
         for (i, n) in b.names.iter().enumerate() {
-            let k = self.h_const(&CV::Int(i as i64 + 1))?;
+            let k = self.h_const(&Value::Int(i as i64 + 1))?;
             let c = self.h_call(cx, ArenaFn::Apply, [h.clone(), k.clone()]);
             env2 = bind(&env2, n, Bind::Val(V::H(c)));
         }

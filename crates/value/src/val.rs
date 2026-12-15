@@ -472,6 +472,13 @@ impl<'a> Budget<'a> {
 pub struct Items<T>(pub(crate) List<T>);
 
 impl<T> Items<T> {
+    /// Copy entries after a value-only update, keeping the domain and independent normalization state
+    pub fn updated(&self, entries: Vec<T>, b: Budget<'_>) -> R<Self> {
+        assert_eq!(self.len(), entries.len());
+        let updated = b.items(entries)?;
+        self.0.copy_order_to(&updated.0, b)?;
+        Ok(updated)
+    }
     /// Iterate in TLC snapshot order without normalizing the shared entries
     pub fn snapshot_iter(&self) -> impl ExactSizeIterator<Item = &T> {
         let order = self.0.insertion_order();
@@ -540,6 +547,21 @@ impl<T: PartialEq> PartialEq for Items<T> {
 }
 
 impl<T: Eq> Eq for Items<T> {}
+impl<'a, T> IntoIterator for &'a Items<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Clone> IntoIterator for Items<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        Vec::from(&self[..]).into_iter()
+    }
+}
 
 impl<T: Ord> PartialOrd for Items<T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {

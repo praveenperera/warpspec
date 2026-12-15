@@ -264,7 +264,29 @@ impl TlcNameOrder {
     }
 }
 
-/// A string or model value's name, ranked by when TLC first interned it.
+impl std::ops::Deref for Atom {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for Atom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Atom {
+    /// A generator name whose TLC rank is supplied by the installed name order
+    pub fn staged(s: &str) -> Self {
+        thread_local! {
+            static NAMES: Interner = Interner {id:0,map:RefCell::default()};
+        }
+        NAMES.with(|names| names.atom(s))
+    }
+}
+/// A string or model value ranked by TLC intern order
 #[derive(Clone)]
 pub struct Atom(Rc<AtomData>);
 
@@ -335,6 +357,8 @@ impl Ord for Atom {
     fn cmp(&self, other: &Self) -> Ordering {
         if Rc::ptr_eq(&self.0, &other.0) {
             Ordering::Equal
+        } else if self.0.interner_id == 0 && other.0.interner_id == 0 {
+            name_cmp(self.as_str(), other.as_str())
         } else if self.0.interner_id == other.0.interner_id {
             self.0.rank.cmp(&other.0.rank)
         } else {
@@ -415,6 +439,26 @@ impl Interner {
     }
 }
 
+impl PartialEq<str> for Atom {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<String> for Atom {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<Atom> for String {
+    fn eq(&self, other: &Atom) -> bool {
+        self == other.as_str()
+    }
+}
+impl AsRef<str> for Atom {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

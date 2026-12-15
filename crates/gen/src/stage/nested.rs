@@ -6,7 +6,8 @@
 //! read decodes, and a read that cannot follow the place stops
 
 use super::{Gen, SetX, V, VarSetRep};
-use crate::cv::{CV, R};
+use crate::univ::Staged;
+use crate::univ::{R, Value};
 use std::collections::HashMap;
 
 /// How TLC holds the sets stored at one place of a state variable's value and the places
@@ -23,7 +24,7 @@ pub(crate) enum NestedReps {
     /// followed, as a read binds them from the set's listed universe
     Set(VarSetRep),
     /// A record, tuple or function over constant keys: each key's place, sorted by key
-    Keys(Vec<(CV, NestedReps)>),
+    Keys(Vec<(Value, NestedReps)>),
     /// Places the generator does not follow, such as a function's images at runtime keys,
     /// where a set TLC holds otherwise than listed may be stored
     Unknown,
@@ -46,11 +47,11 @@ impl NestedReps {
             (Set(a), Set(b)) => Set(a.join(b)),
             (Keys(a), Keys(b)) => {
                 // a key one side leaves out is a place that side holds listed
-                let at = |ks: &[(CV, NestedReps)], k: &CV| {
+                let at = |ks: &[(Value, NestedReps)], k: &Value| {
                     ks.binary_search_by(|(x, _)| x.cmp(k))
                         .map_or(Listed, |i| ks[i].1.clone())
                 };
-                let mut keys: Vec<CV> = a.iter().chain(&b).map(|(k, _)| k.clone()).collect();
+                let mut keys: Vec<Value> = a.iter().chain(&b).map(|(k, _)| k.clone()).collect();
                 keys.sort();
                 keys.dedup();
                 Keys(
@@ -87,7 +88,7 @@ impl NestedReps {
         match (self, other) {
             (Set(a), Set(b)) => a.reads_as(b),
             (Keys(a), Keys(b)) => {
-                let at = |ks: &[(CV, NestedReps)], k: &CV| {
+                let at = |ks: &[(Value, NestedReps)], k: &Value| {
                     ks.iter()
                         .find(|(x, _)| x == k)
                         .map_or(NestedReps::Listed, |(_, r)| r.clone())
@@ -108,7 +109,7 @@ impl NestedReps {
     }
 
     /// The place at key `k` of this record, tuple or function's places
-    fn at(&self, k: &CV) -> &NestedReps {
+    fn at(&self, k: &Value) -> &NestedReps {
         const LISTED: NestedReps = NestedReps::Listed;
         match self {
             NestedReps::Keys(ks) => ks
@@ -121,25 +122,25 @@ impl NestedReps {
 
 /// Whether constant `c` holds, inside a record, tuple or function, a set TLC holds otherwise
 /// than listed, found without allocating so the common listed value costs a walk
-fn cv_nests_lazy(c: &CV) -> bool {
+fn cv_nests_lazy(c: &Value) -> bool {
     match c {
-        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| cv_place_lazy(x)),
-        CV::Tup(xs) => xs.iter().any(cv_place_lazy),
-        CV::Fun(kv) => kv.iter().any(|(_, x)| cv_place_lazy(x)),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| cv_place_lazy(x)),
+        Value::Seq(xs, _) => xs.iter().any(cv_place_lazy),
+        Value::Fun(kv, _) => kv.iter().any(|(_, x)| cv_place_lazy(x)),
         _ => false,
     }
 }
 
 /// Whether constant `c`, stored at a place, is or holds a set TLC holds otherwise than listed
-fn cv_place_lazy(c: &CV) -> bool {
-    matches!(c, CV::Sym(_)) || cv_nests_lazy(c)
+fn cv_place_lazy(c: &Value) -> bool {
+    matches!(c, Value::Lazy(_)) || cv_nests_lazy(c)
 }
 
 /// Whether `v` is a set value, whose own members a nested place does not follow
 fn is_set_value(v: &V) -> bool {
     matches!(
         v,
-        V::Set(..) | V::C(CV::Set(_) | CV::Sym(_)) | V::Elems(_) | V::Sparse(..) | V::X(_)
+        V::Set(..) | V::C(Value::Set(_) | Value::Lazy(_)) | V::Elems(_) | V::Sparse(..) | V::X(_)
     )
 }
 
@@ -149,8 +150,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// How TLC holds the sets inside the value `v` state variable `var` stores, place by
     /// place; the set `v` itself is `stored_set_rep`'s
     pub(crate) fn nested_set_reps(&self, var: &str, v: &V) -> NestedReps {
-        let keyed = |parts: Vec<(CV, NestedReps)>| {
-            let mut ks: Vec<(CV, NestedReps)> =
+        let keyed = |parts: Vec<(Value, NestedReps)>| {
+            let mut ks: Vec<(Value, NestedReps)> =
                 parts.into_iter().filter(|(_, r)| !r.is_listed()).collect();
             if ks.is_empty() {
                 return NestedReps::Listed;
@@ -162,13 +163,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::C(c) => self.nested_set_reps_cv(var, c),
             V::Rec(fs) | V::Var(_, _, fs) => keyed(
                 fs.iter()
-                    .map(|(n, x)| (CV::Str(n.clone()), self.place_set_reps(var, x)))
+                    .map(|(n, x)| (Value::string(n.clone()), self.place_set_reps(var, x)))
                     .collect(),
             ),
             V::Tup(xs) => keyed(
                 (1..)
                     .zip(xs)
-                    .map(|(i, x)| (CV::Int(i), self.place_set_reps(var, x)))
+                    .map(|(i, x)| (Value::Int(i), self.place_set_reps(var, x)))
                     .collect(),
             ),
             V::Fun(kv) => keyed(
@@ -217,42 +218,44 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// `nested_set_reps` of a constant
-    fn nested_set_reps_cv(&self, var: &str, c: &CV) -> NestedReps {
+    fn nested_set_reps_cv(&self, var: &str, c: &Value) -> NestedReps {
         if !cv_nests_lazy(c) {
             return NestedReps::Listed;
         }
-        let parts: Vec<(CV, NestedReps)> = match c {
-            CV::Rec(fs) | CV::ReplayRecord(fs) => fs
+        let parts: Vec<(Value, NestedReps)> = match c {
+            Value::Rec(fs, _) => fs
                 .iter()
-                .map(|(n, x)| (CV::Str(n.clone()), self.place_set_reps_cv(var, x)))
+                .map(|(n, x)| (Value::string(n.to_string()), self.place_set_reps_cv(var, x)))
                 .collect(),
-            CV::Tup(xs) => (1..)
+            Value::Seq(xs, _) => (1..)
                 .zip(xs)
-                .map(|(i, x)| (CV::Int(i), self.place_set_reps_cv(var, x)))
+                .map(|(i, x)| (Value::Int(i), self.place_set_reps_cv(var, x)))
                 .collect(),
-            CV::Fun(kv) => kv
+            Value::Fun(kv, _) => kv
                 .iter()
                 .map(|(k, x)| (k.clone(), self.place_set_reps_cv(var, x)))
                 .collect(),
             _ => return NestedReps::Listed,
         };
-        let mut ks: Vec<(CV, NestedReps)> =
+        let mut ks: Vec<(Value, NestedReps)> =
             parts.into_iter().filter(|(_, r)| !r.is_listed()).collect();
         ks.sort_by(|a, b| a.0.cmp(&b.0));
         NestedReps::Keys(ks)
     }
 
     /// `place_set_reps` of a constant
-    fn place_set_reps_cv(&self, var: &str, c: &CV) -> NestedReps {
+    fn place_set_reps_cv(&self, var: &str, c: &Value) -> NestedReps {
         match c {
-            CV::Set(_) | CV::Sym(_) => NestedReps::Set(self.stored_set_rep(var, &V::C(c.clone()))),
+            Value::Set(_) | Value::Lazy(_) => {
+                NestedReps::Set(self.stored_set_rep(var, &V::C(c.clone())))
+            }
             _ => self.nested_set_reps_cv(var, c),
         }
     }
 
     /// The reps inside the members of a set `var \in S` stores one per initial state,
     /// joined over every member
-    pub(crate) fn members_nested_reps(&self, var: &str, members: &[CV]) -> NestedReps {
+    pub(crate) fn members_nested_reps(&self, var: &str, members: &[Value]) -> NestedReps {
         let reps = members
             .iter()
             .filter(|c| cv_nests_lazy(c))
@@ -306,7 +309,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             NestedReps::Unwritten | NestedReps::Listed => Ok(x),
             NestedReps::Unknown => opaque(&x),
             NestedReps::Set(rep) => {
-                if !matches!(x, V::Set(..) | V::C(CV::Set(_)) | V::Sparse(..) | V::E(..)) {
+                if !matches!(
+                    x,
+                    V::Set(..) | V::C(Value::Set(_)) | V::Sparse(..) | V::E(..)
+                ) {
                     return opaque(&x);
                 }
                 if let VarSetRep::ConstLazy(val) = rep {
@@ -327,7 +333,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 V::Tup(xs) => Ok(V::Tup(
                     (1..)
                         .zip(xs)
-                        .map(|(i, x)| self.tag_nested(var, x, reps.at(&CV::Int(i))))
+                        .map(|(i, x)| self.tag_nested(var, x, reps.at(&Value::Int(i))))
                         .collect::<R<_>>()?,
                 )),
                 V::Fun(kv) => Ok(V::Fun(
@@ -358,11 +364,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     })
                 }
                 // a value with no state in it: its parts, each a constant
-                V::C(c @ (CV::Rec(_) | CV::Tup(_) | CV::Fun(_))) => {
+                V::C(c @ (Value::Rec(_, _) | Value::Seq(_, _) | Value::Fun(_, _))) => {
                     let parts = match c {
-                        CV::Rec(fs) => V::Rec(fs.into_iter().map(|(n, x)| (n, V::C(x))).collect()),
-                        CV::Tup(xs) => V::Tup(xs.into_iter().map(V::C).collect()),
-                        CV::Fun(kv) => V::Fun(kv.into_iter().map(|(k, x)| (k, V::C(x))).collect()),
+                        Value::Rec(fs, _) => V::Rec(
+                            fs.into_iter()
+                                .map(|(n, x)| (n.to_string(), V::C(x)))
+                                .collect(),
+                        ),
+                        Value::Seq(xs, _) => V::Tup(xs.into_iter().map(V::C).collect()),
+                        Value::Fun(kv, _) => {
+                            V::Fun(kv.into_iter().map(|(k, x)| (k, V::C(x))).collect())
+                        }
                         _ => unreachable!(),
                     };
                     self.tag_nested(var, parts, reps)
@@ -380,7 +392,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     ) -> R<Vec<(String, V)>> {
         fs.into_iter()
             .map(|(n, x)| {
-                let x = self.tag_nested(var, x, reps.at(&CV::Str(n.clone())))?;
+                let x = self.tag_nested(var, x, reps.at(&Value::string(n.clone())))?;
                 Ok((n, x))
             })
             .collect()

@@ -16,27 +16,30 @@ use super::{
     Clash, Cx, Gen, IntDomain, Kind, TlcOrder, Top, V, Why, bv, clash, clash_error, cv_tlc_eq,
     holds_map, overflow, sort_stops, top, top_cv,
 };
-use crate::cv::{CV, R, Sym, demote_module_err, eval_error, model_type, module_error, raise_of};
 use crate::stage::Raise;
+use crate::univ::Staged;
+use crate::univ::{
+    Lazy, R, Value, demote_module_err, eval_error, model_type, module_error, raise_of,
+};
 
 /// Whether `x` is an untyped model value, which TLC finds outside any set of another kind
 /// rather than stopping
-pub(crate) fn untyped(x: &CV) -> bool {
-    matches!(x, CV::Model(m) if model_type(m).is_none())
+pub(crate) fn untyped(x: &Value) -> bool {
+    matches!(x, Value::Model(m) if model_type(m).is_none())
 }
 
 /// Whether a listed set of constants `xs` has the same membership result regardless of the
 /// order TLC searches its elements in: 0 or 1 element, all untyped model values, all typed
 /// model values of one type, or all of one comparable scalar/aggregate `Shape`
-pub(crate) fn uniform_set(xs: &[CV]) -> bool {
+pub(crate) fn uniform_set(xs: &[Value]) -> bool {
     if xs.len() <= 1 || xs.iter().all(untyped) {
         return true;
     }
-    if let Some(CV::Model(first)) = xs.first()
+    if let Some(Value::Model(first)) = xs.first()
         && let Some(ty) = model_type(first)
         && xs
             .iter()
-            .all(|c| matches!(c, CV::Model(m) if model_type(m) == Some(ty)))
+            .all(|c| matches!(c, Value::Model(m) if model_type(m) == Some(ty)))
     {
         return true;
     }
@@ -94,14 +97,14 @@ pub(crate) fn field_tests<T, S>(
 
 /// The components of `x` as TLC converts it to a tuple: a tuple, or a function on 1..n.
 /// None for anything else, which TLC cannot test against a product or `Seq(S)`
-fn tuple_items(x: &CV) -> Option<Vec<CV>> {
+fn tuple_items(x: &Value) -> Option<Vec<Value>> {
     match x {
-        CV::Tup(xs) => Some(xs.clone()),
-        CV::Fun(kv)
+        Value::Seq(xs, _) => Some(xs.to_vec()),
+        Value::Fun(kv, _)
             if kv
                 .iter()
                 .enumerate()
-                .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1)) =>
+                .all(|(i, (k, _))| *k == Value::Int(i as i64 + 1)) =>
         {
             Some(kv.iter().map(|(_, v)| v.clone()).collect())
         }
@@ -128,32 +131,33 @@ enum Shape {
 }
 
 impl Shape {
-    fn of(c: &CV) -> Option<Shape> {
+    fn of(c: &Value) -> Option<Shape> {
         Some(match c {
-            CV::Int(_) => Shape::Int,
-            CV::Bool(_) => Shape::Bool,
-            CV::Str(_) => Shape::Str,
-            CV::Set(xs) => Shape::Set(Shape::common(xs)?.map(Box::new)),
-            CV::Tup(xs) => Shape::Tup(xs.iter().map(Shape::of).collect::<Option<_>>()?),
-            CV::Rec(fs) | CV::ReplayRecord(fs) => Shape::Rec(
+            warpspec_value::Value::LazyFun(_) => unreachable!("not constructed during staging"),
+            Value::Int(_) => Shape::Int,
+            Value::Bool(_) => Shape::Bool,
+            Value::Str(_) => Shape::Str,
+            Value::Set(xs) => Shape::Set(Shape::common(xs)?.map(Box::new)),
+            Value::Seq(xs, _) => Shape::Tup(xs.iter().map(Shape::of).collect::<Option<_>>()?),
+            Value::Rec(fs, _) => Shape::Rec(
                 fs.iter()
-                    .map(|(f, v)| Some((f.clone(), Shape::of(v)?)))
+                    .map(|(f, v)| Some((f.to_string(), Shape::of(v)?)))
                     .collect::<Option<_>>()?,
             ),
-            CV::Fun(kv) => {
-                let ks: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
-                let vs: Vec<CV> = kv.iter().map(|(_, v)| v.clone()).collect();
+            Value::Fun(kv, _) => {
+                let ks: Vec<Value> = kv.iter().map(|(k, _)| k.clone()).collect();
+                let vs: Vec<Value> = kv.iter().map(|(_, v)| v.clone()).collect();
                 Shape::Fun(
                     Shape::common(&ks)?.map(Box::new),
                     Shape::common(&vs)?.map(Box::new),
                 )
             }
-            CV::Model(_) | CV::Sym(_) => return None,
+            Value::Model(_) | Value::Lazy(_) => return None,
         })
     }
 
     /// The shape every one of `xs` has, `Some(None)` for no members
-    fn common(xs: &[CV]) -> Option<Option<Shape>> {
+    fn common(xs: &[Value]) -> Option<Option<Shape>> {
         let mut acc: Option<Shape> = None;
         for x in xs {
             let s = Shape::of(x)?;
@@ -244,18 +248,18 @@ pub(crate) enum Search {
 /// shape a listed set's members share, found once, so a value of that shape is searched
 /// for in the sorted members, as no comparison with any of them stops TLC
 pub(crate) struct Members<'c> {
-    s: &'c CV,
+    s: &'c Value,
     search: Search,
     shape: std::cell::OnceCell<Option<Option<Shape>>>,
 }
 
 impl<'c> Members<'c> {
-    pub(crate) fn new(s: &'c CV) -> Self {
+    pub(crate) fn new(s: &'c Value) -> Self {
         Self::searched(s, Search::Either)
     }
 
     /// `s`, which TLC searches as `search` says
-    pub(crate) fn searched(s: &'c CV, search: Search) -> Self {
+    pub(crate) fn searched(s: &'c Value, search: Search) -> Self {
         Members {
             s,
             search,
@@ -263,11 +267,10 @@ impl<'c> Members<'c> {
         }
     }
 
-    /// TLC's `x \in s`, as `cv_tlc_mem` gives it, refused where a constant `<<>>` it reads
-    /// may stand for empty functions TLC answers apart (`in_forms`)
-    pub(crate) fn test(&self, x: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-        crate::cv::in_forms(|| match self.s {
-            CV::Set(xs) => {
+    /// Test membership using the function domain retained on the constant
+    pub(crate) fn test(&self, x: &Value, ord: &TlcOrder) -> R<Option<bool>> {
+        match self.s {
+            Value::Set(xs) => {
                 let shape = || {
                     self.shape
                         .get_or_init(|| Shape::common(xs))
@@ -277,25 +280,25 @@ impl<'c> Members<'c> {
                 listed_mem(x, xs, shape, self.search, ord)
             }
             s => cv_tlc_mem(x, s, ord),
-        })
+        }
     }
 }
 
 /// TLC's `x \in s` of two constants: `Some` of its value, None where whether TLC stops
 /// depends on the order it searches a listed set in, and an evaluation error where TLC
 /// stops whatever the order
-pub(crate) fn cv_tlc_mem(x: &CV, s: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-    crate::cv::in_forms(|| match s {
-        CV::Set(xs) => listed_mem(x, xs, || None, Search::Either, ord),
-        CV::Sym(sym) => sym_mem(x, s, sym, ord),
+pub(crate) fn cv_tlc_mem(x: &Value, s: &Value, ord: &TlcOrder) -> R<Option<bool>> {
+    match s {
+        Value::Set(xs) => listed_mem(x, xs, || None, Search::Either, ord),
+        Value::Lazy(sym) => sym_mem(x, s, sym, ord),
         _ => x.member(s, ord).map(Some),
-    })
+    }
 }
 
 /// Each `(v, s)` in order, stopping at the first `v` outside its `s`, as TLC tests the
 /// components of a tuple, a record or a function against a described set
 fn all_in<'c>(
-    pairs: impl IntoIterator<Item = (&'c CV, &'c CV)>,
+    pairs: impl IntoIterator<Item = (&'c Value, &'c Value)>,
     ord: &TlcOrder,
 ) -> R<Option<bool>> {
     for (v, s) in pairs {
@@ -309,8 +312,8 @@ fn all_in<'c>(
 
 /// Each of `items` in order against the one set `s`, stopping at the first outside
 fn all_in_set<'c>(
-    items: impl IntoIterator<Item = &'c CV>,
-    s: &CV,
+    items: impl IntoIterator<Item = &'c Value>,
+    s: &Value,
     ord: &TlcOrder,
 ) -> R<Option<bool>> {
     let m = Members::new(s);
@@ -327,8 +330,8 @@ fn all_in_set<'c>(
 /// where one is and none stops TLC, TLC's error where one stops it and none is outside, and
 /// None where whether TLC stops depends on that order
 fn any_order_in_set<'c>(
-    items: impl IntoIterator<Item = &'c CV>,
-    s: &CV,
+    items: impl IntoIterator<Item = &'c Value>,
+    s: &Value,
     ord: &TlcOrder,
 ) -> R<Option<bool>> {
     let m = Members::new(s);
@@ -354,25 +357,25 @@ fn any_order_in_set<'c>(
 
 /// Whether `x` is a function whose keys are all integers, which TLC finds outside a
 /// product where it is no tuple, rather than stopping (`SetOfTuplesValue.member`)
-pub(crate) fn int_keyed(x: &CV) -> bool {
-    x.graph()
-        .is_some_and(|g| g.iter().all(|(k, _)| matches!(k, CV::Int(_))))
+pub(crate) fn int_keyed(x: &Value) -> bool {
+    x.stage_graph()
+        .is_some_and(|g| g.iter().all(|(k, _)| matches!(k, Value::Int(_))))
 }
 
 /// TLC's `x \subseteq b` (and `x \in SUBSET b` for a set `x`) on two constants: TLC
 /// normalizes a listed `x` first, stopping on two incomparable elements whatever `b` holds,
 /// then tests each element in its normalized order up to the first outside `b`
-pub(crate) fn cv_subset_in(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
-    crate::cv::in_forms(|| cv_subset_in_as(x, b, ord))
+pub(crate) fn cv_subset_in(x: &Value, b: &Value, ord: &TlcOrder) -> R<Option<bool>> {
+    cv_subset_in_as(x, b, ord)
 }
 
-fn cv_subset_in_as(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
+fn cv_subset_in_as(x: &Value, b: &Value, ord: &TlcOrder) -> R<Option<bool>> {
     // an interval past -maxSetSize is walked in its order, as TLC walks it, never listed
-    if matches!(x, CV::Sym(s) if matches!(**s, Sym::Interval(..))) {
+    if matches!(x, Value::Lazy(s) if matches!(**s, Lazy::Interval(..))) {
         return x.subseteq_in(b, Some(ord)).map(Some);
     }
     let xs = x.elems()?;
-    if matches!(x, CV::Set(_)) && sort_stops(&xs, ord) {
+    if matches!(x, Value::Set(_)) && sort_stops(&xs, ord) {
         return Err(eval_error(format!(
             "{x} \\subseteq {b}, whose left side TLC cannot sort"
         )));
@@ -408,8 +411,8 @@ fn cv_subset_in_as(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
 /// `x` against a listed set's members `xs`, which TLC compares with `x` until one equals it,
 /// searching the set as `search` says
 fn listed_mem<'s>(
-    x: &CV,
-    xs: &[CV],
+    x: &Value,
+    xs: &[Value],
     shape: impl FnOnce() -> Option<Option<&'s Shape>>,
     search: Search,
     ord: &TlcOrder,
@@ -419,7 +422,7 @@ fn listed_mem<'s>(
     };
     // TLC compares the value with the members it searches, and an interval of more than
     // 2^31 - 1 members stops it when sized, which the search here does not model
-    if x.holds_unsized_interval() || xs.iter().any(CV::holds_unsized_interval) {
+    if x.holds_unsized_interval() || xs.iter().any(Value::holds_unsized_interval) {
         return Err(format!(
             "membership of {x} in a set holding {lo}, which compares an interval TLC cannot size"
         )
@@ -436,8 +439,6 @@ fn listed_mem<'s>(
             }
         }
     }
-    // the sorted search records a pair of sets whose order TLC decides apart from this one,
-    // which the comparisons below do not see
     let found = xs.binary_search(x).is_ok();
     // members of one shape with x compare without stopping, so the search is TLC's answer
     if let Some(common) = shape()
@@ -451,6 +452,9 @@ fn listed_mem<'s>(
         // TLC asks the member (`e.equals(x)`) searching a literal, and x (`x.compareTo(e)`)
         // searching a sorted set
         let lin = cv_tlc_eq(e, x, ord);
+        if lin == Ok(true) && e != x {
+            let _ = ord.cmp(e, x);
+        }
         let bin = match search {
             Search::AsBuilt => lin.clone(),
             Search::Either => cv_tlc_eq(x, e, ord),
@@ -479,7 +483,7 @@ fn listed_mem<'s>(
 }
 
 /// `x` against a described set, as TLC's set of that kind tests it
-fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
+fn sym_mem(x: &Value, s: &Value, sym: &Lazy, ord: &TlcOrder) -> R<Option<bool>> {
     let shapeless = |what: &str| -> R<Option<bool>> {
         if untyped(x) {
             Ok(Some(false))
@@ -501,22 +505,26 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             )))
         }
     };
-    // `<<>>` may stand for an empty function whose form decides `toTuple()` and `toRcd()`,
-    // which `CV::member` reads (`in_forms`); it has no members, so no order to follow
-    if matches!(x, CV::Tup(xs) if xs.is_empty())
+    // empty function conversion depends on its original domain
+    if matches!(x, Value::Seq(xs, _) if xs.is_empty())
         && matches!(
             sym,
-            Sym::Seq(_) | Sym::Product(_) | Sym::RecSet(_) | Sym::FuncSet(..)
+            Lazy::Seq(_) | Lazy::Product(_) | Lazy::RecSet(_) | Lazy::FunSet(..)
         )
     {
         return x.member(s, ord).map(Some);
     }
     match sym {
-        Sym::Seq(e) => match tuple_items(x) {
+        warpspec_value::Lazy::Cap(..)
+        | warpspec_value::Lazy::Union(_)
+        | warpspec_value::Lazy::Filter(_)
+        | warpspec_value::Lazy::FailedFilter(..)
+        | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
+        Lazy::Seq(e) => match tuple_items(x) {
             Some(items) => all_in_set(&items, e, ord),
             None => shapeless_module("non-sequence"),
         },
-        Sym::Product(ss) => match tuple_items(x) {
+        Lazy::Product(ss) => match tuple_items(x) {
             Some(items) if items.len() == ss.len() => {
                 all_in(items.iter().zip(ss), ord).map_err(demote_module_err)
             }
@@ -525,27 +533,31 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             None if int_keyed(x) => Ok(Some(false)),
             None => shapeless("non-tuple"),
         },
-        Sym::RecSet(fs) => {
+        Lazy::RecSet(fs) => {
             let Some(rf) = x.record_fields() else {
                 return shapeless("non-record");
             };
-            let tests = field_tests(ord, rf, fs.clone())?;
+            let tests = field_tests(
+                ord,
+                rf,
+                fs.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(),
+            )?;
             match all_in(tests.pairs.iter().map(|(v, s)| (v, s)), ord).map_err(demote_module_err)? {
                 Some(true) if tests.differs => Ok(Some(false)),
                 other => Ok(other),
             }
         }
-        Sym::FuncSet(d, c) => {
-            let Some(g) = x.graph() else {
+        Lazy::FunSet(d, c) => {
+            let Some(g) = x.stage_graph() else {
                 return x.outside_fn_set().map(Some);
             };
             // TLC compares the domains first, which stops as any comparison of sets may
-            let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
+            let dom = Value::stage_set(g.iter().map(|(k, _)| k.clone()).collect());
             if !cv_tlc_eq(d, &dom, ord).map_err(demote_module_err)? {
                 return Ok(Some(false));
             }
             // TLC normalizes the function first, testing its values in its order of the keys
-            let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+            let keys: Vec<&Value> = g.iter().map(|(k, _)| k).collect();
             match ord.members(&keys) {
                 Some(order) => all_in_set(order.into_iter().map(|i| &g[i].1), c, ord)
                     .map_err(demote_module_err),
@@ -555,13 +567,14 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             }
         }
         // TLC stops on anything but a set, a model value included
-        Sym::Subset(b) => match x {
-            CV::Set(_) | CV::Sym(_) => cv_subset_in(x, b, ord).map_err(demote_module_err),
+        Lazy::Subset(b) => match x {
+            Value::Set(_) | Value::Lazy(_) => cv_subset_in(x, b, ord).map_err(demote_module_err),
             _ => Err(eval_error(format!(
                 "Attempted to check if the non-enumerable value {x} is an element of {s}"
             ))),
         },
-        Sym::Cup(ss) => {
+        Lazy::Cup(left, right, _) => {
+            let ss = [left, right];
             for s in ss {
                 match cv_tlc_mem(x, s, ord).map_err(demote_module_err)? {
                     Some(false) => {}
@@ -570,7 +583,7 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             }
             Ok(Some(false))
         }
-        Sym::Diff(a, b) => match cv_tlc_mem(x, a, ord).map_err(demote_module_err)? {
+        Lazy::Diff(a, b) => match cv_tlc_mem(x, a, ord).map_err(demote_module_err)? {
             Some(true) => Ok(cv_tlc_mem(x, b, ord)
                 .map_err(demote_module_err)?
                 .map(|o| !o)),
@@ -578,19 +591,19 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
         },
         // TLC tests these for an integer or a string, and stops with a module error on any
         // other value but an untyped model value
-        Sym::Nat | Sym::Int => match x {
-            CV::Int(_) => x.member(s, ord).map(Some),
+        Lazy::Nat | Lazy::Int => match x {
+            Value::Int(_) => x.member(s, ord).map(Some),
             _ => shapeless_module("value"),
         },
-        Sym::Str => match x {
-            CV::Str(_) => Ok(Some(true)),
+        Lazy::Strings => match x {
+            Value::Str(_) => Ok(Some(true)),
             _ => shapeless_module("value"),
         },
         // an interval past -maxSetSize tests an integer by its bounds, as TLC does
-        Sym::Interval(..) => x.member(s, ord).map(Some),
+        Lazy::Interval(..) => x.member(s, ord).map(Some),
         // TLC tests membership in a lazy set without listing it
-        Sym::Unlisted(inner) => cv_tlc_mem(x, inner, ord),
-        Sym::Perms(_) | Sym::Any => x.member(s, ord).map(Some),
+        Lazy::Held(_, inner) => cv_tlc_mem(x, inner, ord),
+        Lazy::Perms(_) | Lazy::Any => x.member(s, ord).map(Some),
     }
 }
 
@@ -598,14 +611,14 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
 /// direction, whatever `x` holds, decided from their shapes alone; false where it cannot
 /// tell, which `Gen::pair_stops` then stages. `tx` is `top(x)`, found once for a set's
 /// many members, as it scans an enum's universe
-fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
+fn surely_comparable(x: &V, tx: Option<Top>, e: &Value, ord: &TlcOrder) -> bool {
     let scalar = |t: Top| matches!(t, Top::Int | Top::Bool | Top::Str | Top::Model(_));
     match (x, e) {
         (V::C(c), _) => {
-            crate::cv::flat_comparable(c, e)
+            crate::univ::flat_comparable(c, e)
                 || cv_tlc_eq(c, e, ord).is_ok() && cv_tlc_eq(e, c, ord).is_ok()
         }
-        (V::Rec(fs), CV::Rec(gs)) if fs.len() == gs.len() => {
+        (V::Rec(fs), Value::Rec(gs, _)) if fs.len() == gs.len() => {
             // TLC compares the names first, and the values only of records of one shape
             fs.iter().zip(gs).any(|((a, _), (b, _))| a != b)
                 || fs
@@ -613,14 +626,14 @@ fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
                     .zip(gs)
                     .all(|((_, v), (_, c))| surely_comparable(v, top(v), c, ord))
         }
-        (V::Rec(_), CV::Rec(_)) => true,
+        (V::Rec(_), Value::Rec(_, _)) => true,
         // a variant record is one of its shapes: a model value, compared as one, or a
         // record of that shape's fields
-        (V::Var(u, _, fs), CV::Rec(_)) => u.list.iter().all(|sh| match sh {
-            CV::Set(names) => {
+        (V::Var(u, _, fs), Value::Rec(_, _)) => u.list.iter().all(|sh| match sh {
+            Value::Set(names) => {
                 let view: Vec<(String, V)> = fs
                     .iter()
-                    .filter(|(n, _)| names.contains(&CV::Str(n.clone())))
+                    .filter(|(n, _)| names.contains(&Value::string(n.clone())))
                     .cloned()
                     .collect();
                 view.len() == names.len()
@@ -628,11 +641,11 @@ fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
             }
             atom => cv_tlc_eq(atom, e, ord).is_ok() && cv_tlc_eq(e, atom, ord).is_ok(),
         }),
-        (V::Tup(xs), CV::Tup(ys)) if xs.len() == ys.len() => xs
+        (V::Tup(xs), Value::Seq(ys, _)) if xs.len() == ys.len() => xs
             .iter()
             .zip(ys)
             .all(|(v, c)| surely_comparable(v, top(v), c, ord)),
-        (V::Tup(_), CV::Tup(_)) => true,
+        (V::Tup(_), Value::Seq(_, _)) => true,
         _ => match (tx, top_cv(e)) {
             (Some(a), b) => match clash(a, b) {
                 Some(Clash::Unequal) => true,
@@ -664,7 +677,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// TLC's `x \in s` of two constants, `s` prepared for many tests, its errors raised: an
     /// evaluation error where TLC stops, and a check that stops the run where its stopping
     /// depends on its order
-    pub(crate) fn cv_mem_in(&self, cx: &mut Cx, x: &CV, m: &Members) -> R<bool> {
+    pub(crate) fn cv_mem_in(&self, cx: &mut Cx, x: &Value, m: &Members) -> R<bool> {
         if !self.raising() {
             return x.holds_in(m.s, &self.order);
         }
@@ -685,8 +698,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// as TLC compares the two one way searching a literal and the other searching a sorted
     /// set, and only the first way searching a set as `Search::AsBuilt`
     fn pair_stops(&self, cx: &mut Cx, x: &V, tx: Option<Top>, e: &V, search: Search) -> R<(V, V)> {
-        let no = || V::C(CV::Bool(false));
-        let yes = || V::C(CV::Bool(true));
+        let no = || V::C(Value::Bool(false));
+        let yes = || V::C(Value::Bool(true));
         let scalar = |t: Top| matches!(t, Top::Int | Top::Bool | Top::Str | Top::Model(_));
         match e {
             V::C(c) if surely_comparable(x, tx, c, &self.order) => return Ok((no(), no())),
@@ -703,8 +716,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         return Err(m.clone());
                     }
                 }
-                let both = V::C(CV::Bool(lin.is_err() && bin.is_err()));
-                return Ok((both, V::C(CV::Bool(lin.is_err() || bin.is_err()))));
+                let both = V::C(Value::Bool(lin.is_err() && bin.is_err()));
+                return Ok((both, V::C(Value::Bool(lin.is_err() || bin.is_err()))));
             }
             _ => {}
         }
@@ -741,16 +754,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if !self.raising() {
             return Ok(());
         }
-        let (mut all, mut any, mut some) =
-            (C(CV::Bool(true)), C(CV::Bool(false)), C(CV::Bool(false)));
+        let (mut all, mut any, mut some) = (
+            C(Value::Bool(true)),
+            C(Value::Bool(false)),
+            C(Value::Bool(false)),
+        );
         let mut first = None;
         let tx = top(x);
         for (held, e) in items {
-            if matches!(held, C(CV::Bool(false))) {
+            if matches!(held, C(Value::Bool(false))) {
                 continue;
             }
             let (both, either) = self.pair_stops(cx, x, tx, e, search)?;
-            if first.is_none() && matches!(both, C(CV::Bool(true))) {
+            if first.is_none() && matches!(both, C(Value::Bool(true))) {
                 first = Some(clash_error(e, x));
             }
             some = self.or(cx, some, held.clone())?;
@@ -759,18 +775,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             all = self.and(cx, all, stops)?;
             let hit = self.and(cx, held.clone(), either)?;
             any = self.or(cx, any, hit)?;
-            if matches!(all, C(CV::Bool(false))) && matches!(any, C(CV::Bool(true))) {
+            if matches!(all, C(Value::Bool(false))) && matches!(any, C(Value::Bool(true))) {
                 break;
             }
         }
         // a pair stopping TLC in both orders stops it in either, so TLC stops nowhere where
         // no held member can stop it at all; the guards below would only restate that
-        if matches!(any, C(CV::Bool(false))) {
+        if matches!(any, C(Value::Bool(false))) {
             return Ok(());
         }
         let all = self.and(cx, all, some)?;
         match &all {
-            C(CV::Bool(true)) => {
+            C(Value::Bool(true)) => {
                 return Err(first.unwrap_or_else(|| clash_error(x, x)));
             }
             C(_) => {}
@@ -781,7 +797,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let rest = self.not(cx, all)?;
         let odd = self.and(cx, any, rest)?;
-        if !matches!(odd, C(CV::Bool(false))) {
+        if !matches!(odd, C(Value::Bool(false))) {
             let ok = self.not(cx, odd)?;
             self.check(
                 cx,
@@ -798,7 +814,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         x: &V,
-        list: &[CV],
+        list: &[Value],
         held: impl Fn(&Self, &mut Cx, usize) -> V,
         search: Search,
     ) -> R<()> {
@@ -819,16 +835,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if clash(a, k) != Some(Clash::Error) {
                 return Ok(());
             }
-            let mut some = C(CV::Bool(false));
+            let mut some = C(Value::Bool(false));
             for i in 0..list.len() {
                 let h = held(self, cx, i);
                 some = self.or(cx, some, h)?;
-                if matches!(some, C(CV::Bool(true))) {
+                if matches!(some, C(Value::Bool(true))) {
                     break;
                 }
             }
             return match some {
-                C(CV::Bool(true)) => Err(clash_error(&C(lo.clone()), x)),
+                C(Value::Bool(true)) => Err(clash_error(&C(lo.clone()), x)),
                 C(_) => Ok(()),
                 v => {
                     let ok = self.not(cx, v)?;
@@ -860,7 +876,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return false;
         }
         // a set sorts by kind first, so one whose ends are scalars of one kind holds only those
-        let kind = |xs: &[CV]| -> Option<Option<Top>> {
+        let kind = |xs: &[Value]| -> Option<Option<Top>> {
             let (lo, hi) = (xs.first()?, xs.last()?);
             let k = top_cv(lo);
             Some((k == top_cv(hi) && matches!(k, Top::Int | Top::Bool | Top::Str)).then_some(k))
@@ -894,7 +910,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// the first outside: where its order is known, follow it; otherwise a member that stops
     /// TLC is its error where no held member is plainly outside, and where one is, whether
     /// TLC reaches the stop depends on that order
-    pub(crate) fn subset_stops(&self, cx: &mut Cx, members: &[(CV, V)], y: &V) -> R<()> {
+    pub(crate) fn subset_stops(&self, cx: &mut Cx, members: &[(Value, V)], y: &V) -> R<()> {
         use V::C;
         if !self.raising() {
             return Ok(());
@@ -905,14 +921,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         let mut first = None;
         let eval_one =
-            |cx: &mut Cx, e: &CV, first: &mut Option<crate::cv::Fault>| -> R<(V, V, V)> {
+            |cx: &mut Cx, e: &Value, first: &mut Option<crate::univ::Fault>| -> R<(V, V, V)> {
                 match &prepared {
                     Some(m) => match m.test(e, &self.order) {
-                        Ok(Some(b)) => Ok((C(CV::Bool(b)), C(CV::Bool(false)), C(CV::Bool(false)))),
-                        Ok(None) => Ok((C(CV::Bool(false)), C(CV::Bool(false)), C(CV::Bool(true)))),
+                        Ok(Some(b)) => Ok((
+                            C(Value::Bool(b)),
+                            C(Value::Bool(false)),
+                            C(Value::Bool(false)),
+                        )),
+                        Ok(None) => Ok((
+                            C(Value::Bool(false)),
+                            C(Value::Bool(false)),
+                            C(Value::Bool(true)),
+                        )),
                         Err(m) if m.is_tlc_error() => {
                             first.get_or_insert(m);
-                            Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false))))
+                            Ok((
+                                C(Value::Bool(false)),
+                                C(Value::Bool(true)),
+                                C(Value::Bool(false)),
+                            ))
                         }
                         Err(m) => Err(m),
                     },
@@ -929,18 +957,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             })?;
                         match v {
                             Some(v) => Ok((v, err, ambig)),
-                            None => Ok((C(CV::Bool(false)), C(CV::Bool(true)), C(CV::Bool(false)))),
+                            None => Ok((
+                                C(Value::Bool(false)),
+                                C(Value::Bool(true)),
+                                C(Value::Bool(false)),
+                            )),
                         }
                     }
                 }
             };
-        let keys: Vec<&CV> = members.iter().map(|(e, _)| e).collect();
+        let keys: Vec<&Value> = members.iter().map(|(e, _)| e).collect();
         let (raised, odd) = if let Some(order) = self.order.members(&keys) {
-            let (mut reached, mut raised, mut odd) =
-                (C(CV::Bool(true)), C(CV::Bool(false)), C(CV::Bool(false)));
+            let (mut reached, mut raised, mut odd) = (
+                C(Value::Bool(true)),
+                C(Value::Bool(false)),
+                C(Value::Bool(false)),
+            );
             for i in order {
                 let (e, held) = &members[i];
-                if matches!(held, C(CV::Bool(false))) {
+                if matches!(held, C(Value::Bool(false))) {
                     continue;
                 }
                 let (inside, err, ambig) = eval_one(cx, e, &mut first)?;
@@ -955,7 +990,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let outside = self.and(cx, held.clone(), outside)?;
                 let cont = self.not(cx, outside)?;
                 reached = self.and(cx, reached, cont)?;
-                if matches!(reached, C(CV::Bool(false))) {
+                if matches!(reached, C(Value::Bool(false))) {
                     break;
                 }
             }
@@ -963,10 +998,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let odd = self.and(cx, odd, no_err)?;
             (raised, odd)
         } else {
-            let (mut stop, mut ambig_any, mut out) =
-                (C(CV::Bool(false)), C(CV::Bool(false)), C(CV::Bool(false)));
+            let (mut stop, mut ambig_any, mut out) = (
+                C(Value::Bool(false)),
+                C(Value::Bool(false)),
+                C(Value::Bool(false)),
+            );
             for (e, held) in members {
-                if matches!(held, C(CV::Bool(false))) {
+                if matches!(held, C(Value::Bool(false))) {
                     continue;
                 }
                 let (inside, err, ambig) = eval_one(cx, e, &mut first)?;
@@ -991,7 +1029,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             (raised, odd)
         };
         match &raised {
-            C(CV::Bool(true)) => {
+            C(Value::Bool(true)) => {
                 return Err(first.unwrap_or_else(|| {
                     eval_error(format!(
                         "TLC stops testing the members of a set against {y:?}"
@@ -1004,7 +1042,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
             }
         }
-        if !matches!(odd, C(CV::Bool(false))) {
+        if !matches!(odd, C(Value::Bool(false))) {
             let ok = self.not(cx, odd)?;
             self.check(
                 cx,
@@ -1025,7 +1063,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub(crate) fn elems_subseteq(&self, cx: &mut Cx, xs: &[V], y: &V) -> R<V> {
         use V::C;
         if !self.raising() || xs.len() <= 1 {
-            let mut acc = C(CV::Bool(true));
+            let mut acc = C(Value::Bool(true));
             for e in xs {
                 let inside = self.mem(cx, e, y)?;
                 acc = self.and(cx, acc, inside)?;
@@ -1052,20 +1090,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     ambigs.push(ambig);
                 }
                 None => {
-                    inside.push(C(CV::Bool(false)));
-                    errs.push(C(CV::Bool(true)));
-                    ambigs.push(C(CV::Bool(false)));
+                    inside.push(C(Value::Bool(false)));
+                    errs.push(C(Value::Bool(true)));
+                    ambigs.push(C(Value::Bool(false)));
                 }
             }
         }
-        let mut acc = C(CV::Bool(true));
+        let mut acc = C(Value::Bool(true));
         for v in &inside {
             acc = self.and(cx, acc, v.clone())?;
         }
         let any_stop = errs
             .iter()
             .chain(&ambigs)
-            .any(|v| !matches!(v, C(CV::Bool(false))));
+            .any(|v| !matches!(v, C(Value::Bool(false))));
         if !any_stop {
             return Ok(acc);
         }
@@ -1075,16 +1113,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             let ok = self.or(cx, inside[i].clone(), stop)?;
             outside.push(self.not(cx, ok)?);
         }
-        let (mut raised, mut odd) = (C(CV::Bool(false)), C(CV::Bool(false)));
+        let (mut raised, mut odd) = (C(Value::Bool(false)), C(Value::Bool(false)));
         for i in 0..xs.len() {
-            let has_err = !matches!(errs[i], C(CV::Bool(false)));
-            let has_ambig = !matches!(ambigs[i], C(CV::Bool(false)));
+            let has_err = !matches!(errs[i], C(Value::Bool(false)));
+            let has_ambig = !matches!(ambigs[i], C(Value::Bool(false)));
             if !has_err && !has_ambig {
                 continue;
             }
-            let (mut sure_blocked, mut maybe_blocked) = (C(CV::Bool(false)), C(CV::Bool(false)));
+            let (mut sure_blocked, mut maybe_blocked) =
+                (C(Value::Bool(false)), C(Value::Bool(false)));
             for j in 0..xs.len() {
-                if i == j || matches!(outside[j], C(CV::Bool(false))) {
+                if i == j || matches!(outside[j], C(Value::Bool(false))) {
                     continue;
                 }
                 match self.tlc_lt(cx, &xs[j], &xs[i])? {
@@ -1113,7 +1152,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
         }
         match &raised {
-            C(CV::Bool(true)) => {
+            C(Value::Bool(true)) => {
                 return Err(first.unwrap_or_else(|| {
                     eval_error(format!(
                         "TLC stops testing the members of a set against {y:?}"
@@ -1128,7 +1167,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         let no_err = self.not(cx, raised)?;
         let odd = self.and(cx, odd, no_err)?;
-        if !matches!(odd, C(CV::Bool(false))) {
+        if !matches!(odd, C(Value::Bool(false))) {
             let ok = self.not(cx, odd)?;
             self.check(
                 cx,
@@ -1152,7 +1191,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         &self,
         cx: &mut Cx,
         key: &V,
-        dom: impl Iterator<Item = &'c CV>,
+        dom: impl Iterator<Item = &'c Value>,
         how: IntDomain,
     ) -> R<()> {
         let kind = match how {
@@ -1166,7 +1205,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         let ints: Option<Vec<i64>> = dom
             .map(|d| match d {
-                CV::Int(i) => Some(*i),
+                Value::Int(i) => Some(*i),
                 _ => None,
             })
             .collect();
@@ -1180,20 +1219,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if hi.checked_sub(lo).and_then(|w| usize::try_from(w).ok()) != Some(ints.len() - 1) {
             return Ok(());
         }
-        let models: Vec<CV> = match key {
+        let models: Vec<Value> = match key {
             V::C(c) => vec![c.clone()],
             k => match top(k) {
                 Some(Top::Model(None)) | None => super::possible(self, k).unwrap_or_default(),
                 _ => Vec::new(),
             },
         };
-        let mut hit = V::C(CV::Bool(false));
+        let mut hit = V::C(Value::Bool(false));
         for m in models.into_iter().filter(untyped) {
-            let h = self.holds(cx, key, &V::C(CV::Set(vec![m])))?;
+            let h = self.holds(cx, key, &V::C(Value::set_entries(vec![m])))?;
             hit = self.or(cx, hit, h)?;
         }
         let ok = self.not(cx, hit)?;
-        if !matches!(ok, V::C(CV::Bool(true))) {
+        if !matches!(ok, V::C(Value::Bool(true))) {
             self.check(cx, bv(&ok)?, kind);
         }
         Ok(())
@@ -1212,7 +1251,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if self.raising() && !matches!(x, V::C(c) if untyped(c)) {
             self.check(cx, false.into(), Kind::Error(raise));
         }
-        V::C(CV::Bool(false))
+        V::C(Value::Bool(false))
     }
 
     /// Runtime `x`, which holds no set, against `SUBSET`: outside it, and TLC's error where
@@ -1222,14 +1261,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if self.raising() {
             self.check(cx, false.into(), Kind::Error(Raise::Core));
         }
-        V::C(CV::Bool(false))
+        V::C(Value::Bool(false))
     }
 
     /// Runtime `x`, an index into the members of universe `u`, against described set `s`:
     /// in it where the member it holds is, with TLC's error (preserving core vs module class)
     /// where testing that member stops TLC and a stop where whether it does depends on TLC's
     /// order
-    pub(crate) fn enum_mem(&self, cx: &mut Cx, x: &V, u: &[CV], s: &CV) -> R<V> {
+    pub(crate) fn enum_mem(&self, cx: &mut Cx, x: &V, u: &[Value], s: &Value) -> R<V> {
         let (mut inside, mut stop_core, mut stop_module, mut odd) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let m = Members::new(s);
@@ -1261,12 +1300,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if vs.is_empty() {
                 continue;
             }
-            let hit = self.holds(cx, x, &V::C(CV::listed(vs)))?;
+            let hit = self.holds(cx, x, &V::C(Value::stage_listed(vs)))?;
             let ok = self.not(cx, hit)?;
-            if !matches!(ok, V::C(CV::Bool(true))) {
+            if !matches!(ok, V::C(Value::Bool(true))) {
                 self.check(cx, bv(&ok)?, kind);
             }
         }
-        self.holds(cx, x, &V::C(CV::listed(inside)))
+        self.holds(cx, x, &V::C(Value::stage_listed(inside)))
     }
 }

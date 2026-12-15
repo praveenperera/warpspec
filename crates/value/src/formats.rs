@@ -1333,8 +1333,188 @@ pub fn csv_read(
     }
     Ok(Value::tuple(b.items(out)?))
 }
+/// The length Java's UTF-8 decoder (`String.decodeUTF8_UTF16`) reports in the
+/// MalformedInputException for the first malformed sequence of `b`, which is not valid
+/// UTF-8: the whole sequence where all its bytes are there, else 1, or 2 for a three-byte
+/// sequence cut short whose second byte is already wrong
+pub fn java_malformed_len(b: &[u8]) -> usize {
+    let cont = |x: u8| x & 0xc0 == 0x80;
+    let mut i = 0;
+    while i < b.len() {
+        let b1 = b[i];
+        let rest = &b[i + 1..];
+        match b1 {
+            0x00..=0x7f => i += 1,
+            0xc2..=0xdf => match rest.first() {
+                Some(&b2) if cont(b2) => i += 2,
+                _ => return 1,
+            },
+            0xe0..=0xef => {
+                // overlong forms start E0 80..9F
+                let bad2 = |b2: u8| (b1 == 0xe0 && b2 & 0xe0 == 0x80) || !cont(b2);
+                match rest {
+                    [b2, b3, ..] => {
+                        // a surrogate, ED A0..BF, is malformed too
+                        let surrogate = b1 == 0xed && *b2 >= 0xa0;
+                        if bad2(*b2) || !cont(*b3) || surrogate {
+                            return 3;
+                        }
+                        i += 3;
+                    }
+                    [b2] if bad2(*b2) => return 2,
+                    _ => return 1,
+                }
+            }
+            0xf0..=0xf7 => match rest {
+                [b2, b3, b4, ..] => {
+                    let cp = (u32::from(b1 & 0x07) << 18)
+                        | (u32::from(b2 & 0x3f) << 12)
+                        | (u32::from(b3 & 0x3f) << 6)
+                        | u32::from(b4 & 0x3f);
+                    if !cont(*b2) || !cont(*b3) || !cont(*b4) || !(0x10000..=0x10ffff).contains(&cp)
+                    {
+                        return 4;
+                    }
+                    i += 4;
+                }
+                _ => return 1,
+            },
+            _ => return 1,
+        }
+    }
+    1
+}
+
+/// The names Java's `StandardOpenOption` has
+pub const OPEN_OPTIONS: &[&str] = &[
+    "READ",
+    "WRITE",
+    "APPEND",
+    "TRUNCATE_EXISTING",
+    "CREATE",
+    "CREATE_NEW",
+    "DELETE_ON_CLOSE",
+    "SPARSE",
+    "SYNC",
+    "DSYNC",
+];
+
+/// The options of IOUtils' TXT format
+#[derive(Debug)]
+pub struct TxtOptions {
+    /// Whether the charset is an ASCII one rather than UTF-8
+    pub ascii: bool,
+    /// The open options Serialize names, `None` when they are not all strings
+    pub open: Option<Vec<String>>,
+}
+
+impl TxtOptions {
+    /// Whether `text` encodes in the charset as it is, so Java writes or reads it unchanged
+    pub fn charset_holds(&self, text: &str) -> bool {
+        !self.ascii || text.is_ascii()
+    }
+}
+
+/// The TXT options of `opts`; `Ok(None)` where TLC reports a Java exception's text or uses a
+/// charset warpspec does not reproduce, and an error for another format, whose definition
+/// TLC then evaluates and fails on
+pub fn txt_options(opts: &Value, op: &str) -> R<Option<TxtOptions>> {
+    let Some(fields) = record_fields(opts)? else {
+        return Ok(None);
+    };
+    let get = |n: &str| fields.iter().find(|(k, _)| k.as_str() == n).map(|(_, v)| v);
+    match get("format") {
+        Some(Value::Str(f)) if f.as_str() == "TXT" => {}
+        Some(Value::Str(f)) => {
+            return Err(Fault::eval(format!(
+                "{op} in the {} format, which TLC evaluates as its definition's CHOOSE over an infinite set",
+                f.as_str()
+            )));
+        }
+        _ => return Ok(None),
+    }
+    let ascii = match get("charset") {
+        Some(Value::Str(c)) => match c.as_str().to_ascii_uppercase().as_str() {
+            "UTF-8" | "UTF8" => false,
+            "US-ASCII" | "ASCII" => true,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let open = match get("openOptions") {
+        Some(Value::Seq(xs, _)) => xs
+            .iter()
+            .map(|x| match x {
+                Value::Str(s) => Some(s.as_str().to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    Ok(Some(TxtOptions { ascii, open }))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_utf8_lengths_match_java() {
+        assert_eq!(java_malformed_len(b"ok\xff"), 1);
+        assert_eq!(java_malformed_len(b"\xe2\x28\xa1"), 3);
+        assert_eq!(java_malformed_len(b"\xe0\x80"), 2);
+        assert_eq!(java_malformed_len(b"\xe2\x82"), 1);
+        assert_eq!(java_malformed_len(b"\xf4\x90\x80\x80"), 4);
+        assert_eq!(java_malformed_len(b"\xed\xa0\x80"), 3);
+    }
+
+    #[test]
+    fn txt_options_read_the_charset_and_open_options() {
+        let i = Interner::default();
+        let opts = rec(
+            &i,
+            vec![
+                ("format", s(&i, "TXT")),
+                ("charset", s(&i, "us-ascii")),
+                ("openOptions", seq(vec![s(&i, "APPEND"), s(&i, "CREATE")])),
+            ],
+        );
+        let t = txt_options(&opts, "Serialize").unwrap().unwrap();
+        assert!(t.ascii);
+        assert_eq!(
+            t.open,
+            Some(vec!["APPEND".to_string(), "CREATE".to_string()])
+        );
+        assert!(t.charset_holds("abc"));
+        assert!(!t.charset_holds("é"));
+        assert!(OPEN_OPTIONS.contains(&"APPEND"));
+
+        let mixed = rec(
+            &i,
+            vec![
+                ("format", s(&i, "TXT")),
+                ("charset", s(&i, "UTF-8")),
+                ("openOptions", seq(vec![Value::Int(1)])),
+            ],
+        );
+        let t = txt_options(&mixed, "Serialize").unwrap().unwrap();
+        assert!(!t.ascii && t.open.is_none() && t.charset_holds("é"));
+
+        let latin = rec(
+            &i,
+            vec![("format", s(&i, "TXT")), ("charset", s(&i, "ISO-8859-1"))],
+        );
+        assert!(txt_options(&latin, "Serialize").unwrap().is_none());
+        assert!(
+            txt_options(&Value::empty_seq(), "Serialize")
+                .unwrap()
+                .is_none()
+        );
+        let bin = rec(&i, vec![("format", s(&i, "BIN"))]);
+        assert_eq!(
+            eval_msg(txt_options(&bin, "Deserialize")),
+            "Deserialize in the BIN format, which TLC evaluates as its definition's CHOOSE over an infinite set"
+        );
+    }
+
     use super::*;
     use crate::Dom;
 
