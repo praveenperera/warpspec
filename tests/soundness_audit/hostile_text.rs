@@ -1133,3 +1133,174 @@ fn unlisted_sets_do_not_become_json_strings() {
         }
     }
 }
+
+/// The TXT callbacks initialize IOUtils before they evaluate paths or payloads
+#[test]
+#[cfg(unix)]
+fn text_io_initializes_the_environment_before_arguments() {
+    let dir = tempdir().unwrap();
+    for (call, suffix, result) in [
+        (
+            r#"Deserialize("FRESH" \o "_PATH", [format |-> "TXT", charset |-> "UTF-8"])"#,
+            "_PATH",
+            "1",
+        ),
+        (
+            r#"Serialize("FRESH" \o "_PAY", "out.txt", [format |-> "TXT", charset |-> "UTF-8", openOptions |-> <<"CREATE", "WRITE", "TRUNCATE_EXISTING">>])"#,
+            "_PAY",
+            "0",
+        ),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, IOUtils, SequencesExt
+VARIABLE x
+ASSUME PrintT({call}.exitValue)
+    /\ PrintT(SetToSeq({{"FRESH" \o "{suffix}", "ZZZ" \o "_ENV"}}))
+    /\ SetToSeq({{"FRESH" \o "{suffix}", "ZZZ" \o "_ENV"}})[1] = ("ZZZ" \o "_ENV")
+Init == x = 0
+Next == UNCHANGED x
+====
+"#
+        );
+        let (spec, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let out = crate::harness::warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+                "--no-cache",
+            ])
+            .current_dir(dir.path())
+            .env_remove("FRESH_PATH")
+            .env_remove("FRESH_PAY")
+            .env("ZZZ_ENV", "v")
+            .output()
+            .unwrap();
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{call} {b}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+            assert_eq!(
+                v["prints"],
+                json!([result, format!(r#"<<"ZZZ_ENV", "FRESH{suffix}">>"#)]),
+                "{b}: {v}"
+            );
+            assert!(v["trace"].is_null(), "{b}: {v}");
+            if result == "0" {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+                    "FRESH_PAY"
+                );
+                std::fs::remove_file(dir.path().join("out.txt")).unwrap();
+            }
+        }
+    }
+}
+
+/// JSON keys and values are interned as the ASSUME reads them, before later expressions
+#[test]
+fn assumptions_intern_json_names_in_input_order() {
+    let dir = tempdir().unwrap();
+    for (op, data) in [
+        (
+            "JsonDeserialize",
+            r#"[{"z_key":"a_val"},{"a_key":"z_val"}]"#,
+        ),
+        (
+            "ndJsonDeserialize",
+            "{\"z_key\":\"a_val\"}\n{\"a_key\":\"z_val\"}\n",
+        ),
+    ] {
+        std::fs::write(dir.path().join("in.json"), data).unwrap();
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, Json, SequencesExt
+VARIABLE x
+ASSUME Len({op}("in.json")) = 2
+    /\ PrintT(SetToSeq({{"a" \o "_val", "z" \o "_key"}}))
+    /\ SetToSeq({{"a" \o "_val", "z" \o "_key"}})[1] = ("z" \o "_key")
+Init == x = 0
+Next == UNCHANGED x
+====
+"#
+        );
+        let (spec, cfg) = write_spec(dir.path(), "M", &tla, "INIT Init\nNEXT Next\n");
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let out = crate::harness::warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+                "--no-cache",
+            ])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{op} {b}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{b}: {v}");
+            assert_eq!(v["prints"], json!([r#"<<"z_key", "a_val">>"#]), "{b}: {v}");
+            assert!(v["trace"].is_null(), "{b}: {v}");
+        }
+    }
+}
+
+/// A runtime arena cannot use lexical order for private strings that IOUtils already interned
+#[test]
+#[cfg(unix)]
+fn compiled_arenas_cannot_drop_environment_ranks() {
+    let dir = tempdir().unwrap();
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, IOUtils
+VARIABLE x, n
+ASSUME atoi("1") = 1
+Init == x = {"AKEY" \o "_30"} /\ n = 0
+Next == n < 2 /\ n' = n + 1 /\ x' = IF n = 0 THEN x \cup {"ZKEY" \o "_131"} ELSE {x}
+Inv == (n # 1) \/ ((CHOOSE s \in x : TRUE) = ("ZKEY" \o "_131"))
+====
+"#;
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let mut cmd = crate::harness::warpspec(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+            "--no-cache",
+        ]);
+        // force 128 buckets so ZKEY_131 precedes AKEY_30 regardless of the host
+        cmd.env_clear().env("ZKEY_131", "1").env("AKEY_30", "1");
+        for i in 0..48 {
+            cmd.env(format!("WS_TEST_{i}"), "1");
+        }
+        let out = cmd.output().unwrap();
+        let v = json(&out);
+        if matches!(b, "jit" | "rustc") {
+            assert_record_refusal(b, out.status.code(), &v);
+        } else {
+            assert_eq!(out.status.code(), Some(11), "{b}: {v}");
+            assert_eq!(v["result"], "deadlock", "{b}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 3, "{b}: {v}");
+            assert_eq!(
+                v["trace"][1]["vars"],
+                json!({"n":1,"x":["ZKEY_131","AKEY_30"]}),
+                "{b}: {v}"
+            );
+        }
+    }
+}

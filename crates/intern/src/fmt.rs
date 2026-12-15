@@ -147,3 +147,15 @@ impl InternArena {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_name;
+
+    #[test]
+    fn a_surrogate_pair_cannot_supply_a_bmp_letter_or_digit() {
+        assert!(is_name("A1"));
+        assert!(!is_name("\u{10041}"));
+        assert!(!is_name("A\u{10031}"));
+    }
+}

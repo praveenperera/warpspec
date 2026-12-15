@@ -290,9 +290,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 out
             }
-            V::RtFun(_, members) => {
+            V::RtFun(f) => {
                 let mut out = Vec::new();
-                for (m, has, n) in members {
+                for (m, has, n) in f.listed()?.1 {
                     let V::C(key) = m else {
                         return Err(format!(
                             "BagsExt!FoldBag of a function over a runtime set of {m:?}"

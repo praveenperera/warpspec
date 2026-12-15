@@ -112,14 +112,20 @@ pub struct Prelude {
 }
 
 impl Seeds {
-    /// The seed and tables to emit
-    pub fn prelude(self) -> Prelude {
-        Prelude {
+    /// Export only an order the runner can reproduce without private names
+    pub fn prelude(self, order: &TlcOrder) -> R<Prelude> {
+        // a string built during search can match a name omitted from the seed
+        if !order.inner.exportable_order() {
+            return Err(
+                "an interned model whose string order depends on the IOUtils environment".into(),
+            );
+        }
+        Ok(Prelude {
             order: self.order,
             ops: self.ops,
             tables: self.tables.into_iter().map(|(_, t)| t).collect(),
             lazies: self.lazies.into_iter().map(|(_, c)| c).collect(),
-        }
+        })
     }
 
     /// The model's arena, its seed and its lookup tables, as Rust
@@ -612,9 +618,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 };
                 h
             }
-            V::RtFun(_, es) => {
+            V::RtFun(f) => {
                 let mut pushes = Vec::new();
-                for (k, held, x) in es {
+                for (k, held, x) in f.listed()?.1 {
                     let gc = match held {
                         V::C(CV::Bool(false)) => continue,
                         V::C(CV::Bool(true)) => Root::from(true),

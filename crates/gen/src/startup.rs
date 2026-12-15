@@ -1396,7 +1396,7 @@ fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_onl
                 matches!(args.first(), Some(Ast::Str(op)) if const_eval::JavaStrings::of(op)
                     .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder)
                     || (!unknown_only && warpspec_sema::overrides::JavaOverride::qualified(op)
-                        .is_some_and(|id| id.initializes_environment())))
+                        .is_some_and(|id| id.environment_init().is_some())))
             }
             _ => false,
         };

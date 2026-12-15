@@ -1548,3 +1548,39 @@ fn a_sequence_error_must_not_report_partial_prints() {
         }
     }
 }
+
+/// TLC can apply a picked lambda at one key but cannot enumerate its mixed domain
+#[test]
+fn listing_a_picked_lambda_requires_a_sortable_domain() {
+    let picked = r#"([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]"#;
+    let bag = r#"([a |-> [y \in {1, "a"} |-> 1], b |-> 1])["a"]"#;
+    for inv in [
+        format!(r#"{picked} \in [{{1, "a"}} -> {{0}}]"#),
+        format!(r"{picked} \in [{{1}} -> {{0}}]"),
+        format!("Cardinality(DOMAIN ({picked})) = 2"),
+        format!("IsABag({bag})"),
+        format!("FoldBag(LAMBDA a,b : a + 1, 0, {bag}) = 2"),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, FiniteSets, Bags, BagsExt\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+            {
+                // TLC raises 75. A backend that cannot attribute the sort failure must stop
+                if code == Some(75) {
+                    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+                    continue;
+                }
+                assert_eq!(code, Some(1), "{inv} on {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                for field in ["stats", "trace", "violation"] {
+                    assert_eq!(v[field], json!(null), "{at}: {v}");
+                }
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            }
+        }
+    }
+}

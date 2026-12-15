@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_modules::fp64::Fp64;
 use warpspec_sema::jvm::JvmPropertyError;
-use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
+use warpspec_sema::overrides::{EnvironmentInit, JavaOverride, OverrideEffect};
 pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
@@ -1747,7 +1747,9 @@ impl Builtins {
 
     fn record_mode(&self) -> RecordMode<'_> {
         match self.mode {
-            Replay::Live if self.startup => RecordMode::Startup(&self.record_stop, &self.order),
+            Replay::Live if self.made_at() == Some(crate::cv::MadeAt::Startup) => {
+                RecordMode::Startup(&self.record_stop, &self.order)
+            }
             Replay::Live => RecordMode::Compile,
             Replay::Startup | Replay::AfterCheck(_) => RecordMode::Replay,
         }
@@ -2916,9 +2918,9 @@ impl Builtins {
         classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
-        if self.made_at() == Some(crate::cv::MadeAt::Startup)
-            && JavaOverride::qualified(op).is_some_and(JavaOverride::initializes_environment)
-            && let Err(err) = self.startup_environment()
+        if JavaOverride::qualified(op).and_then(JavaOverride::environment_init)
+            == Some(EnvironmentInit::AfterArguments)
+            && let Err(err) = self.enter_io_utils()
         {
             return Some(Err(self.fail(err)));
         }
@@ -3294,6 +3296,14 @@ impl Builtins {
             .ok_or_else(|| eval_error(format!("no field {name} in IOEnv")))?;
         self.order.intern(&v, crate::cv::MadeAt::AfterSearch)?;
         Ok(CV::Str(v))
+    }
+
+    /// A call made once during startup reserves the environment's string ranks
+    pub(crate) fn enter_io_utils(&mut self) -> R<()> {
+        if self.made_at() == Some(crate::cv::MadeAt::Startup) {
+            self.startup_environment()?;
+        }
+        Ok(())
     }
 
     fn startup_environment(&mut self) -> R<&BTreeMap<String, String>> {

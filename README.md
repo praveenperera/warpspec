@@ -103,7 +103,7 @@ The interpreter preserves record fields from JSON, CSV, CBOR, and TLC binary fil
 
 The interpreter accepts functions on `1..n` as sequences. For example, `Tail([i \in 1..2 |-> i])[1]` returns `2`.
 
-IOUtils calls such as `atoi` can run even when the order of the environment variables is unknown. If a check needs that order to sort two new strings, it stops with exit 1.
+IOUtils calls such as `atoi` can run even when the order of the environment variables is unknown. If a check needs that order to sort two new strings, it stops with exit 1. Compiled checks also stop if runtime string ordering would require embedding private environment names in generated code. Use `--cpu --cpu-backend interp` for these models.
 
 If the search cannot identify the first failure in TLC’s order, it stops with an error instead of reporting a different failure.
 

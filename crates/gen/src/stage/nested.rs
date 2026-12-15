@@ -185,8 +185,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             ),
             // images at keys known only at run time: one place for all of them, which a
             // read cannot follow where it holds a set TLC holds otherwise than listed
-            V::RtFun(_, images) => {
-                let all = images.iter().fold(NestedReps::Unwritten, |acc, (_, _, x)| {
+            V::RtFun(f) => {
+                let all = f.images().fold(NestedReps::Unwritten, |acc, x| {
                     acc.join(self.place_set_reps(var, x))
                 });
                 if all.is_listed() {

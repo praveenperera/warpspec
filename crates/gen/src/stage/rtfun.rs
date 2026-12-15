@@ -7,6 +7,57 @@
 
 use super::*;
 
+type Entry = (V, V, V);
+
+/// A held lambda can be applied in written order even if TLC cannot list its graph
+#[derive(Clone, Debug)]
+pub struct Function {
+    domain: Domain,
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug)]
+enum Domain {
+    Enumerable(Box<V>),
+    ApplyOnly(Box<V>),
+}
+
+impl Function {
+    fn enumerable(domain: V, entries: Vec<Entry>) -> Self {
+        Self {
+            domain: Domain::Enumerable(Box::new(domain)),
+            entries,
+        }
+    }
+
+    pub(super) fn apply_only(domain: V, entries: Vec<Entry>) -> Self {
+        Self {
+            domain: Domain::ApplyOnly(Box::new(domain)),
+            entries,
+        }
+    }
+
+    /// Listing a lambda as a function would normalize its domain
+    pub(super) fn listed(&self) -> R<(&V, &[Entry])> {
+        match &self.domain {
+            Domain::Enumerable(d) => Ok((d, &self.entries)),
+            Domain::ApplyOnly(_) => {
+                Err("listing a held function whose domain TLC cannot sort".into())
+            }
+        }
+    }
+
+    // structural visitors track code and representation without evaluating the function
+    pub(super) fn parts(&self) -> impl Iterator<Item = &V> {
+        let (Domain::Enumerable(d) | Domain::ApplyOnly(d)) = &self.domain;
+        std::iter::once(d.as_ref()).chain(self.entries.iter().flat_map(|(k, g, v)| [k, g, v]))
+    }
+
+    pub(super) fn images(&self) -> impl Iterator<Item = &V> {
+        self.entries.iter().map(|(_, _, x)| x)
+    }
+}
+
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
     Gen<'a, B, C>
 {
@@ -50,16 +101,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 entries.push((key, g.clone(), v));
             }
         }
-        Ok(Some(V::RtFun(Box::new(dom), entries)))
+        Ok(Some(V::RtFun(Function::enumerable(dom, entries))))
     }
 
     /// `f[k]` for a function over a runtime domain
     pub(super) fn rtfun_apply(&self, cx: &mut Cx, f: &V, k: &V) -> R<V> {
-        let V::RtFun(dom, es) = f else { unreachable!() };
-        let inside = if self.literal_sort_stops(dom) {
-            self.mem(cx, k, dom)?
-        } else {
-            self.holds(cx, k, dom)?
+        let V::RtFun(fun) = f else { unreachable!() };
+        let inside = match &fun.domain {
+            Domain::ApplyOnly(dom) => self.mem(cx, k, dom)?,
+            Domain::Enumerable(dom) => self.holds(cx, k, dom)?,
         };
         match &inside {
             V::C(CV::Bool(true)) => {}
@@ -71,7 +121,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             _ => self.check(cx, bv(&inside)?, Kind::Error(crate::stage::Raise::Core)),
         }
         let mut cands = Vec::new();
-        for (key, g, v) in es {
+        for (key, g, v) in &fun.entries {
             let same = self.eq(cx, k, key)?;
             let hit = self.and(cx, g.clone(), same)?;
             if matches!(hit, V::C(CV::Bool(false))) {
@@ -94,28 +144,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// The domain of a function-like value, as a set
-    fn fn_domain(&self, f: &V) -> Option<V> {
-        match f {
-            V::RtFun(dom, _) => Some((**dom).clone()),
+    fn fn_domain(&self, f: &V) -> R<Option<V>> {
+        Ok(match f {
+            V::RtFun(fun) => Some(fun.listed()?.0.clone()),
             _ => graph(f).map(|g| V::C(CV::set(g.into_iter().map(|(k, _)| k).collect()))),
-        }
+        })
     }
 
     /// `a = b` where either is a function over a runtime domain: equal domains, and equal
     /// values at each member of them
     pub(super) fn rtfun_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
-        if [a, b]
-            .into_iter()
-            .any(|v| matches!(v, V::RtFun(dom, _) if self.literal_sort_stops(dom)))
-        {
-            return Err("comparing a held function whose domain TLC cannot sort".into());
-        }
         let (m, other) = if matches!(a, V::RtFun(..)) {
             (a, b)
         } else {
             (b, a)
         };
-        let V::RtFun(dom, es) = m else { unreachable!() };
+        let V::RtFun(fun) = m else { unreachable!() };
+        let (dom, es) = fun.listed()?;
         match other {
             V::Seq(t, c, _) => return self.rtfun_eq_seq(cx, m, t, c),
             // a function among several: equal to the one it is
@@ -137,7 +182,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             _ => {}
         }
-        let Some(od) = self.fn_domain(other) else {
+        let Some(od) = self.fn_domain(other)? else {
             return Err(
                 format!("comparing a function over a runtime domain with {other:?}").into(),
             );
@@ -169,7 +214,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// `m = q` for a function `m` over a runtime domain and a sequence `q` (of type `t`,
     /// code `c`): the domain has Len(q) members, each in 1..Len(q), and the values agree
     fn rtfun_eq_seq(&self, cx: &mut Cx, m: &V, t: &Ty, c: &super::Root) -> R<V> {
-        let V::RtFun(_, es) = m else { unreachable!() };
+        let V::RtFun(fun) = m else { unreachable!() };
+        let (_, es) = fun.listed()?;
         let len = self.seq_len(cx, t, c);
         let mut count = V::C(CV::Int(0));
         let mut acc = V::C(CV::Bool(true));
@@ -212,7 +258,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// A function over a runtime domain as the function on the constant domain `keys` it must
     /// have to be stored there; another domain cannot be encoded and stops the run
     pub(super) fn rtfun_on(&self, cx: &mut Cx, f: &V, keys: &[CV], like: &V) -> R<V> {
-        let V::RtFun(dom, _) = f else { unreachable!() };
+        let V::RtFun(fun) = f else { unreachable!() };
+        let (dom, _) = fun.listed()?;
         let same = self.eq(cx, dom, &V::C(CV::set(keys.to_vec())))?;
         if !matches!(same, V::C(CV::Bool(true))) {
             let k = overflow(Why::EncodingLimit, "function", "its fixed domain");
@@ -235,7 +282,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// `f \in S` for a function over a runtime domain: a function set by its domain and
     /// range, any other set member by member
     pub(super) fn rtfun_mem(&self, cx: &mut Cx, f: &V, s: &V) -> R<V> {
-        let V::RtFun(dom, es) = f else { unreachable!() };
+        let V::RtFun(fun) = f else { unreachable!() };
+        let (dom, es) = fun.listed()?;
         let parts = match s {
             V::C(CV::Sym(sym)) => match &**sym {
                 Sym::FuncSet(d, c) => Some((V::C(d.clone()), V::C(c.clone()))),
@@ -293,16 +341,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// `IF c THEN a ELSE b` between functions over runtime domains with the same candidate
     /// members, such as two over one bitset's universe
     pub(super) fn rtfun_select(&self, cx: &mut Cx, c: &V, a: &V, b: &V) -> R<V> {
-        let (V::RtFun(da, ea), V::RtFun(db, eb)) = (a, b) else {
+        let (V::RtFun(fa), V::RtFun(fb)) = (a, b) else {
             return Err(format!(
                 "IF between a function over a runtime domain and {:?}",
                 if matches!(a, V::RtFun(..)) { b } else { a }
             )
             .into());
         };
+        let (da, ea) = fa.listed()?;
+        let (db, eb) = fb.listed()?;
         // two functions over one sparse set: one entry per slot of it in each, whose
         // members are the same values staged twice, so only the bodies differ
-        if matches!(**da, V::Sparse(..))
+        if matches!(da, V::Sparse(..))
             && ea.len() == eb.len()
             && format!("{da:?}") == format!("{db:?}")
         {
@@ -311,7 +361,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let v2 = self.select(cx, c, v.clone(), w.clone())?;
                 es.push((k.clone(), g.clone(), v2));
             }
-            return Ok(V::RtFun(da.clone(), es));
+            return Ok(V::RtFun(Function::enumerable(da.clone(), es)));
         }
         let same_keys = ea.len() == eb.len()
             && ea
@@ -321,13 +371,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if !same_keys {
             return Err("IF between functions over runtime domains with different members".into());
         }
-        let dom = self.select(cx, c, (**da).clone(), (**db).clone())?;
+        let dom = self.select(cx, c, da.clone(), db.clone())?;
         let mut es = Vec::new();
         for ((k, g, v), (_, h, w)) in ea.iter().zip(eb) {
             let g2 = self.select(cx, c, g.clone(), h.clone())?;
             let v2 = self.select(cx, c, v.clone(), w.clone())?;
             es.push((k.clone(), g2, v2));
         }
-        Ok(V::RtFun(Box::new(dom), es))
+        Ok(V::RtFun(Function::enumerable(dom, es)))
     }
 }

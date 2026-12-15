@@ -28,7 +28,7 @@ warpspec-value = { workspace = true }
 warpspec-modules = { workspace = true }
 color-eyre = "0.6"
 clap = { version = "4", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 warpspec-lir = { workspace = true }
 # the state layout descriptor written beside the MSL lowering, which the Metal backend decodes

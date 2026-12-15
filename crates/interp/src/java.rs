@@ -57,8 +57,8 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
 /// The enclosing check owns external effects. Without an owner no world effect can run
 pub type EffectPolicy = Option<std::sync::Arc<dyn EffectObserver>>;
 
-use warpspec_sema::overrides::JavaOverride as Id;
 pub use warpspec_sema::overrides::OverrideEffect as Reach;
+use warpspec_sema::overrides::{EnvironmentInit, JavaOverride as Id};
 
 // the interpreter implements a subset of the catalog plus two projections of IOEnv
 macro_rules! implemented {
@@ -438,6 +438,9 @@ impl<'p> Machine<'p> {
         if taken == Taken::Whole && op.gives_result_record() {
             self.result_order(op)?;
         }
+        if op.id().environment_init() == Some(EnvironmentInit::BeforeArguments) {
+            self.initialize_io_utils();
+        }
         // the Java of these turns its arguments' errors into its result record, reads
         // its options first, or controls argument evaluation directly
         match op {
@@ -489,7 +492,7 @@ impl<'p> Machine<'p> {
                 self.eval(a, env, cx)
             })
             .collect::<R<Vec<Value>>>()?;
-        if op.id().initializes_environment() {
+        if op.id().environment_init() == Some(EnvironmentInit::AfterArguments) {
             self.initialize_io_utils();
         }
         match (op, vals.as_slice()) {

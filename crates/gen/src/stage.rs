@@ -190,7 +190,7 @@ pub enum V {
     /// hold (a value of its bitset's universe, or a slot of a sparse set), that member,
     /// whether `S` holds it, and `e` there (see `rtfun`). Unlike `Map`, its members may be a
     /// sparse set's slots
-    RtFun(Box<V>, Vec<(V, V, V)>),
+    RtFun(rtfun::Function),
 }
 
 /// One of TLC's sets of functions, by its parts as values
@@ -3918,12 +3918,7 @@ fn v_codes<'v>(v: &'v V, out: &mut Vec<&'v str>) -> bool {
             out.extend(repr.conds());
             vals.iter().all(|x| v_codes(x, out))
         }
-        V::RtFun(dom, es) => {
-            v_codes(dom, out)
-                && es
-                    .iter()
-                    .all(|(m, held, x)| v_codes(m, out) && v_codes(held, out) && v_codes(x, out))
-        }
+        V::RtFun(f) => f.parts().all(|x| v_codes(x, out)),
         V::X(_) => false,
     }
 }
@@ -3973,14 +3968,7 @@ pub(crate) fn v_temps(v: &V, out: &mut Vec<Temp>) {
             repr_code(repr, &mut code);
             vals.iter().for_each(|x| v_temps(x, out));
         }
-        V::RtFun(dom, es) => {
-            v_temps(dom, out);
-            for (m, held, x) in es {
-                v_temps(m, out);
-                v_temps(held, out);
-                v_temps(x, out);
-            }
-        }
+        V::RtFun(f) => f.parts().for_each(|x| v_temps(x, out)),
     }
 }
 
@@ -10530,7 +10518,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             V::Elems(xs) if xs.len() == 1 => Ok(V::C(CV::Int(1))),
             V::Elems(_) | V::X(_) => {
                 if let Some(c) = self.const_cv(s) {
-                    return Ok(V::C(CV::Int(c.elems()?.len() as i64)));
+                    // a picked lambda's DOMAIN can still be an unsorted set literal
+                    return self.card(cx, &V::C(c));
                 }
                 let m = self.materialize(cx, s)?;
                 self.card(cx, &m)
@@ -15818,9 +15807,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 SetX::Tagged { set, .. } => self.forms_in(set),
             },
-            V::RtFun(dom, es) => self
-                .forms_in(dom)
-                .union(all(&mut es.iter().flat_map(|(m, _, x)| [m, x]))),
+            V::RtFun(f) => all(&mut f.parts()),
             V::C(_) | V::I(_) | V::B(_) | V::Set(..) | V::Sparse(..) => Forms::default(),
         }
     }
@@ -15870,8 +15857,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.record_at(&p.member(), x);
                 }
             }
-            V::RtFun(_, es) => {
-                for (_, _, x) in es {
+            V::RtFun(f) => {
+                for x in f.images() {
                     self.record_at(&p.member(), x);
                 }
             }
@@ -21034,7 +21021,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
-                use warpspec_sema::overrides::JavaOverride;
+                use warpspec_sema::overrides::{EnvironmentInit, JavaOverride};
                 let id = JavaOverride::qualified(op);
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op).into());
@@ -21056,11 +21043,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if op == "VectorClocks!CausalOrder" {
                     return self.causal_order(cx, env, params).map(V::C);
                 }
+                // IOUtils text callbacks read their final options argument first
+                let (options, values) = if id.and_then(JavaOverride::environment_init)
+                    == Some(EnvironmentInit::BeforeArguments)
+                {
+                    self.with_effects(|b| b.enter_io_utils()).transpose()?;
+                    let (options, values) = params.split_last().ok_or("missing IOUtils options")?;
+                    (Some(options), values)
+                } else {
+                    (None, params)
+                };
                 let mut args = Vec::new();
-                for p in params {
+                for p in options.into_iter().chain(values) {
                     args.push(self.ev(cx, env, p)?);
                     let orig = std::mem::take(&mut cx.fn_origins);
                     self.record_fn_norm(cx, &orig.flatten_conditional())?;
+                }
+                if options.is_some() {
+                    args.rotate_left(1);
                 }
                 // TLC evaluates the arguments before entering the Java writer
                 if let Some(id) = id {
@@ -24190,8 +24190,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             }
             // a function over a runtime set: the values at the members it holds
-            V::RtFun(_, members) => {
-                for (_, has, v) in members {
+            V::RtFun(f) => {
+                for (_, has, v) in f.listed()?.1 {
                     if matches!(has, V::C(CV::Bool(false))) {
                         continue;
                     }
@@ -24367,7 +24367,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let domain = match seq {
             V::Seq(..) | V::Tup(_) => return Ok(V::C(CV::Bool(true))),
             V::Map { keys, dom, .. } => map_dom(keys, dom),
-            V::RtFun(dom, _) => (**dom).clone(),
+            V::RtFun(f) => f.listed()?.0.clone(),
             V::E(..) | V::Var(..) => match self.enum_domain(cx, seq)? {
                 Some(dom) => dom,
                 None => return Ok(V::C(CV::Bool(false))),
@@ -25698,7 +25698,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(match v {
             V::H(h) => V::H(self.h_call(cx, ArenaFn::Domain, h)),
             V::Map { keys, dom, .. } => map_dom(keys, dom),
-            V::RtFun(dom, _) => (**dom).clone(),
+            V::RtFun(f) => f.listed()?.0.clone(),
             // a variant's tag identifies a field set, but is not itself a set for membership
             // or other set operations. An atom in place of a record raises TLC's error
             V::Var(u, c, _) => self.enum_as_set(cx, V::E(u.clone(), c.clone()))?,
@@ -26851,7 +26851,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     parts: vec![dom.clone()],
                     entries: Vec::new(),
                 });
-                return Ok(V::RtFun(Box::new(dom.clone()), entries));
+                return Ok(V::RtFun(rtfun::Function::apply_only(dom.clone(), entries)));
             }
             if is_lazy {
                 return Err("materializing a lazy function whose domain TLC cannot sort".into());

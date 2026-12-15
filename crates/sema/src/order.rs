@@ -44,22 +44,37 @@ pub fn io_environment(
     if !cfg!(unix) {
         return Err("IOEnv iteration order outside Unix".into());
     }
+    environment_order(vars)
+}
+
+fn environment_order(mut vars: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
     vars.reverse();
     let mut capacity = (vars.len() + 3).next_power_of_two();
-    if vars.len() > capacity * 3 / 4 {
-        capacity *= 2;
-    }
-    let bucket = |key: &str| {
+    let hash = |key: &str| {
         // Arrays.hashCode(byte[]) uses signed bytes and starts with 1
         let h = key.bytes().fold(1u32, |h, b| {
             h.wrapping_mul(31).wrapping_add_signed(i32::from(b as i8))
         });
-        (h ^ (h >> 16)) as usize & (capacity - 1)
+        (h ^ (h >> 16)) as usize
     };
-    vars.sort_by_key(|(k, _)| bucket(k));
-    if vars.windows(9).any(|w| bucket(&w[0].0) == bucket(&w[8].0)) {
-        return Err("IOEnv iteration order in a tree bin".into());
+    // HashMap.putVal can move a tree root to the front before it checks the
+    // load threshold. Even a split into two short lists then retains that change
+    loop {
+        let inserted = vars.len().min(capacity * 3 / 4 + 1);
+        let mut counts = vec![0u8; capacity];
+        for (key, _) in &vars[..inserted] {
+            let count = &mut counts[hash(key) & (capacity - 1)];
+            *count += 1;
+            if *count >= 9 {
+                return Err("IOEnv iteration order in a tree bin".into());
+            }
+        }
+        if vars.len() <= capacity * 3 / 4 {
+            break;
+        }
+        capacity *= 2;
     }
+    vars.sort_by_key(|(k, _)| hash(k) & (capacity - 1));
     Ok(vars)
 }
 
@@ -308,6 +323,12 @@ impl TlcNameOrder {
     pub fn unknown_environment(&self) {
         self.ranks.ranking.set(Ranking::UnknownEnvironment);
         self.ranks.placed.borrow_mut().clear();
+    }
+
+    /// Whether a model can reproduce this order without private environment entries
+    pub fn exportable_order(&self) -> bool {
+        self.ranks.ranking.get() != Ranking::UnknownEnvironment
+            && self.ranks.environment.borrow().is_empty()
     }
 
     /// Ends TLC's startup: every name ranked so far keeps its rank, and no other is ranked.
@@ -561,6 +582,20 @@ impl Interner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_checks_tree_bins_before_the_load_factor_resize() {
+        // nine names share bucket 23 at capacity 64 but split at capacity 128
+        let keys = [28, 819, 918, 3090, 5091, 5190, 6081, 6180, 7070];
+        let mut vars = (0..41)
+            .map(|i| (format!("ENV_{i}"), String::new()))
+            .chain(keys.map(|k| (format!("COLLIDE_{k}"), String::new())))
+            .collect::<Vec<_>>();
+        assert!(environment_order(vars.clone()).is_err());
+        // the ninth collision now occurs after entry 49 has resized the table
+        vars.swap(0, 41);
+        assert_eq!(environment_order(vars).unwrap().len(), 50);
+    }
 
     #[test]
     fn model_type_follows_tlc_prefix_rule() {

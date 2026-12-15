@@ -2725,7 +2725,7 @@ fn compile_staged(
     }
     let layout = g.layout.take().unwrap();
     let intern = if layout.uses_arena() {
-        let seed = g.seeds.take().prelude();
+        let seed = g.seeds.take().prelude(&g.order).map_err(e)?;
         if let Some(plan) = canon.as_ref().filter(|p| p.checks_orbit()) {
             plan.check_initial(&init, &seed).map_err(e)?;
         }
