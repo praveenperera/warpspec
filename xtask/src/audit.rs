@@ -1,185 +1,24 @@
 //! Map both sides of a change to the audit modules declared by the integration test
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use color_eyre::eyre::{Result, bail, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
+use proc_macro2::{TokenStream, TokenTree};
+use syn::{Item, LitStr};
 
-// exercise fixture loading, tier selection and storage modes when the harness changes
-const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_guard"];
-
-const RULES: &[(&str, &[&str])] = &[
-    (
-        "crates/gen/src/shadow",
-        &["shadowing", "standard_replacement"],
-    ),
-    ("crates/gen/src/cbor", &["cbor"]),
-    ("crates/gen/src/text", &["hostile_text", "strict_text"]),
-    ("crates/gen/src/emit", &["emitted_stop", "trace_rebuild"]),
-    ("crates/gen/src/stage", &["union_staging", "lazy_sets"]),
-    ("crates/gen/src/act", &["primed_split", "successor_order"]),
-    ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
-    ("crates/gen/src/view", &["view"]),
-    (
-        "crates/gen/src/sym",
-        &[
-            "symmetry_sets",
-            "view_symmetry_cmp",
-            "intern_order",
-            "symmetry_storage",
-        ],
-    ),
-    (
-        "crates/gen/src/direct_lir",
-        &[
-            "view_symmetry_cmp",
-            "intern_order",
-            "emitted_stop",
-            "trace_rebuild",
-            "pruned_invariant",
-            "constraint_errors",
-            "quantifier_bounds",
-            "empty_forms",
-            "domain_forms",
-            "liveness_atoms",
-        ],
-    ),
-    ("crates/gen/src/liveness", &["temporal_shape"]),
-    ("crates/gen/", &["invariant_order", "gen_error_class"]),
-    (
-        "crates/host/src/liveness",
-        &["liveness_atoms", "liveness_after_stop"],
-    ),
-    ("crates/host/src/simulate", &["sim_order", "sim_stats"]),
-    ("crates/host/src/trace", &["trace_rebuild"]),
-    ("crates/host/src/init_order", &["init_order"]),
-    (
-        "crates/host/src/explore",
-        &["first_failure", "pruned_invariant"],
-    ),
-    ("crates/host/", &["stop_counts", "symmetry_storage"]),
-    ("crates/store/", &["symmetry_storage", "full_table"]),
-    ("crates/trace/", &["trace_validation", "trace_rebuild"]),
-    (
-        "crates/abi/",
-        &[
-            "widths",
-            "emitted_stop",
-            "trace_rebuild",
-            "startup_effects",
-            "first_stop",
-            "replay_raise",
-            "check_order",
-            "check_order_table",
-        ],
-    ),
-    ("crates/cachefile/", &["tier0_race"]),
-    ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
-    ("crates/intern/", &["intern_order"]),
-    ("crates/value/src/cbor", &["cbor"]),
-    (
-        "crates/tableau/src/product",
-        &[
-            "liveness_atoms",
-            "liveness_after_stop",
-            "view_liveness",
-            "symmetry_liveness",
-        ],
-    ),
-    ("crates/value/", &["value_fingerprints", "membership"]),
-    (
-        "crates/syntax/",
-        &["shadowing", "strict_text", "cfg_reading"],
-    ),
-    ("crates/modules/", &["standard_replacement", "java_folds"]),
-    ("crates/pcal/", &["startup_errors"]),
-    ("crates/sema/src/actions", &["action_split", "primed_split"]),
-    (
-        "crates/sema/src/overrides",
-        &["overrides", "local_instance"],
-    ),
-    (
-        "crates/sema/src/liveness",
-        &["temporal_shape", "property_names"],
-    ),
-    (
-        "crates/sema/src/let_instance",
-        &["let_instance_params", "local_instance", "let_instance_java"],
-    ),
-    ("crates/sema/", &["operator_scope", "instance_refs"]),
-    ("crates/tableau/", &["tableau_constants", "temporal_shape"]),
-    ("src/interp", &["tier0_values"]),
-    ("src/symmetry", &["symmetry_liveness"]),
-    (
-        "src/effects",
-        &[
-            "startup_effects",
-            "runtime_effects",
-            "init_effects",
-            "effect_order",
-            "speculative",
-            "print_order",
-        ],
-    ),
-    (
-        "src/outcome",
-        &[
-            "first_stop",
-            "stop_cause",
-            "stop_totals",
-            "stop_order_totals",
-            "replay_raise",
-            "after_run",
-            "interacting_failures",
-        ],
-    ),
-    (
-        "src/zero_rustc",
-        &[
-            "emitted_stop",
-            "trace_rebuild",
-            "tier0_race",
-            "view_symmetry_cmp",
-            "intern_order",
-            "pruned_invariant",
-        ],
-    ),
-    ("src/", &["startup_checks", "exit_codes"]),
-    ("tests/support/", SHARED_TESTS),
-    ("tests/soundness_audit/support.rs", SHARED_TESTS),
-    ("tests/soundness_audit.rs", &["unfiltered_guard"]),
-    (
-        "tests/specs/",
-        &[
-            "effect_order",
-            "lazy_sets",
-            "first_stop",
-            "emitted_stop",
-            "tier0_race",
-        ],
-    ),
-    (
-        "specs/regress/",
-        &[
-            "first_failure",
-            "stop_counts",
-            "successor_order",
-            "liveness_atoms",
-            "primed_split",
-            "symmetry_liveness",
-            "view_liveness",
-        ],
-    ),
-    ("specs/", &["first_failure"]),
-    ("build.rs", &["startup"]),
-    ("Cargo.", &["startup"]),
+const SUITE: &str = "tests/soundness_audit.rs";
+const FIXTURES: &[&str] = &[
+    "tests/soundness_audit/fixtures/",
+    "tests/specs/",
+    "specs/",
+    "crates/interp/tests/specs/",
+    "crates/ptx/fixtures/",
 ];
 
-const ENGINES: &[&str] = &["cranelift", "lir", "ptx", "cuda", "metal", "gpu", "kernels"];
-const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
-
+#[derive(Clone, Copy)]
 enum Change<'a> {
     Present(&'a str),
     Deleted(&'a str),
@@ -201,85 +40,177 @@ fn changes(diff: &str) -> Result<Vec<Change<'_>>> {
     Ok(changes)
 }
 
-struct Inventory(BTreeSet<String>);
+// includes can be nested inside other macros whose arguments are not Rust expressions
+fn check_fixtures(root: &Path, source: &Path, tokens: TokenStream) -> Result<()> {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Group(group) => check_fixtures(root, source, group.stream())?,
+            TokenTree::Ident(id)
+                if (id == "include_str" || id == "include_bytes")
+                    && matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') =>
+            {
+                tokens.next();
+                let Some(TokenTree::Group(args)) = tokens.next() else {
+                    bail!("invalid {id}! in {}", source.display());
+                };
+                let path = syn::parse2::<LitStr>(args.stream())?.value();
+                let fixture = source.parent().unwrap().join(path);
+                ensure!(
+                    fixture.is_file(),
+                    "missing audit fixture {}",
+                    fixture.display()
+                );
+            }
+            TokenTree::Literal(lit) => {
+                let Ok(path) = syn::parse2::<LitStr>(TokenTree::Literal(lit).into()) else {
+                    continue;
+                };
+                let path = path.value();
+                if FIXTURES.iter().any(|prefix| path.starts_with(prefix)) && !path.contains('{') {
+                    let fixture = root.join(&path);
+                    if fixture.extension().is_some() {
+                        ensure!(fixture.is_file(), "missing audit fixture {path}");
+                    } else if !fixture.is_dir() {
+                        for ext in ["tla", "cfg"] {
+                            ensure!(
+                                fixture.with_extension(ext).is_file(),
+                                "missing audit fixture {path}.{ext}"
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct Inventory {
+    root: PathBuf,
+    modules: BTreeMap<String, String>,
+}
 
 impl Inventory {
-    fn parse(source: &str) -> Result<Self> {
-        let mut names = BTreeSet::new();
-        for item in syn::parse_file(source)?.items {
-            if let syn::Item::Mod(module) = item {
-                let name = module.ident.to_string();
-                if !matches!(name.as_str(), "support" | "harness") {
-                    ensure!(names.insert(name.clone()), "duplicate audit module {name}");
-                }
+    fn load(root: &Path) -> Result<Self> {
+        let mut modules = BTreeMap::new();
+        let source = fs::read_to_string(root.join(SUITE))?;
+        for item in syn::parse_file(&source)?.items {
+            let Item::Mod(module) = item else { continue };
+            let name = module.ident.to_string();
+            let path = module
+                .attrs
+                .iter()
+                .find(|attr| attr.path().is_ident("path"))
+                .ok_or_else(|| eyre!("missing audit path for {name}"))?;
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(path),
+                ..
+            }) = &path.meta.require_name_value()?.value
+            else {
+                bail!("invalid audit path for {name}");
+            };
+            let path = format!("tests/{}", path.value());
+            let file = root.join(&path);
+            let text = fs::read_to_string(&file)
+                .wrap_err_with(|| format!("cannot read audit module {name} at {path}"))?;
+            let tokens = text
+                .parse()
+                .map_err(|e| eyre!("cannot tokenize {path}: {e}"))?;
+            check_fixtures(root, &file, tokens)?;
+            if !matches!(name.as_str(), "support" | "harness") {
+                ensure!(
+                    modules.insert(path.clone(), name).is_none(),
+                    "duplicate audit path {path}"
+                );
             }
         }
-        ensure!(!names.is_empty(), "empty soundness audit inventory");
-        Ok(Self(names))
-    }
-
-    fn module(&self, name: &str) -> Result<&str> {
-        self.0
-            .get(name)
-            .map(String::as_str)
-            .ok_or_else(|| eyre!("unknown audit module {name}"))
-    }
-
-    fn select<'a>(
-        &'a self,
-        paths: impl IntoIterator<Item = Change<'a>>,
-    ) -> Result<BTreeSet<&'a str>> {
-        let mut selected = BTreeSet::new();
-        for name in RULES
-            .iter()
-            .flat_map(|(_, names)| *names)
-            .chain(ENGINE_TESTS)
-        {
-            self.module(name)?;
+        ensure!(!modules.is_empty(), "empty soundness audit inventory");
+        let names: BTreeSet<_> = modules.values().collect();
+        ensure!(names.len() == modules.len(), "duplicate audit module");
+        // deleting only a declaration must not silently remove coverage
+        for entry in fs::read_dir(root.join("tests/soundness_audit"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("support.rs") {
+                let name = path.file_stem().unwrap().to_string_lossy();
+                let relative = format!("tests/soundness_audit/{name}.rs");
+                ensure!(
+                    modules
+                        .get(&relative)
+                        .is_some_and(|declared| declared == &name),
+                    "missing or mismatched audit declaration for {relative}"
+                );
+            }
         }
+        Ok(Self {
+            root: root.to_owned(),
+            modules,
+        })
+    }
+
+    fn select<'a>(&self, paths: impl IntoIterator<Item = Change<'a>>) -> Result<BTreeSet<&str>> {
+        let mut selected = BTreeSet::new();
+        let mut shared = false;
         for change in paths {
             let (Change::Present(path) | Change::Deleted(path)) = change;
-            let mut mapped = false;
-            for &(prefix, names) in RULES {
-                if path.starts_with(prefix) {
-                    mapped = true;
-                    selected.extend(names.iter().copied());
-                }
-            }
-            if mapped {
+            if let Some(name) = self.modules.get(path) {
+                selected.insert(name.as_str());
+            } else if path.ends_with(".md") {
                 continue;
-            }
-            if let Some(name) = path
-                .strip_prefix("tests/soundness_audit/")
-                .and_then(|p| p.strip_suffix(".rs"))
-            {
-                // a removed module has no tests at HEAD; its replacement is an addition
+            } else if FIXTURES.iter().any(|prefix| path.starts_with(prefix)) {
                 if matches!(change, Change::Present(_)) {
-                    selected.insert(self.module(name)?);
+                    ensure!(
+                        self.root.join(path).is_file(),
+                        "missing audit fixture {path}"
+                    );
                 }
-            } else if path
-                .strip_prefix("crates/")
-                .and_then(|p| p.split_once('/'))
-                .is_some_and(|(name, _)| ENGINES.contains(&name))
+                // tests also construct fixture paths at run time
+                shared = true;
+            } else if let Some(crate_path) = path.strip_prefix("crates/") {
+                if matches!(change, Change::Present(_)) {
+                    let name = crate_path.split('/').next().unwrap();
+                    ensure!(
+                        self.root
+                            .join("crates")
+                            .join(name)
+                            .join("Cargo.toml")
+                            .is_file(),
+                        "unmapped audit path {path:?}"
+                    );
+                }
+                shared = true;
+            } else if matches!(
+                path,
+                SUITE
+                    | "tests/soundness_audit/support.rs"
+                    | "build.rs"
+                    | "Cargo.toml"
+                    | "Cargo.lock"
+            ) || path.starts_with("src/")
+                || path.starts_with("tests/support/")
             {
-                selected.extend(ENGINE_TESTS);
-            } else if matches!(change, Change::Present(_))
-                && !path.ends_with(".md")
-                && ![
-                    ".github/",
-                    "docs/",
-                    "xtask/",
-                    "scripts/",
-                    "npm/",
-                    "packaging/",
-                    "assets/",
-                    "results/",
-                    "skills/",
-                    "model/",
-                    "tests/",
-                ]
-                .iter()
-                .any(|prefix| path.starts_with(prefix))
+                shared = true;
+            } else if matches!(change, Change::Deleted(_)) {
+                // retired modules have no tests at HEAD; a rename also has an addition
+                continue;
+            } else if path.starts_with("tests/soundness_audit/") {
+                bail!("unknown audit path {path:?}");
+            } else if ![
+                ".github/",
+                "docs/",
+                "xtask/",
+                "scripts/",
+                "npm/",
+                "packaging/",
+                "assets/",
+                "results/",
+                "skills/",
+                "model/",
+                "tests/",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
                 && !matches!(
                     path,
                     ".gitignore"
@@ -292,6 +223,9 @@ impl Inventory {
             {
                 bail!("unmapped audit path {path:?}");
             }
+        }
+        if shared {
+            selected.extend(self.modules.values().map(String::as_str));
         }
         Ok(selected)
     }
@@ -310,7 +244,7 @@ fn needs_parity(change: &Change<'_>) -> bool {
 }
 
 pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
-    let inventory = Inventory::parse(&fs::read_to_string(root.join("tests/soundness_audit.rs"))?)?;
+    let inventory = Inventory::load(root)?;
     let output = Command::new("git")
         .current_dir(root)
         .args([
@@ -331,6 +265,7 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
     );
     let paths = String::from_utf8(output.stdout)?;
     let changes = changes(&paths)?;
+    let selected = inventory.select(changes.iter().copied())?;
     if run_parity && changes.iter().any(needs_parity) {
         for (package, test) in [
             ("warpspec-cranelift", "differential"),
@@ -344,7 +279,7 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
             ensure!(status.success(), "{test} failed");
         }
     }
-    for name in inventory.select(changes)? {
+    for name in selected {
         println!("{name}");
     }
     Ok(())
@@ -356,7 +291,7 @@ mod tests {
 
     #[test]
     fn shared_owners_select_their_regressions() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
+        let inventory = inventory();
         for (path, module) in [
             ("crates/abi/src/trace_recovery.rs", "replay_raise"),
             ("crates/abi/src/effect_gate.rs", "startup_effects"),
@@ -402,86 +337,170 @@ mod tests {
     }
 
     #[test]
-    fn select_declared_modules_once_in_order() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
+    fn shared_changes_cover_every_audit_file_and_each_file_selects_only_itself() {
+        let inventory = inventory();
+        let mut expected = BTreeSet::new();
+        for entry in fs::read_dir(root().join("tests/soundness_audit")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("support.rs") {
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                let relative = format!("tests/soundness_audit/{name}.rs");
+                assert_eq!(
+                    inventory.select([Change::Present(&relative)]).unwrap(),
+                    BTreeSet::from([name])
+                );
+                expected.insert(name.to_owned());
+            }
+        }
+        let expected = expected.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        assert!(expected.contains("membership_eval"));
+        for path in [
+            "crates/value/src/val.rs",
+            "crates/interp/src/eval.rs",
+            "crates/gen/src/stage.rs",
+            "crates/intern/src/fmt.rs",
+            "crates/abi/src/lib.rs",
+            "crates/host/src/lib.rs",
+            "src/outcome.rs",
+            "tests/support/harness.rs",
+            "tests/soundness_audit/support.rs",
+            "tests/specs/tlc/LaterFalse.tla",
+            "specs/regress/SplitPrime.cfg",
+            "tests/soundness_audit/fixtures/non_name_fields.vos",
+        ] {
+            for change in [Change::Present(path), Change::Deleted(path)] {
+                assert_eq!(inventory.select([change]).unwrap(), expected, "{path}");
+            }
+        }
+    }
+
+    fn root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+    }
+
+    fn inventory() -> Inventory {
+        Inventory::load(root()).unwrap()
+    }
+
+    #[test]
+    fn mixed_runtime_changes_include_all_membership_modules() {
+        let inventory = inventory();
         let selected = inventory
             .select(
                 [
-                    "crates/gen/src/shadow.rs",
-                    "tests/soundness_audit/shadowing.rs",
-                    "README.md",
+                    "crates/value/src/val.rs",
+                    "crates/intern/src/fmt.rs",
+                    "crates/interp/src/eval.rs",
+                    "crates/interp/src/formats.rs",
+                    "crates/gen/src/stage.rs",
                 ]
                 .map(Change::Present),
             )
             .unwrap();
-        assert_eq!(
-            selected.into_iter().collect::<Vec<_>>(),
-            [
-                "gen_error_class",
-                "invariant_order",
-                "shadowing",
-                "standard_replacement"
-            ]
-        );
-        assert!(
-            inventory
-                .select([Change::Present("docs/releasing.md")])
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn fixtures_and_shared_helpers_select_their_consumers() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
-        for (path, module) in [
-            ("tests/specs/tlc/LaterFalse.tla", "emitted_stop"),
-            ("specs/regress/SplitPrime.cfg", "primed_split"),
-            ("tests/support/harness.rs", "symmetry_storage"),
-            ("tests/soundness_audit/support.rs", "let_effects"),
+        for name in [
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+            "stored_sets",
+            "trace_validation",
+            "quantifier_bounds",
+            "sorted_domains",
+            "hostile_text",
         ] {
-            let selected = inventory.select([Change::Present(path)]).unwrap();
-            assert!(selected.contains(module), "{path}: {selected:?}");
+            assert!(selected.contains(name), "{name}");
         }
     }
 
     #[test]
-    fn deleted_sources_keep_coverage_and_retired_modules_drop_out() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
-        let diff = "D\0old/lib.rs\0D\0crates/intern/src/lib.rs\0D\0tests/soundness_audit/old.rs\0A\0tests/soundness_audit/view.rs\0";
-        let selected = inventory.select(changes(diff).unwrap()).unwrap();
+    fn docs_and_retired_modules_add_no_tests() {
+        let inventory = inventory();
+        let diff = "D\0old/lib.rs\0D\0tests/soundness_audit/old.rs\0M\0docs/releasing.md\0M\0crates/gen/README.md\0";
+        assert!(inventory.select(changes(diff).unwrap()).unwrap().is_empty());
+        let diff = format!("{diff}A\0tests/soundness_audit/membership.rs\0");
         assert_eq!(
-            selected.into_iter().collect::<Vec<_>>(),
-            ["intern_order", "view"]
+            inventory.select(changes(&diff).unwrap()).unwrap(),
+            BTreeSet::from(["membership"])
         );
         assert!(changes("D\0").is_err());
     }
 
     #[test]
-    fn reject_unknown_paths_and_stale_rules() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
-        for (path, error) in [
-            ("crates/new/src/lib.rs", "unmapped audit path"),
+    fn shared_changes_do_not_hide_unknown_paths() {
+        let inventory = inventory();
+        for path in [
+            "new/lib.rs",
+            "crates/new/src/lib.rs",
+            "tests/soundness_audit/bogus.rs",
+            "tests/soundness_audit/fixtures/missing.vos",
+        ] {
+            let error = inventory
+                .select([Change::Present("src/outcome.rs"), Change::Present(path)])
+                .unwrap_err();
+            assert!(error.to_string().contains(path));
+        }
+    }
+
+    #[test]
+    fn a_removed_declaration_cannot_leave_an_unselected_test_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("tests/soundness_audit")).unwrap();
+        fs::write(
+            root.join(SUITE),
+            r#"#[path = "soundness_audit/sample.rs"] mod sample;"#,
+        )
+        .unwrap();
+        fs::write(root.join("tests/soundness_audit/sample.rs"), "").unwrap();
+        fs::write(root.join("tests/soundness_audit/sample_extra.rs"), "").unwrap();
+        assert!(
+            Inventory::load(root)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sample_extra.rs")
+        );
+    }
+
+    #[test]
+    fn missing_module_or_fixture_stops_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("tests/soundness_audit")).unwrap();
+        fs::write(
+            root.join(SUITE),
+            r#"#[path = "soundness_audit/sample.rs"] mod sample;"#,
+        )
+        .unwrap();
+        let module = root.join("tests/soundness_audit/sample.rs");
+        assert!(
+            Inventory::load(root)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sample.rs")
+        );
+        for (text, missing) in [
             (
-                "tests/soundness_audit/bogus.rs",
-                "unknown audit module bogus",
+                r#"fn test() { assert_eq!(include_bytes!("fixtures/missing.vos"), b""); }"#,
+                "missing.vos",
+            ),
+            (
+                r#"const SPEC: &str = include_str!("../specs/Lost.tla");"#,
+                "Lost.tla",
+            ),
+            (
+                r#"const SPEC: &str = "specs/regress/Lost.cfg";"#,
+                "Lost.cfg",
             ),
         ] {
+            fs::write(&module, text).unwrap();
             assert!(
-                inventory
-                    .select([Change::Present(path)])
-                    .unwrap_err()
+                Inventory::load(root)
+                    .err()
+                    .unwrap()
                     .to_string()
-                    .contains(error)
+                    .contains(missing)
             );
         }
-        let stale = Inventory::parse("// mod shadowing;\nmod other;").unwrap();
-        assert!(
-            stale
-                .select(std::iter::empty())
-                .unwrap_err()
-                .to_string()
-                .contains("unknown audit module shadowing")
-        );
     }
 }
