@@ -1338,6 +1338,16 @@ pub(crate) fn accesses_register(n: &str, g: &stage::GenCore) -> bool {
     })
 }
 
+/// Whether search or trace evaluation can change the registers the ASSUMEs left
+pub(crate) fn search_writes_registers(g: &Gen, cfg: &cfg::Base) -> bool {
+    let mut seen = HashMap::new();
+    cfg.search_roots().chain(cfg.alias.as_deref()).any(|n| {
+        reaches_act(n, g, &mut seen, |op| {
+            standard_override(op) == Some(Id::TlcSet)
+        })
+    })
+}
+
 /// An initial-state probe cannot reproduce trace writes or their string order
 pub(crate) fn can_probe_alias(name: &str, g: &Gen) -> bool {
     let mut retained = g.startup.iter().cloned().map(|n| (n, false)).collect();

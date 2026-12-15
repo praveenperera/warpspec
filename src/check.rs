@@ -1155,7 +1155,7 @@ fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
     if let Verdict::Error(EvalError::ContinuedInvariant { name, raised }) = verdict {
         return raised
             .unsettled(name)
-            .map(|why| Stop::new(StopKind::Runner, why));
+            .map(|why| Stop::new(StopKind::Unsettled, why));
     }
     let Verdict::Error(EvalError::Invariant { name, replay }) = verdict else {
         return None;
@@ -1172,7 +1172,7 @@ fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
     let why = replay.unsettled(mode)?;
     Some(
         Stop::new(
-            StopKind::Runner,
+            StopKind::Unsettled,
             format!(
                 "evaluating invariant {name} failed on a successor, and {UNSETTLED_REPLAY}, which gives TLC's exit: {why}"
             ),
@@ -1217,7 +1217,7 @@ fn unsettled_error_class(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
     };
     Some(
         Stop::new(
-            StopKind::Runner,
+            StopKind::Unsettled,
             format!(
                 "{what} encountered an evaluation error. TLC's evaluation order may affect \
                  whether it raises the error or which exit code it returns (core exit 75 vs \

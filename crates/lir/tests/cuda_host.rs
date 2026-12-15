@@ -204,6 +204,13 @@ fn line(distinct: u64, generated: u64, depth: u64, stop: &str, code: u64) -> Str
 }
 
 #[test]
+fn swapped_record_values_search_to_tlc_counts() {
+    for search in [cuda_search, msl_search] {
+        assert_eq!(search("swap_keys").unwrap(), line(7, 33, 5, "none", 0));
+    }
+}
+
+#[test]
 fn cuda_searches_to_tlc_counts_on_the_host() {
     // TLC's distinct/generated/depth: results/tlc/ewd998-n3-w8.log, ewd998big-n2-w8.log, the
     // tlaplus/Examples manifest's MCLamportMutex.cfg and PaxosCommit.cfg, and xtask's

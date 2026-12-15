@@ -237,7 +237,7 @@ impl Outcome {
                     reason: Refusal::Capacity,
                     message: message(),
                 },
-                "runner" if sound_runner_refusal(&message()) => Self::Refused {
+                "runner" if report.exit_code == 1 && error.runner_refusal() => Self::Refused {
                     reason: Refusal::Unsupported,
                     message: message(),
                 },
@@ -541,10 +541,24 @@ struct ReportViolation {
 }
 
 #[derive(Default, Deserialize)]
-struct ReportError {
+pub(super) struct ReportError {
     #[serde(default)]
-    kind: String,
-    message: Option<String>,
+    pub(super) kind: String,
+    pub(super) message: Option<String>,
+    reason: Option<String>,
+}
+
+impl ReportError {
+    /// Older checkers and TLC text output supply only a diagnostic
+    pub(super) fn runner_refusal(&self) -> bool {
+        match &self.reason {
+            Some(reason) => {
+                warpspec_abi::StopReason::from_wire(reason)
+                    == Some(warpspec_abi::StopReason::Unsettled)
+            }
+            None => sound_runner_refusal(&one_line(self.message.as_deref().unwrap_or_default())),
+        }
+    }
 }
 
 /// Whether a lowercased `warpspec tlc` exit-1 `Error:` line names an intentional refusal rather

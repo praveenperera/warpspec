@@ -234,6 +234,10 @@ Deterministic breadth-first checks compare every variable in every state, from t
 
 Completed breadth-first searches, including liveness checks and searches with a failed postcondition, require generated and distinct state counts and depth. A missing count is a mismatch. TLC gives no depth for depth-first search.
 
+TLC selects initial states and successors at random in depth-first search. If the only difference is an evaluation error code and the traces take different paths, the check runs TLC again up to 12 times without the cache. Agreement requires a TLC run with the same state sequence and exit code as warpspec. A missing trace, a shorter prefix, or different codes on the same path leave the mismatch in place. If every run takes a different path from warpspec, the check counts as unanswered.
+
+When the checker cannot determine which error TLC encounters first, it stops with exit 1 and sets `error.reason` to `unsettled` in the JSON report. This stop and a refused postcondition count as refusals. Neither counts as agreement.
+
 Each walk uses one worker, one trace, depth 6 and seed 7. The campaign seed varies the spec. A walk that cannot reproduce TLC's random draws counts as a refusal. A model that needs an unsupported operation counts as unsupported.
 
 Use `--checks` to select checks. By default, `simulation-order` runs both walks. The other four new families run `bfs,jit,interp,cold-auto`. Both failure families also run `continue-tlc`, and `continued-deadlock` adds `continue-deadlock`. The remaining families run the four backend checks plus `threads,compact,spill,continue,dfid`, subject to template skips.

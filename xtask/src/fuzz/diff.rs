@@ -480,6 +480,22 @@ impl<'a> Session<'a> {
         };
         let ws = self.ws(ws_mode(check, self.dfid))?;
         let mut result = compare(check, &rules, &reference, &ws);
+        if check == Check::Dfid
+            && let CheckResult::Mismatch { mismatches } = &result
+            && matches!(mismatches.as_slice(), [m] if m.field == Field::ExitCode)
+            && matches!(reference.outcome, Outcome::EvalError(Some(_)))
+            && reference.evidence.diverges_from(&ws.evidence)
+        {
+            use crate::tlc_cache::{CacheSettings, TlcCache};
+            let mut live = self.oracles.tlc.clone();
+            live.cache = TlcCache::new(CacheSettings::LiveOnly);
+            let mode = TlcMode::Dfid(self.dfid);
+            let sample = dfid_reference(&reference, &ws, || {
+                self.isolated(|dir| live.check(dir, &self.module, mode))
+            })?;
+            result = compare(check, &rules, &sample, &ws);
+            self.tlc.insert(mode, sample);
+        }
         // TLC and warpspec may meet different invariants violated at the same depth first;
         // the name stands if TLC's -continue finds that one violated at that depth too
         if let CheckResult::Mismatch { mismatches } = &mut result
@@ -568,6 +584,27 @@ impl Rules {
             },
         }
     }
+}
+
+/// DFIDWorker picks roots and successors at random, independently of TLC's seed.
+/// Keep the first comparable path, even if its error contradicts warpspec
+fn dfid_reference(original: &Run, ws: &Run, mut live: impl FnMut() -> Result<Run>) -> Result<Run> {
+    for _ in 0..12 {
+        let sample = live()?;
+        if sample.outcome.eval_code().is_none() {
+            return Ok(original.clone());
+        }
+        if sample.evidence.trace_difference(&ws.evidence).is_none() {
+            return Ok(sample);
+        }
+        if !sample.evidence.diverges_from(&ws.evidence) {
+            return Ok(original.clone());
+        }
+    }
+    Ok(Run::new(
+        Outcome::Unanswered(Unanswered::Tlc),
+        "TLC selected other DFID paths in every replay",
+    ))
 }
 
 fn unanswered(why: Unanswered, run: &Run) -> CheckResult {
@@ -2215,6 +2252,71 @@ mod tests {
             };
             assert_eq!(mismatches[0].field, field);
         }
+    }
+
+    #[test]
+    fn dfid_distinguishes_alternate_roots_from_a_missing_suffix() {
+        use crate::fuzz::oracle::parse_tlc;
+        let run = |text, code| {
+            parse_tlc(
+                &format!(
+                    "Error: Evaluating invariant Inv failed.\nError: The behavior up to this point is:\n{text}\n"
+                ),
+                Some(code),
+                TlcMode::Dfid(4),
+            )
+        };
+        let left = run("State 1:\nx = 0", 255);
+        let right = run("State 1:\nx = 1\n\nState 2:\nx = 2", 76);
+        assert_eq!(right.evidence.trace_len(), 2);
+        assert!(left.evidence.diverges_from(&right.evidence));
+        assert!(
+            !run("State 1:\nx = 1", 255)
+                .evidence
+                .diverges_from(&right.evidence)
+        );
+        assert!(!run("", 255).evidence.diverges_from(&right.evidence));
+        let confirm = |sample: &Run| {
+            let reference = dfid_reference(&left, &right, || Ok(sample.clone())).unwrap();
+            compare(
+                Check::Dfid,
+                &Rules::for_check(Check::Dfid),
+                &reference,
+                &right,
+            )
+        };
+        assert_eq!(confirm(&right), CheckResult::Agree);
+        assert!(matches!(
+            confirm(&left),
+            CheckResult::Unanswered {
+                why: Unanswered::Tlc,
+                ..
+            }
+        ));
+        let wrong = run("State 1:\nx = 1\n\nState 2:\nx = 2", 255);
+        assert!(matches!(confirm(&wrong), CheckResult::Mismatch { .. }));
+        assert!(matches!(
+            confirm(&run("", 76)),
+            CheckResult::Mismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn continued_replay_keeps_the_fatal_trace_and_each_invariant_once() {
+        use crate::fuzz::oracle::parse_tlc;
+        let run = parse_tlc(
+            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <A>\nx = 1\n\n\
+             Error: Evaluating invariant BagCheck failed.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <A>\nx = 1\n\nState 3: <A>\nx = 2\n\n\
+             Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <B>\nx = 3\n",
+            Some(14),
+            TlcMode::Continue,
+        );
+        assert_eq!(run.before_stop, Some(vec!["Inv".into()]));
+        assert_eq!(run.trace, Some(3));
+        assert_eq!(run.violations.unwrap()["Inv"], 2);
     }
 
     #[test]

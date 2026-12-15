@@ -160,19 +160,7 @@ impl<'a> ActionHost<'a> for Host<'_, 'a> {
             // pure values; TLC unfolds definitions whose startup evaluation threw
             let opaque = match self.startup.binding(g, n) {
                 StartupBinding::Builtin(_) => true,
-                StartupBinding::ConstantDef(_) => {
-                    let cached = g.memo.borrow().contains_key(target);
-                    cached
-                        || !g.startup_done.borrow().contains_key(target)
-                            && g.pure_probe(|p| {
-                                let mut cx = Cx::default();
-                                p.ev(&mut cx, &None, &d.body).is_ok_and(|v| {
-                                    cx.checks.is_empty()
-                                        && cx.effects.run().is_empty()
-                                        && p.const_cv(&v).is_some()
-                                })
-                            }) == (true, false)
-                }
+                StartupBinding::ConstantDef(d) => g.folded_action(d),
                 StartupBinding::SubstitutedDef | StartupBinding::StateDef => false,
             };
             if opaque {

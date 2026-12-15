@@ -1,0 +1,219 @@
+//! TLC counts the states it builds before a check and those it visits again on replay
+
+use serde_json::{Value, json};
+
+use crate::support::{BACKENDS, check, modes, write_spec};
+
+fn trace(report: &Value) -> Value {
+    let steps = report["trace"].as_array().expect("error trace");
+    Value::Array(steps.iter().map(|s| s["tla"].clone()).collect())
+}
+
+fn breadth_first(tla: &str, cfg: &str, extra: &[&str], assert_run: impl Fn(&Value, Option<i32>)) {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, f) = write_spec(dir.path(), "M", tla, cfg);
+    let flags: Vec<_> = extra.iter().map(|s| s.to_string()).collect();
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, v) = check(&p, &f, backend, &flags);
+        assert_run(&v, code);
+    }
+}
+
+#[test]
+fn only_an_unfolded_disjunction_forks_before_the_last_assignment() {
+    for (body, init, copies, writes) in [
+        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"Write /\ x = 0", 2, true),
+        (r"TLCSet(1, 3) \/ TLCSet(1, 4)", r"x = 0 /\ Write", 1, true),
+        (r"TRUE \/ TRUE", r"Write /\ x = 0", 1, false),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nWrite == {body}\nInit == {init}\nNext == UNCHANGED x\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let passed = |v: &Value, code| {
+            assert_eq!(code, Some(0), "{v}");
+            assert_eq!(v["result"], "ok");
+            assert_eq!(v["stats"]["init_generated"], copies);
+            assert_eq!(v["stats"]["generated"], copies + 1);
+            assert_eq!(v["stats"]["distinct"], 1);
+            assert_eq!(v["stats"]["depth"], 1);
+            assert!(v["trace"].is_null());
+        };
+        breadth_first(&tla, cfg, &[], passed);
+        let dir = tempfile::tempdir().unwrap();
+        let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
+        for backend in ["jit", "rustc"] {
+            for flags in modes(dir.path(), backend).into_iter().skip(1) {
+                let (code, v) = check(&p, &f, backend, &flags);
+                if writes {
+                    // neither storage mode can order register writes
+                    assert_eq!(code, Some(1), "{v}");
+                    assert_eq!(v["result"], "stopped");
+                    assert_eq!(v["error"]["kind"], "runner");
+                    assert!(v["stats"].is_null() && v["trace"].is_null());
+                } else {
+                    passed(&v, code);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dfid_exits_at_the_error_on_the_selected_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = json!([{"x":"0","q":"<<>>"}]);
+    let one = json!([{"x":"0","q":"<<1>>"},{"x":"1","q":"<<>>"}]);
+    for (init, limit, exit, kind, generated, distinct, path) in [
+        ("<<>>", 4, 255, "next_evaluation", 1, 1, &empty),
+        // only a deeper bound leaves a level for the diagnostic replay
+        ("<<1>>", 2, 76, "evaluation", 3, 2, &one),
+        ("<<1>>", 4, 76, "evaluation", 6, 3, &one),
+    ] {
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Integers, Sequences
+VARIABLES x, q
+Init == x = 0 /\ q = {init}
+A1 == q' = SubSeq(q, 1, 1) /\ UNCHANGED x
+A2 == Len(q) > 0 /\ q' = Tail(q) /\ x' = (x + 1) % 3
+A3 == q' = SubSeq(q, 3, Len(q)) /\ UNCHANGED x
+Next == A1 \/ A2 \/ A3
+Inv == Len(SubSeq(q, Len(q) + 1, x)) <= 1
+====
+"
+        );
+        let (p, f) = write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            let (code, v) = check(&p, &f, backend, &["--dfid".into(), limit.to_string()]);
+            assert_eq!(code, Some(exit), "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], kind);
+            assert_eq!(v["runner"]["generated_all"], generated);
+            assert_eq!(v["runner"]["distinct"], distinct);
+            assert_eq!(&trace(&v), path);
+        }
+    }
+}
+
+#[test]
+fn action_counterexample_preserves_assumed_registers() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLES x
+vars == <<x>>
+Init == x = 0
+Next == x' = (x + 1) % 3 \/ x' = x
+Inv == x < 4
+Prop == [][x' = x]_vars /\ <>(x = 3)
+Draw == RandomElement(1..1000)
+Other == RandomElement(1001..2000)
+Choice == RandomElement(SUBSET {1, 2})
+ASSUME TLCSet(1, <<Draw, Other, Choice>>)
+After == TLCGet(1) = <<Draw, Other, Choice>>
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+====
+"#;
+    let cfg = "SPECIFICATION Spec
+INVARIANT Inv
+PROPERTY Prop
+CHECK_DEADLOCK FALSE
+POSTCONDITION After
+";
+    breadth_first(tla, cfg, &[], |v, code| {
+        assert_eq!(code, Some(13), "{v}");
+        assert_eq!(v["violation"]["kind"], "action");
+        assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true");
+        assert_eq!(v["stats"]["generated"], 2);
+        assert_eq!(v["stats"]["distinct"], 2);
+        assert_eq!(v["stats"]["depth"], 2);
+        assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
+    });
+}
+
+#[test]
+fn continued_replay_keeps_the_core_error_exit() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+A1 == x < 3 /\ x' = <<x, [t \in 0..1 |-> IF t = 0 THEN x + 1 ELSE (1 :> 1)[2]]>>[2][0]
+A2 == x < 3 /\ x' = [a |-> x + 1, b |-> [t \in BOOLEAN |-> (1 :> 1)[2]]]["a"]
+A3 == x < 3 /\ x' = [a |-> x + 1, b |-> [t \in BOOLEAN |-> (1 :> 1)[2]]].a
+Next == A1 \/ A2 \/ A3
+Inv == IF x = 1 THEN [t \in BOOLEAN |-> (1 :> 1)[2]][TRUE] ELSE x + 1 <= 3 + 1
+====
+"#;
+    let cfg = "INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+";
+    breadth_first(tla, cfg, &["--continue", "--no-deadlock"], |v, code| {
+        assert_eq!(code, Some(75), "{v}");
+        assert_eq!(v["error"]["invariant"], "Inv");
+        assert_eq!(v["invariants_before_stop"], json!([]));
+        assert_eq!(interrupted(v), [2, 2, 2, 0]);
+        assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
+    });
+}
+
+fn interrupted(v: &Value) -> [u64; 4] {
+    let totals = if v["compiled_bfs"].is_object() {
+        &v["compiled_bfs"]
+    } else {
+        &v["stopped_bfs"]
+    };
+    ["generated", "distinct", "depth", "queue"].map(|key| totals[key].as_u64().unwrap())
+}
+
+#[test]
+fn continued_replay_visits_swapped_function_values() {
+    let tla = include_str!("../../crates/ptx/fixtures/SwapKeys.tla")
+        .replace("MODULE SwapKeys", "MODULE M");
+    let cfg = "INIT Init
+NEXT Next
+INVARIANT TypeOK
+INVARIANT BagCheck
+INVARIANT Inv1
+INVARIANT Inv2
+INVARIANT Inv3
+CHECK_DEADLOCK FALSE
+";
+    breadth_first(&tla, cfg, &["--continue", "--no-deadlock"], |v, code| {
+        assert_eq!(code, Some(14), "{v}");
+        assert_eq!(v["error"]["invariant"], "BagCheck");
+        assert_eq!(v["invariants_before_stop"], json!(["Inv3"]));
+        assert_eq!(interrupted(v), [4, 4, 3, 1]);
+        assert_eq!(
+            trace(v),
+            json!([
+                {"f":"[a |-> 0]","n":"0"},
+                {"f":"[a |-> 0, c |-> 2]","n":"1"},
+                {"f":"[a |-> 0, c |-> 2]","n":"2"}
+            ])
+        );
+    });
+    // compact and spill run a full search without the failing invariants
+    let dir = tempfile::tempdir().unwrap();
+    let (p, f) = write_spec(
+        dir.path(),
+        "M",
+        &tla,
+        include_str!("../../crates/ptx/fixtures/SwapKeys.cfg"),
+    );
+    for backend in ["jit", "rustc"] {
+        for extra in modes(dir.path(), backend) {
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(0), "{backend} {extra:?}: {v}");
+            assert_eq!(v["stats"]["distinct"], 7);
+            assert_eq!(v["stats"]["generated"], 33);
+            assert_eq!(v["stats"]["depth"], 5);
+            assert!(v["trace"].is_null());
+        }
+    }
+}

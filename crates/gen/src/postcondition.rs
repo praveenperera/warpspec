@@ -337,6 +337,16 @@ pub fn evaluate(
         let (path, stage): (String, std::path::PathBuf) = serde_json::from_value(dump.clone())?;
         g.builtins.stage_dump(&path, stage).map_err(|m| eyre!(m))?;
     }
+    // without a search write, the replayed ASSUMEs give the exact final registers
+    let regs = parse_regs(&req["regs"], &models, g.builtins.value_vec_bound())?.or_else(|| {
+        (!crate::startup::search_writes_registers(&g, &cfg)).then(|| {
+            g.builtins
+                .int_registers()
+                .into_iter()
+                .map(|(k, v)| (k, Ok(v)))
+                .collect()
+        })
+    });
     g.builtins.set_finished(Finished {
         counters: ints(&req["counters"])?.into_iter().collect(),
         stats: stats_record(&req["stats"], &req["stats_unknown"])?,
@@ -350,7 +360,7 @@ pub fn evaluate(
             possible::Replay::Stops(s) => Err(s.message()),
             possible::Replay::Unknown(why) => Err(why.clone()),
         }),
-        regs: parse_regs(&req["regs"], &models, g.builtins.value_vec_bound())?,
+        regs,
     });
 
     let mut results = Vec::new();

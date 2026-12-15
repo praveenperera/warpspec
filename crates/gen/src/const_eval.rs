@@ -343,7 +343,7 @@ pub struct Finished {
     /// Why the named registers the search wrote are not known, when the spec may write one
     /// outside its ASSUMEs, which `TLCGet("all:named")` would read
     pub named_unknown: Option<String>,
-    /// Final numeric TLC registers (`TLCSet`/`TLCGet`) kept by an exhaustive interpreter run;
+    /// Final numeric TLC registers from the search or unchanged since the ASSUMEs;
     /// each entry holds the parsed value or why it could not be parsed
     pub regs: Option<BTreeMap<i64, crate::cv::R<CV>>>,
 }

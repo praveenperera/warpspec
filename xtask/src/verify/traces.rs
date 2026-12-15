@@ -346,15 +346,20 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
             break;
         }
         if let Some(after_colon) = state_header_body(line) {
-            if let Some((_, after)) = after_colon.split_once('<') {
+            let action = if after_colon.is_empty() {
+                // DFID prints the state number without an action
+                String::new()
+            } else if let Some((_, after)) = after_colon.split_once('<') {
                 let inner = after.trim_end_matches('>');
-                let action = bare_action(inner.split(" line ").next().unwrap_or(inner));
-                states.push(TlcState {
-                    action,
-                    vars: BTreeMap::new(),
-                });
-                last = None;
-            }
+                bare_action(inner.split(" line ").next().unwrap_or(inner))
+            } else {
+                continue;
+            };
+            states.push(TlcState {
+                action,
+                vars: BTreeMap::new(),
+            });
+            last = None;
         } else if line.trim().is_empty() {
             last = None;
         } else if let Some((name, value)) = line
@@ -384,8 +389,8 @@ pub fn parse_tlc_trace(text: &str) -> Vec<TlcState> {
 /// TLA+ variable named `State` (such as `State = <<"INIT", "INIT">>`) is not mistaken for one
 fn state_header_body(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("State ")?;
-    let (num, body) = rest.split_once(": ")?;
-    (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(body)
+    let (num, body) = rest.split_once(':')?;
+    (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(body.trim_start())
 }
 
 /// Canonicalizes TLA+ value text with set members, record fields and function pairs sorted

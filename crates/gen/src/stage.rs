@@ -4690,8 +4690,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// variable `path`, whose domain differs from the type's: a tuple of another length or a
     /// record with other fields, which Init's values did not show
     pub fn want_shape(&self, path: &str, t: &Ty, lay: &Lay, v: &V) {
-        // a runtime domain can lose an interior key even when Init gives only tuples
-        if matches!(t, Ty::Fun(_) | Ty::Seq { .. }) && matches!(v, V::Map { .. }) {
+        // a runtime map can change both the domain and the values at its keys
+        // listing the records seen so far misses new combinations of those values
+        if matches!(v, V::Map { .. })
+            && (matches!(t, Ty::Fun(_) | Ty::Seq { .. } | Ty::Rec(_))
+                || matches!(t, Ty::Enum(u) if u.list.iter().all(|x| matches!(x, CV::Rec(_)))))
+        {
             want_map(path);
             return;
         }
