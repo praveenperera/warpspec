@@ -100,6 +100,24 @@ enum Chars {
 }
 
 impl Machine<'_> {
+    /// A sequence parameter of a Java method, including its diagnostic on rejection
+    fn sequence_argument(
+        &self,
+        v: &Value,
+        op: &str,
+        rejected: impl FnOnce() -> Fault,
+    ) -> R<Items<Value>> {
+        match self.to_tuple(v)? {
+            Some(xs) => Ok(xs),
+            // to_tuple has excluded effects in the rejected body. FcnLambdaValue
+            // falls back to the expression text if expanding the function fails
+            None if matches!(v, Value::LazyFun(_)) => Err(Fault::module(format!(
+                "Attempted to apply {op} to a function that is not a sequence"
+            ))),
+            None => Err(rejected()),
+        }
+    }
+
     /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
     /// mode, deadlock check and workers, and its seed and fingerprint polynomial where the
     /// command line gives them, as TLC picks them at random otherwise. TLC's installation
@@ -443,7 +461,7 @@ impl<'p> Machine<'p> {
         }
         let ev = |i: usize| self.eval(&args[i], env, cx);
         let seq_of = |v: &Value, op: &str| {
-            self.to_tuple(v)?.ok_or_else(|| {
+            self.sequence_argument(v, op, || {
                 Fault::module_argument(
                     v,
                     format!(
@@ -1222,8 +1240,7 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let name = java_name(bi);
         let java_tuple = |v: &Value, which: &str, name: &str| {
-            self.to_tuple(v)?
-                .ok_or_else(|| arg_error(which, name, "sequence", v))
+            self.sequence_argument(v, name, || arg_error(which, name, "sequence", v))
         };
         match (bi, vals.as_slice()) {
             (Bi::FoldSet, [base, set]) => {
