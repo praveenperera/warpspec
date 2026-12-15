@@ -141,7 +141,7 @@ impl<'p> Cached<'p> {
 
 /// Whether lazy evaluation keeps all function constructors lazy (`KeepAll`, TLC's
 /// `EvalControl.KeepLazy` for `f[args]`) or only recursive function definitions (`OnlyRecFn`,
-/// TLC's `OPCODE_domain` where `OPCODE_rfs` stays lazy while non-recursive constructors build)
+/// the default for `DOMAIN` outside an application target)
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LazyMode {
     KeepAll,
@@ -2524,12 +2524,15 @@ impl<'p> Machine<'p> {
         target
     }
 
-    /// Evaluates `DOMAIN e`: keeps recursive function definitions (`OPCODE_rfs`) lazy even
-    /// through `LET` bindings, operator arguments, and conditionals while building non-recursive
-    /// function constructors eagerly as TLC's `OPCODE_domain` does
+    /// TLC passes the caller's evaluation control to the operand of `DOMAIN`
     pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let _lazy = self.enter_lazy();
-        match self.eval_lazy_mode(e, env, cx, LazyMode::OnlyRecFn)? {
+        let mode = if self.keep_lazy.get() {
+            LazyMode::KeepAll
+        } else {
+            LazyMode::OnlyRecFn
+        };
+        match self.eval_lazy_mode(e, env, cx, mode)? {
             Callable::Lambda { sets, .. } => {
                 if sets.len() == 1 {
                     Ok(sets.into_iter().next().expect("one bound"))
@@ -2543,7 +2546,7 @@ impl<'p> Machine<'p> {
 
     /// Evaluates `e` in lazy mode: under [`LazyMode::KeepAll`] (TLC's `EvalControl.KeepLazy` for
     /// `f[args]`), every function constructor returns [`Callable::Lambda`] without building all
-    /// entries; under [`LazyMode::OnlyRecFn`] (for `DOMAIN`), only recursive function definitions
+    /// entries; under [`LazyMode::OnlyRecFn`], only recursive function definitions
     /// (`OPCODE_rfs`) stay lazy while non-recursive constructors build eagerly
     fn eval_lazy_mode(
         &self,

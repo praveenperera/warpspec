@@ -1465,7 +1465,7 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
         names.push(name);
     }
     let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
-    let (inv, feature) = match rng.below(5) {
+    let (inv, feature) = match rng.below(6) {
         0 => (format!("DOMAIN <<x, {f}>>[2] = BOOLEAN"), "domain"),
         1 => (
             format!("x \\in DOMAIN <<{f}, [i \\in 0..{k} |-> i]>>[2]"),
@@ -1478,6 +1478,10 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
         3 => (
             r#"([a |-> [i \in {1, "k"} |-> x]])["a"] \in [{1} -> {x}]"#.into(),
             "lazy_mixed_domain",
+        ),
+        4 => (
+            r#"<<DOMAIN [i \in {x, "k"} |-> i], x>>[2] = x"#.into(),
+            "domain_in_target",
         ),
         _ => (format!("x # {}", rng.range(1, k + 1)), "plain"),
     };
@@ -2916,6 +2920,7 @@ mod tests {
                     "lazy_apply",
                     "lazy_sequence",
                     "lazy_mixed_domain",
+                    "domain_in_target",
                     "forced_late",
                     "guarded_div",
                     "domain",

@@ -1362,6 +1362,30 @@ Inv == Len(<<([a |-> [y \in {1, "a"} |-> 1 \div 0], b |-> 1])["a"]>>) = 1
     }
 }
 
+/// DOMAIN inherits KeepLazy through arguments and unselected tuple and record members
+#[test]
+fn domain_in_an_application_target_keeps_its_operand_lazy() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE v
+D(f) == DOMAIN f
+Init == v = 0
+Next == UNCHANGED v
+Inv == /\ <<DOMAIN [x \in {0, "a"} |-> 1], 2>>[2] = 2
+       /\ <<D([x \in {0, "a"} |-> 1]), 2>>[2] = 2
+       /\ [a |-> DOMAIN [x \in {v, "a"} |-> 1], b |-> v]["b"] = v
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
 /// Outside an application TLC sorts the mixed domain even when a sequence
 /// operation, record projection or EXCEPT would discard the function
 #[test]
@@ -1369,6 +1393,7 @@ fn mixed_domains_are_sorted_outside_an_application() {
     for inv in [
         r#"Len(<<[y \in {1, "a"} |-> 0], 1>>) = 2"#,
         r#"1 \in DOMAIN [y \in {1, "a"} |-> 0]"#,
+        r#"IsFiniteSet(DOMAIN [y \in {0, "a"} |-> 1])"#,
         r#"1 \in DOMAIN TopF"#,
         "Len(<<DOMAIN TopF, 1>>) = 2",
         "Len(<<[TopF EXCEPT ![1] = 2], 1>>) = 2",

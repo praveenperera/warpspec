@@ -152,7 +152,13 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/gen/src/compile", &["let_effects"]),
     (
         "crates/gen/src/const_eval",
-        &["fresh_constants", "argument_order", "lazy_filter_errors"],
+        &[
+            "fresh_constants",
+            "argument_order",
+            "lazy_filter_errors",
+            "lazy_apply",
+            "hostile_text",
+        ],
     ),
     ("crates/gen/src/cv", VALUES),
     ("crates/gen/src/cv.rs", &["record_order"]),
@@ -406,7 +412,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/sema/src/liveness",
         &["temporal_shape", "property_names"],
     ),
-    ("crates/sema/src/order", &["startup_scope"]),
+    ("crates/sema/src/order", &["startup_scope", "hostile_text"]),
     (
         "crates/sema/src/overrides",
         &["overrides", "local_instance"],
@@ -766,6 +772,9 @@ mod tests {
             ("crates/tableau/src/product.rs", "liveness_atoms"),
             ("crates/gen/src/compile.rs", "let_effects"),
             ("crates/gen/src/const_eval.rs", "lazy_filter_errors"),
+            ("crates/gen/src/const_eval.rs", "lazy_apply"),
+            ("crates/gen/src/const_eval.rs", "hostile_text"),
+            ("crates/sema/src/order.rs", "hostile_text"),
             ("crates/gen/src/lib.rs", "let_effects"),
             ("crates/gen/src/act/listing.rs", "lazy_filter_errors"),
             ("crates/interp/src/action.rs", "let_effects"),

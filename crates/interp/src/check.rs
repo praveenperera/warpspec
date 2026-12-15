@@ -6661,12 +6661,13 @@ impl<'m, 'p> Search<'m, 'p> {
             if *pruned {
                 step["pruned"] = json!(true);
             }
+            sort_step_keys(&mut step);
             steps.push(step);
         }
-        let json = sorted(json!({
+        let json = json!({
             "trace": steps,
             "violation": {"kind": kind, "name": name},
-        }));
+        });
         Ok(Trace {
             recovery: None,
             text: text.trim_end().to_string(),
@@ -6730,7 +6731,6 @@ enum Head<'a> {
     Liveness(&'a str, bool),
 }
 
-/// `v` with every object's keys sorted, as the runner writes its JSON
 /// Each successor of a state with its action's split, its action and the node of its view
 type ViewSuccs = Vec<(u64, Label, List<Value>, Option<u32>)>;
 
@@ -6954,15 +6954,15 @@ fn recovered_fault(f: Fault) -> Fault {
     }
 }
 
-fn sorted(v: Json) -> Json {
-    match v {
-        Json::Object(m) => {
-            let mut kv: Vec<(String, Json)> = m.into_iter().map(|(k, x)| (k, sorted(x))).collect();
-            kv.sort_by(|a, b| a.0.cmp(&b.0));
-            Json::Object(kv.into_iter().collect())
+// keep the report's stable metadata order without changing the record order in a state value
+fn sort_step_keys(step: &mut Json) {
+    if let Json::Object(fields) = step {
+        fields.sort_keys();
+        for key in ["tla", "vars"] {
+            if let Some(Json::Object(vars)) = fields.get_mut(key) {
+                vars.sort_keys();
+            }
         }
-        Json::Array(xs) => Json::Array(xs.into_iter().map(sorted).collect()),
-        x => x,
     }
 }
 
@@ -6971,11 +6971,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sorted_orders_nested_keys() {
-        let v = sorted(json!({"b": {"y": 1, "x": [ {"d": 1, "c": 2} ]}, "a": 0}));
+    fn trace_metadata_sort_preserves_record_field_order() {
+        let mut v = json!({"vars": {"y": 1, "x": [ {"d": 1, "c": 2} ]}, "state": 1});
+        sort_step_keys(&mut v);
         assert_eq!(
             serde_json::to_string(&v).unwrap(),
-            r#"{"a":0,"b":{"x":[{"c":2,"d":1}],"y":1}}"#
+            r#"{"state":1,"vars":{"x":[{"d":1,"c":2}],"y":1}}"#
         );
     }
 

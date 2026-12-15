@@ -27783,6 +27783,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// compared or fingerprinted, also inside a tuple or record literal; any other
     /// expression in full
     pub(crate) fn ev_unforced(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<()> {
+        // unselected members still belong to the application target
+        cx.in_target(true, |cx| self.ev_target_member(cx, env, x))
+    }
+
+    fn ev_target_member(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<()> {
         match x {
             Ast::FuncCons(bounds, _) => {
                 for b in bounds {
@@ -27791,17 +27796,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::Tuple(xs) => {
                 for x in xs {
-                    self.ev_unforced(cx, env, x)?;
+                    self.ev_target_member(cx, env, x)?;
                 }
             }
             Ast::Record(fs) => {
                 for (_, x) in fs {
-                    self.ev_unforced(cx, env, x)?;
+                    self.ev_target_member(cx, env, x)?;
                 }
             }
             Ast::App(g, args) if let Some((_, elems)) = picked(g, args) => {
                 for elem in elems {
-                    self.ev_unforced(cx, env, elem)?;
+                    self.ev_target_member(cx, env, elem)?;
                 }
             }
             _ if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, x, 0)? => {
@@ -27899,7 +27904,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         r
     }
 
-    /// `DOMAIN f` where `f` is recursive or selects a constructor from a tuple or record literal
+    /// `DOMAIN f` where `f` inherits KeepLazy, is recursive or selects a constructor from a tuple or record literal
     /// (see `picked`), including multi-variable bounds and nested selections: every member is
     /// evaluated once in order, those not selected for their errors and the one selected for
     /// its domain alone, which TLC's `FcnLambdaValue` returns without evaluating the body.
@@ -27917,7 +27922,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // if lazy selection is uncertain, evaluate the value and let its actual domain
         // representation decide whether normalization matters
         match self.lazy_fn(cx, env, f, 0).ok().flatten() {
-            Some((scope, LazyFn::Cons(cons), _, _)) if self.recursive_entry(&scope, cons.body) => {
+            Some((scope, LazyFn::Cons(cons), _, _))
+                if cx.keep_lazy || self.recursive_entry(&scope, cons.body) =>
+            {
                 let (v, intv, origins) = self.eval_picked_cons_domain(cx, env, f, intv_depth)?;
                 cx.fn_origins = origins;
                 return Ok(Some((v, intv)));

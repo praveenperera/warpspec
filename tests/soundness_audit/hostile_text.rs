@@ -788,6 +788,51 @@ Next == UNCHANGED x
     }
 }
 
+/// TLC preserves field order while normalizing the set inside the record
+#[test]
+fn json_trace_dumps_preserve_record_order() {
+    let dir = tempdir().unwrap();
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = [zeta |-> 1, alpha |-> {"q", "b"}]
+Next == UNCHANGED x
+Inv == x.zeta # 1
+====
+"#;
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "M",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let dest = dir.path().join(format!("trace-{b}.json"));
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--no-cache",
+            "--dump-trace-json",
+            arg(&dest),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{b}: {v}");
+        let dump = std::fs::read_to_string(dest).unwrap();
+        assert_eq!(
+            dump.trim(),
+            r#"{"counterexample":{"action":[],"state":[[1,{"x":{"zeta":1,"alpha":["b","q"]}}]]},"vars":["x"]}"#,
+            "{b}"
+        );
+    }
+}
+
 /// TLC keeps the original keys even if two different records print the same way
 #[test]
 fn json_trace_dumps_preserve_unquoted_record_keys() {

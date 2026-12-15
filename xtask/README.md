@@ -373,6 +373,11 @@ alone does not start or cancel checks. To run now, use a manual run.
 Standard builds use 16 cores.
 Host tests, cache eviction and individual audit shards use 8 cores.
 
+The macOS test jobs use GitHub's `macos-15` runners by default. To use a
+self-hosted Apple silicon runner, set the repository variable
+`MACOS_SELF_HOSTED_CI` to `true` and select the owner-only runner option above.
+The runner must have the labels `self-hosted`, `macOS` and `ARM64`.
+
 To enforce CI before merging, add `ci-required` as a required status check in
 the GitHub ruleset for `master`. Enable the merge queue in the ruleset to run
 the same checks on merge groups. The workflow alone does not change these settings.

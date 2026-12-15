@@ -1260,18 +1260,20 @@ mod tests {
         assert!(random_seed() < 1 << 53);
     }
 
+    type SimulationResult = std::result::Result<Value, (Cause, Option<Value>, Box<Value>)>;
+
     /// The simulation of a fixture model: its summary, or the stopped run's cause, trace and
     /// summary
-    fn simulate(model: &str, threads: usize, sim: SimArgs) -> std::result::Result<Value, (Cause, Option<Value>, Value)> {
+    fn simulate(model: &str, threads: usize, sim: SimArgs) -> SimulationResult {
         simulate_with(model, threads, sim, false)
     }
 
     /// `simulate`, under `--no-deadlock` when `no_deadlock`
-    fn simulate_with(model: &str, threads: usize, sim: SimArgs, no_deadlock: bool) -> std::result::Result<Value, (Cause, Option<Value>, Value)> {
+    fn simulate_with(model: &str, threads: usize, sim: SimArgs, no_deadlock: bool) -> SimulationResult {
         let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, fp128: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20, counterexample: false, max_set_size: crate::generated::TLC_MAX_SET_SIZE } };
         crate::generated::with_spec_64::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads, sim: &sim }).and_then(|r| r).map_err(|e| {
             let s = e.downcast::<Stopped>().expect("a stopped run");
-            (s.cause, s.trace.and_then(trace::RenderOutcome::display).map(|t| t.json), s.summary.expect("a summary"))
+            (s.cause, s.trace.and_then(trace::RenderOutcome::display).map(|t| t.json), Box::new(s.summary.expect("a summary")))
         })
     }
 

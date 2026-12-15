@@ -77,9 +77,11 @@ jobs:
       runs-on: ${{ steps.pick.outputs.ci }}
       small: ${{ steps.pick.outputs.small }}
       audit: ${{ steps.pick.outputs.audit }}
+      macos: ${{ steps.pick.outputs.macos }}
     steps:
       - id: pick
         env:
+          MACOS_OPT_IN: ${{ vars.MACOS_SELF_HOSTED_CI == 'true' }}
           OPT_IN: >-
             ${{ github.repository == 'praveenperera/warpspec' &&
                 github.actor == 'praveenperera' &&
@@ -98,6 +100,11 @@ jobs:
             echo 'ci=["ubuntu-24.04"]'
             echo 'small=["ubuntu-24.04"]'
             echo 'audit=["ubuntu-24.04"]'
+          fi >> "$GITHUB_OUTPUT"
+          if [ "$OPT_IN" = true ] && [ "$MACOS_OPT_IN" = true ]; then
+            echo 'macos=["self-hosted","macOS","ARM64"]'
+          else
+            echo 'macos=["macos-15"]'
           fi >> "$GITHUB_OUTPUT"
 
   lint:
@@ -350,7 +357,7 @@ jobs:
             save: true
           - part: tlc
             save: false
-    runs-on: macos-15
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.macos) }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
