@@ -604,7 +604,15 @@ impl<'p> Machine<'p> {
             // the cardinality would not need it
             Bi::Cardinality => match ev(0)? {
                 Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
-                v @ Value::Lazy(_) => count(value::tlc_size(&v, self.budget())?, "Cardinality"),
+                v @ Value::Lazy(_) => {
+                    // MethodValue.eval rethrows EvalException but turns a FingerprintException
+                    // from size() into a core error. Evaluating the argument is outside that call
+                    let size = value::tlc_size(&v, self.budget()).map_err(|f| match f {
+                        Fault::Sourced(m) => Fault::eval(m),
+                        other => other,
+                    })?;
+                    count(size, "Cardinality")
+                }
                 v => Err(Fault::module(format!(
                     "Attempted to compute the cardinality of {} {v}, which is not a set",
                     v.describe()

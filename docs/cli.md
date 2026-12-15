@@ -300,6 +300,8 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 
 The interpreter sorts the members of a set such as `{1, "a"}` before it evaluates a filter or a quantifier over that set. TLC cannot compare these members. The error occurs even if the filter would discard every member. A filter over `SUBSET S` can stay unevaluated until an operation needs its members.
 
+After an error in an initial state, TLC runs `Init` again to locate the error. A failure during fingerprinting can increase the generated count if that second pass visits more states. The distinct and queued counts still stop at the error. If the interpreter cannot determine the final generated count, it omits the totals.
+
 For `f == [y \in {1, "a"} |-> 0]`, TLC can evaluate `<<f, 1>>[2]` and `[f EXCEPT ![1] = 2][1]` without sorting the domain. `DOMAIN f`, `Len(<<f, 1>>)`, and an unapplied `[f EXCEPT ![1] = 2]` require the function value. Sorting its domain raises an evaluation error.
 
 If a lazy filter divides by zero in `Next`, the interpreter normally exits 255. TLC can wrap the error and exit 75 when it replays the action. This requires a set with a source location in the action and an operation that catches the error. A cached constant or a previous state has no such source, even for sets captured inside a filter or left unlisted by a `VIEW`. If TLC cannot sort a constant set at startup, it builds the set again where the action uses it.

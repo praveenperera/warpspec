@@ -313,8 +313,8 @@ pub enum InitDiagnostic {
 pub enum InitTotals {
     /// The states counted up to the error, the distinct ones kept and queued
     SoFar,
-    /// Every initial state, this many, as generated, with the distinct ones kept and queued
-    /// up to the error
+    /// Replay counted more generated states after the error. The distinct and queued
+    /// counts still stop at the error
     Replayed(u64),
     /// Not ones the interpreter knows: it cannot tell whether TLC raises the error as a
     /// `FingerprintException`, and the initial states past it change the count
@@ -386,9 +386,9 @@ impl Raised {
                 | Raised::NotBoolean,
                 _,
             ) => InitTotals::SoFar,
+            // replay changes the reported count only if it visits another state
+            (Raised::Sourced | Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
             (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
-            // either reading gives the same count when the error is on the last state
-            (Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
             (Raised::Sourced | Raised::Tlc, _) => InitTotals::Unknown,
         }
     }
