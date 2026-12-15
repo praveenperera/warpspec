@@ -603,6 +603,7 @@ Next == x' = BagCardinality(IF x = 0 THEN
                 assert_eq!(code, Some(1), "{v}");
                 assert_eq!(v["result"], "stopped");
                 assert_eq!(v["error"]["kind"], "generation");
+                assert_eq!(v["error"]["reason"], "unsupported", "{v}");
                 assert!(v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null());
             } else {
                 assert_eq!(code, Some(255), "{v}");
