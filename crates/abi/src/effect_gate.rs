@@ -55,10 +55,6 @@
 //! let copy = proof.clone();
 //! ```
 
-extern crate alloc;
-
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
@@ -66,107 +62,114 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Permission for one file write by the running owner
 ///
-/// ```compile_fail
+/// ```compile_fail,E0423
 /// use warpspec_abi::effect_gate::*;
 /// let _ = WorldWritePermit(core::marker::PhantomData);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use warpspec_abi::effect_gate::*;
 /// fn duplicate(p: WorldWritePermit<'_>) { let _ = p.clone(); }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// use warpspec_abi::effect_gate::*;
 /// fn duplicate(p: WorldWritePermit<'_>) { let _pair = (p, p); }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use warpspec_abi::effect_gate::*;
 /// fn speculative(l: &mut SpeculativeLedger) { let _ = l.authorize_write(); }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use warpspec_abi::effect_gate::*;
-/// fn speculative(g: &mut EffectGate, l: &SpeculativeLedger) { let _ = g.authorize_write(l); }
+/// fn speculative(g: &mut EffectGate, l: &SpeculativeLedger) { let _ = g.authorize_write(l, EffectStage::Startup); }
 /// ```
 #[must_use]
 pub struct WorldWritePermit<'a>(PhantomData<&'a mut EffectGate>);
 
 /// Permission for one process launch by the running owner
 ///
-/// ```compile_fail
+/// ```compile_fail,E0423
 /// use warpspec_abi::effect_gate::*;
 /// let _ = ProcessPermit(core::marker::PhantomData);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use warpspec_abi::effect_gate::*;
 /// fn duplicate(p: ProcessPermit<'_>) { let _ = p.clone(); }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// use warpspec_abi::effect_gate::*;
 /// fn duplicate(p: ProcessPermit<'_>) { let _pair = (p, p); }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use warpspec_abi::effect_gate::*;
 /// fn speculative(l: &mut SpeculativeLedger) { let _ = l.authorize_process(); }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use warpspec_abi::effect_gate::*;
-/// fn speculative(g: &mut EffectGate, l: &SpeculativeLedger) { let _ = g.authorize_process(l); }
+/// fn speculative(g: &mut EffectGate, l: &SpeculativeLedger) { let _ = g.authorize_process(l, EffectStage::Startup); }
 /// ```
 #[must_use]
 pub struct ProcessPermit<'a>(PhantomData<&'a mut EffectGate>);
 
 /// Permission for one print, with its destination fixed by the issuer
+///
+/// ```compile_fail,E0423
+/// use warpspec_abi::effect_gate::*;
+/// let _: PrintPermit<'_> = PrintPermit(core::marker::PhantomData);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: PrintPermit<'_>) { let _ = p.clone(); }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: PrintPermit<'_>) { let _pair = (p, p); }
+/// ```
 #[must_use]
 pub struct PrintPermit<'a, Destination = LiveAuthority>(PhantomData<&'a mut Destination>);
 
 /// Permission for one clock read already accounted for by the issuer
+///
+/// ```compile_fail,E0423
+/// use warpspec_abi::effect_gate::*;
+/// let _: ClockPermit<'_> = ClockPermit(core::marker::PhantomData);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: ClockPermit<'_>) { let _ = p.clone(); }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use warpspec_abi::effect_gate::*;
+/// fn duplicate(p: ClockPermit<'_>) { let _pair = (p, p); }
+/// ```
 #[must_use]
 pub struct ClockPermit<'a>(PhantomData<&'a mut ()>);
 
-/// A speculative print can only append to the ledger that issued it
-#[must_use]
-pub struct CapturedPrint<'a> {
-    permit: PrintPermit<'a, SpeculativeLedger>,
-    ledger: &'a mut SpeculativeLedger,
-}
-
-impl CapturedPrint<'_> {
-    /// Buffer one line without publishing it
-    pub fn print(self, line: String) {
-        self.permit.capture(self.ledger, line);
-    }
-}
-
-impl PrintPermit<'_, SpeculativeLedger> {
-    fn capture(self, ledger: &mut SpeculativeLedger, line: String) {
-        ledger.captured.push(line);
-        ledger.capture_print();
-    }
+/// The operation being evaluated, independent of whether a previous owner committed startup
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectStage {
+    /// Constant definitions and assumptions, including attempted re-evaluation
+    Startup,
+    /// Operations belonging to the search itself
+    Search,
 }
 
 impl SpeculativeLedger {
-    /// Route the next print to private output
-    pub fn authorize_print(&mut self) -> CapturedPrint<'_> {
-        CapturedPrint {
-            permit: PrintPermit(PhantomData),
-            ledger: self,
-        }
-    }
-
-    /// End the run and return its private output alongside the ledger for possible reuse
-    pub fn complete_with_prints(
-        mut self,
-        outcome: StartupOutcome,
-    ) -> (CompletedLedger, Vec<String>) {
-        let lines = core::mem::take(&mut self.captured);
-        (self.complete(outcome), lines)
+    /// Account for one line destined only for private output
+    pub fn authorize_print(&mut self) -> PrintPermit<'_, Self> {
+        self.capture_print();
+        PrintPermit(PhantomData)
     }
 
     /// Record the observation before the caller can read the clock
@@ -183,13 +186,14 @@ impl EffectGate {
     fn authorize_external(
         &mut self,
         authority: &LiveAuthority,
+        stage: EffectStage,
         effect: ExternalEffect,
     ) -> Result<(), EffectGateError> {
-        match self.startup {
-            StartupPhase::Pending | StartupPhase::InProgress(_) => {
+        match stage {
+            EffectStage::Startup => {
                 self.record_startup(authority, EffectEvent::External(effect))?;
             }
-            StartupPhase::Committed(_) => {
+            EffectStage::Search => {
                 self.emit(authority, effect)?;
             }
         }
@@ -200,8 +204,9 @@ impl EffectGate {
     pub fn authorize_write<'a>(
         &'a mut self,
         authority: &'a LiveAuthority,
+        stage: EffectStage,
     ) -> Result<WorldWritePermit<'a>, EffectGateError> {
-        self.authorize_external(authority, ExternalEffect::FILE_WRITE)?;
+        self.authorize_external(authority, stage, ExternalEffect::FILE_WRITE)?;
         Ok(WorldWritePermit(PhantomData))
     }
 
@@ -209,8 +214,9 @@ impl EffectGate {
     pub fn authorize_process<'a>(
         &'a mut self,
         authority: &'a LiveAuthority,
+        stage: EffectStage,
     ) -> Result<ProcessPermit<'a>, EffectGateError> {
-        self.authorize_external(authority, ExternalEffect::PROCESS_RUN)?;
+        self.authorize_external(authority, stage, ExternalEffect::PROCESS_RUN)?;
         Ok(ProcessPermit(PhantomData))
     }
 
@@ -218,8 +224,9 @@ impl EffectGate {
     pub fn authorize_print<'a>(
         &'a mut self,
         authority: &'a LiveAuthority,
+        stage: EffectStage,
     ) -> Result<PrintPermit<'a>, EffectGateError> {
-        self.authorize_external(authority, ExternalEffect::Print)?;
+        self.authorize_external(authority, stage, ExternalEffect::Print)?;
         Ok(PrintPermit(PhantomData))
     }
 
@@ -227,15 +234,16 @@ impl EffectGate {
     pub fn authorize_clock<'a>(
         &'a mut self,
         authority: &'a LiveAuthority,
+        stage: EffectStage,
     ) -> Result<ClockPermit<'a>, EffectGateError> {
-        match self.startup {
-            StartupPhase::Pending | StartupPhase::InProgress(_) => {
+        match stage {
+            EffectStage::Startup => {
                 self.record_startup(
                     authority,
                     EffectEvent::Observe(Observation::Nondeterministic),
                 )?;
             }
-            StartupPhase::Committed(_) => {
+            EffectStage::Search => {
                 self.search_startup(authority)?;
                 self.search.clock_reads = self.search.clock_reads.incremented();
             }
@@ -253,21 +261,28 @@ impl EffectGate {
 /// use warpspec_abi::effect_gate::*;
 /// warpspec_abi::effect_io!();
 /// let mut gate = EffectGate::new(AfterSearch::Nothing).unwrap();
+/// let mut capture = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Tier0));
+/// capture.print("startup".into());
+/// capture.begin_search();
+/// let _clock = capture.authorize_clock();
+/// capture.print("search".into());
+/// let (done, lines) = capture.complete_with_prints(StartupOutcome::Evaluated);
+/// assert_eq!(lines, ["startup", "search"]);
+/// assert_eq!(done.search_prints().get(), 1);
 /// let owner = gate.grant_live(FirstOwner::Compiled).unwrap().authority;
 /// let path = std::env::temp_dir().join(format!("warpspec-output-{}", std::process::id()));
-/// effect_io::write(gate.authorize_write(&owner).unwrap(), &path, b"a").unwrap();
-/// effect_io::append(gate.authorize_write(&owner).unwrap(), &path, b"b").unwrap();
+/// effect_io::write(gate.authorize_write(&owner, EffectStage::Startup).unwrap(), &path, b"a").unwrap();
+/// effect_io::append(gate.authorize_write(&owner, EffectStage::Startup).unwrap(), &path, b"b").unwrap();
 /// let bytes = std::fs::read(&path).unwrap();
 /// std::fs::remove_file(path).unwrap();
 /// assert_eq!(bytes, b"ab");
-/// let mut command = std::process::Command::new("rustc");
-/// command.arg("--version");
-/// let output = effect_io::process(gate.authorize_process(&owner).unwrap(), command).unwrap();
+/// let command = effect_io::Process { program: "rustc".as_ref(), args: &["--version".into()], cwd: None, env: &[] };
+/// let output = effect_io::process(gate.authorize_process(&owner, EffectStage::Startup).unwrap(), command).unwrap();
 /// assert!(output.status.success() && output.stdout.starts_with(b"rustc "));
-/// assert!(effect_io::now(gate.authorize_clock(&owner).unwrap()) > std::time::UNIX_EPOCH);
+/// assert!(effect_io::now(gate.authorize_clock(&owner, EffectStage::Startup).unwrap()) > std::time::UNIX_EPOCH);
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// warpspec_abi::effect_io!();
 /// fn leak(ledger: &mut warpspec_abi::SpeculativeLedger) {
 ///     effect_io::print(ledger.authorize_print(), b"line");
@@ -277,10 +292,12 @@ impl EffectGate {
 macro_rules! effect_io {
     () => {
         /// TLA+ operations authorized by the effect gate
-        pub mod effect_io {
+        pub(crate) mod effect_io {
             use std::io::{self, Write};
             use std::path::Path;
-            use std::process::{Command, Output};
+            use std::ffi::{OsStr, OsString};
+            use std::process::{Command, Output, Stdio};
+            use $crate::effect_gate::{SpeculativeLedger, CompletedLedger, StartupOutcome};
             use $crate::effect_gate::{ClockPermit, PrintPermit, ProcessPermit, WorldWritePermit};
 
             /// Replace the contents of a file
@@ -297,9 +314,74 @@ macro_rules! effect_io {
                     .write_all(data)
             }
 
-            /// Run one configured command and collect its output
-            pub fn process(_: ProcessPermit<'_>, mut command: Command) -> io::Result<Output> {
+            /// Launch data for one TLC process with closed input and captured output
+            pub struct Process<'a> {
+                /// Program name or path
+                pub program: &'a OsStr,
+                /// Arguments after the program name
+                pub args: &'a [OsString],
+                /// Working directory, inherited when absent
+                pub cwd: Option<&'a Path>,
+                /// Environment overrides in order, removing keys with no value
+                pub env: &'a [(OsString, Option<OsString>)],
+            }
+
+            /// Build and run the command only after receiving its permit
+            pub fn process(_: ProcessPermit<'_>, data: Process<'_>) -> io::Result<Output> {
+                let mut command = Command::new(data.program);
+                command.args(data.args).stdin(Stdio::null());
+                if let Some(dir) = data.cwd {
+                    command.current_dir(dir);
+                }
+                for (key, value) in data.env {
+                    match value {
+                        Some(value) => command.env(key, value),
+                        None => command.env_remove(key),
+                    };
+                }
                 command.output()
+            }
+
+            /// A speculative run with private storage supplied by the std consumer
+            pub struct Capture {
+                ledger: SpeculativeLedger,
+                lines: std::vec::Vec<std::string::String>,
+            }
+
+            impl Capture {
+                /// Keep this ledger and its output together until completion
+                pub fn new(ledger: SpeculativeLedger) -> Self {
+                    Self { ledger, lines: std::vec::Vec::new() }
+                }
+
+                /// Record a line in the private output only
+                pub fn print(&mut self, line: std::string::String) {
+                    fn append(_: PrintPermit<'_, SpeculativeLedger>, lines: &mut std::vec::Vec<std::string::String>, line: std::string::String) {
+                        lines.push(line);
+                    }
+                    append(self.ledger.authorize_print(), &mut self.lines, line);
+                }
+
+                /// Account for a speculative clock read before it happens
+                pub fn authorize_clock(&mut self) -> ClockPermit<'_> {
+                    self.ledger.authorize_clock()
+                }
+
+                /// Start counting search effects separately from startup
+                pub fn begin_search(&mut self) {
+                    self.ledger.begin_search();
+                }
+
+                /// Record an observation, a private register write or a skipped effect
+                pub fn record(&mut self, event: $crate::effect_gate::EffectEvent) -> $crate::effect_gate::SpeculativeEffect {
+                    self.ledger.record(event)
+                }
+
+                /// Preserve both the private lines and the evidence needed for adoption
+                #[must_use = "keep the lines with the result until the gate decides whether to adopt it"]
+                pub fn complete_with_prints(self, outcome: StartupOutcome) -> (CompletedLedger, std::vec::Vec<std::string::String>) {
+                    (self.ledger.complete(outcome), self.lines)
+                }
             }
 
             /// Read the wall clock once
@@ -791,6 +873,35 @@ pub struct SearchEffects {
 }
 
 impl SearchEffects {
+    fn account(&mut self, effect: ExternalEffect) -> Emission {
+        match effect {
+            ExternalEffect::Print => {
+                self.prints = self.prints.incremented();
+                Emission::Buffered
+            }
+            ExternalEffect::World(effect) => {
+                self.world_effects = self.world_effects.incremented();
+                Emission::Emit(WorldEffectRecord {
+                    effect,
+                    sequence: self.world_effects,
+                })
+            }
+        }
+    }
+
+    fn before_replay(
+        &mut self,
+        effect: ExternalEffect,
+        world_reads: EffectCount,
+    ) -> Result<Emission, EffectGateError> {
+        if matches!(effect, ExternalEffect::World(_)) && !world_reads.is_zero() {
+            return Err(EffectGateError::ReevaluationWouldDiverge {
+                divergent_reads: world_reads,
+            });
+        }
+        Ok(self.account(effect))
+    }
+
     /// Clock reads after startup, which do not affect startup replay
     pub const fn clock_reads(&self) -> EffectCount {
         self.clock_reads
@@ -953,7 +1064,6 @@ enum LedgerStage {
 /// recorded after the run says it is done
 #[derive(Debug, PartialEq, Eq)]
 pub struct SpeculativeLedger {
-    captured: Vec<String>,
     gate: GateId,
     after: AfterSearch,
     run: SpeculativeRun,
@@ -1069,10 +1179,8 @@ impl SpeculativeLedger {
 
     /// Ends the run with startup ending as `outcome`. A run that stops before it knows is
     /// dropped instead, as is a cancelled one: it caused nothing, so dropping it, output and
-    /// all, loses no effect another run must make. Discarding buffered output blocks reuse,
-    /// so callers that keep it use [`Self::complete_with_prints`]
+    /// all, loses no effect another run must make
     pub fn complete(self, outcome: StartupOutcome) -> CompletedLedger {
-        let lost = EffectCount(u32::try_from(self.captured.len()).unwrap_or(u32::MAX));
         let (search_register_writes, search_prints, search_clock_reads) = match self.stage {
             LedgerStage::Startup => (EffectCount::ZERO, EffectCount::ZERO, EffectCount::ZERO),
             LedgerStage::Search {
@@ -1089,7 +1197,7 @@ impl SpeculativeLedger {
             search_register_writes,
             search_prints,
             search_clock_reads,
-            skipped: self.skipped.saturating_add(lost),
+            skipped: self.skipped,
             withheld: self.withheld,
             outcome,
         }
@@ -1267,17 +1375,15 @@ pub fn can_reuse_speculative(
     })
 }
 
-/// The authoritative run's permission to cause one world effect now, numbered in the order
-/// the gate granted it. Only the gate makes one
-#[must_use = "the effect was accounted for and must now happen"]
+/// Accounting metadata for a world effect, never a capability to perform I/O
 #[derive(Debug, PartialEq, Eq)]
-pub struct EmitPermit {
+pub struct WorldEffectRecord {
     effect: WorldEffect,
     sequence: EffectCount,
 }
 
-impl EmitPermit {
-    /// The effect to cause
+impl WorldEffectRecord {
+    /// The effect recorded
     pub const fn effect(&self) -> WorldEffect {
         self.effect
     }
@@ -1296,7 +1402,7 @@ pub enum Emission {
     /// verdict
     Buffered,
     /// The world effect is to happen now
-    Emit(EmitPermit),
+    Emit(WorldEffectRecord),
 }
 
 /// How the authoritative run's startup handled one [`EffectEvent`]
@@ -1345,25 +1451,8 @@ impl OrderedReplay {
     /// search's. A world effect is refused when startup made an unrecorded world read, which
     /// the postcondition would read past
     pub fn emit(&mut self, effect: ExternalEffect) -> Result<Emission, EffectGateError> {
-        match effect {
-            ExternalEffect::Print => {
-                self.effects.prints = self.effects.prints.incremented();
-                Ok(Emission::Buffered)
-            }
-            ExternalEffect::World(world) => {
-                let world_reads = self.startup.summary.world_reads;
-                if !world_reads.is_zero() {
-                    return Err(EffectGateError::ReevaluationWouldDiverge {
-                        divergent_reads: world_reads,
-                    });
-                }
-                self.effects.world_effects = self.effects.world_effects.incremented();
-                Ok(Emission::Emit(EmitPermit {
-                    effect: world,
-                    sequence: self.effects.world_effects,
-                }))
-            }
-        }
+        self.effects
+            .before_replay(effect, self.startup.summary.world_reads)
     }
 }
 
@@ -1389,19 +1478,7 @@ impl PostconditionRun {
     /// Accounts for a print or world effect of the postcondition's own, numbered after the
     /// search's and the replay's; nothing evaluates the spec after it, so none is refused
     pub fn emit(&mut self, effect: ExternalEffect) -> Emission {
-        match effect {
-            ExternalEffect::Print => {
-                self.effects.prints = self.effects.prints.incremented();
-                Emission::Buffered
-            }
-            ExternalEffect::World(world) => {
-                self.effects.world_effects = self.effects.world_effects.incremented();
-                Emission::Emit(EmitPermit {
-                    effect: world,
-                    sequence: self.effects.world_effects,
-                })
-            }
-        }
+        self.effects.account(effect)
     }
 }
 
@@ -1410,6 +1487,7 @@ impl PostconditionRun {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PublishOutput {
     owner: LiveOwner,
+    effects: SearchEffects,
 }
 
 impl PublishOutput {
@@ -1418,6 +1496,53 @@ impl PublishOutput {
         self.owner
     }
 }
+
+// the stage owns its counters until it is consumed, and the permit borrows that stage
+macro_rules! post_search_permits {
+    ($owner:ty, $account:expr) => {
+        impl $owner {
+            fn authorize_external(
+                &mut self,
+                effect: ExternalEffect,
+            ) -> Result<(), EffectGateError> {
+                let _: Emission = ($account)(self, effect)?;
+                Ok(())
+            }
+
+            /// Authorize a file write belonging to this stage
+            pub fn authorize_write(&mut self) -> Result<WorldWritePermit<'_>, EffectGateError> {
+                self.authorize_external(ExternalEffect::FILE_WRITE)?;
+                Ok(WorldWritePermit(PhantomData))
+            }
+
+            /// Authorize a process belonging to this stage
+            pub fn authorize_process(&mut self) -> Result<ProcessPermit<'_>, EffectGateError> {
+                self.authorize_external(ExternalEffect::PROCESS_RUN)?;
+                Ok(ProcessPermit(PhantomData))
+            }
+
+            /// Authorize a line of this stage's output
+            pub fn authorize_print(&mut self) -> Result<PrintPermit<'_>, EffectGateError> {
+                self.authorize_external(ExternalEffect::Print)?;
+                Ok(PrintPermit(PhantomData))
+            }
+
+            /// Count a clock read without changing the committed startup record
+            pub fn authorize_clock(&mut self) -> ClockPermit<'_> {
+                self.effects.clock_reads = self.effects.clock_reads.incremented();
+                ClockPermit(PhantomData)
+            }
+        }
+    };
+}
+
+post_search_permits!(OrderedReplay, OrderedReplay::emit);
+post_search_permits!(PostconditionRun, |post: &mut PostconditionRun, effect| Ok(
+    post.emit(effect)
+));
+post_search_permits!(PublishOutput, |output: &mut PublishOutput, effect| Ok(
+    output.effects.account(effect)
+));
 
 /// A transition the gate refused, leaving its state as it was
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1645,7 +1770,6 @@ impl EffectGate {
     /// A ledger for a speculative run of this check, which the check may later adopt
     pub const fn speculative_ledger(&self, run: SpeculativeRun) -> SpeculativeLedger {
         SpeculativeLedger {
-            captured: Vec::new(),
             gate: self.id,
             after: self.after,
             run,
@@ -1854,7 +1978,7 @@ impl EffectGate {
                 LiveStartupEffect::External(Emission::Buffered)
             }
             EffectEvent::External(ExternalEffect::World(effect)) => {
-                LiveStartupEffect::External(Emission::Emit(EmitPermit {
+                LiveStartupEffect::External(Emission::Emit(WorldEffectRecord {
                     effect,
                     sequence: summary.world_effects(),
                 }))
@@ -1944,24 +2068,11 @@ impl EffectGate {
         effect: ExternalEffect,
     ) -> Result<Emission, EffectGateError> {
         let record = self.search_startup(authority)?;
-        match effect {
-            ExternalEffect::Print => {
-                self.search.prints = self.search.prints.incremented();
-                Ok(Emission::Buffered)
-            }
-            ExternalEffect::World(world) => {
-                let world_reads = record.summary.world_reads;
-                if self.after == AfterSearch::Reevaluates && !world_reads.is_zero() {
-                    return Err(EffectGateError::ReevaluationWouldDiverge {
-                        divergent_reads: world_reads,
-                    });
-                }
-                self.search.world_effects = self.search.world_effects.incremented();
-                Ok(Emission::Emit(EmitPermit {
-                    effect: world,
-                    sequence: self.search.world_effects,
-                }))
-            }
+        match self.after {
+            AfterSearch::Reevaluates => self
+                .search
+                .before_replay(effect, record.summary.world_reads),
+            AfterSearch::Nothing | AfterSearch::ExplainOnError => Ok(self.search.account(effect)),
         }
     }
 
@@ -2358,7 +2469,10 @@ impl EffectGate {
     pub fn publish_output(&mut self) -> Result<PublishOutput, EffectGateError> {
         let owner = self.settled_verdict()?;
         self.live = LiveExecutionPhase::Published { owner };
-        Ok(PublishOutput { owner })
+        Ok(PublishOutput {
+            owner,
+            effects: SearchEffects::default(),
+        })
     }
 }
 
@@ -2378,18 +2492,18 @@ mod tests {
         let auth = live.grant_live(FirstOwner::Compiled).unwrap().authority;
         let mut other = gate(AfterSearch::Nothing);
         assert!(matches!(
-            other.authorize_write(&auth),
+            other.authorize_write(&auth, EffectStage::Startup),
             Err(EffectGateError::ForeignGate)
         ));
         assert!(matches!(
-            other.authorize_process(&auth),
+            other.authorize_process(&auth, EffectStage::Startup),
             Err(EffectGateError::ForeignGate)
         ));
         assert_eq!(other.startup(), StartupPhase::Pending);
-        let _write = live.authorize_write(&auth).unwrap();
-        let _process = live.authorize_process(&auth).unwrap();
-        let _print = live.authorize_print(&auth).unwrap();
-        let _clock = live.authorize_clock(&auth).unwrap();
+        let _write = live.authorize_write(&auth, EffectStage::Startup).unwrap();
+        let _process = live.authorize_process(&auth, EffectStage::Startup).unwrap();
+        let _print = live.authorize_print(&auth, EffectStage::Startup).unwrap();
+        let _clock = live.authorize_clock(&auth, EffectStage::Startup).unwrap();
         live.commit_startup(&auth, StartupOutcome::Evaluated)
             .unwrap();
         let summary = committed_record(&live).summary;
@@ -2397,9 +2511,9 @@ mod tests {
         assert_eq!(summary.process_runs().get(), 1);
         assert_eq!(summary.prints().get(), 1);
         assert_eq!(summary.nondeterministic_reads().get(), 1);
-        let _clock = live.authorize_clock(&auth).unwrap();
+        let _clock = live.authorize_clock(&auth, EffectStage::Search).unwrap();
         assert_eq!(live.search().clock_reads().get(), 1);
-        let _print = live.authorize_print(&auth).unwrap();
+        let _print = live.authorize_print(&auth, EffectStage::Search).unwrap();
         assert_eq!(live.search().prints().get(), 1);
     }
 
@@ -2408,17 +2522,16 @@ mod tests {
         let mut live = gate(AfterSearch::Reevaluates);
         let auth = live.grant_live(FirstOwner::Compiled).unwrap().authority;
         assert!(matches!(
-            live.authorize_clock(&auth),
+            live.authorize_clock(&auth, EffectStage::Startup),
             Err(EffectGateError::ReevaluationWouldDiverge { .. })
         ));
         assert_eq!(live.startup(), StartupPhase::Pending);
         let mut ledger = live.speculative_ledger(SpeculativeRun::Generation);
-        ledger.authorize_print().print("private".into());
+        let _private = ledger.authorize_print();
         let _clock = ledger.authorize_clock();
         assert_eq!(ledger.summary().nondeterministic_reads().get(), 1);
         assert_eq!(ledger.summary().prints().get(), 1);
-        let (done, lines) = ledger.complete_with_prints(StartupOutcome::Evaluated);
-        assert_eq!(lines, ["private"]);
+        let done = ledger.complete(StartupOutcome::Evaluated);
         assert!(can_reuse_speculative(done).is_err());
         assert_eq!(live.startup(), StartupPhase::Pending);
     }
@@ -2427,7 +2540,7 @@ mod tests {
     fn adoption_requires_preserving_the_private_prints() {
         let mut live = gate(AfterSearch::Nothing);
         let mut lost = live.speculative_ledger(SpeculativeRun::Tier0);
-        lost.authorize_print().print("dropped".into());
+        lost.record(PRINT);
         assert_eq!(
             can_reuse_speculative(lost.complete(StartupOutcome::Evaluated)),
             Err(ReuseBlockedReason::SkippedExternalEffect {
@@ -2436,18 +2549,81 @@ mod tests {
         );
 
         let mut kept = live.speculative_ledger(SpeculativeRun::Tier0);
-        kept.authorize_print().print("startup".into());
+        let _private = kept.authorize_print();
         kept.begin_search();
         let _clock = kept.authorize_clock();
-        kept.authorize_print().print("search".into());
-        let (done, lines) = kept.complete_with_prints(StartupOutcome::Evaluated);
-        assert_eq!(lines, ["startup", "search"]);
+        let _private = kept.authorize_print();
+        let done = kept.complete(StartupOutcome::Evaluated);
         let _grant = live
             .adopt_speculative(can_reuse_speculative(done).unwrap())
             .unwrap();
         assert_eq!(committed_record(&live).summary.prints().get(), 1);
         assert_eq!(live.search().prints().get(), 1);
         assert_eq!(live.search().clock_reads().get(), 1);
+    }
+
+    #[test]
+    fn fallback_cannot_repeat_committed_startup_as_search() {
+        let mut live = gate(AfterSearch::Nothing);
+        let owner = live.grant_live(FirstOwner::Compiled).unwrap().authority;
+        assert!(matches!(
+            live.authorize_write(&owner, EffectStage::Search),
+            Err(EffectGateError::StartupNotCommitted)
+        ));
+        let _write = live.authorize_write(&owner, EffectStage::Startup).unwrap();
+        let _print = live.authorize_print(&owner, EffectStage::Startup).unwrap();
+        live.commit_startup(&owner, StartupOutcome::Evaluated)
+            .unwrap();
+        let fallback = live.hand_off(owner, Handoff::FallbackToInterp).unwrap();
+        let StartupDirective::AlreadyCommitted(record) = fallback.startup else {
+            panic!("startup must stay committed")
+        };
+        assert_eq!(record.summary.file_writes().get(), 1);
+        assert_eq!(record.summary.prints().get(), 1);
+        let owner = fallback.authority;
+        assert!(matches!(
+            live.authorize_write(&owner, EffectStage::Startup),
+            Err(EffectGateError::StartupAlreadyCommitted)
+        ));
+        assert!(matches!(
+            live.authorize_print(&owner, EffectStage::Startup),
+            Err(EffectGateError::StartupAlreadyCommitted)
+        ));
+        assert!(matches!(
+            live.authorize_process(&owner, EffectStage::Startup),
+            Err(EffectGateError::StartupAlreadyCommitted)
+        ));
+        assert!(matches!(
+            live.authorize_clock(&owner, EffectStage::Startup),
+            Err(EffectGateError::StartupAlreadyCommitted)
+        ));
+        assert_eq!(live.search(), SearchEffects::default());
+        let _write = live.authorize_write(&owner, EffectStage::Search).unwrap();
+        assert_eq!(live.search().world_effects().get(), 1);
+        assert_eq!(committed_record(&live), record);
+    }
+
+    #[test]
+    fn finalizers_and_publication_borrow_their_own_authority() {
+        let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Reevaluates);
+        live.finish(owner, RunEnding::Verdict(Finalizers::Follow))
+            .unwrap();
+        let mut replay = live.ordered_replay().unwrap();
+        let _write = replay.authorize_write().unwrap();
+        let _clock = replay.authorize_clock();
+        live.finish_replay(replay, ReplayOutcome::Kept).unwrap();
+        let mut post = live.run_postcondition().unwrap();
+        let _process = post.authorize_process().unwrap();
+        let _print = post.authorize_print().unwrap();
+        live.finish_postcondition(post).unwrap();
+        assert_eq!(live.search().world_effects().get(), 2);
+        assert_eq!(live.search().prints().get(), 1);
+        assert_eq!(live.search().clock_reads().get(), 1);
+        let mut output = live.publish_output().unwrap();
+        let _write = output.authorize_write().unwrap();
+        let _print = output.authorize_print().unwrap();
+        assert_eq!(output.effects.world_effects().get(), 1);
+        assert_eq!(output.effects.prints().get(), 1);
     }
 
     const PRINT: EffectEvent = EffectEvent::External(ExternalEffect::Print);
@@ -2504,7 +2680,7 @@ mod tests {
         }
     }
 
-    fn emitted(effect: LiveStartupEffect) -> EmitPermit {
+    fn emitted(effect: LiveStartupEffect) -> WorldEffectRecord {
         match effect {
             LiveStartupEffect::External(Emission::Emit(permit)) => permit,
             other => panic!("{other:?} is not a world effect"),

@@ -22,10 +22,10 @@
 //! the print or register write the number the generator gave it, so one evaluated in a
 //! prefix that several of Next's branches share is done once per state, as TLC does it
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex, MutexGuard};
-use std::thread::{self, ThreadId};
-use warpspec_abi::effect_gate::{AfterSearch, EffectGate, FirstOwner, LiveAuthority, StartupOutcome};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
+use warpspec_abi::effect_gate::{AfterSearch, EffectGate, EffectStage, FirstOwner, LiveAuthority, StartupOutcome};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 
 /// Runtime operations visible when TLC recovers a behavior
@@ -129,8 +129,7 @@ enum ActionReplay {
     Unplaced,
 }
 
-/// The generated hooks have no context argument. The run owns their worker state,
-/// indexed by the calling thread and discarded together at the next search
+/// Scratch space for the context-free model hooks on one worker
 #[derive(Default)]
 struct Worker {
     level: Option<i64>,
@@ -142,23 +141,17 @@ struct Worker {
     recording: Option<Vec<(u64, Effect)>>,
 }
 
-#[derive(Default)]
-struct Run {
-    workers: HashMap<ThreadId, Worker>,
-    output: Option<LiveOutput>,
-}
-
-static RUN: LazyLock<Mutex<Run>> = LazyLock::new(Mutex::default);
-
-fn run_state() -> MutexGuard<'static, Run> {
-    RUN.lock().unwrap_or_else(|e| e.into_inner())
+thread_local! {
+    static HOOK_STATE: RefCell<Worker> = RefCell::default();
 }
 
 fn worker<T>(f: impl FnOnce(&mut Worker) -> T) -> T {
-    f(run_state().workers.entry(thread::current().id()).or_default())
+    HOOK_STATE.with_borrow_mut(f)
 }
 
 warpspec_abi::effect_io!();
+
+static OUTPUT: Mutex<Option<LiveOutput>> = Mutex::new(None);
 
 /// The compiled runner sends output to its parent, which owns verdict publication
 struct LiveOutput {
@@ -176,7 +169,7 @@ impl LiveOutput {
     }
 
     fn print(&mut self, text: &[u8]) {
-        let permit = self.gate.authorize_print(&self.authority).expect("live runner output");
+        let permit = self.gate.authorize_print(&self.authority, EffectStage::Search).expect("live runner output");
         // a closed stdout loses the line, as it would lose TLC's
         let _ = effect_io::print(permit, text);
     }
@@ -269,7 +262,8 @@ fn regs() -> std::sync::MutexGuard<'static, BTreeMap<i64, i64>> {
 /// start replays what Init set, and effects unmuted; `started` then records them for
 /// [`replay_from_start`]
 pub fn begin() {
-    *run_state() = Run::default();
+    HOOK_STATE.take();
+    OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take();
     regs().clear();
     START.lock().unwrap_or_else(|e| e.into_inner()).clear();
     INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -452,12 +446,22 @@ fn recording() -> bool {
     worker(|w| w.recording.is_some())
 }
 
+fn collect_start(start: impl FnOnce()) -> Vec<(u64, Effect)> {
+    struct Restore(Option<Vec<(u64, Effect)>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            worker(|w| w.recording = self.0.take());
+        }
+    }
+    let _restore = Restore(worker(|w| w.recording.replace(Vec::new())));
+    start();
+    worker(|w| w.recording.take()).expect("startup records its effects")
+}
+
 /// Runs the model's start, `start`, keeping Init's effects rather than doing them, for the
 /// search to do in Init's order with [`start_through`] and [`start_rest`]
 pub fn record_start(start: fn()) {
-    worker(|w| w.recording = Some(Vec::new()));
-    start();
-    let done = worker(|w| w.recording.take()).unwrap_or_default();
+    let done = collect_start(start);
     *INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()) = done.clone();
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = done.into();
 }
@@ -680,7 +684,8 @@ fn print_line(text: &str) {
         out.push_str(l);
         out.push('\n');
     }
-    run_state().output.get_or_insert_with(LiveOutput::new).print(out.as_bytes());
+    OUTPUT.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(LiveOutput::new).print(out.as_bytes());
 }
 
 impl RecoveryEffects {
@@ -752,17 +757,21 @@ pub(crate) fn recover<T>(run: impl FnOnce() -> Option<T>) -> Option<T> {
 pub(crate) fn capture_recovery<T>(run: impl FnOnce() -> Option<T>) -> Option<(T, Vec<String>)> {
     struct Recovery {
         before: Option<BTreeMap<i64, i64>>,
+        outer_lines: Option<Vec<String>>,
         was: Mute,
     }
     impl Drop for Recovery {
         fn drop(&mut self) {
-            worker(|w| w.recovery_lines.take());
+            worker(|w| w.recovery_lines = self.outer_lines.take());
             mute(self.was);
             if let Some(before) = &self.before { restore(before); }
         }
     }
-    let mut recovery = Recovery { before: Some(snapshot()), was: mute(Mute::Off) };
-    worker(|w| w.recovery_lines = Some(Vec::new()));
+    let mut recovery = Recovery {
+        before: Some(snapshot()),
+        outer_lines: worker(|w| w.recovery_lines.replace(Vec::new())),
+        was: mute(Mute::Off),
+    };
     let verified = run()?;
     let lines = worker(|w| w.recovery_lines.take()).expect("recovery captures prints");
     recovery.before = None;
@@ -1157,29 +1166,46 @@ mod tests {
         let source = include_str!("rt.rs").split_once("#[cfg(test)]").unwrap().0;
         let compact: String = source.split_whitespace().collect();
         for direct in ["fs::write", "OpenOptions", "process::Command", "Command::new",
-                       "SystemTime::now", "Instant::now", "stdout(", "println!", "print!", "thread_local!"] {
+                       "SystemTime::now", "Instant::now", "stdout(", "println!", "print!"] {
             assert!(!compact.contains(direct), "direct runtime operation: {direct}");
         }
         assert!(compact.contains("effect_io::print("));
     }
 
     #[test]
-    fn worker_expansions_keep_separate_levels_reads_and_effects() {
-        let mut run = Run::default();
-        let first = thread::current().id();
-        let second = thread::spawn(|| thread::current().id()).join().unwrap();
-        let a = run.workers.entry(first).or_default();
-        a.level = Some(5);
-        a.reads.push((7, Some(11)));
-        assert!(a.fresh(7));
-        let b = run.workers.entry(second).or_default();
-        assert!(b.fresh(7));
-        assert_eq!(b.level, None);
-        assert!(b.reads.is_empty());
-        let a = run.workers.get_mut(&first).unwrap();
-        assert!(!a.fresh(7));
-        assert_eq!(a.level, Some(5));
-        assert_eq!(a.reads, [(7, Some(11))]);
+    fn worker_hooks_keep_expansions_and_prints_separate() {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for depth in [5, 8] {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    set_thread_level(Some(depth));
+                    expand_begin();
+                    let first = fresh(7);
+                    let effects = collect_start(|| {
+                        reg_set(true, 1, 3, depth as i64);
+                        let token = pr_begin(true, 2);
+                        let token = pr_int(token, true, level());
+                        barrier.wait();
+                        pr_end(token, true);
+                        assert_eq!(level(), depth as i64);
+                        assert!(first && !fresh(7));
+                        assert_eq!(reg_get(4, 3), depth as i64);
+                        assert_eq!(ExpansionReads::current().0, [(4, Some(depth as i64))]);
+                    });
+                    assert!(!recording());
+                    assert_eq!(effects, [(1, Effect::Set(3, depth as i64)), (2, Effect::Print(depth.to_string()))]);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn live_output_accounts_for_one_complete_print() {
+        let mut output = LiveOutput::new();
+        output.print(b"print: 42\n");
+        assert_eq!(output.gate.search().prints().get(), 1);
+        assert_eq!(output.gate.search().world_effects().get(), 0);
     }
 
     #[test]
