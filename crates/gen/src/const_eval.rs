@@ -655,16 +655,14 @@ impl Io {
         prior: usize,
     ) -> Result<(), warpspec_abi::effect_gate::EffectGateError> {
         use warpspec_abi::effect_gate::ExternalEffect;
-        for effect in &self.effects {
-            let external = match effect {
-                Effect::Prints => ExternalEffect::Print,
-                Effect::Writes(_) => ExternalEffect::FILE_WRITE,
-                Effect::Runs(_) => ExternalEffect::PROCESS_RUN,
-                Effect::Reads(_) => continue,
-            };
-            post.emit(external)
-                .inspect_err(|_| crate::meta::withheld())?;
-        }
+        let effects = self.effects.iter().filter_map(|effect| match effect {
+            Effect::Prints => Some(ExternalEffect::Print),
+            Effect::Writes(_) => Some(ExternalEffect::FILE_WRITE),
+            Effect::Runs(_) => Some(ExternalEffect::PROCESS_RUN),
+            Effect::Reads(_) => None,
+        });
+        post.emit_all(effects)
+            .inspect_err(|_| crate::meta::withheld())?;
         let done = FLUSHED.with(|f| f.borrow().0);
         pending
             .0
@@ -6245,7 +6243,7 @@ mod tests {
         let _ticket = post.authorize_write().unwrap();
         let mut pending = FinalizerWrites::default();
         let mut io = Io {
-            effects: vec![Effect::Writes("result".into())],
+            effects: vec![Effect::Prints, Effect::Writes("result".into())],
             writes: vec![Write {
                 path: "result".into(),
                 data: vec![1],
@@ -6261,6 +6259,9 @@ mod tests {
         assert!(meta.withheld);
         assert!(pending.0.is_empty());
         assert_eq!(io.writes.len(), 1);
+        gate.finish_postcondition(post).unwrap();
+        assert_eq!(gate.search().prints().get(), 0);
+        assert_eq!(gate.search().world_effects().get(), 1);
     }
 
     /// A relative path resolves against the I/O directory's absolute form, so `..` from the

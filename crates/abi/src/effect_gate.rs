@@ -697,6 +697,12 @@ macro_rules! effect_io {
                 create_parents: bool,
             }
 
+            impl AsRef<$crate::effect_gate::PendingWrite> for DeferredWrite {
+                fn as_ref(&self) -> &$crate::effect_gate::PendingWrite {
+                    &self.ticket
+                }
+            }
+
             /// How publication updates the file
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             pub enum WriteMode {
@@ -729,21 +735,22 @@ macro_rules! effect_io {
                     self
                 }
 
-                /// Apply exactly this write under its own check's publication
+                /// Verify every ticket before touching the filesystem and keep the batch on error
                 pub fn commit(
-                    self,
-                    output: &mut $crate::effect_gate::PublishOutput,
-                ) -> io::Result<()> {
-                    let permit = output
-                        .authorize_write(self.ticket)
-                        .map_err(|refused| io::Error::other(refused.error))?;
-                    write_with_options(
-                        permit,
-                        &self.path,
-                        &self.bytes,
-                        self.mode,
-                        self.create_parents,
-                    )
+                    gate: &mut EffectGate,
+                    writes: &[Self],
+                ) -> io::Result<$crate::effect_gate::PublishOutput> {
+                    gate.verify_writes(writes)
+                        .map_err(io::Error::other)?
+                        .commit(|permit, write| {
+                            write_with_options(
+                                permit,
+                                &write.path,
+                                &write.bytes,
+                                write.mode,
+                                write.create_parents,
+                            )
+                        })
                 }
             }
 
@@ -2087,6 +2094,19 @@ pub struct PostconditionRun {
 }
 
 impl PostconditionRun {
+    /// Account for a completed evaluation only if the whole batch is permitted
+    pub fn emit_all(
+        &mut self,
+        effects: impl IntoIterator<Item = ExternalEffect>,
+    ) -> Result<(), EffectGateError> {
+        let mut staged = self.effects;
+        for effect in effects {
+            staged.immediate(effect, self.replay_reads())?;
+        }
+        self.effects = staged;
+        Ok(())
+    }
+
     /// What startup did, which the postcondition reads from
     pub const fn startup(&self) -> StartupRecord {
         self.startup
@@ -2102,7 +2122,7 @@ impl PostconditionRun {
 ///
 /// ```
 /// use warpspec_abi::effect_gate::*;
-/// use EffectGateError::{DeferredWritePending, WriteOutOfOrder};
+/// use EffectGateError::DeferredWritePending;
 /// let mut gate = EffectGate::new(AfterSearch::Reevaluates).unwrap();
 /// let grant = gate.grant_live(FirstOwner::Compiled).unwrap();
 /// let StartupHandle::Perform(start) = gate.begin_startup(grant.authority).unwrap() else { unreachable!() };
@@ -2121,13 +2141,14 @@ impl PostconditionRun {
 /// assert!(matches!(post.authorize_process(), Err(DeferredWritePending)));
 /// assert_eq!(post.emit(ExternalEffect::FILE_WRITE), Err(DeferredWritePending));
 /// gate.finish_postcondition(post).unwrap();
-/// let mut output = gate.publish_output().unwrap();
-/// let Err(refused) = output.authorize_write(second) else { panic!("write overtook search") };
-/// assert_eq!(refused.error, WriteOutOfOrder);
-/// let _first = output.authorize_write(first).unwrap();
-/// let _second = output.authorize_write(refused.kept).unwrap();
-/// let _third = output.authorize_write(third).unwrap();
-/// output.finish().unwrap();
+/// let tickets = [first, second, third];
+/// let mut released = 0;
+/// let output = gate.verify_writes(&tickets).unwrap().commit(|_permit, _| {
+///     released += 1;
+///     Ok::<_, ()>(())
+/// }).unwrap();
+/// assert_eq!(released, 3);
+/// assert_eq!(output.owner(), LiveOwner::Compiled);
 /// assert_eq!(gate.live(), LiveExecutionPhase::Published { owner: LiveOwner::Compiled });
 /// ```
 ///
@@ -2148,15 +2169,15 @@ impl PostconditionRun {
 /// revoked.revoke_verdict().unwrap();
 /// assert_eq!(revoked.publish_output(), Err(EffectGateError::RunStopped));
 /// let (mut gate, current) = stage();
-/// let mut output = gate.publish_output().unwrap();
+/// let (mut other, _) = stage();
 /// let dir = std::env::temp_dir().join(format!("warpspec-parents-{}", std::process::id()));
 /// let path = dir.join("trace");
 /// let write = |ticket| DeferredWrite::new(ticket, path.clone(), b"trace".to_vec(), WriteMode::Replace)
 ///     .create_parents(true);
-/// assert!(write(old).commit(&mut output).is_err());
+/// assert!(DeferredWrite::commit(&mut other, &[write(old)]).is_err());
 /// assert!(!dir.exists());
-/// write(current).commit(&mut output).unwrap();
-/// output.finish().unwrap();
+/// let output = DeferredWrite::commit(&mut gate, &[write(current)]).unwrap();
+/// assert_eq!(output.owner(), LiveOwner::Compiled);
 /// assert_eq!(std::fs::read(&path).unwrap(), b"trace");
 /// std::fs::remove_file(path).unwrap();
 /// std::fs::remove_dir(dir).unwrap();
@@ -2178,9 +2199,8 @@ impl PostconditionRun {
 ///
 /// ```compile_fail,E0382
 /// use warpspec_abi::effect_gate::*;
-/// fn twice(output: &mut PublishOutput, pending: PendingWrite) {
-///     let _ = output.authorize_write(pending);
-///     let _ = output.authorize_write(pending);
+/// fn twice(pending: PendingWrite) {
+///     let _tickets = [pending, pending];
 /// }
 /// ```
 #[must_use = "keep this write with the result until publication"]
@@ -2189,6 +2209,43 @@ pub struct PendingWrite {
     gate: GateId,
     epoch: u32,
     sequence: u32,
+}
+
+impl AsRef<PendingWrite> for PendingWrite {
+    fn as_ref(&self) -> &PendingWrite {
+        self
+    }
+}
+
+/// The complete ordered batch, borrowed until every write has been applied
+#[must_use = "abandoning a verified batch stops the check"]
+#[derive(Debug)]
+pub struct VerifiedWrites<'a, T> {
+    phase: &'a mut LiveExecutionPhase,
+    owner: LiveOwner,
+    writes: &'a [T],
+}
+
+impl<T> VerifiedWrites<'_, T> {
+    /// Issue one short-lived permit per write and release prints only after all succeed
+    pub fn commit<E>(
+        self,
+        mut apply: impl FnMut(WorldWritePermit<'_>, &T) -> Result<(), E>,
+    ) -> Result<PublishOutput, E> {
+        for write in self.writes {
+            apply(WorldWritePermit(PhantomData), write)?;
+        }
+        *self.phase = LiveExecutionPhase::Published { owner: self.owner };
+        Ok(PublishOutput { owner: self.owner })
+    }
+}
+
+impl<T> Drop for VerifiedWrites<'_, T> {
+    fn drop(&mut self) {
+        if matches!(self.phase, LiveExecutionPhase::Publishing { .. }) {
+            *self.phase = LiveExecutionPhase::Stopped { owner: self.owner };
+        }
+    }
 }
 
 /// Permission to publish the output of the run whose verdict stands, once, which ends the
@@ -2203,14 +2260,21 @@ pub struct PendingWrite {
 /// let first = search.reserve_write(&mut gate).unwrap();
 /// let _ = search.reserve_write(&mut gate).unwrap();
 /// gate.finish(search.into_authority(), RunEnding::Verdict(Finalizers::Skip)).unwrap();
-/// let mut output = gate.publish_output().unwrap();
-/// let _permit = output.authorize_write(first).unwrap();
-/// assert_eq!(output.finish(), Err(EffectGateError::DeferredWritePending));
+/// assert_eq!(gate.verify_writes(&[first]).unwrap_err(), EffectGateError::DeferredWritePending);
 /// assert_eq!(gate.live(), LiveExecutionPhase::Stopped { owner: LiveOwner::Compiled });
 /// ```
 ///
-/// ```compile_fail,E0061
-/// fn unreserved(output: &mut warpspec_abi::effect_gate::PublishOutput) { output.authorize_write(); }
+/// ```no_run
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn publish(output: &mut PublishOutput) -> std::io::Result<()> {
+///     effect_io::print(output.authorize_print(), b"line\n")
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use warpspec_abi::effect_gate::*;
+/// fn early(batch: &mut VerifiedWrites<'_, PendingWrite>) { batch.authorize_print(); }
 /// ```
 ///
 /// ```compile_fail,E0599
@@ -2222,62 +2286,19 @@ pub struct PendingWrite {
 /// ```
 #[must_use = "publish the final output of this check"]
 #[derive(Debug, PartialEq, Eq)]
-pub struct PublishOutput<'gate> {
-    phase: &'gate mut LiveExecutionPhase,
-    reserved: u32,
-    gate: GateId,
-    epoch: u32,
-    released: u32,
+pub struct PublishOutput {
     owner: LiveOwner,
 }
 
-impl PublishOutput<'_> {
-    /// Close publication only after releasing every reservation in order
-    pub fn finish(self) -> Result<(), EffectGateError> {
-        if self.released != self.reserved {
-            return Err(EffectGateError::DeferredWritePending);
-        }
-        *self.phase = LiveExecutionPhase::Published { owner: self.owner };
-        Ok(())
-    }
-
+impl PublishOutput {
     /// Release one line from the final output
     pub fn authorize_print(&mut self) -> PrintPermit<'_, Self> {
         PrintPermit(PhantomData)
     }
 
-    /// Release only the next reserved write, returning the ticket unchanged on refusal
-    pub fn authorize_write(
-        &mut self,
-        pending: PendingWrite,
-    ) -> Result<WorldWritePermit<'_>, Refused<PendingWrite>> {
-        let error = if self.gate != pending.gate {
-            EffectGateError::ForeignGate
-        } else if self.epoch != pending.epoch {
-            EffectGateError::StaleAuthority
-        } else if self.released.checked_add(1) != Some(pending.sequence) {
-            EffectGateError::WriteOutOfOrder
-        } else {
-            self.released = pending.sequence;
-            return Ok(WorldWritePermit(PhantomData));
-        };
-        Err(Refused {
-            kept: pending,
-            error,
-        })
-    }
-
     /// The engine whose output to publish
     pub const fn owner(&self) -> LiveOwner {
         self.owner
-    }
-}
-
-impl Drop for PublishOutput<'_> {
-    fn drop(&mut self) {
-        if matches!(self.phase, LiveExecutionPhase::Publishing { .. }) {
-            *self.phase = LiveExecutionPhase::Stopped { owner: self.owner };
-        }
     }
 }
 
@@ -2321,7 +2342,7 @@ macro_rules! post_search_permits {
 post_search_permits!(OrderedReplay);
 post_search_permits!(PostconditionRun);
 
-/// A transition the gate refused, leaving its state as it was
+/// Why the gate refused a transition or stopped publication of an invalid batch
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectGateError {
     /// Every gate id a `u32` holds was handed out in this process
@@ -3292,24 +3313,41 @@ impl EffectGate {
         Ok(())
     }
 
-    /// Permits publishing the output of the run whose verdict stands, once, which ends the
-    /// check. A stopped run, or one whose verdict was revoked, publishes none
-    /// With deferred writes, [`PublishOutput::finish`] must confirm every reservation
-    pub fn publish_output(&mut self) -> Result<PublishOutput<'_>, EffectGateError> {
+    /// Publish a verdict with no deferred writes, stopping if any reservation is missing
+    pub fn publish_output(&mut self) -> Result<PublishOutput, EffectGateError> {
+        self.verify_writes::<PendingWrite>(&[])?
+            .commit(|_, _| Ok(()))
+    }
+
+    /// Validate all reservations before issuing any publication permit
+    /// An incomplete or invalid batch stops the check and leaves the caller's writes intact
+    pub fn verify_writes<'a, T: AsRef<PendingWrite>>(
+        &'a mut self,
+        writes: &'a [T],
+    ) -> Result<VerifiedWrites<'a, T>, EffectGateError> {
         let owner = self.settled_verdict()?;
-        self.live = if self.search.reserved == 0 {
-            LiveExecutionPhase::Published { owner }
-        } else {
-            LiveExecutionPhase::Publishing { owner }
-        };
-        Ok(PublishOutput {
+        self.live = LiveExecutionPhase::Publishing { owner };
+        let batch = VerifiedWrites {
             phase: &mut self.live,
-            reserved: self.search.reserved,
-            gate: self.id,
-            epoch: self.last_epoch,
-            released: 0,
             owner,
-        })
+            writes,
+        };
+        if u32::try_from(writes.len()) != Ok(self.search.reserved) {
+            return Err(EffectGateError::DeferredWritePending);
+        }
+        for (expected, write) in (1..=self.search.reserved).zip(writes) {
+            let ticket = write.as_ref();
+            if ticket.gate != self.id {
+                return Err(EffectGateError::ForeignGate);
+            }
+            if ticket.epoch != self.last_epoch {
+                return Err(EffectGateError::StaleAuthority);
+            }
+            if ticket.sequence != expected {
+                return Err(EffectGateError::WriteOutOfOrder);
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -3617,24 +3655,60 @@ mod tests {
     }
 
     #[test]
-    fn missing_the_last_write_or_abandoning_publication_stops_the_check() {
-        for close in [false, true] {
+    fn invalid_batches_stop_before_any_print_or_file_write() {
+        use self::effect_io::{DeferredWrite, WriteMode};
+        use std::{env, process};
+
+        fn staged() -> (EffectGate, Vec<PendingWrite>) {
             let mut live = gate(AfterSearch::Nothing);
             let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
-            let first = search.reserve_write(&mut live).unwrap();
-            let _ = search.reserve_write(&mut live).unwrap();
+            let _line = live.authorize_print(&search).unwrap();
+            let tickets = (0..3)
+                .map(|_| search.reserve_write(&mut live).unwrap())
+                .collect();
             live.finish(
                 search.into_authority(),
                 RunEnding::Verdict(Finalizers::Skip),
             )
             .unwrap();
-            let mut output = live.publish_output().unwrap();
-            let _permit = output.authorize_write(first).unwrap();
-            if close {
-                assert_eq!(output.finish(), Err(EffectGateError::DeferredWritePending));
-            } else {
-                drop(output);
+            (live, tickets)
+        }
+
+        let path = env::temp_dir().join(std::format!("warpspec-incomplete-{}", process::id()));
+        for expected in [
+            EffectGateError::DeferredWritePending,
+            EffectGateError::WriteOutOfOrder,
+            EffectGateError::ForeignGate,
+            EffectGateError::StaleAuthority,
+        ] {
+            let (mut live, mut tickets) = staged();
+            match expected {
+                EffectGateError::DeferredWritePending => {
+                    tickets.pop();
+                }
+                EffectGateError::WriteOutOfOrder => tickets.swap(1, 2),
+                EffectGateError::ForeignGate => tickets[2] = staged().1.pop().unwrap(),
+                EffectGateError::StaleAuthority => tickets[2].epoch = 0,
+                _ => unreachable!(),
             }
+            let writes: Vec<_> = tickets
+                .into_iter()
+                .map(|ticket| {
+                    DeferredWrite::new(ticket, path.clone(), b"early".to_vec(), WriteMode::Append)
+                })
+                .collect();
+            let mut printed = Vec::new();
+            let result = DeferredWrite::commit(&mut live, &writes).map(|mut output| {
+                let _permit = output.authorize_print();
+                printed.push("search");
+            });
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.get_ref().unwrap().downcast_ref::<EffectGateError>(),
+                Some(&expected)
+            );
+            assert!(!path.exists());
+            assert!(printed.is_empty());
             assert_eq!(
                 live.live(),
                 LiveExecutionPhase::Stopped {
@@ -3643,26 +3717,65 @@ mod tests {
             );
             assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
         }
+
+        let (mut live, _) = staged();
+        assert_eq!(
+            live.publish_output(),
+            Err(EffectGateError::DeferredWritePending)
+        );
+        let (mut live, tickets) = staged();
+        drop(live.verify_writes(&tickets).unwrap());
+        assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
     }
 
     #[test]
-    fn a_foreign_publisher_returns_the_search_write_to_its_owner() {
+    fn a_write_error_stops_the_batch_without_releasing_prints() {
         let mut live = gate(AfterSearch::Nothing);
         let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
-        let ticket = search.reserve_write(&mut live).unwrap();
-        assert_eq!(live.search().world_effects().get(), 1);
-        let ending = RunEnding::Verdict(Finalizers::Skip);
-        live.finish(search.into_authority(), ending).unwrap();
-        let (mut other, owner) = committed(FirstOwner::Compiled, AfterSearch::Nothing);
-        other.finish(owner, ending).unwrap();
-        let mut foreign = other.publish_output().unwrap();
-        let Err(refused) = foreign.authorize_write(ticket) else {
-            panic!("a foreign check cannot publish the search write")
+        let tickets = [
+            search.reserve_write(&mut live).unwrap(),
+            search.reserve_write(&mut live).unwrap(),
+        ];
+        live.finish(
+            search.into_authority(),
+            RunEnding::Verdict(Finalizers::Skip),
+        )
+        .unwrap();
+        let mut attempts = Vec::new();
+        let result = live.verify_writes(&tickets).unwrap().commit(|_, ticket| {
+            attempts.push(ticket.sequence);
+            Err("write failed")
+        });
+        assert_eq!(result, Err("write failed"));
+        assert_eq!(attempts, [1]);
+        assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
+    }
+
+    #[test]
+    fn a_foreign_publisher_leaves_the_batch_with_its_owner() {
+        let stage = || {
+            let mut live = gate(AfterSearch::Nothing);
+            let search = fresh_startup(&mut live).commit_startup(&mut live).unwrap();
+            let ticket = search.reserve_write(&mut live).unwrap();
+            live.finish(
+                search.into_authority(),
+                RunEnding::Verdict(Finalizers::Skip),
+            )
+            .unwrap();
+            (live, [ticket])
         };
-        assert_eq!(refused.error, EffectGateError::ForeignGate);
-        let mut output = live.publish_output().unwrap();
-        let _permit = output.authorize_write(refused.kept).unwrap();
-        output.finish().unwrap();
+        let (mut live, tickets) = stage();
+        let (mut other, _) = stage();
+        assert_eq!(
+            other.verify_writes(&tickets).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        let output = live
+            .verify_writes(&tickets)
+            .unwrap()
+            .commit(|_, _| Ok::<_, ()>(()))
+            .unwrap();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
     }
 
     #[test]
@@ -3700,20 +3813,18 @@ mod tests {
         ));
         live.finish_postcondition(post).unwrap();
         assert_eq!(live.search().world_effects().get(), 3);
-        let mut output = live.publish_output().unwrap();
-        let stale = PendingWrite { epoch: 0, ..first };
-        let Err(stale) = output.authorize_write(stale) else {
-            panic!("accepted a stale epoch")
-        };
-        assert_eq!(stale.error, EffectGateError::StaleAuthority);
-        let Err(early) = output.authorize_write(third) else {
-            panic!("accepted a later write")
-        };
-        assert_eq!(early.error, EffectGateError::WriteOutOfOrder);
-        let _first = output.authorize_write(first).unwrap();
-        let _second = output.authorize_write(second).unwrap();
-        let _third = output.authorize_write(early.kept).unwrap();
-        output.finish().unwrap();
+        let tickets = [first, second, third];
+        let mut released = Vec::new();
+        let output = live
+            .verify_writes(&tickets)
+            .unwrap()
+            .commit(|_, ticket| {
+                released.push(ticket.sequence);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(released, [1, 2, 3]);
+        assert_eq!(output.owner(), LiveOwner::Compiled);
         assert_eq!(
             live.live(),
             LiveExecutionPhase::Published {
@@ -3725,7 +3836,7 @@ mod tests {
     #[test]
     fn a_postcondition_reservation_blocks_later_effects_before_directory_creation() {
         use self::effect_io::{DeferredWrite, WriteMode};
-        use std::{env, fs, process};
+        use std::{env, process};
 
         let (mut live, owner) = committed(FirstOwner::Compiled, AfterSearch::Reevaluates);
         live.finish(owner, RunEnding::Verdict(Finalizers::Follow))
@@ -3750,21 +3861,12 @@ mod tests {
         )
         .create_parents(true);
         live.finish_postcondition(post).unwrap();
-        let mut output = live.publish_output().unwrap();
-        assert!(later.commit(&mut output).is_err());
+        let first = DeferredWrite::new(first, path, b"first".to_vec(), WriteMode::Replace)
+            .create_parents(true);
+        let writes = [later, first];
+        assert!(DeferredWrite::commit(&mut live, &writes).is_err());
         assert!(!dir.exists());
-        effect_io::write_with_options(
-            output.authorize_write(first).unwrap(),
-            &path,
-            b"first",
-            WriteMode::Replace,
-            true,
-        )
-        .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"first");
-        assert_eq!(output.finish(), Err(EffectGateError::DeferredWritePending));
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
+        assert_eq!(live.publish_output(), Err(EffectGateError::RunStopped));
     }
 
     #[test]
@@ -3814,14 +3916,11 @@ mod tests {
         revoked.revoke_verdict().unwrap();
         assert_eq!(revoked.publish_output(), Err(EffectGateError::RunStopped));
         let (mut live, first, last) = stage();
-        let mut output = live.publish_output().unwrap();
-        assert!(old_first.commit(&mut output).is_err());
-        assert!(old_last.commit(&mut output).is_err());
+        let (mut other, _, _) = stage();
+        assert!(DeferredWrite::commit(&mut other, &[old_first, old_last]).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"original");
-        first.commit(&mut output).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"trace");
-        last.commit(&mut output).unwrap();
-        output.finish().unwrap();
+        let output = DeferredWrite::commit(&mut live, &[first, last]).unwrap();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
         assert_eq!(fs::read(&path).unwrap(), b"trace post");
         fs::remove_file(path).unwrap();
     }
@@ -3850,11 +3949,13 @@ mod tests {
         assert_eq!(live.search().world_effects().get(), 2);
         assert_eq!(live.search().prints().get(), 1);
         assert_eq!(live.search().clock_reads().get(), 1);
-        let mut output = live.publish_output().unwrap();
-        let _write: WorldWritePermit<'_> = output.authorize_write(pending).unwrap();
+        let mut output = live
+            .verify_writes(&[pending])
+            .unwrap()
+            .commit(|_, _| Ok::<_, ()>(()))
+            .unwrap();
         let _print: PrintPermit<'_, PublishOutput> = output.authorize_print();
         assert_eq!(output.owner(), LiveOwner::Compiled);
-        output.finish().unwrap();
         assert_eq!(
             live.live(),
             LiveExecutionPhase::Published {
@@ -4262,7 +4363,7 @@ mod tests {
         assert_eq!(gate.ordered_replay(), Err(diverges));
         assert_eq!(gate.run_postcondition(), Err(diverges));
         // the verdict and its output stand
-        gate.publish_output().unwrap().finish().unwrap();
+        let _output = gate.publish_output().unwrap();
     }
 
     #[test]
@@ -4693,7 +4794,7 @@ mod tests {
             gate.run_postcondition(),
             Err(EffectGateError::FinalizersSkipped)
         );
-        gate.publish_output().unwrap().finish().unwrap();
+        let _output = gate.publish_output().unwrap();
     }
 
     #[test]
@@ -4741,7 +4842,7 @@ mod tests {
             gate.run_postcondition(),
             Err(EffectGateError::NothingReevaluates)
         );
-        gate.publish_output().unwrap().finish().unwrap();
+        let _output = gate.publish_output().unwrap();
 
         // a failed ASSUME has no trace to replay
         let mut gate = self::gate(AfterSearch::Reevaluates);
@@ -4821,7 +4922,7 @@ mod tests {
             gate.run_postcondition(),
             Err(EffectGateError::FinalizersSkipped)
         );
-        gate.publish_output().unwrap().finish().unwrap();
+        let _output = gate.publish_output().unwrap();
     }
 
     #[test]
@@ -4986,7 +5087,7 @@ mod tests {
         let (mut gate, auth) = committed(FirstOwner::Compiled, AfterSearch::Nothing);
         gate.finish(auth, RunEnding::Verdict(Finalizers::Skip))
             .unwrap();
-        gate.publish_output().unwrap().finish().unwrap();
+        let _output = gate.publish_output().unwrap();
         assert_eq!(gate.revoke_verdict(), Err(EffectGateError::OutputPublished));
     }
 
@@ -5645,13 +5746,18 @@ mod tests {
                     ok
                 }
                 Op::Publish => {
-                    let Ok(mut output) = gate.publish_output() else {
+                    let Ok(batch) = gate.verify_writes(&self.pending) else {
                         return false;
                     };
-                    for ticket in self.pending.drain(..) {
-                        let _permit = output.authorize_write(ticket).unwrap();
-                    }
-                    output.finish().unwrap();
+                    let mut released = 0;
+                    let _output = batch
+                        .commit(|_, _| {
+                            released += 1;
+                            Ok::<_, ()>(())
+                        })
+                        .unwrap();
+                    assert_eq!(released, self.pending.len());
+                    self.pending.clear();
                     assert!(matches!(gate.live(), LiveExecutionPhase::Published { .. }));
                     assert!(self.verdict, "output published with no standing verdict");
                     assert!(self.replay.is_none(), "output published during the replay");
