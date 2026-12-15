@@ -14,7 +14,9 @@ use warpspec_abi::check_order::{
     CheckMode, ContinueExitPolicy, DoNextError, ReplayCheck, ReplayOutcome, ViolatedCheck,
     later_invariant_error_exit, replay_exit,
 };
-use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
+use warpspec_abi::wire::{
+    self, CutoffPlacement, FailureKind, Fault, Invariant, RunnerStatus, RunnerSummary,
+};
 pub use warpspec_trace::gen_meta::TemporalFailure;
 use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta, Site, SiteKind};
 
@@ -583,37 +585,22 @@ impl InvariantReplay {
     }
 
     /// Parses the runner's `replay` record, which a run that never replayed lacks
-    fn of_runner(v: Option<&Value>) -> Result<Self, Stop> {
-        let Some(v) = v else {
-            return Ok(Self::unreplayed());
-        };
-        let unparsed = || Err(protocol_error("invalid replay record"));
-        if v.get("kind").is_some() && v["outcome"] != "raised"
-            || v.get("check").is_some()
-                && !matches!(v["outcome"].as_str(), Some("raised" | "violated"))
-        {
-            return unparsed();
-        }
-        Ok(match v["outcome"].as_str() {
-            Some("quiet") => Self::Quiet,
-            Some("skipped") => Self::Skipped,
-            Some("violated") => match v["check"].as_str().and_then(ViolatedCheck::from_wire) {
-                Some(check) => Self::Violated(check),
-                None => return unparsed(),
-            },
-            Some("raised") => {
-                let Some(check) = v["check"].as_str().and_then(ReplayCheck::from_wire) else {
-                    return unparsed();
-                };
-                let kind = v["kind"].as_str().and_then(RaisedKind::from_wire);
-                if (!v["kind"].is_null() && kind.is_none())
-                    || (!v["state"].is_null() && !v["state"].is_object())
-                    || (!v["name"].is_null() && !v["name"].is_string())
-                {
-                    return unparsed();
-                }
-                let state = v.get("state").filter(|s| s.is_object());
-                match (kind, v["name"].as_str(), state) {
+    fn of_runner(v: Option<&wire::Replay>) -> Self {
+        use wire::Replay;
+        match v {
+            None => Self::unreplayed(),
+            Some(Replay::Quiet {}) => Self::Quiet,
+            Some(Replay::Skipped {}) => Self::Skipped,
+            Some(Replay::Violated { check }) => Self::Violated(*check),
+            Some(Replay::Unknown { why }) => Self::Unknown(why.as_str().to_owned()),
+            Some(Replay::Raised {
+                check,
+                kind,
+                name,
+                state,
+            }) => {
+                let check = *check;
+                match (*kind,name.as_deref(),state) {
                     (Some(kind), _, _) => Self::Raised { check, kind },
                     (None, Some(name), Some(state))
                         if matches!(
@@ -624,7 +611,7 @@ impl InvariantReplay {
                         Self::Unclassified {
                             check,
                             invariant: name.to_string(),
-                            state: Box::new(state.clone()),
+                            state: Box::new(Value::Object(state.clone())),
                         }
                     }
                     _ => Self::Unclassed {
@@ -634,9 +621,7 @@ impl InvariantReplay {
                     },
                 }
             }
-            Some("unknown") => Self::Unknown(required_name(v, "why")?),
-            _ => return unparsed(),
-        })
+        }
     }
 
     /// What it met, with the class of an error where the run or the generator told it
@@ -798,54 +783,6 @@ pub enum Raised {
 }
 
 impl Raised {
-    /// The runner's name for it
-    fn parse(name: &str) -> Option<Self> {
-        RaisedKind::from_wire(name).map(Self::of_kind)
-    }
-
-    /// Parses a required `raised` string field on `obj`, returning a runner stop on missing,
-    /// non-string, or unrecognized values
-    fn required_field(obj: &Value, context: &str) -> Result<Self, Stop> {
-        let Some(field) = obj.get("raised") else {
-            return Err(Stop::new(
-                StopKind::Runner,
-                format!("{context} missing required `raised` field: {obj}"),
-            ));
-        };
-        let Some(name) = field.as_str() else {
-            return Err(Stop::new(
-                StopKind::Runner,
-                format!("{context} has non-string `raised` field: {obj}"),
-            ));
-        };
-        Self::parse(name).ok_or_else(|| {
-            Stop::new(
-                StopKind::Runner,
-                format!("{context} has unrecognized `raised` value `{name}`: {obj}"),
-            )
-        })
-    }
-
-    /// Parses an optional `raised` string field on `obj`: absent yields `Ok(None)`, whereas a
-    /// present non-string or unrecognized value returns a runner stop
-    fn optional_field(obj: &Value, context: &str) -> Result<Option<Self>, Stop> {
-        let Some(field) = obj.get("raised") else {
-            return Ok(None);
-        };
-        let Some(name) = field.as_str() else {
-            return Err(Stop::new(
-                StopKind::Runner,
-                format!("{context} has non-string `raised` field: {obj}"),
-            ));
-        };
-        Self::parse(name).map(Some).ok_or_else(|| {
-            Stop::new(
-                StopKind::Runner,
-                format!("{context} has unrecognized `raised` value `{name}`: {obj}"),
-            )
-        })
-    }
-
     /// The error of class `kind`, as the ABI's check order names it
     pub fn of_kind(kind: RaisedKind) -> Self {
         match kind {
@@ -912,17 +849,6 @@ impl TraceRebuild {
     /// Whether warpspec cannot tell what TLC meets, so the check stops with no verdict
     pub fn unknown(self) -> bool {
         matches!(self, Self::Unknown)
-    }
-}
-
-impl TraceRebuild {
-    /// Parses the runner's `trace_rebuild` JSON string
-    fn parse(name: &str) -> Option<Self> {
-        match name {
-            "too_many_next_states" => Some(Self::TooManyNextStates),
-            "unknown" => Some(Self::Unknown),
-            other => Raised::parse(other).map(Self::Raised),
-        }
     }
 }
 
@@ -1195,16 +1121,6 @@ pub enum TraceGap {
 }
 
 impl TraceGap {
-    /// The gap from a failure the runner reported: its `trace_error` message, and whether it
-    /// marked the trace one it cannot print (`trace_unprintable`)
-    fn of(v: &Value) -> Option<Self> {
-        let message = v.get("trace_error")?.as_str()?.to_string();
-        Some(match v.get("trace_unprintable") {
-            Some(Value::Bool(true)) => Self::Unprintable(message),
-            _ => Self::Failed(message),
-        })
-    }
-
     /// Why there is no trace, as the runner said
     pub fn message(&self) -> &str {
         match self {
@@ -1229,18 +1145,6 @@ pub enum Placed {
     Stop(BfsTotals),
     /// A failure TLC never reaches, as it stops first
     After,
-}
-
-impl Placed {
-    /// The runner's `tlc_cutoff` and `stopped_bfs` fields of a failure
-    fn of(v: &Value) -> Option<Self> {
-        match v.get("tlc_cutoff")?.as_str()? {
-            "before" => Some(Self::Before),
-            "stop" => v.get("stopped_bfs").and_then(BfsTotals::of).map(Self::Stop),
-            "after" => Some(Self::After),
-            _ => None,
-        }
-    }
 }
 
 impl Found {
@@ -1491,6 +1395,7 @@ impl Violations {
             if let Some(why) = self.unordered_invariants() {
                 return Settled::Stopped(Box::new(StoppedAt {
                     verdict: Stop::new(StopKind::Runner, why)
+                        .classified(wire::StopDisposition::Unsettled)
                         .with_hint(CONTINUE_PLACE_HINT)
                         .into(),
                     trace: None,
@@ -1509,6 +1414,7 @@ impl Violations {
                 });
             return Settled::Stopped(Box::new(StoppedAt {
                 verdict: Stop::new(StopKind::Runner, why)
+                    .classified(wire::StopDisposition::Unsettled)
                     .with_hint(CONTINUE_PLACE_HINT)
                     .into(),
                 trace: None,
@@ -1555,6 +1461,7 @@ impl Violations {
 /// Why a check stopped without a verdict
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stop {
+    pub disposition: Option<wire::StopDisposition>,
     pub kind: StopKind,
     pub message: String,
     pub hint: Option<String>,
@@ -1620,10 +1527,31 @@ impl StopKind {
 impl Stop {
     pub fn new(kind: StopKind, message: impl Into<String>) -> Self {
         Self {
+            disposition: (kind == StopKind::Unsettled).then_some(wire::StopDisposition::Unsettled),
             kind,
             message: message.into(),
             hint: None,
         }
+    }
+
+    /// A model feature this check cannot support
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(StopKind::Generation, message).classified(wire::StopDisposition::Unsupported)
+    }
+
+    /// The generator cannot establish TLC's exit code
+    pub fn unsettled_generation(message: impl Into<String>) -> Self {
+        Self::new(StopKind::Generation, message).classified(wire::StopDisposition::Unsettled)
+    }
+
+    /// Generation failed outside the model, for example while reading metadata
+    pub fn generation_fault(message: impl Into<String>) -> Self {
+        Self::new(StopKind::Generation, message).classified(wire::StopDisposition::Fault)
+    }
+
+    pub fn classified(mut self, reason: wire::StopDisposition) -> Self {
+        self.disposition = Some(reason);
+        self
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
@@ -1715,6 +1643,7 @@ impl Verdict {
                     StopKind::Runner,
                     format!("cannot give the code TLC's -continue exits with: {why}"),
                 )
+                .classified(wire::StopDisposition::Unsettled)
                 .with_hint("check this spec with WARPSPEC_CPU_BACKEND=interp, or with TLC")
                 .into();
             }
@@ -1980,6 +1909,11 @@ pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> 
                 failure: failure.clone(),
             });
         }
+        Some(GenFailure::InitEncoding(m)) => {
+            return Stop::new(StopKind::Generation, m)
+                .classified(wire::StopDisposition::InitEncoding)
+                .into();
+        }
         Some(GenFailure::DrawReplay(m) | GenFailure::Other(m)) => m.clone(),
         None => {
             let tail = EyreReport::parse(&String::from_utf8_lossy(stderr)).message();
@@ -1996,7 +1930,13 @@ pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> 
         Some(GenHint::SkipLiveness) => Some("rerun with --skip-liveness to check safety only"),
         None => None,
     };
-    let stop = Stop::new(StopKind::Generation, msg);
+    let stop = Stop::new(StopKind::Generation, msg).classified(
+        if meta.finished && meta.failure.is_some() {
+            wire::StopDisposition::Unsupported
+        } else {
+            wire::StopDisposition::Fault
+        },
+    );
     Verdict::Stopped(match hint {
         Some(h) => stop.with_hint(h),
         None => stop,
@@ -2062,17 +2002,6 @@ pub enum StopTotals {
 }
 
 impl StopTotals {
-    /// The runner's `stopped_bfs` object, or its `stopped_bfs_unknown` reason
-    fn of(v: &Value) -> Option<Self> {
-        match v.get("stopped_bfs_unknown").and_then(Value::as_str) {
-            Some(why) => Some(Self::Unknown(why.to_string())),
-            None => v
-                .get("stopped_bfs")
-                .and_then(BfsTotals::of)
-                .map(Self::Compiled),
-        }
-    }
-
     /// The totals, when warpspec knows them, whichever tier counted them
     pub fn exact(&self) -> Option<BfsTotals> {
         match self {
@@ -2218,31 +2147,18 @@ impl BfsTotals {
     }
 }
 
-impl BfsTotals {
-    /// The runner's `stopped_bfs` object
-    fn of(v: &Value) -> Option<Self> {
-        let init = match (v.get("init"), v.get("init_generated")) {
-            (None | Some(Value::Null), None | Some(Value::Null)) => None,
-            (None, Some(_)) => return None,
-            (Some(n), generated) => {
-                let distinct = n.as_u64()?;
-                Some(InitTotals {
-                    distinct,
-                    generated: match generated {
-                        None => distinct,
-                        Some(g) => g.as_u64()?,
-                    },
-                })
-            }
-        };
-        let u = |k: &str| v.get(k).and_then(Value::as_u64);
-        Some(Self {
-            depth: u("depth")?,
-            generated: u("generated")?,
-            distinct: u("distinct")?,
-            queue: u("queue")?,
-            init,
-        })
+impl From<&wire::StoppedBfs> for BfsTotals {
+    fn from(v: &wire::StoppedBfs) -> Self {
+        Self {
+            depth: v.depth,
+            generated: v.generated,
+            distinct: v.distinct,
+            queue: v.queue,
+            init: v.init.map(|distinct| InitTotals {
+                distinct,
+                generated: v.init_generated.unwrap_or(distinct),
+            }),
+        }
     }
 }
 
@@ -2280,390 +2196,17 @@ const _: () = {
 /// Classifies a typed `runner_stop` JSON record emitted by `warpspec-host` using
 /// `warpspec-abi`'s [`warpspec_abi::StopReason`] without inspecting stderr.
 /// Returns `(verdict, level_overflow)`.
-fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
-    use warpspec_abi::{
-        CapacityKind, CheckerCauseKind, ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL,
-        ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, InvFailureKind, RaisedOn, StopReason,
-    };
-
-    let Some(kind) = stop
-        .get("kind")
-        .and_then(Value::as_str)
-        .and_then(StopReason::from_wire)
-    else {
-        return (
-            Stop::new(
-                StopKind::Runner,
-                format!("unrecognized runner_stop: {stop}"),
-            )
-            .into(),
-            false,
-        );
-    };
-    let msg = || {
-        stop.get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("runner stopped")
-            .to_string()
-    };
-    let declared_level_overflow = match stop.get("level_overflow") {
-        None => None,
-        Some(v) => match v.as_bool() {
-            Some(b) => Some(b),
-            None => {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop non-boolean level_overflow: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            }
-        },
-    };
-
-    const KNOWN_ERRORS: u64 = ERR_INVARIANT
-        | ERR_FRONTIER_FULL
-        | ERR_ENCODING
-        | ERR_TABLE_FULL
-        | ERR_DEADLOCK
-        | ERR_SET_FULL;
-
-    match kind {
-        StopReason::CheckerStop => {
-            let Some(other_errors) = stop.get("other_errors").and_then(Value::as_u64) else {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop checker_stop missing other_errors: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            };
-            if other_errors & !KNOWN_ERRORS != 0 {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop checker_stop unknown other_errors bits: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            }
-            let level_overflow = (other_errors & ERR_ENCODING) != 0;
-            if declared_level_overflow.is_some_and(|b| b != level_overflow) {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop checker_stop level_overflow disagrees with other_errors: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            }
-            let Some(cause) = stop.get("cause") else {
-                return (
-                    Stop::new(StopKind::Runner, "runner_stop checker_stop missing cause").into(),
-                    level_overflow,
-                );
-            };
-            let Some(cause_kind) = cause
-                .get("kind")
-                .and_then(Value::as_str)
-                .and_then(CheckerCauseKind::from_wire)
-            else {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("invalid checker_stop cause: {cause}"),
-                    )
-                    .into(),
-                    level_overflow,
-                );
-            };
-            let allowed_other = (KNOWN_ERRORS & !warpspec_abi::SPEC_ERRORS)
-                | if cause_kind == CheckerCauseKind::Invariant {
-                    ERR_ENCODING
-                } else {
-                    0
-                };
-            if other_errors & !allowed_other != 0 {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop checker_stop contradictory other_errors for {cause_kind:?}: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            }
-            let verdict = match cause_kind {
-                CheckerCauseKind::Deadlock => Verdict::Deadlock,
-                CheckerCauseKind::EncodingOverflow => next_failure(raw),
-                CheckerCauseKind::Invariant => {
-                    let Some(name) = cause
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                    else {
-                        return (
-                            Stop::new(
-                                StopKind::Runner,
-                                format!("runner_stop invariant missing name: {cause}"),
-                            )
-                            .into(),
-                            level_overflow,
-                        );
-                    };
-                    match cause
-                        .get("invariant_kind")
-                        .and_then(Value::as_str)
-                        .and_then(InvFailureKind::from_wire)
-                    {
-                        Some(InvFailureKind::Violated) => Verdict::Violated { property: name },
-                        Some(InvFailureKind::Overflow) => {
-                            Verdict::EncodingLimit(OverflowSite::Invariant(name))
-                        }
-                        Some(InvFailureKind::EvalError) => {
-                            let Some(raised_on) = cause
-                                .get("raised_on")
-                                .and_then(Value::as_str)
-                                .and_then(RaisedOn::from_wire)
-                            else {
-                                return (
-                                    Stop::new(
-                                        StopKind::Runner,
-                                        format!("runner_stop invariant invalid raised_on: {cause}"),
-                                    )
-                                    .into(),
-                                    level_overflow,
-                                );
-                            };
-                            match raised_on {
-                                RaisedOn::Initial => Verdict::Error(EvalError::InitInvariant(name)),
-                                RaisedOn::Pruned => match keep_call_stack_of(raw) {
-                                    Ok(keep_call_stack) => {
-                                        Verdict::Error(EvalError::PrunedInvariant {
-                                            name,
-                                            cause: PrunedCause::Eval,
-                                            keep_call_stack,
-                                        })
-                                    }
-                                    Err(stop) => stop.into(),
-                                },
-                                RaisedOn::Kept | RaisedOn::Unknown => match keep_call_stack_of(raw)
-                                {
-                                    Ok(KeepCallStack::Cleared) => {
-                                        Verdict::Error(EvalError::Invariant {
-                                            name,
-                                            replay: InvariantReplay::Skipped,
-                                        })
-                                    }
-                                    Ok(KeepCallStack::Kept) => match InvariantReplay::of_runner(
-                                        raw.and_then(|r| r.get("replay")),
-                                    ) {
-                                        Ok(replay) => {
-                                            Verdict::Error(EvalError::Invariant { name, replay })
-                                        }
-                                        Err(stop) => stop.into(),
-                                    },
-                                    Err(stop) => stop.into(),
-                                },
-                            }
-                        }
-                        None => Stop::new(
-                            StopKind::Runner,
-                            format!("invalid invariant cause: {cause}"),
-                        )
-                        .into(),
-                    }
-                }
-            };
-            (verdict, level_overflow)
-        }
-        StopReason::CheckerBits => {
-            let Some(err) = stop.get("errors").and_then(Value::as_u64) else {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop checker_bits missing errors: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            };
-            if err & !KNOWN_ERRORS != 0 {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop checker_bits unknown error bits: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            }
-            let level_overflow = (err & ERR_ENCODING) != 0;
-            if declared_level_overflow.is_some_and(|b| b != level_overflow) {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!(
-                            "runner_stop checker_bits level_overflow disagrees with errors: {stop}"
-                        ),
-                    )
-                    .into(),
-                    false,
-                );
-            }
-            let cap_full = err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL | ERR_SET_FULL) != 0;
-            let capacity_stop = || {
-                if err & ERR_FRONTIER_FULL != 0 {
-                    Stop::new(StopKind::Capacity, "frontier full")
-                        .with_hint(FRONTIER_HINT)
-                        .into()
-                } else if err & ERR_TABLE_FULL != 0 {
-                    Stop::new(StopKind::Capacity, "table full")
-                        .with_hint(TABLE_FULL_HINT)
-                        .into()
-                } else {
-                    Stop::new(StopKind::Capacity, "compact set full")
-                        .with_hint(TABLE_FULL_HINT)
-                        .into()
-                }
-            };
-            let verdict = if cap_full && (err & (ERR_DEADLOCK | ERR_ENCODING) != 0) {
-                capacity_stop()
-            } else if err & ERR_DEADLOCK != 0 {
-                Verdict::Deadlock
-            } else if err & ERR_INVARIANT != 0 {
-                match stop
-                    .get("invariant")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(inv) => Verdict::Violated {
-                        property: inv.to_string(),
-                    },
-                    None => Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop checker_bits invariant missing name: {stop}"),
-                    )
-                    .into(),
-                }
-            } else if err & ERR_ENCODING != 0 {
-                next_failure(raw)
-            } else if cap_full {
-                capacity_stop()
-            } else {
-                Stop::new(StopKind::Runner, msg()).into()
-            };
-            (verdict, level_overflow)
-        }
-        StopReason::InitViewError => (Verdict::Error(EvalError::InitView), false),
-        StopReason::InitEvalError => match stop
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            Some(m) => (Verdict::Error(EvalError::Init(m.to_string())), false),
-            None => (
-                Stop::new(
-                    StopKind::Runner,
-                    format!("runner_stop init_eval_error missing message: {stop}"),
-                )
-                .into(),
-                false,
-            ),
-        },
-        StopReason::LivenessAtomError => {
-            let Some(atom) = stop
-                .get("atom")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            else {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop liveness_atom_error missing atom: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            };
-            let Some(initial) = stop.get("initial").and_then(Value::as_bool) else {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop liveness_atom_error missing initial: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            };
-            let verdict = if initial {
-                Verdict::Error(EvalError::InitAtom(atom))
-            } else {
-                Verdict::Error(EvalError::LivenessAtom { atom, raised: None })
-            };
-            (verdict, false)
-        }
-        StopReason::LivenessAtomOverflow => {
-            let Some(atom) = stop
-                .get("atom")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            else {
-                return (
-                    Stop::new(
-                        StopKind::Runner,
-                        format!("runner_stop liveness_atom_overflow missing atom: {stop}"),
-                    )
-                    .into(),
-                    false,
-                );
-            };
-            (
-                Verdict::EncodingLimit(OverflowSite::LivenessAtom(atom)),
-                false,
-            )
-        }
-        StopReason::RecountLimit => (Stop::new(StopKind::RecountLimit, msg()).into(), false),
-        StopReason::Capacity(cap) => {
-            let hint = match cap {
-                CapacityKind::TableFull => TABLE_FULL_HINT,
-                CapacityKind::CompactSetFull => "raise --compact",
-                CapacityKind::FrontierFull
-                | CapacityKind::FrontierOverflow
-                | CapacityKind::CandidateOverflow => FRONTIER_HINT,
-            };
-            (
-                Stop::new(StopKind::Capacity, msg()).with_hint(hint).into(),
-                false,
-            )
-        }
-        StopReason::Usage => {
-            let s = Stop::new(StopKind::Usage, msg());
-            let s = match stop.get("hint").and_then(Value::as_str) {
-                Some(h) => s.with_hint(h),
-                None => s,
-            };
-            (s.into(), false)
-        }
-        StopReason::NeedSkipLiveness => (
-            Stop::new(StopKind::Runner, msg())
-                .with_hint("rerun with --skip-liveness to check safety only")
-                .into(),
-            false,
-        ),
-        StopReason::Unsettled => (Stop::new(StopKind::Unsettled, msg()).into(), false),
-        // the generated model cannot settle this check, so auto can run the interpreter
-        StopReason::TraceRecovery => (Stop::new(StopKind::Generation, msg()).into(), false),
-        StopReason::RunnerError => (Stop::new(StopKind::Runner, msg()).into(), false),
+fn successor(fault: Fault, action: Option<String>, keep_call_stack: KeepCallStack) -> Verdict {
+    match fault {
+        Fault::Encoding(site) => Verdict::EncodingLimit(OverflowSite::Next { action, site }),
+        Fault::Composed => Verdict::Error(EvalError::Composed { action }),
+        Fault::Incomplete => Verdict::Error(EvalError::Incomplete { action }),
+        Fault::Raised(kind, stage) => Verdict::Error(EvalError::Next {
+            action,
+            raised: Raised::of_kind(kind),
+            stage: CheckStage::of_code(stage.flag()),
+            keep_call_stack,
+        }),
     }
 }
 
@@ -2700,19 +2243,22 @@ pub fn gpu_stop_value(
     stop: &warpspec_lir::meta::Stop,
 ) -> Value {
     use warpspec_abi::{
-        CheckerCauseKind, ERR_ENCODING, ERR_INVARIANT, InvFailureKind, RaisedOn, SPEC_ERRORS,
-        StopReason,
+        CheckerCauseKind, ERR_ENCODING, ERR_INVARIANT, RaisedOn, SPEC_ERRORS, StopReason,
+        wire::{Cause, RunnerStop},
     };
     use warpspec_lir::meta::{ERR_INIT_VIEW, InvFailure};
-
+    let encode = |s: RunnerStop| serde_json::to_value(s).expect("serializable GPU stop");
     if stop.err & ERR_INIT_VIEW != 0 {
-        return serde_json::json!({ "kind": StopReason::InitViewError.as_wire() });
+        return encode(RunnerStop::new(StopReason::InitViewError));
     }
     let inv = if stop.err & ERR_INVARIANT != 0 {
         let Some(inv) = meta.inv_failure(stop.inv) else {
-            return serde_json::json!({
-                "kind": StopReason::RunnerError.as_wire(),
-                "message": format!("undecodable GPU invariant failure code {:#x}", stop.inv),
+            return encode(RunnerStop {
+                message: Some(format!(
+                    "undecodable GPU invariant failure code {:#x}",
+                    stop.inv
+                )),
+                ..RunnerStop::new(StopReason::RunnerError)
             });
         };
         Some(inv)
@@ -2721,94 +2267,78 @@ pub fn gpu_stop_value(
     };
     let capacity = stop.err & !SPEC_ERRORS;
     if gpu_capacity_invalidates_verdict(meta, stop) {
-        return serde_json::json!({
-            "kind": StopReason::CheckerBits.as_wire(),
-            "errors": capacity,
-            "level_overflow": false,
-        });
+        return encode(RunnerStop::bits(capacity));
     }
     if warpspec_abi::check_order::level_cause(stop.err) == Some(CheckerCauseKind::Deadlock) {
-        return serde_json::json!({
-            "kind": StopReason::CheckerStop.as_wire(),
-            "cause": { "kind": CheckerCauseKind::Deadlock.as_wire() },
-            "other_errors": capacity,
-            "level_overflow": false,
-        });
+        return encode(RunnerStop::checker(Cause::Deadlock, capacity));
     }
     if let Some(inv) = inv {
-        let level_overflow = (stop.err & ERR_ENCODING) != 0;
-        let other_errors = capacity | (stop.err & ERR_ENCODING);
-        let cause = match inv {
-            InvFailure::Violated(name) => serde_json::json!({
-                "kind": CheckerCauseKind::Invariant.as_wire(),
-                "invariant_kind": InvFailureKind::Violated.as_wire(),
-                "name": name,
-            }),
-            InvFailure::EvalError(name) => serde_json::json!({
-                "kind": CheckerCauseKind::Invariant.as_wire(),
-                "invariant_kind": InvFailureKind::EvalError.as_wire(),
-                "name": name,
-                "raised_on": if stop.init.is_some() {
-                    RaisedOn::Initial.as_wire()
-                } else {
-                    RaisedOn::Kept.as_wire()
-                },
-            }),
-            InvFailure::Overflow(name) => serde_json::json!({
-                "kind": CheckerCauseKind::Invariant.as_wire(),
-                "invariant_kind": InvFailureKind::Overflow.as_wire(),
-                "name": name,
-            }),
+        let failed = match inv {
+            InvFailure::Violated(n) => {
+                wire::NonEmpty::try_from(n).map(|name| Invariant::Violated { name })
+            }
+            InvFailure::Overflow(n) => {
+                wire::NonEmpty::try_from(n).map(|name| Invariant::Overflow { name })
+            }
+            InvFailure::EvalError(n) => {
+                wire::NonEmpty::try_from(n).map(|name| Invariant::EvalError {
+                    name,
+                    raised_on: if stop.init.is_some() {
+                        RaisedOn::Initial
+                    } else {
+                        RaisedOn::Kept
+                    },
+                })
+            }
         };
-        return serde_json::json!({
-            "kind": StopReason::CheckerStop.as_wire(),
-            "cause": cause,
-            "other_errors": other_errors,
-            "level_overflow": level_overflow,
-        });
+        let Ok(failed) = failed else {
+            return encode(RunnerStop {
+                message: Some("missing GPU invariant name".into()),
+                ..RunnerStop::new(StopReason::RunnerError)
+            });
+        };
+        return encode(RunnerStop::checker(
+            Cause::Invariant(failed),
+            capacity | (stop.err & ERR_ENCODING),
+        ));
     }
     if stop.err & ERR_ENCODING != 0 {
-        return serde_json::json!({
-            "kind": StopReason::CheckerStop.as_wire(),
-            "cause": { "kind": CheckerCauseKind::EncodingOverflow.as_wire() },
-            "other_errors": capacity,
-            "level_overflow": false,
-        });
+        return encode(RunnerStop::checker(Cause::EncodingOverflow, capacity));
     }
-    serde_json::json!({
-        "kind": StopReason::CheckerBits.as_wire(),
-        "errors": stop.err,
-        "level_overflow": false,
-    })
+    encode(RunnerStop::bits(stop.err))
 }
 
-/// Wraps [`gpu_stop_value`] in a standalone stdout JSON record (`{"runner_stop": ...}`).
+/// Wraps a GPU stop in a standalone record
 pub fn gpu_stop_record(
     meta: &warpspec_lir::meta::ModelMeta,
     stop: &warpspec_lir::meta::Stop,
 ) -> Value {
-    serde_json::json!({ "runner_stop": gpu_stop_value(meta, stop) })
+    serde_json::json!({"runner_stop":gpu_stop_value(meta,stop)})
 }
 
-/// Builds a standalone typed `runner_stop` JSON record for a GPU capacity stop.
+/// Builds a standalone capacity stop
 pub fn gpu_capacity_stop_record(kind: warpspec_abi::CapacityKind, message: &str) -> Value {
-    serde_json::json!({
-        "runner_stop": {
-            "kind": warpspec_abi::StopReason::Capacity(kind).as_wire(),
-            "message": message,
-        }
-    })
+    let stop = wire::RunnerStop {
+        message: Some(message.into()),
+        ..wire::RunnerStop::new(warpspec_abi::StopReason::Capacity(kind))
+    };
+    serde_json::json!({"runner_stop":stop})
 }
 
-/// Builds a standalone typed `runner_stop` JSON record for a GPU liveness atom error.
+/// Builds a standalone liveness atom error
 pub fn liveness_atom_error_record(e: &warpspec_lir::meta::AtomError) -> Value {
-    serde_json::json!({
-        "runner_stop": {
-            "kind": warpspec_abi::StopReason::LivenessAtomError.as_wire(),
-            "atom": e.atom,
-            "initial": matches!(e.phase, warpspec_lir::meta::AtomPhase::Init(_)),
-        }
-    })
+    let Ok(atom) = wire::NonEmpty::try_from(e.atom.clone()) else {
+        return serde_json::json!({"runner_stop": wire::RunnerStop {
+            message: Some("missing GPU liveness atom name".into()),
+            ..wire::RunnerStop::new(warpspec_abi::StopReason::RunnerError)
+        }});
+    };
+    let stop = wire::RunnerStop {
+        atom: Some(atom),
+        initial: Some(matches!(e.phase, warpspec_lir::meta::AtomPhase::Init(_))),
+        ..wire::RunnerStop::new(warpspec_abi::StopReason::LivenessAtomError)
+    };
+    serde_json::json!({"runner_stop":stop})
 }
 
 /// Every failure verdict a GPU search's failing level raised, decoded directly from
@@ -2880,163 +2410,164 @@ fn protocol_error(detail: &str) -> Stop {
     Stop::new(StopKind::Runner, format!("invalid runner output: {detail}"))
 }
 
-fn required_name(v: &Value, field: &str) -> Result<String, Stop> {
-    v.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| protocol_error(field))
-}
-
 impl RunnerEnding {
-    fn decode(
-        success: bool,
-        v: &Value,
-        stop: Option<&Value>,
-        stats: Option<Stats>,
-        simulation: Option<&SimRun>,
-    ) -> Result<Self, Stop> {
-        let bad = || protocol_error("inconsistent status, counts or exit");
-        let status = v
-            .get("status")
-            .map(|s| s.as_str().ok_or_else(bad))
-            .transpose()?;
-        if let Some(stop) = stop {
-            if success
-                || status.is_some()
-                || [
-                    "violations",
-                    "property",
-                    "atom",
-                    "kind",
-                    "lasso",
-                    "counterexample",
-                    "init_error",
-                    "raised",
-                ]
-                .iter()
-                .any(|k| v.get(k).is_some())
-            {
-                return Err(bad());
+    fn decode(r: &RunnerSummary, stats: Option<Stats>) -> Result<Self, Stop> {
+        use RunnerStatus as S;
+        use warpspec_abi::{
+            CapacityKind, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_TABLE_FULL, RaisedOn,
+        };
+        let totals = || stats.ok_or_else(|| protocol_error("missing totals"));
+        let stack = if r.cleared {
+            KeepCallStack::Cleared
+        } else {
+            KeepCallStack::Kept
+        };
+        let action = || r.violation.as_ref().and_then(|d| d.name.clone());
+        let msg = || {
+            r.stop
+                .as_ref()
+                .and_then(|s| s.message.clone())
+                .unwrap_or_else(|| "runner stopped".into())
+        };
+        let verdict = match &r.status {
+            S::Ok => return Ok(Self::Checked(totals()?)),
+            S::Simulated => return Ok(Self::Simulated),
+            S::Paused(dir) => return Ok(Self::Paused(totals()?, dir.as_str().into())),
+            S::Continued => {
+                return Ok(Self::Continued(
+                    totals()?,
+                    continued(r).ok_or_else(|| protocol_error("invalid failures"))?,
+                ));
             }
-            let (verdict, level_overflow) = classify_runner_stop(stop, Some(v));
-            if v.get("replay").is_some()
-                && !matches!(verdict, Verdict::Error(EvalError::Invariant { .. }))
-            {
-                return Err(bad());
+            S::PropertyViolated(k, p) => {
+                return Ok(Self::Property {
+                    kind: match k {
+                        wire::Property::Initial => "initial",
+                        wire::Property::Action => "action",
+                        wire::Property::SafetyTemporal => "safety_temporal",
+                    }
+                    .into(),
+                    property: p.as_str().into(),
+                });
             }
-            return Ok(Self::Checker {
-                verdict,
-                level_overflow,
-            });
-        }
-        if success {
-            // ordinary BFS and simulation summaries have no status tag
-            if !matches!(status, None | Some("ok"))
-                || [
-                    "violation",
-                    "trace",
-                    "property",
-                    "kind",
-                    "lasso",
-                    "counterexample",
-                    "raised",
-                    "init_error",
-                    "stopped_bfs",
-                    "stopped_bfs_unknown",
-                    "replay",
-                    "trace_rebuild",
-                    "keep_call_stack",
-                    "atom",
-                ]
-                .iter()
-                .any(|k| v.get(k).is_some())
-                || v.get("violations")
-                    .is_some_and(|a| !a.as_array().is_some_and(Vec::is_empty))
-            {
-                return Err(bad());
-            }
-            return match (stats, simulation) {
-                (Some(s), None) => Ok(Self::Checked(s)),
-                (None, Some(s)) if s.failing_trace.is_none() => Ok(Self::Simulated),
-                _ => Err(bad()),
-            };
-        }
-        if stats.is_none() && simulation.is_none()
-            || v.get("replay").is_some()
-            || v.get("trace_rebuild").is_some()
-            || (status != Some("init_atom_error") && v.get("atom").is_some())
-            || (status != Some("property_error") && v.get("keep_call_stack").is_some())
-        {
-            return Err(bad());
-        }
-        let kind = v
-            .get("kind")
-            .map(|k| k.as_str().ok_or_else(bad))
-            .transpose()?;
-        if status != Some("liveness_violated")
-            && (v.get("lasso").is_some() || v.get("counterexample").is_some())
-            || status != Some("violations")
-                && (v.get("violations").is_some() || v.get("init_error").is_some())
-            || !matches!(status, Some("property_error" | "init_atom_error"))
-                && v.get("raised").is_some()
-        {
-            return Err(bad());
-        }
-        let property = || required_name(v, "property");
-        match (status, kind) {
-            (Some("paused"), None)
-                if v.get("property").is_none() && v.get("violation").is_none() =>
-            {
-                Ok(Self::Paused(
-                    stats.ok_or_else(bad)?,
-                    required_name(&v["checkpoint"], "dir")?,
-                ))
-            }
-            (Some("violations"), None) => Ok(Self::Continued(
-                stats.ok_or_else(bad)?,
-                continued(v).ok_or_else(bad)?,
-            )),
-            (Some("liveness_violated"), Some("temporal")) => {
-                let lasso = &v["lasso"];
-                Ok(Self::Temporal {
-                    property: property()?,
+            S::Temporal(p, l) => {
+                return Ok(Self::Temporal {
+                    property: p.as_str().into(),
                     lasso: Lasso {
-                        stem: lasso["stem"].as_u64().ok_or_else(bad)?,
-                        cycle: lasso["cycle"].as_u64().ok_or_else(bad)?,
+                        stem: l.stem,
+                        cycle: l.cycle,
                     },
-                })
+                });
             }
-            (Some("safety_temporal_violated"), Some(k @ "safety_temporal"))
-            | (Some("property_violated"), Some(k @ ("initial" | "action"))) => Ok(Self::Property {
-                kind: k.to_owned(),
-                property: property()?,
-            }),
-            (Some("init_atom_error"), k) => Ok(Self::Evaluation(EvalError::InitTemporal {
-                atom: required_name(v, "atom")?,
-                reported: match k {
-                    Some("invariant") => Some(InitReported::Invariant(property()?)),
-                    Some("initial") => Some(InitReported::Property(property()?)),
-                    None if v.get("property").is_none() => None,
-                    _ => return Err(bad()),
+            S::InitAtom(a, reported, raised) => {
+                return Ok(Self::Evaluation(EvalError::InitTemporal {
+                    atom: a.as_str().into(),
+                    reported: reported.as_ref().map(|p| match p {
+                        wire::Initial::Invariant(n) => InitReported::Invariant(n.as_str().into()),
+                        wire::Initial::Property(n) => InitReported::Property(n.as_str().into()),
+                    }),
+                    raised: raised.map(Raised::of_kind),
+                }));
+            }
+            S::PropertyError(k, n, raised) => {
+                return Ok(Self::Evaluation(match k {
+                    wire::PropertyError::Atom => EvalError::LivenessAtom {
+                        atom: n.as_str().into(),
+                        raised: Some(Raised::of_kind(*raised)),
+                    },
+                    wire::PropertyError::Action => EvalError::ActionProperty {
+                        property: n.as_str().into(),
+                        raised: Raised::of_kind(*raised),
+                        keep_call_stack: stack,
+                    },
+                }));
+            }
+            S::InvariantViolation(i) => match i {
+                Invariant::Violated { name } => Verdict::Violated {
+                    property: name.as_str().into(),
                 },
-                raised: Raised::optional_field(v, "init_atom_error")?,
-            })),
-            (Some("property_error"), Some("atom")) => {
-                Ok(Self::Evaluation(EvalError::LivenessAtom {
-                    atom: property()?,
-                    raised: Some(Raised::required_field(v, "property_error")?),
-                }))
+                Invariant::Overflow { name } => {
+                    Verdict::EncodingLimit(OverflowSite::Invariant(name.as_str().into()))
+                }
+                Invariant::EvalError { name, raised_on } => {
+                    let name = name.as_str().to_owned();
+                    Verdict::Error(match raised_on {
+                        RaisedOn::Initial => EvalError::InitInvariant(name),
+                        RaisedOn::Pruned => EvalError::PrunedInvariant {
+                            name,
+                            cause: PrunedCause::Eval,
+                            keep_call_stack: stack,
+                        },
+                        RaisedOn::Kept | RaisedOn::Unknown => EvalError::Invariant {
+                            name,
+                            replay: if r.cleared {
+                                InvariantReplay::Skipped
+                            } else {
+                                InvariantReplay::of_runner(r.replay.as_ref())
+                            },
+                        },
+                    })
+                }
+            },
+            S::Deadlock => Verdict::Deadlock,
+            S::EncodingOverflow(site) => successor(Fault::Encoding(*site), action(), stack),
+            S::EvalError(fault) => successor(*fault, action(), stack),
+            S::InitError(m) => Verdict::Error(EvalError::Init(m.as_str().into())),
+            S::InitViewError => Verdict::Error(EvalError::InitView),
+            S::AtomError(n, true) => Verdict::Error(EvalError::InitAtom(n.as_str().into())),
+            S::AtomError(n, false) => Verdict::Error(EvalError::LivenessAtom {
+                atom: n.as_str().into(),
+                raised: None,
+            }),
+            S::AtomOverflow(n) => {
+                Verdict::EncodingLimit(OverflowSite::LivenessAtom(n.as_str().into()))
             }
-            (Some("property_error"), Some("action")) => {
-                Ok(Self::Evaluation(EvalError::ActionProperty {
-                    property: property()?,
-                    raised: Raised::required_field(v, "property_error")?,
-                    keep_call_stack: keep_call_stack_of(Some(v))?,
-                }))
+            S::TableFull(bits) => {
+                let (m, h) = if bits & ERR_FRONTIER_FULL != 0 {
+                    ("frontier full", FRONTIER_HINT)
+                } else if bits & ERR_TABLE_FULL != 0 {
+                    ("table full", TABLE_FULL_HINT)
+                } else {
+                    ("compact set full", TABLE_FULL_HINT)
+                };
+                Stop::new(StopKind::Capacity, m).with_hint(h).into()
             }
-            _ => Err(bad()),
-        }
+            S::Capacity(k) => Stop::new(StopKind::Capacity, msg())
+                .with_hint(match k {
+                    CapacityKind::TableFull => TABLE_FULL_HINT,
+                    CapacityKind::CompactSetFull => "raise --compact",
+                    CapacityKind::FrontierFull
+                    | CapacityKind::FrontierOverflow
+                    | CapacityKind::CandidateOverflow => FRONTIER_HINT,
+                })
+                .into(),
+            S::Usage => {
+                let mut stop = Stop::new(StopKind::Usage, msg());
+                stop.hint = r.stop.as_ref().and_then(|s| s.hint.clone());
+                stop.into()
+            }
+            S::RecountLimit => Stop::new(StopKind::RecountLimit, msg()).into(),
+            S::NeedSkipLiveness => Stop::new(StopKind::Runner, msg())
+                .classified(wire::StopDisposition::Unsupported)
+                .with_hint("rerun with --skip-liveness to check safety only")
+                .into(),
+            S::Unsettled => Stop::new(StopKind::Unsettled, msg()).into(),
+            S::TraceRecovery => Stop::new(StopKind::Generation, msg())
+                .classified(wire::StopDisposition::Unsettled)
+                .into(),
+            S::Unsupported => Stop::new(StopKind::Runner, msg())
+                .classified(wire::StopDisposition::Unsupported)
+                .into(),
+            S::RunnerError => Stop::new(StopKind::Runner, msg()).into(),
+        };
+        Ok(Self::Checker {
+            verdict,
+            level_overflow: r
+                .stop
+                .as_ref()
+                .and_then(|s| s.other_errors.or(s.errors))
+                .is_some_and(|b| b & ERR_ENCODING != 0),
+        })
     }
 }
 
@@ -3052,56 +2583,44 @@ pub(crate) fn parse_for_model(
     stderr: &str,
     sites: &[Site],
 ) -> RunnerOutcome {
+    from_driver(success, stdout, stderr, sites, None)
+}
+
+/// Accepts an in-process result or one terminal record from a subprocess
+pub(crate) fn from_driver(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+    sites: &[Site],
+    direct: Option<&RunnerSummary>,
+) -> RunnerOutcome {
     let mut records = stdout
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with("print: "));
-    let mut raw = records
-        .next()
-        .and_then(|l| serde_json::from_str::<Value>(l).ok());
-    let verification_trace = raw
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|o| o.remove("verification_trace"));
-    // Always extract internal `runner_stop` before evaluating success or status so it can
-    // never leak into public JSON or be bypassed by a contradictory exit 0 / status payload.
-    let runner_stop = raw
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|o| o.remove("runner_stop"));
-    let regs = raw
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|o| o.remove("recovery_regs"));
-    let stack_prints = raw
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|o| o.remove("stack_prints"));
-    let parsed = match raw.as_ref() {
-        Some(v) if v.is_object() && records.next().is_none() => {
-            decode_record(success, v, runner_stop.as_ref(), stderr, sites).and_then(|mut record| {
-                let (DecodedRecord::Whole(out) | DecodedRecord::Interrupted(out)) = &mut record;
-                out.stack_prints = stack_prints
-                    .map(serde_json::from_value::<Vec<String>>)
-                    .transpose()
-                    .map_err(|_| protocol_error("invalid diagnostic prints"))?
-                    .unwrap_or_default()
-                    .iter()
-                    .flat_map(|s| s.lines().map(str::to_owned))
-                    .collect();
-                out.recovery_regs = regs
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|_| protocol_error("invalid recovery registers"))?;
-                Ok(record)
-            })
-        }
-        None if !success => Err(Stop::new(
+    let line = records.next();
+    let decoded = line.map(serde_json::from_str::<RunnerSummary>).transpose();
+    let wire = match (direct, decoded.as_ref(), records.next()) {
+        (Some(r), Ok(None), None) => Ok(r),
+        (None, Ok(Some(r)), None) => Ok(r),
+        (None, Ok(None), None) if !success => Err(Stop::new(
             StopKind::Runner,
             EyreReport::parse(stderr).message(),
         )),
+        (_, Err(e), _) => Err(protocol_error(&e.to_string())),
         _ => Err(protocol_error("expected one summary")),
     };
-    let summary = raw.filter(|v| !v.as_object().is_some_and(serde_json::Map::is_empty));
+    let (summary, verification_trace) = wire.as_ref().map(|r| r.report_parts()).unwrap_or_default();
+    let parsed = wire.and_then(|r| {
+        let mut record = decode_record(success, r, stderr, sites)?;
+        let (DecodedRecord::Whole(out) | DecodedRecord::Interrupted(out)) = &mut record;
+        out.stack_prints = r
+            .stack_prints
+            .iter()
+            .flat_map(|s| s.lines().map(str::to_owned))
+            .collect();
+        out.recovery_regs = r.recovery_regs.clone();
+        Ok(record)
+    });
     let mut out = match parsed {
         Ok(DecodedRecord::Interrupted(out)) => out,
         Ok(DecodedRecord::Whole(mut out)) => {
@@ -3140,66 +2659,64 @@ enum DecodedRecord {
 
 fn decode_record(
     success: bool,
-    v: &Value,
-    stop: Option<&Value>,
+    r: &RunnerSummary,
     stderr: &str,
     sites: &[Site],
 ) -> Result<DecodedRecord, Stop> {
     let bad = || protocol_error("malformed runner counts or trace");
-    if v.get("init_generated").is_some_and(|n| !n.is_u64()) {
-        return Err(bad());
+    if success != (r.exit_code() == 0) {
+        return Err(protocol_error("inconsistent runner exit"));
     }
-    let simulation = v
-        .get("simulation")
-        .map(|_| simulation_of(v).ok_or_else(bad))
-        .transpose()?;
-    let stats = ["generated_all", "distinct", "depth", "dfid"]
-        .iter()
-        .any(|k| v.get(k).is_some())
-        .then(|| stats_of(v).ok_or_else(bad))
-        .transpose()?;
-    if simulation.is_some() && stats.is_some()
-        || v.get("mode").is_some_and(|m| !m.is_string())
-        || v.get("violation").is_some_and(|v| !v.is_object())
-        || v.get("mode").and_then(Value::as_str) == Some("simulate") && simulation.is_none()
-        || v.get("trace").is_some_and(|t| !t.is_array())
-        || v.get("counterexample")
-            .is_some_and(|c| !c["stem"].is_array() || !c["cycle"].is_array())
-        || v.get("checkpoint")
-            .is_some_and(|c| required_name(c, "dir").is_err())
+    let simulation = r.simulation.as_ref().map(|(s, init, seconds)| SimRun {
+        temporal_checks: s.temporal_checks,
+        initial: Some(InitTotals {
+            generated: s.init_generated,
+            distinct: *init,
+        }),
+        traces_completed: s.traces_completed,
+        states_generated: s.states_generated,
+        max_depth_reached: s.max_depth_reached,
+        mean_depth: s.mean_depth,
+        failing_trace: s.failing_trace,
+        seconds: *seconds,
+        states_per_s: s.states_per_s.unwrap_or_default(),
+    });
+    let stats = r.totals.as_ref().map(|t| Stats {
+        distinct: t.distinct,
+        generated: t.generated_all,
+        depth: t.depth.max(u64::from(t.generated_all > 0)),
+        search: SearchStats {
+            queue: t.queue.unwrap_or_default(),
+            init: InitTotals {
+                distinct: t.init,
+                generated: t.init_generated,
+            },
+            widest_level: t.widest_level.unwrap_or_default(),
+            seconds: t.seconds,
+            distinct_per_s: t.distinct_per_s.unwrap_or_default(),
+            generated_per_s: t.generated_per_s.unwrap_or_default(),
+        },
+        dfid: t.dfid.as_ref().map(|d| DepthBound {
+            max_depth: d.max_depth,
+            complete: d.complete,
+            deadlock: d.deadlock,
+        }),
+    });
+    let mut stopped_bfs = r.cutoff.as_ref().map(|cutoff| match cutoff {
+        Ok(t) => StopTotals::Compiled(t.into()),
+        Err(why) => StopTotals::Unknown(why.as_str().into()),
+    });
+    let ending = RunnerEnding::decode(r, stats.clone())?;
+    if r.trace_states()
+        .chain(r.failures.iter().filter_map(|f| f.trace.as_ref()))
+        .flatten()
+        .any(warpspec_gen::ambiguous_powerset)
     {
-        return Err(bad());
-    }
-    let mut stopped_bfs = match (v.get("stopped_bfs"), v.get("stopped_bfs_unknown")) {
-        (None, None) => None,
-        (Some(_), None) | (None, Some(_)) => Some(StopTotals::of(v).ok_or_else(bad)?),
-        _ => return Err(bad()),
-    };
-    let ending = RunnerEnding::decode(success, v, stop, stats.clone(), simulation.as_ref())?;
-    if [
-        v.get("trace"),
-        v.pointer("/counterexample/stem"),
-        v.pointer("/counterexample/cycle"),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(
-        v.get("violations")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|f| f.get("trace")),
-    )
-    .filter_map(Value::as_array)
-    .flatten()
-    .any(warpspec_gen::ambiguous_powerset)
-    {
-        return Err(Stop::new(
-            StopKind::Generation,
+        return Err(Stop::unsupported(
             "a packed trace cannot recover the original SUBSET expression",
         ));
     }
-    let mut trace = v.get("trace").cloned();
+    let mut trace = r.trace().cloned();
     let mut stopped_dfid = None;
     let mut level_overflow = false;
     let mut trace_rebuild = None;
@@ -3228,8 +2745,7 @@ fn decode_record(
         RunnerEnding::Simulated => Verdict::Simulated,
         RunnerEnding::Paused(stats, checkpoint) => Verdict::Paused { stats, checkpoint },
         RunnerEnding::Continued(stats, failures) => {
-            let list = v["violations"].as_array().ok_or_else(bad)?;
-            if let Some(prefix) = interrupted(v, list, &failures, &stats, sites) {
+            if let Some(prefix) = interrupted(r, &r.failures, &failures, &stats, sites) {
                 return Ok(stopped_at(prefix.at, prefix.pruned));
             }
             let found = match Violations::new(failures)
@@ -3279,9 +2795,15 @@ fn decode_record(
         } => {
             level_overflow = overflow;
             stopped_dfid = stats.filter(|s| s.dfid.is_some());
-            trace_rebuild = trace_rebuild_of(Some(v))?;
+            trace_rebuild = r.rebuild.map(|x| match x {
+                wire::TraceRebuild::RecoveredNull => TraceRebuild::RecoveredNull,
+                wire::TraceRebuild::NullSuccessor => TraceRebuild::NullSuccessor,
+                wire::TraceRebuild::Unknown => TraceRebuild::Unknown,
+                wire::TraceRebuild::TooManyNextStates => TraceRebuild::TooManyNextStates,
+                wire::TraceRebuild::Raised(k) => TraceRebuild::Raised(Raised::of_kind(k)),
+            });
             if matches!(verdict, Verdict::Error(_) | Verdict::EncodingLimit(_))
-                && !traces_error(Some(v), &verdict)
+                && !traces_error(r.violation.as_ref(), &verdict)
             {
                 trace = None;
                 trace_text = None;
@@ -3291,7 +2813,7 @@ fn decode_record(
     };
     let then_deadlocked = (matches!(&verdict, Verdict::Error(e) if e.raised_before_deadlock())
         || matches!(&verdict, Verdict::EncodingLimit(OverflowSite::Next { .. })))
-        && v.get("then_deadlocked") == Some(&Value::Bool(true));
+        && r.then_deadlocked;
     Ok(DecodedRecord::Whole(RunnerOutcome {
         verdict,
         raw: None,
@@ -3299,7 +2821,7 @@ fn decode_record(
         recovery_regs: None,
         stack_prints: Vec::new(),
         trace,
-        lasso_trace: v.get("counterexample").cloned(),
+        lasso_trace: r.counterexample().cloned(),
         trace_text,
         log,
         simulation,
@@ -3312,208 +2834,47 @@ fn decode_record(
     }))
 }
 
-/// Whether TLC's liveness step on the stopped state left its replay to run, as the runner's
-/// `keep_call_stack` field in `raw` says: absent means kept (`KeepCallStack::Kept`), `"cleared"`
-/// means cleared, and any non-string or unrecognized value is a clean runner stop
-fn keep_call_stack_of(raw: Option<&Value>) -> Result<KeepCallStack, Stop> {
-    let Some(field) = raw.and_then(|v| v.get("keep_call_stack")) else {
-        return Ok(KeepCallStack::Kept);
-    };
-    let Some(s) = field.as_str() else {
-        return Err(Stop::new(
-            StopKind::Runner,
-            format!("runner output has non-string `keep_call_stack`: {field}"),
-        ));
-    };
-    KeepCallStack::from_wire(Some(s)).ok_or_else(|| {
-        Stop::new(
-            StopKind::Runner,
-            format!("runner output has unrecognized `keep_call_stack` value `{s}`"),
-        )
-    })
-}
-
-/// Parses an optional `trace_rebuild` field on `raw`: absent yields `Ok(None)`, whereas a
-/// present non-string or unrecognized value is a clean runner stop
-fn trace_rebuild_of(raw: Option<&Value>) -> Result<Option<TraceRebuild>, Stop> {
-    if let Some(detail) = raw.and_then(|v| v.get("trace_rebuild_detail")) {
-        return match (
-            raw.and_then(|v| v.get("trace_rebuild"))
-                .and_then(Value::as_str),
-            detail.as_str(),
-        ) {
-            (Some("error"), Some("recovered_null")) => Ok(Some(TraceRebuild::RecoveredNull)),
-            (Some("error"), Some("null_successor")) => Ok(Some(TraceRebuild::NullSuccessor)),
-            _ => Err(Stop::new(StopKind::Runner, "invalid trace rebuild detail")),
-        };
-    }
-    let Some(field) = raw.and_then(|v| v.get("trace_rebuild")) else {
-        return Ok(None);
-    };
-    let Some(s) = field.as_str() else {
-        return Err(Stop::new(
-            StopKind::Runner,
-            format!("runner output has non-string `trace_rebuild`: {field}"),
-        ));
-    };
-    TraceRebuild::parse(s).map(Some).ok_or_else(|| {
-        Stop::new(
-            StopKind::Runner,
-            format!("runner output has unrecognized `trace_rebuild` value `{s}`"),
-        )
-    })
-}
-
-/// Parses the required `stage` field of a `violation` object, returning a clean runner stop on
-/// missing, non-string, or unrecognized values
-fn stage_of(violation: &Value) -> Result<CheckStage, Stop> {
-    let Some(field) = violation.get("stage") else {
-        return Err(Stop::new(
-            StopKind::Runner,
-            format!("runner violation missing required `stage` field: {violation}"),
-        ));
-    };
-    let Some(s) = field.as_str() else {
-        return Err(Stop::new(
-            StopKind::Runner,
-            format!("runner violation has non-string `stage` field: {violation}"),
-        ));
-    };
-    CheckStage::parse(s).ok_or_else(|| {
-        Stop::new(
-            StopKind::Runner,
-            format!("runner violation has unrecognized `stage` value `{s}`: {violation}"),
-        )
-    })
-}
-
-/// The error computing a successor that the trace the runner printed with `raw` names: its
-/// action, and an Assert or another error TLC raises apart from an encoding overflow, which
-/// names the site of its failed check. Any missing or malformed wire field on a raised
-/// violation stops the check cleanly rather than guessing an exit code
+/// Classifies a decoded GPU trace using the same successor contract as CPU checks
 pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
-    let Some(violation) = raw
-        .and_then(|v| v.get("violation"))
-        .filter(|v| !v.is_null())
-    else {
-        return Verdict::EncodingLimit(OverflowSite::Next {
-            action: None,
-            site: None,
-        });
+    let Some(raw) = raw else {
+        return successor(Fault::Encoding(None), None, KeepCallStack::Kept);
     };
-    let kind = violation.get("kind").and_then(Value::as_str);
-    let action = || {
-        violation
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    let site = violation.get("site").and_then(Value::as_u64);
-    const EVAL_KIND: &str = warpspec_abi::FaultCause::EvalError.violation_kind();
-    const OVF_KIND: &str = warpspec_abi::FaultCause::EncodingLimit.violation_kind();
-    const ASSERT_KIND: &str = warpspec_abi::FaultCause::AssertFalse.violation_kind();
-    let error = match (kind, site) {
-        // the model's sites for errors TLC words apart from the rest of Next's, which no
-        // layout flag widens
-        (Some(k), Some(COMPOSED_SITE)) if k == EVAL_KIND => {
-            EvalError::Composed { action: action() }
-        }
-        (Some(k), Some(INCOMPLETE_SITE)) if k == OVF_KIND => {
-            EvalError::Incomplete { action: action() }
-        }
-        (Some(k), _) if k == ASSERT_KIND => {
-            match Raised::optional_field(violation, "assert violation") {
-                Ok(Some(r)) if r != Raised::Assert => {
-                    return Stop::new(
-                        StopKind::Runner,
-                        format!("assert violation has contradictory `raised` value: {violation}"),
-                    )
-                    .into();
-                }
-                Err(stop) => return stop.into(),
-                Ok(_) => {}
-            }
-            let stage = match stage_of(violation) {
-                Ok(s) => s,
-                Err(stop) => return stop.into(),
-            };
-            let keep_call_stack = match keep_call_stack_of(raw) {
-                Ok(k) => k,
-                Err(stop) => return stop.into(),
-            };
-            EvalError::Next {
-                action: action(),
-                raised: Raised::Assert,
-                stage,
-                keep_call_stack,
-            }
-        }
-        (Some(k), _) if k == EVAL_KIND => {
-            let raised = match Raised::required_field(violation, "evaluation error violation") {
-                Ok(Raised::Assert) => {
-                    return Stop::new(
-                        StopKind::Runner,
-                        format!(
-                            "evaluation error violation has contradictory `raised: assert`: {violation}"
-                        ),
-                    )
-                    .into();
-                }
-                Ok(r) => r,
-                Err(stop) => return stop.into(),
-            };
-            let stage = match stage_of(violation) {
-                Ok(s) => s,
-                Err(stop) => return stop.into(),
-            };
-            let keep_call_stack = match keep_call_stack_of(raw) {
-                Ok(k) => k,
-                Err(stop) => return stop.into(),
-            };
-            EvalError::Next {
-                action: action(),
-                raised,
-                stage,
-                keep_call_stack,
-            }
-        }
-        (Some(k), site) if k == OVF_KIND => {
-            return Verdict::EncodingLimit(OverflowSite::Next {
-                action: action(),
-                site,
-            });
-        }
-        _ => {
-            return Stop::new(
-                StopKind::Runner,
-                format!("unrecognized runner violation payload: {violation}"),
-            )
-            .into();
-        }
-    };
-    Verdict::Error(error)
+    match wire::ViolationDetail::from_trace(raw) {
+        Ok(d) => match d.fault() {
+            Ok(f) => successor(f, d.name, KeepCallStack::Kept),
+            Err(e) => protocol_error(e).into(),
+        },
+        Err(_) => protocol_error("invalid GPU trace failure").into(),
+    }
 }
 
 /// Whether the trace the runner printed with `raw` leads to the evaluation error or the
 /// encoding limit `verdict` reports
-fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
-    const EVAL_KIND: &str = warpspec_abi::FaultCause::EvalError.violation_kind();
-    const OVF_KIND: &str = warpspec_abi::FaultCause::EncodingLimit.violation_kind();
-    const ASSERT_KIND: &str = warpspec_abi::FaultCause::AssertFalse.violation_kind();
-    let violation = raw.and_then(|v| v.get("violation"));
-    let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
+fn traces_error(violation: Option<&wire::ViolationDetail>, verdict: &Verdict) -> bool {
+    use wire::ViolationKind;
+    let kind = violation.map(|d| d.kind);
+    let name = violation.and_then(|d| d.name.as_deref());
     let e = match verdict {
         Verdict::EncodingLimit(OverflowSite::Invariant(n)) => {
-            return field("kind") == Some("invariant encoding overflow")
-                && field("name") == Some(n.as_str());
+            return kind == Some(ViolationKind::InvariantOverflow) && name == Some(n.as_str());
         }
         Verdict::EncodingLimit(OverflowSite::Next { .. }) => {
-            return field("kind") == Some(OVF_KIND);
+            return kind == Some(ViolationKind::Encoding);
         }
         // the liveness checks stop on it with no behavior
         Verdict::EncodingLimit(OverflowSite::LivenessAtom(_)) => return false,
         Verdict::Error(e) => e,
-        _ => return true,
+        Verdict::Passed(_)
+        | Verdict::Simulated
+        | Verdict::Violated { .. }
+        | Verdict::PropertyViolated { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::Deadlock
+        | Verdict::PostconditionFailed { .. }
+        | Verdict::Violations { .. }
+        | Verdict::Stopped(_)
+        | Verdict::Built
+        | Verdict::Paused { .. } => return true,
     };
     match e {
         EvalError::Invariant { name: n, .. }
@@ -3521,26 +2882,25 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
         | EvalError::InitInvariant(n)
         | EvalError::SimInitInvariant(n)
         | EvalError::PrunedInvariant { name: n, .. } => {
-            field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
+            kind == Some(ViolationKind::InvariantEvaluation) && name == Some(n.as_str())
         }
-        EvalError::Incomplete { .. } => field("kind") == Some(OVF_KIND),
-        EvalError::Composed { .. } => field("kind") == Some(EVAL_KIND),
+        EvalError::Incomplete { .. } => kind == Some(ViolationKind::Encoding),
+        EvalError::Composed { .. } => kind == Some(ViolationKind::Evaluation),
         EvalError::Next { raised, .. } => {
-            field("kind")
-                == Some(match raised {
-                    Raised::Assert => ASSERT_KIND,
-                    Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown => {
-                        EVAL_KIND
-                    }
-                })
+            kind == Some(match raised {
+                Raised::Assert => ViolationKind::Assert,
+                Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown => {
+                    ViolationKind::Evaluation
+                }
+            })
         }
         EvalError::ActionProperty { property, .. } => {
-            field("kind") == Some("action property error") && field("name") == Some(property)
+            kind == Some(ViolationKind::ActionError) && name == Some(property)
         }
         EvalError::LivenessAtom {
             atom,
             raised: Some(_),
-        } => field("kind") == Some("liveness atom error") && field("name") == Some(atom.as_str()),
+        } => kind == Some(ViolationKind::AtomError) && name == Some(atom.as_str()),
         EvalError::Assumption(_)
         | EvalError::Init(_)
         | EvalError::InitIncomplete(_)
@@ -3562,7 +2922,7 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
 
 struct Interrupted<'a> {
     at: StoppedAt,
-    pruned: Option<&'a Value>,
+    pruned: Option<&'a serde_json::Map<String, Value>>,
 }
 
 /// Where TLC's `-continue` stops a compiled continued search, as the runner's ordered replay
@@ -3572,8 +2932,8 @@ struct Interrupted<'a> {
 /// is not necessarily the first one, even when its trace is shortest. None where the replay
 /// placed no stop and no effect was possible, which [`Violations::settle`] decides
 fn interrupted<'a>(
-    summary: &Value,
-    list: &'a [Value],
+    summary: &RunnerSummary,
+    list: &'a [wire::Failure],
     failures: &'a [Found],
     stats: &Stats,
     sites: &[Site],
@@ -3588,7 +2948,7 @@ fn interrupted<'a>(
             .iter()
             .find(|s| s.kind == SiteKind::RuntimeEffect && s.id == id)
     };
-    let stopped_in_init = summary.get("stopped_in_init").and_then(Value::as_bool) == Some(true);
+    let stopped_in_init = summary.stopped_in_init;
     let ordered = failures.iter().zip(list).find_map(|(f, entry)| {
         let Some(Placed::Stop(totals)) = f.placed else {
             return None;
@@ -3597,15 +2957,24 @@ fn interrupted<'a>(
             Failure::Next { .. }
             | Failure::Incomplete { .. }
             | Failure::Composed { .. }
-            | Failure::EncodingOverflow(None) => next_failure(Some(entry.get("stop_build")?)),
-            Failure::Evaluation { name, .. } if entry.get("stop_pruned").is_some() => {
+            | Failure::EncodingOverflow(None) => {
+                let d = &entry.stop_build.as_ref()?.violation;
+                successor(d.fault().ok()?, d.name.clone(), KeepCallStack::Kept)
+            }
+            Failure::Evaluation { name, .. } if entry.stop_pruned.as_ref().is_some() => {
                 Failure::PrunedEvaluation {
                     name: name.clone(),
                     cause: PrunedCause::Eval,
                 }
                 .verdict()
             }
-            _ => f.failure.verdict(),
+            Failure::Invariant(_)
+            | Failure::Evaluation { .. }
+            | Failure::PrunedEvaluation { .. }
+            | Failure::EncodingOverflow(Some(_))
+            | Failure::Deadlock
+            | Failure::Init(_)
+            | Failure::InitIncomplete(_) => f.failure.verdict(),
         };
         Some((stop, totals, Some((f, entry))))
     });
@@ -3613,10 +2982,12 @@ fn interrupted<'a>(
         Failure::EncodingOverflow(Some(n)) => invariant(n),
         _ => None,
     });
-    let successor_sites = summary.get("successor_sites").and_then(Value::as_array);
-    let effect_build = successor_sites
-        .is_some_and(|ids| ids.iter().any(|id| id.as_u64().and_then(action).is_some()));
-    let unknown_build = successor_sites.is_some_and(|ids| ids.iter().any(Value::is_null))
+    let effect_build = summary
+        .successor_sites
+        .iter()
+        .flatten()
+        .any(|id| action(*id).is_some());
+    let unknown_build = summary.successor_sites.iter().any(Option::is_none)
         && sites.iter().any(|s| s.kind == SiteKind::RuntimeEffect);
     let ordered_effect = matches!(&ordered, Some((Verdict::EncodingLimit(OverflowSite::Next { site: Some(id), .. }), ..)) if action(*id).is_some());
     let effect = effect_invariant.is_some() || effect_build || ordered_effect || unknown_build;
@@ -3671,13 +3042,25 @@ fn interrupted<'a>(
         }
         // where a real error or ordinary overflow was first, keep its classification
         // and let the caller widen or explain that failure as usual
-        _ => stop,
+        Verdict::EncodingLimit(_)
+        | Verdict::Error(_)
+        | Verdict::Deadlock
+        | Verdict::Violated { .. }
+        | Verdict::Stopped(_)
+        | Verdict::Paused { .. }
+        | Verdict::PostconditionFailed { .. }
+        | Verdict::Violations { .. }
+        | Verdict::PropertyViolated { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::Built
+        | Verdict::Passed(_)
+        | Verdict::Simulated => stop,
     };
     // with deadlock checking, TLC's -continue checks a state whose expansion raised before
     // Next generated any successor for a deadlock too, which it stops at after printing the
     // error, both with the trace to that state
     let mut raised = None;
-    if source.is_some_and(|(_, entry)| entry.get("stop_deadlock") == Some(&Value::Bool(true)))
+    if source.is_some_and(|(_, entry)| entry.stop_deadlock == Some(true))
         && let Verdict::Error(e) = &verdict
         && e.raised_before_deadlock()
     {
@@ -3695,7 +3078,7 @@ fn interrupted<'a>(
             // past a possible runtime effect a trace is known to be TLC's only for an initial
             // state, or where the ordered replay walked it in TLC's order
             let mut f = f.clone();
-            if effect && !f.in_init() && entry.get("before_trace") != Some(&Value::Bool(true)) {
+            if effect && !f.in_init() && entry.before_trace != Some(true) {
                 (f.trace, f.trace_text, f.trace_error) = (None, None, None);
             }
             f
@@ -3708,7 +3091,7 @@ fn interrupted<'a>(
     let traced = match &verdict {
         Verdict::Error(error) => {
             if matches!(error, EvalError::PrunedInvariant { .. }) {
-                pruned = source.and_then(|(_, entry)| entry.get("stop_pruned"));
+                pruned = source.and_then(|(_, entry)| entry.stop_pruned.as_ref());
             }
             true
         }
@@ -3726,9 +3109,9 @@ fn interrupted<'a>(
         | Verdict::Paused { .. } => false,
     };
     if traced && let Some((f, entry)) = source {
-        match entry.get("stop_trace") {
+        match entry.stop_trace {
             None => {} // no trace requested
-            Some(Value::Bool(true)) if f.trace.is_some() && f.trace_text.is_some() => {
+            Some(true) if f.trace.is_some() && f.trace_text.is_some() => {
                 verified = Some(f);
             }
             // a trace TLC recovers, ending at a value warpspec cannot print, which the check
@@ -3736,7 +3119,7 @@ fn interrupted<'a>(
             // totals, and with no trace there is none to mistake for TLC's, while a
             // POSTCONDITION that reads one stops on its own. Any other trace the search could
             // not find or check stops the run
-            Some(Value::Bool(false))
+            Some(false)
                 if f.trace.is_none()
                     && f.trace_text.is_none()
                     && matches!(f.trace_error, Some(TraceGap::Unprintable(_))) => {}
@@ -3791,7 +3174,7 @@ fn deadlock_text(text: &str) -> Option<String> {
 
 /// The outcome of a continued search that TLC's `-continue` stops at `at`: its verdict,
 /// trace and totals, never the whole search's
-fn stopped_at(at: StoppedAt, pruned: Option<&Value>) -> DecodedRecord {
+fn stopped_at(at: StoppedAt, pruned: Option<&serde_json::Map<String, Value>>) -> DecodedRecord {
     DecodedRecord::Interrupted(RunnerOutcome {
         verdict: at.verdict,
         raw: pruned.map(|state| serde_json::json!({ "pruned_state": state })),
@@ -3813,23 +3196,15 @@ fn stopped_at(at: StoppedAt, pruned: Option<&Value>) -> DecodedRecord {
 }
 
 /// All failures must parse, with either a single placed stop or no placement at all
-fn continued(v: &Value) -> Option<Vec<Found>> {
-    let list = v.get("violations")?.as_array()?;
-    let mut found = list.iter().map(found_of).collect::<Option<Vec<_>>>()?;
-    if found.iter().any(|f| f.placed.is_some())
-        && (found.iter().any(|f| f.placed.is_none())
-            || found
-                .iter()
-                .filter(|f| matches!(f.placed, Some(Placed::Stop(_))))
-                .count()
-                != 1
-            || v.get("init_error").is_some())
-    {
-        return None;
-    }
-    if let Some(message) = v.get("init_error") {
+fn continued(v: &RunnerSummary) -> Option<Vec<Found>> {
+    let mut found = v
+        .failures
+        .iter()
+        .map(found_of)
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(message) = &v.init_error {
         found.push(Found {
-            failure: Failure::Init(message.as_str()?.to_owned()),
+            failure: Failure::Init(message.as_str().to_owned()),
             states: 0,
             depth: 0,
             trace: None,
@@ -3844,93 +3219,80 @@ fn continued(v: &Value) -> Option<Vec<Found>> {
 }
 
 /// One failure of a `--continue` summary
-fn found_of(v: &Value) -> Option<Found> {
-    let placed = match v.get("tlc_cutoff") {
-        Some(_) => Some(Placed::of(v)?),
+fn found_of(v: &wire::Failure) -> Option<Found> {
+    let placed = match v.tlc_cutoff {
         None => None,
+        Some(CutoffPlacement::Before) => Some(Placed::Before),
+        Some(CutoffPlacement::After) => Some(Placed::After),
+        Some(CutoffPlacement::Stop) => Some(Placed::Stop(v.stopped_bfs.as_ref()?.into())),
     };
-    if matches!(placed, Some(Placed::Stop(_))) != v.get("stopped_bfs").is_some()
-        || v.get("name")
-            .is_some_and(|n| !n.is_null() && n.as_str().is_none_or(|s| s.trim().is_empty()))
-        || v.get("raised_on")
-            .is_some_and(|r| r != "pruned" || v["kind"] != "evaluation")
-        || v.get("trace")
-            .is_some_and(|t| !t.is_null() && !t.is_array())
-        || ["text", "trace_error"]
-            .iter()
-            .any(|k| v.get(k).is_some_and(|t| !t.is_null() && !t.is_string()))
-        || ["pruned_state", "stop_state"]
-            .iter()
-            .any(|k| v.get(k).is_some_and(|s| !s.is_object()))
-    {
-        return None;
-    }
-    let first = match v.get("first") {
-        None => None,
-        Some(place) => {
-            let [level, parent, slot] = place.as_array()?.as_slice() else {
-                return None;
-            };
-            Some((level.as_u64()?, parent.as_u64()?, slot.as_u64()?))
-        }
-    };
-    let depth = v.get("depth")?.as_u64()?;
-    let name = v.get("name").and_then(Value::as_str).map(str::to_string);
-    let failure = match (v.get("kind")?.as_str()?, name) {
-        ("invariant", Some(n)) => Failure::Invariant(n),
-        ("evaluation", Some(n)) if v.get("raised_on").and_then(Value::as_str) == Some("pruned") => {
+    let depth = v.depth;
+    let name = v.name.as_ref().map(|n| n.as_str().to_owned());
+    let failure = match (v.kind, name) {
+        (FailureKind::Invariant, Some(n)) => Failure::Invariant(n),
+        (FailureKind::Evaluation, Some(n))
+            if v.raised_on == Some(warpspec_abi::RaisedOn::Pruned) =>
+        {
             Failure::PrunedEvaluation {
                 name: n,
                 cause: PrunedCause::Eval,
             }
         }
-        ("evaluation", Some(n)) if depth == 1 => Failure::Evaluation {
+        (FailureKind::Evaluation, Some(n)) if depth == 1 => Failure::Evaluation {
             name: n,
             on: EvaluatedOn::Initial,
         },
         // the class of the error the generator tells over the state TLC stops at, which only
         // the failure it stops at names
-        ("evaluation", Some(n)) => Failure::Evaluation {
+        (FailureKind::Evaluation, Some(n)) => Failure::Evaluation {
             name: n,
             on: EvaluatedOn::Later(ContinuedRaise {
                 own: None,
-                state: v.get("stop_state").filter(|s| s.is_object()).cloned(),
-                replay: InvariantReplay::of_runner(v.get("replay")).ok()?,
+                state: v.stop_state.clone().map(Value::Object),
+                replay: InvariantReplay::of_runner(v.replay.as_ref()),
             }),
         },
         // the trace of a failure computing a successor tells an error TLC raises from an
         // overflow; a malformed violation stops the run cleanly via `None`
-        ("encoding_overflow", None) => match next_failure(Some(v)) {
-            Verdict::Error(EvalError::Next {
-                action,
-                raised,
-                stage,
-                ..
-            }) => Failure::Next {
-                action,
-                raised,
-                stage,
-            },
-            Verdict::Error(EvalError::Composed { action }) => Failure::Composed { action },
-            Verdict::Error(EvalError::Incomplete { action }) => Failure::Incomplete { action },
-            Verdict::EncodingLimit(_) => Failure::EncodingOverflow(None),
-            Verdict::Stopped(_) => return None,
-            _ => return None,
-        },
-        ("encoding_overflow", n) => Failure::EncodingOverflow(n),
-        ("deadlock", None) => Failure::Deadlock,
+        (FailureKind::EncodingOverflow, None) => {
+            let action = v.violation.as_ref().and_then(|d| d.name.clone());
+            match v
+                .violation
+                .as_ref()
+                .map(wire::ViolationDetail::fault)
+                .transpose()
+                .ok()?
+                .unwrap_or(Fault::Encoding(None))
+            {
+                Fault::Raised(k, s) => Failure::Next {
+                    action,
+                    raised: Raised::of_kind(k),
+                    stage: CheckStage::of_code(s.flag()),
+                },
+                Fault::Composed => Failure::Composed { action },
+                Fault::Incomplete => Failure::Incomplete { action },
+                Fault::Encoding(_) => Failure::EncodingOverflow(None),
+            }
+        }
+        (FailureKind::EncodingOverflow, n) => Failure::EncodingOverflow(n),
+        (FailureKind::Deadlock, None) => Failure::Deadlock,
         _ => return None,
     };
-    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     Some(Found {
         failure,
-        states: v.get("states")?.as_u64()?,
+        states: v.states,
         depth,
-        trace: v.get("trace").filter(|t| t.is_array()).cloned(),
-        trace_text: text("text").map(|t| t.trim_end().to_string()),
-        trace_error: TraceGap::of(v),
-        first,
-        pruned_state: v.get("pruned_state").filter(|p| p.is_object()).cloned(),
+        trace: v.trace.clone().map(Value::Array),
+        trace_text: v.text.as_ref().map(|s| s.trim_end().to_owned()),
+        trace_error: v.trace_error.clone().map(|m| {
+            if v.trace_unprintable == Some(true) {
+                TraceGap::Unprintable(m)
+            } else {
+                TraceGap::Failed(m)
+            }
+        }),
+        first: v.first,
+        pruned_state: v.pruned_state.clone().map(Value::Object),
         placed,
     })
 }
@@ -3960,81 +3322,6 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
         }
         None => (before, None),
     }
-}
-
-fn stats_of(v: &Value) -> Option<Stats> {
-    if v.get("widest_level").is_some_and(|n| !n.is_u64())
-        || ["distinct_per_s", "generated_per_s"]
-            .iter()
-            .any(|k| v.get(k).is_some_and(|n| !n.is_number()))
-    {
-        return None;
-    }
-    let u = |k: &str| v.get(k).and_then(Value::as_u64);
-    let f = |k: &str| v.get(k).and_then(Value::as_f64);
-    let generated = u("generated_all")?;
-    let init = u("init")?;
-    Some(Stats {
-        distinct: u("distinct")?,
-        generated,
-        // TLC's depth counts the level of the initial states Init generated even when the
-        // CONSTRAINT pruned them all, which no search expands: only Init generates states
-        // before the first level, so states generated at depth 0 are those (issue #35)
-        depth: match u("depth")? {
-            0 if generated > 0 => 1,
-            d => d,
-        },
-        search: SearchStats {
-            queue: match v.get("queue") {
-                Some(queue) => queue.as_u64()?,
-                None => 0,
-            },
-            init: InitTotals {
-                distinct: init,
-                generated: u("init_generated")?,
-            },
-            widest_level: u("widest_level").unwrap_or(0),
-            seconds: f("seconds")?,
-            distinct_per_s: f("distinct_per_s").unwrap_or(0.0),
-            generated_per_s: f("generated_per_s").unwrap_or(0.0),
-        },
-        dfid: match v.get("dfid") {
-            None => None,
-            Some(d) => Some(DepthBound {
-                max_depth: u32::try_from(d.get("max_depth")?.as_u64()?).ok()?,
-                complete: d.get("complete")?.as_bool()?,
-                deadlock: d.get("deadlock")?.as_bool()?,
-            }),
-        },
-    })
-}
-
-/// A simulation's counts from the runner's JSON, which only a simulation writes
-fn simulation_of(v: &Value) -> Option<SimRun> {
-    let s = v.get("simulation")?;
-    if s.get("failing_trace")
-        .is_some_and(|n| !n.is_null() && !n.is_u64())
-        || s.get("states_per_s").is_some_and(|n| !n.is_number())
-    {
-        return None;
-    }
-
-    let u = |k: &str| s.get(k).and_then(Value::as_u64);
-    let f = |k: &str| s.get(k).and_then(Value::as_f64);
-    Some(SimRun {
-        temporal_checks: u("temporal_checks")?,
-        initial: Some(InitTotals {
-            generated: u("init_generated")?,
-            distinct: v.get("init")?.as_u64()?,
-        }),
-        traces_completed: u("traces_completed")?,
-        states_generated: u("states_generated")?,
-        max_depth_reached: u("max_depth_reached")?,
-        mean_depth: f("mean_depth")?,
-        failing_trace: u("failing_trace"),
-        seconds: v.get("seconds").and_then(Value::as_f64)?,
-        states_per_s: f("states_per_s").unwrap_or(0.0),
-    })
 }
 
 /// One row of `--coverage`: Init or an action, summed over its instances
@@ -4100,21 +3387,40 @@ pub struct DumpStates {
 }
 
 /// What `--coverage`, `--dump-dot` and `--dump-states` reported, from the runner's JSON object
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Diagnostics {
+    /// Passes the runner actually executed
+    #[serde(default, deserialize_with = "diagnostic")]
+    pub extra: Passes,
+    #[serde(default, deserialize_with = "diagnostic")]
     pub coverage: Option<Coverage>,
+    #[serde(default, deserialize_with = "diagnostic")]
     pub dump_dot: Option<DumpDot>,
+    #[serde(default, deserialize_with = "diagnostic")]
     pub dump_states: Option<DumpStates>,
+    /// Checkpoint information retained for the public report
+    #[serde(default, deserialize_with = "diagnostic")]
+    pub checkpoint: Option<wire::CheckpointReport>,
+}
+
+// an optional diagnostic must not suppress evidence that another pass ran
+fn diagnostic<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// Backend diagnostics that identify executed checks
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Passes {
+    /// Liveness measurements when the pass ran
+    pub liveness: Option<Value>,
 }
 
 impl Diagnostics {
     pub fn parse(raw: Option<&Value>) -> Self {
-        let field = |k: &str| raw.and_then(|v| v.get(k)).cloned();
-        Self {
-            coverage: field("coverage").and_then(|v| serde_json::from_value(v).ok()),
-            dump_dot: field("dump_dot").and_then(|v| serde_json::from_value(v).ok()),
-            dump_states: field("dump_states").and_then(|v| serde_json::from_value(v).ok()),
-        }
+        raw.and_then(|v| Self::deserialize(v).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -4163,6 +3469,26 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn malformed_coverage_preserves_the_liveness_pass() {
+        let record = serde_json::json!({"coverage":false,"extra":{"liveness":{"states":3}}});
+        let d = Diagnostics::parse(Some(&record));
+        assert!(d.coverage.is_none());
+        assert_eq!(d.extra.liveness.unwrap()["states"], 3);
+    }
+
+    #[test]
+    fn unnamed_gpu_atom_is_a_runner_fault() {
+        let record = liveness_atom_error_record(&warpspec_lir::meta::AtomError {
+            atom: String::new(),
+            phase: warpspec_lir::meta::AtomPhase::Search,
+        });
+        assert!(matches!(
+            wire::RunnerSummary::try_from(record).unwrap().status,
+            wire::RunnerStatus::RunnerError
+        ));
+    }
 
     #[test]
     fn only_consistent_terminal_records_can_give_a_verdict() {
@@ -4245,7 +3571,10 @@ mod tests {
     fn stop_totals_write_init_generated_once_init_is_done() {
         let initial = serde_json::json!({"depth": 1, "generated": 1, "distinct": 1, "queue": 1, "init": null});
         assert_eq!(
-            BfsTotals::of(&initial),
+            wire::StoppedBfs::deserialize(&initial)
+                .ok()
+                .as_ref()
+                .map(BfsTotals::from),
             Some(BfsTotals {
                 depth: 1,
                 generated: 1,
@@ -4435,11 +3764,8 @@ mod tests {
                 ..
             })
         ));
-        assert!(
-            out.raw
-                .as_ref()
-                .is_some_and(|v| v.get("runner_stop").is_none())
-        );
+        // a contradictory record cannot supply even a partial runner report
+        assert!(out.raw.is_none());
 
         let mixed_ok_status = r#"{"status":"ok","runner_stop":{"kind":"init_view_error"}}"#;
         let out = parse_runner(false, mixed_ok_status, "");
@@ -4618,8 +3944,9 @@ mod tests {
     /// x = 2, whose invariant TLC's replay of the step meets first
     #[test]
     fn an_invariant_error_on_a_successor_exits_as_tlcs_replay_says() {
-        let runner =
-            |replay: Value| InvariantReplay::of_runner(Some(&replay)).expect("valid replay");
+        let runner = |replay: Value| {
+            InvariantReplay::of_runner(Some(&serde_json::from_value(replay).expect("valid replay")))
+        };
         let raised = |kind: RaisedKind| InvariantReplay::Raised {
             check: ReplayCheck::Invariant,
             kind,
@@ -4722,12 +4049,7 @@ mod tests {
             serde_json::json!({"outcome":"raised","check":"next","kind":"bogus"}),
             serde_json::json!({"outcome":"quiet","check":"invariant"}),
         ] {
-            assert_eq!(
-                InvariantReplay::of_runner(Some(&malformed))
-                    .unwrap_err()
-                    .kind,
-                StopKind::Runner
-            );
+            assert!(wire::Replay::deserialize(&malformed).is_err());
         }
         assert!(matches!(
             runner(serde_json::json!({"outcome": "unknown", "why": "w"})),

@@ -1552,8 +1552,9 @@ fn compile_staged(
                 match ev {
                     Ok(v) if let Some(v) = g.const_cv(&v) => {
                         let mut vw = vec![0u64; vc.words];
-                        g.pack_const(&vc.lay, &v, &mut vw)
-                            .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
+                        g.pack_const(&vc.lay, &v, &mut vw).map_err(|m| {
+                            crate::InitEncoding(format!("VIEW {n} of an initial state: {m}"))
+                        })?;
                         // fingerprinting the initial state's view normalizes any cached function
                         // returned in its value before invariants or later states run
                         let mut always = Vec::new();
@@ -1610,7 +1611,8 @@ fn compile_staged(
                 let Some(v) = g.const_cv_ref(raw) else {
                     unreachable!()
                 };
-                g.pack_const(l, &v, &mut words).map_err(e)?;
+                g.pack_const(l, &v, &mut words)
+                    .map_err(|fault| crate::InitEncoding(e(fault).to_string()))?;
             }
             if stream == InitStream::Emitted || one_branch || seen.insert(words.clone()) {
                 if !init_pruned.is_empty() {

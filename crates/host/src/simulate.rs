@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use color_eyre::eyre::{Report, Result, bail};
+use warpspec_abi::wire::{self, PropertyStatus};
 use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
@@ -302,9 +303,9 @@ impl Draw {
                 "Next's actions print or set registers from the state at level {level}, and which of them TLC evaluates depends on its own random draws"
             ),
         };
-        color_eyre::eyre::eyre!(
+        crate::HostStop::unsupported(format!(
             "warpspec does not reproduce the draws of TLC's simulator for -seed: {why}; run without -seed for warpspec's own random walk"
-        )
+        )).into()
     }
 }
 
@@ -1000,15 +1001,15 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
         json!({
             "spec": P::meta().name, "mode": "simulate", "generated_model": true, "state_bytes": P::W * 8,
             "init": P::init().len(), "seconds": secs,
-            "simulation": {
-                "seed": plan.seed, "traces": plan.traces, "depth": plan.depth,
-                "init_generated": P::meta().init_generated,
-                "temporal_checks": if props { live.checks.len() } else { 0 },
-                "traces_completed": t.completed, "states_generated": generated,
-                "max_depth_reached": t.max_depth,
-                "mean_depth": if t.completed == 0 { 0.0 } else { t.steps as f64 / t.completed as f64 },
-                "states_per_s": generated as f64 / secs.max(1e-9),
-                "failing_trace": failing,
+            "simulation": wire::Simulation {
+                seed: Some(wire::Seed::Native(plan.seed)), traces: Some(plan.traces), depth: Some(plan.depth),
+                init_generated: P::meta().init_generated,
+                temporal_checks: if props { live.checks.len() as u64 } else { 0 },
+                traces_completed: t.completed, states_generated: generated,
+                max_depth_reached: t.max_depth,
+                mean_depth: if t.completed == 0 { 0.0 } else { t.steps as f64 / t.completed as f64 },
+                states_per_s: Some(generated as f64 / secs.max(1e-9)),
+                failing_trace: failing,
             },
             "extra": {"threads": threads.get(), "inline": args.inline, "generate": plan.generate},
         })
@@ -1131,16 +1132,18 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
                 PropertyKind::Initial => live.init[k].0,
                 PropertyKind::Action => live.action[k].0,
             };
-            summary["status"] = json!("property_violated");
-            summary["kind"] = json!(kind.name());
-            summary["property"] = json!(property);
+            PropertyStatus::PropertyViolated { kind: match kind {
+                PropertyKind::Initial => wire::Property::Initial,
+                PropertyKind::Action => wire::Property::Action,
+            }, property: property.into() }.attach(&mut summary);
             if traced {
                 match failure_path::<P>(Target::Property(kind, property), f.states, f.end, &f.regs).and_then(|p| trace::render::<P>(&p, None, trace::PrunedChecks::Checked)) {
                     Ok(trace::RenderOutcome::Unprintable(e)) => eprintln!("no counterexample trace: {e}"),
                     Ok(trace::RenderOutcome::Rendered(r)) => {
                         eprint!("{}", r.text);
-                        summary["violation"] = r.json["violation"].clone();
-                        summary["trace"] = r.json["trace"].clone();
+                        if let Some(fields) = r.json.as_object() {
+                            summary.as_object_mut().expect("simulation summary").extend(fields.clone());
+                        }
                     }
                     Err(e) => eprintln!("no counterexample trace: {e}"),
                 }
@@ -1151,17 +1154,7 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
             // TLC stops with its error and the behavior up to the step, exiting 14 for a false
             // Assert and 255 for any other error, as the liveness pass reports it
             let property = live.action[k].0;
-            summary["status"] = json!("property_error");
-            summary["kind"] = json!("action");
-            summary["property"] = json!(property);
-            summary["raised"] = json!(match raised {
-                Raised::Assert => "assert",
-                Raised::Module => "module",
-                Raised::Error => "error",
-                Raised::Undefined => "undefined",
-                Raised::Unknown => "unknown",
-            });
-            summary["violation"] = json!({"kind": "action property error", "name": property});
+            PropertyStatus::PropertyError { kind: wire::PropertyError::Action, property: property.into(), raised: raised.kind() }.attach(&mut summary);
             if traced {
                 let mut head = format!("Error: Evaluating action property {property} failed.");
                 if matches!(raised, Raised::Assert) {
@@ -1180,11 +1173,8 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
         }
         Fault::Temporal(v) => {
             let property = live.checks[v.check].0;
-            summary["status"] = json!("liveness_violated");
-            summary["kind"] = json!("temporal");
-            summary["property"] = json!(property);
+            PropertyStatus::LivenessViolated { kind: wire::Temporal::Temporal, property: property.into(), lasso: wire::Lasso { stem: v.lasso.stem_steps(), cycle: v.lasso.cycle_steps() } }.attach(&mut summary);
             summary["check"] = json!(v.check);
-            summary["lasso"] = json!({"stem": v.lasso.stem_steps(), "cycle": v.lasso.cycle_steps()});
             if traced {
                 match trace::render_lasso::<P>(property, &v.lasso) {
                     Ok(r) => {

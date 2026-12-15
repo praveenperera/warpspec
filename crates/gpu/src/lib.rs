@@ -96,6 +96,27 @@ pub struct Totals {
     pub widest: u64,
 }
 
+impl Totals {
+    /// Converts GPU counters and the model's initial multiplicity to a runner record
+    pub fn wire(&self, init_generated: u64, seconds: f64) -> warpspec_abi::wire::RunnerTotals {
+        let elapsed = seconds.max(1e-9);
+        warpspec_abi::wire::RunnerTotals {
+            init: self.init,
+            init_generated,
+            distinct: self.distinct,
+            generated_all: self.gen_all,
+            generated_in_model: Some(self.gen_in),
+            depth: self.depth,
+            widest_level: Some(self.widest),
+            seconds,
+            distinct_per_s: Some(self.distinct as f64 / elapsed),
+            generated_per_s: Some(self.gen_all as f64 / elapsed),
+            queue: None,
+            dfid: None,
+        }
+    }
+}
+
 impl From<InitError> for SearchError {
     fn from(error: InitError) -> Self {
         Self::Load(error.to_string())

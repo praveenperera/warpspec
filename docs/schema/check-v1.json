@@ -520,10 +520,10 @@
       "type": "object",
       "required": ["kind", "message", "hint"],
       "properties": {
+        "reason": { "enum": ["unsupported", "unsettled", "init_encoding", "fault"], "description": "Why this backend could not give an answer, independent of the diagnostic message" },
         "kind": {
           "enum": ["usage", "spec", "config", "generation", "build", "gpu_unavailable", "capacity", "recount_limit", "runner"]
         },
-        "reason": { "const": "unsettled", "description": "The checker could not establish TLC's answer." },
         "message": { "type": "string" },
         "hint": { "type": ["string", "null"] }
       }

@@ -4,7 +4,7 @@
 use crate::fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
     FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FaultCause,
-    FaultStage, RaisedKind,
+    FaultStage, RaisedKind, ViolationKind,
 };
 use crate::packed::{
     BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_EDGES_FULL,
@@ -89,6 +89,16 @@ impl Default for ConstHasher {
     }
 }
 
+const fn hash_violations(mut h: ConstHasher) -> ConstHasher {
+    let mut i = 0;
+    while i < ViolationKind::ALL.len() {
+        let name = ViolationKind::ALL[i].as_wire().as_bytes();
+        h = h.write_u64(name.len() as u64).write_bytes(name);
+        i += 1;
+    }
+    h
+}
+
 const fn hash_widths(mut h: ConstHasher, widths: &[usize]) -> ConstHasher {
     let mut i = 0;
     while i < widths.len() {
@@ -102,8 +112,9 @@ const fn hash_widths(mut h: ConstHasher, widths: &[usize]) -> ConstHasher {
 /// version in `warpspec-abi`. Any change to any wire constant or tag automatically moves this
 /// hash.
 pub const ABI_SCHEMA_HASH: u64 = hash_widths(
-    ConstHasher::new()
+    hash_violations(ConstHasher::new())
         .write_bytes(b"warpspec-abi")
+        .write_bytes(b"runner-wire-2")
         .write_u32(ABI_VERSION)
         .write_u32(MIN_ABI_VERSION)
         .write_bytes(ENTRY_SYMBOL.as_bytes())
@@ -203,6 +214,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_bytes(StopReason::NeedSkipLiveness.as_wire().as_bytes())
 .write_bytes(StopReason::Unsettled.as_wire().as_bytes())
 .write_bytes(StopReason::TraceRecovery.as_wire().as_bytes())
+.write_bytes(StopReason::Unsupported.as_wire().as_bytes())
 .write_bytes(StopReason::RunnerError.as_wire().as_bytes())
 .write_bytes(CheckerCauseKind::Deadlock.as_wire().as_bytes())
 .write_bytes(CheckerCauseKind::EncodingOverflow.as_wire().as_bytes())

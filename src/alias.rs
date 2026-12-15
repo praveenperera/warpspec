@@ -16,7 +16,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
-use crate::outcome::{Found, Stop, StopKind, StopTotals, Verdict};
+use crate::outcome::{Found, Stop, StopTotals, Verdict};
 use crate::report::{Draft, ViewError};
 
 /// What the report says about the ALIAS
@@ -246,9 +246,9 @@ pub fn apply(
         match results {
             Err(Fallback::Generator(stop)) => return Err(stop),
             Err(Fallback::Stop(why)) => {
-                *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why));
+                *verdict = Verdict::Stopped(Stop::unsupported(why));
             }
-            Err(Fallback::Unprinted(e)) if lasso => return Err(Stop::new(StopKind::Generation, e)),
+            Err(Fallback::Unprinted(e)) if lasso => return Err(Stop::unsupported(e)),
             Err(Fallback::Unprinted(e)) => {
                 report.error = Some(format!("{e}; the trace prints the states' variables"));
             }
@@ -271,7 +271,7 @@ pub fn apply(
                                 Why::Failed(_) | Why::NotRecord => None,
                             })
                         {
-                            return Err(Stop::new(StopKind::Generation, message.clone()));
+                            return Err(Stop::unsupported(message.clone()));
                         }
                         (report.warnings, report.error) = findings(&run.name, found, run.unaliased);
                         // a safety trace whose last state prints through the VIEW ends where
@@ -285,7 +285,7 @@ pub fn apply(
                                 .as_str()
                                 .is_some_and(|s| !s.ends_with('\n'));
                     }
-                    Err(e) if lasso => return Err(Stop::new(StopKind::Generation, e)),
+                    Err(e) if lasso => return Err(Stop::unsupported(e)),
                     Err(e) => {
                         (
                             draft.trace,
@@ -381,9 +381,7 @@ pub fn apply_view(
             false => format!("-view: {why}"),
         };
         *verdict = Verdict::Stopped(
-            Stop::new(
-                StopKind::Generation,
-                format!("{why}; the counterexample is not printed rather than printed other than as TLC prints it"),
+            Stop::unsupported(format!("{why}; the counterexample is not printed rather than printed other than as TLC prints it"),
             )
             .with_hint("rerun without -view to print the counterexample's variables"),
         );
@@ -430,12 +428,9 @@ pub fn apply_view(
         match at.and_then(std::num::NonZeroUsize::new) {
             Some(state) => draft.view_error = Some(ViewError { state, message }),
             None => {
-                *verdict = Verdict::Stopped(Stop::new(
-                    StopKind::Generation,
-                    format!(
-                        "-view: the VIEW fails to evaluate on a state of the counterexample ({message}), where TLC stops printing it, which warpspec reproduces only after a safety counterexample's first state"
-                    ),
-                ));
+                *verdict = Verdict::Stopped(Stop::unsupported(format!(
+                    "-view: the VIEW fails to evaluate on a state of the counterexample ({message}), where TLC stops printing it, which warpspec reproduces only after a safety counterexample's first state"
+                )));
                 return Ok(false);
             }
         }

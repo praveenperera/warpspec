@@ -59,7 +59,7 @@ memmap2 = "0.9"
 # keep TLC record fields in the order supplied by the trace decoder
 serde_json = { version = "1", features = ["preserve_order"] }
 # the shared no_std ABI constants, packed encodings, fault and stop types
-warpspec-abi = { path = "../abi", version = "=0.5.0" }
+warpspec-abi = { path = "../abi", version = "=0.5.0", features = ["wire"] }
 # the interned-value arena a generated model whose states hold handles links against
 warpspec-intern = { path = "../intern", version = "=0.5.0" }
 # the compact visited set, the spill tier and the memory probe, shared with the GPU backends

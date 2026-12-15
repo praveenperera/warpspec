@@ -525,6 +525,8 @@ pub enum GenFailure {
     },
     /// The startup draw stream cannot reproduce the check's evaluated calls
     DrawReplay(String),
+    /// An initial state could not be packed into the inferred layout
+    InitEncoding(String),
     /// Anything else, such as a construct the generator does not support
     Other(String),
 }

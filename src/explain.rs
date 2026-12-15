@@ -269,12 +269,9 @@ fn pruned_cause(found: &Value) -> Option<PrunedCause> {
 /// be classified, for `why`: TLC's exit code depends on the exception it raises, so the check
 /// never guesses one
 fn unclassified(name: &str, why: &str) -> Stop {
-    Stop::new(
-        StopKind::Generation,
-        format!(
-            "cannot tell which error TLC raises evaluating invariant {name} on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which decides TLC's exit code: {why}"
-        ),
-    )
+    Stop::unsettled_generation(format!(
+        "cannot tell which error TLC raises evaluating invariant {name} on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which decides TLC's exit code: {why}"
+    ))
 }
 
 /// TLC's exception class for the error the generator's staging `found` evaluating invariant
@@ -348,7 +345,7 @@ pub fn apply(
     if let Verdict::Error(EvalError::Invariant { replay, .. }) = verdict
         && let Err(why) = classify_replay(run, replay)?
     {
-        return Err(Stop::new(StopKind::Generation, why));
+        return Err(Stop::unsettled_generation(why));
     }
     if let Some(Site::Next { action }) =
         raised_before_deadlock_site(verdict, draft.stopped_bfs.as_ref(), tlc_ints)
@@ -474,8 +471,7 @@ pub fn apply(
             && !matches!(site, Site::Invariant { pruned: true, .. })
             && !pruned_end
         {
-            return Err(Stop::new(
-                StopKind::Generation,
+            return Err(Stop::unsettled_generation(
                 "TLC's integer overflow evaluating an invariant on a successor, where TLC's replay of the step may raise another error, which gives TLC's exit",
             ));
         }

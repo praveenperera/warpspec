@@ -714,6 +714,7 @@ impl Simulate {
 
 /// The runner's exit status, stdout and stderr
 pub struct RunOutput {
+    pub summary: Option<warpspec_abi::wire::RunnerSummary>,
     pub success: bool,
     pub stdout: String,
     pub stderr: String,
@@ -727,7 +728,13 @@ impl RunOutput {
         &self,
         sites: &[warpspec_trace::gen_meta::Site],
     ) -> crate::outcome::RunnerOutcome {
-        crate::outcome::parse_for_model(self.success, &self.stdout, &self.stderr, sites)
+        crate::outcome::from_driver(
+            self.success,
+            &self.stdout,
+            &self.stderr,
+            sites,
+            self.summary.as_ref(),
+        )
     }
 }
 
@@ -786,6 +793,7 @@ pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
             .1
     };
     Ok(RunOutput {
+        summary: None,
         success: out.status.success(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -860,6 +868,7 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
         .filter(|l| !crate::progress::runner_line(l))
         .collect();
     Some(RunOutput {
+        summary: out.summary,
         success: out.success,
         stdout: out.stdout,
         stderr,

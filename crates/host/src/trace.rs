@@ -2544,8 +2544,9 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
     // the successor TLC's trace ends at when a CONSTRAINT or ACTION_CONSTRAINT check on it
     // raised the error, with the slot that built it
     let mut raised: Option<(Vec<Val>, u32)> = None;
+    use warpspec_abi::wire::{ViolationDetail, ViolationKind};
     let (kind, name, head) = match (path.target, inv) {
-        (Target::Deadlock, _) => ("deadlock", None, "Error: Deadlock reached.".to_string()),
+        (Target::Deadlock, _) => (ViolationKind::Deadlock, None, "Error: Deadlock reached.".to_string()),
         (Target::Overflow, _) => {
             let last = path.states.last().ok_or_else(|| eyre!("an empty trace"))?;
             let n = path.states.len();
@@ -2576,16 +2577,16 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                     };
                     (fault.kind(), Some(a), head)
                 }
-                OverflowAction::Unnamed => ("encoding overflow", None, format!("Error: Encoding overflow computing a successor of state {n}")),
+                OverflowAction::Unnamed => (ViolationKind::Encoding, None, format!("Error: Encoding overflow computing a successor of state {n}")),
             }
         }
-        (Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_), Some(InvFailure::Violated(n))) => ("invariant", Some(n), format!("Error: Invariant {n} is violated")),
-        (Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_), Some(InvFailure::EvalError(n))) => ("invariant evaluation error", Some(n), format!("Error: Evaluating invariant {n} failed")),
-        (Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_), Some(InvFailure::Overflow(n))) => ("invariant encoding overflow", Some(n), format!("Error: Encoding overflow evaluating invariant {n}")),
+        (Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_), Some(InvFailure::Violated(n))) => (ViolationKind::Invariant, Some(n), format!("Error: Invariant {n} is violated")),
+        (Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_), Some(InvFailure::EvalError(n))) => (ViolationKind::InvariantEvaluation, Some(n), format!("Error: Evaluating invariant {n} failed")),
+        (Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_), Some(InvFailure::Overflow(n))) => (ViolationKind::InvariantOverflow, Some(n), format!("Error: Encoding overflow evaluating invariant {n}")),
         (Target::Invariant(c) | Target::KeptInvariant(c) | Target::PrunedInvariant(c), None) => bail!("invariant code {c:#x} with no failure to name"),
-        (Target::Property(PropertyKind::Initial, n), _) => ("initial property", Some(n), format!("Error: Property {n} is violated")),
-        (Target::Property(PropertyKind::Action, n), _) => ("action property", Some(n), format!("Error: Action property {n} is violated")),
-        (Target::Atom(n), _) => ("liveness atom error", Some(n), format!("Error: Evaluating the liveness check {n} failed")),
+        (Target::Property(PropertyKind::Initial, n), _) => (ViolationKind::Initial, Some(n), format!("Error: Property {n} is violated")),
+        (Target::Property(PropertyKind::Action, n), _) => (ViolationKind::Action, Some(n), format!("Error: Action property {n} is violated")),
+        (Target::Atom(n), _) => (ViolationKind::AtomError, Some(n), format!("Error: Evaluating the liveness check {n} failed")),
     };
     // TLC words a false invariant or initial-state property on an initial state apart
     let lone_initial = matches!(inv, Some(InvFailure::Violated(_))) || matches!(path.target, Target::Property(PropertyKind::Initial, _));
@@ -2620,17 +2621,12 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
         steps.push(step_json::<P>(s, i + 1, action::<P>(*slot), *slot)?);
     }
 
-    let mut violation = json!({"kind": kind, "name": name});
-    if let Some(r) = raised_class {
-        violation["raised"] = json!(r.name());
-    }
-    if let Some(s) = site {
-        violation["site"] = json!(s);
-    }
-    if let Some(st) = stage {
-        violation["stage"] = json!(st.as_str());
-    }
-    Ok(RenderOutcome::Rendered(Rendered { text, json: json!({"violation": violation, "trace": steps}) }))
+    let violation = ViolationDetail {
+        kind, name: name.map(str::to_owned), site,
+        raised: raised_class.map(crate::generated::Raised::kind),
+        stage: stage.map(|s| warpspec_abi::FaultStage::of_code(s.flag())),
+    };
+    Ok(RenderOutcome::Rendered(Rendered { text, json: serde_json::to_value(warpspec_abi::wire::FailureTrace { violation, trace: steps })? }))
 }
 
 /// A liveness counterexample: a behavior that runs from an initial state through `stem` into

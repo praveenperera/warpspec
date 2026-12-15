@@ -584,9 +584,7 @@ pub fn apply_finalizers(
                 })
         )
     {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state",
+        return Err(Stop::unsupported("an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state",
         )
         .with_hint(
             "fix the incomplete initial state, or remove POSTCONDITION and _POSSIBLE from the cfg",
@@ -598,9 +596,7 @@ pub fn apply_finalizers(
         && matches!(verdict, Verdict::Deadlock)
         && draft.trace.is_none()
     {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "the continued search has no trace it could verify, within --trace-limit, to the deadlock its POSTCONDITION reads as CounterExample, so it stops without a verdict",
+        return Err(Stop::unsupported("the continued search has no trace it could verify, within --trace-limit, to the deadlock its POSTCONDITION reads as CounterExample, so it stops without a verdict",
         )
         .with_hint("raise --trace-limit, or run without --continue"));
     }
@@ -608,9 +604,7 @@ pub fn apply_finalizers(
     // deadlock checking on, passing the trace to that state as CounterExample (console |-> FALSE),
     // which an empty one would contradict
     if draft.then_deadlocked && matches!(verdict, Verdict::Error(_)) && draft.trace.is_none() {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample, so it stops without a verdict",
+        return Err(Stop::unsupported("the search has no trace it could verify, within --trace-limit, to the error whose POSTCONDITION reads it as CounterExample, so it stops without a verdict",
         )
         .with_hint("raise --trace-limit"));
     }
@@ -706,7 +700,7 @@ pub fn apply_finalizers(
         // TLC would have stopped at that state, before whatever the search went on to find
         stop_before(why, dumps, draft, verdict);
     } else if wrote_trace && let Some(reason) = report.refusal() {
-        *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, reason));
+        *verdict = Verdict::Stopped(Stop::unsupported(reason));
     } else if let Some(c) = report.constant_error() {
         let msg = match &c.holds {
             Holds::Constant(m) => m.clone(),
@@ -739,7 +733,7 @@ pub fn apply_finalizers(
                 stats: verdict.stats().cloned().map(Box::new),
             };
         } else if let Some(r) = report.refusal() {
-            *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, r).with_hint(
+            *verdict = Verdict::Stopped(Stop::unsupported(r).with_hint(
                 "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from the cfg to check the model without it",
             ));
         }
@@ -803,7 +797,7 @@ fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verd
 /// check stops with no verdict and none of the counterexamples it found
 fn stop_before(why: String, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
     *verdict = Verdict::Stopped(
-        Stop::new(StopKind::Generation, why)
+        Stop::unsupported(why)
             .with_hint("remove the _POSSIBLE entry from the cfg to check the model without it"),
     );
     draft.possible_stop = Some(PossibleStop::Unknown);

@@ -1145,7 +1145,7 @@ fn simulated_constraint_error(
             "the simulation stopped on an error the {constraint} raised on a successor of action {action}: TLC's simulator checks that successor's invariants and action properties before its {constraint}, and warpspec checks them after it, so warpspec cannot answer as TLC does"
         ),
     )
-    .with_hint("check the spec without -simulate, whose search checks the constraints before the invariants as TLC's does"))
+    .classified(warpspec_abi::wire::StopDisposition::Unsettled).with_hint("check the spec without -simulate, whose search checks the constraints before the invariants as TLC's does"))
 }
 
 /// The stop of a breadth-first or depth-first check whose invariant failed to evaluate on a
@@ -1153,9 +1153,10 @@ fn simulated_constraint_error(
 /// TLC's exit: warpspec never reports TLC's 76 in its place
 fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
     if let Verdict::Error(EvalError::ContinuedInvariant { name, raised }) = verdict {
-        return raised
-            .unsettled(name)
-            .map(|why| Stop::new(StopKind::Unsettled, why));
+        return raised.unsettled(name).map(|why| {
+            Stop::new(StopKind::Runner, why)
+                .classified(warpspec_abi::wire::StopDisposition::Unsettled)
+        });
     }
     let Verdict::Error(EvalError::Invariant { name, replay }) = verdict else {
         return None;
@@ -1177,7 +1178,7 @@ fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
                 "evaluating invariant {name} failed on a successor, and {UNSETTLED_REPLAY}, which gives TLC's exit: {why}"
             ),
         )
-        .with_hint(hint),
+        .classified(warpspec_abi::wire::StopDisposition::Unsettled).with_hint(hint),
     )
 }
 
@@ -1224,6 +1225,7 @@ fn unsettled_error_class(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
                  standard-module exit 255), so the check stops rather than guess TLC's exit code"
             ),
         )
+        .classified(warpspec_abi::wire::StopDisposition::Unsettled)
         .with_hint("check this spec with --cpu-backend interp, or with TLC"),
     )
 }
@@ -1300,7 +1302,9 @@ fn resolve_unknown_stop(draft: &mut Draft, verdict: &mut Verdict) {
     draft.postcondition = None;
     draft.stopped_bfs = None;
     draft.trace_dumps.clear();
-    *verdict = Stop::new(StopKind::Runner, message).into();
+    *verdict = Stop::new(StopKind::Runner, message)
+        .classified(warpspec_abi::wire::StopDisposition::Unsettled)
+        .into();
 }
 
 /// Settings the post-search generator passes read from `run`
@@ -1653,6 +1657,7 @@ fn run_simulate_runner(
         .map_err(|e| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display())))?
         .1;
     Ok(runner::RunOutput {
+        summary: None,
         success: out.status.success(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -1697,6 +1702,7 @@ fn run_ready(
             StopKind::Generation,
             "unsupported: the generated model has no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
         )
+        .classified(warpspec_abi::wire::StopDisposition::Unsupported)
         .with_hint("re-run with --no-cache or clear the cache with `warpspec cache clean`"));
     }
     // every expansion shares the same TLC registers
@@ -1850,16 +1856,12 @@ fn run_ready(
     report.verification_trace = parsed.verification_trace;
     // the report says how the pass checked the PROPERTIES only once it ran, not when the
     // runner refused the run or stopped before it
-    let pass_ran = report
-        .runner
-        .as_ref()
-        .is_some_and(|r| r["extra"].get("liveness").is_some());
-    if !pass_ran {
+    report.diagnostics = Diagnostics::parse(report.runner.as_ref());
+    if report.diagnostics.extra.liveness.is_none() {
         report.symmetry_liveness = None;
     }
     report.stopped_dfid = parsed.stopped_dfid;
     report.stopped_bfs = parsed.stopped_bfs;
-    report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     if let Some(c) = report.diagnostics.coverage.as_mut() {
         c.list_untaken(&ready.actions);
     }
@@ -2182,19 +2184,16 @@ fn prepare_with_generate(
     // this generation saw them give; a record that cannot be read would run them again
     if let (Some(a), Some(record)) = (after.as_mut(), &generated.io_record) {
         let text = std::fs::read_to_string(record).map_err(|e| {
-            Stop::new(
-                StopKind::Generation,
-                format!("read the generation's I/O record {}: {e}", record.display()),
-            )
+            Stop::generation_fault(format!(
+                "read the generation's I/O record {}: {e}",
+                record.display()
+            ))
         })?;
         a.assumed_io = Some(serde_json::from_str(&text).map_err(|e| {
-            Stop::new(
-                StopKind::Generation,
-                format!(
-                    "parse the generation's I/O record {}: {e}",
-                    record.display()
-                ),
-            )
+            Stop::generation_fault(format!(
+                "parse the generation's I/O record {}: {e}",
+                record.display()
+            ))
         })?);
     }
     if check_generator.startup.is_none()
@@ -2502,6 +2501,7 @@ pub(crate) fn refuse_init_cut(
     if let Some((flag, why)) = refused {
         return Err(
             Stop::new(StopKind::Generation, format!("unsupported: {why}"))
+                .classified(warpspec_abi::wire::StopDisposition::Unsupported)
                 .with_hint(format!("check it without {flag}, or with TLC")),
         );
     }
@@ -3047,7 +3047,9 @@ fn zero_rustc_stage(
         if !hints.iter().any(|h| h.contains("--cpu-backend rustc")) {
             hints.push(RUSTC_OPT_IN);
         }
-        return Err(Stop::new(kind, format!("{flag}: {why}")).with_hint(hints.join("; ")));
+        return Err(Stop::new(kind, format!("{flag}: {why}"))
+            .classified(warpspec_abi::wire::StopDisposition::Unsupported)
+            .with_hint(hints.join("; ")));
     }
 
     let build = |what: String| Stop::new(StopKind::Build, what);
@@ -3158,7 +3160,12 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
         } else {
             format!("drop {flag}, or the cfg's _POSSIBLE section")
         };
-        return Err(Stop::new(StopKind::Usage, why).with_hint(hint));
+        let stop = Stop::new(StopKind::Usage, why).with_hint(hint);
+        return Err(if flags {
+            stop
+        } else {
+            stop.classified(warpspec_abi::wire::StopDisposition::Unsupported)
+        });
     }
     let extra = [
         (
@@ -3185,6 +3192,7 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
                 "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, which does not combine with {flag}"
             ),
         )
+        .classified(warpspec_abi::wire::StopDisposition::Unsupported)
         .with_hint(format!("drop {flag}, or the cfg's _POSSIBLE section"))),
         (None, _) => Ok(()),
     }

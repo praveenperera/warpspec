@@ -269,20 +269,17 @@ impl ActionFail {
         self,
         fault: impl FnOnce() -> Option<Fault>,
     ) -> Result<(Value, String)> {
+        use warpspec_abi::wire::{Property, PropertyError, PropertyStatus};
         let property = self.property::<P>();
         match self {
             Self::Violated(_) => Ok((
-                json!({"status": "property_violated", "kind": "action", "property": property}),
+                PropertyStatus::PropertyViolated { kind: Property::Action, property: property.into() }.record(),
                 format!("Error: Action property {property} is violated."),
             )),
             Self::Error(k) => {
                 let fault = fault();
                 let raised = match fault {
-                    Some(Fault::Assert) => "assert",
-                    Some(Fault::Eval) => "error",
-                    Some(Fault::Module) => "module",
-                    Some(Fault::Undefined) => "undefined",
-                    Some(Fault::Unknown) => "unknown",
+                    Some(f @ (Fault::Assert | Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown)) => crate::generated::Raised::of(Some(f)).expect("evaluation fault").kind(),
                     Some(Fault::Overflow) => {
                         return Err(atom_overflow::<P>(
                             P::meta().live.state_atoms,
@@ -303,13 +300,7 @@ impl ActionFail {
                     head.push_str("\nThe first argument of Assert evaluated to FALSE.");
                 }
                 Ok((
-                    json!({
-                        "status": "property_error",
-                        "kind": "action",
-                        "property": property,
-                        "raised": raised,
-                        "violation": {"kind": "action property error", "name": property},
-                    }),
+                    PropertyStatus::PropertyError { kind: PropertyError::Action, property: property.into(), raised }.record(),
                     head,
                 ))
             }
@@ -383,15 +374,8 @@ impl<St> AtomRaised<St> {
 
 /// The `raised` string of a run's `property_error` for an error TLC raises evaluating a
 /// `PROPERTY`, or `None` for an encoding check.
-pub(crate) fn raised_name(fault: Option<Fault>) -> Option<&'static str> {
-    match fault {
-        Some(Fault::Assert) => Some("assert"),
-        Some(Fault::Eval) => Some("error"),
-        Some(Fault::Module) => Some("module"),
-        Some(Fault::Undefined) => Some("undefined"),
-        Some(Fault::Unknown) => Some("unknown"),
-        Some(Fault::Overflow) | None => None,
-    }
+pub(crate) fn raised_name(fault: Option<Fault>) -> Option<RaisedKind> {
+    crate::generated::Raised::of(fault).map(crate::generated::Raised::kind)
 }
 
 /// The name of the liveness atom `code` (1-based) past the first `base` atoms.
@@ -741,7 +725,7 @@ impl Cutoff {
     /// The runner's `stopped_bfs`: TLC's totals after an error inside Init, at depth 1 with
     /// the distinct states on the queue and no count of initial states, as Init never finished.
     pub fn stopped_bfs(self) -> Value {
-        json!({"depth": 1, "generated": self.generated, "distinct": self.distinct, "queue": self.distinct, "init": null})
+        serde_json::to_value(warpspec_abi::wire::StoppedBfs { depth: 1, generated: self.generated, distinct: self.distinct, queue: self.distinct, init: None, init_generated: None }).expect("serializable cutoff")
     }
 }
 
@@ -1746,25 +1730,22 @@ pub(crate) enum ReplaySeen {
 
 impl ReplaySeen {
     /// The runner's JSON for it, under the stop's `replay` key
-    pub(crate) fn json(&self) -> Value {
+    pub(crate) fn wire(&self) -> warpspec_abi::wire::Replay {
+        use warpspec_abi::wire::Replay;
         match self {
-            Self::Quiet => json!({ "outcome": "quiet" }),
-            Self::Skipped => json!({ "outcome": "skipped" }),
-            Self::Violated(check) => json!({ "outcome": "violated", "check": check.as_wire() }),
-            Self::Raised {
-                check,
-                kind,
-                name,
-                state,
-            } => json!({
-                "outcome": "raised",
-                "check": check.as_wire(),
-                "kind": kind.map(RaisedKind::as_wire),
-                "name": name,
-                "state": state,
-            }),
-            Self::Unknown(why) => json!({ "outcome": "unknown", "why": why }),
+            Self::Quiet => Replay::Quiet {},
+            Self::Skipped => Replay::Skipped {},
+            Self::Violated(check) => Replay::Violated { check: *check },
+            Self::Raised { check, kind, name, state } => Replay::Raised {
+                check: *check, kind: *kind, name: name.map(str::to_owned),
+                state: state.as_ref().map(|v| v.as_object().expect("replay state").clone()),
+            },
+            Self::Unknown(why) => Replay::Unknown { why: (*why).to_owned().try_into().expect("replay reason") },
         }
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        serde_json::to_value(self.wire()).expect("serializable replay")
     }
 }
 

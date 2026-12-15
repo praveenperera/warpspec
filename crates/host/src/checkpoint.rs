@@ -773,6 +773,7 @@ pub(crate) enum Step {
 /// A run's checkpointing: where it saves, when, and the checkpoint it resumed from
 pub(crate) struct Session {
     dir: PathBuf,
+    report_dir: NonEmpty,
     interval: Duration,
     last: Instant,
     started: Instant,
@@ -790,7 +791,7 @@ pub(crate) struct Session {
     intern: Option<InternHooks>,
     resume: Option<Loaded>,
     /// `--recover`'s directory and depth, for the report
-    resumed: Option<(PathBuf, u64)>,
+    resumed: Option<(NonEmpty, u64)>,
     prior_s: f64,
     /// The data directory `dir/manifest.json` names, which no save may touch
     committed: Option<String>,
@@ -966,6 +967,8 @@ fn try_lock(f: &File) -> std::io::Result<bool> {
     }
 }
 
+use warpspec_abi::wire::{Arena, CheckpointManifest, CheckpointTotals, NonEmpty};
+
 /// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files.
 /// Returns whether `totals.init` was absent (a checkpoint written before `init` was recorded),
 /// so `Session::open` can recover it from the loaded model once its arena is restored
@@ -1026,39 +1029,36 @@ fn load<P: Spec>(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     }
 
     let parse = || -> Option<(Loaded, bool)> {
-        let t = m.get("totals")?;
-        let u = |k: &str| t.get(k).and_then(Value::as_u64);
-        let (init, init_missing) = match t.get("init") {
-            Some(v) => (v.as_u64()?, false),
-            None => (0, true),
-        };
-        let tot = Totals { init, gen_all: u("generated_all")?, gen_in: u("generated_in_model")?, distinct: u("distinct")?, depth: u("depth")?, widest: u("widest_level")? };
-        let data = m.get("data")?.as_str()?;
+        let body: CheckpointManifest = serde_json::from_value(body).ok()?;
+        let t = body.totals;
+        let init_missing = t.init.is_none();
+        let tot = Totals { init: t.init.unwrap_or_default(), gen_all: t.generated_all, gen_in: t.generated_in_model, distinct: t.distinct, depth: t.depth, widest: t.widest_level };
+        let data = body.data.as_str();
         if !ours(data) || data.ends_with(".tmp") {
             return None;
         }
 
-        let visited = m.get("visited")?.as_array()?.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
+        let visited = body.visited.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
         // the version says whether the keys are 128-bit, and so does every segment
         if version != Some(version_of(&visited)) {
             return None;
         }
-        let f = m.get("frontier")?;
+        let f = &body.frontier;
         Some((
             Loaded {
                 from: dir.to_path_buf(),
                 name: data.to_string(),
                 data: dir.join(data),
-                seq: m.get("seq")?.as_u64()?,
+                seq: body.seq,
                 tot,
                 visited,
                 frontier: Entry::parse(f)?,
                 states: f.get("states")?.as_u64()?,
                 words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
-                seconds: m.get("milliseconds").and_then(Value::as_u64).unwrap_or(0) as f64 / 1000.0,
-                arena: match m.get("intern") {
+                seconds: body.milliseconds as f64 / 1000.0,
+                arena: match body.intern {
                     None => None,
-                    Some(a) => Some((a.get("bytes")?.as_u64()?, u64::from_str_radix(a.get("fnv")?.as_str()?, 16).ok()?)),
+                    Some(a) => Some((a.bytes, u64::from_str_radix(a.fnv.as_str(), 16).ok()?)),
                 },
             },
             init_missing,
@@ -1088,14 +1088,17 @@ impl Session {
     /// run checks deadlock, which must match the run that saved the checkpoint
     pub(crate) fn open<P: Spec>(args: &CheckpointArgs, mode: Mode, deadlock: bool) -> Result<Option<Self>> {
         args.validate()?;
-        if !args.active() {
+        let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
-        }
+        };
+        // refuse unreportable paths before creating or locking either directory
+        let path = |d: &Path| NonEmpty::try_from(d.display().to_string()).map_err(|_| eyre!("checkpoint directory cannot be blank"));
+        let report_dir = path(&dir)?;
+        let recovered_from = args.recover.as_deref().map(path).transpose()?;
 
         // a signal from here on pauses at the first level boundary rather than ending the run
         install_handlers();
         let id = identity::<P>(deadlock);
-        let dir = args.checkpoint.clone().or_else(|| args.recover.clone()).expect("active");
         let flag = if args.checkpoint.is_some() { "--checkpoint" } else { "--recover" };
         // the locks come first, so no other run saves into a checkpoint while this one reads it
         let mut locks = vec![lock(&dir, flag)?];
@@ -1138,6 +1141,7 @@ impl Session {
         };
         Ok(Some(Self {
             dir,
+            report_dir,
             interval: Duration::from_secs(args.checkpoint_interval.unwrap_or(DEFAULT_INTERVAL)),
             last: now,
             started: now,
@@ -1150,7 +1154,7 @@ impl Session {
             identity: id,
             words: P::words(),
             intern,
-            resumed: resume.as_ref().map(|l| (l.from.clone(), l.tot.depth)),
+            resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
             resume,
             committed,
@@ -1228,7 +1232,7 @@ impl Session {
                 let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
                 f.sync_all()?;
-                Some(json!({"name": ARENA, "bytes": bytes.len(), "fnv": format!("{:016x}", fnv(&bytes))}))
+                Some(Arena { name: ARENA.to_string().try_into().expect("arena file"), bytes: bytes.len() as u64, fnv: format!("{:016x}", fnv(&bytes)).try_into().expect("hex checksum") })
             }
             None => None,
         };
@@ -1236,22 +1240,15 @@ impl Session {
         rename(&tmp, &data, &self.dir)?;
         let mut fr = frontier.to_json();
         fr["states"] = json!(states);
-        let mut manifest = json!({
-            "format": FORMAT,
-            "version": version_of(&st.visited),
-            "seq": self.seq,
-            "data": name,
-            "mode": self.mode.name(),
-            "identity": self.identity,
-            "totals": {"init": tot.init, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in, "distinct": tot.distinct, "depth": tot.depth, "widest_level": tot.widest},
-            "visited": st.visited.iter().map(Segment::to_json).collect::<Vec<_>>(),
-            "frontier": fr,
-            // a whole number, since a float may not parse back to the bits the checksum saw
-            "milliseconds": ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
-        });
-        if let Some(a) = arena {
-            manifest["intern"] = a;
-        }
+        let mut manifest = serde_json::to_value(CheckpointManifest {
+            format: FORMAT.into(), version: version_of(&st.visited), seq: self.seq,
+            data: name.clone().try_into().expect("checkpoint directory"), mode: Some(self.mode.name().into()),
+            identity: self.identity.clone(),
+            totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
+            visited: st.visited.iter().map(Segment::to_json).collect(),
+            frontier: fr, intern: arena,
+            milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
+        })?;
         manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
         let next = self.dir.join(format!("{MANIFEST}.tmp"));
         {
@@ -1278,19 +1275,13 @@ impl Session {
     /// Adds the checkpointing report to a run's summary, marking it paused when it stopped at
     /// a boundary
     pub(crate) fn report(&self, mut out: Value, paused: bool) -> Value {
-        out["checkpoint"] = json!({
-            "dir": self.dir.display().to_string(),
-            "saves": self.saves,
-            "save_s": self.save_s,
-            "depth": self.saved_depth,
-            "mode": self.mode.name(),
-            "recovered_from": self.resumed.as_ref().map(|(d, _)| d.display().to_string()),
-            "recovered_depth": self.resumed.as_ref().map(|(_, d)| d),
-            "seconds_total": self.prior_s + self.started.elapsed().as_secs_f64(),
-        });
-        if paused {
-            out["status"] = json!("paused");
-        }
+        warpspec_abi::wire::CheckpointReport {
+            dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
+            depth: self.saved_depth, mode: Some(self.mode.name().into()),
+            recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
+            recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
+            seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
+        }.attach(&mut out, paused);
 
         out
     }
@@ -1523,6 +1514,19 @@ pub(crate) fn reported(ck: Option<Session>, out: Value, paused: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(warpspec_repo_models)]
+    #[test]
+    fn blank_checkpoint_paths_fail_before_locking() {
+        type P = crate::generated::trace_diehard::Params;
+        for args in [
+            CheckpointArgs { checkpoint: Some(PathBuf::new()), ..Default::default() },
+            CheckpointArgs { recover: Some(PathBuf::from("   ")), ..Default::default() },
+        ] {
+            let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("blank path");
+            assert_eq!(err.to_string(), "checkpoint directory cannot be blank");
+        }
+    }
 
     #[test]
     fn a_forwarded_invariant_preserves_the_whole_saved_check() {

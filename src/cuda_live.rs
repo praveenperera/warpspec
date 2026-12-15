@@ -59,7 +59,7 @@ pub fn refusal(
             )
             .refused()
             .expect("compact refuses liveness");
-            Err(Stop::new(StopKind::Usage, why).with_hint(
+            Err(Stop::new(StopKind::Usage, why).classified(warpspec_abi::wire::StopDisposition::Unsupported).with_hint(
                 "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
             ))
         }
@@ -226,15 +226,11 @@ pub fn run(
     sized["seconds"] = json!(pre.seconds);
     let tot = out.totals;
     let secs = pre.seconds + out.search_s + out.check_s;
-    let per_s = secs.max(1e-9);
-    let mut summary = json!({
-        "spec": meta.name, "mode": "cuda-liveness", "generated_model": true,
-        "state_bytes": meta.words * 8, "init": tot.init,
-        "init_generated": meta.init_generated,
-        "distinct": tot.distinct, "generated_all": tot.gen_all, "generated_in_model": tot.gen_in,
-        "depth": tot.depth, "widest_level": tot.widest, "seconds": secs,
-        "distinct_per_s": tot.distinct as f64 / per_s, "generated_per_s": tot.gen_all as f64 / per_s,
-        "extra": {
+    let mut summary = tot.wire(meta.init_generated, secs).record(
+        &meta.name,
+        "cuda-liveness",
+        meta.words * 8,
+        json!({
             "device": format!("{} ({})", out.device, tc.arch),
             "compile_s": kernels.compile_s, "setup_s": pre.setup_s + out.setup_s,
             "safety_search": sized,
@@ -244,8 +240,8 @@ pub fn run(
                 "check_s": out.check_s, "product_nodes": out.product_nodes,
                 "launches": out.launches,
             },
-        },
-    });
+        }),
+    );
     let mut ran = Ran {
         success: false,
         stdout: String::new(),
@@ -257,7 +253,7 @@ pub fn run(
     };
     match out.verdict {
         Verdict::Holds => {
-            summary["status"] = json!("ok");
+            warpspec_abi::wire::PropertyStatus::Ok.attach(&mut summary);
             ran.success = true;
             ran.stdout = summary.to_string();
         }
@@ -301,9 +297,12 @@ pub fn run(
             }
         }
         Verdict::InitialViolated(property) => {
-            summary["status"] = json!("property_violated");
-            summary["kind"] = json!("initial");
-            summary["property"] = json!(property);
+            use warpspec_abi::wire::{Property, PropertyStatus};
+            PropertyStatus::PropertyViolated {
+                kind: Property::Initial,
+                property,
+            }
+            .attach(&mut summary);
             ran.stdout = summary.to_string();
         }
         Verdict::Temporal {
@@ -311,11 +310,17 @@ pub fn run(
             check,
             lasso,
         } => {
-            summary["status"] = json!("liveness_violated");
-            summary["kind"] = json!("temporal");
-            summary["property"] = json!(property);
+            use warpspec_abi::wire::{Lasso, PropertyStatus, Temporal};
+            PropertyStatus::LivenessViolated {
+                kind: Temporal::Temporal,
+                property,
+                lasso: Lasso {
+                    stem: lasso.stem_steps(),
+                    cycle: lasso.cycle_steps(),
+                },
+            }
+            .attach(&mut summary);
             summary["check"] = json!(check);
-            summary["lasso"] = json!({"stem": lasso.stem_steps(), "cycle": lasso.cycle_steps()});
             ran.stdout = summary.to_string();
         }
         Verdict::Unordered(why) => {
