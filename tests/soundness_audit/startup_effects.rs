@@ -873,3 +873,110 @@ Post == TLCGet("distinct") = 1 /\ {first} /\ IOExec(<<"/bin/sh", "-c", "echo ran
         }
     }
 }
+
+/// TLC cannot read a write-only file after truncation, or count a directory as an empty CSV
+#[cfg(unix)]
+#[test]
+fn pending_writes_preserve_file_access_and_create_parent_directories() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::harness::AUTO_COLD;
+
+    for (path, read, invariant, in_post) in [
+        (
+            "state.json",
+            r#"JsonDeserialize("state.json") = <<x>>"#,
+            true,
+            false,
+        ),
+        (
+            "state.json",
+            r#"JsonDeserialize("state.json") = <<0>>"#,
+            false,
+            false,
+        ),
+        (
+            "state.json",
+            r#"JsonDeserialize("state.json") = <<0>>"#,
+            false,
+            true,
+        ),
+        ("sub/a.json", r#"CSVRecords("sub") = 0"#, false, false),
+        ("sub/a.json", r#"CSVRecords("sub") = 0"#, false, true),
+    ] {
+        let write = if in_post {
+            format!(r#" /\ JsonSerialize("{path}", <<0>>)"#)
+        } else {
+            format!(r#" /\ JsonSerialize("{path}", <<x>>)"#)
+        };
+        let init = if in_post { "" } else { &write };
+        let post = if in_post { &write } else { "" };
+        let (property, cfg) = if invariant {
+            (format!("Inv == {read}"), "INVARIANT Inv")
+        } else {
+            (
+                format!(r#"Post == TLCGet("distinct") = 1{post} /\ {read}"#),
+                "POSTCONDITION Post",
+            )
+        };
+        let tla = format!(
+            "---- MODULE Main ----\nEXTENDS Naturals, TLC, CSV, Json\nVARIABLE x\nInit == x = 0{init}\nNext == x' = x\n{property}\n====\n"
+        );
+        for (backend, extra) in [
+            (AUTO_COLD, &[][..]),
+            ("interp", &[]),
+            ("jit", &[]),
+            ("jit", &["--compact", "64"]),
+            ("rustc", &[]),
+        ] {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join(path);
+            let restricted = path == "state.json";
+            if restricted {
+                fs::write(&file, "[9]").unwrap();
+                fs::set_permissions(&file, Permissions::from_mode(0o200)).unwrap();
+                // privileged users can read a write-only file
+                if fs::read(&file).is_ok() {
+                    continue;
+                }
+            }
+            write_spec(
+                dir.path(),
+                "Main",
+                &tla,
+                &format!("INIT Init\nNEXT Next\n{cfg}\n"),
+            );
+            let (code, v) = check_in(dir.path(), "Main", backend, extra);
+            // a trace can repeat the write, and compiled searches cannot order Init writes
+            let stopped = invariant || (!in_post && matches!(backend, "jit" | "rustc"));
+            assert!(v["trace"].is_null(), "{v}");
+            if restricted {
+                assert_eq!(
+                    fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                    0o200
+                );
+                fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+            }
+            if stopped {
+                assert_eq!(code, Some(1), "{backend} {extra:?}: {v}");
+                assert_eq!(v["result"], "stopped");
+                assert_eq!(v["error"]["kind"], "generation");
+                assert!(v["stats"].is_null() && v["violation"].is_null());
+                if restricted {
+                    assert_eq!(fs::read_to_string(file).unwrap(), "[9]");
+                } else {
+                    assert!(!dir.path().join("sub").exists());
+                }
+            } else {
+                assert_eq!(code, Some(10), "{backend} {extra:?}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1));
+                assert_eq!(v["stats"]["queue"], 0);
+                assert_eq!(v["violation"]["kind"], "postcondition");
+                assert_eq!(v["violation"]["property"], "Post");
+                assert_eq!(v["postcondition"]["checked"][0]["outcome"], "failed");
+                assert_eq!(fs::read_to_string(file).unwrap(), "[0]");
+            }
+        }
+    }
+}

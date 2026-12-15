@@ -37,6 +37,7 @@ pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
 use warpspec_value::draw::{DrawCall, Input, StartupDraw};
+use warpspec_value::file::{self, FileWas, Update};
 use warpspec_value::val::TLC_LISTED_SUBSET_BASE;
 use warpspec_value::{Budget, Interner};
 
@@ -467,20 +468,6 @@ pub struct Write {
     pub mkdir: bool,
 }
 
-/// What a path held when a run looked at it
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileWas {
-    /// Nothing
-    Missing,
-    /// A directory, which a process may have made where a file was
-    Dir,
-    /// A file with these bytes
-    Bytes(Vec<u8>),
-    /// A file reading gave this error for
-    Unreadable(String),
-}
-
 /// Why Java cannot open a file to write, as `FileOutputStream` says it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unwritable {
@@ -720,6 +707,20 @@ fn apply_writes(writes: &[Write], before: &mut Snapshot) -> R<()> {
 }
 
 impl Write {
+    fn pending(&self) -> file::Write<'_> {
+        file::Write {
+            path: &self.path,
+            data: &self.data,
+            update: if self.append {
+                Update::Append
+            } else if self.mkdir {
+                Update::ReplaceWithParents
+            } else {
+                Update::Replace
+            },
+        }
+    }
+
     fn apply(&self, permit: WorldWritePermit<'_>) -> R<()> {
         let mode = if self.append {
             effect_io::WriteMode::Append
@@ -2104,7 +2105,6 @@ impl Builtins {
         }
         let at = |this: &mut Self, a: &Path| match this.view(a) {
             FileWas::Dir => At::Dir,
-            FileWas::Missing if this.made_dir(a) => At::Dir,
             FileWas::Missing => At::Nothing,
             FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
         };
@@ -3516,12 +3516,17 @@ impl Builtins {
         }
     }
 
-    /// Whether a recorded write that makes its directories makes `dir`
+    /// A process may remove files and directories created by all earlier writes
+    fn pending_files(&self) -> impl Iterator<Item = file::Write<'_>> {
+        let from = self
+            .last_run
+            .map_or(0, |l| l.writes)
+            .max(self.startup_writes);
+        self.io.writes[from..].iter().map(Write::pending)
+    }
+
     fn made_dir(&self, dir: &Path) -> bool {
-        self.io
-            .writes
-            .iter()
-            .any(|w| w.mkdir && w.path != dir && w.path.starts_with(dir))
+        self.pending_files().any(|w| w.creates_directory(dir))
     }
 
     /// Records a file write, which the generator performs once the model is generated:
@@ -3591,28 +3596,7 @@ impl Builtins {
 
     /// What file `p` holds as this round's writes and processes leave it
     fn view(&mut self, p: &Path) -> FileWas {
-        let base = self.base(p);
-        let from = self
-            .last_run
-            .map_or(0, |l| l.writes)
-            .max(self.startup_writes);
-        let writes: Vec<&Write> = self.io.writes[from..]
-            .iter()
-            .filter(|w| w.path == p)
-            .collect();
-        let full = writes.iter().rposition(|w| !w.append);
-        let mut bytes = match (full, base) {
-            (Some(i), _) => writes[i].data.clone(),
-            (None, FileWas::Bytes(b)) => b,
-            (None, was @ (FileWas::Dir | FileWas::Unreadable(_))) => return was,
-            (None, FileWas::Missing) if writes.is_empty() => return FileWas::Missing,
-            // an append creates the file
-            (None, FileWas::Missing) => Vec::new(),
-        };
-        for w in &writes[full.map_or(0, |i| i + 1)..] {
-            bytes.extend_from_slice(&w.data);
-        }
-        FileWas::Bytes(bytes)
+        self.base(p).overlay(p, self.pending_files())
     }
 
     /// The text of a file, as the writes recorded so far leave it

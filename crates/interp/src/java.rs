@@ -31,6 +31,7 @@ use crate::value::{Atom, Budget, Dom, Lazy, Value, cmp, eq, fun_sorted};
 use crate::{cbor, formats};
 
 use warpspec_abi::effect_gate::{EffectEvent, Observation, ProcessPermit, WorldWritePermit};
+use warpspec_value::file::{self, FileWas, Update};
 warpspec_abi::effect_io!();
 
 /// Whether a file operation still needs permission to change the world
@@ -322,16 +323,6 @@ impl Held {
 /// How far [`Machine::held`] follows definitions and arguments
 const HELD_DEPTH: u32 = 64;
 
-/// What a path held when an operator looked at it
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FileWas {
-    Missing,
-    Dir,
-    Bytes(Vec<u8>),
-    /// A file reading gave this error for
-    Unreadable(String),
-}
-
 /// What file `p` holds on disk now
 fn file_was(p: &Path) -> FileWas {
     if p.is_dir() {
@@ -410,6 +401,18 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 impl PendingWrite {
+    fn pending(&self) -> file::Write<'_> {
+        file::Write {
+            path: &self.path,
+            data: &self.data,
+            update: if self.appends() {
+                Update::Append
+            } else {
+                Update::ReplaceWithParents
+            },
+        }
+    }
+
     fn appends(&self) -> bool {
         matches!(self.op, Java::CsvWrite | Java::CsvWriteRecord)
     }
@@ -1495,29 +1498,20 @@ impl<'p> Machine<'p> {
                 p.display()
             )));
         }
-        if self.pending_directory(p) {
-            return Ok(FileWas::Dir);
-        }
-        let mut was = file_was(p);
-        for w in self.pending_writes.borrow().iter().filter(|w| w.path == p) {
-            if w.appends() {
-                match &mut was {
-                    FileWas::Bytes(bytes) => bytes.extend_from_slice(&w.data),
-                    FileWas::Missing => was = FileWas::Bytes(w.data.clone()),
-                    FileWas::Dir | FileWas::Unreadable(_) => {}
-                }
-            } else {
-                was = FileWas::Bytes(w.data.clone());
-            }
-        }
-        Ok(was)
+        Ok(file_was(p).overlay(
+            p,
+            self.pending_writes
+                .borrow()
+                .iter()
+                .map(PendingWrite::pending),
+        ))
     }
 
     fn pending_directory(&self, p: &Path) -> bool {
         self.pending_writes
             .borrow()
             .iter()
-            .any(|w| !w.appends() && w.path != p && w.path.starts_with(p))
+            .any(|w| w.pending().creates_directory(p))
     }
 
     /// The text of a file

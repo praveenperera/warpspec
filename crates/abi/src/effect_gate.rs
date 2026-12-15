@@ -268,6 +268,8 @@ impl RunHandle {
     pub fn adopted(gate: &mut EffectGate, grant: LiveGrant) -> Result<Self, EffectGateError> {
         match gate.startup() {
             StartupPhase::Committed(record) if record.status == StartupStatus::Failed => {
+                gate.running(&grant.authority)?;
+                gate.complete_adoption()?;
                 Ok(Self::Stopped(grant.authority))
             }
             _ => gate
@@ -591,19 +593,27 @@ impl EffectGate {
         &mut self,
         authority: LiveAuthority,
     ) -> Result<SearchAuthority, Refused<LiveAuthority>> {
-        let checked = self.search_startup(&authority).and(match self.entry {
-            EpochEntry::Adopted => Ok(()),
-            EpochEntry::Ready | EpochEntry::Entered => Err(EffectGateError::StartupInProgress),
-            EpochEntry::Complete => Err(EffectGateError::StartupAlreadyCommitted),
-        });
+        let checked = self
+            .search_startup(&authority)
+            .and_then(|_| self.complete_adoption());
         if let Err(error) = checked {
             return Err(Refused {
                 kept: authority,
                 error,
             });
         }
-        self.entry = EpochEntry::Complete;
         Ok(SearchAuthority(authority))
+    }
+
+    fn complete_adoption(&mut self) -> Result<(), EffectGateError> {
+        match self.entry {
+            EpochEntry::Adopted => {
+                self.entry = EpochEntry::Complete;
+                Ok(())
+            }
+            EpochEntry::Ready | EpochEntry::Entered => Err(EffectGateError::StartupInProgress),
+            EpochEntry::Complete => Err(EffectGateError::StartupAlreadyCommitted),
+        }
     }
 
     /// Move the live owner into the only startup action allowed by this gate
@@ -4331,6 +4341,34 @@ mod tests {
         let proof = can_reuse_speculative(env.complete(StartupOutcome::Failed)).unwrap();
         assert_eq!(proof.record().status, StartupStatus::Failed);
         assert_eq!(proof.record().summary.world_reads().get(), 1);
+    }
+
+    #[test]
+    fn failed_startup_accepts_only_its_adopted_grant() {
+        let mut adopted = gate(AfterSearch::Nothing);
+        let ledger = adopted.speculative_ledger(SpeculativeRun::Tier0);
+        let proof = can_reuse_speculative(ledger.complete(StartupOutcome::Failed)).unwrap();
+        let grant = adopted.adopt_speculative(proof).unwrap();
+        let mut other = gate(AfterSearch::Nothing);
+        let foreign = other.grant_live(FirstOwner::Tier0).unwrap();
+        assert_eq!(
+            RunHandle::adopted(&mut adopted, foreign).unwrap_err(),
+            EffectGateError::ForeignGate
+        );
+        assert!(matches!(
+            RunHandle::adopted(&mut adopted, grant),
+            Ok(RunHandle::Stopped(_))
+        ));
+        assert_eq!(adopted.entry, EpochEntry::Complete);
+
+        let mut live = gate(AfterSearch::Nothing);
+        let grant = live.grant_live(FirstOwner::Tier0).unwrap();
+        live.commit_startup(&grant.authority, StartupOutcome::Failed)
+            .unwrap();
+        assert_eq!(
+            RunHandle::adopted(&mut live, grant).unwrap_err(),
+            EffectGateError::StartupAlreadyCommitted
+        );
     }
 
     #[test]

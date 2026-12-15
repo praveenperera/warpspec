@@ -22,6 +22,7 @@
 pub mod cbor;
 pub mod draw;
 pub mod error;
+pub mod file;
 pub mod integer;
 pub mod kind;
 pub mod list;

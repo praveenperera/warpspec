@@ -387,7 +387,34 @@ fn continued_deadlock(rng: &mut Rng) -> TextSpec {
 
 fn community_io(rng: &mut Rng) -> TextSpec {
     let n = rng.range(1, 999);
-    let (module, effect, feature) = match rng.below(8) {
+    let (module, effect, feature) = match rng.below(10) {
+        9 => {
+            return small_case(
+                ", IOUtils, Json",
+                format!(
+                    r#"ASSUME IOExec(<<"sh", "-c", "touch state.json && chmod 200 state.json">>).exitValue = 0
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("state.json", <<{n}>>) /\ JsonDeserialize("state.json") = <<{n}>>"#
+                ),
+                "POSTCONDITION Post\n",
+                false,
+                "write_only",
+            );
+        }
+        8 => {
+            return small_case(
+                ", CSV, Json",
+                format!(
+                    r#"Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet("distinct") = 1 /\ JsonSerialize("sub/a.json", <<{n}>>) /\ CSVRecords("sub") = 0"#
+                ),
+                "POSTCONDITION Post\n",
+                false,
+                "pending_directory",
+            );
+        }
         7 => {
             // both graphs share an asymmetric domain already normalized by the decoder
             let value = rng.range(1, 23);
@@ -2846,6 +2873,8 @@ mod tests {
                     "cbor",
                     "cbor_mixed_set",
                     "cbor_domain",
+                    "write_only",
+                    "pending_directory",
                     "io_exec",
                     "io_utils",
                 ][..],
