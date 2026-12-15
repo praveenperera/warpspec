@@ -2278,3 +2278,75 @@ fn varying_shapes_sort_without_losing_clash_order() {
         cmp(&bad, &one, B).unwrap_err().message()
     );
 }
+
+#[test]
+fn singleton_model_updates_keep_written_order_until_fingerprinting() {
+    use stdlib::ModelUpdate;
+    let i = Interner::with_order(["m1", "m2", "m3"].map(String::from));
+    let [a, b, c] = ["m1", "m2", "m3"].map(|name| Value::Model(i.atom(name)));
+    let functions = Functions(Vec::new());
+    let budget = B.with_eval(&functions);
+    let f = Value::LazyFun(LazyFunId(4));
+    let s = Value::Set(Items::small(vec![a.clone(), c.clone()]));
+    for x in [&a, &b] {
+        let union = stdlib::cup(s.clone(), set(vec![x.clone()]), budget).unwrap();
+        let mut written = vec![a.clone(), c.clone()];
+        if x == &b {
+            written.push(b.clone());
+        }
+        assert_eq!(
+            warpspec_value::unsorted_enum(&union).unwrap().as_ref(),
+            written
+        );
+        assert!(!member(&f, &union, budget).unwrap());
+        let stored = union.clone().normalized_for_fingerprint(budget).unwrap();
+        written.sort();
+        assert_eq!(stored.listed().unwrap().as_ref(), written);
+        assert!(matches!(member(&f, &union, budget), Err(Fault::Sourced(_))));
+        let diff = ModelUpdate::Remove.apply(&s, x, budget).unwrap().unwrap();
+        assert_eq!(diff.listed().unwrap().len(), if x == &a { 1 } else { 2 });
+        assert!(!member(x, &diff, budget).unwrap());
+        assert!(matches!(member(&f, &diff, budget), Err(Fault::Eval(_))));
+    }
+    assert!(
+        ModelUpdate::Add
+            .apply(&s, &Int(1), budget)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        set(vec![c.clone(), a.clone(), c]).to_tla_string(B).unwrap(),
+        "{m1, m3}"
+    );
+}
+
+#[test]
+fn anti_function_sorts_multiple_runs_of_untyped_models() {
+    let i = Interner::with_order((1..=35).map(|n| format!("m{n}")));
+    let seq = tuple(
+        (1..=35)
+            .map(|n| Value::Model(i.atom(&format!("m{}", n * 11 % 35 + 1))))
+            .collect(),
+    );
+    let inverse = stdlib::anti_function(&seq, B).unwrap();
+    assert_eq!(
+        inverse.apply(&Value::Model(i.atom("m1")), B).unwrap(),
+        Some(Int(35))
+    );
+    assert_eq!(
+        inverse.apply(&Value::Model(i.atom("m12")), B).unwrap(),
+        Some(Int(1))
+    );
+}
+
+#[test]
+fn all_sub_seqs_reports_the_offending_record() {
+    let a = Interner::default().atom("a");
+    let record = Value::rec(vec![(a, Int(1))], B).unwrap();
+    let error = stdlib::all_sub_seqs(&record, B).unwrap_err();
+    assert!(matches!(error, Fault::Module(_)));
+    assert_eq!(
+        error.message(),
+        "The argument of AllSubSeqs should be a sequence, but instead it is:\n[a |-> 1]"
+    );
+}

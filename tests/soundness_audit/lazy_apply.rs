@@ -139,6 +139,39 @@ Next == {next}
 }
 
 #[test]
+fn singleton_model_union_defers_search_but_difference_preserves_it() {
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2 m3 = m3\n";
+    for (expr, code) in [
+        (r"x \cup {m1}", 0),
+        (r"x \cup {m3}", 0),
+        (r"x \ {m1}", 75),
+        (r"x \ {m3}", 75),
+    ] {
+        let spec = format!(
+            r"---- MODULE M ----
+EXTENDS Naturals
+CONSTANTS m1, m2, m3
+VARIABLE x
+F == [n \in Nat |-> n]
+Init == x = {{m1, m2}}
+Next == x /= {{}} /\ F \notin ({expr}) /\ x' = {{}}
+====
+"
+        );
+        for (at, (actual, v)) in crate::support::check_modes(&spec, cfg, &[], "interp") {
+            let case = format!("{at}, {expr}: {v}");
+            assert_eq!(actual, Some(code), "{case}");
+            if code == 0 {
+                assert_eq!(counts(&v), (2, 2, 2), "{case}");
+            } else {
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{case}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "{m1, m2}", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn sorted_membership_compares_the_incoming_lambda_with_the_stored_model() {
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS m1 = m1 m2 = m2\n";
     for predicate in [r"F \in x", r"m1 \in (x \cup {F})"] {

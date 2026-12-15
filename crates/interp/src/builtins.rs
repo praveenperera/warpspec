@@ -4,6 +4,7 @@ use warpspec_abi::effect_gate::{EffectEvent, ExternalEffect};
 use warpspec_value::LazySet;
 use warpspec_value::draw::DrawCall;
 use warpspec_value::integer::{Division, power};
+use warpspec_value::stdlib::ModelUpdate;
 
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
@@ -402,8 +403,30 @@ impl<'p> Machine<'p> {
                 Value::FALSE,
                 Value::TRUE,
             ]))),
-            Bi::Union => {
-                let (a, b) = (ev(0)?, ev(1)?);
+            Bi::Union | Bi::SetMinus => {
+                let a = ev(0)?;
+                let b = if let Expr::SetEnum(xs) = &args[1]
+                    && let [elem] = xs.as_slice()
+                    && matches!(&a, Value::Set(items) if items.has_model() || items.is_empty())
+                {
+                    let budget = self.budget();
+                    budget.tick()?;
+                    let x = self.eval(elem, env, cx)?;
+                    let update = if bi == Bi::Union {
+                        ModelUpdate::Add
+                    } else {
+                        ModelUpdate::Remove
+                    };
+                    if let Some(result) = update.apply(&a, &x, budget)? {
+                        return Ok(result);
+                    }
+                    Value::enumeration(vec![x], budget)?
+                } else {
+                    ev(1)?
+                };
+                if bi == Bi::SetMinus {
+                    return self.builtin_set_minus_vals(a, b);
+                }
                 // TLC's SetEnumValue.cup lists the other side's members with elements(), which
                 // sorts an unsorted enumeration and fails where its members do not compare, and
                 // otherwise keeps the enumeration's members in the order written
@@ -463,10 +486,6 @@ impl<'p> Machine<'p> {
             Bi::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
                 self.builtin_intersect_vals(a, b)
-            }
-            Bi::SetMinus => {
-                let (a, b) = (ev(0)?, ev(1)?);
-                self.builtin_set_minus_vals(a, b)
             }
             Bi::Subseteq => {
                 let (a, b) = (ev(0)?, ev(1)?);

@@ -141,6 +141,8 @@ fn contains(xs: &[Value], x: &Value, b: Budget<'_>) -> R<bool> {
     Ok(false)
 }
 
+pub use crate::val::ModelUpdate;
+
 /// Binary union dispatches to the first reducible operand
 pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
     if !crate::is_reducible(&a) && crate::is_reducible(&c) {
@@ -159,6 +161,11 @@ pub fn cup(mut a: Value, mut c: Value, b: Budget<'_>) -> R<Value> {
     };
     b.check_set_size(left.len() as u64)?;
     let right = c.members_for_enum(b)?;
+    if let [x] = &right[..]
+        && let Some(result) = ModelUpdate::Add.apply(&a, x, b)?
+    {
+        return Ok(result);
+    }
     // a listed prefix and a compatible singleton need only one allocation
     if matches!(a, Value::Set(_))
         && let [x] = &right[..]
@@ -566,7 +573,9 @@ fn sort_images<T>(values: &mut [T], image: impl Fn(&T) -> &Value, b: Budget<'_>)
         return Ok(());
     }
     if values.len() >= 32 {
-        if !values.iter().all(|x| crate::val::concrete(image(x))) {
+        if !values.iter().all(|x| crate::val::concrete(image(x)))
+            && !values.iter().all(|x| crate::val::untyped_model(image(x)))
+        {
             return Err(Fault::unsupported(
                 "sorting multiple Java runs of deferred function images",
             ));
@@ -783,7 +792,9 @@ pub fn suffixes(seq: &Value, b: Budget<'_>) -> R<Value> {
 
 /// AllSubSeqs preserves element order while removing arbitrary positions
 pub fn all_sub_seqs(seq: &Value, b: Budget<'_>) -> R<Value> {
-    let xs = tuple(seq, b)?;
+    let xs = seq
+        .tuple_items(b)?
+        .ok_or_else(|| argument(Position::Only, "AllSubSeqs", "sequence", seq, b))?;
     if xs.len() > crate::MAX_SUBSET_BASE {
         return Err(Fault::unsupported("too many subsequences to list"));
     }

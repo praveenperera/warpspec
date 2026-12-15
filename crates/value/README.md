@@ -94,6 +94,9 @@ asks each stored member whether it equals the incoming value. After
 Cardinality or fingerprinting lists the set, binary search asks the
 incoming value to compare itself with the stored member. This change
 can force a lazy function. Permutations share this state across aliases.
+Adding one untyped model value to a listed set of such values keeps
+the new member last until listing. Even a duplicate starts a new
+membership scan. Removing a member keeps the listed order.
 Worker messages preserve both orders. Fingerprinting also forces the
 members themselves. BagToSet checks deferred key errors and normalizes
 keys it compares without changing the bag's iteration order.

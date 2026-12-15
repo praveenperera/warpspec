@@ -662,6 +662,10 @@ enum ListingState {
     Union(Listed),
     Permutations(Listed),
     Literal(Rc<OnceCell<Items<Value>>>),
+    ModelUnion {
+        position: usize,
+        cache: Rc<OnceCell<Items<Value>>>,
+    },
 }
 
 impl LazySet {
@@ -751,8 +755,12 @@ impl LazySet {
 
     /// The cached listing of a literal, distinct from its written order
     pub fn sorted_literal(&self) -> Option<&Items<Value>> {
+        self.literal_cache()?.get()
+    }
+
+    fn literal_cache(&self) -> Option<&OnceCell<Items<Value>>> {
         match &self.0.listing {
-            ListingState::Literal(items) => items.get(),
+            ListingState::Literal(cache) | ListingState::ModelUnion { cache, .. } => Some(cache),
             _ => None,
         }
     }
@@ -770,11 +778,29 @@ impl LazySet {
         if let Some(items) = self.sorted_literal() {
             return Ok(items.clone());
         }
-        let mut sorted = budget.vec_of(xs)?;
-        sort_dedup_with(&mut sorted, budget)?;
-        let items = budget.items(sorted)?;
+        let items = if xs.len() <= 1 {
+            xs.clone()
+        } else if let ListingState::ModelUnion { position, .. } = self.0.listing {
+            let (last, prefix) = xs.split_last().expect("nonempty model union");
+            if position == prefix.len() {
+                xs.clone()
+            } else {
+                budget.items_from(
+                    xs.len(),
+                    prefix[..position]
+                        .iter()
+                        .chain(std::iter::once(last))
+                        .chain(&prefix[position..])
+                        .cloned(),
+                )?
+            }
+        } else {
+            let mut sorted = budget.vec_of(xs)?;
+            sort_dedup_with(&mut sorted, budget)?;
+            budget.items(sorted)?
+        };
         if matches!(budget.comparison, Comparison::Tlc)
-            && let ListingState::Literal(cache) = &self.0.listing
+            && let Some(cache) = self.literal_cache()
         {
             cache.get_or_init(|| items.clone());
         }
@@ -3542,6 +3568,13 @@ pub fn strictly_sorted(xs: &[Value], budget: Budget<'_>) -> R<bool> {
 
 /// Sort and deduplicate in TLC order, preserving comparison order where observable
 pub fn sort_dedup_with(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<()> {
+    // a forced listing may order model values even though a literal must
+    // retain their written order for membership until this point
+    if !xs.is_empty() && xs.iter().all(untyped_model) {
+        try_sort_by(xs, budget, |x, y| Ok(x.cmp(y)))?;
+        xs.dedup();
+        return Ok(());
+    }
     if sort_concrete(xs, budget)? {
         return Ok(());
     }
@@ -3566,6 +3599,70 @@ pub fn sort_dedup_with(xs: &mut Vec<Value>, budget: Budget<'_>) -> R<()> {
     }
     xs.truncate(placed);
     Ok(())
+}
+
+pub(crate) fn untyped_model(x: &Value) -> bool {
+    matches!(x, Value::Model(m) if model_type(m).is_none())
+}
+
+/// A singleton operation on an already listed model set
+pub enum ModelUpdate {
+    /// Union creates an unnormalized enumeration even for a duplicate
+    Add,
+    /// Difference preserves the left operand's normalization
+    Remove,
+}
+
+impl ModelUpdate {
+    /// Apply a singleton update without allocating the right set when all
+    /// members are untyped model values. Other operands need TLC dispatch
+    pub fn apply(&self, set: &Value, x: &Value, b: Budget<'_>) -> R<Option<Value>> {
+        let Value::Set(xs) = set else { return Ok(None) };
+        if !untyped_model(x) {
+            return Ok(None);
+        }
+        for v in xs.iter() {
+            b.tick()?;
+            if !untyped_model(v) {
+                return Ok(None);
+            }
+        }
+        let at = xs.binary_search(x);
+        Ok(Some(match self {
+            Self::Add => {
+                let n = xs.len() + usize::from(at.is_err());
+                b.check_set_size(n as u64)?;
+                let written = if at.is_ok() {
+                    xs.clone()
+                } else {
+                    b.items_from(n, xs.iter().cloned().chain(std::iter::once(x.clone())))?
+                };
+                // the prefix is sorted and distinct. A duplicate leaves it intact
+                let position = match at {
+                    Ok(_) => n - 1,
+                    Err(slot) => slot,
+                };
+                Value::Lazy(LazySet::with_source(
+                    Lazy::Unreduced(written, Walk::Elements, Origin::Enum),
+                    SetSource::Expression,
+                    ListingState::ModelUnion {
+                        position,
+                        cache: Rc::default(),
+                    },
+                ))
+            }
+            Self::Remove => {
+                let n = xs.len() - usize::from(at.is_ok());
+                b.check_set_size(n as u64)?;
+                match at {
+                    Ok(i) => Value::set_sorted(
+                        b.items_from(n, xs[..i].iter().chain(&xs[i + 1..]).cloned())?,
+                    ),
+                    Err(_) => set.clone(),
+                }
+            }
+        }))
+    }
 }
 
 // only concrete values with symmetric comparisons can be probed without
@@ -4165,6 +4262,7 @@ fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fa
         Value::Fun(kv, _) => kv
             .iter()
             .find_map(|(k, x)| sort_failure(k, budget).or_else(|| sort_failure(x, budget))),
+        Value::Lazy(l) if matches!(l.0.listing, ListingState::ModelUnion { .. }) => None,
         Value::Lazy(l) => match &**l {
             Lazy::Unreduced(xs, _, Origin::Enum) => {
                 xs.iter().find_map(|x| sort_failure(x, budget)).or_else(|| {
@@ -4195,6 +4293,7 @@ pub fn failed_filter_error(v: &Value) -> Option<Fault> {
         Value::Fun(kv, _) => kv
             .iter()
             .find_map(|(k, x)| failed_filter_error(k).or_else(|| failed_filter_error(x))),
+        Value::Lazy(l) if matches!(l.0.listing, ListingState::ModelUnion { .. }) => None,
         Value::Lazy(l) => match &**l {
             Lazy::FailedFilter(_, _, err) => Some(err.to_fault()),
             Lazy::Union(s) => failed_filter_error(s),
