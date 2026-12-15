@@ -1250,3 +1250,25 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
         },
     );
 }
+
+/// TLC never sorts the mixed domain when the function is discarded or
+/// when an EXCEPT update supplies the only key read
+#[test]
+fn mixed_domains_stay_lazy_until_a_function_is_listed() {
+    for inv in [
+        r#"<<[y \in {1, "a"} |-> 0], 1>>[2] = 1"#,
+        r#"LET f == [y \in {1, "a"} |-> 0] IN ([f EXCEPT ![1] = 2][1] = 2)"#,
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(0), "{inv} on {at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{inv} on {at}: {v}");
+                assert!(v["trace"].is_null(), "{inv} on {at}: {v}");
+            }
+        }
+    }
+}

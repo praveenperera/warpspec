@@ -23835,6 +23835,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn graph_record(op: &str, g: &V) -> R<V> {
         let refused =
             || format!("{op} of a graph that may be a function with a key that is no string");
+        let invalid = |c: &CV| matches!(c, CV::Fun(_)) && c.record_fields().is_none();
         match g {
             V::Fun(kv) => kv
                 .iter()
@@ -23847,13 +23848,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 })
                 .collect::<R<_>>()
                 .map(V::Rec),
-            V::E(u, _)
-                if u.list
-                    .iter()
-                    .any(|c| matches!(c, CV::Fun(_)) && c.record_fields().is_none()) =>
-            {
-                Err(refused().into())
-            }
+            V::C(c) if invalid(c) => Err(refused().into()),
+            V::E(u, _) if u.list.iter().any(invalid) => Err(refused().into()),
             V::Map { keys, .. } if keys.list.iter().any(|k| !matches!(k, CV::Str(_))) => {
                 Err(refused().into())
             }

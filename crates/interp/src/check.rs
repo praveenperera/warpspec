@@ -547,8 +547,8 @@ pub struct Report {
     pub init_diagnostic: Option<InitDiagnostic>,
     /// Output from the diagnostic expansion after the worker trace
     pub stack_prints: Vec<Vec<String>>,
-    /// Complete startup draw stream or the reason it cannot be replayed
-    pub startup_draws: Result<crate::DrawRecord, String>,
+    /// Inputs for finalizers or the reason replay is unavailable
+    pub replay_inputs: Result<crate::ReplayInputs, String>,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set
@@ -1013,7 +1013,7 @@ pub fn run<F: FnMut(Progress)>(
         draws: m.draws.get(),
         init_diagnostic: m.init_diagnostic.take(),
         stack_prints: m.stack_prints.take(),
-        startup_draws: m.take_startup_draws(),
+        replay_inputs: m.take_replay_inputs(),
         coverage,
         dump,
         possible: prog.possible.then(|| possible_registers(&m)),

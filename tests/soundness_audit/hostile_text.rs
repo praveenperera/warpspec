@@ -484,3 +484,148 @@ Inv == x < 2
         });
     }
 }
+
+/// SVG casts both arguments to RecordValue, even when a function prints as a record
+#[test]
+fn point_on_line_requires_record_arguments() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\n";
+    for (extra, points) in [
+        (r#" @@ "0" :> 0"#, "P, Q"),
+        (" @@ m :> 0", "P, Q"),
+        ("", "P, Q"),
+        ("", "Q, P"),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC, SVG
+VARIABLE x
+CONSTANT m
+P == ("x" :> 0 @@ "y" :> 0{extra})
+Q == [x |-> 4, y |-> 4]
+ASSUME PrintT(PointOnLine({points}, 2))
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE
+====
+"#
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(10), "{extra} {points} on {at}: {v}");
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// TLC preserves the fields of a real record through ALIAS and CounterExample
+#[test]
+fn replay_keeps_external_fields_in_alias_and_counterexample() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    std::fs::write(&path, r#"{"0":1,"a b":2,"a-b":3,"":4}"#).unwrap();
+    let rec = "[0 |-> 1, a b |-> 2, a-b |-> 3,  |-> 4]";
+    for (option, def) in [
+        (
+            "ALIAS A",
+            r#"A == [x |-> x, y |-> y, both |-> {y, ("0" :> 1 @@ "a b" :> 2 @@ "a-b" :> 3 @@ "" :> 4)}]"#,
+        ),
+        (
+            "POSTCONDITION Post",
+            r#"Post == PrintT(<<"post", ToTrace(CounterExample)>>)"#,
+        ),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals, Json, TLCExt
+VARIABLES x, y
+rec == JsonDeserialize("{}")
+{def}
+Init == x = 0 /\ y = rec
+Next == x' = 1 /\ UNCHANGED y
+Inv == x = 0
+====
+"#,
+            path.display()
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{option}\n");
+        for b in ["interp", crate::harness::AUTO_COLD] {
+            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], b) {
+                assert_eq!(code, Some(12), "{option} on {at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                for field in ["distinct", "generated", "depth"] {
+                    assert_eq!(v["stopped_bfs"][field], 2, "{at}: {v}");
+                }
+                assert_eq!(v["trace"].as_array().unwrap().len(), 2, "{at}: {v}");
+                for i in 0..2 {
+                    let mut expected = json!({"x": i.to_string(), "y": rec});
+                    if option == "ALIAS A" {
+                        expected["both"] = json!(format!("{{{rec}}}"));
+                    }
+                    assert_eq!(v["trace"][i]["tla"], expected, "{at}: {v}");
+                }
+                if option == "ALIAS A" {
+                    assert_eq!(
+                        v["alias"],
+                        json!({"name":"A","error":null,"warnings":[]}),
+                        "{at}: {v}"
+                    );
+                } else {
+                    let printed = format!(
+                        r#"<<"post", <<[x |-> 0, y |-> {rec}], [x |-> 1, y |-> {rec}]>>>>"#
+                    );
+                    assert_eq!(v["postcondition"]["printed"], json!([printed]), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// The postcondition sees the recorded value even when it came from a startup draw
+#[test]
+fn replay_keeps_external_fields_in_registers_and_draws() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    std::fs::write(&path, r#"{"0":1,"a b":2,"a-b":3,"":4}"#).unwrap();
+    let rec = "[0 |-> 1, a b |-> 2, a-b |-> 3,  |-> 4]";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n";
+    for (startup, expr, printed) in [
+        (
+            "ASSUME TLCSet(1, rec)",
+            r#"<<"post", TLCGet(1), TLCGet(1) = rec>>"#,
+            format!(r#"<<"post", {rec}, TRUE>>"#),
+        ),
+        (
+            "D == RandomElement({rec})",
+            r#"<<"draw", D, D = rec, TLCGet("distinct")>>"#,
+            format!(r#"<<"draw", {rec}, TRUE, 1>>"#),
+        ),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC, Naturals, Json, TLCExt
+VARIABLE x
+rec == JsonDeserialize("{}")
+{startup}
+Post == PrintT({expr})
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE
+====
+"#,
+            path.display()
+        );
+        for b in ["interp", crate::harness::AUTO_COLD] {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(0), "{startup} on {at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                assert_eq!(v["postcondition"]["printed"], json!([printed]), "{at}: {v}");
+                assert_eq!(
+                    v["postcondition"]["checked"][0]["outcome"], "true",
+                    "{at}: {v}"
+                );
+            }
+        }
+    }
+}

@@ -34,7 +34,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
 
-use crate::cv::{CV, R, Sym, eval_error};
+use crate::cv::{CV, R, RecordMode, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
     Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
@@ -1095,7 +1095,8 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
     out
 }
 
-/// A value as a trace prints it (`warpspec_trace::Val::to_tla`), read back as a constant;
+/// A printed trace, register or startup value read back for replay only
+///
 /// `models` are the model values a name reads as before any set it could name
 pub fn parse_value(text: &str, models: &HashSet<String>) -> R<CV> {
     parse_value_with_bound(text, models, crate::cv::DEFAULT_MAX_SET_SIZE)
@@ -1173,6 +1174,33 @@ impl Parser<'_> {
         }
     }
 
+    /// Trace records print field names verbatim, including empty names and spaces
+    fn record(&mut self) -> R<CV> {
+        self.at += 1;
+        let mut fs = Vec::new();
+        if self.s.get(self.at) == Some(&b']') {
+            self.at += 1;
+        } else {
+            loop {
+                let (raw, _) = self.text[self.at..]
+                    .split_once("|->")
+                    .ok_or_else(|| self.err("a record field followed by |->"))?;
+                self.at += raw.len() + "|->".len();
+                // remove only the two separator spaces the printer supplies
+                let field = raw.strip_suffix(' ').unwrap_or(raw);
+                fs.push((field.to_owned(), self.value()?));
+                if self.eat("]") {
+                    break;
+                }
+                self.expect(",")?;
+                if self.s.get(self.at) == Some(&b' ') {
+                    self.at += 1;
+                }
+            }
+        }
+        CV::input_record(fs, RecordMode::Replay)
+    }
+
     fn name(&mut self) -> R<String> {
         self.ws();
         let start = self.at;
@@ -1213,17 +1241,7 @@ impl Parser<'_> {
                 })?;
                 Ok(CV::Tup(xs))
             }
-            b'[' => {
-                self.at += 1;
-                let mut fs = Vec::new();
-                self.list(",", "]", |p| {
-                    let n = p.name()?;
-                    p.expect("|->")?;
-                    fs.push((n, p.value()?));
-                    Ok(())
-                })?;
-                CV::try_rec(fs)
-            }
+            b'[' => self.record(),
             b'(' => {
                 self.at += 1;
                 let mut kv = Vec::new();
@@ -1384,6 +1402,8 @@ mod tests {
             "<<>>",
             "<<1, <<a, b>>>>",
             "[n |-> 0, who |-> p1]",
+            "[0 |-> 1]",
+            "<<[ |-> 1], [a b |-> [a-b |-> 2]], [  λ  |-> 3]>>",
             r#"("node-1" :> 0 @@ "ok" :> -3)"#,
             "(p :> 1 @@ q :> {FALSE, TRUE})",
             "{[a |-> {}], [a |-> {1}]}",

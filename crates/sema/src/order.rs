@@ -408,8 +408,20 @@ impl Interner {
 
     /// Every interned name in rank order (first interned first).
     pub fn names(&self) -> Vec<String> {
+        self.names_from(0)
+    }
+
+    /// Names interned since a previous count, in rank order
+    pub fn names_from(&self, start: usize) -> Vec<String> {
         let map = self.map.borrow();
-        let mut ns: Vec<(u32, &str)> = map.values().map(|a| (a.0.rank, a.as_str())).collect();
+        if start >= map.len() {
+            return Vec::new();
+        }
+        let mut ns: Vec<(u32, &str)> = map
+            .values()
+            .filter(|a| a.rank() >= start)
+            .map(|a| (a.0.rank, a.as_str()))
+            .collect();
         ns.sort_unstable_by_key(|&(r, _)| r);
         ns.into_iter().map(|(_, s)| s.to_string()).collect()
     }

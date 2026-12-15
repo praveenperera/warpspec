@@ -2981,7 +2981,7 @@ impl Builtins {
                 }
             }
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, fcns),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -3145,7 +3145,7 @@ impl Builtins {
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
             ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0), false).map(CV::Str),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, fcns),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -4584,7 +4584,15 @@ fn ring_node(args: [&CV; 5]) -> R<CV> {
 }
 
 /// SVG's PointOnLine(from, to, k): `from` moved a `k`th of the way to `to`
-fn point_on_line(from: &CV, to: &CV, k: &CV) -> R<CV> {
+fn point_on_line(from: &CV, to: &CV, k: &CV, fcns: &[bool]) -> R<CV> {
+    // both Java parameters require RecordValue, even for a function printed as a record
+    for (i, p) in [from, to].into_iter().enumerate() {
+        if fcns.get(i) == Some(&true) || !matches!(p, CV::Rec(_) | CV::ReplayRecord(_)) {
+            return Err(eval_error(format!(
+                "PointOnLine expected a record, got {p}"
+            )));
+        }
+    }
     let at = |p: &CV, f: &str| match p.field(f) {
         Ok(CV::Int(i)) => int32("PointOnLine", &i),
         _ => Err(eval_error(format!(

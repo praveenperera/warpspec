@@ -312,3 +312,36 @@ fn are_connected_in_reads_graph_functions_as_tlc_does() {
     let inv = "AreConnectedIn(1, 2, [k \\in {\"node\", \"edge\", \"extra\"} |-> IF k = \"node\" THEN {1, 2} ELSE IF x = 0 THEN {} ELSE {<<1, 2>>}]) = (x = 1)";
     assert_verdict(inv, &module(inv), cfg, &[], Verdict::Ok(2, 3));
 }
+
+/// TLC checks the full constant graph domain before it reads node and edge
+#[test]
+fn a_constant_graph_with_a_model_key_cannot_answer() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, Graphs, TLC
+CONSTANT m
+VARIABLE x
+G == ("node" :> {1, 2} @@ "edge" :> {} @@ m :> 0)
+Init == x = 0
+Next == UNCHANGED x
+Inv == ~AreConnectedIn(1, 2, G)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT m = m\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in check_modes(tla, cfg, &[], b) {
+            if matches!(b, "jit" | "rustc") {
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                for field in ["stats", "trace", "violation"] {
+                    assert!(v[field].is_null(), "{at}: {v}");
+                }
+            } else {
+                assert_eq!(code, Some(75), "{at}: {v}");
+                for field in ["generated", "distinct", "depth", "queue"] {
+                    assert_eq!(v["stopped_bfs"][field], 1, "{at}: {v}");
+                }
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{at}: {v}");
+            }
+        }
+    }
+}

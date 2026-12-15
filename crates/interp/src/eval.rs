@@ -145,6 +145,13 @@ enum FunctionBuild {
     Force,
 }
 
+/// A mixed enumeration is reducible for set operations, but listing its keys
+/// would fail before a lazy function application or EXCEPT selects a key
+fn eager_function_domains(sets: &[Value]) -> bool {
+    sets.iter()
+        .all(|s| value::is_reducible(s) && value::unsorted_enum(s).is_none())
+}
+
 /// An early application shares its domain only with its own recursive calls
 struct EarlyDomain<'a>(&'a RefCell<Vec<(OpId, Vec<Value>)>>);
 
@@ -1094,10 +1101,13 @@ impl<'p> Machine<'p> {
         Ok(value)
     }
 
-    pub(crate) fn take_startup_draws(&self) -> Result<crate::DrawRecord, String> {
-        self.startup_draws
-            .replace(Ok(DrawRecorder::default()))
-            .map(DrawRecorder::finish)
+    pub(crate) fn take_replay_inputs(&self) -> Result<crate::ReplayInputs, String> {
+        let draws = self
+            .startup_draws
+            .replace(Ok(DrawRecorder::default()))?
+            .finish();
+        let names = self.prog.interner.names_from(self.prog.interned_at_load);
+        Ok(crate::ReplayInputs { draws, names })
     }
 
     /// A later search choice must not hide an earlier startup draw
@@ -2315,8 +2325,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
-    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` when a non-reducible bound set
-    /// is infinite or too large to list eagerly
+    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` when a bound cannot be listed
     fn build_func_cons(
         &self,
         binds: &'p [Bind],
@@ -2325,15 +2334,16 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        let all_reducible = sets.iter().all(value::is_reducible);
-        if !all_reducible {
+        if !eager_function_domains(sets) {
             let budget = self.budget();
             let mut keep_lazy = false;
             for s in sets {
                 if !s.is_set() {
                     continue;
                 }
-                if matches!(s, Value::Lazy(l) if value::is_unlisted(l)) {
+                if value::unsorted_enum(s).is_some()
+                    || matches!(s, Value::Lazy(l) if value::is_unlisted(l))
+                {
                     keep_lazy = true;
                     break;
                 }
@@ -2379,7 +2389,7 @@ impl<'p> Machine<'p> {
         let mut kv = Vec::new();
         let single = binds.len() == 1;
         let mut keys: Vec<Value> = Vec::new();
-        let all_reducible = sets.iter().all(value::is_reducible);
+        let eager = eager_function_domains(sets);
         let _domain = self.early_domain(body, sets);
         let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
             let k = if single {
@@ -2398,7 +2408,7 @@ impl<'p> Machine<'p> {
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
             let v = match v {
-                Err(f) if all_reducible && matches!(build, FunctionBuild::Construct(_)) && DeferredFault::of(&f).is_some() => {
+                Err(f) if eager && matches!(build, FunctionBuild::Construct(_)) && DeferredFault::of(&f).is_some() => {
                     let recursive = match body {
                         Expr::Call(id, _) => self.prog.ops[*id as usize].rec_dom_owner.is_some(),
                         Expr::CallLocal(s, _) => matches!(lookup(env, *s).0, Binding::Let(d, ..)
@@ -2441,7 +2451,7 @@ impl<'p> Machine<'p> {
                 | Fault::Overflow(why)
                 | Fault::Assert(why)
                 | Fault::MaybeEval(why),
-            ) if !all_reducible => {
+            ) if !eager => {
                 return Err(Fault::unsupported(format!(
                     "a function TLC keeps lazy over a domain it lists only where it must: {why}"
                 )));
@@ -2452,7 +2462,7 @@ impl<'p> Machine<'p> {
         // the keys listed for any other set or for several bounds, and holds it unbuilt
         // where a bound is neither a set enumeration nor an interval
         let dom = match sets {
-            _ if !all_reducible => Dom::Unbuilt,
+            _ if !eager => Dom::Unbuilt,
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };

@@ -642,8 +642,14 @@ impl<'p> Machine<'p> {
             // the Java casts both points to records
             (Java::PointOnLine, [from, to, k]) => {
                 for (v, e) in [(from, &args[0]), (to, &args[1])] {
-                    if self.held_if_ambiguous(v, e, env) != Held::Plain {
-                        return Err(unheld(op, v));
+                    match self.held_if_ambiguous(v, e, env) {
+                        Held::Function => {
+                            return Err(Fault::eval(format!(
+                                "PointOnLine expected a record, got {v}"
+                            )));
+                        }
+                        Held::Unknown => return Err(unheld(op, v)),
+                        Held::Plain => {}
                     }
                 }
                 formats::point_on_line(from, to, k, i, budget)
