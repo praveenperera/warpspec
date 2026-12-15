@@ -190,8 +190,8 @@ fn build(s: &State, t: &mut State, k: u32, it: &mut [u64; FAM]) -> u32 {
             if !fok0 { break 'b DISABLED; }
             if !((((!v13) | (v1 != 0)))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((((!v9) | (v8 < 12)))) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v15 >= (-1))) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !((v15 <= 100)) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !((v15 >= (-1))) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !((v15 <= 100)) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | ((v16 as u64) << 0);
             t[1] = (t[1] & !0xfffffffffffffff) | (((v16 >> 64) as u64) << 0);
             t[2] = (t[2] & !0x7f) | (((v15 - (-1)) as u64) << 0);
@@ -444,8 +444,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             if !fok0 { break 'b DISABLED; }
             if !((((!v13) | (v1 != 0)))) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((((!v9) | (v8 < 12)))) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v15 >= (-1))) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
-            if !((v15 <= 100)) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !((v15 >= (-1))) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !((v15 <= 100)) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | ((v16 as u64) << 0);
             t[1] = (t[1] & !0xfffffffffffffff) | (((v16 >> 64) as u64) << 0);
             t[2] = (t[2] & !0x7f) | (((v15 - (-1)) as u64) << 0);
