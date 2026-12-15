@@ -1429,7 +1429,7 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     let _ = writeln!(body, "Init == x = 0");
     // an integer that is `x + 1` when TLC leaves the failing body unforced
     let lazy_int = |rng: &mut Rng, features: &mut BTreeSet<&'static str>| -> String {
-        let (e, feature) = match rng.below(7) {
+        let (e, feature) = match rng.below(8) {
             0 => (format!("<<x + 1, {f}>>[1]"), "tuple_pick"),
             1 => (format!("[a |-> x + 1, b |-> {f}][\"a\"]"), "record_bracket"),
             2 => (format!("Pick(x + 1, {f})"), "op_arg"),
@@ -1439,6 +1439,10 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
                 r"IF x < 0 THEN (((1073741824 + x) * 1073741824) * (-8)) \div (-1) ELSE x + 1"
                     .to_string(),
                 "guarded_div",
+            ),
+            6 => (
+                r"Append([i \in 1..2 |-> i], x + 1)[3]".into(),
+                "lazy_sequence",
             ),
             _ => (
                 format!("IF x = {} THEN {f}[TRUE] ELSE x + 1", rng.range(1, k)),
@@ -1461,7 +1465,7 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
         names.push(name);
     }
     let _ = writeln!(body, "Next == {}", names.join(" \\/ "));
-    let (inv, feature) = match rng.below(4) {
+    let (inv, feature) = match rng.below(6) {
         0 => (format!("DOMAIN <<x, {f}>>[2] = BOOLEAN"), "domain"),
         1 => (
             format!("x \\in DOMAIN <<{f}, [i \\in 0..{k} |-> i]>>[2]"),
@@ -1470,6 +1474,14 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
         2 => (
             format!("{} <= {k} + 1", lazy_int(rng, &mut features)),
             "inv_lazy",
+        ),
+        3 => (
+            r#"([a |-> [i \in {1, "k"} |-> x]])["a"] \in [{1} -> {x}]"#.into(),
+            "lazy_mixed_domain",
+        ),
+        4 => (
+            r#"<<DOMAIN [i \in {x, "k"} |-> i], x>>[2] = x"#.into(),
+            "domain_in_target",
         ),
         _ => (format!("x # {}", rng.range(1, k + 1)), "plain"),
     };
@@ -2906,6 +2918,9 @@ mod tests {
                     "record_dot",
                     "op_arg",
                     "lazy_apply",
+                    "lazy_sequence",
+                    "lazy_mixed_domain",
+                    "domain_in_target",
                     "forced_late",
                     "guarded_div",
                     "domain",

@@ -1743,6 +1743,42 @@ fn assume_file_operators_write_once_and_read_their_writes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn uncertain_environment_order_does_not_hide_an_assumption_error() {
+    // nine keys with the same Java hash require an unmodeled tree bin on Unix
+    let flags = [
+        "AaAaAaAa", "AaAaAaBB", "AaAaBBAa", "AaAaBBBB", "AaBBAaAa", "AaBBAaBB", "AaBBBBAa",
+        "AaBBBBBB", "BBAaAaAa",
+    ]
+    .map(|key| format!("--ioenv={key}=1"));
+    let flags = flags.each_ref().map(String::as_str);
+    let check = |assume: &str| {
+        let spec = format!(
+            "EXTENDS Naturals, IOUtils, Sequences, SequencesExt, TLC\nVARIABLE x\n{assume}\nInit == x = 0\nNext == UNCHANGED x"
+        );
+        generate_with(
+            "env-unknown",
+            &[("Main", &spec)],
+            "INIT Init\nNEXT Next\n",
+            &flags,
+        )
+        .err()
+        .expect("the check must stop before Init")
+    };
+    let bad = check(r#"ASSUME atoi("bad") = 0"#);
+    assert!(
+        matches!(
+            bad.downcast_ref::<super::Rejected>(),
+            Some(super::Rejected::Assumption(_))
+        ),
+        "{bad}"
+    );
+    let order = check(
+        r#"N == atoi("1") ASSUME SetToSeq({"z" \o "_key", "a" \o "_key"})[1] = "z" \o "_key""#,
+    );
+    assert!(order.downcast_ref::<super::Rejected>().is_none(), "{order}");
+}
+
 /// Each Main follows what TLC does with the same spec (`specs/regress/JavaEffects.tla`
 /// checks the passing ones against it): constant definitions first, registers read at
 /// each use, an ASSUME whose Java fails is false, and what came before a false ASSUME

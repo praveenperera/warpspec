@@ -16,7 +16,7 @@
 
 use crate::cbor;
 use crate::cv::module_error as eval_error;
-use crate::cv::{CV, R, Sym};
+use crate::cv::{CV, R, RecordMode, Sym};
 use crate::stage::TlcOrder;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_modules::fp64::Fp64;
 use warpspec_sema::jvm::JvmPropertyError;
-use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
+use warpspec_sema::overrides::{EnvironmentInit, JavaOverride, OverrideEffect};
 pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
@@ -375,7 +375,7 @@ impl StatsRecord {
                 }
             }
         }
-        Ok(CV::rec(known))
+        CV::try_rec(known)
     }
 
     /// Field `name`, or None when TLC's record has no such field
@@ -883,6 +883,24 @@ impl EffectBuiltins {
         self.0.borrow_mut().set_startup(on);
     }
 
+    /// IOUtils interns every entry, even if no use needs the whole record
+    pub(crate) fn load_environment(&self) -> R<()> {
+        let mut b = self.0.borrow_mut();
+        b.java_effect(JavaOverride::IoEnv)?;
+        b.startup_environment()?;
+        Ok(())
+    }
+
+    /// A failed input conversion is final even for an unused definition
+    pub(crate) fn check_startup_records(&self) -> R<()> {
+        self.0
+            .borrow()
+            .record_stop
+            .get()
+            .cloned()
+            .map_or(Ok(()), Err)
+    }
+
     pub fn set_substituting(&self, on: bool) {
         self.0.borrow_mut().set_substituting(on);
     }
@@ -1096,6 +1114,8 @@ pub struct Builtins {
     /// Whether the definitions TLC computes before the ASSUMEs are being evaluated, where a
     /// file write happens as in an ASSUME
     startup: bool,
+    /// A record that cannot be represented in any compiled model
+    record_stop: std::cell::OnceCell<crate::cv::Fault>,
     /// Whether a definition the cfg substitutes for a constant is being evaluated as TLC
     /// computes it while it reads the spec, before its checker exists
     substituting: bool,
@@ -1281,14 +1301,14 @@ impl Builtins {
             CV::Tup(xs) if nested => xs
                 .iter()
                 .try_for_each(|x| self.within_listing_bound(x, op, nested)),
-            CV::Rec(fs) if nested => fs
+            CV::Rec(fs) | CV::ReplayRecord(fs) if nested => fs
                 .iter()
                 .try_for_each(|(_, x)| self.within_listing_bound(x, op, nested)),
             CV::Fun(kv) if nested => kv.iter().try_for_each(|(k, x)| {
                 self.within_listing_bound(k, op, nested)?;
                 self.within_listing_bound(x, op, nested)
             }),
-            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Ok(()),
+            CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Ok(()),
             CV::Sym(sym) => match &**sym {
                 // TLC never lists these, and lists an interval or `SUBSET S` with no
                 // `ValueVec` (`IntervalValue` and `SubsetValue` size their lists exactly)
@@ -1412,7 +1432,7 @@ impl Builtins {
     /// the generator does not keep
     fn note_unsorted_in(&mut self, v: &CV) {
         match v {
-            CV::Rec(fs) => {
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
                 self.note_unsorted_record(fs.iter().map(|(n, _)| n.as_str()));
                 fs.iter().for_each(|(_, x)| self.note_unsorted_in(x));
             }
@@ -1723,6 +1743,16 @@ impl Builtins {
     /// Marks evaluation of definitions before the ASSUMEs
     pub fn set_startup(&mut self, on: bool) {
         self.startup = on;
+    }
+
+    fn record_mode(&self) -> RecordMode<'_> {
+        match self.mode {
+            Replay::Live if self.made_at() == Some(crate::cv::MadeAt::Startup) => {
+                RecordMode::Startup(&self.record_stop, &self.order)
+            }
+            Replay::Live => RecordMode::Compile,
+            Replay::Startup | Replay::AfterCheck(_) => RecordMode::Replay,
+        }
     }
 
     /// Marks the evaluation of a definition the cfg substitutes for a constant, which TLC
@@ -2319,7 +2349,7 @@ impl Builtins {
                     for (n, x) in fs {
                         out.push((n.clone(), self.draw(x)?));
                     }
-                    Ok(CV::rec(out))
+                    CV::try_rec(out)
                 }
                 Sym::Product(ss) => {
                     let mut out = Vec::new();
@@ -2676,6 +2706,11 @@ impl Builtins {
         })
     }
 
+    /// Whether TLCGetOrDefault takes the class of its default in this evaluation
+    pub(crate) fn uses_default(&self, k: &CV) -> bool {
+        self.before_checker() || (self.in_assume() && self.register(k).is_none())
+    }
+
     fn register(&self, k: &CV) -> Option<CV> {
         let pending = self
             .frames
@@ -2763,7 +2798,7 @@ impl Builtins {
         for (k, v) in self.config_fields() {
             fields.push((k.to_string(), v.map_err(Unknown::why)?));
         }
-        Ok(CV::rec(fields))
+        CV::try_rec(fields)
     }
 
     /// Field `name` of `TLCGet("stats")` in a POSTCONDITION, which reads when the record's
@@ -2874,17 +2909,22 @@ impl Builtins {
     }
 
     /// A CommunityModules operator that TLC implements in Java, by its qualified name
-    /// `Module!Op`, applied to constant `args`, where `fcns` tells which of them TLC holds as functions
-    /// rather than as the tuples or records they equal; `None` when the generator does not
-    /// compute it
+    /// `Module!Op`, applied to constant `args`, with the Java class of each value
+    /// where known. Returns `None` for an operator the generator does not compute
     pub fn java(
         &mut self,
         op: &str,
         args: &[CV],
-        fcns: &[bool],
+        classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
-        let result = self.java_op(op, args, fcns, held)?;
+        if JavaOverride::qualified(op).and_then(JavaOverride::environment_init)
+            == Some(EnvironmentInit::AfterArguments)
+            && let Err(err) = self.enter_io_utils()
+        {
+            return Some(Err(self.fail(err)));
+        }
+        let result = self.java_op(op, args, classes, held)?;
         Some(
             result
                 .and_then(|v| {
@@ -2915,7 +2955,7 @@ impl Builtins {
         &self,
         op: &str,
         args: &[CV],
-        fcns: &[bool],
+        classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
@@ -2940,8 +2980,11 @@ impl Builtins {
                 .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
             ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
             ("Json!ToJson", [v]) => self.json_pure(v, held(0), json_node),
-            ("Json!ToJsonArray", [v]) => self.json_pure(v, held(0), json_array),
-            ("Json!ToJsonObject", [v]) => self.json_pure(v, held(0), json_object),
+            ("Json!ToJsonArray", [v]) => {
+                array_writer(v, classes.first()).and_then(|write| self.json_pure(v, held(0), write))
+            }
+            ("Json!ToJsonObject", [v]) => object_writer(v, classes.first())
+                .and_then(|write| self.json_pure(v, held(0), write)),
             ("CBOR!ToCBOR", [v]) => cbor::encode(v, "ToCBOR").map(bytes_tuple),
             ("CBOR!FromCBOR", [v])
                 if !matches!(
@@ -2951,17 +2994,10 @@ impl Builtins {
             {
                 self.decode_cbor(v)
             }
-            ("SVG!SVGElemToString", [e]) => {
-                if fcns.first().copied().unwrap_or(false) {
-                    Err(eval_error(format!(
-                        "SVGElemToString of {e}, a function rather than a record"
-                    )))
-                } else {
-                    self.svg_elem(e, held(0), true).map(CV::Str)
-                }
-            }
+            ("SVG!SVGElemToString", [e]) => svg_record("SVGElemToString", e, classes.first())
+                .and_then(|()| self.svg_elem(e, held(0), true).map(CV::Str)),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, classes),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -3033,11 +3069,11 @@ impl Builtins {
         &mut self,
         op: &str,
         args: &[CV],
-        fcns: &[bool],
+        classes: &[HeldClass],
         held: &[HeldFields],
     ) -> Option<R<CV>> {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
-        if let Some(r) = self.java_classes(op, args, fcns) {
+        if let Some(r) = self.java_classes(op, args, classes) {
             return Some(r);
         }
         if let Some(r) = self.tlc_ext(op, args) {
@@ -3061,23 +3097,24 @@ impl Builtins {
             }),
             ("IOUtils!IOEnv", []) => self
                 .env()
-                .iter()
-                .map(|(k, v)| {
-                    Ok((
-                        warpspec_value::external_field(k)?.to_owned(),
-                        CV::Str(v.clone()),
-                    ))
+                .map(|vars| {
+                    vars.iter()
+                        .map(|(k, v)| (k.clone(), CV::Str(v.clone())))
+                        .collect()
                 })
-                .collect::<R<_>>()
-                .map(CV::rec),
+                .and_then(|fields| CV::input_record(fields, self.record_mode())),
             ("IOUtils!atoi", [CV::Str(s)]) => s
                 .parse::<i32>()
                 .map(|i| CV::Int(i as i64))
                 .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
             ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
             ("Json!ToJson", [v]) => self.json(v, held(0), json_node),
-            ("Json!ToJsonArray", [v]) => self.json(v, held(0), json_array),
-            ("Json!ToJsonObject", [v]) => self.json(v, held(0), json_object),
+            ("Json!ToJsonArray", [v]) => {
+                array_writer(v, classes.first()).and_then(|write| self.json(v, held(0), write))
+            }
+            ("Json!ToJsonObject", [v]) => {
+                object_writer(v, classes.first()).and_then(|write| self.json(v, held(0), write))
+            }
             ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v, held(1)),
             ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v, held(1)),
             ("Json!JsonDeserialize", [CV::Str(p)]) => self.json_deserialize(p),
@@ -3127,9 +3164,10 @@ impl Builtins {
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
             ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
-            ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0), false).map(CV::Str),
+            ("SVG!SVGElemToString", [e]) => svg_record("SVGElemToString", e, classes.first())
+                .and_then(|()| self.svg_elem(e, held(0), false).map(CV::Str)),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
-            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k, classes),
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
@@ -3197,7 +3235,7 @@ impl Builtins {
                 }
                 fp
             }
-            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => {
+            CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => {
                 let g = v.graph().unwrap_or_default();
                 let keys: Vec<CV> = g.iter().map(|(k, _)| k.clone()).collect();
                 if crate::stage::sort_stops(&keys, &self.order) {
@@ -3240,21 +3278,61 @@ impl Builtins {
     /// Environment names are strings even when they cannot be printed as record fields
     pub(crate) fn env_domain(&mut self) -> R<CV> {
         self.java_effect(JavaOverride::IoEnv)?;
-        Ok(CV::set(self.env().keys().cloned().map(CV::Str).collect()))
+        let order = self.order.clone();
+        let vars = self.env()?;
+        for name in vars.keys() {
+            order.intern(name, crate::cv::MadeAt::AfterSearch)?;
+        }
+        Ok(CV::set(vars.keys().cloned().map(CV::Str).collect()))
     }
 
     /// Read one variable without constructing a record from unrelated names
     pub(crate) fn env_field(&mut self, name: &str) -> R<CV> {
         self.java_effect(JavaOverride::IoEnv)?;
-        self.env()
+        let v = self
+            .env()?
             .get(name)
             .cloned()
-            .map(CV::Str)
-            .ok_or_else(|| eval_error(format!("no field {name} in IOEnv")))
+            .ok_or_else(|| eval_error(format!("no field {name} in IOEnv")))?;
+        self.order.intern(&v, crate::cv::MadeAt::AfterSearch)?;
+        Ok(CV::Str(v))
     }
 
-    fn env(&mut self) -> &BTreeMap<String, String> {
+    /// A call made once during startup reserves the environment's string ranks
+    pub(crate) fn enter_io_utils(&mut self) -> R<()> {
+        if self.made_at() == Some(crate::cv::MadeAt::Startup) {
+            self.startup_environment()?;
+        }
+        Ok(())
+    }
+
+    fn startup_environment(&mut self) -> R<&BTreeMap<String, String>> {
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
+        if let Some(ref vars) = self.env {
+            return Ok(vars);
+        }
+        let Ok(entries) = warpspec_sema::order::io_environment(&self.config.env) else {
+            // a projection or atoi can still run without knowing System.getenv's order
+            self.order.unknown_environment();
+            return Ok(self.environment_map());
+        };
+        for (key, value) in &entries {
+            self.order.intern_environment(key)?;
+            self.order.intern_environment(value)?;
+        }
+        Ok(self.env.insert(entries.into_iter().collect()))
+    }
+
+    fn env(&mut self) -> R<&BTreeMap<String, String>> {
+        // a projection can run before the startup walk reaches IOEnv itself
+        if self.made_at() == Some(crate::cv::MadeAt::Startup) {
+            return self.startup_environment();
+        }
+        self.effect(Effect::Reads("the environment (IOEnv)".into()));
+        Ok(self.environment_map())
+    }
+
+    fn environment_map(&mut self) -> &BTreeMap<String, String> {
         let env_overrides = &self.config.env;
         self.env.get_or_insert_with(|| {
             let mut vars: BTreeMap<String, String> = std::env::vars_os()
@@ -3275,12 +3353,10 @@ impl Builtins {
         })
     }
 
-    /// What the Java gives for an argument TLC holds as a function where it takes only a
-    /// tuple (a process's command and template arguments) or a record (TXT options, an SVG
-    /// element): an evaluation error, or for the options, the error record the Java's cast
-    /// gives. A function in any other place passes, as it does in TLC
-    fn java_classes(&mut self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
-        let fcn = |i: usize| fcns.get(i).copied().unwrap_or(false);
+    /// IOUtils requires tuples for commands and templates and records for TXT options.
+    /// A failed options cast returns an error record
+    fn java_classes(&mut self, op: &str, args: &[CV], classes: &[HeldClass]) -> Option<R<CV>> {
+        let fcn = |i: usize| classes.get(i) == Some(&HeldClass::Function);
         let not_seq = |name: &str, i: usize| {
             Some(Err(eval_error(format!(
                 "The argument of {name} should be a sequence, but instead it is:\n{}",
@@ -3307,10 +3383,6 @@ impl Builtins {
             }
             "IOUtils!Serialize" if fcn(2) => cast("Serialize"),
             "IOUtils!Deserialize" if fcn(1) => cast("Deserialize"),
-            "SVG!SVGElemToString" if fcn(0) => Some(Err(eval_error(format!(
-                "SVGElemToString of {}, a function rather than a record",
-                args[0]
-            )))),
             _ => None,
         }
     }
@@ -3610,6 +3682,7 @@ impl Builtins {
             &|m| self.has_model(m),
             &self.order,
             self.made_at(),
+            self.record_mode(),
         )
     }
 
@@ -3654,11 +3727,12 @@ impl Builtins {
             &|m| self.has_model(m),
             &self.order,
             self.made_at(),
+            self.record_mode(),
         )
     }
 
     fn json_serialize(&mut self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
-        if !matches!(v, CV::Tup(_) | CV::Rec(_)) {
+        if !matches!(v, CV::Tup(_)) && v.record_fields().is_none() {
             return Err(eval_error(format!(
                 "JsonSerialize of {v}, which is not a sequence or record"
             )));
@@ -3683,11 +3757,19 @@ impl Builtins {
         Ok(CV::Bool(true))
     }
 
+    fn json_input(&self, j: &serde_json::Value) -> R<CV> {
+        let mode = match self.record_mode() {
+            RecordMode::Compile => RecordMode::Search(&self.order),
+            mode => mode,
+        };
+        from_json(j, mode)
+    }
+
     fn json_deserialize(&mut self, path: &str) -> R<CV> {
         let text = self.read_file(path, "JsonDeserialize")?;
         let j: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
-        let v = from_json(&j)?;
+        let v = self.json_input(&j)?;
         // the Java builds each record with its fields in the file's order
         self.note_unsorted_in(&v);
         Ok(v)
@@ -3705,7 +3787,7 @@ impl Builtins {
             let j: serde_json::Value = serde_json::from_str(line).map_err(|e| {
                 eval_error(format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1))
             })?;
-            out.push(from_json(&j)?);
+            out.push(self.json_input(&j)?);
         }
         let v = CV::Tup(out);
         self.note_unsorted_in(&v);
@@ -3733,7 +3815,8 @@ impl Builtins {
     /// record first (`CSV.writeRecord`), so its fields and every record in its values are in
     /// TLC's order of names, which `record_fields` keeps
     fn csv_write_record(&mut self, r: &CV, delim: &str, headers: bool, path: &str) -> R<CV> {
-        let fields = record_fields(r)
+        let fields = r
+            .record_fields()
             .ok_or_else(|| eval_error(format!("CSVWriteRecord of {r}, which is not a record")))?;
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         let mut text = String::new();
@@ -3778,7 +3861,7 @@ impl Builtins {
         let names = cols
             .iter()
             .map(|c| match c {
-                CV::Str(n) => warpspec_value::external_field(n).map(str::to_owned),
+                CV::Str(n) => Ok(n.clone()),
                 _ => Err(eval_error(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),
@@ -3796,13 +3879,14 @@ impl Builtins {
                     names.len()
                 ).into());
             }
-            out.push(CV::rec(
+            out.push(CV::input_record(
                 names
                     .iter()
                     .cloned()
                     .zip(vals.into_iter().map(CV::Str))
                     .collect(),
-            ));
+                self.record_mode(),
+            )?);
         }
         Ok(CV::Tup(out))
     }
@@ -3851,7 +3935,8 @@ impl Builtins {
         }
         let vars: Vec<(String, String)> = match env {
             None => Vec::new(),
-            Some(e) => record_fields(e)
+            Some(e) => e
+                .record_fields()
                 .ok_or_else(|| {
                     eval_error(format!(
                         "{op} of the environment {e}, which is not a record"
@@ -4432,7 +4517,7 @@ impl Builtins {
     /// attributes and a record of children in the order TLC holds them (`held_order`)
     fn svg_elem(&self, e: &CV, held: &HeldFields, pure: bool) -> R<String> {
         let bad = |m: String| eval_error(format!("SVGElemToString: {m}"));
-        let CV::Rec(_) = e else {
+        let (CV::Rec(_) | CV::ReplayRecord(_)) = e else {
             return Err(bad(format!("an SVG element must be a record, not {e}")));
         };
         let string = |f: &str| match e.field(f) {
@@ -4444,7 +4529,8 @@ impl Builtins {
         let attrs_v = e
             .field("attrs")
             .map_err(|_| bad(format!("{e} has no field attrs")))?;
-        let attrs = record_fields(&attrs_v)
+        let attrs = attrs_v
+            .record_fields()
             .ok_or_else(|| bad(format!("the attributes {attrs_v} are not a record")))?;
         let attrs = self.held_order(&attrs_v, &attrs, held.field("attrs"), SvgRead::Attrs)?;
         let mut out = format!("<{name}");
@@ -4470,7 +4556,7 @@ impl Builtins {
                 .enumerate()
                 .map(|(i, x)| (x.clone(), kids.elem(i)))
                 .collect(),
-            CV::Rec(fs) => self
+            CV::Rec(fs) | CV::ReplayRecord(fs) => self
                 .held_order(&children, fs, kids, SvgRead::Children)?
                 .into_iter()
                 .map(|(n, v)| (v, kids.field(&n)))
@@ -4561,8 +4647,23 @@ fn ring_node(args: [&CV; 5]) -> R<CV> {
     Ok(point(x, y))
 }
 
+/// TLC casts the argument before it can read any record fields
+fn svg_record(op: &str, value: &CV, class: Option<&HeldClass>) -> R<()> {
+    if !matches!(value, CV::Rec(_) | CV::ReplayRecord(_)) || class == Some(&HeldClass::Function) {
+        return Err(eval_error(format!("{op} expected a record, got {value}")));
+    }
+    match class {
+        Some(HeldClass::Plain) => Ok(()),
+        _ => Err(format!("{op} needs a value known to be a TLC record").into()),
+    }
+}
+
 /// SVG's PointOnLine(from, to, k): `from` moved a `k`th of the way to `to`
-fn point_on_line(from: &CV, to: &CV, k: &CV) -> R<CV> {
+fn point_on_line(from: &CV, to: &CV, k: &CV, classes: &[HeldClass]) -> R<CV> {
+    // both Java parameters require RecordValue, even for a function printed as a record
+    for (i, p) in [from, to].into_iter().enumerate() {
+        svg_record("PointOnLine", p, classes.get(i))?;
+    }
     let at = |p: &CV, f: &str| match p.field(f) {
         Ok(CV::Int(i)) => int32("PointOnLine", &i),
         _ => Err(eval_error(format!(
@@ -4611,7 +4712,7 @@ fn chi_square(expected: &CV, actual: &CV, alpha: &str, ord: &TlcOrder) -> R<CV> 
     // the Java pairs the counts by position, each function's in TLC's order of its domain
     let counts = |f: &CV| -> R<Vec<i64>> {
         let graph = match f {
-            CV::Rec(fs) => in_tlc_order(fs, ord, "ChiSquare")?,
+            CV::Rec(fs) | CV::ReplayRecord(fs) => in_tlc_order(fs, ord, "ChiSquare")?,
             _ => {
                 let g = f
                     .graph()
@@ -4874,7 +4975,7 @@ fn java_malformed_len(b: &[u8]) -> usize {
 /// charset the generator does not reproduce, and an error for another format, whose
 /// definition TLC then evaluates and fails on
 fn txt_options(opts: &CV, op: &str) -> R<Option<TxtOptions>> {
-    let Some(fields) = record_fields(opts) else {
+    let Some(fields) = opts.record_fields() else {
         return Ok(None);
     };
     let get = |n: &str| fields.iter().find(|(k, _)| k == n).map(|(_, v)| v);
@@ -4922,15 +5023,6 @@ fn exit_value(s: &std::process::ExitStatus) -> i64 {
         }
     }
     -1
-}
-
-/// The fields of `v` when TLC can take it as a record: a record, or `<<>>` as the empty one
-fn record_fields(v: &CV) -> Option<Vec<(String, CV)>> {
-    match v {
-        CV::Rec(fs) => Some(fs.clone()),
-        CV::Tup(xs) if xs.is_empty() => Some(Vec::new()),
-        _ => None,
-    }
 }
 
 /// The members of finite set `s` in value order, or the error TLC's Randomization gives
@@ -5084,7 +5176,7 @@ const COUNTERS: &[&str] = &["distinct", "generated", "diameter", "queue", "durat
 /// of `<<i, s>>`, as the sequence of each `s` in order of `i`
 fn to_trace(ce: &CV) -> R<CV> {
     let states = match ce {
-        CV::Rec(fs) => fs.iter().find(|(n, _)| n == "state").map(|(_, v)| v),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().find(|(n, _)| n == "state").map(|(_, v)| v),
         _ => None,
     }
     .ok_or_else(|| {
@@ -5282,10 +5374,9 @@ impl UndirectedNodes {
 /// the edges whose endpoints are both nodes, as a set of sets. A graph TLC would stop on, as
 /// one that is no record or whose node or edge field is no set it can list, is refused, as is
 /// one whose nodes and endpoints are not all scalars of one kind (`UndirectedNodes`). TLC reads
-/// the graph with `toRcd`, which stops on a function with any key that is no string, and a
-/// function whose keys are all strings is a `CV::Rec`, so any other value is refused
+/// the graph with `toRcd`, which stops on a function with any key that is no string
 pub fn connected_components(g: &CV) -> R<CV> {
-    let CV::Rec(fields) = g else {
+    let Some(fields) = g.record_fields() else {
         return Err(
             format!("UndirectedGraphs!ConnectedComponents of {g}, which is no record").into(),
         );
@@ -5415,7 +5506,9 @@ fn check_strict_string(v: &CV) -> R<()> {
             return as_written();
         }
         CV::Tup(xs) | CV::Set(xs) => return xs.iter().try_for_each(check_strict_string),
-        CV::Rec(fs) => return fs.iter().try_for_each(|(_, x)| check_strict_string(x)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
+            return fs.iter().try_for_each(|(_, x)| check_strict_string(x));
+        }
         CV::Fun(kv) => {
             return kv.iter().try_for_each(|(k, x)| {
                 check_strict_string(k)?;
@@ -5523,6 +5616,17 @@ pub fn to_tlc_string_in(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> Str
     let mut s = String::new();
     write_tlc(&mut s, v, ord, held);
     s
+}
+
+/// The Java class before an equal tuple or record and function share a representation
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldClass {
+    /// A tuple, record or scalar
+    Plain,
+    /// A function, even when printed as a record or tuple
+    Function,
+    /// The class depends on evaluation
+    Unknown,
 }
 
 /// How TLC holds the records in a value it prints or writes without normalizing it
@@ -5674,21 +5778,7 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
             }
             o.push('}');
         }
-        // TLC prints a function from strings as a record only when every string is a name
-        CV::Rec(fs) if !fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => {
-            let fs = record_in_order(v, fs, ord, held);
-            o.push('(');
-            for (i, (n, x)) in fs.iter().enumerate() {
-                if i > 0 {
-                    o.push_str(" @@ ");
-                }
-                write_tlc(o, &CV::Str(n.clone()), ord, HeldFields::NORMALIZED);
-                o.push_str(" :> ");
-                write_tlc(o, x, ord, held.field(n));
-            }
-            o.push(')');
-        }
-        CV::Rec(fs) => {
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
             let fs = record_in_order(v, fs, ord, held);
             o.push('[');
             for (i, (n, x)) in fs.iter().enumerate() {
@@ -5732,6 +5822,11 @@ fn record_in_order(
     ord: Option<&Printer>,
     held: &HeldFields,
 ) -> Vec<(String, CV)> {
+    if let CV::Rec(rec) | CV::ReplayRecord(rec) = v
+        && rec.observed()
+    {
+        return rec.printed().cloned().collect();
+    }
     match ord {
         Some(p) => p.fields(v, fs, held),
         None => fs.to_vec(),
@@ -5866,7 +5961,7 @@ fn write_json(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) 
         CV::Str(s) | CV::Model(s) => json_string(o, s),
         CV::Tup(xs) => write_json_array(o, xs, ord, held, true)?,
         CV::Set(_) | CV::Sym(_) => write_json_array(o, &json_members(v, ord)?, ord, held, false)?,
-        CV::Rec(_) | CV::Fun(_) => write_json_object(o, v, ord, held)?,
+        CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => write_json_object(o, v, ord, held)?,
     }
     Ok(())
 }
@@ -5898,7 +5993,7 @@ fn write_json_array(
 /// (`record_in_order`)
 fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<()> {
     let pairs: Vec<(String, CV, &HeldFields)> = match v {
-        CV::Rec(fs) => record_in_order(v, fs, ord, held)
+        CV::Rec(fs) | CV::ReplayRecord(fs) => record_in_order(v, fs, ord, held)
             .into_iter()
             .map(|(n, x)| {
                 let h = held.field(&n);
@@ -5937,6 +6032,29 @@ fn write_json_object(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldF
     Ok(())
 }
 
+// getArrayNode falls back to getObjectNode for a function on string keys.
+// A RecordValue with the same graph fails the cast
+fn array_writer(v: &CV, class: Option<&HeldClass>) -> R<JsonWriter> {
+    match (v, class) {
+        (CV::Rec(_) | CV::ReplayRecord(_), Some(HeldClass::Function)) => Ok(json_object),
+        (CV::Rec(_) | CV::ReplayRecord(_), Some(HeldClass::Unknown) | None) => {
+            Err("ToJsonArray of a value whose Java class is unknown".into())
+        }
+        _ => Ok(json_array),
+    }
+}
+
+// a function on 1..n becomes a JSON array, a tuple an object keyed from zero
+fn object_writer(v: &CV, class: Option<&HeldClass>) -> R<JsonWriter> {
+    match (v, class) {
+        (CV::Tup(_), Some(HeldClass::Function)) => Ok(json_node),
+        (CV::Tup(_), Some(HeldClass::Unknown) | None) => {
+            Err("ToJsonObject of a value whose Java class is unknown".into())
+        }
+        _ => Ok(json_object),
+    }
+}
+
 fn json_array(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
     match v {
@@ -5960,17 +6078,27 @@ fn json_object(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
 
 /// A JSON value as the Json module reads it: arrays as sequences, objects as records,
 /// numbers as 32-bit integers (see [`gson_int`])
-fn from_json(j: &serde_json::Value) -> R<CV> {
+fn from_json(j: &serde_json::Value, mode: RecordMode<'_>) -> R<CV> {
     use serde_json::Value as J;
+    // Json.getValue interns each key before reading its value, in file order
+    let string = |s: &str| -> R<String> {
+        if let RecordMode::Startup(_, order) = mode {
+            order.intern(s, crate::cv::MadeAt::Startup)?;
+        }
+        Ok(s.to_owned())
+    };
     Ok(match j {
-        J::Array(xs) => CV::Tup(xs.iter().map(from_json).collect::<R<_>>()?),
-        J::Object(m) => CV::rec(
-            m.iter()
-                .map(|(k, v)| Ok((warpspec_value::external_field(k)?.to_owned(), from_json(v)?)))
-                .collect::<R<_>>()?,
-        ),
+        J::Array(xs) => CV::Tup(xs.iter().map(|x| from_json(x, mode)).collect::<R<_>>()?),
+        J::Object(m) => {
+            return CV::input_record(
+                m.iter()
+                    .map(|(k, v)| Ok((string(k)?, from_json(v, mode)?)))
+                    .collect::<R<_>>()?,
+                mode,
+            );
+        }
         J::Bool(b) => CV::Bool(*b),
-        J::String(s) => CV::Str(s.clone()),
+        J::String(s) => CV::Str(string(s)?),
         J::Number(n) => CV::Int(gson_int(n)),
         J::Null => return Err(eval_error("JSON null has no TLA+ value".into())),
     })
@@ -6199,7 +6327,7 @@ fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
                     rem /= c;
                     out.push((name.clone(), unrank_cv(set, sub)?));
                 }
-                Ok(CV::rec(out))
+                CV::try_rec(out)
             }
             Sym::Subset(inner) => {
                 let elems = inner.elems()?;
@@ -6539,13 +6667,14 @@ mod tests {
         ]);
         let j = json_node(&v, None, HeldFields::NORMALIZED).unwrap().0;
         assert_eq!(j, r#"{"f":{"2":0},"n":3,"s":[1,2],"t":["a\nb",false]}"#);
+        // JSON reads the numeric function key back as a record field
+        let mut data: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert!(matches!(
-            from_json(&serde_json::from_str(&j).unwrap()),
-            Err(warpspec_value::Fault::Unsupported(_))
+            from_json(&data, RecordMode::Compile),
+            Err(crate::cv::Fault::Unsupported(_))
         ));
-        let j = j.replace("\"2\"", "\"key\"");
-        let back = from_json(&serde_json::from_str(&j).unwrap()).unwrap();
-        // sets come back as sequences and functions as records, as in TLC
+        data["f"] = serde_json::json!({"key":0});
+        let back = from_json(&data, RecordMode::Compile).unwrap();
         assert_eq!(back.field("n").unwrap(), CV::Int(3));
         assert_eq!(
             back.field("s").unwrap(),
@@ -6906,7 +7035,7 @@ mod tests {
             pure.read_builtins(|b| b.java_pure(
                 "IOUtils!IOExec",
                 &[CV::Tup(vec![CV::Str("echo".into())])],
-                &[false],
+                &[HeldClass::Plain],
                 &[]
             )),
             Some(Err(crate::cv::Fault::EffectRequired))
@@ -6919,7 +7048,7 @@ mod tests {
                     CV::Tup(vec![CV::Int(1)]),
                     CV::Str("out.csv".into())
                 ],
-                &[false, false, false],
+                &[HeldClass::Plain; 3],
                 &[]
             )),
             Some(Err(crate::cv::Fault::EffectRequired))
@@ -6943,24 +7072,25 @@ mod tests {
         };
         let mut b = Builtins::new(config, TlcOrder::new(["zeta", "alpha"].map(String::from)));
         let mut fp = |v: CV| {
-            b.java("TLCExt!TLCFP", &[v], &[false], &[])
+            b.java("TLCExt!TLCFP", &[v], &[HeldClass::Plain], &[])
                 .expect("computed")
         };
         let st = |x: &str| CV::Str(x.into());
         let sym = |s: Sym| CV::Sym(Box::new(s));
+        let record = |fs| crate::cv::Record::in_order(fs, RecordMode::Compile).unwrap();
         let names = || CV::set(vec![st("zeta"), st("alpha")]);
         let empty_fcn = Ok(CV::Int(-1747993664));
         for (v, want) in [
             (names(), -1513802782),
             (
-                CV::Rec(vec![
+                record(vec![
                     ("zeta".into(), CV::Int(1)),
                     ("alpha".into(), CV::Int(2)),
                 ]),
                 237457325,
             ),
             (
-                CV::Rec(vec![
+                record(vec![
                     ("alpha".into(), CV::Int(2)),
                     ("zeta".into(), CV::Int(1)),
                 ]),
@@ -6997,7 +7127,7 @@ mod tests {
         }
         assert_eq!(fp(CV::Tup(vec![])), empty_fcn);
         assert_eq!(fp(CV::Fun(vec![])), empty_fcn);
-        assert_eq!(fp(CV::Rec(vec![])), empty_fcn);
+        assert_eq!(fp(record(vec![])), empty_fcn);
         // a function over 1..2 is the tuple it equals
         assert_eq!(
             fp(CV::Fun(vec![

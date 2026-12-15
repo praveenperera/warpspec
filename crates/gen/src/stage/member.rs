@@ -109,24 +109,6 @@ fn tuple_items(x: &CV) -> Option<Vec<CV>> {
     }
 }
 
-/// The fields of `x` as TLC converts it to a record: a record, or a function on strings,
-/// the empty function being the empty record. None for anything else
-fn record_fields(x: &CV) -> Option<Vec<(String, CV)>> {
-    let fs = match x {
-        CV::Rec(fs) => fs.clone(),
-        CV::Tup(xs) if xs.is_empty() => Vec::new(),
-        CV::Fun(kv) => kv
-            .iter()
-            .map(|(k, v)| match k {
-                CV::Str(s) => Some((s.clone(), v.clone())),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?,
-        _ => return None,
-    };
-    Some(fs)
-}
-
 /// The kinds a constant holds all the way down, where TLC compares any two values of one
 /// shape without stopping: scalars, and sets, tuples, records and uniform functions of such
 /// shapes. Model values and described sets have none, as do sets mixing shapes
@@ -153,7 +135,7 @@ impl Shape {
             CV::Str(_) => Shape::Str,
             CV::Set(xs) => Shape::Set(Shape::common(xs)?.map(Box::new)),
             CV::Tup(xs) => Shape::Tup(xs.iter().map(Shape::of).collect::<Option<_>>()?),
-            CV::Rec(fs) => Shape::Rec(
+            CV::Rec(fs) | CV::ReplayRecord(fs) => Shape::Rec(
                 fs.iter()
                     .map(|(f, v)| Some((f.clone(), Shape::of(v)?)))
                     .collect::<Option<_>>()?,
@@ -544,7 +526,7 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             None => shapeless("non-tuple"),
         },
         Sym::RecSet(fs) => {
-            let Some(rf) = record_fields(x) else {
+            let Some(rf) = x.record_fields() else {
                 return shapeless("non-record");
             };
             let tests = field_tests(ord, rf, fs.clone())?;

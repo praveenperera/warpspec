@@ -48,7 +48,7 @@ impl ValueFp64 {
                 }
                 Ok(fp)
             }
-            Value::Rec(fs) => {
+            Value::Rec(fs, _) => {
                 let mut fp = f.fcn_value(fp, size(fs.len())?);
                 for (k, val) in fs.iter() {
                     fp = f.string_value(fp, k.as_str());

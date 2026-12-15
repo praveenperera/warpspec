@@ -335,7 +335,25 @@ catalog! {
     }
 }
 
+/// Point at which the JVM first enters IOUtils and interns its environment
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvironmentInit {
+    /// An Evaluation callback receives expressions and calls Tool.eval itself
+    BeforeArguments,
+    /// A TLAPlusOperator method receives already evaluated values
+    AfterArguments,
+}
+
 impl JavaOverride {
+    /// When calling this override initializes IOUtils, if it does
+    pub fn environment_init(self) -> Option<EnvironmentInit> {
+        match (self.operator().module, self.operator().binding) {
+            ("IOUtils", Binding::Evaluation) => Some(EnvironmentInit::BeforeArguments),
+            ("IOUtils", Binding::Operator) => Some(EnvironmentInit::AfterArguments),
+            _ => None,
+        }
+    }
+
     /// Whether the Java callback can request evaluation of the TLA+ body
     pub const fn has_fallback(self) -> bool {
         matches!(self, Self::ReplaceFirstSubSeq | Self::ReplaceAllSubSeqs)

@@ -177,7 +177,7 @@ impl Key {
             Value::Str(s) => Self::Str(s.as_str().to_owned()),
             Value::Model(m) => Self::Model(m.as_str().to_owned()),
             Value::Seq(xs, _) => Self::Tuple(list(xs)?),
-            Value::Rec(xs) => Self::Record(fields(xs)?),
+            Value::Rec(xs, _) => Self::Record(fields(xs)?),
             Value::Fun(xs, _) => {
                 let mut out = budget.try_collect(xs.iter().map(|(k, v)| Ok((key(k)?, key(v)?))))?;
                 out.sort_unstable();

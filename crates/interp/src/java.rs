@@ -18,11 +18,12 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use warpspec_value::draw::DrawCall;
+use warpspec_value::{RecordForm, draw::DrawCall};
 
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, let_frame, lookup, push,
+    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, concrete_function,
+    let_frame, lookup, push,
 };
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
@@ -56,8 +57,8 @@ pub trait EffectObserver: std::fmt::Debug + Send + Sync {
 /// The enclosing check owns external effects. Without an owner no world effect can run
 pub type EffectPolicy = Option<std::sync::Arc<dyn EffectObserver>>;
 
-use warpspec_sema::overrides::JavaOverride as Id;
 pub use warpspec_sema::overrides::OverrideEffect as Reach;
+use warpspec_sema::overrides::{EnvironmentInit, JavaOverride as Id};
 
 // the interpreter implements a subset of the catalog plus two projections of IOEnv
 macro_rules! implemented {
@@ -437,6 +438,9 @@ impl<'p> Machine<'p> {
         if taken == Taken::Whole && op.gives_result_record() {
             self.result_order(op)?;
         }
+        if op.id().environment_init() == Some(EnvironmentInit::BeforeArguments) {
+            self.initialize_io_utils();
+        }
         // the Java of these turns its arguments' errors into its result record, reads
         // its options first, or controls argument evaluation directly
         match op {
@@ -488,6 +492,9 @@ impl<'p> Machine<'p> {
                 self.eval(a, env, cx)
             })
             .collect::<R<Vec<Value>>>()?;
+        if op.id().environment_init() == Some(EnvironmentInit::AfterArguments) {
+            self.initialize_io_utils();
+        }
         match (op, vals.as_slice()) {
             (
                 Java::ToJson
@@ -500,10 +507,10 @@ impl<'p> Machine<'p> {
             ) => vs
                 .iter()
                 .try_for_each(|v| self.record_order_holds(&op.name(), v))?,
-            (Java::SvgElemToString, [e]) => self.svg_attrs_order_holds(e)?,
-            (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars), ..]) => vars
-                .iter()
-                .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?,
+            (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars, _), ..]) => {
+                vars.iter()
+                    .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?
+            }
             _ => {}
         }
         let i = &self.prog.interner;
@@ -570,13 +577,6 @@ impl<'p> Machine<'p> {
             // the Java picks the JSON form by how TLC holds the value: a function on 1..n is
             // an array, a tuple an object keyed from 0, a function on strings an object and a
             // record no array
-            (Java::ToJsonArray, [v @ Value::Rec(_)]) => {
-                match self.held_if_ambiguous(v, &args[0], env) {
-                    Held::Function => Ok(str_of(&formats::to_json_object(v, budget)?)),
-                    Held::Plain => Ok(str_of(&formats::to_json_array(v, budget)?)),
-                    Held::Unknown => Err(unheld(op, v)),
-                }
-            }
             (Java::ToJsonArray, [v]) => Ok(str_of(&formats::to_json_array(v, budget)?)),
             (Java::ToJsonObject, [v @ Value::Seq(..)]) => {
                 match self.held_if_ambiguous(v, &args[0], env) {
@@ -587,22 +587,22 @@ impl<'p> Machine<'p> {
             }
             (Java::ToJsonObject, [v]) => Ok(str_of(&formats::to_json_object(v, budget)?)),
             (Java::JsonSerialize, [Value::Str(p), v]) => {
-                if !matches!(v, Value::Seq(..) | Value::Rec(_)) {
-                    return Err(Fault::eval(format!(
-                        "JsonSerialize of {v}, which is not a sequence or record"
-                    )));
-                }
-                let text = formats::json_file_text(v, budget)?;
+                let text = match self.to_tuple(v)? {
+                    Some(xs) => formats::json_file_text(&Value::tuple(xs), budget)?,
+                    None => {
+                        formats::json_file_text(concrete_function(v, budget)?.as_ref(), budget)?
+                    }
+                };
                 self.write_file(op, p, text.into_bytes())?;
                 Ok(Value::TRUE)
             }
             (Java::NdJsonSerialize, [Value::Str(p), v]) => {
-                if !matches!(v, Value::Seq(..)) {
+                let Some(xs) = self.to_tuple(v)? else {
                     return Err(Fault::eval(format!(
                         "ndJsonSerialize of {v}, which is not a sequence"
                     )));
-                }
-                let text = formats::nd_json_file_text(v, budget)?;
+                };
+                let text = formats::nd_json_file_text(&Value::tuple(xs), budget)?;
                 self.write_file(op, p, text.into_bytes())?;
                 Ok(Value::TRUE)
             }
@@ -623,30 +623,13 @@ impl<'p> Machine<'p> {
                 Ok(Value::TRUE)
             }
             (Java::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
-            (Java::SvgElemToString, [e]) => {
-                match self.svg_held(e, &args[0], env, 0) {
-                    Held::Function => {
-                        return Err(Fault::eval(format!(
-                            "SVGElemToString of {e}, an element of which is a function rather than a record"
-                        )));
-                    }
-                    Held::Unknown => return Err(unheld(op, e)),
-                    Held::Plain => {}
-                }
-                Ok(str_of(&formats::svg_elem(e)?))
-            }
+            (Java::SvgElemToString, [e]) => Ok(str_of(&formats::svg_elem(e, budget, &|v| {
+                self.record_order_holds("SVG!SVGElemToString", v)
+            })?)),
             (Java::NodeOfRingNetwork, [a, b, c, d, e]) => {
                 formats::ring_node([a, b, c, d, e], i, budget)
             }
-            // the Java casts both points to records
-            (Java::PointOnLine, [from, to, k]) => {
-                for (v, e) in [(from, &args[0]), (to, &args[1])] {
-                    if self.held_if_ambiguous(v, e, env) != Held::Plain {
-                        return Err(unheld(op, v));
-                    }
-                }
-                formats::point_on_line(from, to, k, i, budget)
-            }
+            (Java::PointOnLine, [from, to, k]) => formats::point_on_line(from, to, k, i, budget),
             (Java::ChiSquare, [e, a, Value::Str(alpha)]) => {
                 formats::chi_square(e, a, alpha.as_str(), budget)
             }
@@ -716,7 +699,10 @@ impl<'p> Machine<'p> {
                 let entries = merge_bags(left, right, budget)?;
                 Value::merged_function(entries, budget)
             }
-            (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
+            (Java::IsInjective, [v]) => {
+                let tuple = self.to_tuple(v)?.map(Value::tuple);
+                is_injective(tuple.as_ref().unwrap_or(v), budget).map(Value::Bool)
+            }
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.record_choice(crate::eval::Draws::Other);
@@ -873,10 +859,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// One environment variable, `IOEnv.name`. TLC interns every variable's value when it
-    /// loads IOUtils, before it evaluates anything, so a value is new to tier 0 only while
-    /// no evaluation has interned a string, else it would rank after strings TLC ranks it
-    /// before
+    /// A projection from the environment already interned by IOUtils
     fn env_var(&self, name: &Atom) -> R<Value> {
         let Some(v) = std::env::var_os(name.as_str()) else {
             return Err(Fault::eval(format!(
@@ -884,22 +867,7 @@ impl<'p> Machine<'p> {
                 name.as_str()
             )));
         };
-        let v = v.to_string_lossy();
-        let i = &self.prog.interner;
-        // TLC interned it as it loaded IOUtils, after the spec's own strings and before any
-        // it evaluates, which tier 0 matches only for a string interned by then or the first
-        // one after
-        let fresh = match i.get(&v) {
-            Some(a) => a.rank() > self.prog.interned_at_load,
-            None => i.ranked() > self.prog.interned_at_load,
-        };
-        if fresh {
-            return Err(Fault::unsupported(format!(
-                "IOEnv.{}, a string TLC interned when it loaded IOUtils, before the strings this check has made since",
-                name.as_str()
-            )));
-        }
-        Ok(Value::Str(i.atom(&v)))
+        Ok(Value::Str(self.prog.interner.atom(&v.to_string_lossy())))
     }
 
     /// DyadicRationals!Reduce as its Java computes it: `p` itself when `gcd(p.num, p.den)` is
@@ -912,7 +880,7 @@ impl<'p> Machine<'p> {
                 "DyadicRationals!Reduce of {p}, {why}, which TLC's Java reports in its own words"
             )))
         };
-        let Value::Rec(fs) = p else {
+        let Value::Rec(fs, _) = p else {
             return decline("no record");
         };
         let i = &self.prog.interner;
@@ -1066,17 +1034,11 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let node_k = self.prog.interner.atom("node");
         let edge_k = self.prog.interner.atom("edge");
-        let g_mat;
-        let g = match g {
-            Value::LazyFun(id) => {
-                g_mat = budget.lazy_eval()?.fun_materialize(*id)?;
-                &g_mat
-            }
-            other => other,
-        };
+        let graph = concrete_function(g, budget)?;
+        let g = graph.as_ref();
         fn lookup_field(g: &Value, key: crate::value::Atom) -> R<Option<&Value>> {
             match g {
-                Value::Rec(fs) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
+                Value::Rec(fs, _) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
                 Value::Fun(es, _) if es.iter().all(|(k, _)| matches!(k, Value::Str(_))) => Ok(es
                     .iter()
                     .find(|(k, _)| matches!(k, Value::Str(a) if *a == key))
@@ -1114,14 +1076,8 @@ impl<'p> Machine<'p> {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         for e in edges.iter() {
             budget.tick()?;
-            let e_mat;
-            let e = match e {
-                Value::LazyFun(id) => {
-                    e_mat = budget.lazy_eval()?.fun_materialize(*id)?;
-                    &e_mat
-                }
-                other => other,
-            };
+            let tuple = self.to_tuple(e)?.map(Value::tuple);
+            let e = tuple.as_ref().unwrap_or(e);
             let endpoints = match e {
                 Value::Seq(xs, _) if xs.len() == 2 => Some((&xs[0], &xs[1])),
                 Value::Fun(es, _)
@@ -1169,7 +1125,8 @@ impl<'p> Machine<'p> {
         };
         let budget = self.budget();
         let i = &self.prog.interner;
-        let Value::Rec(fs) = g else {
+        let graph = concrete_function(g, budget)?;
+        let Value::Rec(fs, _) = graph.as_ref() else {
             return decline("which is no record");
         };
         let field = |n: &str| {
@@ -1503,7 +1460,7 @@ impl<'p> Machine<'p> {
     /// CSVWrite: the sequence's members, each as TLC prints it, formatted into the template
     /// and appended as a line
     fn csv_write(&self, template: &str, v: &Value, path: &Atom) -> R<Value> {
-        let Value::Seq(xs, _) = v else {
+        let Some(xs) = self.to_tuple(v)? else {
             return Err(Fault::eval(format!(
                 "CSVWrite of {v}, which is not a sequence"
             )));
@@ -1518,8 +1475,8 @@ impl<'p> Machine<'p> {
     /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
     /// each as TLC prints it, joined by `delim`, appended as lines in TLC's order of the names
     fn csv_write_record(&self, r: &Value, delim: &str, headers: bool, path: &Atom) -> R<Value> {
-        let fields: Vec<(Atom, Value)> = match r {
-            Value::Rec(fs) => fs.to_vec(),
+        let fields: Vec<(Atom, Value)> = match concrete_function(r, self.budget())?.as_ref() {
+            Value::Rec(fs, _) => fs.to_vec(),
             Value::Seq(xs, _) if xs.is_empty() => Vec::new(),
             _ => {
                 return Err(Fault::eval(format!(
@@ -1543,7 +1500,7 @@ impl<'p> Machine<'p> {
     /// CSVRead: each line of the file, split where Java's `String.split` splits it on
     /// `delim`, as a record of `columns`; `<<>>` for a file that does not exist
     fn csv_read(&self, columns: &Value, delim: &str, path: &str) -> R<Value> {
-        let Value::Seq(cols, _) = columns else {
+        let Some(cols) = self.to_tuple(columns)? else {
             return Err(Fault::eval(format!(
                 "CSVRead of the columns {columns}, which are not a sequence"
             )));
@@ -1555,7 +1512,7 @@ impl<'p> Machine<'p> {
         let names = cols
             .iter()
             .map(|c| match c {
-                Value::Str(n) => warpspec_value::external_field(n.as_str()).map(|_| n.clone()),
+                Value::Str(n) => Ok(n.clone()),
                 _ => Err(Fault::eval(format!(
                     "CSVRead of the column {c}, which is no string"
                 ))),
@@ -1664,8 +1621,8 @@ impl<'p> Machine<'p> {
         let members = s.members(budget)?;
         let mut seqs = Vec::with_capacity(members.len());
         for m in members.iter() {
-            match m {
-                Value::Seq(xs, _) => seqs.push(xs.clone()),
+            match self.to_tuple(m)? {
+                Some(xs) => seqs.push(xs),
                 _ => return refuse("a set of other values than sequences"),
             }
         }
@@ -1767,42 +1724,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// [`Machine::record_order_holds`] for SVGElemToString, which writes each element's
-    /// attributes in their order and reads the rest of an element by name
-    fn svg_attrs_order_holds(&self, e: &Value) -> R<()> {
-        let Value::Rec(fs) = e else {
-            return Ok(());
-        };
-        for (k, v) in fs.iter() {
-            match k.as_str() {
-                "attrs" => self.record_order_holds("SVG!SVGElemToString", v)?,
-                "children" => match v {
-                    Value::Seq(xs, _) | Value::Set(xs) => {
-                        xs.iter().try_for_each(|c| self.svg_attrs_order_holds(c))?
-                    }
-                    Value::Rec(cs) => {
-                        // the Java writes children held in a record in that record's order
-                        if cs.len() > 1 {
-                            self.record_order_holds("SVG!SVGElemToString", v)?;
-                        }
-                        cs.iter()
-                            .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?
-                    }
-                    Value::Fun(cs, _) => cs
-                        .iter()
-                        .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
-                    Value::LazyFun(id) => {
-                        let mat = self.budget().lazy_eval()?.fun_materialize(*id)?;
-                        self.svg_attrs_order_holds(&mat)?;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted
     /// with `params` as Java's `String.format` does for the template operators, in the
     /// working directory with the environment plus `vars`, and gives its exit value and output
@@ -1854,9 +1775,12 @@ impl<'p> Machine<'p> {
                 })?;
             }
         }
-        let vars: Vec<(String, String)> = match vars {
+        let vars = vars
+            .map(|v| concrete_function(v, self.budget()))
+            .transpose()?;
+        let vars: Vec<(String, String)> = match vars.as_deref() {
             None => Vec::new(),
-            Some(Value::Rec(fs)) => fs
+            Some(Value::Rec(fs, _)) => fs
                 .iter()
                 // TLC passes a string as it is and any other value as it prints it
                 .map(|(k, v)| {
@@ -2159,12 +2083,13 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// [`Self::held`] of `e`, whose value is `v`, where TLC could hold `v` as either a
-    /// function or the tuple or record it equals; any other value is the one it is
+    /// A sequence may still stand for a function on 1..n. Records carry their Java class
     fn held_if_ambiguous(&self, v: &Value, e: &'p Expr, env: &Env<'p>) -> Held {
         match v {
-            Value::Seq(..) | Value::Rec(_) => self.held(e, env, 0),
-            Value::Fun(..) | Value::LazyFun(_) => Held::Function,
+            Value::Seq(..) => self.held(e, env, 0),
+            Value::Rec(_, RecordForm::Function) | Value::Fun(..) | Value::LazyFun(_) => {
+                Held::Function
+            }
             _ => Held::Plain,
         }
     }
@@ -2245,7 +2170,16 @@ impl<'p> Machine<'p> {
         match e {
             Expr::FuncCons(..) | Expr::Builtin(Bi::ColonGt | Bi::AtAt, _) => Held::Function,
             Expr::Tuple(_) | Expr::Record(_) | Expr::Lit(_) => Held::Plain,
-            // TLC's Sequences operators build tuples, and the Java builds tuples and records
+            // these overrides can return a function on 1..n that looks like a tuple
+            Expr::Builtin(
+                Bi::Java(
+                    Java::TlcGetOrDefault
+                    | Java::IoDeserialize
+                    | Java::FromCbor
+                    | Java::CborDeserialize,
+                ),
+                _,
+            ) => Held::Unknown,
             Expr::Builtin(
                 Bi::Append
                 | Bi::Tail
@@ -2272,108 +2206,6 @@ impl<'p> Machine<'p> {
                 Some((x, xenv)) => self.held(x, &xenv, depth + 1),
                 None => Held::Unknown,
             },
-        }
-    }
-
-    /// How TLC holds the SVG element `v`, which `e` builds, and each of its children: a
-    /// child the Java finds held as a function fails its cast to a record
-    fn svg_held(&self, v: &Value, e: &'p Expr, env: &Env<'p>, depth: u32) -> Held {
-        let h = self.held_if_ambiguous(v, e, env);
-        if h != Held::Plain || depth > HELD_DEPTH {
-            return if h == Held::Plain { Held::Unknown } else { h };
-        }
-        let Value::Rec(fs) = v else {
-            return Held::Plain;
-        };
-        let Some(kids) = fs
-            .iter()
-            .find(|(n, _)| n.as_str() == "children")
-            .map(|(_, c)| c)
-        else {
-            return Held::Plain;
-        };
-        let kids: Vec<&Value> = match kids {
-            Value::Seq(xs, _) => xs.iter().collect(),
-            Value::Rec(cs) => cs.iter().map(|(_, c)| c).collect(),
-            _ => return Held::Plain,
-        };
-        if kids.is_empty() {
-            return Held::Plain;
-        }
-        let field = fs
-            .iter()
-            .find(|(n, _)| n.as_str() == "children")
-            .map(|(n, _)| n);
-        let Some((ce, cenv)) = field.and_then(|f| self.field_expr(e, env, f, depth)) else {
-            return Held::Unknown;
-        };
-        let Some((ce, cenv)) = self.resolve(ce, cenv, depth) else {
-            return Held::Unknown;
-        };
-        let exprs: Vec<(&'p Expr, Env<'p>)> = match ce {
-            // a constant TLC built, as `held` takes it
-            Expr::Lit(_) => return Held::Plain,
-            Expr::Tuple(xs) => xs.iter().map(|x| (x, cenv.clone())).collect(),
-            Expr::Record(cs) => cs.iter().map(|(_, x)| (x, cenv.clone())).collect(),
-            // children a function gives, which the Java takes as it takes a tuple: each is
-            // the body, its bound names standing for keys whose form is not followed
-            Expr::FuncCons(binds, body) => {
-                let env = binds.iter().fold(cenv, |env, b| {
-                    push(&env, (0..b.n).map(|_| Binding::Val(Value::TRUE)).collect())
-                });
-                vec![(&**body, env); kids.len()]
-            }
-            _ => return Held::Unknown,
-        };
-        if exprs.len() != kids.len() {
-            return Held::Unknown;
-        }
-        // one child held as a function fails the whole element, unless another is unknown
-        let held: Vec<Held> = kids
-            .iter()
-            .zip(&exprs)
-            .map(|(k, (x, xenv))| self.svg_held(k, x, xenv, depth + 1))
-            .collect();
-        if held.contains(&Held::Unknown) {
-            Held::Unknown
-        } else if held.contains(&Held::Function) {
-            Held::Function
-        } else {
-            Held::Plain
-        }
-    }
-
-    /// The expression and environment of field `field` of the record `e` builds, where tier
-    /// 0 can follow it to a record literal
-    fn field_expr(
-        &self,
-        e: &'p Expr,
-        env: &Env<'p>,
-        field: &Atom,
-        depth: u32,
-    ) -> Option<(&'p Expr, Env<'p>)> {
-        if depth > HELD_DEPTH {
-            return None;
-        }
-        match e {
-            Expr::Record(fs) => fs
-                .iter()
-                .find(|(n, _)| n == field)
-                .map(|(_, x)| (x, env.clone())),
-            Expr::Except(base, ups) => {
-                let touched = ups.iter().any(|(path, _)| match path.first() {
-                    Some(PathEl::Field(f)) => f == field,
-                    _ => true,
-                });
-                if touched {
-                    return None;
-                }
-                self.field_expr(base, env, field, depth + 1)
-            }
-            _ => {
-                let (x, xenv) = self.follow(e, env)?;
-                self.field_expr(x, &xenv, field, depth + 1)
-            }
         }
     }
 
@@ -2619,7 +2451,7 @@ impl<'p> Machine<'p> {
             return Ok(Value::empty_seq());
         }
         let i = &self.prog.interner;
-        let is_empty_ce_shape = if let Value::Rec(fs) = &ce {
+        let is_empty_ce_shape = if let Value::Rec(fs, _) = &ce {
             fs.len() == 2
                 && i.get("state").is_some_and(|sa| {
                     fs.iter()
@@ -3256,14 +3088,10 @@ fn add_counts(total: i64, count: i64) -> R<i64> {
 /// whose every image value is a positive integer (`n > 0`), and `FALSE` for any other value.
 fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
     let pos_int = |x: &Value| matches!(x, Value::Int(n) if *n > 0);
-    match v {
+    match concrete_function(v, budget)?.as_ref() {
         Value::Seq(xs, _) => Ok(xs.iter().all(pos_int)),
-        Value::Rec(fs) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
+        Value::Rec(fs, _) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
         Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
-        Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-            is_a_bag(&mat, budget)
-        }
         _ => Ok(false),
     }
 }
@@ -3274,13 +3102,10 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
 /// which it meets in an order that depends on how it holds `v`; the interpreter refuses both
 /// rather than word TLC's error
 fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
-    if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-        return is_injective(&mat, budget);
-    }
-    let values: Vec<&Value> = match v {
+    let f = concrete_function(v, budget)?;
+    let values: Vec<&Value> = match f.as_ref() {
         Value::Seq(xs, _) => xs.iter().collect(),
-        Value::Rec(fs) => fs.iter().map(|(_, x)| x).collect(),
+        Value::Rec(fs, _) => fs.iter().map(|(_, x)| x).collect(),
         Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
         Value::Lazy(l) => match &**l {
             Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),

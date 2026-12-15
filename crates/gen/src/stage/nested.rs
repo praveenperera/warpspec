@@ -123,7 +123,7 @@ impl NestedReps {
 /// than listed, found without allocating so the common listed value costs a walk
 fn cv_nests_lazy(c: &CV) -> bool {
     match c {
-        CV::Rec(fs) => fs.iter().any(|(_, x)| cv_place_lazy(x)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| cv_place_lazy(x)),
         CV::Tup(xs) => xs.iter().any(cv_place_lazy),
         CV::Fun(kv) => kv.iter().any(|(_, x)| cv_place_lazy(x)),
         _ => false,
@@ -185,8 +185,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             ),
             // images at keys known only at run time: one place for all of them, which a
             // read cannot follow where it holds a set TLC holds otherwise than listed
-            V::RtFun(_, images) => {
-                let all = images.iter().fold(NestedReps::Unwritten, |acc, (_, _, x)| {
+            V::RtFun(f) => {
+                let all = f.images().fold(NestedReps::Unwritten, |acc, x| {
                     acc.join(self.place_set_reps(var, x))
                 });
                 if all.is_listed() {
@@ -222,7 +222,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return NestedReps::Listed;
         }
         let parts: Vec<(CV, NestedReps)> = match c {
-            CV::Rec(fs) => fs
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs
                 .iter()
                 .map(|(n, x)| (CV::Str(n.clone()), self.place_set_reps_cv(var, x)))
                 .collect(),

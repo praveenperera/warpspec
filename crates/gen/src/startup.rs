@@ -950,6 +950,9 @@ pub(crate) fn run_startup<'a>(
         if matches!(step, StartupStep::Define { compute: false, .. }) {
             return Ok(());
         }
+        if g.defs.get(n).is_some_and(|d| g.io_env_body(&d.body)) {
+            return g.builtins.load_environment().map_err(|m| eyre!(m));
+        }
         g.builtins.set_startup(true);
         g.builtins
             .set_substituting(matches!(step, StartupStep::Substitute { .. }));
@@ -971,7 +974,7 @@ pub(crate) fn run_startup<'a>(
         };
         g.builtins.set_substituting(false);
         g.builtins.set_startup(false);
-        check_startup_writes(g, n, evaluated)
+        check_startup_inputs(g, n, evaluated)
     };
     ext.into_iter().try_for_each(evaluate)?;
     if !option_scopes.is_empty() {
@@ -986,7 +989,8 @@ pub(crate) fn run_startup<'a>(
 /// A pure definition that fails can wait for its first use. If evaluation
 /// might have missed a file write, even an unused definition can change
 /// the outcome of a later assumption. Never retry a partially executed body
-fn check_startup_writes(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+fn check_startup_inputs(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+    g.builtins.check_startup_records().map_err(|m| eyre!(m))?;
     if !evaluated && reaches_act(name, g, &mut HashMap::new(), may_write) {
         bail!("cannot establish the file writes of startup definition {name}");
     }
@@ -1166,7 +1170,11 @@ fn startup_plan<'g>(
                     ));
                 }
             }
-            let compute = !state && (effects || makes_strings(name, g, &mut strings));
+            // installing the override does not invoke it. A user definition that
+            // reads IOEnv, including a bare alias, does initialize the Java class
+            let installing_env = g.java_defs.contains(name) && g.io_env_body(&d.body);
+            let compute =
+                !state && !installing_env && (effects || makes_strings(name, g, &mut strings));
             steps.push(StartupStep::Define {
                 name,
                 compute,
@@ -1386,7 +1394,9 @@ fn string_source(n: &str, g: &Gen, seen: &mut HashMap<String, bool>, unknown_onl
             Ast::Ident(x) | Ast::Apply(x, _) if x == "ToString" => !unknown_only,
             Ast::Apply(x, args) if x == bundled::JAVA_OVERRIDE => {
                 matches!(args.first(), Some(Ast::Str(op)) if const_eval::JavaStrings::of(op)
-                    .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder))
+                    .is_some_and(|kind| !unknown_only || kind == const_eval::JavaStrings::UnknownOrder)
+                    || (!unknown_only && warpspec_sema::overrides::JavaOverride::qualified(op)
+                        .is_some_and(|id| id.environment_init().is_some())))
             }
             _ => false,
         };
@@ -1635,6 +1645,7 @@ pub(crate) fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
         .iter()
         .flat_map(|m| &m.defs)
         .filter(|d| d.params.is_empty() && !d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX))
+        .filter(|d| !g.io_env_body(&d.body))
         // a definition a later module overrides is not the one TLC computes under its name
         .filter(|d| g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &***d)))
         .filter(|d| reach_effects(&d.name, g, &mut seen) && !each_use.is(&d.name))
@@ -2369,7 +2380,7 @@ pub(crate) fn run_option_startup<'a>(
         for n in &g.startup {
             let mut cx = Cx::default();
             let value = g.ev(&mut cx, &None, &Ast::Ident(n.clone()));
-            check_startup_writes(g, n, value.is_ok() && cx.checks.is_empty())?;
+            check_startup_inputs(g, n, value.is_ok() && cx.checks.is_empty())?;
         }
         g.builtins.set_startup(false);
     }

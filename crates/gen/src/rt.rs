@@ -16,6 +16,7 @@
 //! print's text is TLC's one-line form of the value, passed as bytes, with the integers left
 //! to the runtime; the runtime wraps it at 80 columns as TLC does
 
+use crate::plan::Shape;
 use crate::stage::BindTy;
 use crate::stage::Root;
 use crate::stage::{StageExpr, expr::RuntimeOp};
@@ -1029,9 +1030,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     .iter()
                     .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
                     .collect();
-                self.print_fun(cx, o, on, &kv)?;
+                self.print_fun(cx, o, on, &kv, Shape::Rec)?;
             }
-            V::Fun(kv) => self.print_fun(cx, o, on, kv)?,
+            V::Fun(kv) => self.print_fun(
+                cx,
+                o,
+                on,
+                kv,
+                Shape::of(&kv.iter().map(|(k, _)| k).collect::<Vec<_>>()),
+            )?,
             V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
                     return Err(format!("printing a sequence of type {t:?}").into());
@@ -1084,7 +1091,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         })
                         .map(|(n, x)| (CV::Str(n.clone()), x.clone()))
                         .collect();
-                    self.print_fun(cx, o, &g, &kv)?;
+                    self.print_fun(cx, o, &g, &kv, Shape::Rec)?;
                 }
             }
         }
@@ -1093,14 +1100,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
 
     /// Appends a function over constant keys, as TLC prints one: on 1..n (or nothing) as a
     /// sequence, on names as a record, any other as `k :> v` pairs
-    fn print_fun(&self, cx: &mut Cx, o: &mut Out, on: &Root, kv: &[(CV, V)]) -> R<()> {
-        let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-        let (open, close, sep) = match shape(&keys) {
+    fn print_fun(&self, cx: &mut Cx, o: &mut Out, on: &Root, kv: &[(CV, V)], sh: Shape) -> R<()> {
+        let (open, close, sep) = match sh {
             Shape::Seq => ("<<", ">>", ", "),
             Shape::Rec => ("[", "]", ", "),
             Shape::Fun => ("(", ")", " @@ "),
         };
-        let sh = shape(&keys);
         self.put(cx, o, on, open);
         for (i, (k, x)) in kv.iter().enumerate() {
             if i > 0 {
@@ -1241,31 +1246,6 @@ struct Out {
     muted: bool,
 }
 
-/// How TLC prints a function
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Seq,
-    Rec,
-    Fun,
-}
-
-fn shape(keys: &[&CV]) -> Shape {
-    if keys
-        .iter()
-        .enumerate()
-        .all(|(i, k)| **k == CV::Int(i as i64 + 1))
-    {
-        Shape::Seq
-    } else if keys
-        .iter()
-        .all(|k| matches!(k, CV::Str(n) if warpspec_intern::is_name(n)))
-    {
-        Shape::Rec
-    } else {
-        Shape::Fun
-    }
-}
-
 /// Constant `c` on one line, as TLC's `toString` writes it
 pub fn tlc_text(c: &CV) -> String {
     let mut o = String::new();
@@ -1303,10 +1283,14 @@ fn write_tlc(c: &CV, o: &mut String) {
             }
             o.push('}');
         }
-        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => {
+        CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => {
             let kv = c.graph().unwrap_or_default();
             let keys: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
-            let sh = shape(&keys);
+            let sh = if matches!(c, CV::Rec(_) | CV::ReplayRecord(_)) {
+                Shape::Rec
+            } else {
+                Shape::of(&keys)
+            };
             let (open, close, sep) = match sh {
                 Shape::Seq => ("<<", ">>", ", "),
                 Shape::Rec => ("[", "]", ", "),
@@ -1413,7 +1397,7 @@ mod tests {
             CV::Str("a\"b".into()),
             CV::Int(-3),
             CV::set(vec![CV::Int(2), CV::Int(1)]),
-            CV::Rec(vec![("x".into(), CV::Bool(true))]),
+            CV::rec(vec![("x".into(), CV::Bool(true))]),
             CV::Fun(vec![(CV::Model("p".into()), CV::Int(1))]),
         ]);
         assert_eq!(

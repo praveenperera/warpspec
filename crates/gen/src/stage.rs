@@ -10,7 +10,7 @@
 //! Every runtime piece is bound to a fresh `let vN` in the current block, so code size
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
-use crate::const_eval::HeldFields;
+use crate::const_eval::{HeldClass, HeldFields};
 use crate::cv::{
     CV, CapSide, Clash, FcnDomain, FcnRepr, R, SetRep, SortShape, Sym, TlcEnumerableClass, Top,
     Univ, cap_enumerated_side, clash, domains_stop, eval_error, model_type, set_eq, top_cv,
@@ -98,7 +98,7 @@ fn cv_holds_empty_fcn(c: &CV) -> bool {
         CV::Tup(xs) if xs.is_empty() => true,
         CV::Tup(xs) | CV::Set(xs) => xs.iter().any(cv_holds_empty_fcn),
         CV::Fun(kv) => kv.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
-        CV::Rec(fs) => fs.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| cv_holds_empty_fcn(x)),
         CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) | CV::Sym(_) => false,
     }
 }
@@ -190,7 +190,7 @@ pub enum V {
     /// hold (a value of its bitset's universe, or a slot of a sparse set), that member,
     /// whether `S` holds it, and `e` there (see `rtfun`). Unlike `Map`, its members may be a
     /// sparse set's slots
-    RtFun(Box<V>, Vec<(V, V, V)>),
+    RtFun(rtfun::Function),
 }
 
 /// One of TLC's sets of functions, by its parts as values
@@ -1640,7 +1640,7 @@ impl Cx {
         let in_module = self
             .demote_module_since
             .is_some_and(|s| log_ix.is_none_or(|i| i < s));
-        if (in_module && kind == Kind::Error(Raise::Module)) || kind == Kind::Error(Raise::Core) {
+        if in_module && kind == Kind::Error(Raise::Module) {
             if self
                 .uncertain_membership_since
                 .is_some_and(|s| log_ix.is_none_or(|i| i < s))
@@ -2654,7 +2654,7 @@ fn cv_holds_no_fn(c: &CV) -> bool {
     match c {
         CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => true,
         CV::Set(xs) => xs.iter().all(cv_holds_no_fn),
-        CV::Rec(fs) => fs.iter().all(|(_, v)| cv_holds_no_fn(v)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().all(|(_, v)| cv_holds_no_fn(v)),
         CV::Tup(_) | CV::Fun(_) | CV::Sym(_) => false,
     }
 }
@@ -3918,12 +3918,7 @@ fn v_codes<'v>(v: &'v V, out: &mut Vec<&'v str>) -> bool {
             out.extend(repr.conds());
             vals.iter().all(|x| v_codes(x, out))
         }
-        V::RtFun(dom, es) => {
-            v_codes(dom, out)
-                && es
-                    .iter()
-                    .all(|(m, held, x)| v_codes(m, out) && v_codes(held, out) && v_codes(x, out))
-        }
+        V::RtFun(f) => f.parts().all(|x| v_codes(x, out)),
         V::X(_) => false,
     }
 }
@@ -3973,14 +3968,7 @@ pub(crate) fn v_temps(v: &V, out: &mut Vec<Temp>) {
             repr_code(repr, &mut code);
             vals.iter().for_each(|x| v_temps(x, out));
         }
-        V::RtFun(dom, es) => {
-            v_temps(dom, out);
-            for (m, held, x) in es {
-                v_temps(m, out);
-                v_temps(held, out);
-                v_temps(x, out);
-            }
-        }
+        V::RtFun(f) => f.parts().for_each(|x| v_temps(x, out)),
     }
 }
 
@@ -5445,8 +5433,22 @@ fn seq_graph(v: &V) -> Option<Vec<(CV, V)>> {
 
 /// A function-like value of the same kind as `like`, from a graph. A tuple stays one, as
 /// TLC keeps the interval a tuple's domain is, while a constant on 1..n becomes a function
-fn regraph(like: &V, g: Vec<(CV, V)>) -> V {
+fn regraph(like: &V, g: Vec<(CV, V)>) -> R<V> {
+    fn update(rec: &crate::cv::Record, g: Vec<(CV, V)>) -> R<crate::cv::Record> {
+        let fields = g
+            .into_iter()
+            .map(|(k, v)| {
+                let (CV::Str(n), Some(x)) = (k, crate::alias::fold(v)) else {
+                    return Err("a replayed record needs constant fields".into());
+                };
+                Ok((n, x))
+            })
+            .collect::<R<_>>()?;
+        rec.with_values(fields)
+    }
     let out = match like {
+        V::C(CV::ReplayRecord(rec)) => V::C(CV::ReplayRecord(update(rec, g)?)),
+        V::C(CV::Rec(rec)) if rec.observed() => V::C(CV::Rec(update(rec, g)?)),
         V::Rec(_) | V::C(CV::Rec(_)) => V::Rec(
             g.into_iter()
                 .map(|(k, v)| {
@@ -5465,7 +5467,7 @@ fn regraph(like: &V, g: Vec<(CV, V)>) -> V {
         V::Tup(_) => V::Tup(g.into_iter().map(|(_, v)| v).collect()),
         _ => V::Fun(g),
     };
-    norm(out)
+    Ok(norm(out))
 }
 
 /// The field set of a record-like value and its fields: a constant set of names for a record
@@ -5543,7 +5545,7 @@ fn cv_kind(c: &CV) -> Option<u8> {
         CV::Bool(_) => Some(0),
         CV::Int(_) => Some(1),
         CV::Str(_) => Some(2),
-        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Some(3),
+        CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Some(3),
         CV::Set(_) | CV::Sym(_) => Some(4),
         CV::Model(m) => model_type(m).map(|t| 5u8.saturating_add(t as u8)),
     }
@@ -5775,6 +5777,14 @@ impl TlcOrder {
         self.inner.intern(s, at).map_err(Into::into)
     }
 
+    pub(crate) fn intern_environment(&self, s: &str) -> R<()> {
+        self.inner.intern_environment(s).map_err(Into::into)
+    }
+
+    pub(crate) fn unknown_environment(&self) {
+        self.inner.unknown_environment();
+    }
+
     /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
     /// layouts, arena and traces follow, and a string made later stays unranked
     pub fn close(&self) {
@@ -5822,7 +5832,10 @@ impl TlcOrder {
             // domains, so they compare by their values in the fields' order
             (CV::Rec(a), CV::Rec(b)) if let Some(o) = self.cmp_same_fields(a, b) => o?,
             // by domain size, then the domains in order, then the values
-            (CV::Tup(_) | CV::Rec(_) | CV::Fun(_), CV::Tup(_) | CV::Rec(_) | CV::Fun(_)) => {
+            (
+                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+            ) => {
                 let (g, h) = (Graph::of(x), Graph::of(y));
                 match g.len().cmp(&h.len()) {
                     Ordering::Equal => {
@@ -5947,7 +5960,7 @@ impl<'x> Graph<'x> {
     fn of(v: &'x CV) -> Self {
         match v {
             CV::Tup(xs) => Graph::Tup(xs),
-            CV::Rec(fs) => Graph::Rec(fs),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => Graph::Rec(fs),
             CV::Fun(kv) => Graph::Fun(kv),
             _ => unreachable!("only a tuple, record or function has a graph"),
         }
@@ -6283,7 +6296,7 @@ fn has_contiguous_int_set(c: &CV) -> bool {
             contiguous || xs.iter().any(has_contiguous_int_set)
         }
         CV::Tup(xs) => xs.iter().any(has_contiguous_int_set),
-        CV::Rec(fs) => fs.iter().any(|(_, v)| has_contiguous_int_set(v)),
+        CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, v)| has_contiguous_int_set(v)),
         CV::Fun(kv) => kv
             .iter()
             .any(|(k, v)| has_contiguous_int_set(k) || has_contiguous_int_set(v)),
@@ -8795,7 +8808,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             let k = &k;
             let rep = match sh {
-                CV::Set(names) => CV::Rec(
+                CV::Set(names) => CV::try_rec(
                     names
                         .iter()
                         .map(|n| match n {
@@ -8803,7 +8816,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             _ => None,
                         })
                         .collect::<Option<_>>()?,
-                ),
+                )
+                .ok()?,
                 atom => atom.clone(),
             };
             let r = if var_left {
@@ -8963,7 +8977,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             {
                 Some((v.clone(), vec![]))
             }
-            _ => rec_parts(v),
+            // a function with other string keys must keep its function shape
+            _ => {
+                rec_parts(v).filter(|(_, fs)| fs.iter().all(|(n, _)| crate::cv::Record::accepts(n)))
+            }
         };
         let (Some((sa, fa)), Some((sb, fb))) = (parts(a), parts(b)) else {
             // a value of another kind, such as a tuple, joins the variant record as one of
@@ -9340,7 +9357,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     (V::Tup(_), _) | (_, V::Tup(_)) => V::Fun(vec![]),
                     _ => a,
                 };
-                regraph(&like, out)
+                regraph(&like, out)?
             }
         })
     }
@@ -10497,9 +10514,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(self.ti(cx, Root::combine(&parts, BinOp::Add), Some((0, most))))
             }
             V::Sparse(..) => Ok(self.sp_card(cx, s)),
+            // a singleton never compares or materializes its only member
+            V::Elems(xs) if xs.len() == 1 => Ok(V::C(CV::Int(1))),
             V::Elems(_) | V::X(_) => {
                 if let Some(c) = self.const_cv(s) {
-                    return Ok(V::C(CV::Int(c.elems()?.len() as i64)));
+                    // a picked lambda's DOMAIN can still be an unsorted set literal
+                    return self.card(cx, &V::C(c));
                 }
                 let m = self.materialize(cx, s)?;
                 self.card(cx, &m)
@@ -10622,11 +10642,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.seen.borrow_mut().lose(Forms::of(repr));
                 Some(CV::Tup(vec![]))
             }
-            V::Rec(fs) => Some(CV::rec(
+            V::Rec(fs) => CV::try_rec(
                 fs.iter()
                     .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
                     .collect::<Option<_>>()?,
-            )),
+            )
+            .ok(),
             V::Fun(kv) => Some(CV::fun(
                 kv.iter()
                     .map(|(k, x)| Some((k.clone(), self.const_cv(x)?)))
@@ -11113,7 +11134,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         m.insert(xs.len(), xs.iter().map(Self::of).collect());
                         Self::Tup(m)
                     }
-                    CV::Rec(fs) => {
+                    CV::Rec(fs) | CV::ReplayRecord(fs) => {
                         let mut names: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
                         names.sort();
                         names.dedup();
@@ -12263,7 +12284,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 && matches!(sc, CV::Set(_))
                                 && matches!(
                                     xc,
-                                    CV::Tup(_) | CV::Rec(_) | CV::Fun(_) | CV::Set(_)
+                                    CV::Tup(_)
+                                        | CV::Rec(_)
+                                        | CV::ReplayRecord(_)
+                                        | CV::Fun(_)
+                                        | CV::Set(_)
                                 ) =>
                         {
                             self.check(cx, false.into(), Kind::Error(Raise::Core));
@@ -12518,7 +12543,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             } else {
                 let mut any = C(CV::Bool(false));
                 for r in rows {
-                    let y = CV::Rec(names.iter().cloned().zip(r).collect());
+                    let y = CV::try_rec(names.iter().cloned().zip(r).collect())?;
                     let e = self.eq(cx, x, &C(y))?;
                     any = self.or(cx, any, e)?;
                 }
@@ -14444,7 +14469,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub(crate) fn unnormalizable(c: &CV) -> bool {
         match c {
             CV::Tup(xs) => xs.iter().any(Self::unnormalizable),
-            CV::Rec(fs) => fs.iter().any(|(_, x)| Self::unnormalizable(x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| Self::unnormalizable(x)),
             CV::Fun(kv) => kv
                 .iter()
                 .any(|(k, x)| Self::unnormalizable(k) || Self::unnormalizable(x)),
@@ -14487,9 +14512,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Some(true)
             }
-            (CV::Rec(fs), CV::Rec(gs)) if fs.len() != gs.len() => Some(false),
             // both lists are sorted by field name, the order TLC compares fields in
-            (CV::Rec(fs), CV::Rec(gs)) => {
+            (CV::Rec(fs) | CV::ReplayRecord(fs), CV::Rec(gs) | CV::ReplayRecord(gs)) => {
+                if fs.len() != gs.len() {
+                    return Some(false);
+                }
                 for ((n, x), (m, y)) in fs.iter().zip(gs) {
                     if n != m || !Self::tlc_equal(x, y)? {
                         return Some(false);
@@ -14505,7 +14532,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub(crate) fn printable(c: &CV) -> bool {
         match c {
             CV::Tup(xs) => xs.iter().all(Self::printable),
-            CV::Rec(fs) => fs.iter().all(|(_, x)| Self::printable(x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().all(|(_, x)| Self::printable(x)),
             CV::Fun(kv) => kv
                 .iter()
                 .all(|(k, x)| Self::printable(k) && Self::printable(x)),
@@ -15780,9 +15807,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 SetX::Tagged { set, .. } => self.forms_in(set),
             },
-            V::RtFun(dom, es) => self
-                .forms_in(dom)
-                .union(all(&mut es.iter().flat_map(|(m, _, x)| [m, x]))),
+            V::RtFun(f) => all(&mut f.parts()),
             V::C(_) | V::I(_) | V::B(_) | V::Set(..) | V::Sparse(..) => Forms::default(),
         }
     }
@@ -15832,8 +15857,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.record_at(&p.member(), x);
                 }
             }
-            V::RtFun(_, es) => {
-                for (_, _, x) in es {
+            V::RtFun(f) => {
+                for x in f.images() {
                     self.record_at(&p.member(), x);
                 }
             }
@@ -15884,7 +15909,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.record_cv(&p.member(), x, rest, rest);
                 }
             }
-            CV::Rec(fs) => {
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
                 for (k, x) in fs {
                     self.record_cv(&p.field(k), x, rest, rest);
                     self.record_cv(&p.member(), x, rest, rest);
@@ -19724,9 +19749,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::Ident(n) => match scope.name(n) {
                 HeldName::Global => self.held_name(n),
                 // a parameter is what TLC passed it, which only a function stays known as
-                HeldName::Param { function: true } => HeldFields::Function,
-                HeldName::Param { function: false } => HeldFields::Unknown,
-                HeldName::Local(_) if self.built_as_function(scope, e, depth) => {
+                HeldName::Param(HeldClass::Function) => HeldFields::Function,
+                HeldName::Param(_) => HeldFields::Unknown,
+                HeldName::Local(_) if self.held_class(scope, e, depth) == HeldClass::Function => {
                     HeldFields::Function
                 }
                 HeldName::Local(_) => HeldFields::Unknown,
@@ -19742,10 +19767,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             .zip(args)
                             .map(|(name, a)| HeldParam {
                                 name,
-                                function: matches!(
-                                    self.held_in(scope, a, depth + 1),
-                                    HeldFields::Function
-                                ),
+                                class: self.held_class(scope, a, depth + 1),
                             })
                             .collect();
                         self.held_in(HeldScope::Body(&inner), &d.body, depth + 1)
@@ -19753,7 +19775,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ => HeldFields::Unknown,
                 }
             }
-            _ if self.built_as_function(scope, e, depth) => HeldFields::Function,
+            _ if self.held_class(scope, e, depth) == HeldClass::Function => HeldFields::Function,
             _ => HeldFields::Unknown,
         }
     }
@@ -19783,36 +19805,140 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
-    /// Whether TLC holds the value of `e`, read in `scope`, as a function (`FcnRcdValue`)
-    /// rather than as the tuple or record it may equal: a function constructor, `:>` or
-    /// `@@`, an EXCEPT of one, an IF whose value is one either way or by a literal
-    /// condition, also through operators of no arguments and parameters TLC passed one.
-    /// Any other form answers false
-    fn built_as_function(&self, scope: HeldScope<'_, 'a>, e: &'a Ast, depth: usize) -> bool {
+    /// The class a Java override sees, before equal values share a representation
+    fn held_class(&self, scope: HeldScope<'_, 'a>, e: &'a Ast, depth: usize) -> HeldClass {
+        self.class_for(scope, e, depth, ClassRead::Argument)
+    }
+
+    fn literal_register(scope: HeldScope<'_, 'a>, e: &'a Ast, depth: usize) -> Option<CV> {
+        match e {
+            Ast::Num(i) => Some(CV::Int(*i)),
+            Ast::Str(s) => Some(CV::Str(s.clone())),
+            Ast::Ident(n)
+                if depth <= 64
+                    && let HeldName::Local(f) = scope.name(n) =>
+            {
+                let (x, env) = Self::frame_body(f)?;
+                Self::literal_register(HeldScope::Env(&env), x, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    /// SVG casts each child recursively. The container itself may be a function,
+    /// but every child must be known to be a record before serialization
+    fn class_for(
+        &self,
+        scope: HeldScope<'_, 'a>,
+        e: &'a Ast,
+        depth: usize,
+        read: ClassRead,
+    ) -> HeldClass {
+        use HeldClass::{Function, Plain, Unknown};
         // a definition that names itself is not a constructor TLC evaluates
         if depth > 64 {
-            return false;
+            return Unknown;
         }
-        let built = |x: &'a Ast| self.built_as_function(scope, x, depth + 1);
+        let built = |x: &'a Ast| self.class_for(scope, x, depth + 1, read);
+        let follow = |(body, env)| self.class_for(HeldScope::Env(&env), body, depth + 1, read);
+        let child =
+            |x: &'a Ast| self.class_for(scope, x, depth + 1, ClassRead::SvgElement) == Plain;
         match e {
-            Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => true,
-            Ast::Except(base, _) => built(base),
+            Ast::Record(fs) if read == ClassRead::SvgElement => fs
+                .iter()
+                .find(|(name, _)| name == "children")
+                .map_or(Plain, |(_, kids)| {
+                    self.class_for(scope, kids, depth + 1, ClassRead::SvgChildren)
+                }),
+            // SetToSeq orders the children without changing their Java classes
+            Ast::Apply(n, args)
+                if read == ClassRead::SvgChildren
+                    && n == crate::bundled::JAVA_OVERRIDE
+                    && let [Ast::Str(op), set] = args.as_slice()
+                    && op == "SequencesExt!SetToSeq" =>
+            {
+                built(set)
+            }
+            Ast::Tuple(xs) | Ast::SetEnum(xs) if read == ClassRead::SvgChildren => {
+                if xs.iter().all(child) { Plain } else { Unknown }
+            }
+            Ast::Record(fs) if read == ClassRead::SvgChildren => {
+                if fs.iter().all(|(_, v)| child(v)) {
+                    Plain
+                } else {
+                    Unknown
+                }
+            }
+            Ast::FuncCons(bounds, body) | Ast::SetMap(body, bounds)
+                if read == ClassRead::SvgChildren =>
+            {
+                let HeldScope::Env(env) = scope else {
+                    return Unknown;
+                };
+                // a key can shadow a definition, and an empty domain never reads the body
+                let mut inner = env.clone();
+                for name in bounds.iter().flat_map(|b| &b.names) {
+                    inner = bind(&inner, name, Bind::Val(V::C(CV::Bool(false))));
+                }
+                match self.class_for(
+                    HeldScope::Env(&inner),
+                    body,
+                    depth + 1,
+                    ClassRead::SvgElement,
+                ) {
+                    Plain => Plain,
+                    _ => Unknown,
+                }
+            }
+            Ast::Bin(":>", _, elem) if read == ClassRead::SvgChildren => {
+                self.class_for(scope, elem, depth + 1, ClassRead::SvgElement)
+            }
+            Ast::Bin("@@", ..) if read == ClassRead::SvgChildren => Unknown,
+            Ast::Apply(n, args)
+                if n == crate::bundled::JAVA_OVERRIDE
+                    && let [Ast::Str(op), key, default] = args.as_slice()
+                    && op == "TLCExt!TLCGetOrDefault" =>
+            {
+                // a register value can equal its default but have a different Java class
+                match Self::literal_register(scope, key, depth + 1) {
+                    Some(k) if self.read_builtins(|b| b.uses_default(&k)) => built(default),
+                    _ => Unknown,
+                }
+            }
+            Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => Function,
+            Ast::Tuple(_) | Ast::Record(_) | Ast::Bool(_) | Ast::Num(_) | Ast::Str(_) => Plain,
+            Ast::Except(base, _) if read == ClassRead::Argument => built(base),
+            Ast::Label(base) => built(base),
+            Ast::App(base, args) if let Some((at, elems)) = picked(base, args) => built(elems[at]),
+            Ast::Let(defs, body) if let HeldScope::Env(env) = scope => {
+                follow((body.as_ref(), self.bind_let(env, defs)))
+            }
+            Ast::Apply(n, args) if let HeldScope::Env(env) = scope => self
+                .user_call(env, n, args)
+                .ok()
+                .flatten()
+                .map_or(Unknown, follow),
             Ast::If(c, t, f) => match c.as_ref() {
                 Ast::Bool(true) => built(t),
                 Ast::Bool(false) => built(f),
-                _ => built(t) && built(f),
+                _ => {
+                    let class = built(t);
+                    if class != Unknown && class == built(f) {
+                        class
+                    } else {
+                        Unknown
+                    }
+                }
             },
             // a bound name never reads a module-level definition it shadows
             Ast::Ident(n) => match scope.name(n) {
-                HeldName::Param { function } => function,
-                HeldName::Local(f) => Self::frame_body(f).is_some_and(|(body, env)| {
-                    self.built_as_function(HeldScope::Env(&env), body, depth + 1)
-                }),
-                HeldName::Global => self.global_body(n).is_some_and(|body| {
-                    self.built_as_function(HeldScope::Env(&None), body, depth + 1)
-                }),
+                HeldName::Param(class) => class,
+                HeldName::Local(f) => Self::frame_body(f).map_or(Unknown, follow),
+                HeldName::Global => self
+                    .global_body(n)
+                    .map_or(Unknown, |body| follow((body, None))),
             },
-            _ => false,
+            _ => Unknown,
         }
     }
 
@@ -20447,7 +20573,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         // the Java takes the log only as a tuple
         let xs = match log_cv {
-            CV::Tup(xs) if !self.built_as_function(HeldScope::Env(env), log, 0) => xs,
+            CV::Tup(xs) if self.held_class(HeldScope::Env(env), log, 0) != HeldClass::Function => {
+                xs
+            }
             l => {
                 return Err(refuse(format!(
                     "and the generator computes it only on a log TLC holds as a tuple, not {l}"
@@ -20485,7 +20613,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let select = |vc: &CV, h: &CV| -> Option<i64> {
             let t = match (vc, h) {
-                (CV::Rec(fs), CV::Str(k)) => fs.iter().find(|(f, _)| f == k).map(|(_, t)| t),
+                (CV::Rec(fs) | CV::ReplayRecord(fs), CV::Str(k)) => {
+                    fs.iter().find(|(f, _)| f == k).map(|(_, t)| t)
+                }
                 (CV::Tup(ts), CV::Int(i)) => usize::try_from(*i - 1).ok().and_then(|i| ts.get(i)),
                 (CV::Fun(kv), _) => kv.iter().find(|(k, _)| k == h).map(|(_, t)| t),
                 _ => None,
@@ -20891,7 +21021,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
-                use warpspec_sema::overrides::JavaOverride;
+                use warpspec_sema::overrides::{EnvironmentInit, JavaOverride};
                 let id = JavaOverride::qualified(op);
                 if crate::bundled::catches_argument_errors(op) {
                     return Err(crate::bundled::override_error(op).into());
@@ -20913,11 +21043,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 if op == "VectorClocks!CausalOrder" {
                     return self.causal_order(cx, env, params).map(V::C);
                 }
+                // IOUtils text callbacks read their final options argument first
+                let (options, values) = if id.and_then(JavaOverride::environment_init)
+                    == Some(EnvironmentInit::BeforeArguments)
+                {
+                    self.with_effects(|b| b.enter_io_utils()).transpose()?;
+                    let (options, values) = params.split_last().ok_or("missing IOUtils options")?;
+                    (Some(options), values)
+                } else {
+                    (None, params)
+                };
                 let mut args = Vec::new();
-                for p in params {
+                for p in options.into_iter().chain(values) {
                     args.push(self.ev(cx, env, p)?);
                     let orig = std::mem::take(&mut cx.fn_origins);
                     self.record_fn_norm(cx, &orig.flatten_conditional())?;
+                }
+                if options.is_some() {
+                    args.rotate_left(1);
                 }
                 // TLC evaluates the arguments before entering the Java writer
                 if let Some(id) = id {
@@ -20925,9 +21068,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 // which arguments TLC holds as functions, which some Java takes only as a
                 // tuple or record, though they are equal values
-                let fcns: Vec<bool> = params
+                let read = if op == "SVG!SVGElemToString" {
+                    ClassRead::SvgElement
+                } else {
+                    ClassRead::Argument
+                };
+                let classes: Vec<_> = params
                     .iter()
-                    .map(|p| self.built_as_function(HeldScope::Env(env), p, 0))
+                    .map(|p| self.class_for(HeldScope::Env(env), p, 0, read))
                     .collect();
                 // and how it holds the records in each, which a writer lists as held: TLC
                 // passes the Java the values of the call's arguments, which the operator's
@@ -20971,9 +21119,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Err(crate::bundled::override_error(op).into());
                 }
                 return match self
-                    .with_effects(|b| b.java(op, &vals, &fcns, &held))
-                    .unwrap_or_else(|| self.read_builtins(|b| b.java_pure(op, &vals, &fcns, &held)))
-                {
+                    .with_effects(|b| b.java(op, &vals, &classes, &held))
+                    .unwrap_or_else(|| {
+                        self.read_builtins(|b| b.java_pure(op, &vals, &classes, &held))
+                    }) {
                     Some(r) => r.map(V::C),
                     None => Err(crate::bundled::override_error(op).into()),
                 };
@@ -21299,6 +21448,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             && let Some(s) = a.first_mut()
         {
             sequence_operand(s);
+            // TLC can evaluate the body again to print a function in a type error
+            if cx.keep_lazy
+                && self.runs_effects(&args[0], env)
+                && graph(s).is_some()
+                && seq_graph(s).is_none()
+            {
+                return Err("effects in a function TLC prints in a sequence error".into());
+            }
         }
         // a sequence held as one of a set of constant tuples, such as a variable typed by
         // {<<>>, <<1>>, <<1, 2>>}: the result for each, chosen by the value's index
@@ -21458,13 +21615,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(V::C(CV::Sym(Box::new(Sym::Seq(c)))))
             }
             ("SubSeq", [V::Seq(t, c, _), m, k]) => self.seq_subseq(cx, t, c, m, k),
-            ("SubSeq", [V::C(s), V::C(CV::Int(m)), V::C(CV::Int(k))]) => {
-                let g = s.graph().ok_or("SubSeq of a non-sequence")?;
-                let is_seq = g
-                    .iter()
-                    .enumerate()
-                    .all(|(i, (d, _))| *d == CV::Int(i as i64 + 1));
-                let xs: Vec<CV> = g.into_iter().map(|(_, v)| v).collect();
+            ("SubSeq", [s, V::C(CV::Int(m)), V::C(CV::Int(k))]) if graph(s).is_some() => {
+                let g = graph(s).ok_or("SubSeq of a non-sequence")?;
+                let is_seq = seq_graph(s).is_some();
+                let xs: Vec<V> = g.into_iter().map(|(_, v)| v).collect();
                 let (m, k, len) = (*m, *k, xs.len() as i64);
                 // TLC's SubSeq needs a sequence, is <<>> whenever m > k, and otherwise needs
                 // 1 <= m and k <= Len(s), each an error where it is reached
@@ -21472,7 +21626,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.check(cx, false.into(), Kind::Error(Raise::Module));
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
-                Ok(V::C(CV::Tup(if lo <= hi {
+                Ok(norm(V::Tup(if lo <= hi {
                     xs[(lo - 1) as usize..hi as usize].to_vec()
                 } else {
                     Vec::new()
@@ -23805,21 +23959,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// The graph `g` as `op`, one of TLC's graph overrides, reads it with `toRcd`: a function
     /// whose keys are all strings is the record of them, and one that may have a key that is
     /// no string, which TLC stops on, is refused, where selecting its node and edge fields
-    /// alone would answer. A constant function whose keys are all strings is a `CV::Rec`, so a
-    /// constant `CV::Fun` holds such a key
+    /// alone would answer
     fn graph_record(op: &str, g: &V) -> R<V> {
         let refused =
             || format!("{op} of a graph that may be a function with a key that is no string");
+        let invalid = |c: &CV| matches!(c, CV::Fun(_)) && c.record_fields().is_none();
         match g {
             V::Fun(kv) => kv
                 .iter()
                 .map(|(k, v)| match k {
-                    CV::Str(f) => Ok((f.clone(), v.clone())),
+                    CV::Str(f) => {
+                        crate::cv::Record::check_name(f)?;
+                        Ok((f.clone(), v.clone()))
+                    }
                     _ => Err(refused().into()),
                 })
                 .collect::<R<_>>()
                 .map(V::Rec),
-            V::E(u, _) if u.list.iter().any(|c| matches!(c, CV::Fun(_))) => Err(refused().into()),
+            V::C(c) if invalid(c) => Err(refused().into()),
+            V::E(u, _) if u.list.iter().any(invalid) => Err(refused().into()),
             V::Map { keys, .. } if keys.list.iter().any(|k| !matches!(k, CV::Str(_))) => {
                 Err(refused().into())
             }
@@ -24032,8 +24190,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             }
             // a function over a runtime set: the values at the members it holds
-            V::RtFun(_, members) => {
-                for (_, has, v) in members {
+            V::RtFun(f) => {
+                for (_, has, v) in f.listed()?.1 {
                     if matches!(has, V::C(CV::Bool(false))) {
                         continue;
                     }
@@ -24209,7 +24367,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let domain = match seq {
             V::Seq(..) | V::Tup(_) => return Ok(V::C(CV::Bool(true))),
             V::Map { keys, dom, .. } => map_dom(keys, dom),
-            V::RtFun(dom, _) => (**dom).clone(),
+            V::RtFun(f) => f.listed()?.0.clone(),
             V::E(..) | V::Var(..) => match self.enum_domain(cx, seq)? {
                 Some(dom) => dom,
                 None => return Ok(V::C(CV::Bool(false))),
@@ -25099,7 +25257,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             IntDomain::Interval => self.key_stops(cx, key, |t| t != Top::Int)?,
             IntDomain::Record => self.key_stops(cx, key, |t| t != Top::Str)?,
             IntDomain::Unknown => match &v {
-                V::Rec(_) | V::C(CV::Rec(_)) => {
+                V::Rec(_) | V::C(CV::Rec(_) | CV::ReplayRecord(_)) => {
                     self.key_stops(cx, key, |t| t != Top::Str && t != Top::Model(None))?;
                     self.key_check(
                         cx,
@@ -25144,7 +25302,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let new = self.except_where(cx, env, &hit, old, rest, e, rest_doms)?;
             out.push((d, new));
         }
-        Ok(regraph(&v, out))
+        regraph(&v, out)
     }
 
     /// The EXCEPT of `old` at the rest `keys` of a path where `hit`, its key being present,
@@ -25540,7 +25698,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(match v {
             V::H(h) => V::H(self.h_call(cx, ArenaFn::Domain, h)),
             V::Map { keys, dom, .. } => map_dom(keys, dom),
-            V::RtFun(dom, _) => (**dom).clone(),
+            V::RtFun(f) => f.listed()?.0.clone(),
             // a variant's tag identifies a field set, but is not itself a set for membership
             // or other set operations. An atom in place of a record raises TLC's error
             V::Var(u, c, _) => self.enum_as_set(cx, V::E(u.clone(), c.clone()))?,
@@ -26667,6 +26825,39 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             self.constructor_eagerness(cx, env, body, domain)
         };
         let is_lazy = eagerness == DomEagerness::Lazy;
+        // Tool.eval sorts reducible domains when converting to FcnRcdValue.
+        // A failing conversion cannot populate the cache probed by lazy_fn
+        if usage != ConstructorUse::AtKey && sets.iter().any(|s| self.literal_sort_stops(s)) {
+            if cx.keep_lazy
+                && usage == ConstructorUse::Value
+                && let ([bound], [dom @ V::Elems(xs)]) = (bounds, sets.as_slice())
+                && !bound.tuple
+                && bound.names.len() == 1
+                && !self.reaches_rt_ops(body, env)
+            {
+                // An application target can carry a lambda through a record, a
+                // sequence or a module call. Keep the original membership order
+                // and use the same guarded entries as a runtime-domain function
+                let entries = self.with_func_body(cx, eagerness, |cx| {
+                    let mut entries = Vec::new();
+                    for key in xs {
+                        let scope = bind(env, &bound.names[0], Bind::Val(key.clone()));
+                        let v = self.ev(cx, &scope, body)?;
+                        entries.push((key.clone(), V::C(CV::Bool(true)), v));
+                    }
+                    Ok(entries)
+                })?;
+                cx.lazy_dom = Some(LazyDom::Lambda {
+                    parts: vec![dom.clone()],
+                    entries: Vec::new(),
+                });
+                return Ok(V::RtFun(rtfun::Function::apply_only(dom.clone(), entries)));
+            }
+            if is_lazy {
+                return Err("materializing a lazy function whose domain TLC cannot sort".into());
+            }
+            self.check(cx, false.into(), Kind::Error(Raise::Core));
+        }
         let part_sets = || -> Vec<V> {
             let mut out = Vec::new();
             for (b, s) in bounds.iter().zip(sets) {
@@ -26787,7 +26978,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if kv.is_empty() {
             return Ok(empty_fcn(repr));
         }
-        Ok(regraph(&like, kv))
+        regraph(&like, kv)
     }
 
     /// A function set `[S -> T]`
@@ -26839,6 +27030,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut nested = Vec::new();
         let mut entries = Vec::new();
         for (n, x) in fs {
+            crate::cv::Record::check_name(n)?;
             let v = self.ev(cx, env, x)?;
             if let Some(ld) = cx.lazy_dom.take() {
                 nested.push((CV::Str(n.clone()), ld));
@@ -26870,6 +27062,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let mut out = Vec::new();
         for (n, x) in fs {
+            crate::cv::Record::check_name(n)?;
             out.push((n.clone(), self.ev(cx, env, x)?));
         }
         // sorted like record values, so [x : S, y : T] and [y : T, x : S] are one set
@@ -26942,11 +27135,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.ev_apply(cx, env, f, args)
     }
 
-    fn is_io_env(&self, env: &Env<'a>, e: &Ast) -> bool {
+    /// A field or domain lookup can read the environment without building its record
+    pub(crate) fn io_env_body(&self, mut e: &'a Ast) -> bool {
+        // a chain of aliases still refers to the same environment projection
+        for _ in 0..=self.defs.len() {
+            match e {
+                Ast::Ident(n) if let Some(body) = self.global_def(&None, n) => e = body,
+                Ast::Apply(op, args) => {
+                    return op == crate::bundled::JAVA_OVERRIDE
+                        && matches!(args.as_slice(), [Ast::Str(id)] if id == "IOUtils!IOEnv");
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(crate) fn is_io_env(&self, env: &Env<'a>, e: &Ast) -> bool {
         matches!(e, Ast::Ident(n)
-            if matches!(self.global_def(env, n), Some(Ast::Apply(op, args))
-                if op == crate::bundled::JAVA_OVERRIDE
-                    && matches!(args.as_slice(), [Ast::Str(id)] if id == "IOUtils!IOEnv")))
+            if self.global_def(env, n).is_some_and(|body| self.io_env_body(body)))
     }
 
     /// A record field `r.f`
@@ -27176,7 +27383,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut got = None;
         for (i, x) in elems.iter().enumerate() {
             if i == at {
-                got = Some(self.eval_picked(cx, env, x, keep_lazy, keep_lazy_rhs)?);
+                // the member is evaluated as part of the target even if its
+                // result is never applied again
+                got = Some(cx.in_target(true, |cx| {
+                    self.eval_picked(cx, env, x, keep_lazy, keep_lazy_rhs)
+                })?);
             } else {
                 self.ev_unforced(cx, env, x)?;
             }
@@ -27572,6 +27783,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// compared or fingerprinted, also inside a tuple or record literal; any other
     /// expression in full
     pub(crate) fn ev_unforced(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<()> {
+        // unselected members still belong to the application target
+        cx.in_target(true, |cx| self.ev_target_member(cx, env, x))
+    }
+
+    fn ev_target_member(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<()> {
         match x {
             Ast::FuncCons(bounds, _) => {
                 for b in bounds {
@@ -27580,22 +27796,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::Tuple(xs) => {
                 for x in xs {
-                    self.ev_unforced(cx, env, x)?;
+                    self.ev_target_member(cx, env, x)?;
                 }
             }
             Ast::Record(fs) => {
                 for (_, x) in fs {
-                    self.ev_unforced(cx, env, x)?;
+                    self.ev_target_member(cx, env, x)?;
                 }
             }
             Ast::App(g, args) if let Some((_, elems)) = picked(g, args) => {
                 for elem in elems {
-                    self.ev_unforced(cx, env, elem)?;
+                    self.ev_target_member(cx, env, elem)?;
                 }
             }
-            _ if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, x, 0)?
-                && self.recursive_entry(&scope, cons.body) =>
-            {
+            _ if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, x, 0)? => {
                 self.bound_sets(cx, &scope, cons.bounds)?;
             }
             _ => {
@@ -27690,7 +27904,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         r
     }
 
-    /// `DOMAIN f` where `f` is recursive or selects a constructor from a tuple or record literal
+    /// `DOMAIN f` where `f` inherits KeepLazy, is recursive or selects a constructor from a tuple or record literal
     /// (see `picked`), including multi-variable bounds and nested selections: every member is
     /// evaluated once in order, those not selected for their errors and the one selected for
     /// its domain alone, which TLC's `FcnLambdaValue` returns without evaluating the body.
@@ -27708,7 +27922,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // if lazy selection is uncertain, evaluate the value and let its actual domain
         // representation decide whether normalization matters
         match self.lazy_fn(cx, env, f, 0).ok().flatten() {
-            Some((scope, LazyFn::Cons(cons), _, _)) if self.recursive_entry(&scope, cons.body) => {
+            Some((scope, LazyFn::Cons(cons), _, _))
+                if cx.keep_lazy || self.recursive_entry(&scope, cons.body) =>
+            {
                 let (v, intv, origins) = self.eval_picked_cons_domain(cx, env, f, intv_depth)?;
                 cx.fn_origins = origins;
                 return Ok(Some((v, intv)));
@@ -32594,11 +32810,18 @@ pub fn instance_scopes(
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassRead {
+    Argument,
+    SvgElement,
+    SvgChildren,
+}
+
 /// An operator's parameter as `Gen::held_in` reads the operator's body: whether TLC passes it
 /// a function (`HeldFields::Function`), which it stays as TLC normalizes it
 struct HeldParam<'a> {
     name: &'a str,
-    function: bool,
+    class: HeldClass,
 }
 
 /// Where `Gen::held_in` reads an expression: where it is evaluated, or in the body of a
@@ -32612,7 +32835,7 @@ enum HeldScope<'s, 'a> {
 /// What a name means in a `HeldScope`
 enum HeldName<'s, 'a> {
     /// A parameter of the operator whose body is read, and whether TLC passes it a function
-    Param { function: bool },
+    Param(HeldClass),
     /// A LET definition or other binding in scope
     Local(&'s Frame<'a>),
     /// A module-level name, or one the cfg gives
@@ -32627,9 +32850,7 @@ impl<'s, 'a> HeldScope<'s, 'a> {
             HeldScope::Body(ps) => ps
                 .iter()
                 .find(|p| p.name == n)
-                .map_or(HeldName::Global, |p| HeldName::Param {
-                    function: p.function,
-                }),
+                .map_or(HeldName::Global, |p| HeldName::Param(p.class)),
         }
     }
 }

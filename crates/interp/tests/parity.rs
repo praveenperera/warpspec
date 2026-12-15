@@ -48,7 +48,11 @@ fn mc_inner_serial_matches_tlc_counts_and_verdict() {
             workers: 4,
             ..Options::default()
         },
-        Limits::default(),
+        // fail here if each candidate order walks the entire powerset again
+        Limits {
+            max_elapsed: Some(Duration::from_secs(300)),
+            ..Limits::default()
+        },
     )
     .expect("MCInnerSerial checks");
     assert_eq!(r.verdict, Verdict::Passed);
@@ -4842,7 +4846,12 @@ InvFilterSubsetFin == IsFiniteSet({y \in SUBSET F : TRUE})
 InvWalkDiff == ENABLED (x' \in (F \ {}))
 ====
 "#;
-    for inv in ["InvPass", "InvEnabledDirect", "InvUnionFin"] {
+    for inv in [
+        "InvPass",
+        "InvEnabledDirect",
+        "InvUnionFin",
+        "InvFilterSubsetFin",
+    ] {
         let r = check_temp(
             "FailedFilterPrefix",
             prefix_tla,
@@ -4852,6 +4861,16 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         )
         .expect("checked");
         assert_eq!(r.verdict, Verdict::Passed, "{inv}");
+        assert_eq!(
+            (
+                r.stats.distinct,
+                r.stats.generated,
+                r.stats.depth,
+                r.stats.queue
+            ),
+            (1, 2, 1, 0),
+            "{inv}"
+        );
     }
 
     let r = check_temp(
@@ -4910,7 +4929,6 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvEnabledFun",
         "InvCapRed",
         "InvUnionSubsetFin",
-        "InvFilterSubsetFin",
         "InvWalkDiff",
     ] {
         let err = check_temp(

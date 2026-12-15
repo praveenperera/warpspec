@@ -390,7 +390,7 @@ fn after_check(
     generator: &mut generator::CheckGenerator,
     inputs: &Inputs,
     replay: Replay,
-    draws: Result<warpspec_interp::DrawRecord, String>,
+    observations: Result<warpspec_interp::ReplayInputs, String>,
     regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
     match replay {
@@ -413,7 +413,7 @@ fn after_check(
             .as_ref()
             .map(|(io, _)| io.clone())
             .or_else(|| generator.effects.lock().files.record()),
-        startup_draws: Some(draws.map_err(|m| Stop::new(StopKind::Generation, m))?),
+        interpreted: Some(observations.map_err(|m| Stop::new(StopKind::Generation, m))?),
         stored_sets: None,
         regs,
     }))
@@ -1443,7 +1443,7 @@ fn run(
                 None,
                 false,
             ),
-            r.startup_draws,
+            r.replay_inputs,
             None,
         )?;
         pending.commit(report, opts)?;
@@ -1887,7 +1887,7 @@ fn run(
     pending.dump = staged;
     // a verified recovery leaves the registers the worker passes to postconditions
     let regs = (matches!(v, Verdict::Passed(_)) || recovery.is_some()).then_some(r.regs);
-    *after = after_check(opts, generator, inputs, replay, r.startup_draws, regs)?;
+    *after = after_check(opts, generator, inputs, replay, r.replay_inputs, regs)?;
     report.pending_writes = r.pending_writes;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut pending.trace_text) {

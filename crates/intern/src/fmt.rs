@@ -6,18 +6,12 @@
 //! such as `"node-1"` included. Members print in this arena's order (see [`crate::order`])
 
 use std::fmt::{self, Write};
-use unicode_general_category::{GeneralCategory, get_general_category};
 
 use crate::arena::InternArena;
-use crate::value::{ArenaVal, Handle};
+use crate::value::{ArenaVal, Handle, StrId};
 
 /// Whether TLC's FcnRcdValue.isName permits a bare field name
 pub fn is_name(n: &str) -> bool {
-    use GeneralCategory::{
-        DecimalNumber, LowercaseLetter, ModifierLetter, OtherLetter, TitlecaseLetter,
-        UppercaseLetter,
-    };
-
     if n.len() > 3 && (n.starts_with("WF_") || n.starts_with("SF_")) {
         return false;
     }
@@ -30,12 +24,10 @@ pub fn is_name(n: &str) -> bool {
         if c == '_' {
             continue;
         }
-        match get_general_category(c) {
-            UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter => {
-                letter = true
-            }
-            DecimalNumber => {}
-            _ => return false,
+        if crate::bmp::is_letter(c as u16) {
+            letter = true;
+        } else if !crate::bmp::is_digit(c as u16) {
+            return false;
         }
     }
     letter
@@ -66,6 +58,11 @@ pub fn str_lit(s: &str) -> String {
 }
 
 impl InternArena {
+    /// Whether the canonical graph on these strings prints with record fields
+    pub fn prints_as_record(&self, fields: &[(StrId, Handle)]) -> bool {
+        fields.iter().all(|&(n, _)| is_name(self.str(n)))
+    }
+
     /// The value as TLC prints it in a trace
     pub fn rt_fmt_tlc(&self, h: Handle) -> String {
         let mut s = String::new();
@@ -112,7 +109,7 @@ impl InternArena {
                 self.fmt_list(xs, out)?;
                 out.write_str(">>")
             }
-            ArenaVal::Record(fs) if fs.iter().all(|&(n, _)| is_name(self.str(n))) => {
+            ArenaVal::Record(fs) if self.prints_as_record(fs) => {
                 out.write_char('[')?;
                 for (i, &(n, x)) in fs.iter().enumerate() {
                     if i > 0 {
@@ -148,5 +145,17 @@ impl InternArena {
                 out.write_char(')')
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_name;
+
+    #[test]
+    fn a_surrogate_pair_cannot_supply_a_bmp_letter_or_digit() {
+        assert!(is_name("A1"));
+        assert!(!is_name("\u{10041}"));
+        assert!(!is_name("A\u{10031}"));
     }
 }

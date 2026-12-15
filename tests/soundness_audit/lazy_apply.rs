@@ -1250,3 +1250,362 @@ fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
         },
     );
 }
+
+/// TLC never sorts the mixed domain when the function is discarded or
+/// when an EXCEPT update supplies the only key read
+#[test]
+fn mixed_domains_stay_lazy_until_a_function_is_listed() {
+    for (definition, inv) in [
+        ("", r#"<<[y \in {1, "a"} |-> 0], 1>>[2] = 1"#),
+        (r#"f == [y \in {1, "a"} |-> 0]"#, "<<f, 1>>[2] = 1"),
+        (
+            "",
+            r#"LET f == [y \in {1, "a"} |-> 0] IN ([f EXCEPT ![1] = 2][1] = 2)"#,
+        ),
+        (
+            r#"f == [y \in {1, "a"} |-> 0]"#,
+            "[f EXCEPT ![1] = 2][1] = 2",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{definition}\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(0), "{inv} on {at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{inv} on {at}: {v}");
+                assert!(v["trace"].is_null(), "{inv} on {at}: {v}");
+            }
+        }
+    }
+}
+
+/// TLC passes KeepLazy through the entire target of an application, including
+/// operator bodies, selected fields and arguments evaluated by a Java override
+#[test]
+fn application_targets_inherit_lazy_evaluation() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, Sequences, TLC, FiniteSets
+VARIABLE x
+f == [y \in {1, "a"} |-> 0]
+R == [a |-> [k \in {1, "a"} |-> 0]]
+G(n) == [a |-> [k \in {n, "a"} |-> 0]]
+F == [i \in {1} |-> [k \in {1, "a"} |-> 0]]
+H == [i \in 1..1 |-> [k \in {1, "a"} |-> 0]]
+T == [i \in {1} |-> <<[k \in {1, "a"} |-> 0]>>]
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+    /\ R.a[1] = 0
+    /\ G(1).a[1] = 0
+    /\ [a |-> [k \in {1, "a"} |-> 0]].a[1] = 0
+    /\ F[1][1] = 0
+    /\ H[1][1] = 0
+    /\ T[1][1][1] = 0
+    /\ ([a |-> f, b |-> 1])["b"] = 1
+    /\ ([a |-> f, b |-> 1])["a"][1] = 0
+    /\ ([[a |-> f, b |-> 1] EXCEPT !.b = 2])["b"] = 2
+    /\ (LET r == [a |-> f, b |-> 1] IN r["b"]) = 1
+    /\ (1 :> f @@ 2 :> 1)[2] = 1
+    /\ (1 :> f)[1][1] = 0
+    /\ ([a |-> [b |-> f, c |-> 1]]).a["c"] = 1
+    /\ Tail(<<f, 1>>)[1] = 1
+    /\ Append(<<f>>, 1)[2] = 1
+    /\ (<<f>> \o <<1>>)[2] = 1
+    /\ SubSeq(<<f, 1>>, 2, 2)[1] = 1
+    /\ (IF x = 0 THEN <<f, 1>> ELSE <<1, 1>>)[2] = 1
+    /\ (CASE x = 0 -> <<f, 1>> [] OTHER -> <<1, 1>>)[2] = 1
+    /\ Len(<<([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]>>) = 1
+    /\ Len(<< <<[y \in {1, "a"} |-> 0]>>[1] >>) = 1
+    /\ Cardinality({([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]}) = 1
+    /\ ([a |-> [b |-> [y \in {1, "a"} |-> 0], c |-> 1]])["a"].c = 1
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// Picking a function leaves its body unforced even without a second application
+#[test]
+fn picking_a_function_does_not_execute_its_body() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Len(<<([a |-> [y \in {1, "a"} |-> 1 \div 0], b |-> 1])["a"]>>) = 1
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            if matches!(b, "jit" | "rustc") && code == Some(1) {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            } else {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            }
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// DOMAIN inherits KeepLazy through arguments and unselected tuple and record members
+#[test]
+fn domain_in_an_application_target_keeps_its_operand_lazy() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE v
+D(f) == DOMAIN f
+Init == v = 0
+Next == UNCHANGED v
+Inv == /\ <<DOMAIN [x \in {0, "a"} |-> 1], 2>>[2] = 2
+       /\ <<D([x \in {0, "a"} |-> 1]), 2>>[2] = 2
+       /\ [a |-> DOMAIN [x \in {v, "a"} |-> 1], b |-> v]["b"] = v
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// Outside an application TLC sorts the mixed domain even when a sequence
+/// operation, record projection or EXCEPT would discard the function
+#[test]
+fn mixed_domains_are_sorted_outside_an_application() {
+    for inv in [
+        r#"Len(<<[y \in {1, "a"} |-> 0], 1>>) = 2"#,
+        r#"1 \in DOMAIN [y \in {1, "a"} |-> 0]"#,
+        r#"IsFiniteSet(DOMAIN [y \in {0, "a"} |-> 1])"#,
+        r#"1 \in DOMAIN TopF"#,
+        "Len(<<DOMAIN TopF, 1>>) = 2",
+        "Len(<<[TopF EXCEPT ![1] = 2], 1>>) = 2",
+        r#"1 \in DOMAIN [TopF EXCEPT ![1] = 2]"#,
+        r#"[a |-> [y \in {1, "a"} |-> 0], b |-> 1].b = 1"#,
+        r#"Head(Tail(<<[y \in {1, "a"} |-> 0], 1>>)) = 1"#,
+        r#"SubSeq(<<[y \in {1, "a"} |-> 0], 1>>, 2, 2) = <<1>>"#,
+        r#"Cardinality({<<[y \in {1, "a"} |-> 0], 1>>}) = 1"#,
+        "[TopF EXCEPT ![1] = 2] # TopF",
+        r#"LET f == [y \in {1,"a"} |-> 0] IN [f EXCEPT ![1] = 2] # [f EXCEPT ![1] = 3]"#,
+        r#"LET f == [y \in {1,"a"} |-> 0] IN Cardinality(DOMAIN [f EXCEPT ![1] = 2]) = 2"#,
+        r#"<<[y \in {1, "a"} |-> 0]>> # <<1>>"#,
+        "<<TopF>> # <<>>",
+        "Len(<<TopF>>) = 1",
+        "{TopF} # {}",
+        r#"([a \in {}, b \in {1, "a"} |-> 0]) = <<>>"#,
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, FiniteSets
+VARIABLE x
+TopF == [y \in {{1, "a"}} |-> 0]
+Init == x = 0
+Next == UNCHANGED x
+Inv == {inv}
+====
+"#
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
+                assert_eq!(code, Some(75), "{inv} on {at}: {v}");
+                assert_eq!(v["result"], "error", "{inv} on {at}: {v}");
+                assert!(
+                    v["violation"].is_null() && v["stats"].is_null(),
+                    "{inv} on {at}: {v}"
+                );
+                if v["trace"].is_array() {
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{inv} on {at}: {v}");
+                    assert_eq!(v["stopped_bfs"]["generated"], 1, "{inv} on {at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// Sequence operators evaluate their arguments under KeepLazy and then call toTuple
+#[test]
+fn sequence_operators_convert_lazy_functions_in_application_targets() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences, SequencesExt
+VARIABLE x
+Init == x = (Append([i \in 1..2 |-> i], Print(3, 3)))[3]
+Next == UNCHANGED x
+Inv ==
+    /\ x = 3
+    /\ Append([i \in 1..2 |-> i], 3)[3] = 3
+    /\ Tail([i \in 1..2 |-> i])[1] = 2
+    /\ (<<0>> \o [i \in 1..2 |-> i])[2] = 1
+    /\ SubSeq([i \in 1..2 |-> i], 1, 2)[2] = 2
+    /\ SortSeq([i \in 1..2 |-> i], <)[1] = 1
+    /\ SelectSeq([i \in 1..2 |-> i], LAMBDA a : a > 0)[1] = 1
+    /\ (IF Len([i \in 1..2 |-> i]) = 2 THEN <<1>> ELSE <<2>>)[1] = 1
+    /\ (IF \A y \in {[i \in 1..2 |-> i]} : Len(y) = 2 THEN <<1>> ELSE <<2>>)[1] = 1
+    /\ Reverse([i \in 1..2 |-> i])[1] = 2
+    /\ Head([i \in 1..2 |-> <<i>>])[1] = 1
+    /\ Append([i \in {2,1} |-> i], 3)[1] = 1
+====
+"#;
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in
+            crate::support::check_modes(tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+        {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert_eq!(v["prints"], json!(["3  3"]), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// A user operator can pass a lazy function through a formal parameter to Append
+#[test]
+fn a_lazy_sequence_argument_reaches_append_in_a_successor_invariant() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, Sequences
+VARIABLE q
+MkSeq(n) == [i \in 1..n |-> i * 10]
+Push(s, v) == Append(s, v)
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' = Push(MkSeq(Len(q) + 1), 0)
+Inv == Len(q) = 0 \/ Push(MkSeq(1), 7)[2] = 7
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            if matches!(b, "jit" | "rustc") && code == Some(1) {
+                // the packed sequence can have only the length seen in Init
+                assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+                assert!(
+                    v["stats"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+                continue;
+            }
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (2, 2, 2), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
+/// A tuple needs every entry on 1..n, even when the caller reads only the appended value
+#[test]
+fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
+    for f in [
+        r"[i \in 2..3 |-> i]",
+        r"[i \in Nat |-> i]",
+        r"[i \in 1..2 |-> 1 \div (2-i)]",
+        r"[i \in 2..3 |-> 1 \div 0]",
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Append({f}, 3)[3] = 3\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+            {
+                if matches!(b, "jit" | "rustc") && code == Some(1) {
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert!(
+                        v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
+                        "{at}: {v}"
+                    );
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{f} on {at}: {v}");
+                assert!(v["stats"].is_null(), "{at}: {v}");
+                if v["error"]["kind"] == "evaluation" {
+                    assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+                    assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
+                } else {
+                    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                    assert!(v["trace"].is_null(), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC can evaluate a rejected function again to render the sequence error
+#[test]
+fn a_sequence_error_must_not_report_partial_prints() {
+    for (domain, expected) in [("1..2", 0), ("{1,3}", 1)] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Sequences\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Append([i \\in {domain} |-> Print(i, i)], 3)[1] = 1\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+            {
+                assert_eq!(code, Some(expected), "{at}: {v}");
+                assert!(
+                    v["trace"].is_null() && v["violation"].is_null(),
+                    "{at}: {v}"
+                );
+                if expected == 0 {
+                    assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                    assert_eq!(v["prints"], json!(["1  1", "2  2"]), "{at}: {v}");
+                } else {
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert!(v["stats"].is_null(), "{at}: {v}");
+                    assert_eq!(v["prints"], json!([]), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC can apply a picked lambda at one key but cannot enumerate its mixed domain
+#[test]
+fn listing_a_picked_lambda_requires_a_sortable_domain() {
+    let picked = r#"([a |-> [y \in {1, "a"} |-> 0], b |-> 1])["a"]"#;
+    let bag = r#"([a |-> [y \in {1, "a"} |-> 1], b |-> 1])["a"]"#;
+    for inv in [
+        format!(r#"{picked} \in [{{1, "a"}} -> {{0}}]"#),
+        format!(r"{picked} \in [{{1}} -> {{0}}]"),
+        format!("Cardinality(DOMAIN ({picked})) = 2"),
+        format!("IsABag({bag})"),
+        format!("FoldBag(LAMBDA a,b : a + 1, 0, {bag}) = 2"),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, FiniteSets, Bags, BagsExt\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in
+                crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
+            {
+                // TLC raises 75. A backend that cannot attribute the sort failure must stop
+                if code == Some(75) {
+                    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+                    continue;
+                }
+                assert_eq!(code, Some(1), "{inv} on {at}: {v}");
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                for field in ["stats", "trace", "violation"] {
+                    assert_eq!(v[field], json!(null), "{at}: {v}");
+                }
+                assert_eq!(v["prints"], json!([]), "{at}: {v}");
+            }
+        }
+    }
+}

@@ -1167,6 +1167,7 @@ dependencies = [
  "color-eyre",
  "flate2",
  "libc",
+ "proc-macro2",
  "rayon",
  "regex",
  "roxmltree",

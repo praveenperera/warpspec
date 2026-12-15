@@ -313,8 +313,8 @@ pub enum InitDiagnostic {
 pub enum InitTotals {
     /// The states counted up to the error, the distinct ones kept and queued
     SoFar,
-    /// Every initial state, this many, as generated, with the distinct ones kept and queued
-    /// up to the error
+    /// Replay counted more generated states after the error. The distinct and queued
+    /// counts still stop at the error
     Replayed(u64),
     /// Not ones the interpreter knows: it cannot tell whether TLC raises the error as a
     /// `FingerprintException`, and the initial states past it change the count
@@ -386,9 +386,9 @@ impl Raised {
                 | Raised::NotBoolean,
                 _,
             ) => InitTotals::SoFar,
+            // replay changes the reported count only if it visits another state
+            (Raised::Sourced | Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
             (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
-            // either reading gives the same count when the error is on the last state
-            (Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
             (Raised::Sourced | Raised::Tlc, _) => InitTotals::Unknown,
         }
     }
@@ -547,8 +547,8 @@ pub struct Report {
     pub init_diagnostic: Option<InitDiagnostic>,
     /// Output from the diagnostic expansion after the worker trace
     pub stack_prints: Vec<Vec<String>>,
-    /// Complete startup draw stream or the reason it cannot be replayed
-    pub startup_draws: Result<crate::DrawRecord, String>,
+    /// Inputs for finalizers or the reason replay is unavailable
+    pub replay_inputs: Result<crate::ReplayInputs, String>,
     /// Per-action coverage counts when `Options::coverage` was set
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set
@@ -1013,7 +1013,7 @@ pub fn run<F: FnMut(Progress)>(
         draws: m.draws.get(),
         init_diagnostic: m.init_diagnostic.take(),
         stack_prints: m.stack_prints.take(),
-        startup_draws: m.take_startup_draws(),
+        replay_inputs: m.take_replay_inputs(),
         coverage,
         dump,
         possible: prog.possible.then(|| possible_registers(&m)),
@@ -1628,7 +1628,7 @@ impl ValShape {
                 m.insert(xs.len(), xs.iter().map(Self::of).collect());
                 Self::Seq(m)
             }
-            Value::Rec(fs) => {
+            Value::Rec(fs, _) => {
                 let names: Vec<Atom> = fs.iter().map(|(n, _)| n.clone()).collect();
                 let fields = fs.iter().map(|(n, x)| (n.clone(), Self::of(x))).collect();
                 let mut m = BTreeMap::new();
@@ -1740,7 +1740,7 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
         Value::Model(_) => !type_changing,
         Value::Set(xs) => !type_changing && !ValShape::all(xs.iter()).bad(),
         Value::Seq(xs, _) => xs.iter().all(|x| value_orbit_safe(x, type_changing)),
-        Value::Rec(fs) => fs.iter().all(|(_, x)| value_orbit_safe(x, type_changing)),
+        Value::Rec(fs, _) => fs.iter().all(|(_, x)| value_orbit_safe(x, type_changing)),
         Value::Fun(kv, _) => {
             let keys_move = kv.iter().any(|(k, _)| k.has_model());
             if keys_move && (type_changing || ValShape::all(kv.iter().map(|(_, x)| x)).bad()) {
@@ -2040,13 +2040,15 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
             budget.items(budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?)?,
             *dom,
         ),
-        Value::Rec(fs) => Value::rec(
-            budget.try_collect(
-                fs.iter()
-                    .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?))),
+        Value::Rec(fs, form) => Value::Rec(
+            budget.items(
+                budget.try_collect(
+                    fs.iter()
+                        .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?))),
+                )?,
             )?,
-            budget,
-        )?,
+            *form,
+        ),
         Value::Fun(kv, dom) => Value::fun(
             budget.try_collect(
                 kv.iter()
@@ -6659,12 +6661,13 @@ impl<'m, 'p> Search<'m, 'p> {
             if *pruned {
                 step["pruned"] = json!(true);
             }
+            sort_step_keys(&mut step);
             steps.push(step);
         }
-        let json = sorted(json!({
+        let json = json!({
             "trace": steps,
             "violation": {"kind": kind, "name": name},
-        }));
+        });
         Ok(Trace {
             recovery: None,
             text: text.trim_end().to_string(),
@@ -6699,6 +6702,9 @@ pub(crate) fn show_state<'v>(
                         "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
                     ));
                 }
+                if prog.replay_trace {
+                    crate::value::check_replay_text(v)?;
+                }
                 v.write_tla(&mut shown);
             }
             None => shown.push_str("null"),
@@ -6725,7 +6731,6 @@ enum Head<'a> {
     Liveness(&'a str, bool),
 }
 
-/// `v` with every object's keys sorted, as the runner writes its JSON
 /// Each successor of a state with its action's split, its action and the node of its view
 type ViewSuccs = Vec<(u64, Label, List<Value>, Option<u32>)>;
 
@@ -6949,15 +6954,15 @@ fn recovered_fault(f: Fault) -> Fault {
     }
 }
 
-fn sorted(v: Json) -> Json {
-    match v {
-        Json::Object(m) => {
-            let mut kv: Vec<(String, Json)> = m.into_iter().map(|(k, x)| (k, sorted(x))).collect();
-            kv.sort_by(|a, b| a.0.cmp(&b.0));
-            Json::Object(kv.into_iter().collect())
+// keep the report's stable metadata order without changing the record order in a state value
+fn sort_step_keys(step: &mut Json) {
+    if let Json::Object(fields) = step {
+        fields.sort_keys();
+        for key in ["tla", "vars"] {
+            if let Some(Json::Object(vars)) = fields.get_mut(key) {
+                vars.sort_keys();
+            }
         }
-        Json::Array(xs) => Json::Array(xs.into_iter().map(sorted).collect()),
-        x => x,
     }
 }
 
@@ -6966,11 +6971,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sorted_orders_nested_keys() {
-        let v = sorted(json!({"b": {"y": 1, "x": [ {"d": 1, "c": 2} ]}, "a": 0}));
+    fn trace_metadata_sort_preserves_record_field_order() {
+        let mut v = json!({"vars": {"y": 1, "x": [ {"d": 1, "c": 2} ]}, "state": 1});
+        sort_step_keys(&mut v);
         assert_eq!(
             serde_json::to_string(&v).unwrap(),
-            r#"{"a":0,"b":{"x":[{"c":2,"d":1}],"y":1}}"#
+            r#"{"state":1,"vars":{"x":[{"d":1,"c":2}],"y":1}}"#
         );
     }
 
@@ -7003,6 +7009,16 @@ mod tests {
             Value::seq(vec![Value::Model(b), Value::Int(1)], budget).unwrap()
         );
         let _ = crate::value::eq(&q, &s, budget).unwrap();
+        let f = Value::fun(
+            vec![(Value::Str(i.atom("0")), Value::Model(a))],
+            crate::value::Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(
+            permute(&f, &p, budget).unwrap().to_string(),
+            r#"("0" :> b)"#
+        );
     }
 
     #[test]

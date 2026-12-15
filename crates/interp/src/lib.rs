@@ -65,6 +65,15 @@ pub use warpspec_sema::{JvmProfile, JvmProperties, is_te_spec_file};
 pub use warpspec_tableau::frontend::TableauError;
 pub use warpspec_value::draw::DrawRecord;
 
+/// Values and name ranks a finalizer cannot infer from the specification
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayInputs {
+    /// Each startup choice in evaluation order
+    pub draws: DrawRecord,
+    /// Names first interned during startup, in TLC's field order
+    pub names: Vec<String>,
+}
+
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
 /// deep enough for recursive definitions, or as deep as the address-space limit in `limits`
 /// leaves room for
@@ -101,7 +110,9 @@ pub fn check_with_progress<F: FnMut(Progress)>(
         .stack_size(stack)
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Bfs)?;
-            check::run(&prog, limits, stack, start)
+            let result = check::run(&prog, limits, stack, start);
+            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            result
         });
     match worker {
         Ok(h) => h.join().unwrap_or_else(|_| {
@@ -148,7 +159,9 @@ pub fn simulate(
         .spawn(move || {
             let mut prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
             prog.simulation_seed = Some(sim.startup_seed);
-            simulate::run(&prog, &sim, limits, stack)
+            let result = simulate::run(&prog, &sim, limits, stack);
+            prog.interner.check_order().map_err(Stop::Unsupported)?;
+            result
         });
     match worker {
         Ok(h) => h.join().unwrap_or_else(|_| {
@@ -195,7 +208,11 @@ pub fn conform(
         .spawn(move || {
             let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Conform)
                 .map_err(ConformStop::Stop)?;
-            conform::run(&prog, &conform, limits, stack)
+            let result = conform::run(&prog, &conform, limits, stack);
+            prog.interner
+                .check_order()
+                .map_err(|why| ConformStop::Stop(Stop::Unsupported(why)))?;
+            result
         });
     match worker {
         Ok(h) => h.join().unwrap_or_else(|_| {

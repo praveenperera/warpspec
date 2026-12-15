@@ -325,7 +325,14 @@ impl<'p> Machine<'p> {
             .into_iter()
             .enumerate()
             .map(|(i, a)| {
-                let args = a.name_args().filter(|xs| !xs.is_empty()).map(|xs| {
+                // a trace dump reads the arguments back from the action label
+                let args = a.name_args().filter(|xs| !xs.is_empty());
+                for arg in args.into_iter().flatten() {
+                    if let Arg::Val(v) = arg {
+                        crate::value::check_replay_text(v)?;
+                    }
+                }
+                let args = args.map(|xs| {
                     let values = xs
                         .iter()
                         .map(|v| match v {

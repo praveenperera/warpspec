@@ -78,6 +78,7 @@ pub fn preds<'a>(
                 .defs
                 .get(op)
                 .ok_or_else(|| format!("_POSSIBLE {name}: no operator {op} is defined"))?;
+            crate::cv::Record::check_name(name).map_err(|m| m.to_string())?;
             Ok(Pred {
                 name: name.clone(),
                 location: location(modules, op).unwrap_or_else(|| op.to_string()),
@@ -699,7 +700,10 @@ pub fn printed(preds: &[Pred], counts: &Counts, rank: impl Fn(&str) -> Option<us
     }
     // a name TLC interned while it read the spec has a rank, and one it did not follows
     f.sort_by_key(|(n, _)| rank(n).unwrap_or(usize::MAX));
-    crate::const_eval::to_tlc_string(&CV::Rec(f))
+    crate::const_eval::to_tlc_string(
+        &crate::cv::Record::in_order(f, crate::cv::RecordMode::Compile)
+            .expect("checked predicate names"),
+    )
 }
 
 /// Each predicate `count` gives a count for, with it

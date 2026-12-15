@@ -64,9 +64,10 @@ pub(crate) fn value(c: &CV) -> Val {
         CV::Model(s) => Val::Model(s.clone()),
         CV::Tup(xs) => Val::Seq(xs.iter().map(value).collect()),
         CV::Set(xs) => Val::Set(xs.iter().map(value).collect()),
-        // a record holds any function on strings, which TLC prints as pairs when a string
-        // is no name
-        CV::Rec(_) | CV::Fun(_) => {
+        CV::Rec(fs) | CV::ReplayRecord(fs) => {
+            Val::Rec(fs.printed().map(|(n, x)| (n.clone(), value(x))).collect())
+        }
+        CV::Fun(_) => {
             let kv = c.graph().unwrap_or_default();
             match keyed(kv.into_iter().map(|(k, x)| (k, value(&x))).collect()) {
                 Map::Seq(xs) => Val::Seq(xs),
@@ -164,7 +165,20 @@ fn ty(t: &Ty, us: &mut Univs) -> desc::Ty {
                 ty: ty(val, us),
             }),
         }),
-        Ty::Rec(_) | Ty::Fun(_) => desc::Ty::Map(keyed(
+        Ty::Rec(fs) => desc::Ty::Map(Map::Rec(
+            fs.iter()
+                .map(|(n, ft)| {
+                    (
+                        n.clone(),
+                        Field {
+                            bits: width(ft),
+                            ty: ty(ft, us),
+                        },
+                    )
+                })
+                .collect(),
+        )),
+        Ty::Fun(_) => desc::Ty::Map(keyed(
             keys_of(t)
                 .into_iter()
                 .map(|(k, ft)| {
@@ -237,10 +251,8 @@ fn lay(l: &Lay, us: &mut Univs) -> desc::Lay {
                 ty: ty(elem, us),
             }
         }
-        Lay::Rec(fs) => desc::Lay::Map(keyed(
-            fs.iter()
-                .map(|(n, x)| (CV::Str(n.clone()), lay(x, us)))
-                .collect(),
+        Lay::Rec(fs) => desc::Lay::Map(Map::Rec(
+            fs.iter().map(|(n, x)| (n.clone(), lay(x, us))).collect(),
         )),
         Lay::Fun(kv) => desc::Lay::Map(keyed(
             kv.iter().map(|(k, x)| (k.clone(), lay(x, us))).collect(),

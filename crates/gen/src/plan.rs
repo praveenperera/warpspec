@@ -783,14 +783,14 @@ pub(crate) fn cv_tla(c: &CV) -> String {
         return match c {
             CV::Tup(xs) => format!("<<{}>>", join(xs, ", ")),
             CV::Set(xs) => format!("{{{}}}", join(xs, ", ")),
-            CV::Rec(fs) if fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => {
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
                 let fs: Vec<String> = fs
                     .iter()
                     .map(|(n, x)| format!("{n} |-> {}", cv_tla(x)))
                     .collect();
                 format!("[{}]", fs.join(", "))
             }
-            CV::Rec(_) | CV::Fun(_) => {
+            CV::Fun(_) => {
                 let kv: Vec<String> = c
                     .graph()
                     .unwrap()
@@ -827,7 +827,7 @@ pub(crate) fn cv_tla(c: &CV) -> String {
 }
 
 /// How a function prints, as TLC prints it: one on 1..n, or on nothing, as a sequence, one
-/// on strings as a record, any other as `k :> v` pairs
+/// on field names as a record, any other as `k :> v` pairs
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shape {
     Seq,
@@ -853,7 +853,7 @@ impl Shape {
 
 /// Whether TLC prints a function whose domain holds `k` as a record, when every key is one
 pub(crate) fn is_field(k: &CV) -> bool {
-    matches!(k, CV::Str(n) if warpspec_intern::is_name(n))
+    matches!(k, CV::Str(n) if crate::cv::Record::accepts(n))
 }
 
 /// A record's fields or a function's domain, as keys

@@ -1,8 +1,7 @@
 //! Constant TLA+ values, known when the model is generated
 //!
-//! Sets are kept sorted and deduplicated, records sorted by field name (`name_cmp`), a function whose
-//! domain is 1..n is stored as a tuple, and one whose domain is a nonempty set of strings
-//! as a record, so derived equality is TLA+ equality as TLC decides it.
+//! Records and functions on TLC field names have one canonical form. A record
+//! with other keys needs a distinct representation and stays in the interpreter.
 //! Infinite or large sets that are only ever tested for membership stay symbolic
 //!
 //! Values are ordered as TLC orders them, which decides `CHOOSE` and the order sets are
@@ -18,22 +17,224 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use crate::stage::{Forms, TlcOrder, unknown_form};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Immutable fields of a compiled record or a record from a completed run
+#[derive(Clone, Debug, Eq)]
+pub struct Record(Vec<(String, CV)>, Option<Box<[usize]>>);
+
+// the observed print order belongs to this occurrence, never to record identity
+impl PartialEq for Record {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Hash for Record {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.hash(h);
+    }
+}
+
+/// Generation must stop even if startup would normally retry a failed definition.
+/// Only a finalizer can read an interpreted record without packing it
+#[derive(Clone, Copy)]
+pub(crate) enum RecordMode<'a> {
+    Compile,
+    Search(&'a TlcOrder),
+    Startup(&'a std::cell::OnceCell<Fault>, &'a TlcOrder),
+    Replay,
+}
+
+impl Record {
+    /// Whether a function on this key can share the compiled record representation
+    pub(crate) fn accepts(name: &str) -> bool {
+        warpspec_intern::is_name(name)
+    }
+
+    /// Check each new name before a record can enter a constant or a runtime shape
+    pub(crate) fn check_name(name: &str) -> R<()> {
+        if Self::accepts(name) {
+            Ok(())
+        } else {
+            Err(Fault::unsupported(format!(
+                "record field {name:?} is not a TLC identifier and requires the interpreter"
+            )))
+        }
+    }
+
+    /// Keep the caller's order for a record already ordered by TLC
+    pub(crate) fn in_order(fs: Vec<(String, CV)>, mode: RecordMode<'_>) -> R<CV> {
+        for (name, _) in &fs {
+            if let Err(e) = Self::check_name(name) {
+                return match mode {
+                    RecordMode::Compile | RecordMode::Search(_) => Err(e),
+                    RecordMode::Startup(stop, _) => Err(stop.get_or_init(|| e).clone()),
+                    RecordMode::Replay => Ok(CV::ReplayRecord(Self(fs, None))),
+                };
+            }
+        }
+        // a packed record fixes its field order before the search. Multiple new
+        // names can take different ranks depending on which state reads them
+        if let RecordMode::Search(order) = mode
+            && fs
+                .iter()
+                .filter(|(n, _)| order.rank(n).is_none())
+                .nth(1)
+                .is_some()
+        {
+            return Err("a record with several fields whose order depends on the search".into());
+        }
+        Ok(CV::Rec(Self(fs, None)))
+    }
+
+    /// Keep the order observed in a trace without assigning startup ranks
+    /// to names created during the search
+    pub(crate) fn from_trace(fs: Vec<(String, CV)>) -> R<CV> {
+        let mut fields: Vec<_> = fs.into_iter().enumerate().collect();
+        fields.sort_by(|(_, (a, _)), (_, (b, _))| name_cmp(a, b));
+        let mut order = vec![0; fields.len()];
+        let fs = fields
+            .into_iter()
+            .enumerate()
+            .map(|(i, (at, field))| {
+                order[at] = i;
+                field
+            })
+            .collect();
+        let mut value = Self::in_order(fs, RecordMode::Replay)?;
+        if let CV::Rec(rec) | CV::ReplayRecord(rec) = &mut value {
+            rec.1 = Some(order.into_boxed_slice());
+        }
+        Ok(value)
+    }
+
+    /// The fields as observed in replay, or in normalized order for other records
+    pub(crate) fn printed(&self) -> impl Iterator<Item = &(String, CV)> {
+        (0..self.len()).map(|i| &self.0[self.1.as_ref().map_or(i, |order| order[i])])
+    }
+
+    pub(crate) fn observed(&self) -> bool {
+        self.1.is_some()
+    }
+
+    /// RecordValue.takeExcept replaces values in place in a copy of the field array
+    pub(crate) fn with_values(&self, fields: Vec<(String, CV)>) -> R<Self> {
+        if !self.iter().map(|p| &p.0).eq(fields.iter().map(|p| &p.0)) {
+            return Err("an update that changes a record's field names".into());
+        }
+        Ok(Self(fields, self.1.clone()))
+    }
+
+    /// Transform the values without changing any field names
+    pub(crate) fn map(&self, f: impl Fn(&CV) -> CV) -> Self {
+        Self(
+            self.iter().map(|(n, x)| (n.clone(), f(x))).collect(),
+            self.1.clone(),
+        )
+    }
+}
+
+impl std::ops::Deref for Record {
+    type Target = [(String, CV)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Record {
+    type Item = &'a (String, CV);
+    type IntoIter = std::slice::Iter<'a, (String, CV)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for Record {
+    type Item = (String, CV);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+#[derive(Clone, Debug, Eq)]
 pub enum CV {
     Bool(bool),
     Int(i64),
     Str(String),
-    /// a model value from the cfg
+    /// A model value from the cfg
     Model(String),
-    /// a sequence, or any function with domain 1..n
+    /// A sequence, or any function with domain 1..n
     Tup(Vec<CV>),
-    Rec(Vec<(String, CV)>),
+    Rec(Record),
+    /// An external record read while replaying a completed search, never packed
+    ReplayRecord(Record),
     Fun(Vec<(CV, CV)>),
     Set(Vec<CV>),
     Sym(Box<Sym>),
+}
+
+// record and function keys compare by value even when a decoder must keep their forms apart
+impl PartialEq for CV {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) | (Self::Model(a), Self::Model(b)) => a == b,
+            (Self::Set(a), Self::Set(b)) | (Self::Tup(a), Self::Tup(b)) => a == b,
+            (Self::Sym(a), Self::Sym(b)) => a == b,
+            (Self::Rec(a), Self::Rec(b)) | (Self::ReplayRecord(a), Self::ReplayRecord(b)) => a == b,
+            (Self::Fun(a), Self::Fun(b)) => a == b,
+            (Self::ReplayRecord(fs), Self::Fun(kv)) | (Self::Fun(kv), Self::ReplayRecord(fs)) => {
+                fs.len() == kv.len()
+                    && fs
+                        .iter()
+                        .zip(kv)
+                        .all(|((name, v), (k, x))| matches!(k, Self::Str(n) if n == name) && v == x)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Hash for CV {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        if !matches!(self, Self::ReplayRecord(_) | Self::Fun(_)) {
+            std::mem::discriminant(self).hash(h);
+        }
+        match self {
+            Self::Bool(v) => v.hash(h),
+            Self::Int(v) => v.hash(h),
+            Self::Str(v) | Self::Model(v) => v.hash(h),
+            Self::Tup(xs) | Self::Set(xs) => xs.hash(h),
+            Self::Sym(s) => s.hash(h),
+            Self::Fun(kv) => {
+                kv.len().hash(h);
+                for (k, x) in kv {
+                    match k {
+                        Self::Str(name) => name.hash(h),
+                        _ => k.hash(h),
+                    }
+                    x.hash(h);
+                }
+            }
+            Self::Rec(fs) => fs.hash(h),
+            Self::ReplayRecord(fs) => {
+                fs.len().hash(h);
+                for (name, x) in fs {
+                    // hash each field like the string key in the equivalent function graph
+                    name.hash(h);
+                    x.hash(h);
+                }
+            }
+        }
+    }
 }
 
 /// A set described rather than listed
@@ -122,7 +323,7 @@ pub fn top_cv(c: &CV) -> Top {
         CV::Bool(_) => Top::Bool,
         CV::Str(_) => Top::Str,
         CV::Model(m) => Top::Model(model_type(m)),
-        CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Top::Fcn,
+        CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Top::Fcn,
         CV::Sym(s) if matches!(**s, Sym::Any) => Top::Any,
         CV::Set(_) | CV::Sym(_) => Top::Set,
     }
@@ -142,6 +343,15 @@ pub enum Unfingerprintable {
 }
 
 impl CV {
+    /// Which representation of a function a value is, to break a tie between two of them
+    fn fun_form(&self) -> u8 {
+        match self {
+            CV::Tup(_) => 0,
+            CV::Rec(_) => 1,
+            _ => 2,
+        }
+    }
+
     /// Whether TLC can fingerprint this value as a state's: it normalizes every set it holds
     /// by listing its members, so a described set must be finite and, with `tlc_ints`, have a
     /// number of elements TLC's 32-bit integers hold, and it sorts every set and function
@@ -157,7 +367,7 @@ impl CV {
             CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => Ok(()),
             CV::Tup(xs) => each(&mut xs.iter()),
             CV::Set(_) => self.state_size(tlc_ints, ord).map(|_| ()),
-            CV::Rec(fs) => each(&mut fs.iter().map(|(_, x)| x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => each(&mut fs.iter().map(|(_, x)| x)),
             CV::Fun(kv) => {
                 each(&mut kv.iter().flat_map(|(k, v)| [k, v]))?;
                 let keys: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
@@ -419,7 +629,7 @@ impl FcnRepr {
     /// `<<>>` takes the form `in_forms` gives it
     pub(crate) fn of_cv(c: &CV) -> Option<Self> {
         match c {
-            CV::Rec(fs) if !fs.is_empty() => Some(Self::Record),
+            CV::Rec(fs) | CV::ReplayRecord(fs) if !fs.is_empty() => Some(Self::Record),
             CV::Tup(xs) if xs.is_empty() => {
                 ANY_EMPTY_READ.with(|c| c.set(true));
                 Some(EMPTY_AS.with(Cell::get).map_or(Self::Tuple, |r| {
@@ -428,14 +638,14 @@ impl FcnRepr {
                 }))
             }
             CV::Tup(_) => Some(Self::Tuple),
-            CV::Rec(_) | CV::Fun(_) => Some(Self::DomainFcn),
+            CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => Some(Self::DomainFcn),
             _ => None,
         }
     }
 
     /// The form of a canonical constant with keys `ks`, which `CV::fun` gives it
     pub(crate) fn of_keys(ks: &[&CV]) -> Self {
-        if !ks.is_empty() && ks.iter().all(|k| matches!(k, CV::Str(_))) {
+        if !ks.is_empty() && ks.iter().all(|k| crate::plan::is_field(k)) {
             Self::Record
         } else if ks
             .iter()
@@ -552,7 +762,7 @@ impl CV {
             CV::Bool(_) => 1,
             CV::Int(_) => 2,
             CV::Str(_) => 3,
-            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => 4,
+            CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_) => 4,
             CV::Set(_) => 5,
             CV::Sym(_) if self.count().is_some() => 5,
             CV::Sym(_) => 6,
@@ -771,7 +981,9 @@ impl CV {
         match self {
             CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => false,
             CV::Tup(xs) | CV::Set(xs) => xs.iter().any(CV::holds_unsized_interval),
-            CV::Rec(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
+                fs.iter().any(|(_, v)| v.holds_unsized_interval())
+            }
             CV::Fun(g) => g
                 .iter()
                 .any(|(k, v)| k.holds_unsized_interval() || v.holds_unsized_interval()),
@@ -865,15 +1077,6 @@ impl CV {
                 "whether {self} is empty, which TLC answers by listing it as it built it"
             )
             .into()),
-        }
-    }
-
-    /// Which representation of a function a value is, to break a tie between two of them
-    fn fun_form(&self) -> u8 {
-        match self {
-            CV::Tup(_) => 0,
-            CV::Rec(_) => 1,
-            _ => 2,
         }
     }
 
@@ -1001,13 +1204,24 @@ impl CV {
         Ok(CV::Sym(Box::new(Sym::Cup(deduped))))
     }
 
-    pub fn rec(mut fs: Vec<(String, CV)>) -> CV {
+    /// A record read from input, before the compiler can normalize or intern it
+    pub fn try_rec(fs: Vec<(String, CV)>) -> R<CV> {
+        Self::input_record(fs, RecordMode::Compile)
+    }
+
+    /// Finalizers replay interpreted inputs without building a packed model
+    pub(crate) fn input_record(mut fs: Vec<(String, CV)>, mode: RecordMode<'_>) -> R<CV> {
         sort_fields(&mut fs);
-        CV::Rec(fs)
+        Record::in_order(fs, mode)
+    }
+
+    /// Rebuild a record from known fields of a compiled shape or a built-in record
+    pub fn rec(fs: Vec<(String, CV)>) -> CV {
+        Self::try_rec(fs).expect("compiled record fields are TLC identifiers")
     }
 
     /// A function from its graph; domain 1..n (or empty) becomes a tuple, and a nonempty
-    /// domain of strings a record, as TLC makes them equal
+    /// domain of field names a record, which has the same printed form
     pub fn fun(mut kv: Vec<(CV, CV)>) -> CV {
         kv.sort_by(|a, b| a.0.cmp(&b.0));
         kv.dedup_by(|a, b| a.0 == b.0);
@@ -1018,15 +1232,16 @@ impl CV {
         if is_seq {
             return CV::Tup(kv.into_iter().map(|(_, v)| v).collect());
         }
-        if kv.iter().all(|(k, _)| matches!(k, CV::Str(_))) {
-            return CV::Rec(
+        if kv.iter().all(|(k, _)| crate::plan::is_field(k)) {
+            return CV::Rec(Record(
                 kv.into_iter()
                     .map(|(k, v)| match k {
                         CV::Str(n) => (n, v),
                         _ => unreachable!(),
                     })
                     .collect(),
-            );
+                None,
+            ));
         }
         CV::Fun(kv)
     }
@@ -1040,7 +1255,7 @@ impl CV {
 
     /// Whether this record carries an integer that arithmetic can change in a map key
     pub(crate) fn numeric_record(&self) -> bool {
-        matches!(self, CV::Rec(_)) && self.int_extent().is_some()
+        matches!(self, CV::Rec(_) | CV::ReplayRecord(_)) && self.int_extent().is_some()
     }
 
     /// The least and greatest integers anywhere in the value, through records, tuples,
@@ -1053,7 +1268,9 @@ impl CV {
         match self {
             CV::Int(i) => Some((*i, *i)),
             CV::Tup(xs) | CV::Set(xs) => xs.iter().map(CV::int_extent).fold(None, join),
-            CV::Rec(fs) => fs.iter().map(|(_, x)| x.int_extent()).fold(None, join),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
+                fs.iter().map(|(_, x)| x.int_extent()).fold(None, join)
+            }
             CV::Fun(kv) => kv
                 .iter()
                 .map(|(k, x)| join(k.int_extent(), x.int_extent()))
@@ -1079,7 +1296,7 @@ impl CV {
                     .map(|(i, v)| (CV::Int(i as i64 + 1), v.clone()))
                     .collect(),
             ),
-            CV::Rec(fs) => Some(
+            CV::Rec(fs) | CV::ReplayRecord(fs) => Some(
                 fs.iter()
                     .map(|(k, v)| (CV::Str(k.clone()), v.clone()))
                     .collect(),
@@ -1088,12 +1305,30 @@ impl CV {
         }
     }
 
+    /// The fields of this value as TLC converts it to a record: a record, or a function on strings,
+    /// the empty function being the empty record. None for anything else
+    pub(crate) fn record_fields(&self) -> Option<Vec<(String, CV)>> {
+        let fs = match self {
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.to_vec(),
+            CV::Tup(xs) if xs.is_empty() => Vec::new(),
+            CV::Fun(kv) => kv
+                .iter()
+                .map(|(k, v)| match k {
+                    CV::Str(s) => Some((s.clone(), v.clone())),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        Some(fs)
+    }
+
     pub fn apply(&self, arg: &CV) -> R<CV> {
         match (self, arg) {
             (CV::Tup(xs), CV::Int(i)) if *i >= 1 && (*i as usize) <= xs.len() => {
                 Ok(xs[*i as usize - 1].clone())
             }
-            (CV::Rec(fs), CV::Str(k)) => fs
+            (CV::Rec(fs) | CV::ReplayRecord(fs), CV::Str(k)) => fs
                 .iter()
                 .find(|(n, _)| n == k)
                 .map(|(_, v)| v.clone())
@@ -1109,11 +1344,12 @@ impl CV {
 
     pub fn field(&self, f: &str) -> R<CV> {
         match self {
-            CV::Rec(fs) => fs
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs
                 .iter()
                 .find(|(n, _)| n == f)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| eval_error(format!("no field {f} in {self}"))),
+            CV::Fun(_) => self.apply(&CV::Str(f.to_owned())),
             // TLC's error, as selecting a field is applying the record to its name
             _ => Err(eval_error(format!("field {f} of a non-record {self}"))),
         }
@@ -1248,6 +1484,7 @@ impl CV {
             | CV::Model(_)
             | CV::Tup(_)
             | CV::Rec(_)
+            | CV::ReplayRecord(_)
             | CV::Fun(_) => TlcEnumerableClass::NonEnumerable,
         }
     }
@@ -1979,7 +2216,7 @@ pub(crate) fn flat_comparable(a: &CV, b: &CV) -> bool {
         (CV::Tup(xs), CV::Tup(ys)) => {
             xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| flat_comparable(x, y))
         }
-        (CV::Rec(xs), CV::Rec(ys)) => {
+        (CV::Rec(xs) | CV::ReplayRecord(xs), CV::Rec(ys) | CV::ReplayRecord(ys)) => {
             xs.len() != ys.len()
                 || xs.iter().zip(ys).any(|((m, _), (n, _))| m != n)
                 || xs
@@ -2116,7 +2353,7 @@ impl SortShape {
                     .map(|(i, x)| (CV::Int(i), SortShape::of(x)))
                     .collect(),
             ),
-            CV::Rec(fs) => fun(
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fun(
                 if fs.is_empty() {
                     SortShape::Any
                 } else {
@@ -2221,7 +2458,7 @@ impl Ord for CV {
             (CV::Tup(a), CV::Tup(b)) | (CV::Set(a), CV::Set(b)) => {
                 a.len().cmp(&b.len()).then_with(|| a.cmp(b))
             }
-            (CV::Rec(a), CV::Rec(b)) => cmp_fun(
+            (CV::Rec(a), CV::Rec(b)) | (CV::ReplayRecord(a), CV::ReplayRecord(b)) => cmp_fun(
                 a.len(),
                 b.len(),
                 |i| name_cmp(&a[i].0, &b[i].0),
@@ -2233,10 +2470,11 @@ impl Ord for CV {
                 |i| a[i].0.cmp(&b[i].0),
                 |i| a[i].1.cmp(&b[i].1),
             ),
-            // a tuple, record and function compare as functions, by their graphs; two
-            // representations never hold one graph, as a function on 1..n is a tuple and one
-            // on strings a record, but the tie still breaks one way so the order stays total
-            (CV::Tup(_) | CV::Rec(_) | CV::Fun(_), CV::Tup(_) | CV::Rec(_) | CV::Fun(_)) => {
+            // break ties for noncanonical graphs so ordering agrees with value equality
+            (
+                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+                CV::Tup(_) | CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+            ) => {
                 let (a, b) = (self.graph().unwrap(), o.graph().unwrap());
                 cmp_fun(
                     a.len(),
@@ -2457,15 +2695,7 @@ impl fmt::Display for CV {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            CV::Rec(fs) if !fs.iter().all(|(n, _)| warpspec_intern::is_name(n)) => write!(
-                f,
-                "({})",
-                fs.iter()
-                    .map(|(k, v)| format!("{} :> {v}", warpspec_intern::str_lit(k)))
-                    .collect::<Vec<_>>()
-                    .join(" @@ ")
-            ),
-            CV::Rec(fs) => write!(
+            CV::Rec(fs) | CV::ReplayRecord(fs) => write!(
                 f,
                 "[{}]",
                 fs.iter()
@@ -2686,7 +2916,7 @@ impl CV {
                 }
                 Value::seq(out, budget)
             }
-            CV::Rec(fs) => {
+            CV::Rec(fs) | CV::ReplayRecord(fs) => {
                 let mut out = Vec::with_capacity(fs.len());
                 for (k, v) in fs {
                     out.push((interner.atom(k), v.to_value(interner, budget)?));
@@ -2824,7 +3054,29 @@ mod tests {
         let interner = warpspec_sema::Interner::with_order(names);
         let budget = warpspec_value::Budget::OUTSIDE_EVAL;
 
-        // Strings and records sort by UniqueString intern order (z before a).
+        assert!(matches!(
+            CV::try_rec(vec![("0".into(), CV::Int(1))]),
+            Err(super::Fault::Unsupported(_))
+        ));
+        let function = CV::fun(vec![(CV::Str("0".into()), CV::Int(1))]);
+        let replay =
+            CV::input_record(vec![("0".into(), CV::Int(1))], super::RecordMode::Replay).unwrap();
+        assert!(matches!(replay, CV::ReplayRecord(_)));
+        assert_eq!(replay, function);
+        assert_eq!(replay.to_string(), "[0 |-> 1]");
+        assert_eq!(
+            replay.to_value(&interner, budget).unwrap().to_string(),
+            "[0 |-> 1]"
+        );
+        let text = r#"("0" :> 1)"#;
+        assert_eq!(function.to_string(), text);
+        assert_eq!(
+            function.to_value(&interner, budget).unwrap().to_string(),
+            text
+        );
+        assert_eq!(crate::layout::value(&function).to_tla(), text);
+
+        // strings and records sort by UniqueString intern order (z before a)
         let cv_set = CV::set(vec![CV::Str("a".into()), CV::Str("z".into())]);
         let val_set = cv_set.to_value(&interner, budget).unwrap();
         assert_eq!(val_set.to_string(), "{\"z\", \"a\"}");

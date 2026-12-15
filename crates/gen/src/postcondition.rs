@@ -40,6 +40,7 @@ use std::rc::Rc;
 use warpspec_value::draw::{DrawRecord, StartupDraw};
 
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
@@ -139,9 +140,18 @@ pub(crate) fn replay_startup<'a>(
         Value::Null => None,
         v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
     };
+    // a replayed record and its equal function must use the same name ranks
+    // before any draw, register or trace value is sorted
+    if let Some(names) = req.get("replay_names") {
+        for name in Vec::<&str>::deserialize(names)? {
+            g.order
+                .intern(name, crate::cv::MadeAt::Startup)
+                .map_err(|m| eyre!(m))?;
+        }
+    }
     if let Some(draws) = req.get("startup_draws") {
         let models = alias::model_values(g);
-        let draws: DrawRecord = serde::Deserialize::deserialize(draws).wrap_err(DrawReplayError)?;
+        let draws = DrawRecord::deserialize(draws).wrap_err(DrawReplayError)?;
         let values = draws
             .resolve()
             .map_err(|m| eyre!(m))
@@ -1120,5 +1130,5 @@ fn state(s: &Value, models: &HashSet<String>) -> Result<CV> {
             alias::parse_value(text, models).map_err(|m| eyre!("{k}: {m}"))?,
         );
     }
-    Ok(CV::rec(fields.into_iter().collect()))
+    CV::try_rec(fields.into_iter().collect()).map_err(|m| eyre!(m))
 }

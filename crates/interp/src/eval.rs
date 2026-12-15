@@ -4,6 +4,7 @@
 mod closures;
 
 use closures::Closures;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -16,6 +17,14 @@ use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpDef, OpId, PathEl, S
 use crate::load::Program;
 use crate::memory::{BudgetedVec, Gate};
 use crate::value::{self, Atom, Cutoff, Dom, Items, Lazy, LazySet, Listed, Origin, Value};
+
+/// Materialize only the outer function for Java's toFcnRcd and toRcd conversions
+pub(crate) fn concrete_function<'v>(v: &'v Value, budget: value::Budget<'_>) -> R<Cow<'v, Value>> {
+    match v {
+        Value::LazyFun(id) => Ok(Cow::Owned(budget.lazy_eval()?.fun_materialize(*id)?)),
+        _ => Ok(Cow::Borrowed(v)),
+    }
+}
 
 /// The frames of local names, innermost first
 pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
@@ -132,7 +141,7 @@ impl<'p> Cached<'p> {
 
 /// Whether lazy evaluation keeps all function constructors lazy (`KeepAll`, TLC's
 /// `EvalControl.KeepLazy` for `f[args]`) or only recursive function definitions (`OnlyRecFn`,
-/// TLC's `OPCODE_domain` where `OPCODE_rfs` stays lazy while non-recursive constructors build)
+/// the default for `DOMAIN` outside an application target)
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LazyMode {
     KeepAll,
@@ -422,7 +431,15 @@ impl SubstMemo {
 /// ranges over `SUBSET(opId' \X opId')`).
 pub(crate) struct StateMemo {
     vars: Vec<u32>,
-    last: RefCell<Option<(Vec<Value>, Value)>>,
+    last: RefCell<Option<(Vec<Value>, StateResult)>>,
+}
+
+#[derive(Clone)]
+enum StateResult {
+    Value(Value),
+    // only the passing members are immutable. The base and the filter each
+    // have a source and a listing lifetime belonging to one evaluation
+    Filter(Items<Value>, value::Walk),
 }
 
 impl std::fmt::Debug for StateMemo {
@@ -439,7 +456,7 @@ impl StateMemo {
         }
     }
 
-    fn get(&self, cx: &Ctx) -> Option<Value> {
+    fn lookup(&self, cx: &Ctx) -> Option<StateResult> {
         let borrow = self.last.borrow();
         let (keys, val) = borrow.as_ref()?;
         for (&v, k) in self.vars.iter().zip(keys.iter()) {
@@ -455,12 +472,35 @@ impl StateMemo {
         Some(val.clone())
     }
 
-    fn put(&self, cx: &Ctx, val: &Value) {
-        // a lazy object stored in a successor loses its source. Replaying
-        // the expression in another action must build a fresh object
-        if value::holds_unsorted(val) || val.needs_fingerprint_norm() {
-            return;
+    fn get<'p>(&self, m: &Machine<'p>, op: &'p OpDef, cx: &Ctx) -> R<Option<Value>> {
+        match self.lookup(cx) {
+            Some(StateResult::Value(v)) => Ok(Some(v)),
+            Some(StateResult::Filter(xs, walk)) => {
+                let Expr::SetFilter(b, _) = &op.body else {
+                    return Ok(None);
+                };
+                let base = m.eval(&b.set, &None, cx)?;
+                Ok(Some(Value::Lazy(LazySet::new(Lazy::Unreduced(
+                    xs,
+                    walk,
+                    Origin::Filter(base, Listed::default()),
+                )))))
+            }
+            None => Ok(None),
         }
+    }
+
+    fn put(&self, cx: &Ctx, val: &Value) {
+        let result = match val {
+            Value::Lazy(l)
+                if let Lazy::Unreduced(xs, walk, Origin::Filter(base, _)) = &**l
+                    && value::can_reuse_filter(base, xs) =>
+            {
+                StateResult::Filter(xs.clone(), *walk)
+            }
+            _ if value::holds_unsorted(val) || val.needs_fingerprint_norm() => return,
+            _ => StateResult::Value(val.clone()),
+        };
         let mut keys = Vec::with_capacity(self.vars.len());
         for &v in &self.vars {
             let cur = match cx.cur {
@@ -476,7 +516,7 @@ impl StateMemo {
             };
             keys.push(cur.clone());
         }
-        *self.last.borrow_mut() = Some((keys, val.clone()));
+        *self.last.borrow_mut() = Some((keys, result));
     }
 }
 
@@ -758,6 +798,7 @@ pub(crate) struct Machine<'p> {
     /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
+    environment_loaded: Cell<bool>,
     /// Tool.getActions uses TLCState.Empty before any checker owns registers
     pub(crate) splitting_actions: Cell<bool>,
     early_domains: RefCell<Vec<(OpId, Vec<Value>)>>,
@@ -829,12 +870,18 @@ pub enum Draws {
     Startup,
 }
 
-/// The [`Stage`] evaluation is in, and how many prints startup made once evaluation left it.
+#[derive(Clone, Copy, Debug)]
+struct StartupEnd {
+    prints: usize,
+    interned: usize,
+}
+
+/// The current stage and the inputs available at the end of startup
 /// Only [`Machine::enter_stage`] moves it, so wherever startup ends the boundary is kept
 #[derive(Debug, Default)]
 pub(crate) struct StageCell {
     now: Cell<Stage>,
-    startup_prints: Cell<Option<usize>>,
+    startup_end: Cell<Option<StartupEnd>>,
 }
 
 impl StageCell {
@@ -941,9 +988,12 @@ impl<'p> Machine<'p> {
         let cell = &self.stage;
         if cell.now.get() == Stage::Startup
             && stage != Stage::Startup
-            && cell.startup_prints.get().is_none()
+            && cell.startup_end.get().is_none()
         {
-            cell.startup_prints.set(Some(self.prints.borrow().len()));
+            cell.startup_end.set(Some(StartupEnd {
+                prints: self.prints.borrow().len(),
+                interned: self.prog.interner.ranked(),
+            }));
         }
         cell.now.set(stage);
     }
@@ -953,9 +1003,9 @@ impl<'p> Machine<'p> {
     pub(crate) fn startup_prints(&self) -> usize {
         let made = self.prints.borrow().len();
         self.stage
-            .startup_prints
+            .startup_end
             .get()
-            .map_or(made, |n| n.min(made))
+            .map_or(made, |end| end.prints.min(made))
     }
 }
 
@@ -1000,6 +1050,7 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
+            environment_loaded: Cell::new(false),
             splitting_actions: Cell::new(false),
             early_domains: RefCell::default(),
             stage: StageCell::default(),
@@ -1070,6 +1121,7 @@ impl<'p> Machine<'p> {
             let draw = call
                 .try_map(|v| Input::new(v, self.budget()))
                 .and_then(|call| {
+                    value::check_replay_text(&value)?;
                     value
                         .to_tla_string(self.budget())
                         .map(|result| StartupDraw { call, result })
@@ -1094,10 +1146,24 @@ impl<'p> Machine<'p> {
         Ok(value)
     }
 
-    pub(crate) fn take_startup_draws(&self) -> Result<crate::DrawRecord, String> {
-        self.startup_draws
-            .replace(Ok(DrawRecorder::default()))
-            .map(DrawRecorder::finish)
+    pub(crate) fn take_replay_inputs(&self) -> Result<crate::ReplayInputs, String> {
+        let draws = self
+            .startup_draws
+            .replace(Ok(DrawRecorder::default()))?
+            .finish();
+        for (key, v) in self.regs.borrow().iter() {
+            if matches!(key, Register::Index(_)) {
+                value::check_replay_text(v).map_err(|e| e.to_string())?;
+            }
+        }
+        let interner = &self.prog.interner;
+        let end = self
+            .stage
+            .startup_end
+            .get()
+            .map_or_else(|| interner.ranked(), |end| end.interned);
+        let names = interner.names_in(self.prog.interned_at_load..end.min(interner.known_prefix()));
+        Ok(crate::ReplayInputs { draws, names })
     }
 
     /// A later search choice must not hide an earlier startup draw
@@ -1320,7 +1386,22 @@ impl<'p> Machine<'p> {
 
     /// The value of `e`
     pub fn eval(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let _g = self.enter()?;
+        // Tool.eval passes the target's control to every operand, including Java
+        // arguments. Only the target of an application adds KeepLazy
+        let result = if self.keep_lazy.get() {
+            self.eval_component(e, env, cx)
+        } else {
+            let _g = self.enter()?;
+            self.eval_node(e, env, cx)
+        };
+        self.prog
+            .interner
+            .check_order()
+            .map_err(Fault::unsupported)?;
+        result
+    }
+
+    fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         match e {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::EvalError(m) => Err(Fault::eval(m.to_string())),
@@ -1538,30 +1619,7 @@ impl<'p> Machine<'p> {
                     .collect::<R<Vec<_>>>()?;
                 Ok(Value::Lazy(LazySet::new(Lazy::RecSet(fs))))
             }
-            Expr::Except(f, ups) => {
-                let mut v = self.eval(f, env, cx)?;
-                for (path, x) in ups {
-                    let keys = path
-                        .iter()
-                        .map(|el| match el {
-                            PathEl::Field(a) => Ok(Value::Str(a.clone())),
-                            PathEl::Idx(ix) => {
-                                let vs = ix
-                                    .iter()
-                                    .map(|i| self.eval(i, env, cx))
-                                    .collect::<R<Vec<_>>>()?;
-                                if vs.len() == 1 {
-                                    Ok(vs.into_iter().next().expect("one index"))
-                                } else {
-                                    Value::seq(vs, self.budget())
-                                }
-                            }
-                        })
-                        .collect::<R<Vec<_>>>()?;
-                    v = self.except(&v, &keys, x, env, cx)?;
-                }
-                Ok(v)
-            }
+            Expr::Except(f, ups) => self.eval_except(f, ups, env, cx),
             Expr::App(f, args) => {
                 let _lazy = self.enter_lazy();
                 let target = self.eval_target(f, env, cx)?;
@@ -1594,10 +1652,7 @@ impl<'p> Machine<'p> {
                 };
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
-                let rv = match rv {
-                    Value::LazyFun(id) => value::LazyEval::fun_materialize(self, id)?,
-                    other => other,
-                };
+                let rv = concrete_function(&rv, self.budget())?;
                 if rv.is_fcn() {
                     match rv.apply(&Value::Str(a.clone()), self.budget())? {
                         Some(v) => Ok(v),
@@ -2065,7 +2120,7 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::SetMinus, args) if args.len() == 2 => {
                 let a = self.eval(&args[0], env, cx)?;
                 let b = self.eval(&args[1], env, cx)?;
-                if !value::is_reducible(&a) && value::unsorted_enum(&a).is_none() {
+                if !value::is_reducible(&a) {
                     let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
                     return Ok(in_a && !value::member(x, &b, budget).map_err(Fault::demote_module)?);
                 }
@@ -2075,8 +2130,7 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::Intersect, args) if args.len() == 2 => {
                 let a = self.eval(&args[0], env, cx)?;
                 let b = self.eval(&args[1], env, cx)?;
-                let red = |v: &Value| value::is_reducible(v) || value::unsorted_enum(v).is_some();
-                if !red(&a) && !red(&b) {
+                if !value::is_reducible(&a) && !value::is_reducible(&b) {
                     let in_a = value::member(x, &a, budget).map_err(Fault::demote_module)?;
                     return Ok(in_a && value::member(x, &b, budget).map_err(Fault::demote_module)?);
                 }
@@ -2316,8 +2370,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
-    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` when a non-reducible bound set
-    /// is infinite or too large to list eagerly
+    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` when a bound cannot be listed
     fn build_func_cons(
         &self,
         binds: &'p [Bind],
@@ -2326,8 +2379,7 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        let all_reducible = sets.iter().all(value::is_reducible);
-        if !all_reducible {
+        if !sets.iter().all(value::is_reducible) {
             let budget = self.budget();
             let mut keep_lazy = false;
             for s in sets {
@@ -2380,7 +2432,7 @@ impl<'p> Machine<'p> {
         let mut kv = Vec::new();
         let single = binds.len() == 1;
         let mut keys: Vec<Value> = Vec::new();
-        let all_reducible = sets.iter().all(value::is_reducible);
+        let eager = sets.iter().all(value::is_reducible);
         let _domain = self.early_domain(body, sets);
         let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
             let k = if single {
@@ -2399,7 +2451,7 @@ impl<'p> Machine<'p> {
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
             let v = match v {
-                Err(f) if all_reducible && matches!(build, FunctionBuild::Construct(_)) && DeferredFault::of(&f).is_some() => {
+                Err(f) if eager && matches!(build, FunctionBuild::Construct(_)) && DeferredFault::of(&f).is_some() => {
                     let recursive = match body {
                         Expr::Call(id, _) => self.prog.ops[*id as usize].rec_dom_owner.is_some(),
                         Expr::CallLocal(s, _) => matches!(lookup(env, *s).0, Binding::Let(d, ..)
@@ -2442,7 +2494,7 @@ impl<'p> Machine<'p> {
                 | Fault::Overflow(why)
                 | Fault::Assert(why)
                 | Fault::MaybeEval(why),
-            ) if !all_reducible => {
+            ) if !eager => {
                 return Err(Fault::unsupported(format!(
                     "a function TLC keeps lazy over a domain it lists only where it must: {why}"
                 )));
@@ -2453,7 +2505,7 @@ impl<'p> Machine<'p> {
         // the keys listed for any other set or for several bounds, and holds it unbuilt
         // where a bound is neither a set enumeration nor an interval
         let dom = match sets {
-            _ if !all_reducible => Dom::Unbuilt,
+            _ if !eager => Dom::Unbuilt,
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
@@ -2472,12 +2524,15 @@ impl<'p> Machine<'p> {
         target
     }
 
-    /// Evaluates `DOMAIN e`: keeps recursive function definitions (`OPCODE_rfs`) lazy even
-    /// through `LET` bindings, operator arguments, and conditionals while building non-recursive
-    /// function constructors eagerly as TLC's `OPCODE_domain` does
+    /// TLC passes the caller's evaluation control to the operand of `DOMAIN`
     pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let _lazy = self.enter_lazy();
-        match self.eval_lazy_mode(e, env, cx, LazyMode::OnlyRecFn)? {
+        let mode = if self.keep_lazy.get() {
+            LazyMode::KeepAll
+        } else {
+            LazyMode::OnlyRecFn
+        };
+        match self.eval_lazy_mode(e, env, cx, mode)? {
             Callable::Lambda { sets, .. } => {
                 if sets.len() == 1 {
                     Ok(sets.into_iter().next().expect("one bound"))
@@ -2491,7 +2546,7 @@ impl<'p> Machine<'p> {
 
     /// Evaluates `e` in lazy mode: under [`LazyMode::KeepAll`] (TLC's `EvalControl.KeepLazy` for
     /// `f[args]`), every function constructor returns [`Callable::Lambda`] without building all
-    /// entries; under [`LazyMode::OnlyRecFn`] (for `DOMAIN`), only recursive function definitions
+    /// entries; under [`LazyMode::OnlyRecFn`], only recursive function definitions
     /// (`OPCODE_rfs`) stay lazy while non-recursive constructors build eagerly
     fn eval_lazy_mode(
         &self,
@@ -2587,7 +2642,7 @@ impl<'p> Machine<'p> {
                     _ => self.local(*s, env, cx).map(Callable::Val),
                 }
             }
-            _ => self.eval(e, env, cx).map(Callable::Val),
+            _ => self.eval_node(e, env, cx).map(Callable::Val),
         }
     }
 
@@ -2667,9 +2722,32 @@ impl<'p> Machine<'p> {
         Ok(sets)
     }
 
+    /// IOUtils constructs ENV in its static initializer on the first method call
+    pub(crate) fn initialize_io_utils(&self) {
+        if !self.environment_loaded.replace(true) {
+            let interner = &self.prog.interner;
+            match warpspec_sema::order::io_environment(&[]) {
+                Ok(entries) => {
+                    for (key, value) in entries {
+                        interner.atom(&key);
+                        interner.atom(&value);
+                    }
+                }
+                Err(reason) => interner.unknown_environment(reason),
+            }
+        }
+    }
+
     /// A replaced name resolves to the definition even when its target already holds a value
     pub(crate) fn compute_startup(&self, id: OpId, slot: DefinitionSlot) -> R<()> {
         let op = &self.prog.ops[id as usize];
+        if matches!(
+            op.body,
+            Expr::Builtin(Bi::Java(crate::java::Java::IoEnv), _)
+        ) {
+            self.initialize_io_utils();
+            return Ok(());
+        }
         if !op.rec_fn {
             return match slot {
                 DefinitionSlot::Own => self.call_global(id, &[], &None, &Ctx::CONSTANT),
@@ -2700,7 +2778,15 @@ impl<'p> Machine<'p> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
             if self.kept(id) {
-                return self.call_global(id, args, env, cx).map(Callable::Val);
+                // pure constants can fold on first use. If that fold fails,
+                // SpecProcessor leaves the definition to the caller's EvalControl
+                match self.call_global(id, args, env, cx) {
+                    Err(f)
+                        if mode == LazyMode::KeepAll
+                            && f.is_tlc_error()
+                            && !self.prog.startup.eager[id as usize] => {}
+                    result => return result.map(Callable::Val),
+                }
             }
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
@@ -2727,7 +2813,7 @@ impl<'p> Machine<'p> {
                 return Ok(res);
             }
             if let Some(memo) = &op.state_memo {
-                if let Some(v) = memo.get(cx) {
+                if let Some(v) = memo.get(self, op, cx)? {
                     return Ok(Callable::Val(v));
                 }
                 let res = self.eval_lazy_mode(&op.body, &None, cx, body_mode)?;
@@ -2880,7 +2966,8 @@ impl<'p> Machine<'p> {
             .iter()
             .map(|b| if b.tuple { 1 } else { b.n as usize })
             .sum();
-        let parts: Vec<Value> = match (binds.len(), &key) {
+        let key = self.argument_tuple(&key, names > 1)?;
+        let parts: Vec<Value> = match (binds.len(), key.as_ref()) {
             (_, Value::Seq(xs, _)) if names > 1 && xs.len() > names => {
                 return Err(Fault::unsupported(format!(
                     "applying a function constructor of {names} bounds at the longer tuple \
@@ -2896,7 +2983,10 @@ impl<'p> Machine<'p> {
             if !value::member(part, set, self.budget())? {
                 return Err(domain_miss(&key));
             }
-            inner = push(&inner, bind_slots(b, part)?);
+            inner = push(
+                &inner,
+                bind_slots(b, self.argument_tuple(part, b.tuple)?.as_ref())?,
+            );
         }
         if let Some(mode) = result_mode {
             self.eval_lazy_mode(body, &inner, cx, mode)
@@ -2955,7 +3045,12 @@ impl<'p> Machine<'p> {
     fn fold_global(&self, id: OpId) -> R<Value> {
         let op = &self.prog.ops[id as usize];
         let ranked = self.prog.interner.ranked();
-        let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
+        // a deferred SpecProcessor fold runs with startup control even when
+        // the first use happens to be an application
+        let outer = self.keep_lazy.replace(false);
+        let result = self.eval(&op.body, &None, &Ctx::CONSTANT);
+        self.keep_lazy.set(outer);
+        let v = result?;
         // TLC computes every such definition at startup, in their order, and interns a
         // string one makes then; the startup pass computes each that may make one, so
         // a new string here is one that pass missed, whose rank may not be TLC's
@@ -3019,7 +3114,7 @@ impl<'p> Machine<'p> {
                 return Ok(v);
             }
             if let Some(memo) = &op.state_memo {
-                if let Some(v) = memo.get(cx) {
+                if let Some(v) = memo.get(self, op, cx)? {
                     return Ok(v);
                 }
                 let v = self.eval(&op.body, &None, cx)?;
@@ -3386,22 +3481,38 @@ impl<'p> Machine<'p> {
         keys: &mut Vec<Value>,
         f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
     ) -> R<bool> {
+        // FcnParams creates every enumerator before inspecting the first key.
+        // Even a domain past an empty one must sort, and must sort only once
+        let domains = sets
+            .iter()
+            .map(|s| Members::normalized(s, self.budget()))
+            .collect::<R<Vec<_>>>()?;
+        self.each_domain_key(binds, &domains, env, keys, f)
+    }
+
+    fn each_domain_key(
+        &self,
+        binds: &'p [Bind],
+        domains: &[Members],
+        env: &Env<'p>,
+        keys: &mut Vec<Value>,
+        f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
+    ) -> R<bool> {
         let Some((b, rest)) = binds.split_first() else {
             return f(env, keys);
         };
-        let set = &sets[0];
+        let members = &domains[0];
         let go = |x: &Value,
                   keys: &mut Vec<Value>,
                   f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>|
          -> R<bool> {
             let env2 = push(env, bind_slots(b, x)?);
             keys.push(x.clone());
-            let more = self.each_binding_keys(rest, &sets[1..], &env2, keys, f)?;
+            let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
             keys.pop();
             Ok(more)
         };
         let budget = self.budget();
-        let members = Members::normalized(set, budget)?;
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
@@ -3410,6 +3521,57 @@ impl<'p> Machine<'p> {
             }
         }
         Ok(true)
+    }
+
+    /// A nested operand needs a value slot even for an unapplied lambda
+    fn eval_component(&self, x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        match self.eval_lazy_mode(x, env, cx, LazyMode::KeepAll)? {
+            Callable::Val(v) => Ok(v),
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+            } => self.alloc_lazy_fun(LazyFunEntry {
+                binds,
+                sets,
+                body,
+                env,
+                ctx: SnapCtx::from_ctx(cx),
+                excepts: Vec::new(),
+            }),
+        }
+    }
+
+    fn eval_except(
+        &self,
+        f: &'p Expr,
+        ups: &'p [(Vec<PathEl>, Expr)],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let mut v = self.eval(f, env, cx)?;
+        for (path, x) in ups {
+            let keys = path
+                .iter()
+                .map(|el| match el {
+                    PathEl::Field(a) => Ok(Value::Str(a.clone())),
+                    PathEl::Idx(ix) => {
+                        let vs = ix
+                            .iter()
+                            .map(|i| self.eval(i, env, cx))
+                            .collect::<R<Vec<_>>>()?;
+                        if vs.len() == 1 {
+                            Ok(vs.into_iter().next().expect("one index"))
+                        } else {
+                            Value::seq(vs, self.budget())
+                        }
+                    }
+                })
+                .collect::<R<Vec<_>>>()?;
+            v = self.except(&v, &keys, x, env, cx)?;
+        }
+        Ok(v)
     }
 
     fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
@@ -3441,7 +3603,7 @@ impl<'p> Machine<'p> {
                 (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
                 )),
-                (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
+                (Value::Rec(..), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
                     format!("EXCEPT at the key {k}, which is not a string, of {v}"),
                 )),
                 // TLC fails a function it holds on an interval at a key that is no integer,
@@ -3512,7 +3674,7 @@ impl<'p> Machine<'p> {
             (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, which is not an integer, of {v}"
             ))),
-            (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(format!(
+            (Value::Rec(..), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, which is not a string, of {v}"
             ))),
             (Value::Fun(_, Dom::Interval), k) if !matches!(k, Value::Int(_)) => {
@@ -3585,6 +3747,67 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Only tuple patterns and multiple parameters destructure an argument
+    fn argument_tuple<'a>(&self, arg: &'a Value, destructure: bool) -> R<Cow<'a, Value>> {
+        if destructure
+            && matches!(arg, Value::LazyFun(_))
+            && let Some(xs) = self.to_tuple(arg)?
+        {
+            return Ok(Cow::Owned(Value::tuple(xs)));
+        }
+        Ok(Cow::Borrowed(arg))
+    }
+
+    /// TLC's FcnLambdaValue.toTuple checks each key before selecting its value.
+    /// Materializing the graph first would run bodies past a bad key and before EXCEPT
+    pub(crate) fn to_tuple(&self, v: &Value) -> R<Option<Items<Value>>> {
+        let id = match v {
+            Value::Seq(xs, _) => return Ok(Some(xs.clone())),
+            Value::LazyFun(id) => *id,
+            _ => return Ok(None),
+        };
+        // TLC can evaluate the whole body again while printing the rejected argument
+        let rejected = || {
+            let body = self.lazy_funs.borrow()[id.0 as usize].body;
+            if crate::load::diagnostic_has_effects(body, &self.prog.ops) {
+                Err(Fault::unsupported(
+                    "effects in a function TLC prints in a sequence error",
+                ))
+            } else {
+                Ok(None)
+            }
+        };
+        let domain = {
+            let arena = self.lazy_funs.borrow();
+            let [set] = arena[id.0 as usize].sets.as_slice() else {
+                return rejected();
+            };
+            set.clone()
+        };
+        let budget = self.budget();
+        if matches!(&domain, Value::Lazy(l) if matches!(&**l, Lazy::Interval(..))) {
+            value::tlc_size(&domain, budget)?;
+        } else if value::definitely_non_enumerable(&domain, budget)? {
+            return Err(Fault::eval(
+                r"To convert a function of form [x \in S |-> f(x)] to a tuple, the set S must be enumerable.",
+            ));
+        }
+        let keys = Members::normalized(&domain, budget)?;
+        let mut xs = Vec::new();
+        for i in 0..keys.len() {
+            budget.tick()?;
+            let k = keys.get(i, budget)?;
+            if !matches!(k, Value::Int(n) if n > 0 && n as u128 == i + 1) {
+                return rejected();
+            }
+            let x = self.lazy_fun_select(id, &k)?.ok_or_else(|| {
+                Fault::unsupported("a sequence key outside the function's own domain")
+            })?;
+            budget.push(&mut xs, x)?;
+        }
+        budget.items(xs).map(Some)
+    }
+
     /// Evaluates a lazy function's base body at `k` (`Ok(None)` when outside the domain),
     /// matching TLC's `FcnLambdaValue.select` / `apply`
     fn eval_lazy_fun_base(
@@ -3606,6 +3829,8 @@ impl<'p> Machine<'p> {
                 return Ok(None);
             }
             let b = &entry.binds[0];
+            let arg = self.argument_tuple(k, b.tuple)?;
+            let k = arg.as_ref();
             if b.tuple {
                 let Value::Seq(xs, _) = k else {
                     return Err(Fault::eval(format!(
@@ -3618,7 +3843,7 @@ impl<'p> Machine<'p> {
             }
             inner = push(&inner, bind_slots(b, k)?);
         } else {
-            let Value::Seq(xs, _) = k else {
+            let Some(xs) = self.to_tuple(k)? else {
                 return Err(Fault::eval(format!(
                     "In applying a function, the argument list {k} does not match its formal parameter."
                 )));
@@ -3640,6 +3865,8 @@ impl<'p> Machine<'p> {
                 if !value::member(part, set, budget).map_err(Fault::demote_module)? {
                     return Ok(None);
                 }
+                let arg = self.argument_tuple(part, b.tuple)?;
+                let part = arg.as_ref();
                 if b.tuple {
                     let Value::Seq(parts, _) = part else {
                         return Err(Fault::eval(format!(
@@ -3895,8 +4122,9 @@ impl<'p> Machine<'p> {
                 self.budget(),
             )?,
         };
-        let keys: Vec<Value> = match (binds.len(), &arg) {
-            (1, _) => vec![arg.clone()],
+        let arg = self.argument_tuple(&arg, binds.len() > 1)?;
+        let keys: Vec<Value> = match (binds.len(), arg.as_ref()) {
+            (1, k) => vec![k.clone()],
             (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
             _ => Vec::new(),
         };
@@ -3913,7 +4141,10 @@ impl<'p> Machine<'p> {
             if !value::member(key, set, self.budget())? {
                 return Err(outside());
             }
-            out = push(&out, bind_slots(b, key)?);
+            out = push(
+                &out,
+                bind_slots(b, self.argument_tuple(key, b.tuple)?.as_ref())?,
+            );
         }
         Ok(out)
     }
@@ -4408,7 +4639,7 @@ impl Members {
                     let v = s.get(si, budget)?.normalized(budget)?;
                     rec.push((a.clone(), v));
                 }
-                Value::Rec(budget.items(rec)?)
+                Value::Rec(budget.items(rec)?, warpspec_value::RecordForm::Record)
             }
             Self::Product { sets, .. } => {
                 let plen = sets.len();
@@ -4596,7 +4827,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             v[i] = new;
             Value::Seq(budget.items(v)?, *dom)
         }
-        Value::Rec(fs) => {
+        Value::Rec(fs, form) => {
             let Value::Str(a) = k else {
                 unreachable!("a record's key is a string")
             };
@@ -4604,7 +4835,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
-            Value::Rec(budget.items(v)?)
+            Value::Rec(budget.items(v)?, *form)
         }
         Value::Fun(kv, dom) => {
             let mut v = budget.vec_of(kv)?;

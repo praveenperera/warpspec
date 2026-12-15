@@ -40,7 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in
-SHARDED = {"check": 4}
+SHARDED = {"check": 4, "tlc": 3}
 
 # the release audit has over 800 tests. Some take 15 to 30 minutes across backends,
 # so use 18 shards to leave time for compilation and the other tests in each job
@@ -49,7 +49,7 @@ RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
 # Linux suites excluded from cli because they run in their own shards
 ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
 
-# Windows splits tlc independently of the Linux cli job
+# Windows splits tlc independently of the Linux shards
 WINDOWS_TLC_SHARDS = 6
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
@@ -74,7 +74,7 @@ SHARD_THREADS = {"check": 1, "soundness_audit": 2}
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
-SEPARATE_CLI = {"cache_eviction"}
+SEPARATE_CLI = {"cache_eviction", "widen"}
 
 # Windows PRs check process exits, stream framing, paths and both compiled CPU backends
 WINDOWS_TLC_SMOKE = {

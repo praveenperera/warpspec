@@ -181,7 +181,7 @@ impl Facts for Value {
             Value::Model(m) => Some(Top::Model(model_type(m))),
             Value::Set(_)
             | Value::Seq(..)
-            | Value::Rec(_)
+            | Value::Rec(..)
             | Value::Fun(..)
             | Value::LazyFun(_)
             | Value::Lazy(_) => None,

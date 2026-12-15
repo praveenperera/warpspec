@@ -2711,7 +2711,8 @@ fn compile_staged(
                 .find_map(|a| consts(&a))
         {
             // the behavior TLCExt's Trace gives there is that one state
-            let state = CV::rec(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            let state =
+                CV::try_rec(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).map_err(e)?;
             g.builtins.set_trace(Some(const_eval::Behavior {
                 purpose: const_eval::TracePurpose::Probe,
                 states: std::rc::Rc::from([state]),
@@ -2724,7 +2725,7 @@ fn compile_staged(
     }
     let layout = g.layout.take().unwrap();
     let intern = if layout.uses_arena() {
-        let seed = g.seeds.take().prelude();
+        let seed = g.seeds.take().prelude(&g.order).map_err(e)?;
         if let Some(plan) = canon.as_ref().filter(|p| p.checks_orbit()) {
             plan.check_initial(&init, &seed).map_err(e)?;
         }

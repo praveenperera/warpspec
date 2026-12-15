@@ -492,6 +492,15 @@ fn no_values() -> Items<Value> {
     NO_VALUES.with(Items::clone)
 }
 
+/// TLC keeps the constructor for printing and serialization, outside value identity
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordForm {
+    /// A RecordValue prints its field names verbatim
+    Record,
+    /// A FcnRcdValue prints pairs unless all keys are names
+    Function,
+}
+
 /// A TLA+ value
 #[derive(Clone)]
 pub enum Value {
@@ -504,7 +513,7 @@ pub enum Value {
     /// A tuple, a sequence, or any function on `1..n`, with the form its domain was built in
     Seq(Items<Value>, Dom),
     /// A function on a nonempty set of strings, sorted by field
-    Rec(Items<(Atom, Value)>),
+    Rec(Items<(Atom, Value)>, RecordForm),
     /// Any other function, sorted by key, with the form its domain was built in, which is
     /// [`Dom::Interval`] only when its keys are consecutive integers
     Fun(Items<(Value, Value)>, Dom),
@@ -818,7 +827,7 @@ impl Value {
             Value::Str(_) => Kind::Str,
             Value::Model(_) => Kind::Model,
             Value::Set(_) | Value::Lazy(_) => Kind::Set,
-            Value::Seq(..) | Value::Rec(_) | Value::Fun(..) | Value::LazyFun(_) => Kind::Fcn,
+            Value::Seq(..) | Value::Rec(..) | Value::Fun(..) | Value::LazyFun(_) => Kind::Fcn,
         }
     }
 
@@ -831,7 +840,7 @@ impl Value {
             Value::Model(_) => "model value",
             Value::Set(_) | Value::Lazy(_) => "set",
             Value::Seq(..) => "tuple",
-            Value::Rec(_) => "record",
+            Value::Rec(..) => "record",
             Value::Fun(..) | Value::LazyFun(_) => "function",
         }
     }
@@ -974,7 +983,7 @@ impl Value {
             return Ok(Value::empty_seq());
         }
         fs.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Value::Rec(budget.items(fs)?))
+        Ok(Value::Rec(budget.items(fs)?, RecordForm::Record))
     }
 
     /// The members of a set, listed under `budget` (enforcing TLC's `ValueVec` set bound, as
@@ -1018,7 +1027,7 @@ impl Value {
     pub fn is_fcn(&self) -> bool {
         matches!(
             self,
-            Value::Seq(..) | Value::Rec(_) | Value::Fun(..) | Value::LazyFun(_)
+            Value::Seq(..) | Value::Rec(..) | Value::Fun(..) | Value::LazyFun(_)
         )
     }
 
@@ -1028,7 +1037,7 @@ impl Value {
         match self {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
             Value::Set(xs) | Value::Seq(xs, _) => xs.needs_fingerprint_norm(),
-            Value::Rec(fs) => fs.needs_fingerprint_norm(),
+            Value::Rec(fs, _) => fs.needs_fingerprint_norm(),
             Value::Fun(kv, _) => kv.needs_fingerprint_norm(),
             Value::LazyFun(_) => true,
             Value::Lazy(l) => match &**l {
@@ -1101,7 +1110,7 @@ impl Value {
             Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
                 budget.items_from(xs.len(), (1..=xs.len() as i64).map(Value::Int))?,
             )),
-            Value::Rec(fs) => Ok(Value::set_sorted(
+            Value::Rec(fs, _) => Ok(Value::set_sorted(
                 budget.items_from(fs.len(), fs.iter().map(|(a, _)| Value::Str(a.clone())))?,
             )),
             Value::Fun(kv, Dom::Interval) => match (kv.first(), kv.last()) {
@@ -1130,7 +1139,7 @@ impl Value {
                     .enumerate()
                     .map(|(i, x)| (Value::Int(i as i64 + 1), x.clone())),
             )?,
-            Value::Rec(fs) => {
+            Value::Rec(fs, _) => {
                 budget.collect(fs.iter().map(|(a, v)| (Value::Str(a.clone()), v.clone())))?
             }
             Value::Fun(kv, _) => budget.vec_of(kv)?,
@@ -1155,7 +1164,7 @@ impl Value {
                     k.describe()
                 ))),
             },
-            Value::Rec(fs) => match k {
+            Value::Rec(fs, _) => match k {
                 Value::Str(a) => Ok(fs
                     .binary_search_by(|(f, _)| f.cmp(a))
                     .ok()
@@ -1241,7 +1250,10 @@ impl Value {
             Value::Model(m) => out.push_str(m.as_str()),
             Value::Set(xs) => list(out, "{", xs, "}")?,
             Value::Seq(xs, _) => list(out, "<<", xs, ">>")?,
-            Value::Rec(fs) if fs.iter().all(|(n, _)| warpspec_intern::is_name(n.as_str())) => {
+            Value::Rec(fs, form)
+                if *form == RecordForm::Record
+                    || fs.iter().all(|(n, _)| warpspec_intern::is_name(n.as_str())) =>
+            {
                 out.push('[');
                 for (i, (n, v)) in fs.iter().enumerate() {
                     if i > 0 {
@@ -1255,7 +1267,7 @@ impl Value {
                 }
                 out.push(']');
             }
-            Value::Rec(fs) => {
+            Value::Rec(fs, _) => {
                 out.push('(');
                 for (i, (n, v)) in fs.iter().enumerate() {
                     if i > 0 {
@@ -1346,7 +1358,7 @@ impl Value {
             Value::Set(xs) | Value::Seq(xs, _) => {
                 Json::Array(xs.iter().map(Value::to_json).collect())
             }
-            Value::Rec(fs) => Json::Object(
+            Value::Rec(fs, _) => Json::Object(
                 fs.iter()
                     .map(|(n, v)| (n.as_str().to_string(), v.to_json()))
                     .collect(),
@@ -1444,7 +1456,7 @@ impl PartialEq for Value {
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
             // a function's domain form is how TLC holds it, not part of the value
             (Value::Set(a), Value::Set(b)) | (Value::Seq(a, _), Value::Seq(b, _)) => a == b,
-            (Value::Rec(a), Value::Rec(b)) => a == b,
+            (Value::Rec(a, _), Value::Rec(b, _)) => a == b,
             (Value::Fun(a, _), Value::Fun(b, _)) => a == b,
             (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
             (Value::Lazy(a), Value::Lazy(b)) => **a == **b,
@@ -1486,7 +1498,7 @@ impl Value {
             Value::Model(a) => mix(H_MODEL ^ a.rank() as u64),
             Value::Set(xs) => mix(H_SET ^ xs.content_hash()),
             Value::Seq(xs, _) => mix(H_SEQ ^ xs.content_hash()),
-            Value::Rec(fs) => mix(H_REC ^ fs.content_hash()),
+            Value::Rec(fs, _) => mix(H_REC ^ fs.content_hash()),
             Value::Fun(kv, _) => mix(H_FUN ^ kv.content_hash()),
             Value::LazyFun(id) => mix(H_LAZY_FUN ^ u64::from(id.0)),
             Value::Lazy(l) => match &**l {
@@ -1520,7 +1532,7 @@ impl Value {
             Value::Model(_) => true,
             Value::Lazy(l) => !matches!(**l, Lazy::Interval(..)),
             Value::Set(xs) | Value::Seq(xs, _) => xs.has_model(),
-            Value::Rec(fs) => fs.has_model(),
+            Value::Rec(fs, _) => fs.has_model(),
             Value::Fun(kv, _) => kv.has_model(),
             Value::LazyFun(_) => true,
         }
@@ -1548,7 +1560,7 @@ impl Value {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
             Value::LazyFun(_) => true,
             Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Value::has_opaque_lazy),
-            Value::Rec(fs) => fs.iter().any(|(_, v)| v.has_opaque_lazy()),
+            Value::Rec(fs, _) => fs.iter().any(|(_, v)| v.has_opaque_lazy()),
             Value::Fun(kv, _) => kv
                 .iter()
                 .any(|(k, v)| k.has_opaque_lazy() || v.has_opaque_lazy()),
@@ -1591,7 +1603,9 @@ impl Value {
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
             (Value::Set(a), Value::Set(b)) => all(a, b, Value::identical),
             (Value::Seq(a, d), Value::Seq(b, e)) => d == e && all(a, b, Value::identical),
-            (Value::Rec(a), Value::Rec(b)) => all(a, b, |x, y| x.0 == y.0 && x.1.identical(&y.1)),
+            (Value::Rec(a, d), Value::Rec(b, e)) => {
+                d == e && all(a, b, |x, y| x.0 == y.0 && x.1.identical(&y.1))
+            }
             (Value::Fun(a, d), Value::Fun(b, e)) => {
                 d == e && all(a, b, |x, y| x.0.identical(&y.0) && x.1.identical(&y.1))
             }
@@ -1677,7 +1691,7 @@ pub fn same(a: &Value, b: &Value, budget: Budget<'_>) -> bool {
         (Value::Set(x), Value::Set(y)) | (Value::Seq(x, _), Value::Seq(y, _)) => {
             Items::ptr_eq(x, y)
         }
-        (Value::Rec(x), Value::Rec(y)) => Items::ptr_eq(x, y),
+        (Value::Rec(x, _), Value::Rec(y, _)) => Items::ptr_eq(x, y),
         (Value::Fun(x, _), Value::Fun(y, _)) => Items::ptr_eq(x, y),
         (Value::Lazy(x), Value::Lazy(y)) => LazySet::ptr_eq(x, y),
         _ => false,
@@ -1878,7 +1892,7 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             Ordering::Equal => cmp_list(x, y, budget),
             o => Ok(o),
         },
-        (Value::Rec(x), Value::Rec(y)) => {
+        (Value::Rec(x, _), Value::Rec(y, _)) => {
             match x.len().cmp(&y.len()) {
                 Ordering::Equal => {}
                 o => return Ok(o),
@@ -1956,7 +1970,7 @@ fn mixed(a: &Value, b: &Value) -> R<()> {
     let empty = |v: &Value| matches!(v, Value::Seq(xs, _) if xs.is_empty());
     // a record tests the other side as a record, which a function built on an interval is
     // not even when empty, while `<<>>` is the empty record
-    if matches!(a, Value::Rec(_)) && matches!(b, Value::Seq(xs, Dom::Interval) if xs.is_empty()) {
+    if matches!(a, Value::Rec(..)) && matches!(b, Value::Seq(xs, Dom::Interval) if xs.is_empty()) {
         return Err(Fault::unsupported(format!(
             "comparing record {a} with {b}, which TLC fails to compare when it built {b} on an \
              interval"
@@ -2070,7 +2084,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
             Ok(true)
         }
-        (Value::Rec(x), Value::Rec(y)) => {
+        (Value::Rec(x, _), Value::Rec(y, _)) => {
             if x.len() != y.len() || x.iter().zip(y.iter()).any(|(p, q)| p.0 != q.0) {
                 return Ok(false);
             }
@@ -2282,7 +2296,7 @@ fn unlisted_eq(a: &Value, b: &Value) -> Fault {
 
 /// Whether TLC holds `v` as a `Reducible` set (`SetEnumValue` or `IntervalValue`)
 pub fn is_reducible(v: &Value) -> bool {
-    matches!(v, Value::Set(_)) || matches!(v, Value::Lazy(l) if matches!(&**l, Lazy::Interval(..)))
+    is_set_enum(v) || matches!(v, Value::Lazy(l) if matches!(&**l, Lazy::Interval(..)))
 }
 
 /// Whether `v` is an empty `Reducible` set (`{}` or `a..b` with `b < a`)
@@ -3191,13 +3205,16 @@ pub fn fun_sorted(kv: Vec<(Value, Value)>, dom: Dom, budget: Budget<'_>) -> R<Va
         ));
     }
     if kv.iter().all(|(k, _)| matches!(k, Value::Str(_))) {
-        return Ok(Value::Rec(budget.items_from(
-            n,
-            kv.into_iter().map(|(k, v)| match k {
-                Value::Str(a) => (a, v),
-                _ => unreachable!("every key is a string"),
-            }),
-        )?));
+        return Ok(Value::Rec(
+            budget.items_from(
+                n,
+                kv.into_iter().map(|(k, v)| match k {
+                    Value::Str(a) => (a, v),
+                    _ => unreachable!("every key is a string"),
+                }),
+            )?,
+            RecordForm::Function,
+        ));
     }
     let dom = match (dom, &kv[0].0) {
         (Dom::Interval, Value::Int(lo)) if consecutive_from(*lo) => Dom::Interval,
@@ -3408,13 +3425,13 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
             *v = Value::Seq(budget.items(out)?, dom);
             Ok(())
         }
-        Value::Rec(fs) => {
+        Value::Rec(fs, form) => {
             let mut out = budget.vec_of(fs)?;
             for (_, x) in &mut out {
                 budget.tick()?;
                 normalize_for_fingerprint(x, budget)?;
             }
-            *v = Value::Rec(budget.items(out)?);
+            *v = Value::Rec(budget.items(out)?, *form);
             Ok(())
         }
         Value::Fun(kv, dom) => {
@@ -3541,7 +3558,7 @@ pub fn holds_multi_field_record(v: &Value) -> bool {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
         }
-        Value::Rec(fs) => fs.len() > 1 || fs.iter().any(|(_, x)| holds_multi_field_record(x)),
+        Value::Rec(fs, _) => fs.len() > 1 || fs.iter().any(|(_, x)| holds_multi_field_record(x)),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_multi_field_record),
         Value::Fun(kv, _) => kv
             .iter()
@@ -3576,7 +3593,7 @@ pub fn holds_unlisted_union(v: &Value) -> bool {
             false
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unlisted_union),
-        Value::Rec(fs) => fs.iter().any(|(_, x)| holds_unlisted_union(x)),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| holds_unlisted_union(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, x)| holds_unlisted_union(k) || holds_unlisted_union(x)),
@@ -3608,7 +3625,7 @@ pub fn holds_unsorted(v: &Value) -> bool {
             false
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unsorted),
-        Value::Rec(fs) => fs.iter().any(|(_, x)| holds_unsorted(x)),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| holds_unsorted(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, x)| holds_unsorted(k) || holds_unsorted(x)),
@@ -3640,7 +3657,7 @@ fn sort_failure<'a>(v: &'a Value, budget: Budget<'_>) -> Option<(&'a LazySet, Fa
             None
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(|x| sort_failure(x, budget)),
-        Value::Rec(fs) => fs.iter().find_map(|(_, x)| sort_failure(x, budget)),
+        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| sort_failure(x, budget)),
         Value::Fun(kv, _) => kv
             .iter()
             .find_map(|(k, x)| sort_failure(k, budget).or_else(|| sort_failure(x, budget))),
@@ -3667,7 +3684,7 @@ pub fn failed_filter_error(v: &Value) -> Option<Fault> {
             None
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(failed_filter_error),
-        Value::Rec(fs) => fs.iter().find_map(|(_, x)| failed_filter_error(x)),
+        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| failed_filter_error(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .find_map(|(k, x)| failed_filter_error(k).or_else(|| failed_filter_error(x))),
@@ -3697,7 +3714,7 @@ pub fn fingerprinted(v: &Value) {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
-        Value::Rec(fs) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
+        Value::Rec(fs, _) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
         Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
             fingerprinted(k);
             fingerprinted(x);
@@ -4188,7 +4205,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                         .map(|(((a, _), &i), s)| (a.clone(), s[i].clone())),
                 )?;
                 rec.sort_by(|a, b| a.0.cmp(&b.0));
-                budget.push(&mut out, Value::Rec(budget.items(rec)?))?;
+                budget.push(&mut out, Value::Rec(budget.items(rec)?, RecordForm::Record))?;
                 let mut j = fs.len();
                 loop {
                     if j == 0 {
@@ -4368,7 +4385,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
                 let mat = budget.lazy_eval()?.fun_materialize(*id)?;
                 lazy_member(&mat, l, s, budget)
             }
-            Value::Rec(xs) => {
+            Value::Rec(xs, _) => {
                 if xs.len() != fs.len() {
                     return Ok(false);
                 }

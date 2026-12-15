@@ -21,7 +21,7 @@ impl Data for Value {
             Self::Bool(b) => View::Bool(*b),
             Self::Str(s) => View::Str(s),
             Self::Model(s) => View::Model(s),
-            Self::Rec(fs) => View::Rec(fs),
+            Self::Rec(fs, _) => View::Rec(fs),
             Self::Set(xs) => View::Set(xs),
             Self::Fun(kv, _) => View::Fun(kv),
             Self::Seq(xs, _) => View::Seq(xs),
@@ -57,6 +57,9 @@ impl Build<Value> for Reader<'_> {
     fn set(&self, xs: Vec<Value>) -> R<Value> {
         // TLC wraps the complete decoded array, so no ValueVec grows
         Value::set_unsized(xs, self.budget, true)
+    }
+    fn record(&self, fields: Vec<(Atom, Value)>) -> R<Value> {
+        Value::rec(fields, self.budget)
     }
     fn function(&self, kv: Vec<(Value, Value)>) -> R<Value> {
         Value::fun(kv, Dom::Listed, self.budget)

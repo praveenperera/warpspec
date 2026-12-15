@@ -27,6 +27,7 @@ pub fn decode(
     model: &dyn Fn(&str) -> bool,
     order: &TlcOrder,
     keep: Option<crate::cv::MadeAt>,
+    mode: crate::cv::RecordMode<'_>,
 ) -> Result<CV, crate::cv::Fault> {
     cbor::decode(
         bytes,
@@ -36,6 +37,7 @@ pub fn decode(
             order,
             made: HashMap::new(),
             keep,
+            mode,
         },
     )
 }
@@ -58,7 +60,7 @@ impl Data for CV {
             Self::Bool(b) => View::Bool(*b),
             Self::Str(s) => View::Str(s),
             Self::Model(s) => View::Model(s),
-            Self::Rec(fs) => View::Rec(fs),
+            Self::Rec(fs) | Self::ReplayRecord(fs) => View::Rec(fs),
             Self::Set(xs) => View::Set(xs),
             Self::Fun(kv) => View::Fun(kv),
             Self::Tup(xs) => View::Seq(xs),
@@ -113,6 +115,7 @@ struct Ranks<'a> {
     /// When TLC keeps the strings decoding makes, if it does, as it does evaluating a value
     /// once, so they join `order` for what is evaluated after
     keep: Option<crate::cv::MadeAt>,
+    mode: crate::cv::RecordMode<'a>,
 }
 
 impl Ranks<'_> {
@@ -162,6 +165,9 @@ impl Build<CV> for Ranks<'_> {
     fn set(&self, xs: Vec<CV>) -> R<CV> {
         Ok(CV::set(xs))
     }
+    fn record(&self, fields: Vec<(String, CV)>) -> R<CV> {
+        CV::input_record(fields, self.mode)
+    }
     fn function(&self, kv: Vec<(CV, CV)>) -> R<CV> {
         Ok(CV::fun(kv))
     }
@@ -210,7 +216,14 @@ mod tests {
     }
 
     fn dec(b: &[u8]) -> Result<CV, crate::cv::Fault> {
-        decode(b, "FromCBOR", &known, &TlcOrder::default(), None)
+        decode(
+            b,
+            "FromCBOR",
+            &known,
+            &TlcOrder::default(),
+            None,
+            crate::cv::RecordMode::Compile,
+        )
     }
 
     // each pair is a value and the bytes TLC's ToCBOR gave for it
@@ -397,7 +410,7 @@ mod tests {
 
     #[test]
     fn empty_record_and_function_encode_as_empty_tuple() {
-        assert_eq!(encode(&CV::Rec(vec![]), "ToCBOR"), Ok(vec![128]));
+        assert_eq!(encode(&CV::rec(vec![]), "ToCBOR"), Ok(vec![128]));
         assert_eq!(encode(&CV::Fun(vec![]), "ToCBOR"), Ok(vec![128]));
     }
 
@@ -482,10 +495,10 @@ mod tests {
                     v = CV::Tup(vec![v]);
                 }
                 assert_eq!(
-                    decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false, &order, None),
+                    decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false, &order, None, crate::cv::RecordMode::Compile),
                     Ok(v)
                 );
-                let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false, &order, None)
+                let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false, &order, None, crate::cv::RecordMode::Compile)
                     .unwrap_err();
                 assert_eq!(
                     e,
@@ -494,7 +507,7 @@ mod tests {
                     ).into()
                 );
                 // a million levels, which would overflow the stack without the bound
-                assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false, &order, None).is_err());
+                assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false, &order, None, crate::cv::RecordMode::Compile).is_err());
             })
             .expect("spawn the decoding thread")
             .join()
@@ -817,6 +830,7 @@ mod tests {
             &known,
             &TlcOrder::default(),
             None,
+            crate::cv::RecordMode::Compile,
         );
         assert_eq!(
             e,

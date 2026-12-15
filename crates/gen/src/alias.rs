@@ -34,7 +34,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
 
-use crate::cv::{CV, R, Sym, eval_error};
+use crate::cv::{CV, R, Record, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
     Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
@@ -223,7 +223,8 @@ impl Shaped {
                 ..
             } if xs.is_empty() => Some(Vec::new()),
             v @ Shaped::Val {
-                value: CV::Rec(_), ..
+                value: CV::Rec(_) | CV::ReplayRecord(_) | CV::Fun(_),
+                ..
             } => match v.val() {
                 Val::Rec(fs) => Some(fs),
                 // a function on strings that are no names prints as pairs, but is a record
@@ -244,16 +245,12 @@ impl Shaped {
     fn field(&self, f: &str) -> Option<Shaped> {
         match self {
             Shaped::Rec(fs) => fs.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone()),
-            Shaped::Val {
-                value: CV::Rec(fs),
-                hint,
-                ..
-            } => fs.iter().find(|(n, _)| n == f).map(|(_, v)| Shaped::Val {
-                value: v.clone(),
+            Shaped::Val { value, hint, .. } => value.field(f).ok().map(|v| Shaped::Val {
+                value: v,
                 hint: hint.field(f),
                 fun: false,
             }),
-            _ => None,
+            Shaped::Tup(_) => None,
         }
     }
 }
@@ -552,6 +549,7 @@ fn shaped<'a>(
         Ast::Record(fs) => {
             let mut out = Vec::new();
             for (n, x) in fs {
+                crate::cv::Record::check_name(n)?;
                 out.push((n.clone(), shaped(g, cx, env, x, d, in_startup)?));
             }
             Ok(Shaped::Rec(out))
@@ -568,6 +566,7 @@ fn shaped<'a>(
             hint: Hint::Elems(Box::new(hint(g, env, body, d))),
             fun: matches!(&bounds[..], [b] if !is_interval(g, env, b, d)),
         }),
+        Ast::Field(r, _) if g.is_io_env(env, r) => leaf(cx).map(Shaped::plain),
         Ast::Field(r, f) => {
             let rec = shaped(g, cx, env, r, d, in_startup)?;
             match rec.field(f) {
@@ -848,11 +847,12 @@ fn global_body<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
 pub fn fold(v: V) -> Option<CV> {
     Some(match v {
         V::C(c) => c,
-        V::Rec(fs) => CV::rec(
+        V::Rec(fs) => CV::try_rec(
             fs.into_iter()
                 .map(|(k, v)| Some((k, fold(v)?)))
                 .collect::<Option<_>>()?,
-        ),
+        )
+        .ok()?,
         V::Fun(kv) => CV::fun(
             kv.into_iter()
                 .map(|(k, v)| Some((k, fold(v)?)))
@@ -1083,7 +1083,7 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
                 out.insert(m.clone());
             }
             CV::Tup(xs) | CV::Set(xs) => xs.iter().for_each(|x| walk(x, out)),
-            CV::Rec(fs) => fs.iter().for_each(|(_, x)| walk(x, out)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().for_each(|(_, x)| walk(x, out)),
             CV::Fun(kv) => kv.iter().for_each(|(k, x)| {
                 walk(k, out);
                 walk(x, out);
@@ -1096,7 +1096,8 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
     out
 }
 
-/// A value as a trace prints it (`warpspec_trace::Val::to_tla`), read back as a constant;
+/// A printed trace, register or startup value read back for replay only
+///
 /// `models` are the model values a name reads as before any set it could name
 pub fn parse_value(text: &str, models: &HashSet<String>) -> R<CV> {
     parse_value_with_bound(text, models, crate::cv::DEFAULT_MAX_SET_SIZE)
@@ -1174,6 +1175,33 @@ impl Parser<'_> {
         }
     }
 
+    /// Trace records print field names verbatim, including empty names and spaces
+    fn record(&mut self) -> R<CV> {
+        self.at += 1;
+        let mut fs = Vec::new();
+        if self.s.get(self.at) == Some(&b']') {
+            self.at += 1;
+        } else {
+            loop {
+                let (raw, _) = self.text[self.at..]
+                    .split_once("|->")
+                    .ok_or_else(|| self.err("a record field followed by |->"))?;
+                self.at += raw.len() + "|->".len();
+                // remove only the two separator spaces the printer supplies
+                let field = raw.strip_suffix(' ').unwrap_or(raw);
+                fs.push((field.to_owned(), self.value()?));
+                if self.eat("]") {
+                    break;
+                }
+                self.expect(",")?;
+                if self.s.get(self.at) == Some(&b' ') {
+                    self.at += 1;
+                }
+            }
+        }
+        Record::from_trace(fs)
+    }
+
     fn name(&mut self) -> R<String> {
         self.ws();
         let start = self.at;
@@ -1214,17 +1242,7 @@ impl Parser<'_> {
                 })?;
                 Ok(CV::Tup(xs))
             }
-            b'[' => {
-                self.at += 1;
-                let mut fs = Vec::new();
-                self.list(",", "]", |p| {
-                    let n = p.name()?;
-                    p.expect("|->")?;
-                    fs.push((n, p.value()?));
-                    Ok(())
-                })?;
-                Ok(CV::rec(fs))
-            }
+            b'[' => self.record(),
             b'(' => {
                 self.at += 1;
                 let mut kv = Vec::new();
@@ -1352,7 +1370,7 @@ pub fn ambiguous_powerset(step: &Value) -> bool {
                     || xs.iter().any(ambiguous)
             }
             CV::Tup(xs) => xs.iter().any(ambiguous),
-            CV::Rec(fs) => fs.iter().any(|(_, x)| ambiguous(x)),
+            CV::Rec(fs) | CV::ReplayRecord(fs) => fs.iter().any(|(_, x)| ambiguous(x)),
             CV::Fun(fs) => fs.iter().any(|(k, x)| ambiguous(k) || ambiguous(x)),
             CV::Bool(_) | CV::Int(_) | CV::Model(_) | CV::Str(_) | CV::Sym(_) => false,
         }
@@ -1385,6 +1403,8 @@ mod tests {
             "<<>>",
             "<<1, <<a, b>>>>",
             "[n |-> 0, who |-> p1]",
+            "[0 |-> 1]",
+            "<<[ |-> 1], [a b |-> [a-b |-> 2]], [  λ  |-> 3]>>",
             r#"("node-1" :> 0 @@ "ok" :> -3)"#,
             "(p :> 1 @@ q :> {FALSE, TRUE})",
             "{[a |-> {}], [a |-> {1}]}",
