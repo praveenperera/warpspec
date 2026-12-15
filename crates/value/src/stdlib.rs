@@ -4,7 +4,9 @@ use crate::{Budget, Dom, Fault, Lazy, R, Value, eq, fun_sorted, member};
 
 /// All permutations of a finite set as sequences
 pub fn set_to_seqs(set: &Value, b: Budget<'_>) -> R<Value> {
-    enumerable("SetToSeqs", set, b)?;
+    if !crate::tlc_enumerable(set) {
+        return Err(crate::module_argument("SetToSeqs", "a finite set", set, b));
+    }
     permutations(set, true, b)
 }
 
@@ -165,37 +167,29 @@ pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
 /// IsFiniteSet calls isFinite even on tuples, records and functions
 pub fn is_finite_set(v: &Value, b: Budget<'_>) -> R<bool> {
     match v {
-        Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => Ok(true),
-        Value::LazyFun(id) => {
-            let eval = b.lazy_eval()?;
-            let domain = eval.fun_domain(*id)?;
-            // TLC reduces functions on listed sets and intervals before calling isFinite
-            if crate::is_reducible(&domain) {
-                return Ok(true);
-            }
-            let text = match eval.fun_source(*id) {
-                Some(source) => source,
-                None if crate::tlc_enumerable(&domain) => v.to_tla_string(b)?,
-                None => v.to_string(),
+        _ if v.runtime_class() == crate::RuntimeClass::FcnLambda => {
+            // caching the graph does not change which Java isFinite method is called
+            let text = if let Value::LazyFun(id) = v {
+                let eval = b.lazy_eval()?;
+                if crate::tlc_enumerable(&eval.fun_domain(*id)?) {
+                    eval.fun_materialize(*id)?.to_tla_string(b)?
+                } else {
+                    eval.fun_source(*id).unwrap_or_else(|| v.to_string())
+                }
+            } else {
+                v.to_tla_string(b)?
             };
             Err(Method::IsFiniteSet.core(&format!(
                 "Attempted to check if the function:\n{}\nis a finite set.",
                 crate::formats::ppr(&text)
             )))
         }
+        _ if v.is_fcn() => Ok(true),
         _ if v.is_set() => crate::finite_val(v, b),
         _ => Err(Method::IsFiniteSet.core(&format!(
             "Attempted to check if the {} {v} is a finite set.",
             v.describe()
         ))),
-    }
-}
-
-fn enumerable(op: &str, set: &Value, b: Budget<'_>) -> R<()> {
-    if crate::tlc_enumerable(set) {
-        Ok(())
-    } else {
-        Err(crate::module_argument(op, "an enumerable set", set, b))
     }
 }
 
@@ -231,7 +225,9 @@ pub fn quantify(
     b: Budget<'_>,
     mut predicate: impl FnMut(&Value) -> R<bool>,
 ) -> R<Value> {
-    enumerable("Quantify", set, b)?;
+    if !crate::tlc_enumerable(set) {
+        return Err(argument(Position::First, "Quantify", "set", set, b));
+    }
     let mut n = 0;
     for x in set.members(b)?.iter() {
         b.tick()?;
@@ -249,7 +245,12 @@ pub fn fold_function(
     mut op: impl FnMut(&Value, Value) -> R<Value>,
 ) -> R<Value> {
     if !f.is_fcn() {
-        return Err(crate::module_argument("FoldFunction", "a function", f, b));
+        let op = if keys.is_some() {
+            "FoldFunctionOnSet"
+        } else {
+            "FoldFunction"
+        };
+        return Err(argument(Position::Third, op, "function", f, b));
     }
     let domain;
     let set = match keys {
@@ -259,7 +260,15 @@ pub fn fold_function(
             &domain
         }
     };
-    enumerable("FoldFunction", set, b)?;
+    if !crate::tlc_enumerable(set) {
+        return Err(argument(
+            Position::Fourth,
+            "FoldFunctionOnSet",
+            "set",
+            set,
+            b,
+        ));
+    }
     fold_elements(set, acc, b, |k, a| {
         op(
             &f.apply(k, b)?
@@ -699,7 +708,7 @@ pub fn range(f: &Value, b: Budget<'_>) -> R<Value> {
     if let Value::LazyFun(id) = f {
         return range(&b.lazy_eval()?.fun_materialize(*id)?, b);
     }
-    f.normalize_order()?;
+    f.prepare_domain(b)?;
     let entries = f
         .graph(b)?
         .ok_or_else(|| Fault::eval("DOMAIN requires a function"))?;
@@ -713,7 +722,7 @@ pub fn anti_function(f: &Value, b: Budget<'_>) -> R<Value> {
     f.normalize_order()?;
     let entries = f
         .graph(b)?
-        .ok_or_else(|| crate::module_argument("AntiFunction", "a function", f, b))?;
+        .ok_or_else(|| argument(Position::Only, "AntiFunction", "functions", f, b))?;
     // stable sorting keeps the first preimage in domain order for each image
     let mut inverse = b.collect(entries.into_iter().map(|(k, v)| (v, k)))?;
     crate::try_sort_by(&mut inverse, b, |a, c| crate::cmp(&a.0, &c.0, b))?;

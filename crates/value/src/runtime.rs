@@ -136,10 +136,7 @@ impl Value {
         {
             return Err(Fault::unsupported("duplicate record fields"));
         }
-        let mut order = b.collect(0..fields.len())?;
-        for (slot, &i) in indices.iter().enumerate() {
-            order[i] = slot;
-        }
+        let order = crate::list::InsertionOrder::invert(&indices, b)?;
         let sorted = b.items_from(fields.len(), indices.into_iter().map(|i| fields[i].clone()))?;
         sorted.0.retain_order(order);
         Ok(Self::Rec(sorted, RecordForm::Record))
@@ -184,14 +181,21 @@ impl Value {
         }) {
             // a snapshot can inspect the range without ever comparing the keys
             let fault = fault.into_deferred().map_err(crate::Refusal::into_fault)?;
+            // an incomparable pair may have stopped TLC sorting before a later duplicate
+            try_sort_by(&mut indices, b, |&i, &j| {
+                Ok(entries[i].0.cmp(&entries[j].0))
+            })?;
+            if indices
+                .windows(2)
+                .any(|w| entries[w[0]].0 == entries[w[1]].0)
+            {
+                return Err(Fault::unsupported("duplicate keys in a function snapshot"));
+            }
             let kv = b.items(entries)?;
             kv.0.defer_sort(fault);
             return Ok(Self::Fun(kv, Dom::Listed));
         }
-        let mut order = b.collect(0..entries.len())?;
-        for (slot, &i) in indices.iter().enumerate() {
-            order[i] = slot;
-        }
+        let order = crate::list::InsertionOrder::invert(&indices, b)?;
         let sorted = b.collect(indices.into_iter().map(|i| entries[i].clone()))?;
         let v = fun_sorted(sorted, Dom::Listed, b)?;
         match &v {

@@ -3,7 +3,8 @@
 
 use warpspec_modules::fp64::Fp64;
 
-use crate::error::{Fault, R};
+use crate::diagnostic::{Position, argument};
+use crate::error::{Fault, MessageProvenance, R};
 use crate::{Budget, Lazy, Value};
 
 /// TLC's value fingerprints under the polynomial of one `-fp N`
@@ -121,7 +122,7 @@ fn size(n: usize) -> R<i32> {
 pub fn model_value(name: &Value, b: Budget<'_>) -> R<Value> {
     match name {
         Value::Str(s) => Ok(Value::Model(s.clone())),
-        _ => Err(crate::module_argument("TLCModelValue", "a string", name, b)),
+        _ => Err(argument(Position::Only, "ModelValue", "string", name, b)),
     }
 }
 
@@ -130,15 +131,17 @@ pub fn assert_error(expected: &str, result: R<Value>) -> R<bool> {
     match result {
         Ok(_) => Ok(false),
         Err(f) if f.is_refusal() => Err(f),
-        Err(f) if f.message() == expected => Ok(true),
-        Err(_) => Err(Fault::unsupported(
-            "cannot establish the exact TLC exception text",
-        )),
+        Err(f) => match f.message_provenance() {
+            MessageProvenance::Exact(text) => Ok(text == expected),
+            MessageProvenance::Diagnostic => Err(Fault::unsupported(
+                "cannot establish the exact TLC exception text",
+            )),
+        },
     }
 }
 /// ToTrace for the numbered states of a native counterexample supplied by the engine
 pub fn to_trace(states: &Value, b: Budget<'_>) -> R<Value> {
-    let invalid = || crate::module_argument("ToTrace", "numbered states", states, b);
+    let invalid = || argument(Position::Only, "ToTrace", "CounterExample", states, b);
     if !crate::tlc_enumerable(states) {
         return Err(invalid());
     }

@@ -206,8 +206,10 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
         return Ok(first.clone());
     }
     let snapshot = |x: &Value| {
-        x.fcn_entries(b)?
-            .ok_or_else(|| module_argument("BagUnion", "a set of bags", set, b))
+        x.fcn_entries(b)?.ok_or_else(|| match set.to_tla_string(b) {
+            Ok(text) => Fault::module(format!("Attempted to apply BagUnion to the following set, whose\nelement is not a bag:\n{}",crate::formats::ppr(&text))),
+            Err(f) => f,
+        })
     };
     let mut out = snapshot(first)?;
     b.check_set_size(out.len() as u64)?;
@@ -223,7 +225,16 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
 /// BagOfAll applies the operator once per key, coalescing equal results
 pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Value>) -> R<Value> {
     let mut out = Vec::new();
-    for (k, v) in graph("BagOfAll", bag, b)? {
+    let entries = bag.fcn_entries(b)?.ok_or_else(|| {
+        argument(
+            Position::Second,
+            "BagOfAll",
+            "function with a finite domain",
+            bag,
+            b,
+        )
+    })?;
+    for (k, v) in entries {
         b.tick()?;
         accumulate(Method::BagOfAll, &mut out, op(&k)?, v, b)?;
     }
@@ -234,7 +245,7 @@ pub fn bag_of_all(bag: &Value, b: Budget<'_>, mut op: impl FnMut(&Value) -> R<Va
 pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
     let bag = bag
         .to_fcn_rcd(b)?
-        .ok_or_else(|| module_argument("BagToSet", "a function", bag, b))?;
+        .ok_or_else(|| module_argument("BagToSet", "a function with a finite domain", bag, b))?;
     if bag.normalization() == Normalization::Insertion {
         let entries = graph("BagToSet", &bag, b)?;
         return Value::set_unsized(b.collect(entries.into_iter().map(|(k, _)| k))?, b, true);
@@ -244,7 +255,16 @@ pub fn bag_to_set(bag: &Value, b: Budget<'_>) -> R<Value> {
 
 /// SetToBag converts a normalized set enumeration to unit counts
 pub fn set_to_bag(set: &Value, b: Budget<'_>) -> R<Value> {
-    let xs = listed("SetToBag", set, b)?;
+    // TLC's SetToBag uses the BagToSet diagnostic
+    if !tlc_enumerable(set) {
+        return Err(module_argument(
+            "BagToSet",
+            "a function with a finite domain",
+            set,
+            b,
+        ));
+    }
+    let xs = set.normalized_members(b)?;
     fun_sorted(
         b.collect(xs.iter().cloned().map(|k| (k, Value::Int(1))))?,
         Dom::Listed,
@@ -259,18 +279,16 @@ pub fn fold_bag(
     b: Budget<'_>,
     mut op: impl FnMut(Value, &Value) -> R<Value>,
 ) -> R<Value> {
-    for (k, n) in graph("FoldBag", bag, b)? {
+    let entries = bag
+        .fcn_entries(b)?
+        .ok_or_else(|| argument(Position::Third, "FoldBag", "bag", bag, b))?;
+    for (k, n) in entries {
         if !matches!(n, Value::Int(i) if i > 0) {
-            let count = n.to_tla_string(b)?;
-            return Err(module_argument(
-                "FoldBag",
-                &format!(
-                    "a positive multiplicity instead of {} for key",
-                    crate::formats::ppr(&count)
-                ),
-                &k,
-                b,
-            ));
+            let count = crate::formats::ppr(&n.to_tla_string(b)?);
+            let key = crate::formats::ppr(&k.to_tla_string(b)?);
+            return Err(Fault::module(format!(
+                "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n{count} (in: {key}:>{count})"
+            )));
         }
         for _ in 0..integer(&n)? {
             b.tick()?;

@@ -329,7 +329,11 @@ fn pure_java_conversions() {
         tlc_ext::model_value(&name, B).unwrap(),
         Value::Model(i.atom("a"))
     );
-    assert!(tlc_ext::assert_error("expected", Err(Fault::eval("expected"))).unwrap());
+    assert!(
+        tlc_ext::assert_error("expected", Err(Fault::eval("expected")))
+            .unwrap_err()
+            .is_refusal()
+    );
     assert!(tlc_ext::ValueFp64::new(usize::MAX).is_err());
     let columns = tuple(vec![name]);
     assert_eq!(
@@ -405,7 +409,9 @@ fn unbuilt_string_functions_keep_their_domain() {
     assert_eq!(f.domain_form(), Some(Dom::Unbuilt));
     let empty = Value::Seq(Items::empty(), Dom::Unbuilt);
     assert_eq!(bags::bag_to_set(&empty, B).unwrap(), Value::empty_set());
-    assert!(stdlib::is_finite_set(&f, B).unwrap());
+    assert!(
+        matches!(stdlib::is_finite_set(&f, B), Err(Fault::Eval(m)) if m.ends_with("[key |-> 1]\nis a finite set."))
+    );
 }
 
 #[test]
@@ -770,7 +776,9 @@ fn svg_requires_record_elements_but_file_operators_convert_functions() {
     let handle = |id| Value::LazyFun(LazyFunId(id));
     assert_eq!(formats::to_json_object(&handle(3), b).unwrap(), "[1,2]");
     for id in [0, 3] {
-        assert!(stdlib::is_finite_set(&handle(id), b).unwrap());
+        assert!(
+            matches!(stdlib::is_finite_set(&handle(id), b), Err(Fault::Eval(m)) if m.ends_with("is a finite set."))
+        );
     }
     assert!(
         matches!(stdlib::is_finite_set(&handle(4), b), Err(Fault::Eval(m)) if m.contains("FiniteSets.IsFiniteSet") && m.contains("Attempted to check if the function:\n[n \\in Nat") && m.ends_with("is a finite set."))
@@ -1293,4 +1301,234 @@ fn java_override_failures_distinguish_casts_from_null_dereferences() {
     assert!(
         matches!(cmp(&lazy(Lazy::Nat),&lazy(Lazy::Any),B), Err(Fault::Module(m)) if m == "Attempted to compare Nat with the value\nANY")
     );
+}
+
+#[test]
+fn cached_function_lambdas_still_reject_finiteness() {
+    let i = Interner::default();
+    let empty = Value::empty_set();
+    let one = set(vec![Int(1)]);
+    for (entries, printed) in [
+        (
+            vec![(empty.clone(), empty), (one.clone(), one)],
+            "({} :> {} @@ {1} :> {1})",
+        ),
+        (vec![(Value::Str(i.atom("a")), Int(1))], "[a |-> 1]"),
+        (vec![(Int(1), Int(1))], "<<1>>"),
+        (vec![], "<<>>"),
+    ] {
+        let lambda = Value::fun(entries.clone(), Dom::Unbuilt, B).unwrap();
+        let listed = Value::fun(entries, Dom::Listed, B).unwrap();
+        assert!(stdlib::is_finite_set(&listed, B).unwrap());
+        for after_equality in [false, true] {
+            if after_equality {
+                assert!(eq(&lambda, &listed, B).unwrap());
+            }
+            let error = stdlib::is_finite_set(&lambda, B).unwrap_err();
+            assert!(matches!(error, Fault::Eval(_)));
+            assert!(
+                error.message().ends_with(&format!(
+                    "Attempted to check if the function:\n{printed}\nis a finite set."
+                )),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn record_domain_reads_preserve_file_order_but_function_membership_sorts() {
+    let i = Interner::with_order(["a", "b", "c"].map(String::from));
+    let a = Value::Str(i.atom("a"));
+    let b = Value::Str(i.atom("b"));
+    let input = r#"{"b":1,"a":2}"#;
+    let record = || formats::json_file_value(input, "input", &i, B).unwrap();
+    let r = record();
+    let both = set(vec![a.clone(), b.clone()]);
+    assert_eq!(r.domain(B).unwrap(), both);
+    assert_eq!(formats::to_json(&r, B).unwrap(), input);
+    assert_eq!(stdlib::range(&r, B).unwrap(), set(vec![Int(1), Int(2)]));
+    assert_eq!(formats::to_json(&r, B).unwrap(), input);
+    let sum = stdlib::fold_function(&r, None, Int(0), B, |v, acc| {
+        Ok(Int(v.as_int()? + acc.as_int()?))
+    })
+    .unwrap();
+    assert_eq!(sum, Int(3));
+    assert_eq!(formats::to_json(&r, B).unwrap(), input);
+    for (domain, expected) in [(both.clone(), true), (set(vec![a.clone()]), false)] {
+        let r = record();
+        assert_eq!(
+            member(&r, &lazy(Lazy::FunSet(domain, lazy(Lazy::Nat))), B).unwrap(),
+            expected
+        );
+        assert_eq!(formats::to_json(&r, B).unwrap(), r#"{"a":2,"b":1}"#);
+    }
+    for (domain, expected) in [
+        (both, true),
+        (set(vec![a, b, Value::Str(i.atom("c"))]), false),
+    ] {
+        let swap = formats::json_file_value(r#"{"b":"a","a":"b"}"#, "input", &i, B).unwrap();
+        assert_eq!(
+            member(&swap, &lazy(Lazy::Perms(domain)), B).unwrap(),
+            expected
+        );
+        assert_eq!(formats::to_json(&swap, B).unwrap(), r#"{"a":"b","b":"a"}"#);
+    }
+    for (n, expected) in [(2, true), (3, false)] {
+        let f = graph(&[(2, 1), (1, 2)]);
+        assert_eq!(
+            member(&f, &lazy(Lazy::Perms(lazy(Lazy::Interval(1, n)))), B).unwrap(),
+            expected
+        );
+        assert_eq!(
+            bags::fold_bag(&f, Int(0), B, |a, k| Ok(
+                Int(10 * a.as_int()? + k.as_int()?)
+            ))
+            .unwrap(),
+            Int(112)
+        );
+    }
+}
+
+#[test]
+fn structural_order_ignores_record_class_and_mutable_iteration_order() {
+    let i = Interner::with_order(["a", "b", "0"].map(String::from));
+    let json = |s| formats::json_file_value(s, "input", &i, B).unwrap();
+    let r1 = json(r#"{"b":1,"a":2}"#);
+    let r2 = json(r#"{"a":2,"b":1}"#);
+    let s1 = tuple(vec![r1.clone(), Int(1)]);
+    let s2 = tuple(vec![r2.clone(), Int(1)]);
+    let t = tuple(vec![r2, Value::TRUE]);
+    assert_eq!(s1, s2);
+    let order = s2.cmp(&t);
+    assert!(!order.is_eq());
+    assert_eq!(s1.cmp(&t), order);
+    assert_eq!(r1.normalization(), Normalization::Insertion);
+    r1.normalize_order().unwrap();
+    assert_eq!(s1.cmp(&t), order);
+    let f = Value::fun(vec![(Value::Str(i.atom("0")), Int(1))], Dom::Listed, B).unwrap();
+    let r = json(r#"{"0":1}"#);
+    let seq = tuple(vec![Int(1)]);
+    assert_eq!(r, f);
+    assert_eq!(r.cmp(&f), std::cmp::Ordering::Equal);
+    assert_eq!(r.cmp(&seq), f.cmp(&seq));
+    let listed = set(vec![Int(1), Int(2)]);
+    let interval = lazy(Lazy::Interval(1, 2));
+    let held = lazy(Lazy::Held(
+        listed.listed().unwrap().clone(),
+        lazy(Lazy::Nat),
+    ));
+    for x in [&interval, &held] {
+        assert_eq!(x, &listed);
+        assert_eq!(x.cmp(&listed), std::cmp::Ordering::Equal);
+    }
+    let values = [
+        s1,
+        s2,
+        t,
+        r,
+        f,
+        seq,
+        listed,
+        interval,
+        held,
+        lazy(Lazy::Any),
+        lazy(Lazy::Nat),
+        lazy(Lazy::Interval(2, 1)),
+        Value::empty_set(),
+    ];
+    for a in &values {
+        for b in &values {
+            assert_eq!(a.cmp(b).is_eq(), a == b);
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+            for c in &values {
+                if a <= b && b <= c {
+                    assert!(a <= c);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn duplicate_keys_cannot_hide_behind_incomparable_keys() {
+    for keys in [[Value::TRUE, Int(1), Int(1)], [Int(1), Value::TRUE, Int(1)]] {
+        let entries = keys.into_iter().map(|k| (k, Int(1))).collect();
+        assert!(
+            Value::insertion_function(entries, B)
+                .unwrap_err()
+                .is_refusal()
+        );
+    }
+}
+
+#[test]
+fn assert_error_requires_verified_operation_text() {
+    use warpspec_value::integer::{Division, power};
+    let division = Division::Quotient.eval(1, 0).unwrap_err();
+    let text = r"The second argument of \div is 0.";
+    assert!(tlc_ext::assert_error(text, Err(division.clone())).unwrap());
+    assert!(!tlc_ext::assert_error("Division by zero", Err(division)).unwrap());
+    assert!(tlc_ext::assert_error("0^0 is undefined.", power(0, 0).map(Int)).unwrap());
+    assert!(!tlc_ext::assert_error("expected", Ok(Int(1))).unwrap());
+    for f in [
+        Fault::module(text),
+        Fault::eval("expected"),
+        stdlib::range(&Int(1), B).unwrap_err(),
+        formats::svg_elem(&Int(1), B).unwrap_err(),
+        Fault::unsupported("no result"),
+    ] {
+        assert!(
+            tlc_ext::assert_error(f.message(), Err(f.clone()))
+                .unwrap_err()
+                .is_refusal()
+        );
+    }
+}
+
+#[test]
+fn module_argument_diagnostics_retain_tlc_operator_names() {
+    let three = Int(3);
+    let invalid = || bags::fold_bag(&three, Int(0), B, |a, _| Ok(a));
+    for (error, expected) in [
+        (
+            invalid().unwrap_err(),
+            "The third argument of FoldBag should be a bag, but instead it is:\n3",
+        ),
+        (
+            bags::fold_bag(&tuple(vec![Int(0)]), Int(0), B, |a, _| Ok(a)).unwrap_err(),
+            "Applying FoldBag to the following value,\nwhich is not an element of Nat:\n0 (in: 1:>0)",
+        ),
+        (
+            bags::bag_of_all(&three, B, |v| Ok(v.clone())).unwrap_err(),
+            "The second argument of BagOfAll should be a function with a finite domain, but instead it is:\n3",
+        ),
+        (
+            bags::set_to_bag(&three, B).unwrap_err(),
+            "Applying BagToSet to the following value,\nwhich is not a function with a finite domain:\n3",
+        ),
+        (
+            bags::bag_to_set(&three, B).unwrap_err(),
+            "Applying BagToSet to the following value,\nwhich is not a function with a finite domain:\n3",
+        ),
+        (
+            formats::csv_write("%s", &three, B).unwrap_err(),
+            "The argument of CSVWrite should be a sequence, but instead it is:\n3",
+        ),
+        (
+            formats::json_file_text(&three, B).unwrap_err(),
+            "The second argument of JsonSerialize should be a sequence or record, but instead it is:\n3",
+        ),
+        (
+            stdlib::quantify(&three, B, |_| Ok(true)).unwrap_err(),
+            "The first argument of Quantify should be a set, but instead it is:\n3",
+        ),
+        (
+            stdlib::set_to_seqs(&three, B).unwrap_err(),
+            "Applying SetToSeqs to the following value,\nwhich is not a finite set:\n3",
+        ),
+    ] {
+        assert!(matches!(error, Fault::Module(_)));
+        assert_eq!(error.message(), expected);
+    }
 }

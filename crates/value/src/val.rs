@@ -81,11 +81,11 @@ impl Cutoff {
 }
 
 /// Opaque handle to a lazy function (`FcnLambdaValue`) owned by the evaluator
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LazyFunId(pub u32);
 
 /// Opaque handle to a lazy set filter (`SetPredValue`) owned by the evaluator
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LazyFilterId(pub u32);
 
 /// Evaluator callbacks for opaque lazy functions (`FcnLambdaValue`) and lazy set filters
@@ -133,7 +133,6 @@ pub struct Budget<'a> {
 enum Comparison {
     Tlc,
     Storage,
-    Total,
 }
 
 #[derive(Clone, Copy)]
@@ -187,9 +186,7 @@ impl<'a> Budget<'a> {
     fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
             Comparison::Tlc => v.normalize_order(),
-            Comparison::Storage | Comparison::Total => {
-                v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault()))
-            }
+            Comparison::Storage => v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault())),
         }
     }
 
@@ -532,6 +529,18 @@ impl<T: PartialEq> PartialEq for Items<T> {
 
 impl<T: Eq> Eq for Items<T> {}
 
+impl<T: Ord> PartialOrd for Items<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: Ord> Ord for Items<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self[..].cmp(&other[..])
+    }
+}
+
 impl<T: Hash> Hash for Items<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self[..].hash(state);
@@ -763,7 +772,7 @@ impl AsRef<Lazy> for LazySet {
 }
 
 /// A set kept unlisted
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lazy {
     /// Universal set, which has no enumeration or equality operation
     Any,
@@ -827,7 +836,7 @@ impl Lazy {
 }
 
 /// The sets TLC built a [`Lazy::Unreduced`] set from, which it tests a member against
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Origin {
     /// `{x \in S : P}`, holding S: TLC tests `x \in S` and then `P(x)` until it lists the
     /// filter, and the listing after
@@ -876,12 +885,24 @@ impl PartialEq for Listed {
 
 impl Eq for Listed {}
 
+impl PartialOrd for Listed {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Listed {
+    fn cmp(&self, _: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
 impl Hash for Listed {
     fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 /// The order the members of a [`Lazy::Unreduced`] set are held in
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Walk {
     /// Sorted in TLC's order and without repeats, as a listed set
     Sorted,
@@ -1196,9 +1217,17 @@ impl Value {
         self.domain_form() == Some(Dom::Unbuilt) && !matches!(self, Value::LazyFun(_))
     }
 
+    // RecordValue.getDomain builds a separate set without sorting the record
+    pub(crate) fn prepare_domain(&self, budget: Budget<'_>) -> R<()> {
+        if !matches!(self, Value::Rec(_, RecordForm::Record)) {
+            budget.compare_function(self)?;
+        }
+        Ok(())
+    }
+
     /// The domain of a function, in the form it was built in
     pub fn domain(&self, budget: Budget<'_>) -> R<Value> {
-        budget.compare_function(self)?;
+        self.prepare_domain(budget)?;
         match self {
             // TLC's domain is the set the function was built on, which may raise an error
             // testing a member where its listing, empty, does not
@@ -1858,21 +1887,87 @@ impl PartialOrd for Value {
     }
 }
 
-/// A total order that is TLC's where TLC can compare, and by kind where it cannot
+/// Structural order for Rust collections. TLC comparison is fallible and can normalize
+/// aliases, so it cannot decide the order of keys in a collection
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
-        let budget = Budget {
-            comparison: Comparison::Total,
-            ..Budget::OUTSIDE_EVAL
-        };
-        cmp(self, other, budget).unwrap_or_else(|_| {
-            if self == other {
-                return Ordering::Equal;
-            }
-            self.kind()
-                .cmp(&other.kind())
-                .then_with(|| format!("{self}").cmp(&format!("{other}")))
+        match (self, other) {
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Str(a), Self::Str(b)) | (Self::Model(a), Self::Model(b)) => a.cmp(b),
+            (Self::Model(_), _) => Ordering::Less,
+            (_, Self::Model(_)) => Ordering::Greater,
+            (Self::LazyFun(a), Self::LazyFun(b)) => a.cmp(b),
+            (Self::LazyFun(_), b) if b.is_fcn() => Ordering::Greater,
+            (a, Self::LazyFun(_)) if a.is_fcn() => Ordering::Less,
+            (a, b) if a.is_fcn() && b.is_fcn() => function_order(a, b),
+            (a, b) if a.is_set() && b.is_set() => set_order(a, b),
+            _ => self.kind().cmp(&other.kind()),
+        }
+    }
+}
+
+// compare canonical keys before images, ignoring domain form and snapshot order
+fn function_order(a: &Value, b: &Value) -> Ordering {
+    let shape = |v: &Value| match v {
+        Value::Seq(xs, _) => (xs.len(), 0),
+        Value::Rec(fs, _) if fs.is_empty() => (0, 0),
+        Value::Rec(fs, _) => (fs.len(), 1),
+        Value::Fun(kv, _) => (kv.len(), 2),
+        _ => unreachable!(),
+    };
+    let (n, left) = shape(a);
+    let (m, right) = shape(b);
+    let key = |v: &Value, i: usize| match v {
+        Value::Seq(..) => Value::Int(i as i64 + 1),
+        Value::Rec(fs, _) => Value::Str(fs[i].0.clone()),
+        Value::Fun(kv, _) => kv[i].0.clone(),
+        _ => unreachable!(),
+    };
+    n.cmp(&m).then_with(|| match (a, b) {
+        (Value::Seq(x, _), Value::Seq(y, _)) => x.cmp(y),
+        (Value::Rec(x, _), Value::Rec(y, _)) => x
+            .iter()
+            .map(|p| &p.0)
+            .cmp(y.iter().map(|p| &p.0))
+            .then_with(|| x.cmp(y)),
+        (Value::Fun(x, _), Value::Fun(y, _)) => x
+            .iter()
+            .map(|p| &p.0)
+            .cmp(y.iter().map(|p| &p.0))
+            .then_with(|| x.cmp(y)),
+        // canonical representations normally have different domains, except at size zero
+        _ => (0..n)
+            .map(|i| key(a, i))
+            .cmp((0..m).map(|i| key(b, i)))
+            .then_with(|| left.cmp(&right)),
+    })
+}
+
+fn set_order(a: &Value, b: &Value) -> Ordering {
+    // intervals and held sets compare exactly as their listings, without expanding a range
+    let length = |v: &Value| {
+        v.listed().map(|xs| xs.len() as u128).or_else(|| {
+            v.interval()
+                .map(|(lo, hi)| (i128::from(hi) - i128::from(lo) + 1).max(0) as u128)
         })
+    };
+    match (length(a), length(b)) {
+        (None, None) => match (a, b) {
+            (Value::Lazy(x), Value::Lazy(y)) => x.as_ref().cmp(y.as_ref()),
+            _ => unreachable!(),
+        },
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(n), Some(m)) => n.cmp(&m).then_with(|| match (a.interval(), b.interval()) {
+            (Some((lo, _)), Some((other, _))) if n != 0 => lo.cmp(&other),
+            (Some(_), Some(_)) => Ordering::Equal,
+            (Some((lo, hi)), None) => (lo..=hi)
+                .map(Value::Int)
+                .cmp(b.listed().unwrap().iter().cloned()),
+            (None, Some(_)) => set_order(b, a).reverse(),
+            (None, None) => a.listed().unwrap().cmp(b.listed().unwrap()),
+        }),
     }
 }
 
@@ -1953,16 +2048,6 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
 /// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
 pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     if a.is_fcn() && b.is_fcn() {
-        // storage equality identifies every empty function, including nested empty records
-        if matches!(budget.comparison, Comparison::Total) {
-            let empty = |v: &Value| {
-                matches!(v, Value::Rec(fs, _) if fs.is_empty())
-                    || matches!(v, Value::Seq(xs, _) if xs.is_empty())
-            };
-            if empty(a) || empty(b) {
-                return Ok(empty(b).cmp(&empty(a)));
-            }
-        }
         budget.compare_function(a)?;
         budget.compare_function(b)?
     }
@@ -4569,10 +4654,16 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
     };
     match l {
         Lazy::Any => Ok(true),
-        Lazy::Perms(base) => match x.graph(budget)? {
-            Some(kv) => crate::stdlib::is_permutation(kv, base, budget),
-            None => wrong(),
-        },
+        Lazy::Perms(base) => {
+            if let Value::LazyFun(id) = x {
+                return lazy_member(&budget.lazy_eval()?.fun_materialize(*id)?, l, s, budget);
+            }
+            budget.compare_function(x)?;
+            match x.graph(budget)? {
+                Some(kv) => crate::stdlib::is_permutation(kv, base, budget),
+                None => wrong(),
+            }
+        }
         Lazy::Interval(a, b) => match x {
             Value::Int(i) => Ok(a <= i && i <= b),
             // IntervalValue.member answers FALSE for an empty interval before it asks what
@@ -4614,6 +4705,8 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             if !x.is_fcn() {
                 return wrong();
             }
+            // toFcnRcd normalizes even a record whose domain will fail the comparison
+            budget.compare_function(x)?;
             if !eq(&x.domain(budget)?, d, budget)? {
                 return Ok(false);
             }

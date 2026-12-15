@@ -51,3 +51,16 @@ at the same position. Use the fallible `cmp` for TLA+ comparisons.
 `LazyEval::fun_source` can supply the original function expression for
 IsFiniteSet diagnostics when the domain cannot be enumerated. Without that
 source, the diagnostic uses the opaque function label.
+
+A cached function lambda keeps its runtime class. IsFiniteSet reports a
+function error for that class even after evaluation builds its graph.
+DOMAIN, Range and FoldFunction leave record fields in their current order.
+Membership in function sets and permutation sets normalizes the candidate
+before comparing domains. Rust collection order uses canonical entries and
+ignores changes to snapshot order.
+
+Use `Fault::message_provenance` to check whether TLCExt!AssertError can
+compare an exception message. Only typed faults with verified text can
+decide a match. The current exact cases are division by zero and zero
+raised to zero. String-only diagnostics cause a refusal even if the text
+matches. This restriction does not change a fault's exit classification.

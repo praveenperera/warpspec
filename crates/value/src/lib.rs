@@ -40,8 +40,9 @@ pub mod tlc_ext;
 pub mod val;
 
 pub use error::{
-    ArithmeticFault, DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK, R,
-    Refusal, TlcException, eval_error, eval_message, module_error, undefined_identifier, unmarked,
+    ArithmeticFault, DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, FaultClass, MODULE_MARK,
+    MessageProvenance, R, Refusal, TlcException, eval_error, eval_message, module_error,
+    undefined_identifier, unmarked,
 };
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,

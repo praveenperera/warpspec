@@ -213,6 +213,18 @@ impl fmt::Display for FaultClass {
 
 const EFFECT_REQUIRED: &str = "evaluation requires an effect";
 
+pub(crate) const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+pub(crate) const ZERO_POWER_ZERO: &str = "0^0 is undefined.";
+
+/// Whether a fault proves the exact exception text observed by TLCExt!AssertError
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageProvenance {
+    /// A typed operation with a verified, context-independent TLC message
+    Exact(&'static str),
+    /// Text for display only, including faults received through a string boundary
+    Diagnostic,
+}
+
 /// Why evaluation did not produce a value: an error TLC raises too, or a construct the
 /// evaluator does not decide.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -252,7 +264,7 @@ pub enum Fault {
 
 /// A TLC evaluation fault held inside a lazy set (`SetPredValue`) until TLC forces it.
 /// Excludes `MaybeEval` and `Unsupported` by construction.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeferredFault {
     /// A held [`Fault::Eval`].
     Eval(String),
@@ -462,6 +474,22 @@ impl Fault {
             Fault::Assert(_) => FaultClass::Assert,
             Fault::MaybeEval(_) => FaultClass::MaybeEval,
             Fault::EffectRequired | Fault::Unsupported(_) => FaultClass::Unsupported,
+        }
+    }
+
+    /// Evidence for an exact string comparison, independent of exit classification
+    pub fn message_provenance(&self) -> MessageProvenance {
+        use MessageProvenance::{Diagnostic, Exact};
+        // string-only faults lose the operation that produced them, even if their
+        // text happens to coincide with a verified message
+        match self {
+            Self::Arithmetic(ArithmeticFault::DivisionByZero, m) if m == DIVISION_BY_ZERO => {
+                Exact(DIVISION_BY_ZERO)
+            }
+            Self::Arithmetic(ArithmeticFault::InvalidPower, m) if m == ZERO_POWER_ZERO => {
+                Exact(ZERO_POWER_ZERO)
+            }
+            _ => Diagnostic,
         }
     }
 

@@ -14,6 +14,23 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
 
+/// Canonical slots indexed by insertion position
+pub(crate) struct InsertionOrder(Vec<usize>);
+
+impl InsertionOrder {
+    pub(crate) fn invert(indices: &[usize], b: crate::Budget<'_>) -> crate::R<Self> {
+        let mut slots = b.vec(indices.len())?;
+        slots.resize(indices.len(), usize::MAX);
+        for (slot, &index) in indices.iter().enumerate() {
+            let Some(target) = slots.get_mut(index).filter(|p| **p == usize::MAX) else {
+                return Err(crate::Fault::unsupported("invalid insertion order"));
+            };
+            *target = slot;
+        }
+        Ok(Self(slots))
+    }
+}
+
 /// What a part of a list contributes to the list's hash, model flag, and fingerprint flag.
 pub trait Part {
     /// The part's structural hash, equal for equal parts.
@@ -562,10 +579,9 @@ impl<T> List<T> {
         )
     }
 
-    pub(crate) fn retain_order(&self, slots: Vec<usize>) {
+    pub(crate) fn retain_order(&self, InsertionOrder(slots): InsertionOrder) {
         assert_eq!(self.header().strong.get(), 1);
         assert_eq!(self.len(), slots.len());
-        debug_assert!(slots.iter().all(|&s| s < self.len()));
         assert!(
             self.header()
                 .order
@@ -595,6 +611,14 @@ impl<T> List<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insertion_slots_must_be_a_permutation() {
+        let b = crate::Budget::OUTSIDE_EVAL;
+        assert_eq!(InsertionOrder::invert(&[2, 0, 1], b).unwrap().0, [1, 2, 0]);
+        assert!(InsertionOrder::invert(&[1, 1], b).is_err());
+        assert!(InsertionOrder::invert(&[0, 2], b).is_err());
+    }
 
     struct P(u64, bool);
 

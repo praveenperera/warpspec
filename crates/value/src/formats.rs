@@ -1,9 +1,9 @@
 //! Pure CSV, JSON, statistics, SVG and TLC pretty-print operations
 use std::fmt::Write as _;
 
-use crate::diagnostic::Method;
+use crate::diagnostic::{Method, Position, argument};
 use crate::error::{Fault, R};
-use crate::{Atom, Budget, Interner, Items, RecordForm, Value, module_argument};
+use crate::{Atom, Budget, Interner, Items, RecordForm, Value};
 
 const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
@@ -356,9 +356,10 @@ pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
     let v = materialized(v, budget)?;
     // JsonSerialize checks conversions but writes the original value
     if v.tuple_items(budget)?.is_none() && record_fields(&v)?.is_none() {
-        return Err(module_argument(
+        return Err(argument(
+            Position::Second,
             "JsonSerialize",
-            "a sequence or record",
+            "sequence or record",
             &v,
             budget,
         ));
@@ -370,7 +371,13 @@ pub fn json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
 pub fn nd_json_file_text(v: &Value, budget: Budget<'_>) -> R<String> {
     let v = materialized(v, budget)?;
     let Some(xs) = v.tuple_items(budget)? else {
-        return Err(module_argument("ndJsonSerialize", "a sequence", &v, budget));
+        return Err(argument(
+            Position::Second,
+            "ndJsonSerialize",
+            "sequence",
+            &v,
+            budget,
+        ));
     };
     let mut text = String::new();
     for x in xs.iter() {
@@ -1230,7 +1237,7 @@ mod pprint {
 pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
     let v = materialized(v, b)?;
     let Some(xs) = v.tuple_items(b)? else {
-        return Err(module_argument("CSVWrite", "a sequence", &v, b));
+        return Err(argument(Position::Only, "CSVWrite", "sequence", &v, b));
     };
     // toTuple creates a separate array in index order but shares the nested values
     for item in xs.iter() {
@@ -1245,8 +1252,8 @@ pub fn csv_write(template: &str, v: &Value, b: Budget<'_>) -> R<String> {
 /// CSVWriteRecord produces an optional header and a line of TLC values
 pub fn csv_write_record(v: &Value, delim: &str, headers: bool, b: Budget<'_>) -> R<String> {
     let v = materialized(v, b)?;
-    let fields =
-        record_fields(&v)?.ok_or_else(|| module_argument("CSVWriteRecord", "a record", &v, b))?;
+    let fields = record_fields(&v)?
+        .ok_or_else(|| argument(Position::Only, "CSVWriteRecord", "record", &v, b))?;
     v.deep_normalize(b)?;
     let mut out = String::new();
     if headers {
@@ -1274,7 +1281,7 @@ pub fn csv_read(
 ) -> R<Value> {
     let columns = materialized(columns, b)?;
     let Some(cols) = columns.tuple_items(b)? else {
-        return Err(module_argument("CSVRead", "column names", &columns, b));
+        return Err(argument(Position::Only, "CSVRead", "sequence", &columns, b));
     };
     let Some(text) = text else {
         return Ok(Value::empty_seq());

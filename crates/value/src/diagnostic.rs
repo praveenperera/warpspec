@@ -6,6 +6,8 @@ pub(crate) enum Position {
     Only,
     First,
     Second,
+    Third,
+    Fourth,
 }
 
 pub(crate) fn argument(
@@ -19,6 +21,8 @@ pub(crate) fn argument(
         Position::Only => "",
         Position::First => "first ",
         Position::Second => "second ",
+        Position::Third => "third ",
+        Position::Fourth => "fourth ",
     };
     match v.to_tla_string(b) {
         Ok(s) => Fault::module(format!(
