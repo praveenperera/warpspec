@@ -1786,6 +1786,21 @@ Inv == Len(q) = 0 \/ Push(MkSeq(1), 7)[2] = 7
     }
 }
 
+// the interpreter checks Inv on the initial state. A constant failure during
+// generation precedes the search and cannot carry a trace
+fn initial_invariant_error(at: &str, v: &Value) {
+    assert!(v["stats"].is_null(), "{at}: {v}");
+    if v["cpu_backend"] == "interp" {
+        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+        assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
+    } else {
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+        assert!(v["trace"].is_null(), "{at}: {v}");
+    }
+}
+
 /// A tuple needs every entry on 1..n, even when the caller reads only the appended value
 #[test]
 fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
@@ -1811,14 +1826,7 @@ fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
                     continue;
                 }
                 assert_eq!(code, Some(75), "{f} on {at}: {v}");
-                assert!(v["stats"].is_null(), "{at}: {v}");
-                if v["error"]["kind"] == "evaluation" {
-                    assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-                    assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
-                } else {
-                    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-                    assert!(v["trace"].is_null(), "{at}: {v}");
-                }
+                initial_invariant_error(&at, &v);
             }
         }
     }
@@ -1874,8 +1882,7 @@ fn listing_a_picked_lambda_requires_a_sortable_domain() {
             {
                 // TLC raises 75. A backend that cannot attribute the sort failure must stop
                 if code == Some(75) {
-                    assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-                    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+                    initial_invariant_error(&at, &v);
                     continue;
                 }
                 assert_eq!(code, Some(1), "{inv} on {at}: {v}");
