@@ -106,24 +106,27 @@ const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
 const RULES: &[(&str, &[&str])] = &[
     ("Cargo.", &["startup"]),
     ("build.rs", &["startup"]),
-    ("crates/abi/", &["widths", "emitted_stop"]),
     (
-        "crates/abi/src/check_order",
-        &["first_stop", "check_order", "check_order_table"],
+        "crates/abi/",
+        &[
+            "widths",
+            "emitted_stop",
+            "trace_rebuild",
+            "startup_effects",
+            "first_stop",
+            "replay_raise",
+            "check_order",
+            "check_order_table",
+        ],
     ),
     (
         "crates/abi/src/effect_gate",
         &["startup_effects", "speculative", "runtime_effects"],
     ),
-    ("crates/abi/src/fault", &["replay_raise", "trace_rebuild"]),
     ("crates/abi/src/lib", &["trace_validation", "hostile_text"]),
     (
         "crates/abi/src/stop",
         &["first_stop", "stop_cause", "stop_totals"],
-    ),
-    (
-        "crates/abi/src/trace_recovery",
-        &["trace_rebuild", "replay_raise"],
     ),
     ("crates/cachefile/", &["tier0_race"]),
     ("crates/cranelift/", ENGINE_TESTS),
@@ -177,8 +180,21 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/gen/src/shadow",
         &["shadowing", "standard_replacement"],
     ),
-    ("crates/gen/src/stage", &["union_staging", "lazy_sets"]),
-    ("crates/gen/src/stage", VALUES),
+    (
+        "crates/gen/src/stage",
+        &[
+            "union_staging",
+            "lazy_sets",
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+            "stored_sets",
+            "trace_validation",
+            "quantifier_bounds",
+            "sorted_domains",
+            "hostile_text",
+        ],
+    ),
     (
         "crates/gen/src/stage/expr",
         &["lazy_apply", "argument_order", "lazy_filter_errors"],
@@ -328,6 +344,7 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/modules/",
         &[
             "chi_square_boundary",
+            "config_props",
             "connected_components",
             "bag_dispatch",
             "standard_replacement",
@@ -697,9 +714,11 @@ mod tests {
     fn shared_owners_select_their_regressions() {
         let inventory = inventory();
         for (path, module) in [
+            ("crates/abi/src/packed.rs", "trace_rebuild"),
             ("crates/abi/src/trace_recovery.rs", "replay_raise"),
             ("crates/abi/src/effect_gate.rs", "startup_effects"),
             ("crates/abi/src/check_order.rs", "first_stop"),
+            ("crates/modules/tlapm/TLAPS.tla", "config_props"),
             ("crates/gen/src/direct_lir/hashes.rs", "intern_order"),
             ("crates/gen/src/sym/direct.rs", "view_symmetry_cmp"),
             ("crates/sema/src/actions.rs", "action_split"),
