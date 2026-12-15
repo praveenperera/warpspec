@@ -540,7 +540,6 @@ fn sym_mem(x: &Value, s: &Value, sym: &Lazy, ord: &TlcOrder) -> R<Option<bool>> 
     }
     match sym {
         warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Union(_)
         | warpspec_value::Lazy::Filter(_)
         | warpspec_value::Lazy::FailedFilter(..)
         | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -599,8 +598,8 @@ fn sym_mem(x: &Value, s: &Value, sym: &Lazy, ord: &TlcOrder) -> R<Option<bool>> 
                 "Attempted to check if the non-enumerable value {x} is an element of {s}"
             ))),
         },
-        Lazy::Cup(left, right, _) => {
-            let ss = [left, right];
+        union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+            let ss = crate::univ::union_parts(union);
             for s in ss {
                 match cv_tlc_mem(x, s, ord).map_err(demote_module_err)? {
                     Some(false) => {}

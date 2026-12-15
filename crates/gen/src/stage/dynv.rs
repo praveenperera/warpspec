@@ -1037,7 +1037,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(match c {
             Value::Lazy(s) => match &**s {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -1062,9 +1061,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                             .collect::<R<_>>()?,
                     )
                 }
-                Lazy::Cup(left, right, _) => {
-                    let xs = [left, right];
-                    let mut it = xs.iter().rev();
+                union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    let xs = crate::univ::union_parts(union);
+                    let mut it = xs.rev();
                     let mut acc = self.lazy_set(it.next().ok_or("an empty union")?)?;
                     for x in it {
                         acc = LazySet::Cup(b(x)?, Box::new(acc));
@@ -1266,7 +1265,6 @@ fn lazy_mem_raise(c: &Value) -> Raise {
     match c {
         Value::Lazy(s) => match &**s {
             warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Union(_)
             | warpspec_value::Lazy::Filter(_)
             | warpspec_value::Lazy::FailedFilter(..)
             | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -1281,6 +1279,7 @@ fn lazy_mem_raise(c: &Value) -> Raise {
             | Lazy::RecSet(_)
             | Lazy::Product(_)
             | Lazy::Cup(..)
+            | Lazy::Union(_)
             | Lazy::Diff(..)
             | Lazy::Interval(..)
             | Lazy::Perms(_)

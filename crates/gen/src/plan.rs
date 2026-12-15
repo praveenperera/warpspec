@@ -805,7 +805,6 @@ pub(crate) fn cv_tla(c: &Value) -> String {
     };
     match &**sym {
         warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Union(_)
         | warpspec_value::Lazy::Filter(_)
         | warpspec_value::Lazy::FailedFilter(..)
         | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -823,6 +822,7 @@ pub(crate) fn cv_tla(c: &Value) -> String {
             format!("[{}]", fs.join(", "))
         }
         Lazy::Product(xs) => format!("({})", join(xs, " \\X ")),
+        Lazy::Union(sets) => format!("(UNION {})", cv_tla(sets)),
         Lazy::Cup(a, b, _) => format!("({} \\cup {})", cv_tla(a), cv_tla(b)),
         Lazy::Held(_, x) => cv_tla(x),
         Lazy::Diff(a, b) => format!("({} \\ {})", cv_tla(a), cv_tla(b)),

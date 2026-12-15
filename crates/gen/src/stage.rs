@@ -6564,7 +6564,6 @@ fn set_empty(c: &Value, ord: &TlcOrder) -> R<bool> {
         Value::Set(xs) => xs.is_empty(),
         Value::Lazy(s) => match &**s {
             warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Union(_)
             | warpspec_value::Lazy::Filter(_)
             | warpspec_value::Lazy::FailedFilter(..)
             | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -6584,7 +6583,7 @@ fn set_empty(c: &Value, ord: &TlcOrder) -> R<bool> {
                 return Err(eval_error("Shouldn't call isEmpty() on value ANY".into()));
             }
             // TLC lists these to find
-            Lazy::Cup(..) | Lazy::Diff(..) | Lazy::Perms(_) | Lazy::Held(_, _) => {
+            Lazy::Cup(..) | Lazy::Union(_) | Lazy::Diff(..) | Lazy::Perms(_) | Lazy::Held(_, _) => {
                 c.elems()?.is_empty()
             }
         },
@@ -14007,7 +14006,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         Ok(match sym {
             warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Union(_)
             | warpspec_value::Lazy::Filter(_)
             | warpspec_value::Lazy::FailedFilter(..)
             | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -14037,8 +14035,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             },
             // TLC tests the sets in order up to the first that holds x, wrapping inner
             // exceptions in FingerprintException (exit 75)
-            Lazy::Cup(left, right, _) => self.demote_module(cx, |cx| {
-                let ss = [left, right];
+            union @ (Lazy::Cup(..) | Lazy::Union(_)) => self.demote_module(cx, |cx| {
+                let ss = crate::univ::union_parts(union);
                 let mut acc = C(Value::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;
@@ -14859,12 +14857,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Value::Lazy(s) => match &**s {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
                     unreachable!("not constructed during staging")
                 }
+                Lazy::Union(sets) => Self::unnormalizable(sets),
                 Lazy::Product(xs) => xs.iter().any(Self::unnormalizable),
                 Lazy::Cup(a, b, _) | Lazy::FunSet(a, b) | Lazy::Diff(a, b) => {
                     Self::unnormalizable(a) || Self::unnormalizable(b)

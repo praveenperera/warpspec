@@ -766,7 +766,7 @@ fn compile_staged(
                         found = Some(t);
                     }
                     Err(m)
-                        if matches!(&s, Value::Lazy(x) if matches!(**x, univ::Lazy::Cup(..) | univ::Lazy::Diff(..) | univ::Lazy::Any))
+                        if matches!(&s, Value::Lazy(x) if matches!(**x, univ::Lazy::Cup(..) | univ::Lazy::Union(_) | univ::Lazy::Diff(..) | univ::Lazy::Any))
                             || m.message().contains("has no encoding of its own") =>
                     {
                         notes.push(format!("{v}: the invariant's set has no encoding ({m})"));

@@ -2326,7 +2326,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let set = |c: &Value| V::C(c.clone());
         Ok(match sym {
             warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Union(_)
             | warpspec_value::Lazy::Filter(_)
             | warpspec_value::Lazy::FailedFilter(..)
             | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -2371,8 +2370,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 acc
             }
             // TLC tests the parts in order up to the first that holds the map
-            Lazy::Cup(left, right, _) => self.demote_module(cx, |cx| {
-                let ss = [left, right];
+            union @ (Lazy::Cup(..) | Lazy::Union(_)) => self.demote_module(cx, |cx| {
+                let ss = crate::univ::union_parts(union);
                 let mut acc = V::C(Value::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;

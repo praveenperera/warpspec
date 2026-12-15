@@ -1377,7 +1377,6 @@ impl Builtins {
             Value::Seq(_, _) | Value::Rec(_, _) | Value::Fun(_, _) => Ok(()),
             Value::Lazy(sym) => match &**sym {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -1394,6 +1393,7 @@ impl Builtins {
                 | Lazy::FunSet(..)
                 | Lazy::RecSet(_)
                 | Lazy::Cup(..)
+                | Lazy::Union(_)
                 | Lazy::Diff(..)
                 | Lazy::Held(_, _)
                 | Lazy::Perms(_) => match v.count() {
@@ -5359,15 +5359,14 @@ fn check_strict_string(v: &Value) -> R<()> {
     match &**sym {
         // TLC's AnySet.toString writes "ANY" without enumerating, like Nat, Int and STRING
         warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Union(_)
         | warpspec_value::Lazy::Filter(_)
         | warpspec_value::Lazy::FailedFilter(..)
         | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any | Lazy::Interval(..) => Ok(()),
         Lazy::Seq(e) => check_strict_string(e),
         // TLC lists a union or difference to write it, which fails on an infinite side
-        Lazy::Cup(left, right, _) => {
-            let xs = [left, right];
+        union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+            let xs = crate::univ::union_parts(union);
             for x in xs {
                 if x.is_finite_shape() != Some(true) {
                     return Err(eval_error(format!(
@@ -5697,7 +5696,6 @@ fn write_sym(o: &mut String, s: &Lazy, ord: Option<&Printer>, held: &HeldFields)
     };
     match s {
         warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Union(_)
         | warpspec_value::Lazy::Filter(_)
         | warpspec_value::Lazy::FailedFilter(..)
         | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -5733,6 +5731,10 @@ fn write_sym(o: &mut String, s: &Lazy, ord: Option<&Printer>, held: &HeldFields)
             o.push(']');
         }
         Lazy::Product(xs) => join(o, xs, " \\X "),
+        Lazy::Union(sets) => {
+            o.push_str("UNION ");
+            write_tlc(o, sets, ord, held);
+        }
         Lazy::Cup(a, b, _) => join(o, &[a.clone(), b.clone()], " \\cup "),
         Lazy::Held(_, x) => write_tlc(o, x, ord, held),
         Lazy::Diff(a, b) => {

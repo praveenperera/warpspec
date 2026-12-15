@@ -378,7 +378,6 @@ impl Ty {
         if let Value::Lazy(sym) = s {
             return Ok(match &**sym {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -461,9 +460,9 @@ impl Ty {
                 // hold a SUBSET infinite in its integers, which Init's values typed before
                 // such a SUBSET had a type
                 Lazy::Held(_, x) => return Ty::of_set(order, x),
-                Lazy::Cup(left, right, _) => {
-                    let ss = [left, right];
-                    let joined = ss.iter().try_fold(None::<Ty>, |acc, x| {
+                union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    let mut ss = crate::univ::union_parts(union);
+                    let joined = ss.try_fold(None::<Ty>, |acc, x| {
                         let t = Ty::of_set(order, x).ok()?;
                         Some(Some(match acc {
                             None => t,

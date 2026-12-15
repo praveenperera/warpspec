@@ -139,7 +139,6 @@ pub fn apply(c: &Value, p: &Perm) -> Value {
 fn apply_sym(s: &Lazy, p: &Perm) -> Lazy {
     match s {
         warpspec_value::Lazy::Cap(..)
-        | warpspec_value::Lazy::Union(_)
         | warpspec_value::Lazy::Filter(_)
         | warpspec_value::Lazy::FailedFilter(..)
         | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -151,6 +150,7 @@ fn apply_sym(s: &Lazy, p: &Perm) -> Lazy {
             Lazy::RecSet(fs.iter().map(|(n, x)| (n.clone(), apply(x, p))).collect())
         }
         Lazy::Product(xs) => Lazy::Product(xs.iter().map(|x| apply(x, p)).collect()),
+        Lazy::Union(sets) => Lazy::Union(apply(sets, p)),
         Lazy::Cup(a, b, _) => Lazy::cup(apply(a, p), apply(b, p)),
         Lazy::Held(_, x) => {
             let v = apply(x, p);

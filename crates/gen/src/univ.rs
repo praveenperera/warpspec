@@ -98,6 +98,17 @@ fn entries<T>(xs: Vec<T>) -> Items<T> {
         .items(xs)
         .expect("constant list allocation")
 }
+/// Parts of a staged union in the order TLC tests them for membership
+pub(crate) fn union_parts(union: &Lazy) -> impl DoubleEndedIterator<Item = &Value> {
+    // the stager forms a UnionValue only after enumerating the outer set
+    let (pair, many): (_, &[Value]) = match union {
+        Lazy::Cup(a, b, _) => (Some([a, b]), &[]),
+        Lazy::Union(Value::Set(sets)) => (None, sets),
+        _ => unreachable!("expected a staged union"),
+    };
+    pair.into_iter().flatten().chain(many)
+}
+
 pub(crate) trait Staged {
     fn has_field_name(&self, name: &str) -> bool;
     fn check_union_enumeration(&self) -> R<()>;
@@ -260,7 +271,6 @@ impl Staged for Value {
             }
             Value::Lazy(s) => match &**s {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -274,6 +284,7 @@ impl Staged for Value {
                 | Lazy::Any
                 | Lazy::Seq(_)
                 | Lazy::Cup(..)
+                | Lazy::Union(_)
                 | Lazy::Diff(..) => Err(Unfingerprintable::Infinite(self.clone())),
                 // TLC's SubsetValue overflows past 30 elements, as 2^31 is past its integers
                 Lazy::Subset(b) => match b.state_size(tlc_ints, ord)? {
@@ -424,7 +435,7 @@ impl Staged for Value {
             Lazy::Nat | Lazy::Int => true,
             Lazy::RecSet(fs) => fs.iter().all(|(_, x)| x.infinite_in_ints()),
             Lazy::Product(xs) => xs.iter().all(Value::infinite_in_ints),
-            Lazy::Cup(a, b, _) => a.infinite_in_ints() && b.infinite_in_ints(),
+            u @ (Lazy::Cup(..) | Lazy::Union(_)) => union_parts(u).all(Value::infinite_in_ints),
             Lazy::FunSet(d, c) => d.is_finite_shape() == Some(true) && c.infinite_in_ints(),
             Lazy::Held(_, x) => x.infinite_in_ints(),
             _ => self.is_finite_shape() == Some(true),
@@ -437,7 +448,6 @@ impl Staged for Value {
             Value::Set(xs) => !xs.is_empty(),
             Value::Lazy(s) => match &**s {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -453,7 +463,7 @@ impl Staged for Value {
                 Lazy::Product(ss) => ss.iter().all(Value::is_nonempty),
                 Lazy::RecSet(fs) => fs.iter().all(|(_, s)| s.is_nonempty()),
                 Lazy::FunSet(d, c) => d.is_empty_set() || c.is_nonempty(),
-                Lazy::Cup(a, b, _) => a.is_nonempty() || b.is_nonempty(),
+                u @ (Lazy::Cup(..) | Lazy::Union(_)) => union_parts(u).any(Value::is_nonempty),
                 Lazy::Held(_, x) => x.is_nonempty(),
                 Lazy::Perms(_) => true,
                 Lazy::Diff(..) => false,
@@ -532,7 +542,6 @@ impl Staged for Value {
         };
         match &**sym {
             warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Union(_)
             | warpspec_value::Lazy::Filter(_)
             | warpspec_value::Lazy::FailedFilter(..)
             | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -557,8 +566,8 @@ impl Staged for Value {
             .into()),
             // the generator keeps a union described when a side is infinite, which TLC
             // cannot list, or too large for it to list
-            Lazy::Cup(left, right, _) => {
-                let xs = [left, right];
+            union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                let xs = union_parts(union);
                 for x in xs {
                     if !x.finite_in(ord)? {
                         return Err(eval_error(format!(
@@ -650,7 +659,6 @@ impl Staged for Value {
                 .any(|(k, v)| k.holds_unsized_interval() || v.holds_unsized_interval()),
             Value::Lazy(s) => match &**s {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -664,7 +672,9 @@ impl Staged for Value {
                 }
                 Lazy::RecSet(fs) => fs.iter().any(|(_, v)| v.holds_unsized_interval()),
                 Lazy::Product(xs) => xs.iter().any(Value::holds_unsized_interval),
-                Lazy::Cup(a, b, _) => a.holds_unsized_interval() || b.holds_unsized_interval(),
+                u @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    union_parts(u).any(Value::holds_unsized_interval)
+                }
                 Lazy::Held(_, x) => x.holds_unsized_interval(),
             },
         }
@@ -691,7 +701,6 @@ impl Staged for Value {
         };
         match &**sym {
             warpspec_value::Lazy::Cap(..)
-            | warpspec_value::Lazy::Union(_)
             | warpspec_value::Lazy::Filter(_)
             | warpspec_value::Lazy::FailedFilter(..)
             | warpspec_value::Lazy::Unreduced(..) => unreachable!("not constructed during staging"),
@@ -750,7 +759,7 @@ impl Staged for Value {
                 }
                 Ok(false)
             }
-            Lazy::Cup(..) | Lazy::Diff(..) | Lazy::Held(_, _) => Err(format!(
+            Lazy::Cup(..) | Lazy::Union(_) | Lazy::Diff(..) | Lazy::Held(_, _) => Err(format!(
                 "whether {self} is empty, which TLC answers by listing it as it built it"
             )
             .into()),
@@ -937,7 +946,6 @@ impl Staged for Value {
             Value::Lazy(s) => match &**s {
                 // listed one at a time by `members`, in value order
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -984,6 +992,7 @@ impl Staged for Value {
                 | Lazy::Strings
                 | Lazy::Seq(_)
                 | Lazy::Cup(..)
+                | Lazy::Union(_)
                 | Lazy::Diff(..) => Err(format!("cannot enumerate the infinite set {self}").into()),
                 Lazy::Held(_, _) => Err(format!(
                     "listing {self}, which TLC keeps lazy and fails to list past -maxSetSize"
@@ -1194,7 +1203,6 @@ impl Staged for Value {
             Value::Lazy(s) => match &**s {
                 Lazy::Nat => "Nat".into(),
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -1214,6 +1222,7 @@ impl Staged for Value {
                         .join(", ")
                 ),
                 Lazy::Product(xs) => all(xs, " \\X "),
+                Lazy::Union(sets) => format!("UNION {}", sets.brief()),
                 Lazy::Cup(a, b, _) => all(&[a.clone(), b.clone()], " \\cup "),
                 Lazy::Held(_, x) => x.brief(),
                 Lazy::Diff(a, b) => format!("{} \\ {}", a.brief(), b.brief()),
@@ -1231,7 +1240,6 @@ impl Staged for Value {
             Value::Lazy(s) => match &**s {
                 Lazy::Interval(lo, hi) => hi < lo,
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -1240,7 +1248,7 @@ impl Staged for Value {
                 Lazy::Product(ss) => ss.iter().any(Value::is_empty_set),
                 Lazy::RecSet(fs) => fs.iter().any(|(_, x)| x.is_empty_set()),
                 Lazy::FunSet(d, c) => d.is_nonempty() && c.is_empty_set(),
-                Lazy::Cup(a, b, _) => a.is_empty_set() && b.is_empty_set(),
+                u @ (Lazy::Cup(..) | Lazy::Union(_)) => union_parts(u).all(Value::is_empty_set),
                 Lazy::Held(_, x) => x.is_empty_set(),
                 Lazy::Nat
                 | Lazy::Int
@@ -1265,7 +1273,6 @@ impl Staged for Value {
             Value::Lazy(sym) => match &**sym {
                 Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any => Some(false),
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -1336,8 +1343,8 @@ impl Staged for Value {
                         None
                     }
                 }
-                Lazy::Cup(left, right, _) => {
-                    let xs = [left, right];
+                union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    let xs = union_parts(union);
                     let mut all_finite = true;
                     for x in xs {
                         match x.is_finite_shape() {
@@ -1372,7 +1379,6 @@ impl Staged for Value {
             Value::Lazy(sym) => match &**sym {
                 Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any => false,
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -1461,8 +1467,8 @@ impl Staged for Value {
                     }
                     all
                 }
-                Lazy::Cup(left, right, _) => {
-                    let xs = [left, right];
+                union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    let xs = union_parts(union);
                     for x in xs {
                         if !x.finite_in(ord)? {
                             return Ok(false);
@@ -1558,7 +1564,6 @@ impl Staged for Value {
             }
             Value::Lazy(sym) => match &**sym {
                 warpspec_value::Lazy::Cap(..)
-                | warpspec_value::Lazy::Union(_)
                 | warpspec_value::Lazy::Filter(_)
                 | warpspec_value::Lazy::FailedFilter(..)
                 | warpspec_value::Lazy::Unreduced(..) => {
@@ -1744,8 +1749,8 @@ impl Staged for Value {
                     }
                     _ => self.wrong_kind(s),
                 },
-                Lazy::Cup(left, right, _) => {
-                    let ss = [left, right];
+                union @ (Lazy::Cup(..) | Lazy::Union(_)) => {
+                    let ss = union_parts(union);
                     for s in ss {
                         if self.member(s, ord).map_err(demote_module_err)? {
                             return Ok(true);
@@ -1807,8 +1812,8 @@ fn interval_within(lo: i64, hi: i64, s: &Value) -> Option<bool> {
         Lazy::Interval(a, b) => Some(*a <= lo && hi <= *b),
         Lazy::Nat => Some(lo >= 0),
         Lazy::Int | Lazy::Any => Some(true),
-        Lazy::Cup(a, b, _) => [a, b]
-            .first()
+        u @ (Lazy::Cup(..) | Lazy::Union(_)) => union_parts(u)
+            .next()
             .and_then(|p| interval_within(lo, hi, p).filter(|w| *w)),
         _ => None,
     }
@@ -2715,6 +2720,20 @@ pub(crate) fn demote_all_err(fault: Fault) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::{FcnDomain, FcnRepr, Lazy, Staged, TlcOrder, Value, domains_stop, eq_stops};
+
+    #[test]
+    fn lazy_union_keeps_its_membership_and_size_rules() {
+        let order = TlcOrder::default();
+        let nat = order.tracker.describe(Lazy::Nat);
+        let sets = Value::set_entries(vec![nat]);
+        let union = order.tracker.describe(Lazy::Union(sets));
+        assert!(Value::Int(1).member(&union, &order).unwrap());
+        assert!(!Value::Int(-1).member(&union, &order).unwrap());
+        assert!(!union.holds_unsized_interval());
+        assert!(!union.finite().unwrap());
+        assert!(union.tlc_size().unwrap_err().is_tlc_error());
+        assert_eq!(union.brief(), "UNION {Nat}");
+    }
 
     #[test]
     fn replay_preserves_record_printing_and_intern_order() {

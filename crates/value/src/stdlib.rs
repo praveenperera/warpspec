@@ -227,11 +227,8 @@ pub fn cardinality(v: &Value, b: Budget<'_>) -> R<Value> {
             "Attempted to compute cardinality of the value\n{value}"
         )));
     }
-    let n = i32::try_from(crate::tlc_size(v, b).map_err(|f| match f {
-        Fault::Sourced(m) => Fault::eval(m),
-        other => other,
-    })?)
-    .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
+    let n = i32::try_from(crate::tlc_size(v, b)?)
+        .map_err(|_| Fault::eval("Cardinality exceeds TLC's integers"))?;
     Ok(Value::Int(n.into()))
 }
 
