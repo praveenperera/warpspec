@@ -5654,10 +5654,17 @@ fn write_tlc(o: &mut String, v: &Value, ord: Option<&Printer>, held: &HeldFields
 /// or as held (by name) without a `Printer`
 fn record_in_order(
     v: &Value,
-    fs: &[(warpspec_value::Atom, Value)],
+    fs: &warpspec_value::Items<(warpspec_value::Atom, Value)>,
     ord: Option<&Printer>,
     held: &HeldFields,
 ) -> Vec<(String, Value)> {
+    // replay carries the actual field order even when the constructor is no longer known
+    if v.insertion_order().is_some() {
+        return fs
+            .snapshot_iter()
+            .map(|(n, v)| (n.to_string(), v.clone()))
+            .collect();
+    }
     let fields: Vec<_> = fs.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
     let fs = fields.as_slice();
     match ord {

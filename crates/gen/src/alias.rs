@@ -1395,6 +1395,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_keeps_nested_fields_in_trace_order() {
+        let order = crate::stage::TlcOrder::new(["a".into(), "z".into()]);
+        let text = "[z |-> [z |-> 2, a |-> 1], a |-> 0]";
+        let record = parse_value(&order, text, &HashSet::new()).unwrap();
+        assert_eq!(value(&record).to_tla(), text);
+        assert_eq!(crate::const_eval::to_tlc_string(&record), text);
+    }
+
+    #[test]
     fn values_read_back_as_traces_print_them() {
         let none = HashSet::new();
         let cases = [
