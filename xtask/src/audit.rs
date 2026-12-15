@@ -139,6 +139,7 @@ const RULES: &[(&str, &[&str])] = &[
             "assigned",
             "composition",
             "filtered_init",
+            "lazy_filter_errors",
             "multiplicity",
             "primed_split",
             "successor_order",
@@ -174,6 +175,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/gen/src/fp64", &["fingerprint", "lazy_fingerprint"]),
     ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
     ("crates/gen/src/level", &["level_bounds"]),
+    ("crates/gen/src/lib", &["let_effects"]),
     ("crates/gen/src/liveness", &["temporal_shape"]),
     ("crates/gen/src/model", &["fuzztla", "enabled_overflow"]),
     ("crates/gen/src/possible", &["possible_dump"]),
@@ -314,6 +316,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["tlcget_keys", "tlc_module_errors", "assert_error_text"],
     ),
     ("crates/interp/src/cbor", &["cbor"]),
+    ("crates/interp/src/check", &["lazy_filter_errors"]),
     (
         "crates/interp/src/diag",
         &["assert_error_text", "tlc_module_errors"],
@@ -348,6 +351,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["fresh_constants", "startup_scope", "property_setup"],
     ),
     ("crates/interp/src/memory", &["allocation"]),
+    ("crates/interp/src/par", &["lazy_filter_errors"]),
     (
         "crates/interp/src/simulate",
         &["sim_effects", "tlc_seed", "tlcget_modes"],
@@ -432,6 +436,7 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     ("crates/value/src/cbor", &["cbor"]),
     ("crates/value/src/draw", &["shared_draws", "tlc_seed"]),
+    ("crates/value/src/error", &["lazy_filter_errors"]),
     (
         "crates/value/src/kind",
         &["membership_kinds", "runtime_class_sets"],
@@ -749,8 +754,13 @@ mod tests {
             ("crates/tableau/src/product.rs", "liveness_atoms"),
             ("crates/gen/src/compile.rs", "let_effects"),
             ("crates/gen/src/const_eval.rs", "lazy_filter_errors"),
+            ("crates/gen/src/lib.rs", "let_effects"),
+            ("crates/gen/src/act/listing.rs", "lazy_filter_errors"),
             ("crates/interp/src/action.rs", "let_effects"),
+            ("crates/interp/src/check.rs", "lazy_filter_errors"),
             ("crates/interp/src/eval.rs", "let_effects"),
+            ("crates/interp/src/par.rs", "lazy_filter_errors"),
+            ("crates/value/src/error.rs", "lazy_filter_errors"),
             ("src/effects.rs", "let_effects"),
             ("src/effects.rs", "runtime_effects"),
             ("src/outcome.rs", "stop_totals"),
@@ -792,10 +802,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("no file for {prefix}"));
             let relative = format!("{prefix}{}", &example[stem.len()..]);
             let selected = inventory.select([Change::Deleted(&relative)]).unwrap();
-            let is_source = prefix.starts_with("src/")
+            let is_source = (prefix.starts_with("src/")
                 || prefix.starts_with("crates/")
                 || prefix == "Cargo."
-                || prefix == "build.rs";
+                || prefix == "build.rs")
+                && !prefix.contains("/tests/")
+                && !prefix.contains("/fixtures/");
             for &name in names {
                 assert!(selected.contains(name), "{prefix} did not select {name}");
                 reached.insert(name);
