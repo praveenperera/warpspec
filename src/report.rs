@@ -380,9 +380,6 @@ impl Draft {
         match reported.as_ref() {
             Verdict::Stopped(stop) => {
                 self.discard_formatted_trace();
-                if stop.kind == crate::outcome::StopKind::Unsettled {
-                    self.stopped_bfs = None;
-                }
                 if stop.kind != crate::outcome::StopKind::Capacity {
                     self.prints.truncate(self.startup_prints);
                 }
@@ -414,6 +411,7 @@ impl Draft {
         self.rebuild = None;
         self.trace_dumps.clear();
         self.stopped_dfid = None;
+        // replay can place the stop even when a runtime effect leaves the verdict unsettled
         if self
             .stopped_bfs
             .as_ref()
