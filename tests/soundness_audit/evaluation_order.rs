@@ -482,7 +482,6 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     opaque_diagnostics, normalized_members;
-    function => (r"Len([y \in UNION {Nat} |-> y])", 1),
     nested_function => (r"SubSeq(<<[y \in {1, TRUE} |-> y]>>, 2, 2)", 1),
     filter => (r"Len({y \in UNION {Nat} : y = 1})", 1),
     nested_filter => (r"SubSeq(<<{y \in {1, TRUE} : y = 1}>>, 2, 2)", 1),
@@ -530,9 +529,10 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     deferred_diagnostics, deferred_argument;
+    function => (r"Len([y \in UNION {Nat} |-> y])", &["jit", "rustc"]),
     subset => ("SubSeq(<<SUBSET {1, TRUE}>>, 2, 2)", &["interp"]),
     product => (r"SubSeq(<<{1, TRUE} \X {1}>>, 2, 2)", &["interp"]),
-    cup => (r"SubSeq(<<Nat \cup {1, TRUE}>>, 2, 2)", &["interp"]),
+    cup => (r"SubSeq(<<Nat \cup {1, TRUE}>>, 2, 2)", &[]),
     functions => ("SubSeq(<<[{1, TRUE} -> {1}]>>, 2, 2)", &["interp"]),
     records => ("SubSeq(<<[a : {1, TRUE}]>>, 2, 2)", &["interp"]),
     permutations => ("IF x = 0 THEN IsFiniteSet(Permutations(SUBSET {1, TRUE})) ELSE FALSE", &["interp"]),

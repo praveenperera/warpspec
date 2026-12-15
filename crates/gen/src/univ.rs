@@ -532,7 +532,15 @@ impl Staged for Value {
             ))
         };
         let sym = match self {
-            Value::Set(xs) => return Ok(xs.len() as u64),
+            Value::Set(xs) => {
+                // TLC normalizes a listed set even when a caller only asks for its size
+                if crate::stage::sort_stops(xs, ord.unwrap_or(&TlcOrder::default())) {
+                    return Err(eval_error(
+                        "Cardinality of a set with incomparable elements".into(),
+                    ));
+                }
+                return Ok(i32::try_from(xs.len()).map_err(|_| over())? as u64);
+            }
             Value::Lazy(sym) => sym,
             _ => {
                 return Err(eval_error(format!(
