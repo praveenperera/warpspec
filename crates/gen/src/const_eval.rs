@@ -1299,6 +1299,7 @@ impl Builtins {
                 | Sym::FuncSet(..)
                 | Sym::RecSet(_)
                 | Sym::Cup(_)
+                | Sym::Union(_)
                 | Sym::Diff(..)
                 | Sym::Unlisted(_)
                 | Sym::Perms(_) => match v.count() {
@@ -4373,6 +4374,12 @@ impl Builtins {
         if s.tlc_enumerable_class() != crate::cv::TlcEnumerableClass::Enumerable
             || !s.finite_in(Some(&self.order))?
         {
+            // Randomization formats the rejected value before throwing EvalException.
+            // UnionValue.toString propagates enumeration failures even in diagnostics
+            let value = s.to_value(&Interner::default(), Budget::OUTSIDE_EVAL)?;
+            if warpspec_value::holds_unlisted_union(&value) {
+                return Err(crate::cv::eval_error(format!("Attempted to enumerate {s}")));
+            }
             return Err(eval_error(format!(
                 "{op} of {s}, which is not a finite enumerable set"
             )));
@@ -4383,6 +4390,7 @@ impl Builtins {
     /// The members of finite set `s`, which the Java normalizes before it draws, so a set
     /// whose members TLC cannot compare fails even when nothing is drawn
     fn normalized_members(&self, s: &CV, op: &str) -> R<Vec<CV>> {
+        s.check_union_enumeration()?;
         let xs = s.elems()?;
         if crate::stage::sort_stops(&xs, &self.order) {
             return Err(crate::cv::eval_error(format!(
@@ -5337,6 +5345,7 @@ pub fn connected_components(g: &CV) -> R<CV> {
 /// `LISTED_PERMUTATIONS` elements and held as `Permutations(s)` past that, so membership and
 /// `Cardinality` need no listing
 pub fn permutations(s: &CV) -> R<CV> {
+    s.check_union_enumeration()?;
     if s.tlc_enumerable_class() == crate::cv::TlcEnumerableClass::NonEnumerable {
         return Err(eval_error("Permutations expects a finite set".into()));
     }
@@ -5453,7 +5462,7 @@ fn check_strict_string(v: &CV) -> R<()> {
         Sym::Nat | Sym::Int | Sym::Str | Sym::Any | Sym::Interval(..) => Ok(()),
         Sym::Seq(e) => check_strict_string(e),
         // TLC lists a union or difference to write it, which fails on an infinite side
-        Sym::Cup(xs) => {
+        Sym::Cup(xs) | Sym::Union(xs) => {
             for x in xs {
                 if x.is_finite_shape() != Some(true) {
                     return Err(eval_error(format!(
@@ -5805,6 +5814,11 @@ fn write_sym(o: &mut String, s: &Sym, ord: Option<&Printer>, held: &HeldFields) 
         }
         Sym::Product(xs) => join(o, xs, " \\X "),
         Sym::Cup(xs) => join(o, xs, " \\cup "),
+        Sym::Union(xs) => {
+            o.push_str("UNION {");
+            join(o, xs, ", ");
+            o.push('}');
+        }
         Sym::Unlisted(x) => write_tlc(o, x, ord, held),
         Sym::Diff(a, b) => {
             write_tlc(o, a, ord, held);

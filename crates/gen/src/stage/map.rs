@@ -2301,7 +2301,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 acc
             }
             // TLC tests the parts in order up to the first that holds the map
-            Sym::Cup(ss) => self.demote_module(cx, |cx| {
+            Sym::Cup(ss) | Sym::Union(ss) => self.demote_module(cx, |cx| {
                 let mut acc = V::C(CV::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;

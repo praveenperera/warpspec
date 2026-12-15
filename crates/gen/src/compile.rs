@@ -758,7 +758,7 @@ fn compile_staged(
                         found = Some(t);
                     }
                     Err(m)
-                        if matches!(&s, CV::Sym(x) if matches!(**x, cv::Sym::Cup(_) | cv::Sym::Diff(..) | cv::Sym::Any))
+                        if matches!(&s, CV::Sym(x) if matches!(**x, cv::Sym::Cup(_) | cv::Sym::Union(_) | cv::Sym::Diff(..) | cv::Sym::Any))
                             || m.message().contains("has no encoding of its own") =>
                     {
                         notes.push(format!("{v}: the invariant's set has no encoding ({m})"));

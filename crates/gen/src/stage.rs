@@ -6472,7 +6472,9 @@ fn set_empty(c: &CV, ord: &TlcOrder) -> R<bool> {
                 return Err(eval_error("Shouldn't call isEmpty() on value ANY".into()));
             }
             // TLC lists these to find
-            Sym::Cup(_) | Sym::Diff(..) | Sym::Perms(_) | Sym::Unlisted(_) => c.elems()?.is_empty(),
+            Sym::Cup(_) | Sym::Union(_) | Sym::Diff(..) | Sym::Perms(_) | Sym::Unlisted(_) => {
+                c.elems()?.is_empty()
+            }
         },
         _ => return Err(format!("{c} is not a set").into()),
     })
@@ -13420,11 +13422,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             };
             return Err(SetBuild::unknown("UNION", &what).into());
         }
-        let mut acc = CV::Set(vec![]);
-        for m in members {
-            acc = CV::cup_described(acc, m)?;
-        }
-        Ok(acc)
+        Ok(CV::Sym(Box::new(Sym::Union(members))))
     }
 
     /// Error raised when a lazy `SetX::Union(s)` is inspected (finiteness, membership, sizing
@@ -13442,12 +13440,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn union_of(&self, cx: &mut Cx, v: V, build: SetBuild) -> R<V> {
         match v {
             V::H(h) => Ok(V::H(self.h_call(cx, ArenaFn::BigUnion, &h))),
-            // a member that is infinite keeps the union described; reuse set_op so
-            // cross-kind comparisons, Sym::Interval and max_set_size are enforced where TLC
-            // lists the union, on the members it holds so far, as it adds each one it lacks
+            // UnionValue.union lists a set of SetEnumValues eagerly. Folding an unlisted
+            // member into {} with binary cup would discard the UnionValue wrapper
             V::C(c) => {
                 let members = c.elems()?;
-                if sort_stops(&members, &self.order) {
+                if sort_stops(&members, &self.order)
+                    && union_outer_stops(&members, &self.order) != Stops::Never
+                {
                     if build == SetBuild::Lazy {
                         return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(members))))));
                     }
@@ -13457,10 +13456,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         );
                     }
                 }
-                if build != SetBuild::Listed
-                    && let Ok(lists) = members.iter().map(CV::elems).collect::<R<Vec<_>>>()
-                {
-                    return self.union_unlisted(members, lists, build).map(V::C);
+                if build != SetBuild::Listed {
+                    if let Ok(lists) = members.iter().map(CV::elems).collect::<R<Vec<_>>>() {
+                        return self.union_unlisted(members, lists, build).map(V::C);
+                    }
+                    if members.iter().all(|m| matches!(m, CV::Sym(_) | CV::Set(_))) {
+                        return Ok(V::C(CV::Sym(Box::new(Sym::Union(members)))));
+                    }
                 }
                 let mut acc = V::C(CV::Set(vec![]));
                 for s in members {
@@ -13476,16 +13478,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         _ => None,
                     })
                     .collect::<Option<Vec<CV>>>()
-                    && sort_stops(&cs, &self.order)
                 {
-                    if build == SetBuild::Lazy {
-                        return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(cs))))));
-                    }
-                    if build == SetBuild::Unknown {
-                        return Err(
-                            SetBuild::unknown("UNION", "over members of mixed kinds").into()
-                        );
-                    }
+                    return self.union_of(cx, V::C(CV::set(cs)), build);
                 }
                 let mut acc = V::C(CV::Set(vec![]));
                 for x in xs {
@@ -13677,7 +13671,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             },
             // TLC tests the sets in order up to the first that holds x, wrapping inner
             // exceptions in FingerprintException (exit 75)
-            Sym::Cup(ss) => self.demote_module(cx, |cx| {
+            Sym::Cup(ss) | Sym::Union(ss) => self.demote_module(cx, |cx| {
                 let mut acc = C(CV::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;
@@ -14460,7 +14454,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }))
             }
             CV::Sym(s) => match &**s {
-                Sym::Product(xs) | Sym::Cup(xs) => xs.iter().any(Self::unnormalizable),
+                Sym::Product(xs) | Sym::Cup(xs) | Sym::Union(xs) => {
+                    xs.iter().any(Self::unnormalizable)
+                }
                 Sym::FuncSet(a, b) | Sym::Diff(a, b) => {
                     Self::unnormalizable(a) || Self::unnormalizable(b)
                 }
@@ -20851,6 +20847,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     BagCheck::Set | BagCheck::Union => {
                         let set = &values[0];
+                        if let V::C(c) = set {
+                            c.check_union_enumeration()?;
+                        }
                         match tlc_enumerable_class(set) {
                             TlcEnumerableClass::NonEnumerable => {
                                 return Err(crate::cv::module_error(format!(

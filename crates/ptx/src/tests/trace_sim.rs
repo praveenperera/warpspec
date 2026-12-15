@@ -484,7 +484,12 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
     let m = model("cardinality_fault");
     let it = Interp::new(&m).unwrap();
     let p = ptx(&m);
-    for (x, kind) in [(0, FaultKind::ModuleError), (1, FaultKind::EvalError)] {
+    for (x, kind) in [
+        (0, FaultKind::ModuleError),
+        (1, FaultKind::EvalError),
+        (2, FaultKind::EvalError),
+        (3, FaultKind::EvalError),
+    ] {
         let s = [x];
         let got = ptx_traced(&p, m.meta.words, 1, &s).unwrap();
         assert_eq!(got, interp_traced(&m, &it, &s).unwrap());

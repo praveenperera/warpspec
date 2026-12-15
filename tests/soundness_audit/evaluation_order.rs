@@ -218,7 +218,15 @@ CHECK_DEADLOCK FALSE
     }
 }
 
-fn later_successor((expr, exit): (&str, i32)) {
+fn later_successor(case: (&str, i32)) {
+    module_failure(case, case.0 == "Cardinality(Nat)");
+}
+
+fn union_failure(case: (&str, i32)) {
+    module_failure(case, true);
+}
+
+fn module_failure((expr, exit): (&str, i32), direct: bool) {
     let tla = format!(
         r"---- MODULE M ----
 EXTENDS TLC, Integers, Sequences, FiniteSets, Bags, TLCExt, Randomization
@@ -240,20 +248,22 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
         assert_eq!(trace(v), json!([{"x":"0"},{"x":"1"}]));
     };
     breadth_first(&tla, cfg, &[], verify);
-    if expr == "Cardinality(Nat)" {
+    if direct {
         // without the invariant error the second action fails during the original search
         breadth_first(
             &tla,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
             &[],
             |v, code| {
-                assert_eq!(code, Some(255), "{v}");
+                assert_eq!(code, Some(exit), "{expr}: {v}");
                 assert_eq!(v["result"], "error");
                 assert_eq!(v["error"]["kind"], "next_evaluation");
                 assert_eq!(interrupted(v), [2, 2, 2, 1]);
                 assert_eq!(trace(v), json!([{"x":"0"}]));
             },
         );
+    }
+    if matches!(expr, "Cardinality(Nat)" | "Cardinality(UNION {Nat})") {
         let dir = tempfile::tempdir().unwrap();
         let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
         for backend in ["jit", "rustc"] {
@@ -263,6 +273,24 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
             }
         }
     }
+}
+
+crate::support::case_tests! {
+    union_module_errors, union_failure;
+    naturals => ("Cardinality(UNION {Nat})", 75),
+    integers => ("Cardinality(UNION {Int})", 75),
+    sequences => ("Cardinality(UNION {Seq({1})})", 75),
+    named => ("Cardinality(LET S == UNION {Nat} IN S)", 75),
+    permutations => ("Permutations(UNION {Nat})", 75),
+    set_to_bag => ("SetToBag(UNION {Nat})", 75),
+    bag_union => ("BagUnion(UNION {Nat})", 75),
+    sample => ("RandomSubset(1, UNION {Nat})", 75),
+    sample_subsets => ("RandomSetOfSubsets(1, 1, UNION {Nat})", 75),
+    finite_non_enumerable => ("Cardinality(UNION {Seq({})})", 75),
+    repeated_operand => (r"Cardinality(Nat \cup Nat)", 75),
+    empty_operand => (r"Cardinality({} \cup Nat)", 255),
+    sample_binary => (r"RandomSubset(1, Nat \cup Nat)", 255),
+    sample_nested => (r"RandomSubset(1, (UNION {Nat}) \cup {1})", 75),
 }
 
 crate::support::case_tests! {

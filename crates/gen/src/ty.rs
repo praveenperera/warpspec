@@ -457,7 +457,7 @@ impl Ty {
                 // hold a SUBSET infinite in its integers, which Init's values typed before
                 // such a SUBSET had a type
                 Sym::Unlisted(x) => return Ty::of_set(x),
-                Sym::Cup(ss) => {
+                Sym::Cup(ss) | Sym::Union(ss) => {
                     let joined = ss.iter().try_fold(None::<Ty>, |acc, x| {
                         let t = Ty::of_set(x).ok()?;
                         Some(Some(match acc {

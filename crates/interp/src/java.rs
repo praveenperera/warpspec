@@ -2656,6 +2656,10 @@ impl<'p> Machine<'p> {
     /// Randomization requires a finite EnumerableValue before it attempts a draw
     fn random_domain(&self, s: &Value) -> R<()> {
         if !warpspec_value::tlc_enumerable(s) || !crate::value::finite_val(s, self.budget())? {
+            // building the module error formats its argument, which forces a UnionValue
+            if crate::value::holds_unlisted_union(s) {
+                return Err(Fault::eval(format!("Attempted to enumerate {s}")));
+            }
             return Err(Fault::module(format!(
                 "Expected a finite enumerable set, got {s}"
             )));
