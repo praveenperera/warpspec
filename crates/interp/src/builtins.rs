@@ -505,7 +505,10 @@ impl<'p> Machine<'p> {
                     BagCheck::Set | BagCheck::Union => {
                         let set = &values[0];
                         if !tlc_enumerable(set) {
-                            return Err(Fault::module("Expected a finite enumerable set"));
+                            return Err(Fault::module_argument(
+                                set,
+                                "Expected a finite enumerable set",
+                            ));
                         }
                         let members = set.normalized_members(self.budget())?;
                         if check == BagCheck::Union {
@@ -773,9 +776,10 @@ impl<'p> Machine<'p> {
                     }
                     count(value::tlc_size(&v, self.budget())?, "Cardinality")
                 }
-                v => Err(Fault::module(format!(
-                    "Attempted to compute the cardinality of the value {v}"
-                ))),
+                v => Err(Fault::module_argument(
+                    &v,
+                    format!("Attempted to compute the cardinality of the value {v}"),
+                )),
             },
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
@@ -1008,7 +1012,10 @@ impl<'p> Machine<'p> {
             Bi::Permutations => {
                 let set = ev(0)?;
                 if !tlc_enumerable(&set) {
-                    return Err(Fault::module("Permutations expects a finite set"));
+                    return Err(Fault::module_argument(
+                        &set,
+                        "Permutations expects a finite set",
+                    ));
                 }
                 let s = set.normalized_members(self.budget())?;
                 let n = s.len();

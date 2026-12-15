@@ -2681,18 +2681,22 @@ fn tlc_product_size<'a>(
 impl CV {
     /// Whether formatting this argument forces a UnionValue to enumerate
     pub(crate) fn holds_unlisted_union(&self) -> R<bool> {
-        let value = self.to_value(
+        Ok(warpspec_value::holds_unlisted_union(
+            &self.diagnostic_value()?,
+        ))
+    }
+
+    fn diagnostic_value(&self) -> R<warpspec_value::Value> {
+        self.to_value(
             &warpspec_sema::Interner::default(),
             warpspec_value::Budget::OUTSIDE_EVAL,
-        )?;
-        Ok(warpspec_value::holds_unlisted_union(&value))
+        )
     }
 
     /// Classify a module error whose diagnostic formats this argument
     pub(crate) fn argument_error(&self, message: String) -> Fault {
-        match self.holds_unlisted_union() {
-            Ok(true) => eval_error(format!("Attempted to enumerate {self}")),
-            Ok(false) => module_error(message),
+        match self.diagnostic_value() {
+            Ok(value) => Fault::module_argument(&value, message),
             Err(e) => e,
         }
     }

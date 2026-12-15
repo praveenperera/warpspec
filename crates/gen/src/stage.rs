@@ -20908,41 +20908,131 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
-    /// Resolve failures in the diagnostic before emitting the module's error
-    fn argument_error_kind(&self, v: &V) -> R<Kind> {
-        let forced = self.formats_union(v)?;
-        Ok(Kind::Error(if forced {
-            Raise::Core
-        } else {
-            Raise::Module
-        }))
+    /// A rejected argument is formatted before Java throws the module exception.
+    /// Only the selected value can cause a core error during formatting
+    fn check_argument(&self, cx: &mut Cx, valid: V, arg: &V) -> R<()> {
+        if matches!(valid, V::C(CV::Bool(true))) {
+            return Ok(());
+        }
+        let forced = self.formats_union(cx, arg)?;
+        let safe = self.not(cx, forced.clone())?;
+        let formatted = self.or(cx, valid.clone(), safe)?;
+        let module = self.or(cx, valid, forced)?;
+        self.check(cx, bv(&formatted)?, Kind::Error(Raise::Core));
+        self.check(cx, bv(&module)?, Kind::Error(Raise::Module));
+        Ok(())
     }
 
-    fn formats_union(&self, v: &V) -> R<bool> {
-        if let Some(c) = self.const_cv(v) {
-            return c.holds_unlisted_union();
+    /// Whether printing this runtime value forces enumeration of a deferred union
+    fn formats_union(&self, cx: &mut Cx, v: &V) -> R<V> {
+        let boolean = |b| V::C(CV::Bool(b));
+        let mut parts = Vec::new();
+        match v {
+            V::C(c) => return Ok(boolean(c.holds_unlisted_union()?)),
+            V::I(_) | V::B(_) => return Ok(boolean(false)),
+            V::E(u, index) => {
+                for (i, c) in u.list.iter().enumerate() {
+                    if c.holds_unlisted_union()? {
+                        parts.push(V::B(Root::from(index).binary(BinOp::Eq, Root::from(&i))));
+                    }
+                }
+            }
+            V::Set(u, words) => {
+                for (i, c) in u.list.iter().enumerate() {
+                    if c.holds_unlisted_union()? {
+                        parts.push(self.dom_bit(cx, words, i));
+                    }
+                }
+            }
+            V::Tup(xs) | V::Elems(xs) => {
+                for x in xs {
+                    parts.push(self.formats_union(cx, x)?);
+                }
+            }
+            V::Rec(fields) => {
+                for (_, x) in fields {
+                    parts.push(self.formats_union(cx, x)?);
+                }
+            }
+            V::Fun(entries) => {
+                for (k, x) in entries {
+                    if k.holds_unlisted_union()? {
+                        return Ok(boolean(true));
+                    }
+                    parts.push(self.formats_union(cx, x)?);
+                }
+            }
+            V::Map {
+                keys, dom, vals, ..
+            } => {
+                for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
+                    let held = if k.holds_unlisted_union()? {
+                        boolean(true)
+                    } else {
+                        self.formats_union(cx, x)?
+                    };
+                    let present = self.dom_bit(cx, dom, i);
+                    parts.push(self.and(cx, present, held)?);
+                }
+            }
+            V::Var(u, index, fields) => {
+                let shape = V::E(u.clone(), index.clone());
+                for (name, x) in fields {
+                    let held = self.formats_union(cx, x)?;
+                    if !matches!(held, V::C(CV::Bool(false))) {
+                        let present = self.has_field(cx, &shape, name)?;
+                        parts.push(self.and(cx, present, held)?);
+                    }
+                }
+            }
+            V::RtFun(_, entries) => {
+                for (key, present, value) in entries {
+                    let k = self.formats_union(cx, key)?;
+                    let x = self.formats_union(cx, value)?;
+                    let held = self.or(cx, k, x)?;
+                    parts.push(self.and(cx, present.clone(), held)?);
+                }
+            }
+            V::X(sx) => match &**sx {
+                SetX::Union(_) => return Ok(boolean(true)),
+                SetX::Tagged { set, .. } => return self.formats_union(cx, set),
+                SetX::Guarded(entries) => {
+                    for (x, present) in entries {
+                        let held = self.formats_union(cx, x)?;
+                        parts.push(self.and(cx, present.clone(), held)?);
+                    }
+                }
+                _ => {
+                    let c = self
+                        .const_cv(v)
+                        .ok_or("formatting a deferred runtime set")?;
+                    return Ok(boolean(c.holds_unlisted_union()?));
+                }
+            },
+            V::Sparse(..) => {
+                for (x, present) in self.sp_members(cx, v)? {
+                    let held = self.formats_union(cx, &x)?;
+                    parts.push(self.and(cx, present, held)?);
+                }
+            }
+            V::Seq(t, code, _) => {
+                let Ty::Seq { cap, .. } = &**t else {
+                    unreachable!()
+                };
+                let len = self.seq_len(cx, t, code);
+                for k in 1..=cap.ok_or("formatting an unbounded sequence")? {
+                    let i = V::C(CV::Int(k as i64));
+                    let x = self.seq_at(cx, t, code, &i)?;
+                    let held = self.formats_union(cx, &x)?;
+                    let present = self.arith(cx, "<=", i, len.clone())?;
+                    parts.push(self.and(cx, present, held)?);
+                }
+            }
+            V::H(_) => {
+                return Err("formatting an argument with unknown symbolic members".into());
+            }
         }
-        // a runtime field does not hide a union in a different field
-        if let Some(entries) = graph(v) {
-            for (k, x) in entries {
-                if k.holds_unlisted_union()? || self.formats_union(&x)? {
-                    return Ok(true);
-                }
-            }
-        } else if let V::Elems(xs) = v {
-            for x in xs {
-                if self.formats_union(x)? {
-                    return Ok(true);
-                }
-            }
-        } else if let V::Map { keys, vals, .. } = v {
-            for (k, x) in keys.list.iter().zip(vals) {
-                if k.holds_unlisted_union()? || self.formats_union(x)? {
-                    return Err("formatting a union under a conditional bag key".into());
-                }
-            }
-        }
-        Ok(false)
+        self.any(cx, parts)
     }
 
     /// Bags.BagCardinality checks each count immediately before adding it.
@@ -20952,7 +21042,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Ok(None);
         };
         if !ordered {
-            if entries.len() > 2 && self.formats_union(bag)? {
+            if entries.len() > 2 && !matches!(self.formats_union(cx, bag)?, V::C(CV::Bool(false))) {
                 return Err("BagCardinality with unknown order of overflow and formatting".into());
             }
             return Ok(None);
@@ -20964,7 +21054,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Some(Top::Int) => {
                     let valid = self.arith(cx, ">", count.clone(), zero.clone())?;
                     if !matches!(valid, V::C(CV::Bool(true))) {
-                        self.check(cx, bv(&valid)?, self.argument_error_kind(bag)?);
+                        self.check_argument(cx, valid.clone(), bag)?;
                         if matches!(valid, V::C(CV::Bool(false))) {
                             return Ok(Some(zero));
                         }
@@ -20972,7 +21062,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     total = self.arith(cx, "+", total, count)?;
                 }
                 Some(_) => {
-                    self.check(cx, false.into(), self.argument_error_kind(bag)?);
+                    self.check_argument(cx, V::C(CV::Bool(false)), bag)?;
                     return Ok(Some(zero));
                 }
                 None => return Err("BagCardinality with an unknown count type".into()),
@@ -20987,7 +21077,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         for bag in bags {
             let Some(g) = graph(bag) else {
                 if top(bag).is_some_and(|t| t != Top::Fcn) {
-                    self.check(cx, false.into(), self.argument_error_kind(bag)?);
+                    self.check_argument(cx, V::C(CV::Bool(false)), bag)?;
                     return Ok(V::C(CV::Tup(vec![])));
                 }
                 return Err("combining bags with unknown domains".into());
@@ -21032,7 +21122,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // TLC can copy a symbolic count and fail only when fingerprinting the
         // successor. Materializing it here would lose that generated state
         for (_, count) in &entries {
-            if self.formats_union(count)? {
+            if !matches!(self.formats_union(cx, count)?, V::C(CV::Bool(false))) {
                 return Err("copying a nonenumerable union as a bag count".into());
             }
         }
@@ -21088,10 +21178,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     None => return Err("bag lookup of an unknown value class".into()),
                 }
                 let count = self.ev(cx, &scope, body)?;
-                return match self.int_of(cx, count)? {
+                let (count, failed) = self.errors_apart(cx, |cx| self.int_of(cx, count))?;
+                let valid = self.not(cx, failed)?;
+                self.check_argument(cx, valid, &values[1])?;
+                return match count {
                     n @ (V::C(CV::Int(_)) | V::I(_)) => Ok(n),
                     _ => {
-                        self.check(cx, false.into(), Kind::Error(Raise::Module));
+                        self.check_argument(cx, V::C(CV::Bool(false)), &values[1])?;
                         Ok(V::C(CV::Int(0)))
                     }
                 };
@@ -21127,7 +21220,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             match top(value) {
                                 Some(Top::Fcn) => {}
                                 Some(_) => {
-                                    self.check(cx, false.into(), self.argument_error_kind(value)?);
+                                    self.check_argument(cx, V::C(CV::Bool(false)), value)?;
                                     return Ok(V::C(CV::Bool(false)));
                                 }
                                 None => {
@@ -21151,9 +21244,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                         match tlc_enumerable_class(set) {
                             TlcEnumerableClass::NonEnumerable => {
-                                return Err(crate::cv::module_error(format!(
-                                    "{name} expects a finite enumerable set"
-                                )));
+                                self.check_argument(cx, V::C(CV::Bool(false)), set)?;
+                                return Ok(V::C(CV::Tup(vec![])));
                             }
                             TlcEnumerableClass::Unknown if let V::H(h) = set => {
                                 self.h_call_raising(cx, ArenaFn::Card, h, Raise::Module);
@@ -21235,13 +21327,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Ok(total);
                     }
                     let valid = self.is_a_bag(cx, value.value())?;
-                    // BagCardinality formats its operand, BagCup does not
-                    let kind = if bags.len() == 1 && !matches!(valid, V::C(CV::Bool(true))) {
-                        self.argument_error_kind(value.value())?
+                    // BagCup converts to a function first. A null conversion
+                    // fails before it can format a diagnostic for a bad count
+                    if bags.len() == 1 || top(value.value()) == Some(Top::Fcn) {
+                        self.check_argument(cx, valid.clone(), value.value())?;
+                    } else if top(value.value()).is_none() {
+                        return Err("bag sum with unknown function conversion".into());
                     } else {
-                        Kind::Error(Raise::Module)
-                    };
-                    self.check(cx, bv(&valid)?, kind);
+                        self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
+                    }
                     if matches!(valid, V::C(CV::Bool(false))) {
                         return Ok(V::C(if bags.len() == 1 {
                             CV::Int(0)
@@ -21925,9 +22019,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ("Cardinality", [s]) => {
                 match tlc_enumerable_class(s) {
                     TlcEnumerableClass::NonEnumerable => {
-                        return Err(crate::cv::module_error(
-                            "Attempted to compute the cardinality of a non-enumerable value".into(),
-                        ));
+                        self.check_argument(cx, V::C(CV::Bool(false)), s)?;
+                        return Ok(V::C(CV::Int(0)));
                     }
                     TlcEnumerableClass::Enumerable => {}
                     // the arena checks the stored value's tag at runtime
@@ -21954,6 +22047,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ("IsFiniteSet", [x]) => Ok(V::C(CV::Bool(self.is_finite_v(x)?))),
             // TLC's Permutations(S): every bijection on a constant set, as functions;
             // Permutations({}) holds one listed-domain FcnRcdValue, not TupleValue <<>>
+            ("Permutations", [s])
+                if tlc_enumerable_class(s) == TlcEnumerableClass::NonEnumerable =>
+            {
+                self.check_argument(cx, V::C(CV::Bool(false)), s)?;
+                return Ok(V::C(CV::Set(vec![])));
+            }
             ("Permutations", [s]) if let Some(c) = self.const_cv(s) => {
                 let p = crate::const_eval::permutations(&c)?;
                 if matches!(

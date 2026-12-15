@@ -56,6 +56,10 @@ A bare `INSTANCE` keeps the Java overrides of the top-level module that defines 
 
 `BagCardinality` checks each count before adding it. If the order is unknown and can change which error occurs first, warpspec stops with exit 1. It also stops if copying a count would force an infinite union before TLC counts the successor.
 
+When TLC reports a bad count, it prints the whole bag. If that operation must enumerate an infinite union, successor evaluation exits 75. A failed conversion to a function in `BagIn`, `CopiesIn` or `(+)` exits 255 before TLC prints the bag.
+
+For membership in a set of sets, TLC can find a match before it compares an invalid member. If the compiled search cannot establish the comparison order, it stops with exit 1 and gives no verdict.
+
 The bag operators `\sqsubseteq` and `\ominus` subtract counts as signed 32-bit integers with wraparound. A missing key on the right contributes zero. The subset test is true if no difference is positive.
 
 `Cardinality` and `SetToBag` exit 75 if TLC cannot compare two members of the selected set, including members of nested sets. An error that displays an invalid argument can also exit 75 if TLC must enumerate an infinite union to display it.

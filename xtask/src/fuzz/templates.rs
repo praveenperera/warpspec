@@ -810,6 +810,17 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         )),
         op @ 12..=15 if class == KeyClass::Int => {
             let (feature, expr) = match op {
+                12 if keys.len() == 3 && v == 2 => (
+                    "guarded_membership",
+                    r"IF {1} \in (IF n = 0 THEN {{1}, {n, TRUE}} ELSE {{1}}) THEN 1 ELSE 0",
+                ),
+                13 if keys.len() == 3 && v == 2 => {
+                    ("bad_bag_count", "CopiesIn(1, <<FALSE, UNION {Nat}>>)")
+                }
+                15 if keys.len() == 3 && v == 2 => (
+                    "selected_bag_diagnostic",
+                    "BagCardinality(IF n = 0 THEN UNION {Nat} ELSE (1 :> 1))",
+                ),
                 12 if v == 1 => (
                     "bag_subset_missing",
                     r"IF (1 :> 0) \sqsubseteq EmptyBag THEN 1 ELSE 0",
@@ -2814,7 +2825,9 @@ mod tests {
     #[test]
     fn each_template_reaches_its_bug_class() {
         let features = |t: Template| -> BTreeSet<&'static str> {
-            (0..200)
+            // the override cases also split on the key class, domain size and value range
+            let seeds = if t == Template::Override { 512 } else { 200 };
+            (0..seeds)
                 .flat_map(|s| t.generate(s).unwrap().features)
                 .collect()
         };
@@ -2857,6 +2870,9 @@ mod tests {
             "bag_image_order",
             "nested_cardinality",
             "bag_diagnostic",
+            "guarded_membership",
+            "bad_bag_count",
+            "selected_bag_diagnostic",
             "selected_cardinality",
             "selected_bag",
         ] {

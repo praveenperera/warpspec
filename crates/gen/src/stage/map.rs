@@ -2823,20 +2823,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     (Some(Top::Set), Some(Top::Set)) => {
                         // comparing even unequal sizes normalizes both sets. A lone
                         // member, or a member of the other arm, is never compared
-                        self.test_reached(cx, &both, |cx| {
-                            self.check_set_sort(cx, a)?;
-                            self.check_set_sort(cx, b)?;
-                            let pair = V::Elems(vec![a.clone(), b.clone()]);
-                            let stop = self.sort_stop(cx, &pair)?;
-                            let ok = self.not(cx, stop)?;
-                            let kind = if sorted {
-                                Kind::Error(crate::stage::Raise::Core)
-                            } else {
-                                overflow(Why::Form, "comparison", "values it orders")
-                            };
-                            self.check(cx, bv(&ok)?, kind);
-                            Ok(ok)
+                        let (stop, inner) = self.errors_apart(cx, |cx| {
+                            self.test_reached(cx, &both, |cx| {
+                                self.check_set_sort(cx, a)?;
+                                self.check_set_sort(cx, b)?;
+                                self.sort_stop(cx, &V::Elems(vec![a.clone(), b.clone()]))
+                            })
                         })?;
+                        // membership can stop before reaching the bad inner set
+                        let compared = self.and(cx, both, stop)?;
+                        let fails = self.or(cx, inner, compared)?;
+                        let ok = self.not(cx, fails)?;
+                        let kind = if sorted {
+                            Kind::Error(crate::stage::Raise::Core)
+                        } else {
+                            overflow(Why::Form, "comparison", "values it orders")
+                        };
+                        self.check(cx, bv(&ok)?, kind);
                     }
                     _ if fcn(a) && fcn(b) => {
                         let (_, err) = self.errors_apart(cx, |cx| {

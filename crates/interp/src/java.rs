@@ -696,7 +696,14 @@ impl<'p> Machine<'p> {
                 let mut count = 0;
                 for (key, value) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
                     if eq(element, &key, budget)? {
-                        count = crate::builtins::mod_int(&value)?;
+                        let Value::Int(n) = value else {
+                            // the diagnostic prints the entire bag, including other counts
+                            return Err(Fault::module_argument(
+                                bag,
+                                "Expected an integer bag count",
+                            ));
+                        };
+                        count = n;
                         break;
                     }
                 }
@@ -2686,9 +2693,10 @@ impl<'p> Machine<'p> {
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
-            return Err(Fault::module(format!(
-                "RandomSubset of {k}, which is no integer"
-            )));
+            return Err(Fault::module_argument(
+                k,
+                format!("RandomSubset of {k}, which is no integer"),
+            ));
         };
         self.random_domain(s)?;
         // RandomSubset passes negative integers to the sampler, which throws at runtime
@@ -2873,38 +2881,37 @@ impl<'p> Machine<'p> {
     /// every element independently with probability `n / Cardinality(S)`.
     fn random_set_of_subsets(&self, op: &str, k: &Value, n: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed(&format!("Randomization!{op}"))?;
-        let (Value::Int(k), Value::Int(n)) = (k, n) else {
-            return Err(Fault::module(format!(
-                "{op} of {k} and {n}, which are not integers"
-            )));
+        // TLC checks both type and sign before moving to the next argument
+        let natural = |arg: &Value| match arg {
+            Value::Int(n @ 0..) => Ok(*n),
+            _ => Err(Fault::module_argument(
+                arg,
+                format!("{op} expects a natural number, got {arg}"),
+            )),
         };
-        if *k < 0 || *n < 0 {
-            return Err(Fault::module(format!(
-                "{op} of {k} and {n}, which are not natural"
-            )));
-        }
+        let (k, n) = (natural(k)?, natural(n)?);
         self.random_domain(s)?;
         let budget = self.budget();
         let xs = s.members(budget)?;
-        if xs.len() < 63 && (*k as u128) > (1u128 << xs.len()) {
+        if xs.len() < 63 && (k as u128) > (1u128 << xs.len()) {
             return Err(Fault::module(format!(
                 "{op} of {k} picks from the {} subsets of {s}",
                 1u128 << xs.len()
             )));
         }
-        if (*n as usize) > xs.len() {
+        if (n as usize) > xs.len() {
             return Err(Fault::module(format!(
                 "{op} of {n} out of {} elements",
                 xs.len()
             )));
         }
-        let mut out = Vec::with_capacity((*k as usize).min(1024));
+        let mut out = Vec::with_capacity((k as usize).min(1024));
         let len = xs.len() as u64;
-        for _ in 0..*k {
+        for _ in 0..k {
             budget.tick()?;
             let mut sub = Vec::new();
             for x in xs.iter() {
-                if len > 0 && self.draw_below(len) < (*n as u64) {
+                if len > 0 && self.draw_below(len) < (n as u64) {
                     sub.push(x.clone());
                 }
             }
@@ -2920,17 +2927,19 @@ impl<'p> Machine<'p> {
         self.observe(EffectEvent::Observe(Observation::Nondeterministic))?;
         self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
-            return Err(Fault::module(format!(
-                "RandomSubsetSet of {k}, which is no integer"
-            )));
+            return Err(Fault::module_argument(
+                k,
+                format!("RandomSubsetSet of {k}, which is no integer"),
+            ));
         };
         if *k < 0 {
             return Err(Fault::module(format!("RandomSubsetSet of {k} subsets")));
         }
         let Value::Str(ps) = p else {
-            return Err(Fault::module(format!(
-                "RandomSubsetSet probability {p} is not a string"
-            )));
+            return Err(Fault::module_argument(
+                p,
+                format!("RandomSubsetSet probability {p} is not a string"),
+            ));
         };
         let prob: f64 = ps.as_str().trim().parse().map_err(|_| {
             Fault::module(format!(
@@ -3233,8 +3242,17 @@ fn expr_mentions_op_with_env<'p>(
 
 /// The positive entries of a bag sum, before TLC normalizes its domain
 fn merge_bags(left: &Value, right: &Value, budget: Budget<'_>) -> R<Vec<(Value, Value)>> {
-    if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
-        return Err(not_a_bag());
+    for bag in [left, right] {
+        // a failed function conversion raises before the argument is printed
+        if !bag.is_fcn() {
+            return Err(not_a_bag());
+        }
+        if !is_a_bag(bag, budget)? {
+            return Err(Fault::module_argument(
+                bag,
+                "expected a bag of positive counts",
+            ));
+        }
     }
     // graph keys are distinct and already in TLC order
     let mut left = left

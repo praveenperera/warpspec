@@ -218,6 +218,66 @@ CHECK_DEADLOCK FALSE
     }
 }
 
+#[test]
+fn membership_can_finish_before_a_nested_set_is_sorted() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for (initial, needle, exit) in [(0, 1, 0), (1, 0, 12), (0, 0, 75)] {
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Integers
+VARIABLE x
+Init == x = {initial}
+Next == x' = 1 - x
+Inv == {{{needle}}} \in (IF x = 0 THEN {{{{1}}, {{x, TRUE}}}} ELSE {{{{1}}}})
+====
+"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let compiled = matches!(backend, "jit" | "rustc");
+            for mut flags in
+                modes(dir.path(), backend)
+                    .into_iter()
+                    .take(if compiled { 3 } else { 1 })
+            {
+                flags.push("--no-auto-widen".into());
+                let (code, v) = check(&p, &f, backend, &flags);
+                if compiled && initial == 0 {
+                    // the compiled membership test does not know which pair TLC compared
+                    assert_eq!(code, Some(1), "{backend} {flags:?}: {v}");
+                    assert_eq!(v["result"], "stopped");
+                    assert_eq!(v["error"]["kind"], "encoding_overflow");
+                    assert!(v["stats"].is_null() && v["violation"].is_null());
+                    assert_eq!(interrupted(&v), [1, 1, 1, 1]);
+                    assert_eq!(trace(&v), json!([{"x":"0"}]));
+                    continue;
+                }
+                assert_eq!(code, Some(exit), "{backend} {flags:?}: {v}");
+                match exit {
+                    0 => {
+                        assert_eq!(v["result"], "ok");
+                        assert_eq!(v["stats"]["generated"], 3);
+                        assert_eq!(v["stats"]["distinct"], 2);
+                        assert!(v["trace"].is_null());
+                    }
+                    12 => {
+                        assert_eq!(v["result"], "violation");
+                        assert_eq!(v["violation"]["property"], "Inv");
+                        assert_eq!(trace(&v), json!([{"x":"1"}]));
+                    }
+                    75 => {
+                        assert_eq!(v["error"]["kind"], "evaluation");
+                        assert_eq!(interrupted(&v), [1, 1, 1, 1]);
+                        assert_eq!(trace(&v), json!([{"x":"0"}]));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
 fn later_successor(case: (&str, i32)) {
     module_failure(case, case.0 == "Cardinality(Nat)");
 }
@@ -400,6 +460,21 @@ crate::support::case_tests! {
 
 crate::support::case_tests! {
     union_module_errors, union_failure;
+    conditional_argument => ("BagCardinality(IF x = 0 THEN UNION {Nat} ELSE (1 :> 1))", 75),
+    conditional_count => ("BagIn(1, <<IF x = 0 THEN UNION {Nat} ELSE 1>>)", 75),
+    bad_selected_count => ("CopiesIn(1, 1 :> UNION {Nat})", 75),
+    bad_sibling_count => ("BagIn(1, <<FALSE, UNION {Nat}>>)", 75),
+    bad_left_count => ("(1 :> UNION {Nat}) (+) EmptyBag", 75),
+    bad_right_count => ("EmptyBag (+) (1 :> UNION {Nat})", 75),
+    bad_left_first => ("(1 :> FALSE) (+) (2 :> UNION {Nat})", 255),
+    cardinality_tuple => ("Cardinality(<<x, UNION {Nat}>>)", 75),
+    permutations_tuple => ("Permutations(<<x, UNION {Nat}>>)", 75),
+    set_to_bag_tuple => ("SetToBag(<<x, UNION {Nat}>>)", 75),
+    bag_union_tuple => ("BagUnion(<<x, UNION {Nat}>>)", 75),
+    sample_size => ("RandomSubset(UNION {Nat}, {1})", 75),
+    sample_count => ("RandomSetOfSubsets(UNION {Nat}, 1, {1})", 75),
+    sample_mean => ("RandomSetOfSubsets(1, UNION {Nat}, {1})", 75),
+    sample_negative_count => ("RandomSetOfSubsets(-1, UNION {Nat}, {1})", 255),
     bag_to_set => ("BagToSet(UNION {Nat})", 75),
     total => ("BagCardinality(UNION {Nat})", 75),
     total_count => ("BagCardinality(1 :> UNION {Nat})", 75),

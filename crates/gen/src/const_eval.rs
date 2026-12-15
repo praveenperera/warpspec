@@ -4204,9 +4204,7 @@ impl Builtins {
             return Ok(v);
         }
         let CV::Int(k) = k else {
-            return Err(eval_error(format!(
-                "RandomSubset of {k}, which is no integer"
-            )));
+            return Err(k.argument_error(format!("RandomSubset of {k}, which is no integer")));
         };
         self.random_domain(s, "RandomSubset")?;
         // only the sampler rejects a negative size, after the module checks the set
@@ -4329,26 +4327,21 @@ impl Builtins {
         if let Some(v) = self.replay_draw(call)? {
             return Ok(v);
         }
-        let (CV::Int(k), CV::Int(n)) = (k, n) else {
-            return Err(eval_error(format!(
-                "{op} of {k} and {n}, which are not integers"
-            )));
+        let natural = |arg: &CV| match arg {
+            CV::Int(n @ 0..) => Ok(*n),
+            _ => Err(arg.argument_error(format!("{op} expects a natural number, got {arg}"))),
         };
-        if *k < 0 || *n < 0 {
-            return Err(eval_error(format!(
-                "{op} of {k} and {n}, which are not natural"
-            )));
-        }
+        let (k, n) = (natural(k)?, natural(n)?);
         self.random_domain(s, op)?;
         let xs = self.normalized_members(s, op)?;
         // TLC refuses more picks than SUBSET S has members
-        if xs.len() < 63 && *k as u128 > 1u128 << xs.len() {
+        if xs.len() < 63 && k as u128 > 1u128 << xs.len() {
             return Err(eval_error(format!(
                 "{op} of {k} picks from the {} subsets of {s}",
                 1u128 << xs.len()
             )));
         }
-        if *n as usize > xs.len() {
+        if n as usize > xs.len() {
             return Err(eval_error(format!(
                 "{op} of {n} out of {} elements",
                 xs.len()
@@ -4356,11 +4349,11 @@ impl Builtins {
         }
         self.drawing(op)?;
         let mut out = Vec::new();
-        for _ in 0..*k {
+        for _ in 0..k {
             let mut t = Vec::new();
             for x in &xs {
                 // keep x with probability n / |S|
-                if self.below(xs.len() as u64) < *n as u64 {
+                if self.below(xs.len() as u64) < n as u64 {
                     t.push(x.clone());
                 }
             }
@@ -5341,7 +5334,7 @@ pub fn connected_components(g: &CV) -> R<CV> {
 pub fn permutations(s: &CV) -> R<CV> {
     s.check_union_enumeration()?;
     if s.tlc_enumerable_class() == crate::cv::TlcEnumerableClass::NonEnumerable {
-        return Err(eval_error("Permutations expects a finite set".into()));
+        return Err(s.argument_error("Permutations expects a finite set".into()));
     }
     let xs = s.elems()?;
     if xs.len() > LISTED_PERMUTATIONS {
