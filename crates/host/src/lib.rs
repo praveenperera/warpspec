@@ -1192,15 +1192,18 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
 }
 
 fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire::RunnerSummary)) -> Result<u8> {
-    let send = |out: Value| -> Result<u8> {
-        let summary = warpspec_abi::wire::RunnerSummary::try_from(out).map_err(|why| color_eyre::eyre::eyre!(why))?;
+    let send = |out: Value, first_build_failed: bool| -> Result<u8> {
+        let mut summary = warpspec_abi::wire::RunnerSummary::try_from(out).map_err(|why| color_eyre::eyre::eyre!(why))?;
+        if first_build_failed {
+            summary.record_first_build_failure();
+        }
         let exit = summary.exit_code();
         emit(summary);
         Ok(exit)
     };
     let cmd = cli.cmd;
     if let Err(e) = cmd.validate::<M>() {
-        send(json!({ "runner_stop": runner_stop(&e) }))?;
+        send(json!({ "runner_stop": runner_stop(&e) }), false)?;
         return Err(e);
     }
     // cargo xtask verify gpu-suite's dry pass: the command line is fine, and nothing else runs
@@ -1255,11 +1258,6 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
                 if let (Some(o), check_order::KeepCallStack::Cleared) = (out.as_object_mut(), stop.keep_call_stack) {
                     o.insert("keep_call_stack".into(), check_order::KeepCallStack::CLEARED_WIRE.into());
                 }
-                // a state whose expansion raised before Next generated a successor, which TLC
-                // then checks for a deadlock too, running the POSTCONDITIONs
-                if let (Some(o), true) = (out.as_object_mut(), stop.then_deadlocked) {
-                    o.insert("then_deadlocked".into(), true.into());
-                }
                 // the error TLC raises printing the trace, after the states before its last
                 if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
                     o.insert("trace_rebuild".into(), r.name().into());
@@ -1282,20 +1280,20 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
                 if let Some(o) = out.as_object_mut() {
                     o.insert("runner_stop".into(), stop_json);
                 }
-                send(out)?;
+                send(out, stop.then_deadlocked)?;
             } else if let Some(p) = e.downcast_ref::<init_order::PropertyError>() {
                 // TLC's totals after an error in a PROPERTY's initial predicate inside Init
-                send(json!({"stopped_bfs": p.cutoff.stopped_bfs(), "runner_stop": stop_json}))?;
+                send(json!({"stopped_bfs": p.cutoff.stopped_bfs(), "runner_stop": stop_json}), false)?;
             } else if let Some(err) = e.downcast_ref::<generated::InitError>() {
                 // TLC's totals after a later Init branch or VIEW error inside Init
-                send(json!({"stopped_bfs": err.cutoff.stopped_bfs(), "runner_stop": stop_json}))?;
+                send(json!({"stopped_bfs": err.cutoff.stopped_bfs(), "runner_stop": stop_json}), false)?;
             } else if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
                 // what --dump-dot and --coverage measured before another error stopped the run
                 let mut out = d.diagnostics.clone();
                 if let Some(o) = out.as_object_mut() {
                     o.insert("runner_stop".into(), stop_json);
                 }
-                send(out)?;
+                send(out, false)?;
             } else {
                 // a recovery refusal explains the stop without replacing the last
                 // compiled checkpoint. A recount past its limit has no totals
@@ -1308,7 +1306,7 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
                 {
                     out["stopped_bfs"] = at;
                 }
-                send(out)?;
+                send(out, false)?;
             }
 
             return Err(e);
@@ -1316,7 +1314,7 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
     };
 
     if search {
-        return send(out);
+        return send(out, false);
     }
     println!("{out}");
     // a violated property is the run's verdict, printed above; the exit code tells it apart,

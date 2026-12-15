@@ -2114,7 +2114,7 @@ fn explore<P: Spec>(
                 let init_dropped = P::meta().init_generated > init_listed;
                 let next_dropped = tot.gen_all.saturating_sub(P::meta().init_generated) > tot.gen_in.saturating_sub(init_listed);
                 if init_dropped || next_dropped {
-                    return Err(crate::HostStop::unsettled(format!(
+                    return Err(crate::HostStop::unsupported(format!(
                         "liveness under the cfg's VIEW: {} is violated, but TLC's replay of its counterexample walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, through states they prune that the compiled model does not generate (--cpu-backend interp replays them)",
                         c.0
                     )).into());
@@ -2143,7 +2143,7 @@ fn explore<P: Spec>(
             if P::meta().view
                 && let Some(Err(e)) = &rendered
             {
-                return Err(crate::HostStop::unsettled(format!("liveness under the cfg's VIEW: {} is violated, but TLC's concrete replay fails on its counterexample: {e}", c.0)).into());
+                return Err(crate::HostStop::unsupported(format!("liveness under the cfg's VIEW: {} is violated, but TLC's concrete replay fails on its counterexample: {e}", c.0)).into());
             }
             let v = PropertyStatus::LivenessViolated {
                 kind: wire::Temporal::Temporal, property: c.0.into(),
@@ -2206,12 +2206,12 @@ fn check_view_component_replay<P: Spec>(
     }
     let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
     let trap = || {
-        color_eyre::Report::new(crate::HostStop::unsettled(format!(
+        color_eyre::Report::new(crate::HostStop::unsupported(format!(
             "liveness under the cfg's VIEW: {property} is violated in a component where TLC's concrete replay can fail on a view-colliding step"
         )))
     };
     let bound_err = || {
-        color_eyre::Report::new(crate::HostStop::unsettled(format!(
+        color_eyre::Report::new(crate::HostStop::unsupported(format!(
             "liveness under the cfg's VIEW: {property} is violated in a component whose concrete replay explores over {MAX_VIEW_REPLAY_STATES} aliased states"
         )))
     };
@@ -2312,8 +2312,8 @@ fn check_view_stem_replay<P: Spec>(
     comp_states: &[u32],
     property: &str,
 ) -> Result<Vec<(u32, P::St)>> {
-    let trap = || color_eyre::Report::new(crate::HostStop::unsettled(format!("liveness under the cfg's VIEW: {property} is violated, but TLC's concrete replay can fail on a view-colliding step of a shortest stem into its counterexample's component")));
-    let bound_err = || color_eyre::Report::new(crate::HostStop::unsettled(format!("liveness under the cfg's VIEW: {property} is violated, but shortest-stem concrete replay explores over {MAX_VIEW_REPLAY_STATES} states")));
+    let trap = || color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under the cfg's VIEW: {property} is violated, but TLC's concrete replay can fail on a view-colliding step of a shortest stem into its counterexample's component")));
+    let bound_err = || color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under the cfg's VIEW: {property} is violated, but shortest-stem concrete replay explores over {MAX_VIEW_REPLAY_STATES} states")));
     // the concrete states the replay can be at on each node, the node's state first
     let mut at: HashMap<u32, (u32, Vec<P::St>)> = HashMap::new();
     let mut work: Vec<(u32, P::St)> = Vec::new();

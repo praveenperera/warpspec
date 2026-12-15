@@ -813,7 +813,25 @@ impl<'de> Deserialize<'de> for RunnerSummary {
         Self::try_from(Value::deserialize(d)?).map_err(D::Error::custom)
     }
 }
+impl RunnerStatus {
+    fn can_precede_deadlock(&self) -> bool {
+        matches!(
+            self,
+            Self::EvalError(Fault::Composed | Fault::Raised(_, FaultStage::Next))
+                | Self::EncodingOverflow(_)
+        )
+    }
+}
 impl RunnerSummary {
+    /// A failed first build can also deadlock only if Next has not generated a successor
+    pub fn record_first_build_failure(&mut self) {
+        // the sink sees a failed build even when a constraint raised on an existing successor
+        if self.status.can_precede_deadlock() {
+            self.decoded.then_deadlocked = true;
+            self.raw["then_deadlocked"] = true.into();
+        }
+    }
+
     /// Exit status for a generated search
     pub fn exit_code(&self) -> u8 {
         match &self.status {
@@ -1116,13 +1134,7 @@ impl TryFrom<Value> for RunnerSummary {
             }
         };
         let then_deadlocked = field(&raw, "then_deadlocked")?.unwrap_or(false);
-        if then_deadlocked
-            && !matches!(
-                status,
-                S::EvalError(Fault::Composed | Fault::Raised(_, FaultStage::Next))
-                    | S::EncodingOverflow(_)
-            )
-        {
+        if then_deadlocked && !status.can_precede_deadlock() {
             return Err(bad);
         }
         Ok(Self {
