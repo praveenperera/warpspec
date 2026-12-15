@@ -995,7 +995,7 @@ pub fn run<F: FnMut(Progress)>(
                 v.write_tla(&mut s);
                 Some((*id, s))
             }
-            crate::eval::Register::Named(_) => None,
+            crate::eval::Register::Named { .. } => None,
         })
         .collect();
     Ok(Report {
@@ -1024,7 +1024,7 @@ pub fn run<F: FnMut(Progress)>(
 /// `_POSSIBLE`'s register as `m`'s search left it, and as Init's states did, which a search
 /// that stopped before it was done with them left as it is
 fn possible_registers(m: &Machine<'_>) -> PossibleRegisters {
-    let key = crate::eval::Register::Named(m.prog.interner.atom(POSSIBLE_REGISTER));
+    let key = crate::eval::Register::named(&m.prog.interner.atom(POSSIBLE_REGISTER));
     let budget = m.budget();
     let extract = |regs: &HashMap<crate::eval::Register, Value>| -> Result<Option<BTreeMap<String, u64>>, ()> {
         let Some(v) = regs.get(&key) else {

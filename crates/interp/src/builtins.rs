@@ -961,7 +961,7 @@ impl<'p> Machine<'p> {
                         // the missing simulator and leaves the definition to run at each use
                         if self.startup_at.get().is_some() || self.splitting_actions.get() {
                             return match r {
-                                Register::Named(_) => Ok(Value::TRUE),
+                                Register::Named { .. } => Ok(Value::TRUE),
                                 Register::Index(_) => Err(Fault::eval(
                                     "TLCSet of a numeric register before the checker starts",
                                 )),

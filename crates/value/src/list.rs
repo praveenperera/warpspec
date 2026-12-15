@@ -685,12 +685,10 @@ impl<T> List<T> {
         if let Some(EntryOrder::Insertion { normalized, .. }) =
             self.header().order.get().map(Box::as_ref)
             && !normalized.replace(true)
+            && let Some(log) = log
+            && let Some(scope) = log.0.borrow_mut().last_mut()
         {
-            if let Some(log) = log
-                && let Some(scope) = log.0.borrow_mut().last_mut()
-            {
-                scope.push(std::rc::Rc::downgrade(normalized));
-            }
+            scope.push(std::rc::Rc::downgrade(normalized));
         }
     }
 }

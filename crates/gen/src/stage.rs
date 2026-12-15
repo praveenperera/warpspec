@@ -21881,13 +21881,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let (count, failed) = self.errors_apart(cx, |cx| self.int_of(cx, count))?;
                 let valid = self.not(cx, failed)?;
                 self.check_argument(cx, valid, &values[1])?;
-                return match count {
+                match count {
                     n @ (V::C(Value::Int(_)) | V::I(_)) => Ok(n),
                     _ => {
                         self.check_argument(cx, V::C(Value::Bool(false)), &values[1])?;
                         Ok(V::C(Value::Int(0)))
                     }
-                };
+                }
             }
             Intrinsic::BagMethod => {
                 use warpspec_sema::overrides::BagCheck;
@@ -21982,7 +21982,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                     }
                 }
-                return self.ev(cx, &scope, body);
+                self.ev(cx, &scope, body)
             }
             Intrinsic::CheckFold => {
                 let [
@@ -22004,7 +22004,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 let scope = self.round.frames.bind(env, first, Bind::Val(x));
                 let scope = self.round.frames.bind(&scope, second, Bind::Val(y));
-                return self.ev(cx, &scope, body);
+                self.ev(cx, &scope, body)
             }
             Intrinsic::CheckBags => {
                 let (body, bags) = args.split_last().expect("bag operation body");
@@ -22064,7 +22064,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let outer = std::mem::replace(&mut cx.no_func_source, true);
                 let result = self.ev(cx, &scope, body);
                 cx.no_func_source = outer;
-                return result;
+                result
             }
             Intrinsic::StringCallback => {
                 use warpspec_sema::overrides::{JavaOverride, replace_string};
@@ -22109,7 +22109,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         .ok_or_else(|| crate::bundled::override_error(name))?;
                     return Ok(V::C(self.order.string(result)));
                 }
-                return Err(crate::bundled::override_error(name).into());
+                Err(crate::bundled::override_error(name).into())
             }
             Intrinsic::JavaOverride => {
                 let (op, params) = match args {
@@ -22213,35 +22213,35 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 {
                     return Err(crate::bundled::override_error(op).into());
                 }
-                return match self
+                match self
                     .with_effects(|b| b.java(op, &vals, &classes, &held))
                     .unwrap_or_else(|| {
                         self.read_builtins(|b| b.java_pure(op, &vals, &classes, &held))
                     }) {
                     Some(r) => r.map(V::C),
                     None => Err(crate::bundled::override_error(op).into()),
-                };
+                }
             }
             Intrinsic::ModifiedJava => {
                 let op = match args {
                     [Ast::Str(op)] => op.as_str(),
                     _ => "an operator",
                 };
-                return Err(crate::bundled::modified_java_error(op).into());
+                Err(crate::bundled::modified_java_error(op).into())
             }
             Intrinsic::QualifiedNative => {
                 let op = match args {
                     [Ast::Str(op)] => op.as_str(),
                     _ => "an operator",
                 };
-                return Err(crate::bundled::qualified_native_error(op).into());
+                Err(crate::bundled::qualified_native_error(op).into())
             }
             Intrinsic::LetCfgOverride => {
                 let op = match args {
                     [Ast::Str(op)] => op.as_str(),
                     _ => "an operator",
                 };
-                return Err(crate::bundled::let_cfg_override_error(op).into());
+                Err(crate::bundled::let_cfg_override_error(op).into())
             }
         }
     }
