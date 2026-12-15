@@ -18,6 +18,51 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 static NEXT_INTERNER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The key and value pairs that IOUtils interns in System.getenv iteration order
+pub fn io_environment(
+    overrides: &[(String, Option<String>)],
+) -> Result<Vec<(String, String)>, String> {
+    let mut vars = std::env::vars_os()
+        .map(|(k, v)| {
+            let utf8 =
+                |s: std::ffi::OsString| s.into_string().map_err(|_| "non-UTF-8 environment entry");
+            Ok((utf8(k)?, utf8(v)?))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    for (key, value) in overrides {
+        match (vars.iter().position(|(k, _)| k == key), value) {
+            (Some(i), Some(v)) => vars[i].1.clone_from(v),
+            (None, Some(v)) => vars.push((key.clone(), v.clone())),
+            (Some(i), None) => {
+                vars.remove(i);
+            }
+            (None, None) => {}
+        }
+    }
+    // OpenJDK's Unix ProcessEnvironment inserts the native array backwards into
+    // a HashMap sized for n + 3. Resize preserves insertion order within each bin
+    if !cfg!(unix) {
+        return Err("IOEnv iteration order outside Unix".into());
+    }
+    vars.reverse();
+    let mut capacity = (vars.len() + 3).next_power_of_two();
+    if vars.len() > capacity * 3 / 4 {
+        capacity *= 2;
+    }
+    let bucket = |key: &str| {
+        // Arrays.hashCode(byte[]) uses signed bytes and starts with 1
+        let h = key.bytes().fold(1u32, |h, b| {
+            h.wrapping_mul(31).wrapping_add_signed(i32::from(b as i8))
+        });
+        (h ^ (h >> 16)) as usize & (capacity - 1)
+    };
+    vars.sort_by_key(|(k, _)| bucket(k));
+    if vars.windows(9).any(|w| bucket(&w[0].0) == bucket(&w[8].0)) {
+        return Err("IOEnv iteration order in a tree bin".into());
+    }
+    Ok(vars)
+}
+
 /// The type of a typed model value: TLC types a model value whose name is longer than two
 /// characters with `_` second, such as `a_1`, by its first character, and stops when it
 /// compares one with a value of another type.
@@ -50,6 +95,8 @@ pub enum MadeAt {
 pub struct NameRanks {
     read: HashMap<String, usize>,
     made: RefCell<HashMap<String, usize>>,
+    /// Names seen only in the environment must not enter generated model text
+    environment: RefCell<HashSet<String>>,
     /// Whether startup has closed; only an ordered trace can assign more ranks
     closed: Cell<bool>,
     /// The unranked names compared with one another, whose order a later rank could
@@ -110,14 +157,19 @@ impl NameRanks {
         self.placed.borrow_mut().clear();
     }
 
-    /// The ranked names, first ranked first.
+    /// The names used by the generated model, first ranked first
     pub fn names(&self) -> Vec<String> {
         let made = self.made.borrow();
+        let private = self.environment.borrow();
         let mut ns: Vec<(&str, usize)> = self
             .read
             .iter()
             .map(|(n, &r)| (n.as_str(), r))
-            .chain(made.iter().map(|(n, &m)| (n.as_str(), self.read.len() + m)))
+            .chain(
+                made.iter()
+                    .filter(|(n, _)| !private.contains(*n))
+                    .map(|(n, &m)| (n.as_str(), self.read.len() + m)),
+            )
             .collect();
         ns.sort_by_key(|&(_, r)| r);
         ns.into_iter().map(|(n, _)| n.to_string()).collect()
@@ -227,7 +279,17 @@ impl TlcNameOrder {
 
     /// Notes string `s`, which TLC made, and so interned, `at`.
     pub fn intern(&self, s: &str, at: MadeAt) -> Result<(), String> {
+        self.ranks.environment.borrow_mut().remove(s);
         self.ranks.make(s, at)
+    }
+
+    /// Reserve the rank of an environment string without exporting it in a model
+    pub fn intern_environment(&self, s: &str) -> Result<(), String> {
+        if self.rank(s).is_none() {
+            self.ranks.make(s, MadeAt::Startup)?;
+            self.ranks.environment.borrow_mut().insert(s.to_owned());
+        }
+        Ok(())
     }
 
     /// Ends TLC's startup: every name ranked so far keeps its rank, and no other is ranked.
@@ -249,7 +311,7 @@ impl TlcNameOrder {
         Some(known)
     }
 
-    /// The ranked names, first ranked first.
+    /// The names used by the generated model, first ranked first
     pub fn names(&self) -> Vec<String> {
         self.ranks.names()
     }
@@ -488,6 +550,17 @@ mod tests {
             assert_eq!(name_cmp("z", "a"), Ordering::Less);
         }
         assert_eq!(name_cmp("a", "z"), Ordering::Less);
+    }
+
+    #[test]
+    fn environment_only_names_stay_out_of_generated_text() {
+        let order = TlcNameOrder::new(["read".into()]);
+        order.intern_environment("unused").unwrap();
+        order.intern_environment("computed").unwrap();
+        order.intern("other", MadeAt::Startup).unwrap();
+        order.intern("computed", MadeAt::Startup).unwrap();
+        assert_eq!(order.rank("unused"), Some(1));
+        assert_eq!(order.names(), ["read", "computed", "other"]);
     }
 
     #[test]

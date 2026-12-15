@@ -56,7 +56,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// `f[k]` for a function over a runtime domain
     pub(super) fn rtfun_apply(&self, cx: &mut Cx, f: &V, k: &V) -> R<V> {
         let V::RtFun(dom, es) = f else { unreachable!() };
-        let inside = self.holds(cx, k, dom)?;
+        let inside = if self.literal_sort_stops(dom) {
+            self.mem(cx, k, dom)?
+        } else {
+            self.holds(cx, k, dom)?
+        };
         match &inside {
             V::C(CV::Bool(true)) => {}
             V::C(CV::Bool(false)) => {
@@ -100,6 +104,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// `a = b` where either is a function over a runtime domain: equal domains, and equal
     /// values at each member of them
     pub(super) fn rtfun_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+        if [a, b]
+            .into_iter()
+            .any(|v| matches!(v, V::RtFun(dom, _) if self.literal_sort_stops(dom)))
+        {
+            return Err("comparing a held function whose domain TLC cannot sort".into());
+        }
         let (m, other) = if matches!(a, V::RtFun(..)) {
             (a, b)
         } else {

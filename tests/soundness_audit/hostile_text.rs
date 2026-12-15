@@ -750,6 +750,7 @@ fn java_overrides_keep_the_class_of_nested_and_default_values() {
         ),
         (r#"ToJsonArray(TLCGetOrDefault(1, ("a" :> 1)))"#, 0),
         (r#"ToJsonArray(("a" :> 1))"#, 0),
+        (r#"ToJsonObject([i \in 1..1 |-> 10])"#, 0),
     ] {
         let tla = format!(
             r#"---- MODULE M ----
@@ -771,7 +772,12 @@ Next == UNCHANGED x
                 assert_eq!(code, Some(exit), "{expr} on {at}: {v}");
                 if exit == 0 {
                     assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
-                    assert_eq!(v["prints"], json!([r#""{\"a\":1}""#]), "{at}: {v}");
+                    let expected = if expr.starts_with("ToJsonObject") {
+                        r#""[10]""#
+                    } else {
+                        r#""{\"a\":1}""#
+                    };
+                    assert_eq!(v["prints"], json!([expected]), "{at}: {v}");
                 } else {
                     assert_eq!(v["error"]["kind"], "assumption", "{at}: {v}");
                     assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
@@ -844,6 +850,163 @@ Inv == y = 0
             assert_eq!(ce["state"], expected, "{b}: {data}");
             assert_eq!(ce["action"][0][0], expected[0], "{b}: {data}");
             assert_eq!(ce["action"][0][2], expected[1], "{b}: {data}");
+        }
+    }
+}
+
+/// IOUtils interns the environment at the first startup definition that reads it
+#[test]
+#[cfg(unix)]
+fn environment_names_precede_computed_strings() {
+    let dir = tempdir().unwrap();
+    for (defs, init, inv) in [
+        (
+            r#"A1 == "z" \o "_key"
+A2 == "a" \o "_key"
+ASSUME SetToSeq({A1, A2})[1] = A2"#,
+            "0",
+            "x = 0",
+        ),
+        (
+            "",
+            r#"SetToSeq({"z" \o "_key", "a" \o "_key"})"#,
+            r#"x[1] = "a" \o "_key""#,
+        ),
+        ("", "0", r#"IOEnv.HOME # """#),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, IOUtils, Sequences, SequencesExt\nVARIABLE x\nEnv == IOEnv\n{defs}\nInit == x = {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        let (spec, cfg) = write_spec(
+            dir.path(),
+            "M",
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let mut cmd = crate::harness::warpspec(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+                "--no-cache",
+            ]);
+            // at least 64 bins in OpenJDK's environment map, even in a minimal shell
+            for i in 0..26 {
+                cmd.env(format!("WS_TEST_{i}"), "1");
+            }
+            let out = cmd
+                .env("z_key", "1")
+                .env("a_key", "2")
+                .env("_", "other")
+                .env("A-B", "other")
+                .output()
+                .unwrap();
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{init} {b}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{init} {b}: {v}");
+            assert!(v["trace"].is_null(), "{v}");
+        }
+    }
+}
+
+/// Replay reads the order of fields observed in the search without moving
+/// their names into the startup interner
+#[test]
+fn search_records_keep_field_order_in_finalizers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    std::fs::write(&path, r#"{"z_dyn":1,"0_dyn":2}"#).unwrap();
+    let rec = "[z_dyn |-> 1, 0_dyn |-> 2]";
+    for (option, def, register) in [
+        ("ALIAS A", "A == [q |-> x]", false),
+        (
+            "POSTCONDITION Post",
+            "Post == PrintT(CounterExample)",
+            false,
+        ),
+        (
+            "POSTCONDITION Post",
+            r#"Post == ToJson(TLCGet(1)) = "{" \o "\"z" \o "_dyn\":1,\"0" \o "_dyn\":2}""#,
+            true,
+        ),
+    ] {
+        let read = format!(r#"JsonDeserialize("{}")"#, path.display());
+        let (init, inv) = if register {
+            (format!(r#"TLCSet(1, {read}) /\ x = 0"#), "x = 0")
+        } else {
+            (format!("x = {read}"), "x # x")
+        };
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Json, Sequences, TLCExt\nVARIABLE x\n{def}\nInit == {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{option}\n");
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            for (at, (code, v)) in crate::support::check_modes(&tla, &cfg, &[], b) {
+                if matches!(b, "jit" | "rustc") && code == Some(1) {
+                    assert_record_refusal(&at, code, &v);
+                } else if register {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                    assert!(v["trace"].is_null(), "{v}");
+                } else {
+                    assert_eq!(code, Some(12), "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                    assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+                    if option == "ALIAS A" {
+                        assert_eq!(v["trace"][0]["tla"], json!({"q":rec}), "{at}: {v}");
+                    } else {
+                        let ce = format!("[state |-> {{<<1, [x |-> {rec}]>>}}, action |-> {{}}]");
+                        assert_eq!(v["postcondition"]["printed"], json!([ce]), "{at}: {v}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The report can describe a set in text, but a TLC JSON trace needs a list
+#[test]
+fn unlisted_sets_do_not_become_json_strings() {
+    let dir = tempdir().unwrap();
+    for (vars, init, inv, view) in [
+        ("x", "x = SUBSET (1..13)", "x = {}", ""),
+        ("x, y", r#"x = Nat /\ y = 0"#, "y = 1", "VIEW View"),
+    ] {
+        let def = if view.is_empty() { "" } else { "View == y" };
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES {vars}\n{def}\nInit == {init}\nNext == UNCHANGED <<{vars}>>\nInv == {inv}\n====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{view}\n");
+        let (spec, cfg) = write_spec(dir.path(), "M", &tla, &cfg);
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let dest = dir.path().join(format!("trace-{vars}-{b}.json"));
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--dump-trace-json",
+                arg(&dest),
+                "--json",
+            ]);
+            let v = json(&out);
+            if matches!(b, "jit" | "rustc") {
+                assert_record_refusal(b, out.status.code(), &v);
+            } else {
+                assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+                assert!(v["trace_dumps"][0]["error"].is_string(), "{b}: {v}");
+            }
+            assert!(
+                !dest.exists() || std::fs::metadata(dest).unwrap().len() == 0,
+                "{b}: {v}"
+            );
         }
     }
 }

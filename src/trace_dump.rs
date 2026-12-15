@@ -759,6 +759,20 @@ fn contains_pairs(v: &Value) -> bool {
     }
 }
 
+// the report can use a string for a set that it could not list. Only a
+// quoted TLA+ string or a model value can be copied as a JSON string
+fn needs_listing(v: &Value) -> bool {
+    match v {
+        Value::Array(xs) => xs.iter().any(needs_listing),
+        Value::Object(fs) => fs.values().any(needs_listing),
+        Value::String(s) => {
+            matches!(s.as_str(), "Nat" | "Int" | "STRING")
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        _ => false,
+    }
+}
+
 fn state_value(text: &str, value: Option<&Value>) -> Result<Value, String> {
     let Some(value) = value else {
         if text.contains('[') {
@@ -767,6 +781,14 @@ fn state_value(text: &str, value: Option<&Value>) -> Result<Value, String> {
         return parse_value(text).map(|v| tlc_json(&v));
     };
     if !text.contains(":>") || !contains_pairs(value) {
+        if needs_listing(value) {
+            // the report quotes neither model values nor set descriptions in
+            // its string payload. Verify each one against the original value
+            let parsed = parse_with_fields(text, Some(value))?;
+            if tlc_json(&parsed) != *value {
+                return Err("a trace value whose JSON shape differs from its printed value".into());
+            }
+        }
         return Ok(value.clone());
     }
     // a field name can itself contain function or record syntax. Never take
@@ -781,7 +803,7 @@ fn state_value(text: &str, value: Option<&Value>) -> Result<Value, String> {
         }
     }
     if unquoted_key(value) {
-        return Err("a trace with both function pairs and non-identifier keys".into());
+        return Err("a trace value that needs parsing and contains non-identifier keys".into());
     }
     parse_value(text).map(|v| tlc_json(&v))
 }
@@ -954,12 +976,16 @@ fn tlc_json(v: &Tv) -> Value {
 
 /// Reads `text`, a value as TLC prints it
 fn parse_value(text: &str) -> Result<Tv, String> {
+    parse_with_fields(text, None)
+}
+
+fn parse_with_fields(text: &str, known: Option<&Value>) -> Result<Tv, String> {
     let mut p = ValueParser {
         s: text.as_bytes(),
         text,
         i: 0,
     };
-    let v = p.value()?;
+    let v = p.value(known)?;
     p.ws();
     match p.i == p.s.len() {
         true => Ok(v),
@@ -1006,13 +1032,13 @@ impl ValueParser<'_> {
     }
 
     /// Values separated by commas up to `close`
-    fn list(&mut self, close: &str) -> Result<Vec<Tv>, String> {
+    fn list(&mut self, close: &str, known: Option<&Value>) -> Result<Vec<Tv>, String> {
         let mut out = Vec::new();
         if self.eat(close) {
             return Ok(out);
         }
         loop {
-            out.push(self.value()?);
+            out.push(self.value(known.and_then(|a| a.get(out.len())))?);
             if self.eat(close) {
                 return Ok(out);
             }
@@ -1040,31 +1066,52 @@ impl ValueParser<'_> {
         Ok(if neg { -n } else { n })
     }
 
-    fn value(&mut self) -> Result<Tv, String> {
+    fn value(&mut self, known: Option<&Value>) -> Result<Tv, String> {
         self.ws();
         let Some(&c) = self.s.get(self.i) else {
             return Err(self.fail("a value"));
         };
         if self.eat("<<") {
-            return self.list(">>").map(Tv::Seq);
+            return self.list(">>", known).map(Tv::Seq);
         }
         if self.eat("{") {
-            return self.list("}").map(Tv::Set);
+            return self.list("}", known).map(Tv::Set);
         }
         if self.eat("[") {
             let mut fields = Vec::new();
             loop {
-                self.ws();
-                let name = self.word().to_string();
-                if name.is_empty() {
-                    return Err(self.fail("a field name"));
-                }
+                let name = if let Some(fs) = known.and_then(Value::as_object) {
+                    // a JSON key can itself contain separators, brackets or
+                    // arrows. Advance only over a complete, known field name
+                    let rest = &self.text[self.i..];
+                    let name = fs
+                        .keys()
+                        .filter(|n| {
+                            rest.strip_prefix(n.as_str())
+                                .is_some_and(|s| s.starts_with(" |->"))
+                        })
+                        .max_by_key(|n| n.len())
+                        .ok_or_else(|| self.fail("a known field name"))?;
+                    self.i += name.len();
+                    name.clone()
+                } else {
+                    self.ws();
+                    let name = self.word().to_string();
+                    if name.is_empty() {
+                        return Err(self.fail("a field name"));
+                    }
+                    name
+                };
                 self.expect("|->")?;
-                fields.push((name, self.value()?));
+                let v = self.value(known.and_then(|fs| fs.get(&name)))?;
+                fields.push((name, v));
                 if self.eat("]") {
                     return Ok(Tv::Rec(fields));
                 }
                 self.expect(",")?;
+                if known.is_some() && self.s.get(self.i) == Some(&b' ') {
+                    self.i += 1;
+                }
             }
         }
         if self.eat("(") {
@@ -1072,10 +1119,10 @@ impl ValueParser<'_> {
             loop {
                 self.ws();
                 let start = self.i;
-                let k = self.value()?;
+                let k = self.value(None)?;
                 let text = one_line(&self.text[start..self.i]);
                 self.expect(":>")?;
-                pairs.push((text, k, self.value()?));
+                pairs.push((text, k, self.value(None)?));
                 if self.eat(")") {
                     return Ok(Tv::Fun(pairs));
                 }
@@ -1126,6 +1173,7 @@ impl ValueParser<'_> {
             "" => Err(self.fail("a value")),
             "TRUE" => Ok(Tv::Bool(true)),
             "FALSE" => Ok(Tv::Bool(false)),
+            "Nat" | "Int" | "STRING" => Err(self.fail("a finite set")),
             _ => Ok(Tv::Model(w)),
         }
     }
@@ -1229,6 +1277,20 @@ fn var_name(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_quoted_descriptions_are_strings() {
+        let rec = json!({"a |-> 1, b":"Nat", "":"a b"});
+        assert_eq!(
+            state_value(r#"[a |-> 1, b |-> "Nat",  |-> "a b"]"#, Some(&rec)),
+            Ok(rec)
+        );
+        for s in ["Nat", "Int", "STRING", "Seq({1})", "SUBSET (1..13)"] {
+            let value = json!([s]);
+            assert!(state_value(&format!("<<{s}>>"), Some(&value)).is_err());
+            assert_eq!(state_value(&format!("<<{s:?}>>"), Some(&value)), Ok(value));
+        }
+    }
 
     #[test]
     fn only_a_function_graph_needs_printed_pair_keys() {

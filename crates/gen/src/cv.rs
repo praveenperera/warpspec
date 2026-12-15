@@ -22,15 +22,29 @@ use std::hash::{Hash, Hasher};
 use crate::stage::{Forms, TlcOrder, unknown_form};
 
 /// Immutable fields of a compiled record or a record from a completed run
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Record(Vec<(String, CV)>);
+#[derive(Clone, Debug, Eq)]
+pub struct Record(Vec<(String, CV)>, Option<Box<[usize]>>);
+
+// the observed print order belongs to this occurrence, never to record identity
+impl PartialEq for Record {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Hash for Record {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.hash(h);
+    }
+}
 
 /// Generation must stop even if startup would normally retry a failed definition.
 /// Only a finalizer can read an interpreted record without packing it
 #[derive(Clone, Copy)]
 pub(crate) enum RecordMode<'a> {
     Compile,
-    Startup(&'a std::cell::OnceCell<Fault>),
+    Search(&'a TlcOrder),
+    Startup(&'a std::cell::OnceCell<Fault>, &'a TlcOrder),
     Replay,
 }
 
@@ -56,18 +70,62 @@ impl Record {
         for (name, _) in &fs {
             if let Err(e) = Self::check_name(name) {
                 return match mode {
-                    RecordMode::Compile => Err(e),
-                    RecordMode::Startup(stop) => Err(stop.get_or_init(|| e).clone()),
-                    RecordMode::Replay => Ok(CV::ReplayRecord(Self(fs))),
+                    RecordMode::Compile | RecordMode::Search(_) => Err(e),
+                    RecordMode::Startup(stop, _) => Err(stop.get_or_init(|| e).clone()),
+                    RecordMode::Replay => Ok(CV::ReplayRecord(Self(fs, None))),
                 };
             }
         }
-        Ok(CV::Rec(Self(fs)))
+        // a packed record fixes its field order before the search. Multiple new
+        // names can take different ranks depending on which state reads them
+        if let RecordMode::Search(order) = mode
+            && fs
+                .iter()
+                .filter(|(n, _)| order.rank(n).is_none())
+                .nth(1)
+                .is_some()
+        {
+            return Err("a record with several fields whose order depends on the search".into());
+        }
+        Ok(CV::Rec(Self(fs, None)))
+    }
+
+    /// Keep the order observed in a trace without assigning startup ranks
+    /// to names created during the search
+    pub(crate) fn from_trace(fs: Vec<(String, CV)>) -> R<CV> {
+        let mut fields: Vec<_> = fs.into_iter().enumerate().collect();
+        fields.sort_by(|(_, (a, _)), (_, (b, _))| name_cmp(a, b));
+        let mut order = vec![0; fields.len()];
+        let fs = fields
+            .into_iter()
+            .enumerate()
+            .map(|(i, (at, field))| {
+                order[at] = i;
+                field
+            })
+            .collect();
+        let mut value = Self::in_order(fs, RecordMode::Replay)?;
+        if let CV::Rec(rec) | CV::ReplayRecord(rec) = &mut value {
+            rec.1 = Some(order.into_boxed_slice());
+        }
+        Ok(value)
+    }
+
+    /// The fields as observed in replay, or in normalized order for other records
+    pub(crate) fn printed(&self) -> impl Iterator<Item = &(String, CV)> {
+        (0..self.len()).map(|i| &self.0[self.1.as_ref().map_or(i, |order| order[i])])
+    }
+
+    pub(crate) fn observed(&self) -> bool {
+        self.1.is_some()
     }
 
     /// Transform the values without changing any field names
     pub(crate) fn map(&self, f: impl Fn(&CV) -> CV) -> Self {
-        Self(self.iter().map(|(n, x)| (n.clone(), f(x))).collect())
+        Self(
+            self.iter().map(|(n, x)| (n.clone(), f(x))).collect(),
+            self.1.clone(),
+        )
     }
 }
 
@@ -1174,6 +1232,7 @@ impl CV {
                         _ => unreachable!(),
                     })
                     .collect(),
+                None,
             ));
         }
         CV::Fun(kv)

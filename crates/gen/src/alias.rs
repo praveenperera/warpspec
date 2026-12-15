@@ -34,7 +34,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
 
-use crate::cv::{CV, R, RecordMode, Sym, eval_error};
+use crate::cv::{CV, R, Record, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
     Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
@@ -1198,7 +1198,7 @@ impl Parser<'_> {
                 }
             }
         }
-        CV::input_record(fs, RecordMode::Replay)
+        Record::from_trace(fs)
     }
 
     fn name(&mut self) -> R<String> {

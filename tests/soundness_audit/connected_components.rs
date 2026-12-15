@@ -151,7 +151,6 @@ fn compound_nodes_and_endpoints_are_refused() {
         "ConnectedComponents([node |-> {[a |-> 1]}, edge |-> {{<<1, 2>>}}]) = {{[a |-> 1]}}",
         "ConnectedComponents([node |-> {[k \\in {2, 4} |-> k]}, edge |-> {{[k \\in {1, m1} |-> 1]}}]) = {{[k \\in {2, 4} |-> k]}}",
         "ConnectedComponents([node |-> {{1, \"x\"}}, edge |-> {{{1, \"x\"}}}]) = {{{1, \"x\"}}}",
-        "ConnectedComponents([node |-> {[k \\in {1, \"x\"} |-> 0]}, edge |-> {{[k \\in {1, \"x\"} |-> 0]}}]) = {{[k \\in {1, \"x\"} |-> 0]}}",
         "ConnectedComponents([node |-> {[z |-> 1, a |-> 1]}, edge |-> {{[z |-> \"x\", a |-> 2]}}]) = {{[z |-> 1, a |-> 1]}}",
         "ConnectedComponents([node |-> {[a |-> 1], [a |-> 2]}, edge |-> {{[a |-> \"x\"], [a |-> \"y\"]}}]) = {{[a |-> 1]}, {[a |-> 2]}}",
         "ConnectedComponents([node |-> {<<1>>, <<2>>}, edge |-> {{<<1>>, <<2>>}}]) = {{<<1>>, <<2>>}}",
@@ -160,6 +159,22 @@ fn compound_nodes_and_endpoints_are_refused() {
         "ConnectedComponents([node |-> {[a |-> 1]}, edge |-> {}]) = {{[a |-> 1]}}",
     ] {
         assert_refused(inv, &constant(inv), CONSTANT_CFG);
+    }
+}
+
+/// A mixed function domain fails during construction before the graph is read
+#[test]
+fn a_mixed_function_domain_fails_before_graph_conversion() {
+    let inv = "ConnectedComponents([node |-> {[k \\in {1, \"x\"} |-> 0]}, edge |-> {{[k \\in {1, \"x\"} |-> 0]}}]) = {{[k \\in {1, \"x\"} |-> 0]}}";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in check_modes(&constant(inv), CONSTANT_CFG, &[], b) {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert!(
+                v["violation"].is_null() && v["stats"].is_null(),
+                "{at}: {v}"
+            );
+        }
     }
 }
 

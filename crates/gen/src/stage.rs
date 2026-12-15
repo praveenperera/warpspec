@@ -5787,6 +5787,10 @@ impl TlcOrder {
         self.inner.intern(s, at).map_err(Into::into)
     }
 
+    pub(crate) fn intern_environment(&self, s: &str) -> R<()> {
+        self.inner.intern_environment(s).map_err(Into::into)
+    }
+
     /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
     /// layouts, arena and traces follow, and a string made later stays unranked
     pub fn close(&self) {
@@ -21595,13 +21599,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(V::C(CV::Sym(Box::new(Sym::Seq(c)))))
             }
             ("SubSeq", [V::Seq(t, c, _), m, k]) => self.seq_subseq(cx, t, c, m, k),
-            ("SubSeq", [V::C(s), V::C(CV::Int(m)), V::C(CV::Int(k))]) => {
-                let g = s.graph().ok_or("SubSeq of a non-sequence")?;
-                let is_seq = g
-                    .iter()
-                    .enumerate()
-                    .all(|(i, (d, _))| *d == CV::Int(i as i64 + 1));
-                let xs: Vec<CV> = g.into_iter().map(|(_, v)| v).collect();
+            ("SubSeq", [s, V::C(CV::Int(m)), V::C(CV::Int(k))]) if graph(s).is_some() => {
+                let g = graph(s).ok_or("SubSeq of a non-sequence")?;
+                let is_seq = seq_graph(s).is_some();
+                let xs: Vec<V> = g.into_iter().map(|(_, v)| v).collect();
                 let (m, k, len) = (*m, *k, xs.len() as i64);
                 // TLC's SubSeq needs a sequence, is <<>> whenever m > k, and otherwise needs
                 // 1 <= m and k <= Len(s), each an error where it is reached
@@ -21609,7 +21610,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.check(cx, false.into(), Kind::Error(Raise::Module));
                 }
                 let (lo, hi) = (m.max(1), k.min(len));
-                Ok(V::C(CV::Tup(if lo <= hi {
+                Ok(norm(V::Tup(if lo <= hi {
                     xs[(lo - 1) as usize..hi as usize].to_vec()
                 } else {
                     Vec::new()
@@ -26811,6 +26812,31 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // Tool.eval sorts reducible domains when converting to FcnRcdValue.
         // A failing conversion cannot populate the cache probed by lazy_fn
         if usage != ConstructorUse::AtKey && sets.iter().any(|s| self.literal_sort_stops(s)) {
+            if cx.keep_lazy
+                && usage == ConstructorUse::Value
+                && let ([bound], [dom @ V::Elems(xs)]) = (bounds, sets.as_slice())
+                && !bound.tuple
+                && bound.names.len() == 1
+                && !self.reaches_rt_ops(body, env)
+            {
+                // An application target can carry a lambda through a record, a
+                // sequence or a module call. Keep the original membership order
+                // and use the same guarded entries as a runtime-domain function
+                let entries = self.with_func_body(cx, eagerness, |cx| {
+                    let mut entries = Vec::new();
+                    for key in xs {
+                        let scope = bind(env, &bound.names[0], Bind::Val(key.clone()));
+                        let v = self.ev(cx, &scope, body)?;
+                        entries.push((key.clone(), V::C(CV::Bool(true)), v));
+                    }
+                    Ok(entries)
+                })?;
+                cx.lazy_dom = Some(LazyDom::Lambda {
+                    parts: vec![dom.clone()],
+                    entries: Vec::new(),
+                });
+                return Ok(V::RtFun(Box::new(dom.clone()), entries));
+            }
             if is_lazy {
                 return Err("materializing a lazy function whose domain TLC cannot sort".into());
             }

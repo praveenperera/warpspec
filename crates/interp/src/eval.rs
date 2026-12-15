@@ -789,6 +789,7 @@ pub(crate) struct Machine<'p> {
     /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
+    pub(crate) environment_loaded: Cell<bool>,
     /// Tool.getActions uses TLCState.Empty before any checker owns registers
     pub(crate) splitting_actions: Cell<bool>,
     early_domains: RefCell<Vec<(OpId, Vec<Value>)>>,
@@ -1040,6 +1041,7 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
+            environment_loaded: Cell::new(false),
             splitting_actions: Cell::new(false),
             early_domains: RefCell::default(),
             stage: StageCell::default(),
@@ -1375,7 +1377,16 @@ impl<'p> Machine<'p> {
 
     /// The value of `e`
     pub fn eval(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        // Tool.eval passes the target's control to every operand, including Java
+        // arguments. Only the target of an application adds KeepLazy
+        if self.keep_lazy.get() {
+            return self.eval_component(e, env, cx);
+        }
         let _g = self.enter()?;
+        self.eval_node(e, env, cx)
+    }
+
+    fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         match e {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::EvalError(m) => Err(Fault::eval(m.to_string())),
@@ -1593,7 +1604,7 @@ impl<'p> Machine<'p> {
                     .collect::<R<Vec<_>>>()?;
                 Ok(Value::Lazy(LazySet::new(Lazy::RecSet(fs))))
             }
-            Expr::Except(f, ups) => self.eval_except(f, ups, env, cx, None),
+            Expr::Except(f, ups) => self.eval_except(f, ups, env, cx),
             Expr::App(f, args) => {
                 let _lazy = self.enter_lazy();
                 let target = self.eval_target(f, env, cx)?;
@@ -2531,17 +2542,6 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let _g = self.enter()?;
         match e {
-            // Tool.eval carries KeepLazy through tuple elements and EXCEPT updates
-            Expr::Tuple(xs) if mode == LazyMode::KeepAll => Value::seq(
-                xs.iter()
-                    .map(|x| self.eval_component(x, env, cx, Some(mode)))
-                    .collect::<R<Vec<_>>>()?,
-                self.budget(),
-            )
-            .map(Callable::Val),
-            Expr::Except(f, ups) if mode == LazyMode::KeepAll => self
-                .eval_except(f, ups, env, cx, Some(mode))
-                .map(Callable::Val),
             Expr::FuncCons(binds, body) if mode == LazyMode::KeepAll => {
                 let sets = self.bind_sets(binds, env, cx)?;
                 Ok(Callable::Lambda {
@@ -2627,7 +2627,7 @@ impl<'p> Machine<'p> {
                     _ => self.local(*s, env, cx).map(Callable::Val),
                 }
             }
-            _ => self.eval(e, env, cx).map(Callable::Val),
+            _ => self.eval_node(e, env, cx).map(Callable::Val),
         }
     }
 
@@ -2710,6 +2710,21 @@ impl<'p> Machine<'p> {
     /// A replaced name resolves to the definition even when its target already holds a value
     pub(crate) fn compute_startup(&self, id: OpId, slot: DefinitionSlot) -> R<()> {
         let op = &self.prog.ops[id as usize];
+        if matches!(
+            op.body,
+            Expr::Builtin(Bi::Java(crate::java::Java::IoEnv), _)
+        ) {
+            if !self.environment_loaded.get() {
+                for (key, value) in
+                    warpspec_sema::order::io_environment(&[]).map_err(Fault::unsupported)?
+                {
+                    self.prog.interner.atom(&key);
+                    self.prog.interner.atom(&value);
+                }
+                self.environment_loaded.set(true);
+            }
+            return Ok(());
+        }
         if !op.rec_fn {
             return match slot {
                 DefinitionSlot::Own => self.call_global(id, &[], &None, &Ctx::CONSTANT),
@@ -3003,7 +3018,12 @@ impl<'p> Machine<'p> {
     fn fold_global(&self, id: OpId) -> R<Value> {
         let op = &self.prog.ops[id as usize];
         let ranked = self.prog.interner.ranked();
-        let v = self.eval(&op.body, &None, &Ctx::CONSTANT)?;
+        // a deferred SpecProcessor fold runs with startup control even when
+        // the first use happens to be an application
+        let outer = self.keep_lazy.replace(false);
+        let result = self.eval(&op.body, &None, &Ctx::CONSTANT);
+        self.keep_lazy.set(outer);
+        let v = result?;
         // TLC computes every such definition at startup, in their order, and interns a
         // string one makes then; the startup pass computes each that may make one, so
         // a new string here is one that pass missed, whose rank may not be TLC's
@@ -3434,22 +3454,38 @@ impl<'p> Machine<'p> {
         keys: &mut Vec<Value>,
         f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
     ) -> R<bool> {
+        // FcnParams creates every enumerator before inspecting the first key.
+        // Even a domain past an empty one must sort, and must sort only once
+        let domains = sets
+            .iter()
+            .map(|s| Members::normalized(s, self.budget()))
+            .collect::<R<Vec<_>>>()?;
+        self.each_domain_key(binds, &domains, env, keys, f)
+    }
+
+    fn each_domain_key(
+        &self,
+        binds: &'p [Bind],
+        domains: &[Members],
+        env: &Env<'p>,
+        keys: &mut Vec<Value>,
+        f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
+    ) -> R<bool> {
         let Some((b, rest)) = binds.split_first() else {
             return f(env, keys);
         };
-        let set = &sets[0];
+        let members = &domains[0];
         let go = |x: &Value,
                   keys: &mut Vec<Value>,
                   f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>|
          -> R<bool> {
             let env2 = push(env, bind_slots(b, x)?);
             keys.push(x.clone());
-            let more = self.each_binding_keys(rest, &sets[1..], &env2, keys, f)?;
+            let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
             keys.pop();
             Ok(more)
         };
         let budget = self.budget();
-        let members = Members::normalized(set, budget)?;
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
@@ -3460,18 +3496,9 @@ impl<'p> Machine<'p> {
         Ok(true)
     }
 
-    /// A tuple or update needs a value slot even when it holds an unapplied function
-    fn eval_component(
-        &self,
-        x: &'p Expr,
-        env: &Env<'p>,
-        cx: &Ctx,
-        mode: Option<LazyMode>,
-    ) -> R<Value> {
-        let Some(mode) = mode else {
-            return self.eval(x, env, cx);
-        };
-        match self.eval_lazy_mode(x, env, cx, mode)? {
+    /// A nested operand needs a value slot even for an unapplied lambda
+    fn eval_component(&self, x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        match self.eval_lazy_mode(x, env, cx, LazyMode::KeepAll)? {
             Callable::Val(v) => Ok(v),
             Callable::Lambda {
                 binds,
@@ -3495,9 +3522,8 @@ impl<'p> Machine<'p> {
         ups: &'p [(Vec<PathEl>, Expr)],
         env: &Env<'p>,
         cx: &Ctx,
-        mode: Option<LazyMode>,
     ) -> R<Value> {
-        let mut v = self.eval_component(f, env, cx, mode)?;
+        let mut v = self.eval(f, env, cx)?;
         for (path, x) in ups {
             let keys = path
                 .iter()
@@ -3506,7 +3532,7 @@ impl<'p> Machine<'p> {
                     PathEl::Idx(ix) => {
                         let vs = ix
                             .iter()
-                            .map(|i| self.eval_component(i, env, cx, mode))
+                            .map(|i| self.eval(i, env, cx))
                             .collect::<R<Vec<_>>>()?;
                         if vs.len() == 1 {
                             Ok(vs.into_iter().next().expect("one index"))
@@ -3516,20 +3542,12 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect::<R<Vec<_>>>()?;
-            v = self.except(&v, &keys, x, env, cx, mode)?;
+            v = self.except(&v, &keys, x, env, cx)?;
         }
         Ok(v)
     }
 
-    fn except(
-        &self,
-        v: &Value,
-        keys: &[Value],
-        x: &'p Expr,
-        env: &Env<'p>,
-        cx: &Ctx,
-        mode: Option<LazyMode>,
-    ) -> R<Value> {
+    fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if keys.is_empty() {
             return Ok(v.clone());
         }
@@ -3542,7 +3560,7 @@ impl<'p> Machine<'p> {
                 cur = next;
             }
             let env2 = push(env, vec![Binding::Val(cur)]);
-            let new = self.eval_component(x, &env2, cx, mode)?;
+            let new = self.eval(x, &env2, cx)?;
             return self.take_except_val(v, keys, new);
         }
         let Some((k, rest)) = keys.split_first() else {
@@ -3597,10 +3615,9 @@ impl<'p> Machine<'p> {
         };
         let new = if rest.is_empty() {
             let env2 = push(env, vec![Binding::Val(old)]);
-            self.eval_component(x, &env2, cx, mode)?
-                .normalized(self.budget())?
+            self.eval(x, &env2, cx)?.normalized(self.budget())?
         } else {
-            self.except(&old, rest, x, env, cx, mode)?
+            self.except(&old, rest, x, env, cx)?
         };
         replace_at(v, k, new, self.budget())
     }

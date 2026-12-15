@@ -1281,6 +1281,53 @@ fn mixed_domains_stay_lazy_until_a_function_is_listed() {
     }
 }
 
+/// TLC passes KeepLazy through the entire target of an application, including
+/// operator bodies, selected fields and arguments evaluated by a Java override
+#[test]
+fn application_targets_inherit_lazy_evaluation() {
+    let tla = r#"---- MODULE M ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+f == [y \in {1, "a"} |-> 0]
+R == [a |-> [k \in {1, "a"} |-> 0]]
+G(n) == [a |-> [k \in {n, "a"} |-> 0]]
+F == [i \in {1} |-> [k \in {1, "a"} |-> 0]]
+H == [i \in 1..1 |-> [k \in {1, "a"} |-> 0]]
+T == [i \in {1} |-> <<[k \in {1, "a"} |-> 0]>>]
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+    /\ R.a[1] = 0
+    /\ G(1).a[1] = 0
+    /\ [a |-> [k \in {1, "a"} |-> 0]].a[1] = 0
+    /\ F[1][1] = 0
+    /\ H[1][1] = 0
+    /\ T[1][1][1] = 0
+    /\ ([a |-> f, b |-> 1])["b"] = 1
+    /\ ([a |-> f, b |-> 1])["a"][1] = 0
+    /\ ([[a |-> f, b |-> 1] EXCEPT !.b = 2])["b"] = 2
+    /\ (LET r == [a |-> f, b |-> 1] IN r["b"]) = 1
+    /\ (1 :> f @@ 2 :> 1)[2] = 1
+    /\ (1 :> f)[1][1] = 0
+    /\ ([a |-> [b |-> f, c |-> 1]]).a["c"] = 1
+    /\ Tail(<<f, 1>>)[1] = 1
+    /\ Append(<<f>>, 1)[2] = 1
+    /\ (<<f>> \o <<1>>)[2] = 1
+    /\ SubSeq(<<f, 1>>, 2, 2)[1] = 1
+    /\ (IF x = 0 THEN <<f, 1>> ELSE <<1, 1>>)[2] = 1
+    /\ (CASE x = 0 -> <<f, 1>> [] OTHER -> <<1, 1>>)[2] = 1
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        }
+    }
+}
+
 /// Outside an application TLC sorts the mixed domain even when a sequence
 /// operation, record projection or EXCEPT would discard the function
 #[test]
@@ -1303,6 +1350,7 @@ fn mixed_domains_are_sorted_outside_an_application() {
         "<<TopF>> # <<>>",
         "Len(<<TopF>>) = 1",
         "{TopF} # {}",
+        r#"([a \in {}, b \in {1, "a"} |-> 0]) = <<>>"#,
     ] {
         let tla = format!(
             r#"---- MODULE M ----

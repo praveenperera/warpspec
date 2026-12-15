@@ -883,6 +883,14 @@ impl EffectBuiltins {
         self.0.borrow_mut().set_startup(on);
     }
 
+    /// IOUtils interns every entry, even if no use needs the whole record
+    pub(crate) fn load_environment(&self) -> R<()> {
+        let mut b = self.0.borrow_mut();
+        b.java_effect(JavaOverride::IoEnv)?;
+        b.startup_environment()?;
+        Ok(())
+    }
+
     /// A failed input conversion is final even for an unused definition
     pub(crate) fn check_startup_records(&self) -> R<()> {
         self.0
@@ -1739,7 +1747,7 @@ impl Builtins {
 
     fn record_mode(&self) -> RecordMode<'_> {
         match self.mode {
-            Replay::Live if self.startup => RecordMode::Startup(&self.record_stop),
+            Replay::Live if self.startup => RecordMode::Startup(&self.record_stop, &self.order),
             Replay::Live => RecordMode::Compile,
             Replay::Startup | Replay::AfterCheck(_) => RecordMode::Replay,
         }
@@ -2967,7 +2975,8 @@ impl Builtins {
             ("Json!ToJsonArray", [v]) => {
                 array_writer(v, classes.first()).and_then(|write| self.json_pure(v, held(0), write))
             }
-            ("Json!ToJsonObject", [v]) => self.json_pure(v, held(0), json_object),
+            ("Json!ToJsonObject", [v]) => object_writer(v, classes.first())
+                .and_then(|write| self.json_pure(v, held(0), write)),
             ("CBOR!ToCBOR", [v]) => cbor::encode(v, "ToCBOR").map(bytes_tuple),
             ("CBOR!FromCBOR", [v])
                 if !matches!(
@@ -3078,13 +3087,14 @@ impl Builtins {
                         .into()
                 })
             }),
-            ("IOUtils!IOEnv", []) => CV::input_record(
-                self.env()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), CV::Str(v.clone())))
-                    .collect(),
-                self.record_mode(),
-            ),
+            ("IOUtils!IOEnv", []) => self
+                .env()
+                .map(|vars| {
+                    vars.iter()
+                        .map(|(k, v)| (k.clone(), CV::Str(v.clone())))
+                        .collect()
+                })
+                .and_then(|fields| CV::input_record(fields, self.record_mode())),
             ("IOUtils!atoi", [CV::Str(s)]) => s
                 .parse::<i32>()
                 .map(|i| CV::Int(i as i64))
@@ -3094,7 +3104,9 @@ impl Builtins {
             ("Json!ToJsonArray", [v]) => {
                 array_writer(v, classes.first()).and_then(|write| self.json(v, held(0), write))
             }
-            ("Json!ToJsonObject", [v]) => self.json(v, held(0), json_object),
+            ("Json!ToJsonObject", [v]) => {
+                object_writer(v, classes.first()).and_then(|write| self.json(v, held(0), write))
+            }
             ("Json!JsonSerialize", [CV::Str(p), v]) => self.json_serialize(p, v, held(1)),
             ("Json!ndJsonSerialize", [CV::Str(p), v]) => self.nd_json_serialize(p, v, held(1)),
             ("Json!JsonDeserialize", [CV::Str(p)]) => self.json_deserialize(p),
@@ -3258,23 +3270,47 @@ impl Builtins {
     /// Environment names are strings even when they cannot be printed as record fields
     pub(crate) fn env_domain(&mut self) -> R<CV> {
         self.java_effect(JavaOverride::IoEnv)?;
-        Ok(CV::set(self.env().keys().cloned().map(CV::Str).collect()))
+        let order = self.order.clone();
+        let vars = self.env()?;
+        for name in vars.keys() {
+            order.intern(name, crate::cv::MadeAt::AfterSearch)?;
+        }
+        Ok(CV::set(vars.keys().cloned().map(CV::Str).collect()))
     }
 
     /// Read one variable without constructing a record from unrelated names
     pub(crate) fn env_field(&mut self, name: &str) -> R<CV> {
         self.java_effect(JavaOverride::IoEnv)?;
-        self.env()
+        let v = self
+            .env()?
             .get(name)
             .cloned()
-            .map(CV::Str)
-            .ok_or_else(|| eval_error(format!("no field {name} in IOEnv")))
+            .ok_or_else(|| eval_error(format!("no field {name} in IOEnv")))?;
+        self.order.intern(&v, crate::cv::MadeAt::AfterSearch)?;
+        Ok(CV::Str(v))
     }
 
-    fn env(&mut self) -> &BTreeMap<String, String> {
+    fn startup_environment(&mut self) -> R<&BTreeMap<String, String>> {
+        self.effect(Effect::Reads("the environment (IOEnv)".into()));
+        if let Some(ref vars) = self.env {
+            return Ok(vars);
+        }
+        let entries = warpspec_sema::order::io_environment(&self.config.env)?;
+        for (key, value) in &entries {
+            self.order.intern_environment(key)?;
+            self.order.intern_environment(value)?;
+        }
+        Ok(self.env.insert(entries.into_iter().collect()))
+    }
+
+    fn env(&mut self) -> R<&BTreeMap<String, String>> {
+        // a projection can run before the startup walk reaches IOEnv itself
+        if self.made_at() == Some(crate::cv::MadeAt::Startup) {
+            return self.startup_environment();
+        }
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
         let env_overrides = &self.config.env;
-        self.env.get_or_insert_with(|| {
+        Ok(self.env.get_or_insert_with(|| {
             let mut vars: BTreeMap<String, String> = std::env::vars_os()
                 .map(|(k, v)| {
                     (
@@ -3290,7 +3326,7 @@ impl Builtins {
                 };
             }
             vars
-        })
+        }))
     }
 
     /// IOUtils requires tuples for commands and templates and records for TXT options.
@@ -3697,11 +3733,19 @@ impl Builtins {
         Ok(CV::Bool(true))
     }
 
+    fn json_input(&self, j: &serde_json::Value) -> R<CV> {
+        let mode = match self.record_mode() {
+            RecordMode::Compile => RecordMode::Search(&self.order),
+            mode => mode,
+        };
+        from_json(j, mode)
+    }
+
     fn json_deserialize(&mut self, path: &str) -> R<CV> {
         let text = self.read_file(path, "JsonDeserialize")?;
         let j: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
-        let v = from_json(&j, self.record_mode())?;
+        let v = self.json_input(&j)?;
         // the Java builds each record with its fields in the file's order
         self.note_unsorted_in(&v);
         Ok(v)
@@ -3719,7 +3763,7 @@ impl Builtins {
             let j: serde_json::Value = serde_json::from_str(line).map_err(|e| {
                 eval_error(format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1))
             })?;
-            out.push(from_json(&j, self.record_mode())?);
+            out.push(self.json_input(&j)?);
         }
         let v = CV::Tup(out);
         self.note_unsorted_in(&v);
@@ -5754,6 +5798,11 @@ fn record_in_order(
     ord: Option<&Printer>,
     held: &HeldFields,
 ) -> Vec<(String, CV)> {
+    if let CV::Rec(rec) | CV::ReplayRecord(rec) = v
+        && rec.observed()
+    {
+        return rec.printed().cloned().collect();
+    }
     match ord {
         Some(p) => p.fields(v, fs, held),
         None => fs.to_vec(),
@@ -5971,6 +6020,17 @@ fn array_writer(v: &CV, class: Option<&HeldClass>) -> R<JsonWriter> {
     }
 }
 
+// a function on 1..n becomes a JSON array, a tuple an object keyed from zero
+fn object_writer(v: &CV, class: Option<&HeldClass>) -> R<JsonWriter> {
+    match (v, class) {
+        (CV::Tup(_), Some(HeldClass::Function)) => Ok(json_node),
+        (CV::Tup(_), Some(HeldClass::Unknown) | None) => {
+            Err("ToJsonObject of a value whose Java class is unknown".into())
+        }
+        _ => Ok(json_object),
+    }
+}
+
 fn json_array(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
     let mut o = String::new();
     match v {
@@ -5996,18 +6056,25 @@ fn json_object(v: &CV, ord: Option<&Printer>, held: &HeldFields) -> R<Json> {
 /// numbers as 32-bit integers (see [`gson_int`])
 fn from_json(j: &serde_json::Value, mode: RecordMode<'_>) -> R<CV> {
     use serde_json::Value as J;
+    // Json.getValue interns each key before reading its value, in file order
+    let string = |s: &str| -> R<String> {
+        if let RecordMode::Startup(_, order) = mode {
+            order.intern(s, crate::cv::MadeAt::Startup)?;
+        }
+        Ok(s.to_owned())
+    };
     Ok(match j {
         J::Array(xs) => CV::Tup(xs.iter().map(|x| from_json(x, mode)).collect::<R<_>>()?),
         J::Object(m) => {
             return CV::input_record(
                 m.iter()
-                    .map(|(k, v)| Ok((k.clone(), from_json(v, mode)?)))
+                    .map(|(k, v)| Ok((string(k)?, from_json(v, mode)?)))
                     .collect::<R<_>>()?,
                 mode,
             );
         }
         J::Bool(b) => CV::Bool(*b),
-        J::String(s) => CV::Str(s.clone()),
+        J::String(s) => CV::Str(string(s)?),
         J::Number(n) => CV::Int(gson_int(n)),
         J::Null => return Err(eval_error("JSON null has no TLA+ value".into())),
     })

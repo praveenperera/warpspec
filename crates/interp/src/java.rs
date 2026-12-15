@@ -868,7 +868,7 @@ impl<'p> Machine<'p> {
             Some(a) => a.rank() > self.prog.interned_at_load,
             None => i.ranked() > self.prog.interned_at_load,
         };
-        if fresh {
+        if fresh && !self.environment_loaded.get() {
             return Err(Fault::unsupported(format!(
                 "IOEnv.{}, a string TLC interned when it loaded IOUtils, before the strings this check has made since",
                 name.as_str()

@@ -950,6 +950,9 @@ pub(crate) fn run_startup<'a>(
         if matches!(step, StartupStep::Define { compute: false, .. }) {
             return Ok(());
         }
+        if g.defs.get(n).is_some_and(|d| g.io_env_body(&d.body)) {
+            return g.builtins.load_environment().map_err(|m| eyre!(m));
+        }
         g.builtins.set_startup(true);
         g.builtins
             .set_substituting(matches!(step, StartupStep::Substitute { .. }));
@@ -1169,8 +1172,7 @@ fn startup_plan<'g>(
             }
             // IOEnv keeps the environment as a map until a use needs its whole record
             let compute = !state
-                && !g.io_env_body(&d.body)
-                && (effects || makes_strings(name, g, &mut strings));
+                && (g.io_env_body(&d.body) || effects || makes_strings(name, g, &mut strings));
             steps.push(StartupStep::Define {
                 name,
                 compute,
