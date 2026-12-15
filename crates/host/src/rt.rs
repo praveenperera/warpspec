@@ -25,8 +25,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use warpspec_abi::effect_gate::{AfterSearch, EffectGate, EffectStage, FirstOwner, LiveAuthority, StartupOutcome};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+
+use warpspec_abi::effect_io;
 
 /// Runtime operations visible when TLC recovers a behavior
 #[derive(Clone, Copy, Debug)]
@@ -142,38 +143,22 @@ struct Worker {
 }
 
 thread_local! {
-    static HOOK_STATE: RefCell<Worker> = RefCell::default();
+    static HOOK_STATE: RefCell<Worker> = const { RefCell::new(Worker {
+        level: None,
+        cut: ActionReplay::Search,
+        recovery_lines: None,
+        done: Vec::new(),
+        reads: Vec::new(),
+        print: Print { on: false, fx: 0, parts: Vec::new(), cur: Vec::new() },
+        recording: None,
+    }) };
 }
 
 fn worker<T>(f: impl FnOnce(&mut Worker) -> T) -> T {
     HOOK_STATE.with_borrow_mut(f)
 }
 
-warpspec_abi::effect_io!();
-
-static OUTPUT: Mutex<Option<LiveOutput>> = Mutex::new(None);
-
-/// The compiled runner sends output to its parent, which owns verdict publication
-struct LiveOutput {
-    gate: EffectGate,
-    authority: LiveAuthority,
-}
-
-impl LiveOutput {
-    fn new() -> Self {
-        let mut gate = EffectGate::new(AfterSearch::Nothing).expect("runtime effect gate");
-        let authority = gate.grant_live(FirstOwner::Compiled).expect("fresh runner").authority;
-        // the generator has already evaluated startup before launching this model
-        gate.commit_startup(&authority, StartupOutcome::Evaluated).expect("fresh startup");
-        Self { gate, authority }
-    }
-
-    fn print(&mut self, text: &[u8]) {
-        let permit = self.gate.authorize_print(&self.authority, EffectStage::Search).expect("live runner output");
-        // a closed stdout loses the line, as it would lose TLC's
-        let _ = effect_io::print(permit, text);
-    }
-}
+effect_io!(runner);
 
 #[derive(Default)]
 struct Print {
@@ -263,7 +248,6 @@ fn regs() -> std::sync::MutexGuard<'static, BTreeMap<i64, i64>> {
 /// [`replay_from_start`]
 pub fn begin() {
     HOOK_STATE.take();
-    OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take();
     regs().clear();
     START.lock().unwrap_or_else(|e| e.into_inner()).clear();
     INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -669,7 +653,7 @@ impl PrintLog {
     }
 }
 
-/// Writes one print's text to stdout, each of its lines as `print: <line>`, in one write
+/// Keep a diagnostic print private or send a complete message to the parent
 fn print_line(text: &str) {
     if worker(|w| w.recovery_lines.as_mut().is_some_and(|lines| { lines.push(text.to_owned()); true })) {
         return;
@@ -678,14 +662,8 @@ fn print_line(text: &str) {
         log.lines.push(text.to_owned());
         return;
     }
-    let mut out = String::new();
-    for l in text.split('\n') {
-        out.push_str("print: ");
-        out.push_str(l);
-        out.push('\n');
-    }
-    OUTPUT.lock().unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(LiveOutput::new).print(out.as_bytes());
+    // a closed pipe loses the line, as it would lose TLC's
+    let _ = effect_io::RunnerPipe::frame(text).send();
 }
 
 impl RecoveryEffects {
@@ -1163,13 +1141,17 @@ mod tests {
 
     #[test]
     fn runtime_io_only_uses_the_permit_boundary() {
-        let source = include_str!("rt.rs").split_once("#[cfg(test)]").unwrap().0;
-        let compact: String = source.split_whitespace().collect();
-        for direct in ["fs::write", "OpenOptions", "process::Command", "Command::new",
-                       "SystemTime::now", "Instant::now", "stdout(", "println!", "print!"] {
+        let file = include_str!("rt.rs").replace("\r\n", "\n");
+        let (source, _) = file.rsplit_once("\n#[cfg(test)]\nmod tests {").unwrap();
+        let compact: String = source.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace).collect();
+        for direct in ["std::fs", "fs::write", "OpenOptions", "File::create", "std::process",
+                       "Command::new", "SystemTime::now", "Instant::now", "std::io",
+                       "stdout", ".write_all(", "println!", "print!", "writeln!", "write!"] {
             assert!(!compact.contains(direct), "direct runtime operation: {direct}");
         }
-        assert!(compact.contains("effect_io::print("));
+        assert_eq!(compact.matches("effect_io::RunnerPipe::frame(text).send(").count(), 1);
     }
 
     #[test]
@@ -1201,11 +1183,31 @@ mod tests {
     }
 
     #[test]
-    fn live_output_accounts_for_one_complete_print() {
-        let mut output = LiveOutput::new();
-        output.print(b"print: 42\n");
-        assert_eq!(output.gate.search().prints().get(), 1);
-        assert_eq!(output.gate.search().world_effects().get(), 0);
+    fn runner_pipe_frames_one_complete_print() {
+        let message = effect_io::RunnerPipe::frame("42\n43");
+        assert_eq!(message.as_bytes(), b"print: 42\nprint: 43\n");
+    }
+
+    #[test]
+    fn nested_recovery_restores_the_outer_capture_on_success_and_failure() {
+        let (inner, outer) = capture_recovery(|| {
+            print_line("before");
+            let (_, inner) = capture_recovery(|| {
+                print_line("inner");
+                Some(())
+            })?;
+            print_line("between");
+            let rejected = capture_recovery::<()>(|| {
+                print_line("discarded");
+                None
+            });
+            assert_eq!(rejected, None);
+            print_line("after");
+            Some(inner)
+        }).unwrap();
+        assert_eq!(inner, ["inner"]);
+        assert_eq!(outer, ["before", "between", "after"]);
+        assert!(worker(|w| w.recovery_lines.is_none()));
     }
 
     #[test]

@@ -118,6 +118,9 @@ pub struct WorldWritePermit<'a>(PhantomData<&'a mut EffectGate>);
 #[must_use]
 pub struct ProcessPermit<'a>(PhantomData<&'a mut EffectGate>);
 
+/// Destination for prints that a handoff or a stopped check can still discard
+pub enum BufferedOutput {}
+
 /// Permission for one print, with its destination fixed by the issuer
 ///
 /// ```compile_fail,E0423
@@ -135,7 +138,7 @@ pub struct ProcessPermit<'a>(PhantomData<&'a mut EffectGate>);
 /// fn duplicate(p: PrintPermit<'_>) { let _pair = (p, p); }
 /// ```
 #[must_use]
-pub struct PrintPermit<'a, Destination = LiveAuthority>(PhantomData<&'a mut Destination>);
+pub struct PrintPermit<'a, Destination = BufferedOutput>(PhantomData<&'a mut Destination>);
 
 /// Permission for one clock read already accounted for by the issuer
 ///
@@ -255,7 +258,8 @@ impl EffectGate {
 /// Define the standard-library boundary in a consumer that links std
 ///
 /// Each operation consumes its token. No file handle or command builder escapes.
-/// The live output function cannot accept a speculative print.
+/// Only a published verdict can send lines to stdout. The runner form defines only
+/// the framed protocol for the parent process, which captures the runner's output.
 ///
 /// ```
 /// use warpspec_abi::effect_gate::*;
@@ -269,16 +273,27 @@ impl EffectGate {
 /// let (done, lines) = capture.complete_with_prints(StartupOutcome::Evaluated);
 /// assert_eq!(lines, ["startup", "search"]);
 /// assert_eq!(done.search_prints().get(), 1);
-/// let owner = gate.grant_live(FirstOwner::Compiled).unwrap().authority;
+/// let mut recheck = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Recheck));
+/// assert_eq!(recheck.withhold_committed(WorldEffect::FileWrite), SpeculativeEffect::Withheld(WorldEffect::FileWrite));
+/// assert!(!recheck.cannot_replay_reads());
+/// let mut tier = effect_io::Capture::new(gate.speculative_ledger(SpeculativeRun::Tier0));
+/// tier.print("discarded".into());
+/// let ledger = tier.into_ledger();
+/// assert_eq!(ledger.skipped_external_effects().get(), 1);
+/// let owner = gate.promote_tier0(ledger).unwrap().authority;
 /// let path = std::env::temp_dir().join(format!("warpspec-output-{}", std::process::id()));
 /// effect_io::write(gate.authorize_write(&owner, EffectStage::Startup).unwrap(), &path, b"a").unwrap();
 /// effect_io::append(gate.authorize_write(&owner, EffectStage::Startup).unwrap(), &path, b"b").unwrap();
 /// let bytes = std::fs::read(&path).unwrap();
-/// std::fs::remove_file(path).unwrap();
+/// std::fs::remove_file(&path).unwrap();
 /// assert_eq!(bytes, b"ab");
-/// let command = effect_io::Process { program: "rustc".as_ref(), args: &["--version".into()], cwd: None, env: &[] };
-/// let output = effect_io::process(gate.authorize_process(&owner, EffectStage::Startup).unwrap(), command).unwrap();
-/// assert!(output.status.success() && output.stdout.starts_with(b"rustc "));
+/// let mut buffer = effect_io::Buffer::default();
+/// buffer.push(gate.authorize_print(&owner, EffectStage::Startup).unwrap(), "kept".into());
+/// assert_eq!(buffer.into_lines(), ["kept"]);
+/// let missing = path.join("missing-program");
+/// let command = effect_io::Process { program: missing.as_os_str(), args: &[], cwd: None, env: &[] };
+/// let result = effect_io::process(gate.authorize_process(&owner, EffectStage::Startup).unwrap(), command);
+/// assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 /// assert!(effect_io::now(gate.authorize_clock(&owner, EffectStage::Startup).unwrap()) > std::time::UNIX_EPOCH);
 /// ```
 ///
@@ -288,26 +303,80 @@ impl EffectGate {
 ///     effect_io::print(ledger.authorize_print(), b"line");
 /// }
 /// ```
+///
+/// ```compile_fail,E0308
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn leak(gate: &mut EffectGate, owner: &LiveAuthority) {
+///     effect_io::print(gate.authorize_print(owner, EffectStage::Search).unwrap(), b"line");
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn leak(stage: &mut OrderedReplay) {
+///     effect_io::print(stage.authorize_print().unwrap(), b"line");
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use warpspec_abi::effect_gate::*;
+/// warpspec_abi::effect_io!();
+/// fn leak(stage: &mut PostconditionRun) {
+///     effect_io::print(stage.authorize_print().unwrap(), b"line");
+/// }
+/// ```
 #[macro_export]
 macro_rules! effect_io {
+    (runner) => {
+        mod effect_io {
+            use ::std::io::{self, Write};
+
+            /// A single framed message to the parent, which decides whether to publish it
+            pub(super) struct RunnerPipe(::std::string::String);
+
+            impl RunnerPipe {
+                pub(super) fn frame(text: &str) -> Self {
+                    let mut message = ::std::string::String::new();
+                    for line in text.split('\n') {
+                        message.push_str("print: ");
+                        message.push_str(line);
+                        message.push('\n');
+                    }
+                    Self(message)
+                }
+
+                pub(super) fn as_bytes(&self) -> &[u8] {
+                    self.0.as_bytes()
+                }
+
+                pub(super) fn send(self) -> io::Result<()> {
+                    let mut pipe = io::stdout().lock();
+                    pipe.write_all(self.as_bytes())?;
+                    pipe.flush()
+                }
+            }
+        }
+    };
     () => {
         /// TLA+ operations authorized by the effect gate
         pub(crate) mod effect_io {
-            use std::io::{self, Write};
-            use std::path::Path;
-            use std::ffi::{OsStr, OsString};
-            use std::process::{Command, Output, Stdio};
+            use ::std::io::{self, Write};
+            use ::std::path::Path;
+            use ::std::ffi::{OsStr, OsString};
+            use ::std::process::{Command, Output, Stdio};
             use $crate::effect_gate::{SpeculativeLedger, CompletedLedger, StartupOutcome};
             use $crate::effect_gate::{ClockPermit, PrintPermit, ProcessPermit, WorldWritePermit};
 
             /// Replace the contents of a file
             pub fn write(_: WorldWritePermit<'_>, path: &Path, data: &[u8]) -> io::Result<()> {
-                std::fs::write(path, data)
+                ::std::fs::write(path, data)
             }
 
             /// Append to a file, creating it if needed
             pub fn append(_: WorldWritePermit<'_>, path: &Path, data: &[u8]) -> io::Result<()> {
-                std::fs::OpenOptions::new()
+                ::std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(path)?
@@ -342,21 +411,38 @@ macro_rules! effect_io {
                 command.output()
             }
 
+            /// Output owned by one revocable run, discarded with that run
+            #[derive(Default)]
+            pub struct Buffer(::std::vec::Vec<::std::string::String>);
+
+            impl Buffer {
+                /// Append a live print without publishing it
+                pub fn push(&mut self, _: PrintPermit<'_, $crate::effect_gate::BufferedOutput>, line: ::std::string::String) {
+                    self.0.push(line);
+                }
+
+                /// Transfer the lines to the owner's private result
+                #[must_use]
+                pub fn into_lines(self) -> ::std::vec::Vec<::std::string::String> {
+                    self.0
+                }
+            }
+
             /// A speculative run with private storage supplied by the std consumer
             pub struct Capture {
                 ledger: SpeculativeLedger,
-                lines: std::vec::Vec<std::string::String>,
+                lines: ::std::vec::Vec<::std::string::String>,
             }
 
             impl Capture {
                 /// Keep this ledger and its output together until completion
                 pub fn new(ledger: SpeculativeLedger) -> Self {
-                    Self { ledger, lines: std::vec::Vec::new() }
+                    Self { ledger, lines: ::std::vec::Vec::new() }
                 }
 
                 /// Record a line in the private output only
-                pub fn print(&mut self, line: std::string::String) {
-                    fn append(_: PrintPermit<'_, SpeculativeLedger>, lines: &mut std::vec::Vec<std::string::String>, line: std::string::String) {
+                pub fn print(&mut self, line: ::std::string::String) {
+                    fn append(_: PrintPermit<'_, SpeculativeLedger>, lines: &mut ::std::vec::Vec<::std::string::String>, line: ::std::string::String) {
                         lines.push(line);
                     }
                     append(self.ledger.authorize_print(), &mut self.lines, line);
@@ -377,20 +463,41 @@ macro_rules! effect_io {
                     self.ledger.record(event)
                 }
 
+                /// Account for a world effect already performed by committed startup
+                pub fn withhold_committed(&mut self, effect: $crate::effect_gate::WorldEffect) -> $crate::effect_gate::SpeculativeEffect {
+                    self.ledger.withhold_committed(effect)
+                }
+
+                /// Whether the reads already prevent reuse
+                pub fn cannot_replay_reads(&self) -> bool {
+                    self.ledger.cannot_replay_reads()
+                }
+
+                /// Discard the private lines for promotion and prevent reuse of a result missing them
+                #[must_use]
+                pub fn into_ledger(mut self) -> SpeculativeLedger {
+                    for _ in self.lines {
+                        self.ledger.record($crate::effect_gate::EffectEvent::External(
+                            $crate::effect_gate::ExternalEffect::Print,
+                        ));
+                    }
+                    self.ledger
+                }
+
                 /// Preserve both the private lines and the evidence needed for adoption
                 #[must_use = "keep the lines with the result until the gate decides whether to adopt it"]
-                pub fn complete_with_prints(self, outcome: StartupOutcome) -> (CompletedLedger, std::vec::Vec<std::string::String>) {
+                pub fn complete_with_prints(self, outcome: StartupOutcome) -> (CompletedLedger, ::std::vec::Vec<::std::string::String>) {
                     (self.ledger.complete(outcome), self.lines)
                 }
             }
 
             /// Read the wall clock once
-            pub fn now(_: ClockPermit<'_>) -> std::time::SystemTime {
-                std::time::SystemTime::now()
+            pub fn now(_: ClockPermit<'_>) -> ::std::time::SystemTime {
+                ::std::time::SystemTime::now()
             }
 
-            /// Write one complete live print without interleaving other workers' lines
-            pub fn print(_: PrintPermit<'_>, text: &[u8]) -> io::Result<()> {
+            /// Publish one print after the verdict stands
+            pub fn print(_: PrintPermit<'_, $crate::effect_gate::PublishOutput>, text: &[u8]) -> io::Result<()> {
                 let mut out = io::stdout().lock();
                 out.write_all(text)?;
                 out.flush()
@@ -1483,14 +1590,31 @@ impl PostconditionRun {
 }
 
 /// Permission to publish the output of the run whose verdict stands, once, which ends the
-/// check
+/// check. Publication cannot evaluate new processes or clock reads
+///
+/// ```compile_fail,E0599
+/// fn run(output: &mut warpspec_abi::effect_gate::PublishOutput) { output.authorize_process(); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn read(output: &mut warpspec_abi::effect_gate::PublishOutput) { output.authorize_clock(); }
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct PublishOutput {
     owner: LiveOwner,
-    effects: SearchEffects,
 }
 
 impl PublishOutput {
+    /// Release one line from the final output
+    pub fn authorize_print(&mut self) -> PrintPermit<'_, Self> {
+        PrintPermit(PhantomData)
+    }
+
+    /// Commit a pending write from the final result
+    pub fn authorize_write(&mut self) -> WorldWritePermit<'_> {
+        WorldWritePermit(PhantomData)
+    }
+
     /// The engine whose output to publish
     pub const fn owner(&self) -> LiveOwner {
         self.owner
@@ -1539,9 +1663,6 @@ macro_rules! post_search_permits {
 post_search_permits!(OrderedReplay, OrderedReplay::emit);
 post_search_permits!(PostconditionRun, |post: &mut PostconditionRun, effect| Ok(
     post.emit(effect)
-));
-post_search_permits!(PublishOutput, |output: &mut PublishOutput, effect| Ok(
-    output.effects.account(effect)
 ));
 
 /// A transition the gate refused, leaving its state as it was
@@ -2469,10 +2590,7 @@ impl EffectGate {
     pub fn publish_output(&mut self) -> Result<PublishOutput, EffectGateError> {
         let owner = self.settled_verdict()?;
         self.live = LiveExecutionPhase::Published { owner };
-        Ok(PublishOutput {
-            owner,
-            effects: SearchEffects::default(),
-        })
+        Ok(PublishOutput { owner })
     }
 }
 
@@ -2620,10 +2738,15 @@ mod tests {
         assert_eq!(live.search().prints().get(), 1);
         assert_eq!(live.search().clock_reads().get(), 1);
         let mut output = live.publish_output().unwrap();
-        let _write = output.authorize_write().unwrap();
-        let _print = output.authorize_print().unwrap();
-        assert_eq!(output.effects.world_effects().get(), 1);
-        assert_eq!(output.effects.prints().get(), 1);
+        let _write: WorldWritePermit<'_> = output.authorize_write();
+        let _print: PrintPermit<'_, PublishOutput> = output.authorize_print();
+        assert_eq!(output.owner(), LiveOwner::Compiled);
+        assert_eq!(
+            live.live(),
+            LiveExecutionPhase::Published {
+                owner: LiveOwner::Compiled
+            }
+        );
     }
 
     const PRINT: EffectEvent = EffectEvent::External(ExternalEffect::Print);
