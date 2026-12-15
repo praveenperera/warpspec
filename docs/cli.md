@@ -50,6 +50,8 @@ The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to
 
 A bare `INSTANCE` keeps the Java overrides of the top-level module that defines each operator. A nested module with the same name uses its own definitions. In `Bags`, `BagIn` and `CopiesIn` check only the selected count. It must be an integer. `BagIn` is true only for a positive count. `BagCardinality` and `(+)` require all counts to be positive integers.
 
+`BagUnion` and `BagOfAll` copy the first count for each output key. When a key occurs again, both counts must be integers. A failed conversion exits 75 during successor evaluation. A sum outside the signed 32-bit range exits 255. `Cardinality` and `SetToBag` also exit 75 if TLC cannot compare two members of the selected set, such as `0` and `TRUE`.
+
 Without `--cpu` or `--gpu`, a cold check first runs on the CPU on the built-in interpreter ([below](#the-interpreter-and-the-cpu-backends)), which answers a small model itself. A check the interpreter promotes, or a model already in the cache, runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. `--gpu` goes straight to the GPU, skipping the interpreter.
 
 ### What a check needs

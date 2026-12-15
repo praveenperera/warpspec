@@ -10488,6 +10488,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             V::C(c) => Ok(V::C(CV::Int(c.elems()?.len() as i64))),
             V::Set(_, ws) => {
+                self.check_set_sort(cx, s)?;
                 let parts: Vec<Root> = ws
                     .iter()
                     .filter(|(_, m)| *m != 0)
@@ -10503,9 +10504,37 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(self.ti(cx, Root::combine(&parts, BinOp::Add), Some((0, most))))
             }
             V::Sparse(..) => Ok(self.sp_card(cx, s)),
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.card(cx, set),
+            V::X(sx)
+                if let SetX::Guarded(ms) = &**sx
+                    && ms.iter().any(|(v, _)| !is_const(v)) =>
+            {
+                // a runtime member may have no listing. Count its first occurrence
+                // only and compare it with earlier members present in the same arm
+                self.check_set_sort(cx, s)?;
+                let mut first = Vec::with_capacity(ms.len());
+                for (i, (value, guard)) in ms.iter().enumerate() {
+                    if self.over_temps() {
+                        return Err(self.over_temps_err().into());
+                    }
+                    let mut fresh = guard.clone();
+                    for (other, present) in &ms[..i] {
+                        let both = self.and(cx, fresh.clone(), present.clone())?;
+                        let equal = self.test_reached(cx, &both, |cx| self.eq(cx, value, other))?;
+                        let duplicate = self.and(cx, both, equal)?;
+                        let unique = self.not(cx, duplicate)?;
+                        fresh = self.and(cx, fresh, unique)?;
+                    }
+                    first.push(fresh);
+                }
+                self.count(cx, first)
+            }
             V::Elems(_) | V::X(_) => {
                 if let Some(c) = self.const_cv(s) {
-                    return Ok(V::C(CV::Int(c.elems()?.len() as i64)));
+                    return self.card(cx, &V::C(c));
+                }
+                if matches!(s, V::Elems(_)) {
+                    self.check_set_sort(cx, s)?;
                 }
                 let m = self.materialize(cx, s)?;
                 self.card(cx, &m)
@@ -12962,6 +12991,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Checks the comparisons TLC makes when it normalizes an enumerated set
     fn check_set_sort(&self, cx: &mut Cx, x: &V) -> R<()> {
         match x {
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => self.check_set_sort(cx, set)?,
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => self.guarded_norm(cx, ms, true)?,
+            V::X(_) => {
+                // the guards on a materialized set decide which pairs TLC compares
+                let set = self.materialize(cx, x)?;
+                self.check_set_sort(cx, &set)?;
+            }
             V::C(CV::Set(xs)) if sort_stops(xs, &self.order) => {
                 self.check(cx, false.into(), Kind::Error(Raise::Core));
             }
@@ -20752,6 +20788,50 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(V::C(CV::Bool(true)))
     }
 
+    /// BagUnion and BagOfAll cast counts to IntValue only when two keys coincide
+    fn combine_bags(&self, cx: &mut Cx, bags: &[V], image: Option<&Bind<'a>>) -> R<V> {
+        let mut entries: Vec<(CV, V)> = Vec::new();
+        for bag in bags {
+            let Some(g) = graph(bag) else {
+                if top(bag).is_some_and(|t| t != Top::Fcn) {
+                    return Err(crate::cv::module_error(
+                        "Expected a function with a finite domain".into(),
+                    ));
+                }
+                return Err("combining bags with unknown domains".into());
+            };
+            'entry: for (key, count) in self.tlc_sorted(g)? {
+                let key = match image {
+                    Some(op) => {
+                        let mapped = self.call_vals(cx, op, vec![V::C(key)])?;
+                        self.const_cv(&mapped)
+                            .ok_or("BagOfAll with a runtime image key")?
+                    }
+                    None => key,
+                };
+                for (old, total) in &mut entries {
+                    if cv_tlc_eq(&key, old, &self.order)? {
+                        for value in [&*total, &count] {
+                            match top(value) {
+                                Some(Top::Int) => {}
+                                Some(_) => {
+                                    self.check(cx, false.into(), Kind::Error(Raise::Core));
+                                    return Ok(V::C(CV::Tup(vec![])));
+                                }
+                                None => return Err("adding bag counts of unknown type".into()),
+                            }
+                        }
+                        *total = self.arith(cx, "+", total.clone(), count)?;
+                        continue 'entry;
+                    }
+                }
+                entries.push((key, count));
+            }
+        }
+        let result = V::Fun(self.tlc_sorted(entries)?);
+        Ok(self.const_cv(&result).map_or(result, V::C))
+    }
+
     /// `n` applied to `args` as the evaluator computes it itself: TLC's operators, the
     /// standard modules' and the natively computed ones of the bundled modules
     fn apply_standard(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
@@ -20792,7 +20872,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let check = BagCheck::of(name).expect("lowered Bags method");
                 let mut scope = env.clone();
                 let mut values = Vec::new();
-                for param in params {
+                for param in check.values(params) {
                     let Ast::Ident(p) = param else { unreachable!() };
                     let value = self.lower_argument(cx, env, param)?;
                     values.push(value.value().clone());
@@ -20807,6 +20887,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     );
                 }
                 match check {
+                    BagCheck::Image => {
+                        let op = self.op_arg(env, &params[0])?;
+                        if let Bind::Op(_, _, body, _) = &op
+                            && warpspec_sema::overrides::StartupLiteral::of(body).is_some()
+                        {
+                            self.check(cx, false.into(), Kind::Error(Raise::Module));
+                            return Ok(V::C(CV::Tup(vec![])));
+                        }
+                        return self.combine_bags(cx, &values, Some(&op));
+                    }
                     BagCheck::Function | BagCheck::Pair => {
                         for value in &values {
                             match top(value) {
@@ -20865,6 +20955,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             TlcEnumerableClass::Enumerable => {}
                         }
                         self.check_set_sort(cx, set)?;
+                        if cx.always_raises().is_some() {
+                            return Ok(V::C(CV::Tup(vec![])));
+                        }
                         if check == BagCheck::Union {
                             if let V::Elems(xs) = set
                                 && let [only] = xs.as_slice()
@@ -20879,11 +20972,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             if let [only] = members.as_slice() {
                                 return Ok(V::C(only.clone()));
                             }
-                            if members.iter().any(|v| top_cv(v) != Top::Fcn) {
-                                return Err(crate::cv::module_error(
-                                    "Expected a set of bags".into(),
-                                ));
-                            }
+                            let ordered = self
+                                .order
+                                .sort(&members)
+                                .ok_or("BagUnion with an unknown TLC enumeration order")?;
+                            let bags = ordered.into_iter().map(V::C).collect::<Vec<_>>();
+                            return self.combine_bags(cx, &bags, None);
                         }
                     }
                 }
@@ -21611,11 +21705,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             "Attempted to compute the cardinality of a non-enumerable value".into(),
                         ));
                     }
-                    TlcEnumerableClass::Enumerable => {
-                        if matches!(s, V::Elems(_) | V::Set(..)) {
-                            self.check_set_sort(cx, s)?;
-                        }
-                    }
+                    TlcEnumerableClass::Enumerable => {}
                     // the arena checks the stored value's tag at runtime
                     TlcEnumerableClass::Unknown if matches!(s, V::H(_)) => {}
                     TlcEnumerableClass::Unknown => {

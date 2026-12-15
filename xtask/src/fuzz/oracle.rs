@@ -698,14 +698,18 @@ pub fn parse_tlc_streams(stdout: &str, stderr: &str, code: Option<i32>, mode: Tl
         if fatal {
             // replay can report another violation after the fatal trace. The native
             // report lists each invariant once in first encounter order
+            let stop = stop.unwrap_or(out.len());
             let mut names = Vec::new();
-            for (name, _, _) in &errors {
+            for ((name, _, _), &start) in errors.iter().zip(&starts) {
+                if start >= stop {
+                    break;
+                }
                 if !names.contains(name) {
                     names.push(name.clone());
                 }
             }
             run.before_stop = Some(names);
-            run.evidence = Evidence::tlc(&out[stop.unwrap_or(out.len())..], code);
+            run.evidence = Evidence::tlc(&out[stop..], code);
             run.trace = Some(run.evidence.trace_len() as u64).filter(|&n| n > 0);
             run.finite_trace = run.trace.is_some();
         } else if run.outcome == Outcome::Deadlock {

@@ -489,6 +489,8 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
         (1, FaultKind::EvalError),
         (2, FaultKind::EvalError),
         (3, FaultKind::EvalError),
+        (4, FaultKind::EvalError),
+        (5, FaultKind::EvalError),
     ] {
         let s = [x];
         let got = ptx_traced(&p, m.meta.words, 1, &s).unwrap();

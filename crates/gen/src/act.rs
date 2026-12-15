@@ -194,11 +194,11 @@ fn int_code(v: &V) -> Root {
 /// lookup of a definition whose body is `a` returns: a numeral's or a string's. A numeral past
 /// TLC's integers stops TLC at startup wherever it is
 fn startup_literal(a: &Ast) -> Option<CV> {
-    match a {
-        Ast::Num(n) if i32::try_from(*n).is_ok() => Some(CV::Int(*n)),
-        Ast::Str(s) => Some(CV::Str(s.clone())),
-        _ => None,
-    }
+    use warpspec_sema::overrides::StartupLiteral;
+    Some(match StartupLiteral::of(a)? {
+        StartupLiteral::Number(n) => CV::Int(i64::from(n)),
+        StartupLiteral::Text(s) => CV::Str(s.into()),
+    })
 }
 
 /// Snapshot of action-enumeration side state, restored when a speculative family loop

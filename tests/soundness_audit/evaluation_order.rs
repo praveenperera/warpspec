@@ -275,6 +275,57 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE
     }
 }
 
+fn normalized_members((expr, exit): (&str, i32)) {
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS TLC, Integers, FiniteSets, Bags\nVARIABLE x\n\
+         Id(a) == a\nZero(a) == a % 1\nInit == x = 0\nNext == x' = {expr}\n====\n"
+    );
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let verify = |v: &Value, code| {
+        assert_eq!(code, Some(exit), "{expr}: {v}");
+        if exit == 0 {
+            // the second state is reached only if every copied or added count is correct
+            assert_eq!(v["result"], "ok");
+            assert_eq!(v["stats"]["generated"], 3);
+            assert_eq!(v["stats"]["distinct"], 2);
+            assert_eq!(v["stats"]["depth"], 2);
+            assert!(v["trace"].is_null());
+        } else {
+            assert_eq!(v["result"], "error");
+            assert_eq!(v["error"]["kind"], "next_evaluation");
+            assert_eq!(interrupted(v), [1, 1, 1, 0]);
+            assert_eq!(trace(v), json!([{"x":"0"}]));
+        }
+    };
+    breadth_first(&tla, cfg, &[], verify);
+    let dir = tempfile::tempdir().unwrap();
+    let (p, f) = write_spec(dir.path(), "M", &tla, cfg);
+    for backend in ["jit", "rustc"] {
+        for flags in modes(dir.path(), backend).into_iter().skip(1) {
+            let (code, v) = check(&p, &f, backend, &flags);
+            verify(&v, code);
+        }
+    }
+}
+
+crate::support::case_tests! {
+    normalized_sets, normalized_members;
+    union_empty => ("IF BagUnion({EmptyBag, (1 :> FALSE)}) = <<FALSE>> THEN 1 ELSE 0", 0),
+    union_disjoint => ("IF BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>> THEN 1 ELSE 0", 0),
+    image_copy => ("IF BagOfAll(Id, (1 :> FALSE)) = <<FALSE>> THEN 1 ELSE 0", 0),
+    image_sum => ("IF BagOfAll(Zero, <<1, 2>>) = (0 :> 3) THEN 1 ELSE 0", 0),
+    image_signed => ("IF BagOfAll(Zero, <<-1, 0>>) = (0 :> -1) THEN 1 ELSE 0", 0),
+    union_sort => ("BagUnion({(1 :> FALSE), (1 :> 1)})", 75),
+    union_cast => ("BagUnion({(1 :> FALSE), (1 :> TRUE)})", 75),
+    image_cast => ("BagOfAll(Zero, <<FALSE, 1>>)", 75),
+    literal_image => ("BagOfAll(LAMBDA k: 0, <<FALSE, 1>>)", 255),
+    cardinality_tagged => ("Cardinality(IF x = 0 THEN {0, TRUE} ELSE SUBSET {1})", 75),
+    cardinality_range => ("Cardinality(IF x = 0 THEN {x, TRUE} ELSE 1..x)", 75),
+    cardinality_separate => ("Cardinality(IF x = 0 THEN {x} ELSE {TRUE})", 0),
+    set_to_bag_tagged => ("IF IsABag(SetToBag(IF x = 0 THEN {0, TRUE} ELSE SUBSET {1})) THEN 1 ELSE 0", 75),
+    set_to_bag_range => ("IF IsABag(SetToBag(IF x = 0 THEN {x, TRUE} ELSE 1..x)) THEN 1 ELSE 0", 75),
+}
+
 crate::support::case_tests! {
     union_module_errors, union_failure;
     naturals => ("Cardinality(UNION {Nat})", 75),
@@ -289,6 +340,7 @@ crate::support::case_tests! {
     finite_non_enumerable => ("Cardinality(UNION {Seq({})})", 75),
     repeated_operand => (r"Cardinality(Nat \cup Nat)", 75),
     empty_operand => (r"Cardinality({} \cup Nat)", 255),
+    empty_interval => (r"Cardinality((2..1) \cup Nat)", 255),
     sample_binary => (r"RandomSubset(1, Nat \cup Nat)", 255),
     sample_nested => (r"RandomSubset(1, (UNION {Nat}) \cup {1})", 75),
 }

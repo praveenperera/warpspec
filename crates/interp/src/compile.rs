@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use warpspec_sema::overrides::{
-    ConfigBinding, JavaOverride as Id, OverrideResolution, resolve_declaration,
+    ConfigBinding, JavaOverride as Id, OverrideResolution, StartupLiteral, resolve_declaration,
 };
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
 
@@ -605,11 +605,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn lambda(&mut self, ps: &[String], body: &Ast) -> Expr {
+        let literal_body = StartupLiteral::of(body).is_some();
         let body = self.with_frame(ps.iter().map(|p| (p.clone(), Entry::Val)).collect(), |c| {
             c.expr(body)
         });
         Expr::Lambda(Rc::new(Lambda {
             params: ps.len() as u32,
+            literal_body,
             body,
         }))
     }
@@ -1067,6 +1069,7 @@ impl<'a> Compiler<'a> {
                 self.hit_replace.set(prev || def_replaced);
                 LetDef {
                     name: d.name.clone(),
+                    literal_body: StartupLiteral::of(&d.body).is_some(),
                     params,
                     body,
                     memo: false,

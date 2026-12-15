@@ -324,6 +324,33 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// BagUnion and BagOfAll copy the first count at each key without casting it
+    fn combine_bags(&self, bags: &[Value], image: Option<&Closure<'p>>, cx: &Ctx) -> R<Value> {
+        let budget = self.budget();
+        let mut entries: Vec<(Value, Value)> = Vec::new();
+        for bag in bags {
+            let graph = bag
+                .graph(budget)?
+                .ok_or_else(|| Fault::module("Expected a function with a finite domain"))?;
+            'entry: for (key, count) in graph {
+                let key = match image {
+                    Some(op) => self.apply_closure(op, vec![key], cx)?,
+                    None => key,
+                };
+                for (old, total) in &mut entries {
+                    budget.tick()?;
+                    if value::eq(&key, old, budget)? {
+                        let (a, b) = (total.as_int()?, count.as_int()?);
+                        *total = int(a + b, || format!("{a}+{b}"))?;
+                        continue 'entry;
+                    }
+                }
+                budget.push(&mut entries, (key, count))?;
+            }
+        }
+        Value::fun(entries, Dom::Listed, budget)
+    }
+
     pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if let Bi::Java(op) = bi {
             return self.java_gated(op, args, env, cx, crate::java::Taken::Whole);
@@ -358,11 +385,24 @@ impl<'p> Machine<'p> {
             Bi::BagMethod(check) => {
                 use warpspec_sema::overrides::BagCheck;
                 let (body, params) = args.split_last().expect("Bags source body");
-                let values = params
+                let values = check
+                    .values(params)
                     .iter()
                     .map(|a| self.eval(a, env, cx))
                     .collect::<R<Vec<_>>>()?;
                 match check {
+                    BagCheck::Image => {
+                        let op = self.closure_of(&params[0], env)?;
+                        let literal = match &op {
+                            Closure::Global(id) => self.prog.ops[*id as usize].literal_body,
+                            Closure::Let(d, _) => d.literal_body,
+                            Closure::Lambda(l, _) => l.literal_body,
+                        };
+                        if literal {
+                            return Err(Fault::module("BagOfAll expects an operator"));
+                        }
+                        return self.combine_bags(&values, Some(&op), cx);
+                    }
                     BagCheck::Function | BagCheck::Pair => {
                         if values.iter().any(|v| !v.is_fcn()) {
                             return Err(Fault::module("Expected a function with a finite domain"));
@@ -400,9 +440,7 @@ impl<'p> Machine<'p> {
                             if members.len() == 1 {
                                 return Ok(members[0].clone());
                             }
-                            if members.iter().any(|v| !v.is_fcn()) {
-                                return Err(Fault::module("Expected a set of bags"));
-                            }
+                            return self.combine_bags(&members, None, cx);
                         }
                     }
                 }

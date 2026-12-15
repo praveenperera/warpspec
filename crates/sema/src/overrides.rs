@@ -547,11 +547,33 @@ pub fn replace_string(id: JavaOverride, r: &str, s: &str, t: &str) -> Option<Str
 /// Internal application of a string callback with the original body as its last argument
 pub const STRING_CALLBACK: &str = "!java-string-callback";
 
+/// The value SpecProcessor attaches directly to an expression node at startup
+pub enum StartupLiteral<'a> {
+    /// A numeral in TLC's integer range
+    Number(i32),
+    /// A string literal
+    Text(&'a str),
+}
+
+impl<'a> StartupLiteral<'a> {
+    /// Tool.lookup returns this value even when a definition is passed as an operator
+    pub fn of(body: &'a warpspec_syntax::lower::Ast) -> Option<Self> {
+        use warpspec_syntax::lower::Ast;
+        match body {
+            Ast::Num(n) => i32::try_from(*n).ok().map(Self::Number),
+            Ast::Str(s) => Some(Self::Text(s)),
+            _ => None,
+        }
+    }
+}
+
 /// Java conversions performed before evaluating the corresponding Bags definition
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BagCheck {
     /// Convert the bag to a function without inspecting its counts
     Function,
+    /// Map each domain element and combine counts only for equal images
+    Image,
     /// Convert both operands before inspecting the counts at matching keys
     Pair,
     /// Convert the input to a set enumeration
@@ -561,10 +583,19 @@ pub enum BagCheck {
 }
 
 impl BagCheck {
+    /// Arguments evaluated as values, excluding the mapping operator of BagOfAll
+    pub fn values<T>(self, params: &[T]) -> &[T] {
+        match self {
+            Self::Image => &params[1..],
+            Self::Function | Self::Union | Self::Pair | Self::Set => params,
+        }
+    }
+
     /// The Java contract for a Bags operation whose result uses the TLA+ body
     pub fn of(name: &str) -> Option<Self> {
         Some(match JavaOverride::lookup("Bags", name)? {
-            JavaOverride::BagToSet | JavaOverride::BagOfAll => Self::Function,
+            JavaOverride::BagToSet => Self::Function,
+            JavaOverride::BagOfAll => Self::Image,
             JavaOverride::BagDiff | JavaOverride::SubBagEq => Self::Pair,
             JavaOverride::SetToBag => Self::Set,
             JavaOverride::BagUnion => Self::Union,
@@ -573,7 +604,7 @@ impl BagCheck {
     }
 }
 
-/// Internal call with the operation name, value parameters and source body
+/// Internal call with the operation name, parameters and source body
 pub const BAG_METHOD: &str = "!java-bag-method";
 
 /// Preserves source bodies that compute part or all of a Java override's result
@@ -598,13 +629,7 @@ pub fn lower_callbacks(module: &mut warpspec_syntax::lower::Module) {
         };
         let d = &**def;
         let mut args = vec![Ast::Str(d.name.clone())];
-        args.extend(
-            d.params
-                .iter()
-                .zip(&d.op_arity)
-                .filter(|(_, a)| **a == 0)
-                .map(|(p, _)| Ast::Ident(p.clone())),
-        );
+        args.extend(d.params.iter().cloned().map(Ast::Ident));
         args.push(d.body.clone());
         *def = Rc::new(warpspec_syntax::lower::Def {
             name: d.name.clone(),

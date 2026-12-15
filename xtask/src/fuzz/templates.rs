@@ -798,6 +798,38 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
             "INSTANCE Bags\nPickBag(b) == LET v == b IN CHOOSE m \\in {v} : TRUE",
             "BagCardinality(PickBag(SetToBag({1})) (+) SetToBag({2})) = 2",
         )),
+        10 => Some((
+            "bag_union_copy",
+            "INSTANCE Bags",
+            "BagUnion({(1 :> FALSE), (2 :> 1)}) = <<FALSE, 1>>",
+        )),
+        11 => Some((
+            "bag_image_copy",
+            "INSTANCE Bags\nIdentity(k) == k",
+            "BagOfAll(Identity, (1 :> FALSE)) = <<FALSE>>",
+        )),
+        op @ 12..=15 if class == KeyClass::Int => {
+            let (feature, expr) = match op {
+                12 => ("bag_union_cast", "BagUnion({(1 :> FALSE), (1 :> TRUE)})"),
+                13 => ("bag_image_cast", "BagOfAll(MapKey, <<FALSE, 1>>)"),
+                14 => (
+                    "selected_cardinality",
+                    "Cardinality(IF n = 0 THEN {0, TRUE} ELSE SUBSET {1})",
+                ),
+                _ => (
+                    "selected_bag",
+                    "IF IsABag(SetToBag(IF n = 0 THEN {n, TRUE} ELSE 1..n)) THEN 1 ELSE 0",
+                ),
+            };
+            let body = format!(
+                "INSTANCE Bags\nVARIABLE n\nMapKey(k) == k % 1\nInit == n = 0\nNext == n' = {expr}\n"
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", false),
+                features: BTreeSet::from([feature]),
+            };
+        }
         _ => None,
     };
     if let Some((feature, module, predicate)) = extra_check {
@@ -2804,6 +2836,12 @@ mod tests {
             "evaluated_assert",
             "recursive_assert",
             "rebound_bag",
+            "bag_union_copy",
+            "bag_image_copy",
+            "bag_union_cast",
+            "bag_image_cast",
+            "selected_cardinality",
+            "selected_bag",
         ] {
             assert!(o.contains(f), "override never reaches {f}");
         }

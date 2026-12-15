@@ -2304,19 +2304,25 @@ mod tests {
     #[test]
     fn continued_replay_keeps_the_fatal_trace_and_each_invariant_once() {
         use crate::fuzz::oracle::parse_tlc;
-        let run = parse_tlc(
-            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
+        for mode in [TlcMode::Continue, TlcMode::ContinueDeadlock] {
+            let run = parse_tlc(
+                "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
              State 1: <Initial predicate>\nx = 0\n\nState 2: <A>\nx = 1\n\n\
              Error: Evaluating invariant BagCheck failed.\nError: The behavior up to this point is:\n\
              State 1: <Initial predicate>\nx = 0\n\nState 2: <A>\nx = 1\n\nState 3: <A>\nx = 2\n\n\
              Error: Invariant Inv is violated.\nError: The behavior up to this point is:\n\
-             State 1: <Initial predicate>\nx = 0\n\nState 2: <B>\nx = 3\n",
-            Some(14),
-            TlcMode::Continue,
-        );
-        assert_eq!(run.before_stop, Some(vec!["Inv".into()]));
-        assert_eq!(run.trace, Some(3));
-        assert_eq!(run.violations.unwrap()["Inv"], 2);
+             State 1: <Initial predicate>\nx = 0\n\nState 2: <B>\nx = 3\n\n\
+             Error: Invariant Later is violated.\nError: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 0\n",
+                Some(14),
+                mode,
+            );
+            assert_eq!(run.before_stop, Some(vec!["Inv".into()]));
+            assert_eq!(run.trace, Some(3));
+            let violations = run.violations.unwrap();
+            assert_eq!(violations["Inv"], 2);
+            assert_eq!(violations["Later"], 1);
+        }
     }
 
     #[test]

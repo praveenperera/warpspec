@@ -973,7 +973,7 @@ impl CV {
             }
         }
         let [first, second] = ordered;
-        if matches!(&first, CV::Set(xs) if xs.is_empty()) {
+        if reducible(&first) && first.is_empty_set() {
             return Ok(second);
         }
         // flatten binary chains without pulling apart a UnionValue. Keep the first
@@ -2503,7 +2503,7 @@ impl fmt::Display for CV {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            CV::Sym(s) => write!(f, "{s:?}"),
+            CV::Sym(_) => f.write_str(&self.brief()),
         }
     }
 }
