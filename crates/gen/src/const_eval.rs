@@ -5878,12 +5878,9 @@ fn from_json(order: &TlcOrder, j: &serde_json::Value, mode: RecordMode<'_>) -> R
                 .map(|x| from_json(order, x, mode))
                 .collect::<R<_>>()?,
         ),
-        J::Object(m) if m.is_empty() => {
-            return Err("an empty JSON object that TLC prints unlike <<>>".into());
-        }
         J::Object(m) => {
             return Value::input_record(
-                m.iter()
+                formats::json_fields(m)?
                     .map(|(k, v)| Ok((string(k)?, from_json(order, v, mode)?)))
                     .collect::<R<_>>()?,
                 mode,

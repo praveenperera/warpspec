@@ -576,6 +576,21 @@ fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
     Ok(())
 }
 
+/// JSON fields in file order for both checkers
+///
+/// TLC prints an empty object as `[]` even though it compares equal to `<<>>`.
+/// A check that merges those two states cannot reconstruct the original trace
+pub fn json_fields(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> R<impl ExactSizeIterator<Item = (&String, &serde_json::Value)>> {
+    if object.is_empty() {
+        return Err(Fault::unsupported(
+            "an empty JSON object that TLC prints unlike <<>>",
+        ));
+    }
+    Ok(object.iter())
+}
+
 /// JSON arrays become tuples and objects become records
 /// Numbers use Gson integer conversion, and object keys are interned before values
 fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> R<Value> {
@@ -586,7 +601,7 @@ fn from_json(j: &serde_json::Value, interner: &Interner, budget: Budget<'_>) -> 
             budget,
         )?,
         J::Object(m) => Value::insertion_record(
-            budget.try_collect(m.iter().map(|(k, v)| {
+            budget.try_collect(json_fields(m)?.map(|(k, v)| {
                 let k = interner.atom(k);
                 Ok((k, from_json(v, interner, budget)?))
             }))?,
@@ -1700,9 +1715,15 @@ mod tests {
             eval_msg(json_file_value("null", "p", &i, Budget::OUTSIDE_EVAL)),
             "JSON null has no TLA+ value"
         );
+        for text in ["{}", r#"{"nested":[{}]}"#] {
+            assert!(matches!(
+                json_file_value(text, "p", &i, Budget::OUTSIDE_EVAL),
+                Err(Fault::Unsupported(_))
+            ));
+        }
         assert!(matches!(
-            json_file_value("{}", "p", &i, Budget::OUTSIDE_EVAL),
-            Ok(Value::Rec(_, RecordForm::Record))
+            nd_json_file_value("1\n{}\n", "p", &i, Budget::OUTSIDE_EVAL),
+            Err(Fault::Unsupported(_))
         ));
     }
 

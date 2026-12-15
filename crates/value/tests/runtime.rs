@@ -43,7 +43,7 @@ fn runtime_classes_survive_canonical_storage() {
         Err(Fault::Eval(_))
     ));
     assert_eq!(formats::to_json_array(&f, B).unwrap(), r#"{"0":1}"#);
-    let empty = formats::json_file_value("{}", "input", &i, B).unwrap();
+    let empty = Value::insertion_record(Vec::new(), B).unwrap();
     assert_eq!(empty.to_tla_string(B).unwrap(), "[]");
     assert_eq!(empty.hash64(), Value::empty_seq().hash64());
     assert_eq!(formats::to_json(&empty, B).unwrap(), "{}");
@@ -871,9 +871,9 @@ fn svg_requires_record_elements_but_file_operators_convert_functions() {
 }
 
 #[test]
-fn empty_json_records_convert_without_losing_their_class() {
+fn empty_records_convert_without_losing_their_class() {
     let i = Interner::default();
-    let e = formats::json_file_value("{}", "empty", &i, B).unwrap();
+    let e = Value::insertion_record(Vec::new(), B).unwrap();
     assert_eq!(formats::json_file_text(&e, B).unwrap(), "{}");
     assert_eq!(formats::nd_json_file_text(&e, B).unwrap(), "");
     assert_eq!(
