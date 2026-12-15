@@ -1566,6 +1566,8 @@ mod tests {
         assert_eq!(p("0x1.8p1"), Some(3.0));
         assert_eq!(p("0x1p2147483648"), Some(f64::INFINITY));
         assert_eq!(p("0x1p-2147483649"), Some(0.0));
+        assert_eq!(p("0x1p99999999999"), Some(f64::INFINITY));
+        assert_eq!(p("0x1p-99999999999"), Some(0.0));
         assert_eq!(p("-0x1p+999999999999"), Some(f64::NEG_INFINITY));
         assert_eq!(p("0x0p999999999999"), Some(0.0));
         assert_eq!(p("0x1p999999999999x"), None);

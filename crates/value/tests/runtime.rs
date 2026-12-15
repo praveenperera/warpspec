@@ -1787,17 +1787,43 @@ fn binary_union_copies_the_left_enumeration_before_listing_the_right() {
     ));
     let text = Value::Str(Interner::default().atom("a"));
     let mixed = set(vec![Int(1), text.clone()]);
+    let one = set(vec![Int(1)]);
+    for right in [one.clone(), Value::empty_set()] {
+        let result = stdlib::cup(mixed.clone(), right, B).unwrap();
+        assert!(member(&Int(1), &result, B).unwrap());
+        assert!(stdlib::is_finite_set(&result, B).unwrap());
+    }
+    assert!(matches!(
+        stdlib::cup(one, mixed.clone(), B),
+        Err(Fault::Sourced(_))
+    ));
+    assert!(matches!(
+        stdlib::cup(mixed.clone(), set(vec![Int(2)]), B),
+        Err(Fault::Sourced(_))
+    ));
     let result = stdlib::cup(Value::empty_set(), mixed.clone(), B).unwrap();
     assert!(member(&Int(1), &result, B).unwrap());
     assert!(matches!(
         stdlib::cup(mixed, set(vec![text]), B),
         Err(Fault::Sourced(_))
     ));
+}
+
+#[test]
+fn binary_union_bounds_the_number_of_copied_elements() {
     let mut b = B;
     b.max_set_size = 5;
+    let singleton = set(vec![lazy(Lazy::Interval(1, 15))]);
+    let result = stdlib::cup(singleton, Value::empty_set(), b).unwrap();
+    assert_eq!(stdlib::cardinality(&result, b).unwrap(), Int(1));
     let mut xs = vec![Int(1), Value::TRUE];
     xs.extend((2..=10).map(Int));
-    assert!(
-        matches!(stdlib::cup(set(xs),Value::empty_set(),b),Err(Fault::Eval(msg)) if msg == "Attempted to construct a set with too many elements (>5).")
-    );
+    for left in [set(xs), set((1..=15).map(Int).collect())] {
+        let fault = stdlib::cup(left, Value::empty_set(), b).unwrap_err();
+        assert!(matches!(fault, Fault::Eval(_)));
+        assert_eq!(
+            fault.message(),
+            "Attempted to construct a set with too many elements (>5)."
+        );
+    }
 }
