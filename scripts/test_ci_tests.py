@@ -9,6 +9,33 @@ from unittest.mock import patch
 import ci_tests as ci
 
 
+class LinuxJobs(unittest.TestCase):
+    def test_tlc_shards_and_widen_run_outside_cli(self):
+        with redirect_stdout(io.StringIO()) as output:
+            ci.main(["matrix"])
+        jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
+        self.assertEqual([job["part"] for job in jobs],
+                         ["crates", "cli", "cache_eviction", "widen", "xtask",
+                          *["check"] * 4, *["tlc"] * 3])
+        suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen"]
+        with patch.object(ci, "cli_suites", return_value=suites), patch.object(ci, "cargo") as cargo:
+            ci.main(["run", "cli"])
+            cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
+                                          "--test", "alias")
+            cargo.reset_mock()
+            ci.main(["run", "widen"])
+            cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--test", "widen")
+        shards = [job["shard"] for job in jobs if job["part"] == "tlc"]
+        self.assertEqual(shards, ["1/3", "2/3", "3/3"])
+        names = list("abcdefg")
+        with patch.object(ci, "listed", return_value=names), patch.object(ci, "run_exact") as run, \
+                redirect_stderr(io.StringIO()):
+            for i, shard in enumerate(shards):
+                ci.main(["run", "tlc", shard])
+                run.assert_called_once_with("tlc", names[i::3], len(names), [])
+                run.reset_mock()
+
+
 class WindowsShards(unittest.TestCase):
     def matrix(self, *args):
         with redirect_stdout(io.StringIO()) as output:
@@ -22,18 +49,6 @@ class WindowsShards(unittest.TestCase):
             {"name": "core", "part": "core", "save": True},
             {"name": "tlc", "part": "tlc", "save": False},
         ])
-
-    def test_linux_cli_keeps_the_full_tlc_suite(self):
-        with redirect_stdout(io.StringIO()) as output:
-            ci.main(["matrix"])
-        jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
-        self.assertEqual([job["part"] for job in jobs],
-                         ["crates", "cli", "cache_eviction", "xtask", *["check"] * 4])
-        with patch.object(ci, "cli_suites", return_value=["check", "tlc"]), \
-                patch.object(ci, "cargo") as cargo:
-            ci.main(["run", "cli"])
-        cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
-                                      "--test", "tlc")
 
     def test_full_matrix_runs_the_six_planned_shards_once(self):
         core, *jobs = self.matrix()

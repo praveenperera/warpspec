@@ -1117,7 +1117,11 @@ cargo xtask build ptx sm_120   # or sm_89 for an L40S; older-arch PTX JITs forwa
 
 ## Testing and CI
 
-Every pull request to `master`, merge group and push to `master` runs `.github/workflows/ci.yml` on Linux: formatting, clippy with warnings denied and lockfiles that match the manifests (the workspace, `xtask/` and `host/`); `cargo test` for the workspace and for `xtask/` (all but `xtask/tests/trace_validate.rs` and `xtask/tests/fuzz_diff.rs`, which need TLC; `fuzztla-nightly.yml` runs `fuzz_diff`), with tlaplus/Examples, CommunityModules and the TLAPS library fetched at pinned commits for the syntax tests, run as jobs side by side that `scripts/ci_tests.py` plans (the crates, warpspec's suites, `xtask/`, and `tests/check.rs` split test by test into shards, each test in exactly one, with a shard failing when libtest runs other than the tests it was given); and the host's unit tests and chaos-sizing suite in a release build. Pull requests and merge groups also run fast soundness tests and the affected audit modules. The nightly run checks all 18 soundness shards and runs differential fuzzing.
+Every pull request to `master`, merge group and push to `master` runs `.github/workflows/ci.yml` on Linux. CI checks formatting, Clippy with warnings denied and the lockfiles for the workspace, `xtask/` and the standalone host crate.
+
+`scripts/ci_tests.py` plans parallel jobs for the crates, the CLI and `xtask/`. The Linux `cache_eviction` and `widen` suites each run in their own job. Linux splits `tests/check.rs` across four jobs and `tests/tlc.rs` across three. Each test belongs to exactly one shard of its suite. A shard fails if libtest runs a different set of tests.
+
+The syntax tests use pinned versions of tlaplus/Examples, CommunityModules and the TLAPS library. The `xtask` job skips the two suites that need TLC, `trace_validate` and `fuzz_diff`. The host runs its unit tests and chaos-sizing suite in a release build. Pull requests and merge groups also run fast soundness tests and the affected audit modules. The nightly run checks all 18 soundness shards and runs differential fuzzing.
 
 On Windows, pull requests run `python3 scripts/ci_tests.py run windows-tlc-smoke` for exit codes, output frames, file access, views and compiled backends. Merge groups, pushes to `master`, manual CI runs and nightly runs use the full `tests/tlc.rs` suite.
 

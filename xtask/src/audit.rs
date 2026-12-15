@@ -1,185 +1,24 @@
 //! Map both sides of a change to the audit modules declared by the integration test
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use color_eyre::eyre::{Result, bail, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
+use proc_macro2::{TokenStream, TokenTree};
+use syn::{Item, LitStr};
 
-// exercise fixture loading, tier selection and storage modes when the harness changes
-const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_guard"];
-
-const RULES: &[(&str, &[&str])] = &[
-    (
-        "crates/gen/src/shadow",
-        &["shadowing", "standard_replacement"],
-    ),
-    ("crates/gen/src/cbor", &["cbor"]),
-    ("crates/gen/src/text", &["hostile_text", "strict_text"]),
-    ("crates/gen/src/emit", &["emitted_stop", "trace_rebuild"]),
-    ("crates/gen/src/stage", &["union_staging", "lazy_sets"]),
-    ("crates/gen/src/act", &["primed_split", "successor_order"]),
-    ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
-    ("crates/gen/src/view", &["view"]),
-    (
-        "crates/gen/src/sym",
-        &[
-            "symmetry_sets",
-            "view_symmetry_cmp",
-            "intern_order",
-            "symmetry_storage",
-        ],
-    ),
-    (
-        "crates/gen/src/direct_lir",
-        &[
-            "view_symmetry_cmp",
-            "intern_order",
-            "emitted_stop",
-            "trace_rebuild",
-            "pruned_invariant",
-            "constraint_errors",
-            "quantifier_bounds",
-            "empty_forms",
-            "domain_forms",
-            "liveness_atoms",
-        ],
-    ),
-    ("crates/gen/src/liveness", &["temporal_shape"]),
-    ("crates/gen/", &["invariant_order", "gen_error_class"]),
-    (
-        "crates/host/src/liveness",
-        &["liveness_atoms", "liveness_after_stop"],
-    ),
-    ("crates/host/src/simulate", &["sim_order", "sim_stats"]),
-    ("crates/host/src/trace", &["trace_rebuild"]),
-    ("crates/host/src/init_order", &["init_order"]),
-    (
-        "crates/host/src/explore",
-        &["first_failure", "pruned_invariant"],
-    ),
-    ("crates/host/", &["stop_counts", "symmetry_storage"]),
-    ("crates/store/", &["symmetry_storage", "full_table"]),
-    ("crates/trace/", &["trace_validation", "trace_rebuild"]),
-    (
-        "crates/abi/",
-        &[
-            "widths",
-            "emitted_stop",
-            "trace_rebuild",
-            "startup_effects",
-            "first_stop",
-            "replay_raise",
-            "check_order",
-            "check_order_table",
-        ],
-    ),
-    ("crates/cachefile/", &["tier0_race"]),
-    ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
-    ("crates/intern/", &["intern_order"]),
-    ("crates/value/src/cbor", &["cbor"]),
-    (
-        "crates/tableau/src/product",
-        &[
-            "liveness_atoms",
-            "liveness_after_stop",
-            "view_liveness",
-            "symmetry_liveness",
-        ],
-    ),
-    ("crates/value/", &["value_fingerprints", "membership"]),
-    (
-        "crates/syntax/",
-        &["shadowing", "strict_text", "cfg_reading"],
-    ),
-    ("crates/modules/", &["standard_replacement", "java_folds"]),
-    ("crates/pcal/", &["startup_errors"]),
-    ("crates/sema/src/actions", &["action_split", "primed_split"]),
-    (
-        "crates/sema/src/overrides",
-        &["overrides", "local_instance"],
-    ),
-    (
-        "crates/sema/src/liveness",
-        &["temporal_shape", "property_names"],
-    ),
-    (
-        "crates/sema/src/let_instance",
-        &["let_instance_params", "local_instance", "let_instance_java"],
-    ),
-    ("crates/sema/", &["operator_scope", "instance_refs"]),
-    ("crates/tableau/", &["tableau_constants", "temporal_shape"]),
-    ("src/interp", &["tier0_values"]),
-    ("src/symmetry", &["symmetry_liveness"]),
-    (
-        "src/effects",
-        &[
-            "startup_effects",
-            "runtime_effects",
-            "init_effects",
-            "effect_order",
-            "speculative",
-            "print_order",
-        ],
-    ),
-    (
-        "src/outcome",
-        &[
-            "first_stop",
-            "stop_cause",
-            "stop_totals",
-            "stop_order_totals",
-            "replay_raise",
-            "after_run",
-            "interacting_failures",
-        ],
-    ),
-    (
-        "src/zero_rustc",
-        &[
-            "emitted_stop",
-            "trace_rebuild",
-            "tier0_race",
-            "view_symmetry_cmp",
-            "intern_order",
-            "pruned_invariant",
-        ],
-    ),
-    ("src/", &["startup_checks", "exit_codes"]),
-    ("tests/support/", SHARED_TESTS),
-    ("tests/soundness_audit/support.rs", SHARED_TESTS),
-    ("tests/soundness_audit.rs", &["unfiltered_guard"]),
-    (
-        "tests/specs/",
-        &[
-            "effect_order",
-            "lazy_sets",
-            "first_stop",
-            "emitted_stop",
-            "tier0_race",
-        ],
-    ),
-    (
-        "specs/regress/",
-        &[
-            "first_failure",
-            "stop_counts",
-            "successor_order",
-            "liveness_atoms",
-            "primed_split",
-            "symmetry_liveness",
-            "view_liveness",
-        ],
-    ),
-    ("specs/", &["first_failure"]),
-    ("build.rs", &["startup"]),
-    ("Cargo.", &["startup"]),
+const SUITE: &str = "tests/soundness_audit.rs";
+const FIXTURES: &[&str] = &[
+    "tests/soundness_audit/fixtures/",
+    "tests/specs/",
+    "specs/",
+    "crates/interp/tests/specs/",
+    "crates/ptx/fixtures/",
 ];
 
-const ENGINES: &[&str] = &["cranelift", "lir", "ptx", "cuda", "metal", "gpu", "kernels"];
-const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
-
+#[derive(Clone, Copy)]
 enum Change<'a> {
     Present(&'a str),
     Deleted(&'a str),
@@ -201,85 +40,626 @@ fn changes(diff: &str) -> Result<Vec<Change<'_>>> {
     Ok(changes)
 }
 
-struct Inventory(BTreeSet<String>);
+// includes can be nested inside other macros whose arguments are not Rust expressions
+fn check_fixtures(root: &Path, source: &Path, tokens: TokenStream) -> Result<()> {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Group(group) => check_fixtures(root, source, group.stream())?,
+            TokenTree::Ident(id)
+                if (id == "include_str" || id == "include_bytes")
+                    && matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') =>
+            {
+                tokens.next();
+                let Some(TokenTree::Group(args)) = tokens.next() else {
+                    bail!("invalid {id}! in {}", source.display());
+                };
+                let path = syn::parse2::<LitStr>(args.stream())?.value();
+                let fixture = source.parent().unwrap().join(path);
+                ensure!(
+                    fixture.is_file(),
+                    "missing audit fixture {}",
+                    fixture.display()
+                );
+            }
+            TokenTree::Literal(lit) => {
+                let Ok(path) = syn::parse2::<LitStr>(TokenTree::Literal(lit).into()) else {
+                    continue;
+                };
+                let path = path.value();
+                if FIXTURES.iter().any(|prefix| path.starts_with(prefix)) && !path.contains('{') {
+                    let fixture = root.join(&path);
+                    if fixture.extension().is_some() {
+                        ensure!(fixture.is_file(), "missing audit fixture {path}");
+                    } else if !fixture.is_dir() {
+                        for ext in ["tla", "cfg"] {
+                            ensure!(
+                                fixture.with_extension(ext).is_file(),
+                                "missing audit fixture {path}.{ext}"
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// exercise fixture loading, tier selection and storage modes when the harness changes
+const SHARED_TESTS: &[&str] = &["let_effects", "symmetry_storage", "unfiltered_guard"];
+
+// these owners share value evaluation, ordering and printable representations
+const VALUES: &[&str] = &[
+    "membership",
+    "membership_eval",
+    "membership_kinds",
+    "stored_sets",
+    "trace_validation",
+    "quantifier_bounds",
+    "sorted_domains",
+    "hostile_text",
+    "lazy_filter_errors",
+];
+
+const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
+const RULES: &[(&str, &[&str])] = &[
+    ("Cargo.", &["startup"]),
+    ("build.rs", &["startup"]),
+    (
+        "crates/abi/",
+        &[
+            "widths",
+            "emitted_stop",
+            "trace_rebuild",
+            "startup_effects",
+            "first_stop",
+            "replay_raise",
+            "check_order",
+            "check_order_table",
+        ],
+    ),
+    (
+        "crates/abi/src/effect_gate",
+        &["startup_effects", "speculative", "runtime_effects"],
+    ),
+    ("crates/abi/src/lib", &["trace_validation", "hostile_text"]),
+    (
+        "crates/abi/src/stop",
+        &["first_stop", "stop_cause", "stop_totals"],
+    ),
+    ("crates/cachefile/", &["tier0_race"]),
+    ("crates/cranelift/", ENGINE_TESTS),
+    ("crates/cuda/", ENGINE_TESTS),
+    ("crates/gen/", &["invariant_order", "gen_error_class"]),
+    (
+        "crates/gen/src/act",
+        &[
+            "assigned",
+            "composition",
+            "filtered_init",
+            "lazy_filter_errors",
+            "multiplicity",
+            "primed_split",
+            "successor_order",
+        ],
+    ),
+    ("crates/gen/src/cbor", &["cbor"]),
+    ("crates/gen/src/cfg", &["config_props", "property_setup"]),
+    ("crates/gen/src/compile", &["let_effects"]),
+    (
+        "crates/gen/src/const_eval",
+        &["fresh_constants", "argument_order", "lazy_filter_errors"],
+    ),
+    ("crates/gen/src/cv", VALUES),
+    ("crates/gen/src/cv.rs", &["record_order"]),
+    (
+        "crates/gen/src/direct_lir",
+        &[
+            "view_symmetry_cmp",
+            "intern_order",
+            "emitted_stop",
+            "trace_rebuild",
+            "pruned_invariant",
+            "constraint_errors",
+            "quantifier_bounds",
+            "empty_forms",
+            "domain_forms",
+            "liveness_atoms",
+        ],
+    ),
+    (
+        "crates/gen/src/direct_lir/runtime",
+        &["membership_eval", "stored_sets", "sorted_domains"],
+    ),
+    ("crates/gen/src/emit", &["emitted_stop", "trace_rebuild"]),
+    ("crates/gen/src/fp64", &["fingerprint", "lazy_fingerprint"]),
+    ("crates/gen/src/layout", &["widths", "pruned_encoding"]),
+    ("crates/gen/src/level", &["level_bounds"]),
+    ("crates/gen/src/lib", &["let_effects"]),
+    ("crates/gen/src/liveness", &["temporal_shape"]),
+    ("crates/gen/src/model", &["fuzztla", "enabled_overflow"]),
+    ("crates/gen/src/possible", &["possible_dump"]),
+    ("crates/gen/src/rt", VALUES),
+    (
+        "crates/gen/src/shadow",
+        &["shadowing", "standard_replacement"],
+    ),
+    (
+        "crates/gen/src/stage",
+        &[
+            "union_staging",
+            "lazy_sets",
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+            "stored_sets",
+            "trace_validation",
+            "quantifier_bounds",
+            "sorted_domains",
+            "hostile_text",
+            "lazy_filter_errors",
+        ],
+    ),
+    (
+        "crates/gen/src/stage/expr",
+        &["lazy_apply", "argument_order", "lazy_filter_errors"],
+    ),
+    (
+        "crates/gen/src/stage/java_ops",
+        &["tlcget_keys", "assert_error_text", "tlc_module_errors"],
+    ),
+    ("crates/gen/src/stage/map", &["maps", "bag_dispatch"]),
+    (
+        "crates/gen/src/stage/member",
+        &["function_sets", "record_order", "lazy_subset_nonset"],
+    ),
+    (
+        "crates/gen/src/stage/narrow",
+        &["interval_sizes", "observed_sizes"],
+    ),
+    (
+        "crates/gen/src/stage/operand",
+        &["argument_order", "isfiniteset_order"],
+    ),
+    (
+        "crates/gen/src/stage/quant",
+        &["quantifier_bounds", "sorted_domains", "filtered_init"],
+    ),
+    (
+        "crates/gen/src/stage/rtfun",
+        &["lazy_apply", "seq_emptiness"],
+    ),
+    (
+        "crates/gen/src/stage/set_build",
+        &["lazy_union", "lazy_filter_errors", "runtime_class_sets"],
+    ),
+    (
+        "crates/gen/src/stage/stored",
+        &["interval_set_rep", "lazy_fingerprint"],
+    ),
+    (
+        "crates/gen/src/startup",
+        &["startup", "startup_scope", "fresh_constants"],
+    ),
+    (
+        "crates/gen/src/sym",
+        &[
+            "symmetry_sets",
+            "view_symmetry_cmp",
+            "intern_order",
+            "symmetry_storage",
+        ],
+    ),
+    ("crates/gen/src/text", &["hostile_text", "strict_text"]),
+    ("crates/gen/src/view", &["view"]),
+    ("crates/gpu/", ENGINE_TESTS),
+    ("crates/host/", &["stop_counts", "symmetry_storage"]),
+    (
+        "crates/host/src/check_order",
+        &["init_check_order", "check_order", "check_order_table"],
+    ),
+    (
+        "crates/host/src/continue_check",
+        &["continue_invariants", "invariant_replay"],
+    ),
+    (
+        "crates/host/src/explore",
+        &[
+            "same_level",
+            "table_growth_order",
+            "dense_bitmap",
+            "first_failure",
+            "pruned_invariant",
+        ],
+    ),
+    (
+        "crates/host/src/init_order",
+        &["init_tlc_order", "init_check_order", "init_order"],
+    ),
+    (
+        "crates/host/src/liveness",
+        &["liveness_atoms", "liveness_after_stop"],
+    ),
+    (
+        "crates/host/src/simulate",
+        &[
+            "tlc_seed",
+            "sim_effects",
+            "tlcget_modes",
+            "sim_order",
+            "sim_stats",
+        ],
+    ),
+    (
+        "crates/host/src/trace",
+        &["trace_validation", "invariant_replay", "trace_rebuild"],
+    ),
+    ("crates/intern/", &["intern_order"]),
+    ("crates/intern/src/arena", &["intern_unlift", "allocation"]),
+    ("crates/intern/src/fmt", VALUES),
+    (
+        "crates/intern/src/ops",
+        &["intern_unlift", "maps", "bag_dispatch"],
+    ),
+    (
+        "crates/intern/src/order",
+        &["record_order", "sorted_domains"],
+    ),
+    ("crates/intern/src/value", VALUES),
+    ("crates/interp/", &["tier0_values", "interp_recursion_ops"]),
+    (
+        "crates/interp/src/action",
+        &["assigned", "composition", "multiplicity", "let_effects"],
+    ),
+    (
+        "crates/interp/src/builtins",
+        &["tlcget_keys", "tlc_module_errors", "assert_error_text"],
+    ),
+    ("crates/interp/src/cbor", &["cbor"]),
+    ("crates/interp/src/check", &["lazy_filter_errors"]),
+    (
+        "crates/interp/src/diag",
+        &["assert_error_text", "tlc_module_errors"],
+    ),
+    (
+        "crates/interp/src/eval",
+        &[
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+            "stored_sets",
+            "trace_validation",
+            "quantifier_bounds",
+            "sorted_domains",
+            "hostile_text",
+            "lazy_filter_errors",
+            "let_effects",
+        ],
+    ),
+    ("crates/interp/src/formats", VALUES),
+    (
+        "crates/interp/src/fp64",
+        &["fingerprint", "lazy_fingerprint"],
+    ),
+    ("crates/interp/src/level", &["level_bounds"]),
+    (
+        "crates/interp/src/live",
+        &["skipped_liveness", "property_instances"],
+    ),
+    (
+        "crates/interp/src/load",
+        &["fresh_constants", "startup_scope", "property_setup"],
+    ),
+    ("crates/interp/src/memory", &["allocation"]),
+    ("crates/interp/src/par", &["lazy_filter_errors"]),
+    (
+        "crates/interp/src/simulate",
+        &["sim_effects", "tlc_seed", "tlcget_modes"],
+    ),
+    ("crates/interp/src/value", VALUES),
+    ("crates/interp/tests/specs/", VALUES),
+    ("crates/kernels/", ENGINE_TESTS),
+    ("crates/lir/", ENGINE_TESTS),
+    ("crates/metal/", ENGINE_TESTS),
+    (
+        "crates/modules/",
+        &[
+            "chi_square_boundary",
+            "config_props",
+            "connected_components",
+            "bag_dispatch",
+            "standard_replacement",
+            "java_folds",
+        ],
+    ),
+    ("crates/pcal/", &["startup_errors"]),
+    ("crates/ptx/", ENGINE_TESTS),
+    ("crates/ptx/fixtures/", &["liveness_atoms"]),
+    ("crates/sema/", &["operator_scope", "instance_refs"]),
+    ("crates/sema/src/actions", &["action_split", "primed_split"]),
+    ("crates/sema/src/cfg", &["config_props", "property_setup"]),
+    (
+        "crates/sema/src/evaluation",
+        &["argument_order", "isfiniteset_order"],
+    ),
+    ("crates/sema/src/jvm", &["jvm_properties"]),
+    (
+        "crates/sema/src/let_instance",
+        &["let_instance_params", "local_instance", "let_instance_java"],
+    ),
+    (
+        "crates/sema/src/level",
+        &["level_bounds", "constant_subscript"],
+    ),
+    (
+        "crates/sema/src/liveness",
+        &["temporal_shape", "property_names"],
+    ),
+    (
+        "crates/sema/src/overrides",
+        &["overrides", "local_instance"],
+    ),
+    (
+        "crates/sema/src/spec_processor",
+        &["spec_conjuncts", "property_instances", "instance_enabled"],
+    ),
+    ("crates/store/", &["symmetry_storage", "full_table"]),
+    ("crates/store/src/dense", &["dense_bitmap"]),
+    (
+        "crates/store/src/fp",
+        &["fixed_table", "table_growth_order", "fingerprint"],
+    ),
+    ("crates/store/src/memory", &["allocation"]),
+    (
+        "crates/syntax/",
+        &["surrogates", "shadowing", "strict_text", "cfg_reading"],
+    ),
+    ("crates/tableau/", &["tableau_constants", "temporal_shape"]),
+    (
+        "crates/tableau/src/product",
+        &[
+            "liveness_atoms",
+            "liveness_after_stop",
+            "view_liveness",
+            "symmetry_liveness",
+        ],
+    ),
+    ("crates/trace/", &["trace_validation", "trace_rebuild"]),
+    (
+        "crates/value/",
+        &[
+            "value_fingerprints",
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+        ],
+    ),
+    ("crates/value/src/cbor", &["cbor"]),
+    ("crates/value/src/draw", &["shared_draws", "tlc_seed"]),
+    ("crates/value/src/error", &["lazy_filter_errors"]),
+    (
+        "crates/value/src/kind",
+        &["membership_kinds", "runtime_class_sets"],
+    ),
+    (
+        "crates/value/src/lib",
+        &["hostile_text", "trace_validation"],
+    ),
+    (
+        "crates/value/src/list",
+        &["record_order", "interval_sizes", "observed_sizes"],
+    ),
+    ("crates/value/src/memory", &["allocation"]),
+    (
+        "crates/value/src/obligation",
+        &["lazy_filter_errors", "lazy_fingerprint", "lazy_union"],
+    ),
+    ("crates/value/src/val", VALUES),
+    ("specs/", &["first_failure"]),
+    (
+        "specs/regress/",
+        &[
+            "first_failure",
+            "stop_counts",
+            "successor_order",
+            "liveness_atoms",
+            "primed_split",
+            "symmetry_liveness",
+            "view_liveness",
+        ],
+    ),
+    ("specs/regress/Lift", &["intern_unlift"]),
+    ("specs/regress/RuntimeErrorPrint", &["trace_rebuild"]),
+    ("specs/regress/SameLevel", &["same_level"]),
+    ("specs/regress/Sym", &["view_symmetry_cmp", "bag_dispatch"]),
+    ("specs/regress/Unlift", &["intern_unlift"]),
+    ("src/", &["startup_checks", "exit_codes"]),
+    (
+        "src/check",
+        &["skipped_liveness", "continue_invariants", "property_setup"],
+    ),
+    (
+        "src/effects",
+        &[
+            "startup_effects",
+            "runtime_effects",
+            "init_effects",
+            "effect_order",
+            "speculative",
+            "print_order",
+            "let_effects",
+        ],
+    ),
+    ("src/generator", &["generator_record", "startup_errors"]),
+    ("src/interp", &["tier0_values"]),
+    (
+        "src/outcome",
+        &[
+            "first_stop",
+            "stop_cause",
+            "stop_totals",
+            "stop_order_totals",
+            "replay_raise",
+            "after_run",
+            "interacting_failures",
+        ],
+    ),
+    ("src/postcondition", &["possible_dump"]),
+    ("src/symmetry", &["symmetry_liveness"]),
+    ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
+    ("src/trace_dump", &["trace_validation"]),
+    (
+        "src/zero_rustc",
+        &[
+            "emitted_stop",
+            "trace_rebuild",
+            "tier0_race",
+            "view_symmetry_cmp",
+            "intern_order",
+            "pruned_invariant",
+        ],
+    ),
+    (SUITE, SHARED_TESTS),
+    ("tests/soundness_audit/fixtures/", &["hostile_text"]),
+    ("tests/soundness_audit/support.rs", SHARED_TESTS),
+    (
+        "tests/specs/",
+        &[
+            "effect_order",
+            "lazy_sets",
+            "first_stop",
+            "emitted_stop",
+            "tier0_race",
+        ],
+    ),
+    ("tests/specs/FamilyCut", &["trace_rebuild"]),
+    ("tests/specs/Quant", &["quantifier_bounds"]),
+    ("tests/specs/review/StartupEffects", &["let_instance_java"]),
+    ("tests/specs/tlc_ints/", &["multiplicity"]),
+    ("tests/support/", SHARED_TESTS),
+];
+
+struct Inventory {
+    root: PathBuf,
+    modules: BTreeMap<String, String>,
+}
 
 impl Inventory {
-    fn parse(source: &str) -> Result<Self> {
-        let mut names = BTreeSet::new();
-        for item in syn::parse_file(source)?.items {
-            if let syn::Item::Mod(module) = item {
-                let name = module.ident.to_string();
-                if !matches!(name.as_str(), "support" | "harness") {
-                    ensure!(names.insert(name.clone()), "duplicate audit module {name}");
-                }
+    fn load(root: &Path) -> Result<Self> {
+        let mut modules = BTreeMap::new();
+        let source = fs::read_to_string(root.join(SUITE))?;
+        for item in syn::parse_file(&source)?.items {
+            let Item::Mod(module) = item else { continue };
+            let name = module.ident.to_string();
+            let path = module
+                .attrs
+                .iter()
+                .find(|attr| attr.path().is_ident("path"))
+                .ok_or_else(|| eyre!("missing audit path for {name}"))?;
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(path),
+                ..
+            }) = &path.meta.require_name_value()?.value
+            else {
+                bail!("invalid audit path for {name}");
+            };
+            let path = format!("tests/{}", path.value());
+            let file = root.join(&path);
+            let text = fs::read_to_string(&file)
+                .wrap_err_with(|| format!("cannot read audit module {name} at {path}"))?;
+            let tokens = text
+                .parse()
+                .map_err(|e| eyre!("cannot tokenize {path}: {e}"))?;
+            check_fixtures(root, &file, tokens)?;
+            if !matches!(name.as_str(), "support" | "harness") {
+                ensure!(
+                    modules.insert(path.clone(), name).is_none(),
+                    "duplicate audit path {path}"
+                );
             }
         }
-        ensure!(!names.is_empty(), "empty soundness audit inventory");
-        Ok(Self(names))
-    }
-
-    fn module(&self, name: &str) -> Result<&str> {
-        self.0
-            .get(name)
-            .map(String::as_str)
-            .ok_or_else(|| eyre!("unknown audit module {name}"))
-    }
-
-    fn select<'a>(
-        &'a self,
-        paths: impl IntoIterator<Item = Change<'a>>,
-    ) -> Result<BTreeSet<&'a str>> {
-        let mut selected = BTreeSet::new();
-        for name in RULES
-            .iter()
-            .flat_map(|(_, names)| *names)
-            .chain(ENGINE_TESTS)
-        {
-            self.module(name)?;
+        ensure!(!modules.is_empty(), "empty soundness audit inventory");
+        let declared: BTreeSet<_> = modules.values().map(String::as_str).collect();
+        ensure!(declared.len() == modules.len(), "duplicate audit module");
+        // deleting only a declaration must not silently remove coverage
+        for entry in fs::read_dir(root.join("tests/soundness_audit"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("support.rs") {
+                let name = path.file_stem().unwrap().to_string_lossy();
+                let relative = format!("tests/soundness_audit/{name}.rs");
+                ensure!(
+                    modules
+                        .get(&relative)
+                        .is_some_and(|declared| declared == &name),
+                    "missing or mismatched audit declaration for {relative}"
+                );
+            }
         }
+        let mapped = RULES
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            mapped == declared,
+            "unknown audit modules {:?}, unmapped audit modules {:?}",
+            mapped.difference(&declared),
+            declared.difference(&mapped)
+        );
+        Ok(Self {
+            root: root.to_owned(),
+            modules,
+        })
+    }
+
+    fn select<'a>(&self, paths: impl IntoIterator<Item = Change<'a>>) -> Result<BTreeSet<&str>> {
+        let mut selected = BTreeSet::new();
         for change in paths {
             let (Change::Present(path) | Change::Deleted(path)) = change;
-            let mut mapped = false;
-            for &(prefix, names) in RULES {
-                if path.starts_with(prefix) {
-                    mapped = true;
-                    selected.extend(names.iter().copied());
-                }
-            }
-            if mapped {
+            if let Some(name) = self.modules.get(path) {
+                selected.insert(name.as_str());
                 continue;
             }
-            if let Some(name) = path
-                .strip_prefix("tests/soundness_audit/")
-                .and_then(|p| p.strip_suffix(".rs"))
+            if path.ends_with(".md") {
+                continue;
+            }
+            if matches!(change, Change::Present(_))
+                && FIXTURES.iter().any(|prefix| path.starts_with(prefix))
             {
-                // a removed module has no tests at HEAD; its replacement is an addition
-                if matches!(change, Change::Present(_)) {
-                    selected.insert(self.module(name)?);
+                ensure!(
+                    self.root.join(path).is_file(),
+                    "missing audit fixture {path}"
+                );
+            }
+            // a file can affect both its subsystem and a more specific operation
+            let mut matched = false;
+            for &(prefix, names) in RULES {
+                if path.starts_with(prefix) {
+                    selected.extend(names.iter().copied());
+                    matched = true;
                 }
-            } else if path
-                .strip_prefix("crates/")
-                .and_then(|p| p.split_once('/'))
-                .is_some_and(|(name, _)| ENGINES.contains(&name))
-            {
-                selected.extend(ENGINE_TESTS);
-            } else if matches!(change, Change::Present(_))
-                && !path.ends_with(".md")
-                && ![
-                    ".github/",
-                    "docs/",
-                    "xtask/",
-                    "scripts/",
-                    "npm/",
-                    "packaging/",
-                    "assets/",
-                    "results/",
-                    "skills/",
-                    "model/",
-                    "tests/",
-                ]
-                .iter()
-                .any(|prefix| path.starts_with(prefix))
+            }
+            if matched || matches!(change, Change::Deleted(_)) {
+                continue;
+            }
+            if path.starts_with("tests/soundness_audit/") {
+                bail!("unknown audit path {path:?}");
+            } else if ![
+                ".github/",
+                "docs/",
+                "xtask/",
+                "scripts/",
+                "npm/",
+                "packaging/",
+                "assets/",
+                "results/",
+                "skills/",
+                "model/",
+                "tests/",
+            ]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
                 && !matches!(
                     path,
                     ".gitignore"
@@ -310,7 +690,7 @@ fn needs_parity(change: &Change<'_>) -> bool {
 }
 
 pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
-    let inventory = Inventory::parse(&fs::read_to_string(root.join("tests/soundness_audit.rs"))?)?;
+    let inventory = Inventory::load(root)?;
     let output = Command::new("git")
         .current_dir(root)
         .args([
@@ -331,6 +711,7 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
     );
     let paths = String::from_utf8(output.stdout)?;
     let changes = changes(&paths)?;
+    let selected = inventory.select(changes.iter().copied())?;
     if run_parity && changes.iter().any(needs_parity) {
         for (package, test) in [
             ("warpspec-cranelift", "differential"),
@@ -344,7 +725,7 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
             ensure!(status.success(), "{test} failed");
         }
     }
-    for name in inventory.select(changes)? {
+    for name in selected {
         println!("{name}");
     }
     Ok(())
@@ -356,11 +737,13 @@ mod tests {
 
     #[test]
     fn shared_owners_select_their_regressions() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
+        let inventory = inventory();
         for (path, module) in [
+            ("crates/abi/src/packed.rs", "trace_rebuild"),
             ("crates/abi/src/trace_recovery.rs", "replay_raise"),
             ("crates/abi/src/effect_gate.rs", "startup_effects"),
             ("crates/abi/src/check_order.rs", "first_stop"),
+            ("crates/modules/tlapm/TLAPS.tla", "config_props"),
             ("crates/gen/src/direct_lir/hashes.rs", "intern_order"),
             ("crates/gen/src/sym/direct.rs", "view_symmetry_cmp"),
             ("crates/sema/src/actions.rs", "action_split"),
@@ -371,17 +754,23 @@ mod tests {
             ("crates/value/src/cbor.rs", "cbor"),
             ("crates/value/src/cbor/runtime.rs", "cbor"),
             ("crates/tableau/src/product.rs", "liveness_atoms"),
+            ("crates/gen/src/compile.rs", "let_effects"),
+            ("crates/gen/src/const_eval.rs", "lazy_filter_errors"),
+            ("crates/gen/src/lib.rs", "let_effects"),
+            ("crates/gen/src/act/listing.rs", "lazy_filter_errors"),
+            ("crates/interp/src/action.rs", "let_effects"),
+            ("crates/interp/src/check.rs", "lazy_filter_errors"),
+            ("crates/interp/src/eval.rs", "let_effects"),
+            ("crates/interp/src/par.rs", "lazy_filter_errors"),
+            ("crates/value/src/error.rs", "lazy_filter_errors"),
+            ("src/effects.rs", "let_effects"),
             ("src/effects.rs", "runtime_effects"),
             ("src/outcome.rs", "stop_totals"),
             ("src/zero_rustc/jit.rs", "trace_rebuild"),
         ] {
-            assert!(
-                inventory
-                    .select([Change::Present(path)])
-                    .unwrap()
-                    .contains(module),
-                "{path}"
-            );
+            let selected = inventory.select([Change::Present(path)]).unwrap();
+            assert!(selected.contains(module), "{path}: {selected:?}");
+            assert!(selected.len() <= 16, "{path}: {selected:?}");
         }
     }
 
@@ -402,86 +791,217 @@ mod tests {
     }
 
     #[test]
-    fn select_declared_modules_once_in_order() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
-        let selected = inventory
-            .select(
-                [
-                    "crates/gen/src/shadow.rs",
-                    "tests/soundness_audit/shadowing.rs",
-                    "README.md",
-                ]
-                .map(Change::Present),
-            )
-            .unwrap();
-        assert_eq!(
-            selected.into_iter().collect::<Vec<_>>(),
-            [
-                "gen_error_class",
-                "invariant_order",
-                "shadowing",
-                "standard_replacement"
-            ]
-        );
-        assert!(
-            inventory
-                .select([Change::Present("docs/releasing.md")])
+    fn every_declared_module_has_a_rule_and_an_exact_file_match() {
+        let inventory = inventory();
+        let mut reached = BTreeSet::new();
+        let mut reached_from_source = BTreeSet::new();
+        for &(prefix, names) in RULES {
+            let (dir, stem) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+            let example = fs::read_dir(root().join(dir))
                 .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn fixtures_and_shared_helpers_select_their_consumers() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
-        for (path, module) in [
-            ("tests/specs/tlc/LaterFalse.tla", "emitted_stop"),
-            ("specs/regress/SplitPrime.cfg", "primed_split"),
-            ("tests/support/harness.rs", "symmetry_storage"),
-            ("tests/soundness_audit/support.rs", "let_effects"),
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .find(|file| file.starts_with(stem) && !file.ends_with(".md"))
+                .unwrap_or_else(|| panic!("no file for {prefix}"));
+            let relative = format!("{prefix}{}", &example[stem.len()..]);
+            let selected = inventory.select([Change::Deleted(&relative)]).unwrap();
+            let is_source = (prefix.starts_with("src/")
+                || prefix.starts_with("crates/")
+                || prefix == "Cargo."
+                || prefix == "build.rs")
+                && !prefix.contains("/tests/")
+                && !prefix.contains("/fixtures/");
+            for &name in names {
+                assert!(selected.contains(name), "{prefix} did not select {name}");
+                reached.insert(name);
+                if is_source {
+                    reached_from_source.insert(name);
+                }
+            }
+        }
+        let all_declared: BTreeSet<&str> = inventory.modules.values().map(String::as_str).collect();
+        assert_eq!(reached, all_declared);
+        let mut expected_from_source = all_declared;
+        expected_from_source.remove("unfiltered_guard");
+        assert_eq!(reached_from_source, expected_from_source);
+        // the generator and interpreter share value and record semantics
+        for path in [
+            "crates/gen/src/cv.rs",
+            "crates/gen/src/stage.rs",
+            "crates/interp/src/eval.rs",
         ] {
             let selected = inventory.select([Change::Present(path)]).unwrap();
-            assert!(selected.contains(module), "{path}: {selected:?}");
+            for &name in VALUES {
+                assert!(selected.contains(name), "{path} missing {name}");
+            }
+        }
+        for (file, name) in &inventory.modules {
+            assert_eq!(
+                inventory.select([Change::Present(file)]).unwrap(),
+                BTreeSet::from([name.as_str()])
+            );
         }
     }
 
     #[test]
-    fn deleted_sources_keep_coverage_and_retired_modules_drop_out() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
-        let diff = "D\0old/lib.rs\0D\0crates/intern/src/lib.rs\0D\0tests/soundness_audit/old.rs\0A\0tests/soundness_audit/view.rs\0";
-        let selected = inventory.select(changes(diff).unwrap()).unwrap();
+    fn shared_inputs_select_focused_regressions_on_both_sides_of_a_rename() {
+        let inventory = inventory();
+        for (path, name) in [
+            ("tests/support/harness.rs", "symmetry_storage"),
+            ("tests/soundness_audit/support.rs", "let_effects"),
+            (SUITE, "unfiltered_guard"),
+            ("tests/specs/tlc/LaterFalse.tla", "emitted_stop"),
+            ("specs/regress/SplitPrime.cfg", "primed_split"),
+            (
+                "tests/soundness_audit/fixtures/non_name_fields.vos",
+                "hostile_text",
+            ),
+            ("crates/intern/src/fmt.rs", "trace_validation"),
+            ("crates/value/src/val.rs", "membership_eval"),
+            ("crates/interp/src/eval.rs", "stored_sets"),
+            ("crates/interp/src/formats.rs", "hostile_text"),
+            ("crates/gen/src/cv.rs", "record_order"),
+            ("crates/gen/src/stage.rs", "quantifier_bounds"),
+            ("crates/gen/src/stage/quant.rs", "sorted_domains"),
+            ("crates/host/src/trace.rs", "trace_validation"),
+        ] {
+            for change in [Change::Present(path), Change::Deleted(path)] {
+                let selected = inventory.select([change]).unwrap();
+                assert!(selected.contains(name), "{path}: {selected:?}");
+                assert!(selected.len() <= 16, "{path}: {selected:?}");
+            }
+        }
+    }
+
+    fn root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+    }
+
+    fn inventory() -> Inventory {
+        Inventory::load(root()).unwrap()
+    }
+
+    #[test]
+    fn mixed_runtime_changes_include_all_membership_modules() {
+        let inventory = inventory();
+        let selected = inventory
+            .select(
+                [
+                    "crates/value/src/val.rs",
+                    "crates/intern/src/fmt.rs",
+                    "crates/interp/src/eval.rs",
+                    "crates/interp/src/formats.rs",
+                    "crates/gen/src/stage.rs",
+                ]
+                .map(Change::Present),
+            )
+            .unwrap();
+        assert!(selected.len() <= 20, "{selected:?}");
+        for name in [
+            "membership",
+            "membership_eval",
+            "membership_kinds",
+            "stored_sets",
+            "trace_validation",
+            "quantifier_bounds",
+            "sorted_domains",
+            "hostile_text",
+            "lazy_filter_errors",
+            "let_effects",
+        ] {
+            assert!(selected.contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn docs_and_retired_modules_add_no_tests() {
+        let inventory = inventory();
+        let diff = "D\0old/lib.rs\0D\0tests/soundness_audit/old.rs\0M\0docs/releasing.md\0M\0crates/gen/README.md\0";
+        assert!(inventory.select(changes(diff).unwrap()).unwrap().is_empty());
+        let diff = format!("{diff}A\0tests/soundness_audit/membership.rs\0");
         assert_eq!(
-            selected.into_iter().collect::<Vec<_>>(),
-            ["intern_order", "view"]
+            inventory.select(changes(&diff).unwrap()).unwrap(),
+            BTreeSet::from(["membership"])
         );
         assert!(changes("D\0").is_err());
     }
 
     #[test]
-    fn reject_unknown_paths_and_stale_rules() {
-        let inventory = Inventory::parse(include_str!("../../tests/soundness_audit.rs")).unwrap();
-        for (path, error) in [
-            ("crates/new/src/lib.rs", "unmapped audit path"),
+    fn shared_changes_do_not_hide_unknown_paths() {
+        let inventory = inventory();
+        for path in [
+            "new/lib.rs",
+            "crates/new/src/lib.rs",
+            "tests/soundness_audit/bogus.rs",
+            "tests/soundness_audit/fixtures/missing.vos",
+        ] {
+            let error = inventory
+                .select([Change::Present("src/outcome.rs"), Change::Present(path)])
+                .unwrap_err();
+            assert!(error.to_string().contains(path));
+        }
+    }
+
+    #[test]
+    fn a_removed_declaration_cannot_leave_an_unselected_test_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("tests/soundness_audit")).unwrap();
+        fs::write(
+            root.join(SUITE),
+            r#"#[path = "soundness_audit/sample.rs"] mod sample;"#,
+        )
+        .unwrap();
+        fs::write(root.join("tests/soundness_audit/sample.rs"), "").unwrap();
+        fs::write(root.join("tests/soundness_audit/sample_extra.rs"), "").unwrap();
+        assert!(
+            Inventory::load(root)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sample_extra.rs")
+        );
+    }
+
+    #[test]
+    fn missing_module_or_fixture_stops_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("tests/soundness_audit")).unwrap();
+        fs::write(
+            root.join(SUITE),
+            r#"#[path = "soundness_audit/sample.rs"] mod sample;"#,
+        )
+        .unwrap();
+        let module = root.join("tests/soundness_audit/sample.rs");
+        assert!(
+            Inventory::load(root)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sample.rs")
+        );
+        for (text, missing) in [
             (
-                "tests/soundness_audit/bogus.rs",
-                "unknown audit module bogus",
+                r#"fn test() { assert_eq!(include_bytes!("fixtures/missing.vos"), b""); }"#,
+                "missing.vos",
+            ),
+            (
+                r#"const SPEC: &str = include_str!("../specs/Lost.tla");"#,
+                "Lost.tla",
+            ),
+            (
+                r#"const SPEC: &str = "specs/regress/Lost.cfg";"#,
+                "Lost.cfg",
             ),
         ] {
+            fs::write(&module, text).unwrap();
             assert!(
-                inventory
-                    .select([Change::Present(path)])
-                    .unwrap_err()
+                Inventory::load(root)
+                    .err()
+                    .unwrap()
                     .to_string()
-                    .contains(error)
+                    .contains(missing)
             );
         }
-        let stale = Inventory::parse("// mod shadowing;\nmod other;").unwrap();
-        assert!(
-            stale
-                .select(std::iter::empty())
-                .unwrap_err()
-                .to_string()
-                .contains("unknown audit module shadowing")
-        );
     }
 }
